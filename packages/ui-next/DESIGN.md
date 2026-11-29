@@ -850,6 +850,8 @@ export function EmptyState(props: {
 
 ### 6.20 `dialog.tsx` — Dialog
 
+`DialogContent size="screen"` 铺满当前视口，不显示底部抽屉把手；沿用 Dialog 的焦点、背景隔离和滚动锁。用于手写签名等需要完整操作面的场景，不依赖浏览器 Fullscreen API。其它尺寸行为不变。
+
 API **全部不变**（`Dialog`、`DialogContent`、`DialogHeader`、`DialogTitle`、`DialogDescription`、`DialogBody`、`DialogFooter`、`DialogClose`、`markDialogSlot`、`alertDialog`、`confirmDialog`、`promptDialog`、`confirmFormSubmit`、`DialogHost`）。行为全部保留：slot 分区、form 提升、`onClose` 覆盖、`closeOnOverlayClick`、`inert` 堆栈、焦点陷阱与恢复、`data-krypton-dialog-root`、`data-scroll-owner="dialog"`。
 
 只换皮和动效：

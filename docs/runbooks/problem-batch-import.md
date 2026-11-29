@@ -22,14 +22,19 @@ config/<code>.yaml
 
 `batch.json` 必须声明：
 
-- `schemaVersion: 1`、稳定且唯一的 `batchId`、`domain`、管理员 `actor`；
+- 新导入使用 `schemaVersion: 2`（v1 仅供历史 verify）、稳定且唯一的 `batchId`、`domain`、管理员 `actor`；
 - 可选的最终可见性 `visibility: public|hidden`；省略时兼容 v1 并最终公开；
 - 已注册的来源模板及其 `year/round/season/level`；
 - 专用来源账号的 canonical `author.uid` 和人工核对用的 `author.username` 快照；官方来源作者 UID 不得是 UID 2、actor 或实时题库管理员，用户名字符串本身不具有授权含义；
-- 已存在训练的精确 `id/title` 与本场 `chapterTitle`；历史回填还须声明既有 `chapterId` 和要精确替换的 `replacePids`；
+- 仅入题库时显式声明 `training: null`；挂入已有训练时提供精确 `id/title` 与本场 `chapterTitle`，历史回填还须声明既有 `chapterId` 和要精确替换的 `replacePids`；
+- schema v2 另提供每题的 `programmingStatement` canonical JSON 路径，Markdown 必须与该结构化题面编译结果一致；
 - 明确的通过量筛选，或用户给出的完整 `sourceProblemCode in [...]` 清单及证据来源；
 - 每题的稳定 `sourceProblemCode`、标题、难度、导图节点 ID；只有材料真实提供赛时数据时才写 `accepted/submitted`，不得用 `0/0` 代替未知；
 - Markdown、图片/附件、testdata 文件完整清单、可选 checker 和显式 `cases`。
+
+`training: null` 只用于 schema v2。省略该字段仍是错误；仅入题库模式不读取训练或来源锚点，不创建训练／章节，不设置待挂训练，预检和 verify 的 `training` 均为 null。续跑草稿若出现待挂训练，必须先报告冲突，不能自动清除或发布到该训练。
+
+评测配置可使用顶层 `cases`，或使用 `subtasks[].cases` 保存分组与逐点分值。两者不能混用；按配置顺序展平后的输入输出对必须与 manifest 的 `testdata.cases` 完全一致，缺失、重复、换序或错配均拒绝。分值写在配置中，并由配置文件哈希绑定到批次指纹。没有自定义 checker 时允许省略 `checker_type` 或显式使用 `default`。
 
 manifest 不接受 PID。PID 只能由 `preflight` 根据当时的服务端 counter 生成。题面中的图片必须使用 Hydro `file://<target>`，声明的资源目标必须与引用一一对应；样例必须使用成对的 ``inputN`` / ``outputN`` fenced block。
 
@@ -65,7 +70,7 @@ cd /opt/Krypton
 
 - actor、专用来源账号 UID，以及它们当时的用户名显示快照；后续 apply/verify 只以 UID 识别同一账号；
 - 来源 counter 与逐题计划 PID；
-- 导图节点及物化标签；
+- 导图节点及物化标签；合并导图的路径标签从课程节点开始，标签仍继承含总根的完整路径，并核对唯一根与课程公开状态，口径与执行端一致；
 - 训练 ID/标题、来源锚点、目标章节 ID/绝对顺序；历史回填同时核对待替换成员；
 - `batchId + sourceProblemCode` 的既有导入身份与内容指纹；
 - 精确标题或计划 PID 命中的 legacy 疑似重复。
@@ -99,7 +104,7 @@ cd /opt/Krypton
 
 缺少或不匹配 fingerprint、token、actor，或 counter/账号/导图/训练/已有题状态发生漂移，命令都会在写入前非零退出。
 
-执行顺序是：全批 hidden managed drafts → 题面/资源/testdata/checker/config/可选 origStat → 全批 readiness 检查 → 创建最新首章节，或以 CAS 清除 manifest 明确声明的历史占位成员并保持章节绝对位置 → 逐题走 canonical metadata/训练/可见性确认。`visibility: hidden` 会保持题目隐藏，但不会跳过确认、训练挂载或 verify；禁止先公开再另行补写隐藏。没有跨整批的大事务，也没有后台恢复器；持久 import identity、本地 execution report 和幂等阶段用于显式续跑。不会自动创建训练，也不会自动删除失败草稿。
+执行顺序是：全批 hidden managed drafts → 题面/资源/testdata/checker/config/可选 origStat → 全批 readiness 检查 → 有 training 对象时创建最新首章节，或以 CAS 清除 manifest 明确声明的历史占位成员并保持章节绝对位置 → 逐题走 canonical metadata/可见性确认，并仅在指定训练时完成训练挂载。`visibility: hidden` 会保持题目隐藏，但不会跳过确认、指定的训练挂载或 verify；禁止先公开再另行补写隐藏。没有跨整批的大事务，也没有后台恢复器；持久 import identity、本地 execution report 和幂等阶段用于显式续跑。不会自动创建训练，也不会自动删除失败草稿。
 
 ## 5. Verify、失败与续跑
 

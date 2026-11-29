@@ -1,0 +1,23 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "mona sans",
+        "createdAt": "2026-10-25T13:22:40.340Z",
+        "reason": "Agent: existing DESIGN.md section 2.1 explicitly locks font 'mona'; this task preserves the established interface and styles.css is unchanged."
+      },
+      {
+        "rule": "overused-font",
+        "value": "arial",
+        "files": [
+          "packages/ui-next/index.ts"
+        ],
+        "createdAt": "2026-11-24T06:44:53.060Z",
+        "reason": "Codex: existing transactional HTML email uses a system font stack for mail client compatibility, with Microsoft YaHei for Chinese text"
+      }
+    ]
+  }
+}

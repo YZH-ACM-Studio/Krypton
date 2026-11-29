@@ -42,6 +42,19 @@ describe('user profile statistics', () => {
     expect(stat('排名')).toBe('排名—');
   });
 
+  it('shows a dash when ranking leaves the account unranked', () => {
+    renderProfile({ nSubmit: 2908, nAccept: 941, rp: 255.52, rank: null });
+    expect(stat('提交')).toBe('提交2908');
+    expect(stat('通过')).toBe('通过941');
+    expect(stat('RP')).toBe('RP256');
+    expect(stat('排名')).toBe('排名—');
+  });
+
+  it('shows a dash when the payload omits a null rank', () => {
+    renderProfile({ nSubmit: 2908, nAccept: 941, rp: 255.52 });
+    expect(stat('排名')).toBe('排名—');
+  });
+
   it('rejects missing statistics instead of presenting missing data as zero submissions', () => {
     expect(() => renderProfile(undefined)).toThrow('user_profile_statistics_invalid');
   });
@@ -51,6 +64,7 @@ describe('user profile statistics', () => {
     { nSubmit: 0, nAccept: 26, rp: 1, rank: 645 },
     { nSubmit: 71, nAccept: -1, rp: 1, rank: 645 },
     { nSubmit: 71, nAccept: 26, rp: Number.NaN, rank: 645 },
+    { nSubmit: 71, nAccept: 26, rp: 1, rank: -1 },
   ])('rejects malformed statistics: %j', (statistics) => {
     expect(() => renderProfile(statistics)).toThrow('user_profile_statistics_invalid');
   });

@@ -935,7 +935,7 @@ describe('teach grades model', () => {
       groupsById: new Map([['g1', '计科 2401'], ['g2', '计科 2402']]),
     });
 
-    expect(headers(table.columns)).toEqual(['学号', '姓名', '用户组', '当前阶段', '完成', '进度']);
+    expect(headers(table.columns)).toEqual(['学号', '姓名', '当前阶段', '完成', '进度']);
     expect(headers(table.columns)).not.toContain('最近提交');
     expect(table.rows.map((row) => row.name)).toEqual(['陈思远', '王浩然', '林雨桐']);
 

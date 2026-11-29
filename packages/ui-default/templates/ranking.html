@@ -1,6 +1,9 @@
 {% extends "layout/basic.html" %}
 {% import "components/paginator.html" as paginator with context %}
 {% import "components/nothing.html" as nothing with context %}
+{% macro student_cell(identity) %}
+  <td>{% if identity %}{{ identity.studentId }}<br>{{ identity.realName }}{% else %}—{% endif %}</td>
+{% endmacro %}
 {% block content %}
 <div class="row">
   <div class="medium-12 columns">
@@ -30,9 +33,13 @@
           </div>
           {% if activity.rows.length %}
             <table class="data-table">
-              <thead><tr><th>名次</th><th>用户</th>{% if activity.board == 'consistency' %}<th>过题天数</th>{% endif %}<th>新过题数</th></tr></thead>
+              <thead><tr><th>名次</th><th>用户</th>{% if canFilterRanking %}<th>学号 / 姓名</th>{% endif %}{% if activity.board == 'consistency' %}<th>过题天数</th>{% endif %}<th>新过题数</th></tr></thead>
               <tbody>{% for row in activity.rows %}
-                <tr><td>{{ row.rank }}</td><td><a href="{{ url('user_detail', uid=row.uid) }}">{{ row.uname }}</a></td>{% if activity.board == 'consistency' %}<td>{{ row.activeDays }}</td>{% endif %}<td>{{ row.solves }}</td></tr>
+                <tr>
+                  <td>{{ row.rank }}</td><td><a href="{{ url('user_detail', uid=row.uid) }}">{{ row.uname }}</a></td>
+                  {% if canFilterRanking %}{{ student_cell(studentDict[row.uid]) }}{% endif %}
+                  {% if activity.board == 'consistency' %}<td>{{ row.activeDays }}</td>{% endif %}<td>{{ row.solves }}</td>
+                </tr>
               {% endfor %}</tbody>
             </table>
           {% else %}{{ nothing.render('这段时间暂无上榜用户') }}{% endif %}
@@ -47,6 +54,7 @@
             <colgroup>
               <col class="col--rank">
               <col class="col--user">
+              {% if canFilterRanking %}<col>{% endif %}
               <col class="col--rp">
               {% for key, def in model.rp %}
                 {% if not def.hidden %}
@@ -60,6 +68,7 @@
               <tr>
                 <th class="col--rank">{{ _('Rank') }}</th>
                 <th class="col--user">{{ _('Username') }}</th>
+                {% if canFilterRanking %}<th>学号 / 姓名</th>{% endif %}
                 <th class="col--rp">{{ _('RP') }}</th>
                 {% for key, def in model.rp %}
                   {% if not def.hidden %}
@@ -75,6 +84,7 @@
               <tr>
                 <td class="col--rank">{{ self.rank|default('-') }}</td>
                 <td class="col--user">{{ user.render_inline(handler.user) }}</td>
+                {% if canFilterRanking %}{{ student_cell(studentDict[self._id]) }}{% endif %}
                 <td class="col--rp">{{ handler.user.rp|default(0)|round(0) }}</td>
                 {% for key, def in model.rp %}
                   {% if not def.hidden %}
@@ -89,6 +99,7 @@
               <tr>
                 <td class="col--rank">{{ udoc.rank }}</td>
                 <td class="col--user">{{ user.render_inline(udoc) }}</td>
+                {% if canFilterRanking %}{{ student_cell(studentDict[udoc._id]) }}{% endif %}
                 <td class="col--rp">{{ udoc.rp|default(0)|round(0) }}</td>
                 {% for key, def in model.rp %}
                   {% if not def.hidden %}

@@ -794,7 +794,7 @@ describe('teach grades tab', () => {
     expect(await screen.findByRole('cell', { name: '陈思远' })).toBeInTheDocument();
     expect(paths(fetchMock).every((path) => path === `/problem-sets/${PRACTICE_ID}/roster`)).toBe(true);
     expect(paths(fetchMock).length).toBeGreaterThan(0);
-    expect(headerTexts()).toEqual(['学号', '姓名', '用户组', '当前阶段', '完成', '进度']);
+    expect(headerTexts()).toEqual(['学号', '姓名', '当前阶段', '完成', '进度']);
     expect(screen.queryByRole('columnheader', { name: '最近提交' })).toBeNull();
     expect(within(rowByName('陈思远')).getByText('链表基础')).toBeInTheDocument();
     expect(within(rowByName('陈思远')).getByText('0 / 2')).toBeInTheDocument();
@@ -813,7 +813,22 @@ describe('teach grades tab', () => {
     expect(screen.getByRole('button', { name: '导出 CSV' })).toBeInTheDocument();
     expect(footerText()).toBe('2 人');
 
+    const namesInOrder = () => screen.getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('cell')[1]?.textContent ?? '');
+    expect(namesInOrder()).toEqual(['陈思远', '王浩然']);
     const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '完成' }));
+    expect(screen.getByRole('columnheader', { name: '完成' })).toHaveAttribute('aria-sort', 'descending');
+    expect(namesInOrder()).toEqual(['王浩然', '陈思远']);
+    await user.click(screen.getByRole('button', { name: '完成' }));
+    expect(screen.getByRole('columnheader', { name: '完成' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(namesInOrder()).toEqual(['陈思远', '王浩然']);
+    await user.click(screen.getByRole('button', { name: '学号' }));
+    expect(screen.getByRole('columnheader', { name: '学号' })).toHaveAttribute('aria-sort', 'descending');
+    expect(namesInOrder()).toEqual(['王浩然', '陈思远']);
+    await user.click(screen.getByRole('button', { name: '学号' }));
+    expect(screen.getByRole('columnheader', { name: '学号' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(namesInOrder()).toEqual(['陈思远', '王浩然']);
+    expect(screen.queryByRole('columnheader', { name: '用户组' })).toBeNull();
     await user.click(screen.getByRole('combobox', { name: '用户组' }));
     expect(screen.getByRole('option', { name: '计科 2401' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '计科 2402' })).toBeInTheDocument();

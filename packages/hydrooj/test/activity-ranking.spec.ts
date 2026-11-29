@@ -149,6 +149,61 @@ it('respects grade release, the least privileged group, paper ownership and free
     assert.equal((await textResults()).size, 0);
 });
 
+it('credits formal homework ACs immediately across private and legacy assignments without exposing their problems through other sources', async () => {
+    const domainId = 'homework';
+    const docs = database.collection('document');
+    const records = database.collection('record');
+    const operations = database.collection('contest.answerOperations');
+    const rounds = database.collection('contest.rounds');
+    const homework = new ObjectId();
+    const legacy = new ObjectId();
+    const exam = new ObjectId();
+    const round = new ObjectId();
+    const config = createDraftConfig('homework');
+    config.publication = 'published';
+    config.settings.feedback.code.when = 'after_release';
+    config.settings.feedback.objective.when = 'after_release';
+    config.settings.scoreboard = 'off';
+    const assignment = { domainId, docType: 30, hidden: true, participantScopeMode: 'groups', assign: ['class'],
+        beginAt: day('2026-11-01'), endAt: day('2026-11-30'), lockAt: day('2026-11-20'), allowPostContestView: false };
+    await docs.insertMany([
+        { ...assignment, docId: homework, rule: 'ioi', setConfig: config, pids: [1, 2, 3, 4, 5, 6], setPoints: { 6: { excluded: true } } },
+        { ...assignment, docId: legacy, rule: 'homework', pids: [2] },
+        { ...assignment, docId: exam, rule: 'homework', setConfig: { ...config, purpose: 'exam' }, pids: [1] },
+        ...['programming', 'function', 'program_fill', 'program_fill', 'single', 'programming', 'programming'].map((problemKind, index) => ({
+            domainId, docType: 10, docId: index + 1, problemKind, hidden: index !== 1,
+            ...(index === 3 ? { archivedAt: day('2026-11-25') } : {}),
+            ...(problemKind === 'program_fill' ? { config: { mode: index === 2 ? 'text' : 'compile' } } : {}),
+        })),
+    ]);
+    await rounds.insertOne({ _id: round, domainId, tid: homework, participantKey: 'u:8', startedAt: day('2026-11-23') });
+    const ac = { domainId, uid: 8, status: STATUS.STATUS_ACCEPTED };
+    const inHomework = { ...ac, contest: homework, setRoundId: round, setAcceptedAt: day('2026-11-24') };
+    await records.insertMany([
+        { ...ac, pid: 1, setAcceptedAt: day('2026-11-20') }, // The same hidden problem in the bank.
+        { ...ac, pid: 1, contest: exam, setAcceptedAt: day('2026-11-21') },
+        { ...ac, pid: 2, contest: legacy, _id: ObjectId.createFromTime(+day('2026-11-23') / 1000) },
+        { ...ac, pid: 2, setAcceptedAt: day('2026-11-25') },
+        ...[1, 2, 4, 5, 6, 7].map((pid) => ({ ...inHomework, pid })),
+        { ...inHomework, pid: 1, uid: 9 }, // Another student's round.
+        { ...inHomework, pid: 1, uid: 10, status: STATUS.STATUS_WRONG_ANSWER },
+    ]);
+    await operations.insertOne({ domainId, uid: 8, tid: homework, roundId: round, kind: 'program_fill', state: 'complete',
+        planned: { changed: [3, 4].map((pid) => ({ pid, status: STATUS.STATUS_ACCEPTED, acceptedAt: day('2026-11-23') })) } });
+    const candidates = await model.firstAcceptedCandidates(domainId, records, operations, sentinels);
+    const resolve = (date: string) => model.resolvePublicActivity(domainId, candidates, day(date), docs, rounds);
+    const expected = new Map([[8, new Map([[1, num('2026-11-24')], [2, num('2026-11-23')], [3, num('2026-11-23')], [4, num('2026-11-24')]])]]);
+    const current = await resolve('2026-11-25');
+    assert.deepEqual(current, expected);
+    assert.deepEqual(await resolve('2026-12-01'), expected);
+    for (const board of ['solves', 'newcomers', 'consistency'] as const) {
+        const { rows } = activityStandings(current, board, rankingWindow('week', '2026-11-25'), new Set([8]));
+        assert.deepEqual(rows, [{ uid: 8, rank: 1, solves: 4, activeDays: 2 }]);
+    }
+    await docs.updateOne({ domainId, docId: homework }, { $set: { 'setConfig.publication': 'draft' } });
+    assert.deepEqual(await resolve('2026-11-25'), new Map([[8, new Map([[2, num('2026-11-23')]])]]));
+});
+
 it('credits the next surviving public AC at submission time after a rejudge, with no credit for VP-only users', async () => {
     const domainId = 'rejudged';
     const records = database.collection('record');

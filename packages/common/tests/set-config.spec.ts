@@ -83,7 +83,7 @@ describe('problem set configuration', () => {
         expect(homework.settings.earlyHandIn).to.equal(false);
         expect(exam.settings.earlyHandIn).to.equal(true);
         expect(contest.settings.earlyHandIn).to.equal(false);
-        expect(homework.settings.feedback.objective).to.deep.equal({ when: 'immediate', reveal: 'full' });
+        expect(homework.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
         expect(exam.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
         expect(contest.settings.feedback.objective.when).to.equal('immediate');
         expect(homework.settings.feedback.code).to.deep.equal({ when: 'immediate', reveal: 'full', afterDeadline: 'same' });

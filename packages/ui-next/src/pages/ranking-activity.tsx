@@ -25,8 +25,8 @@ const boards = [
 ] as const;
 
 const descriptions: Record<ActivityBoard, string> = {
-  solves: '每道程序设计、函数或程序填空题首次公开通过时计 1 题。',
-  newcomers: '从首次公开过题当天起，在前 30 天内新过的题计入新人榜。',
+  solves: '程序设计、函数和程序填空题每人每题只计一次。所有作业都在正式通过后计数，包括班级作业。',
+  newcomers: '从第一道题计入过题榜当天起，前 30 天内新过的题计入新人榜。',
   consistency: '每个有新过题的自然日计 1 天。天数相同的用户并列。',
 };
 const periodLabels: Record<RankingPeriod, string> = { day: '日榜', week: '周榜', month: '月榜' };
@@ -58,6 +58,25 @@ export function RankCell({ rank }: { rank: number | string }) {
   );
 }
 
+export type RankingStudentDict = Record<string, { studentId: string; realName: string }>;
+
+export function rankingStudentColumn<Row>(students: RankingStudentDict, uidOf: (row: Row) => number): Column<Row> {
+  return {
+    key: 'student',
+    header: '学号 / 姓名',
+    width: '8rem',
+    cell: (row) => {
+      const student = students[uidOf(row)];
+      return student ? (
+        <>
+          <div className="font-mono text-xs">{student.studentId}</div>
+          <div className="text-xs text-fg-subtle">{student.realName}</div>
+        </>
+      ) : <span className="text-fg-subtle">—</span>;
+    },
+  };
+}
+
 function PeriodStep({ previous, href }: { previous?: boolean; href?: string }) {
   const label = previous ? '上一周期' : '下一周期';
   const icon = previous ? <ChevronLeft /> : <ChevronRight />;
@@ -65,7 +84,7 @@ function PeriodStep({ previous, href }: { previous?: boolean; href?: string }) {
   return <Button asChild size="sm" variant="ghost" iconOnly><a href={href} aria-label={label}>{icon}</a></Button>;
 }
 
-export function ActivityRanking({ activity }: { activity: ActivityRankingPage }) {
+export function ActivityRanking({ activity, students }: { activity: ActivityRankingPage; students?: RankingStudentDict }) {
   const { urls, user } = useBootstrap();
   const { board, period, date, today, window: range, earliest, mine } = activity;
   const current = range.through >= today;
@@ -90,6 +109,7 @@ export function ActivityRanking({ activity }: { activity: ActivityRankingPage })
         {row.uid === user.id ? <Badge size="sm" tone="neutral">我</Badge> : null}
       </a>
     ) },
+    ...(students ? [rankingStudentColumn<Row>(students, (row) => row.uid)] : []),
     ...(board === 'consistency' ? [days, solves] : [solves]),
   ];
 
@@ -113,7 +133,10 @@ export function ActivityRanking({ activity }: { activity: ActivityRankingPage })
           {!current && <Button asChild variant="link" size="sm"><a href={link()}>回到{currentLabels[period]}</a></Button>}
         </form>
       </div>
-      <Panel flush className="max-sm:[&_table]:table-fixed max-sm:[&_td]:px-2 max-sm:[&_th]:px-2">
+      <Panel
+        flush
+        className={cn('max-sm:[&_td]:px-2 max-sm:[&_th]:px-2', students ? 'max-sm:[&_table]:min-w-md' : 'max-sm:[&_table]:table-fixed')}
+      >
         <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-b border-line px-3 py-3 sm:px-4">
           <div className="min-w-0">
             <div className="flex items-center gap-1">

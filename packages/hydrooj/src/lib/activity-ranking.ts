@@ -1,6 +1,6 @@
 import { NEWCOMER_DAYS, type ActivityBoard, type ActivityStanding } from '@hydrooj/common/activity-ranking';
 
-/** Only publicly attributable solves enter this projection. A newly released earlier result can move both the day and the newcomer window. */
+/** A qualifying earlier solve moves the credited day and can move the start of the newcomer window. */
 export function publicFirstSolves(rows: Iterable<{ uid: number; pid: number; day: number }>) {
     const users = new Map<number, Map<number, number>>();
     for (const { uid, pid, day } of rows) {

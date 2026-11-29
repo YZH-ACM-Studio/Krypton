@@ -15,6 +15,7 @@ const otherSchool = new ObjectId('333333333333333333333333');
 const otherGroup = new ObjectId('444444444444444444444444');
 const oldHydro = global.Hydro;
 let directoryReads = 0;
+let directoryUids: number[] = [];
 let rankReads = 0;
 let hydrated: number[] = [];
 
@@ -96,6 +97,7 @@ before(async () => {
  return { studentDirectory: () => ({
                     findStudentsByUserIds: async (domainId: string, uids: number[]) => {
                         directoryReads++;
+                        directoryUids = uids;
                         const students = await database.collection('students').find({ domainId, boundUserId: { $in: uids } }).toArray();
                         return Object.fromEntries(students.map((row) => [row.boundUserId, row]));
                     },
@@ -177,6 +179,40 @@ it('defaults to weekly solves, includes joined newcomers with zero RP, and keeps
         handler.args = args;
         await assert.rejects(handler.get('system'));
     }
+});
+
+it('projects only current-page, current-domain student IDs and names for administrators on all growth boards', async () => {
+    const handler = new HandlerClass();
+    handler.admin = true;
+    for (const board of ['solves', 'newcomers', 'consistency']) {
+        handler.args = { board };
+        const beforeReads = directoryReads;
+        await handler.get('system', 1);
+        assert.equal(handler.response.body?.canFilterRanking, true);
+        assert.deepEqual(directoryUids, [3, 4]);
+        assert.deepEqual(handler.response.body?.studentDict, { 3: { studentId: '2026002', realName: '张乙' } });
+        await handler.get('system', 2);
+        assert.deepEqual(directoryUids, [6, 8]);
+        assert.deepEqual(handler.response.body?.studentDict, { 8: { studentId: '2026001', realName: '张甲' } });
+        assert.equal(directoryReads - beforeReads, 2);
+    }
+});
+
+it('skips the student directory and omits identities from signed-in and guest activity responses', async () => {
+    const beforeReads = directoryReads;
+    for (const uid of [0, 3]) {
+        const handler = new HandlerClass();
+        handler.user._id = uid;
+        handler.user.hasPriv = (priv) => uid !== 0 && priv === 2;
+        handler.args = { board: 'solves', canFilterRanking: true };
+        await handler.get('system');
+        const body = handler.response.body;
+        assert.ok(body?.activity);
+        assert.equal(Object.hasOwn(body, 'studentDict'), false);
+        assert.equal(body.canFilterRanking, undefined);
+        assert.doesNotMatch(JSON.stringify(body), /studentId|realName|张乙|2026002/);
+    }
+    assert.equal(directoryReads, beforeReads);
 });
 
 it('leaves root unranked across growth boards, RP standings and the personal row', async () => {

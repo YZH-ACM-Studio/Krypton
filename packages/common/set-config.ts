@@ -543,7 +543,7 @@ export function presetSettings(purpose: SetPurpose): SetSettings {
         codePolicy: 'highest',
         earlyHandIn: false,
         feedback: {
-            objective: immediateFull(),
+            objective: parsed === 'homework' ? { when: 'after_deadline', reveal: 'full' } : immediateFull(),
             code: codeImmediateFull(),
             programFillChannel: 'code',
             gradesReleased: false,

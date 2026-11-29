@@ -9,7 +9,7 @@ import type { ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { DataTable } from '@/components/ui/data-table';
-import type { Column } from '@/components/ui/data-table';
+import type { Column, SortState } from '@/components/ui/data-table';
 import { Progress } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
 import { SearchInput } from '@/components/ui/input';
@@ -183,6 +183,18 @@ function practicePassPercent(count: number, people: number): number {
   return Math.round((count * 100) / people);
 }
 
+function practiceCompletedCount(membersByUid: Map<number, PracticeRosterMember>, key: string): number {
+  const member = membersByUid.get(practiceRowUid(key));
+  if (!member) throw new TypeError(`练习成绩缺少成员 ${key}`);
+  return member.done;
+}
+
+function practiceSortDelta(left: GradeRow, right: GradeRow, key: string, membersByUid: Map<number, PracticeRosterMember>): number {
+  if (key === 'done') return practiceCompletedCount(membersByUid, left.key) - practiceCompletedCount(membersByUid, right.key);
+  if (key === 'studentId') return left.studentId.localeCompare(right.studentId, 'zh-CN', { numeric: true });
+  throw new TypeError(`练习成绩不能按 ${key} 排序`);
+}
+
 function PracticePassPanel({
   members,
   problems,
@@ -228,9 +240,11 @@ function GradesTable({
   const rapid = useRapidPassReview(reviewUrl);
   const [groupId, setGroupId] = useState('all');
   const [query, setQuery] = useState('');
+  const [practiceSort, setPracticeSort] = useState<SortState | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const exportingRef = useRef(false);
+  const practiceSortable = payload.container.type === 'practice';
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return grades.rows.filter((row) => {
@@ -240,6 +254,21 @@ function GradesTable({
       return haystack.includes(needle);
     });
   }, [grades.rows, groupId, query]);
+  const shown = useMemo(() => {
+    if (!practiceSortable || grades.practice === null || practiceSort === null) return filtered;
+    if (practiceSort.key !== 'done' && practiceSort.key !== 'studentId') return filtered;
+    const membersByUid = grades.practice.membersByUid;
+    const dir = practiceSort.dir;
+    const key = practiceSort.key;
+    return filtered
+      .map((row, index) => ({ row, index }))
+      .sort((left, right) => {
+        const delta = practiceSortDelta(left.row, right.row, key, membersByUid);
+        if (delta !== 0) return dir === 'asc' ? delta : -delta;
+        return left.index - right.index;
+      })
+      .map(({ row }) => row);
+  }, [filtered, grades.practice, practiceSort, practiceSortable]);
   const practice = grades.practice;
   const practiceMembers = useMemo(() => {
     if (practice === null) return null;
@@ -251,8 +280,9 @@ function GradesTable({
   }, [filtered, practice]);
   const columns: Column<GradeRow>[] = grades.columns.map((column) => ({
     key: column.key,
-    header: renderHeader(column, filtered),
+    header: renderHeader(column, shown),
     align: column.align,
+    sortable: practiceSortable && (column.key === 'done' || column.key === 'studentId'),
     cell: (row) => {
       const content = renderGradeCell(column, row, rapid.review?.signals.get(row.key));
       if (payload.container.type === 'practice' || !row.key.startsWith('user:')) return content;
@@ -274,7 +304,7 @@ function GradesTable({
     setExporting(true);
     setExportError(null);
     try {
-      const sheet = gradesSheet(payload.container.title, grades.columns, filtered);
+      const sheet = gradesSheet(payload.container.title, grades.columns, shown);
       const blob = await buildXlsx([sheet]);
       downloadBlob(`${payload.container.title}-成绩.xlsx`, blob);
     } catch (error: unknown) {
@@ -304,7 +334,7 @@ function GradesTable({
             <Button
               type="button"
               variant="secondary"
-              onClick={() => downloadCsv(`${payload.container.title}-成绩.csv`, gradesCsv(grades.columns, filtered))}
+              onClick={() => downloadCsv(`${payload.container.title}-成绩.csv`, gradesCsv(grades.columns, shown))}
             >
               <Download />
               导出 CSV
@@ -346,8 +376,10 @@ function GradesTable({
       <Panel flush footer={<p className="text-sm text-fg-subtle">{filtered.length} 人</p>}>
         <DataTable
           columns={columns}
-          rows={filtered}
+          rows={shown}
           rowKey={(row) => row.key}
+          sort={practiceSort ?? undefined}
+          onSort={practiceSortable ? setPracticeSort : undefined}
           mobile="scroll"
           stickyHeader
           empty={<EmptyState compact title="没有符合条件的成绩" />}

@@ -214,10 +214,12 @@ function readProfileStatistics(value: unknown) {
   if (!isRecord(value)) throw new TypeError('user_profile_statistics_invalid');
   const { nSubmit, nAccept, rp, rank } = value;
   const isCount = (count: unknown): count is number => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0;
-  if (!isCount(nSubmit) || !isCount(nAccept) || nAccept > nSubmit || !isCount(rank) || typeof rp !== 'number' || !Number.isFinite(rp)) {
+  // Ranking clears excluded accounts to null, and the page payload omits that null. Both mean unranked.
+  const unranked = !Object.hasOwn(value, 'rank') || rank === null;
+  if (!isCount(nSubmit) || !isCount(nAccept) || nAccept > nSubmit || (!unranked && !isCount(rank)) || typeof rp !== 'number' || !Number.isFinite(rp)) {
     throw new TypeError('user_profile_statistics_invalid');
   }
-  return { nSubmit, nAccept, rp, rank };
+  return { nSubmit, nAccept, rp, rank: unranked ? null : rank };
 }
 
 function readUnknownField(value: unknown, key: string): unknown {

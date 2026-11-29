@@ -892,15 +892,15 @@ export function buildPracticeGrades(input: {
       const completed = new Set(draft.completed);
       const stage = stages.find(({ pids }) => pids.some((pid) => !completed.has(pid))) ?? stages.at(-1);
       return finishRow(draft, [
-        ...identityEntries(draft),
+        ...identityEntries(draft).filter((entry) => entry.key !== 'group'),
         { key: 'stage', text: stage?.title ?? DASH, tone: null },
         { key: 'done', text: `${draft.done} / ${draft.total}`, tone: null },
         { key: 'progress', text: progressText(draft.done, draft.total), tone: null },
       ]);
     });
-  return {
+    return {
     columns: [
-      ...IDENTITY,
+      ...IDENTITY.filter((column) => column.key !== 'group'),
       { key: 'stage', header: '当前阶段', align: 'left' },
       { key: 'done', header: '完成', align: 'left' },
       { key: 'progress', header: '进度', align: 'center' },

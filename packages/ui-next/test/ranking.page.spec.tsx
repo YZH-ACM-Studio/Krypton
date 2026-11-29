@@ -133,6 +133,26 @@ describe('period and growth rankings', () => {
     mine: { uid: 2, rank: 21, activeDays: 1, solves: 1 },
   };
 
+  it.each(['solves', 'newcomers', 'consistency'])('shows the RP student column on the administrator %s board', (board) => {
+    renderRanking({
+      activity: { ...activity, board, rows: [...activity.rows, { uid: 8, uname: '未绑定用户', rank: 2, activeDays: 1, solves: 1 }] },
+      canFilterRanking: true,
+      studentDict: { 7: { studentId: '2026051024', realName: '林同学' } },
+    });
+    expect(screen.getByRole('columnheader', { name: '学号 / 姓名' })).toBeTruthy();
+    const bound = within(screen.getByRole('row', { name: /小林/ }));
+    expect(bound.getByText('2026051024')).toBeTruthy();
+    expect(bound.getByText('林同学')).toBeTruthy();
+    expect(within(screen.getByRole('row', { name: /未绑定用户/ })).getByText('—')).toBeTruthy();
+  });
+
+  it('keeps the identity column private even if an ordinary view receives a dictionary', () => {
+    renderRanking({ activity, studentDict: { 7: { studentId: '2026051024', realName: '林同学' } } });
+    expect(screen.queryByRole('columnheader', { name: '学号 / 姓名' })).toBeNull();
+    expect(screen.queryByText('2026051024')).toBeNull();
+    expect(screen.queryByText('林同学')).toBeNull();
+  });
+
   it('shows personal rank outside the page, Beijing update time, and the four board links', () => {
     renderRanking({ activity });
     const tabs = screen.getByRole('tablist', { name: '榜单类型' });

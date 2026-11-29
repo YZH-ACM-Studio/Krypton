@@ -11,13 +11,21 @@ import { PERM, PRIV } from '../model/builtin';
 import domain from '../model/domain';
 import user from '../model/user';
 import { Handler, query, Types } from '../service/server';
-import { studentDirectory } from '../service/student-directory';
+import { studentDirectory, type StudentDirectoryStudent } from '../service/student-directory';
 
 const logger = new Logger('ranking');
+
+function rankingStudentDict(uids: number[], students: Record<string, StudentDirectoryStudent>) {
+    return Object.fromEntries(uids.flatMap((uid) => {
+        const student = students[uid];
+        return student ? [[uid, { studentId: student.studentId, realName: student.realName }]] : [];
+    }));
+}
 
 export class DomainRankHandler extends Handler {
     @query('page', Types.PositiveInt, true)
     async get(domainId: string, page = 1) {
+        this.response.addHeader('Cache-Control', 'private, no-store');
         const canFilterRanking = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         const rpDefinitions = Object.fromEntries(
             Object.entries(global.Hydro.model.rp || {}).map(([key, def]) => [key, { hidden: !!def.hidden }]),
@@ -37,7 +45,7 @@ export class DomainRankHandler extends Handler {
         if (board !== 'rp') {
             if (board !== 'solves' && board !== 'newcomers' && board !== 'consistency') throw new ValidationError('board');
             if (legacyQuery) throw new ValidationError('board');
-            return await this.activity(domainId, page, board);
+            return await this.activity(domainId, page, board, canFilterRanking);
         }
         if (this.args.period !== undefined || this.args.date !== undefined) throw new ValidationError('period');
         // Load only the fields used by sorting/filtering across the full ranking.
@@ -113,10 +121,7 @@ export class DomainRankHandler extends Handler {
               }
             : null;
         const visibleUids = [...selected.rows.map((row) => row.uid), ...(self ? [self._id] : [])];
-        const studentDict = canFilterRanking ? Object.fromEntries(visibleUids.flatMap((uid) => {
-            const student = students[uid];
-            return student ? [[uid, { studentId: student.studentId, realName: student.realName }]] : [];
-        })) : {};
+        const studentDict = canFilterRanking ? rankingStudentDict(visibleUids, students) : {};
         this.response.template = 'ranking.html';
         this.response.body = {
             udocs,
@@ -139,7 +144,7 @@ export class DomainRankHandler extends Handler {
         };
     }
 
-    private async activity(domainId: string, page: number, board: ActivityBoard) {
+    private async activity(domainId: string, page: number, board: ActivityBoard, canFilterRanking: boolean) {
         const period = this.args.period ?? 'week';
         if (period !== 'day' && period !== 'week' && period !== 'month') throw new ValidationError('period');
         if (board === 'consistency' && period === 'day') throw new ValidationError('period');
@@ -161,7 +166,11 @@ export class DomainRankHandler extends Handler {
         const pages = Math.ceil(rows.length / pageSize);
         if (page > Math.max(1, pages)) throw new ValidationError('page');
         const selected = rows.slice((page - 1) * pageSize, page * pageSize);
-        const profiles = await user.getMulti({ _id: { $in: selected.map((row) => row.uid) } }, ['_id', 'uname', 'avatar']).toArray();
+        const uids = selected.map((row) => row.uid);
+        const [profiles, students] = await Promise.all([
+            user.getMulti({ _id: { $in: uids } }, ['_id', 'uname', 'avatar']).toArray(),
+            canFilterRanking && uids.length ? studentDirectory().findStudentsByUserIds(domainId, uids) : {},
+        ]);
         const names = new Map(profiles.map((profile) => [profile._id, profile]));
         const activity: ActivityRankingPage = {
             board, period, date, window, today, updatedAt: updatedAt.toISOString(),
@@ -174,9 +183,11 @@ export class DomainRankHandler extends Handler {
                 return { ...row, uname: profile.uname, ...(profile.avatar ? { avatarUrl: avatar(profile.avatar, 64) } : {}) };
             }),
         };
-        this.response.addHeader('Cache-Control', 'private, no-store');
         this.response.template = 'ranking.html';
-        this.response.body = { activity };
+        this.response.body = {
+            activity,
+            ...(canFilterRanking ? { canFilterRanking, studentDict: rankingStudentDict(uids, students) } : {}),
+        };
     }
 }
 

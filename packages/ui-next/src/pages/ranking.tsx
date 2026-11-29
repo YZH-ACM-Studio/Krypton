@@ -15,7 +15,7 @@ import { Panel } from '@/components/ui/panel';
 import { MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { formatPlainTextSummary, makeInitials, replaceRouteTokens } from '@/lib/format';
-import { ActivityRanking, RankCell, RankingTabs } from './ranking-activity';
+import { ActivityRanking, RankCell, rankingStudentColumn, type RankingStudentDict, RankingTabs } from './ranking-activity';
 import { rankingShowsExternalRatingColumns } from './ranking-external-rating';
 
 type ExternalRatingSiteId = 'codeforces' | 'nowcoder';
@@ -54,7 +54,7 @@ interface RankingPageData {
   ranked?: number[];
   rpDefinitions?: Record<string, { hidden?: boolean }>;
   self?: RankingUser | null;
-  studentDict?: Record<string, { studentId: string; realName: string }>;
+  studentDict?: RankingStudentDict;
   /** Optional uid → public rating map. Handler name is externalRatingByUid. */
   externalRatingByUid?: unknown;
   externalRating?: unknown;
@@ -66,7 +66,6 @@ interface RankingTableRow {
   user: RankingUser;
   rank: number | string;
   current: boolean;
-  studentInfo?: { studentId: string; realName: string } | null;
   cfRating?: number;
   nowcoderRating?: number;
 }
@@ -182,10 +181,11 @@ function userRankFallback(page: number, index: number, pageSize: number) {
 
 export function RankingPage() {
   const data = useBootstrap().page.data as RankingPageData;
-  return data.activity ? <ActivityRanking activity={data.activity} /> : <RpRanking data={data} />;
+  const students = data.canFilterRanking === true ? data.studentDict ?? {} : undefined;
+  return data.activity ? <ActivityRanking activity={data.activity} students={students} /> : <RpRanking data={data} students={students} />;
 }
 
-function RpRanking({ data }: { data: RankingPageData }) {
+function RpRanking({ data, students }: { data: RankingPageData; students?: RankingStudentDict }) {
   const bs = useBootstrap();
   const page = Number(data.page) || 1;
   const upcount = Number(data.upcount || data.rpcount) || 1;
@@ -198,9 +198,7 @@ function RpRanking({ data }: { data: RankingPageData }) {
     .filter(([, def]) => !def.hidden)
     .map(([key]) => key);
   const self = data.self || null;
-  const studentDict = data.studentDict || {};
   const canFilterRanking = data.canFilterRanking === true;
-  const hasStudentColumn = canFilterRanking;
   const filters = canFilterRanking ? data.filters || {} : {};
   const schools = canFilterRanking ? data.schools || [] : [];
   const groups = canFilterRanking ? data.groups || [] : [];
@@ -221,7 +219,6 @@ function RpRanking({ data }: { data: RankingPageData }) {
     user,
     rank,
     current: current || user._id === bs.user.id,
-    studentInfo: hasStudentColumn ? (studentDict[String(user._id)] ?? null) : undefined,
     cfRating: readUserPublicRating(user, 'codeforces', publicRatingDicts).rating,
     nowcoderRating: readUserPublicRating(user, 'nowcoder', publicRatingDicts).rating,
   });
@@ -253,23 +250,7 @@ function RpRanking({ data }: { data: RankingPageData }) {
         </a>
       ),
     },
-    ...(hasStudentColumn
-      ? [{
-          key: 'student',
-          header: '学号 / 姓名',
-          width: '8rem',
-          cell: (row: RankingTableRow) => (
-            row.studentInfo ? (
-              <>
-                <div className="font-mono text-xs">{row.studentInfo.studentId}</div>
-                <div className="text-xs text-fg-subtle">{row.studentInfo.realName}</div>
-              </>
-            ) : (
-              <span className="text-fg-subtle">—</span>
-            )
-          ),
-        } satisfies Column<RankingTableRow>]
-      : []),
+    ...(students ? [rankingStudentColumn<RankingTableRow>(students, (row) => row.user._id)] : []),
     {
       key: 'rp',
       header: 'RP',

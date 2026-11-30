@@ -21,9 +21,7 @@ const BEGIN_TIME = '08:00';
 const DEADLINE_DATE = '2026-10-20';
 const DEADLINE_TIME = '23:59';
 const PIDS = [11, 12] as const;
-const LATE_DESCRIPTION = '截止后仍可提交，按超时时长打折计分。';
 const LATE_LOCKS_PERSONAL = '已经允许迟交，不能再设个人限时。关掉「允许迟交」后可以设。';
-const PERSONAL_LOCKS_LATE = '已经设了个人限时，不能再允许迟交。清空个人限时后可以打开。';
 const PERSONAL_HINT = '设了以后，学生先点「开始作答」才计时，到时自动截止；同时不能再允许迟交。';
 const PENALTY_HINT = '超过截止时间多久，得分乘以多少';
 const PENALTY_LINE = /^\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*$/;
@@ -173,6 +171,8 @@ function homeworkSnapshot(fixture: HomeworkFixture): Record<string, unknown> {
   return {
     page_name: 'homework_edit',
     extensionDays: fixture.extensionDays,
+    deadlineRevision: 4,
+    deadlinePractice: false,
     penaltyRules: fixture.penaltyRules ?? {},
     dateBeginText: stamp.beginDate,
     timeBeginText: stamp.beginTime,
@@ -347,7 +347,7 @@ function labelByText(text: string): HTMLLabelElement {
 }
 
 function lateSwitch(): HTMLInputElement {
-  const control = screen.getByRole('switch', { name: '允许迟交' });
+  const control = screen.getByRole('switch', { name: '开启截止后作答' });
   if (!(control instanceof HTMLInputElement)) throw new TypeError('允许迟交');
   return control;
 }
@@ -530,7 +530,7 @@ describe('settings homework tab', () => {
     for (const key of ['penaltySinceDate', 'penaltySinceTime', 'extensionDays', 'penaltyRules', 'contestDuration', 'homeworkShowObjectiveVerdict']) expect(body.has(key)).toBe(false);
   });
 
-  it('disables personal time while late submission is open, then disables late submission after 90 minutes', async () => {
+  it('keeps late grading exclusive with a personal timer while allowing post-deadline practice', async () => {
     const { user } = await renderHomework({
       extensionDays: 2,
       penaltyRules: { 1: 0.9, 3: 0.8, 12: 0.75, 9999: 0.5 },
@@ -549,7 +549,6 @@ describe('settings homework tab', () => {
 
     expect(lateSwitch()).toBeChecked();
     expect(lateSwitch()).toBeEnabled();
-    expect(screen.getByText(LATE_DESCRIPTION)).toBeInTheDocument();
     expect(personalInput()).toBeDisabled();
     expect(screen.getByText(LATE_LOCKS_PERSONAL)).toBeInTheDocument();
     expect(screen.queryByText(PERSONAL_HINT)).not.toBeInTheDocument();
@@ -560,17 +559,24 @@ describe('settings homework tab', () => {
     expect(lateSwitch()).toBeEnabled();
     expect(screen.queryByText(LATE_LOCKS_PERSONAL)).not.toBeInTheDocument();
     expect(screen.getByText(PERSONAL_HINT)).toBeInTheDocument();
-    expect(screen.getByText(LATE_DESCRIPTION)).toBeInTheDocument();
     expect(personalInput()).toBeEnabled();
 
     setInputValue(personalInput(), '90');
 
     expect(personalInput()).toHaveValue(90);
-    expect(personalInput()).toBeEnabled();
-    expect(lateSwitch()).toBeDisabled();
-    expect(lateSwitch()).not.toBeChecked();
-    expect(screen.getByText(PERSONAL_LOCKS_LATE)).toBeInTheDocument();
-    expect(screen.queryByText(LATE_DESCRIPTION)).not.toBeInTheDocument();
+    await user.click(lateSwitch());
+    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '迟交（计入正式成绩）' })).toBeDisabled();
+  });
+
+  it('saves free practice for a missed fixed homework without enabling late grading', async () => {
+    const { calls, user } = await renderHomework({ extensionDays: 0, penaltyRules: {} });
+    await user.click(lateSwitch());
+    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+    const posted = await saveEdit(user, calls);
+    expect(posted.get('deadlinePractice')).toBe('true');
+    expect(posted.get('deadlineRevision')).toBe('4');
+    expect(posted.get('extensionDays')).toBe('0');
   });
 
   it('saves 90 personal minutes as contestDuration 1.5 and empty penalty rules', async () => {
@@ -587,8 +593,7 @@ describe('settings homework tab', () => {
     setInputValue(personalInput(), '90');
 
     expect(personalInput()).toHaveValue(90);
-    expect(lateSwitch()).toBeDisabled();
-    expect(screen.getByText(PERSONAL_LOCKS_LATE)).toBeInTheDocument();
+    expect(lateSwitch()).toBeEnabled();
     expect(screen.getByText('1 项修改未保存')).toBeInTheDocument();
 
     const params = await saveEdit(user, calls);
@@ -611,6 +616,8 @@ describe('settings homework tab', () => {
     }
 
     await user.click(lateSwitch());
+    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
 
     expect(lateSwitch()).toBeChecked();
     expect(personalInput()).toBeDisabled();
@@ -733,6 +740,7 @@ describe('settings homework tab', () => {
       expect(elapsedDays).toBeLessThan(2);
       const { calls, user, stamp } = await renderHomework({ extensionDays: 0, penaltyRules: {}, ...spring });
       await user.click(lateSwitch());
+      await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
       const late = lateDeadlineInputs();
       expect(late.date).toHaveValue('2026-03-09');
       expect(late.time).toHaveValue('23:59');

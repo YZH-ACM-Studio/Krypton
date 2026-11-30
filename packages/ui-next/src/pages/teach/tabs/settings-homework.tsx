@@ -31,7 +31,7 @@ import {
   useLegacySnapshot,
   useWorkbenchDirty,
 } from '../settings-kit';
-import { SetAdvancedSettings } from './set-advanced-settings';
+import { DeadlineModeField, SetAdvancedSettings } from './set-advanced-settings';
 
 const LOADING = '正在读取设置。';
 const LOAD_FAILED = '题目集设置没有加载出来。';
@@ -40,9 +40,7 @@ const SAVE_FAILED = '保存失败。';
 const SAVED = '已保存';
 const CONTENT_HINT = '学生在详情页看到，支持 Markdown';
 const TIME_DESCRIPTION = '开放时间 + 可选的个人限时。';
-const LATE_DESCRIPTION = '截止后仍可提交，按超时时长打折计分。';
 const LATE_LOCKS_PERSONAL = '已经允许迟交，不能再设个人限时。关掉「允许迟交」后可以设。';
-const PERSONAL_LOCKS_LATE = '已经设了个人限时，不能再允许迟交。清空个人限时后可以打开。';
 const PENALTY_HINT = '超过截止时间多久，得分乘以多少';
 const HOURS_ERROR = '扣分小时必须是大于等于 0 的数字。';
 const COEFFICIENT_ERROR = '得分系数必须是大于 0 且不超过 1 的数字。';
@@ -77,6 +75,7 @@ interface SettingsDraft {
   deadlineTime: string;
   personalMinutes: string;
   lateOn: boolean;
+  practice: boolean;
   lateDate: string;
   lateTime: string;
   penaltyRules: PenaltyTier[];
@@ -97,6 +96,7 @@ interface ComparableSettings {
   };
   late: {
     on: boolean;
+    practice: boolean;
     date: string;
     time: string;
     rules: Array<{ hours: string; coefficient: string }>;
@@ -222,6 +222,7 @@ function draftFrom(state: HomeworkFormState, configured = false): SettingsDraft 
     deadlineTime: configured ? late?.time ?? state.deadlineTime : state.deadlineTime,
     personalMinutes: configured || state.personalMinutes === null ? '' : String(state.personalMinutes),
     lateOn: !configured && state.extensionDays > 0,
+    practice: !configured && state.deadlinePractice === true,
     lateDate: late?.date ?? state.deadlineDate,
     lateTime: late?.time ?? state.deadlineTime,
     penaltyRules: tiersFromRules(state.penaltyRules),
@@ -310,6 +311,7 @@ function applyDraft(state: HomeworkFormState, draft: SettingsDraft): HomeworkFor
     deadlineDate: draft.deadlineDate,
     deadlineTime: draft.deadlineTime,
     extensionDays: draft.lateOn ? posted ?? 0 : 0,
+    deadlinePractice: draft.practice,
     penaltyRules: draft.lateOn
       ? draft.penaltyRules.map((row) => ({
         hours: Number(row.hours.trim()),
@@ -336,6 +338,7 @@ function comparable(draft: SettingsDraft): ComparableSettings {
     },
     late: {
       on: draft.lateOn,
+      practice: draft.practice,
       date: draft.lateDate,
       time: draft.lateTime,
       rules: draft.penaltyRules.map((row) => ({ hours: row.hours, coefficient: row.coefficient })),
@@ -365,7 +368,6 @@ export function SettingsHomeworkTab({
   const titleId = 'homework-settings-title';
   const verdictId = 'homework-settings-verdict';
   const listId = 'homework-settings-list';
-  const lateId = 'homework-settings-late';
   const lateDateId = 'homework-settings-late-date';
   const lateTimeId = 'homework-settings-late-time';
   const homework = snapshot?.kind === 'homework' ? snapshot.value : null;
@@ -443,7 +445,7 @@ export function SettingsHomeworkTab({
     try {
       await save((latest) => {
         if (latest.kind !== 'homework') throw new Error(WRONG_KIND);
-        const body = homeworkFormBody(applyDraft(latest.value.state, current));
+        const body = homeworkFormBody(applyDraft({ ...latest.value.state, deadlineRevision: homework?.state.deadlineRevision }, current));
         if (configured) {
           for (const key of ['penaltySinceDate', 'penaltySinceTime', 'extensionDays', 'penaltyRules', 'contestDuration', 'homeworkShowObjectiveVerdict']) body.delete(key);
           body.set('endAtDate', current.deadlineDate);
@@ -551,15 +553,9 @@ export function SettingsHomeworkTab({
                   }))}
                 />
                 {!configured ? <div className="divide-y divide-line-subtle border-t border-line-subtle">
-                  <SwitchRow
-                    id={lateId}
-                    label="允许迟交"
-                    description={LATE_DESCRIPTION}
-                    checked={draft.lateOn}
-                    disabled={personalLocksLate}
-                    disabledReason={PERSONAL_LOCKS_LATE}
-                    onCheckedChange={(on) => commit((current) => withLate(current, on))}
-                  />
+                  <DeadlineModeField mode={draft.lateOn ? 'late' : draft.practice ? 'practice' : 'off'}
+                    allowLate={!personalLocksLate}
+                    onChange={(mode) => commit((current) => ({ ...withLate(current, mode === 'late'), practice: mode === 'practice' }))} />
                   <div className="py-3">
                     <FormField label="迟交截止" htmlFor={lateDateId} inline>
                       <div className="flex min-w-0 flex-wrap items-center gap-2">

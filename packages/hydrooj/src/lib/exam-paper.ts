@@ -72,6 +72,7 @@ export function examJournalFloorFilter(tsdoc: { examJournalAfter?: unknown } | n
 }
 
 export interface ExamJournalEntry {
+    setAcceptedAt?: Date;
     rid: ObjectId;
     pid: number;
     status: number;
@@ -82,6 +83,7 @@ export interface ExamJournalEntry {
 }
 
 export interface ExamJournalRecordFact {
+    setAcceptedAt?: Date;
     _id: ObjectId;
     uid: number;
     pid: unknown;
@@ -114,6 +116,7 @@ export function examJournalEntryFromRecord(rdoc: ExamJournalRecordFact, manual?:
     }
     return {
         rid: rdoc._id,
+        ...(rdoc.setAcceptedAt ? { setAcceptedAt: rdoc.setAcceptedAt } : {}),
         pid: rdoc.pid,
         status: rdoc.status,
         score: typeof rdoc.score === 'number' && Number.isFinite(rdoc.score) ? rdoc.score : 0,

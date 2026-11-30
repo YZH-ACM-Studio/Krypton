@@ -72,6 +72,8 @@ export interface ContestFormState {
 }
 
 export interface HomeworkFormState {
+  deadlineRevision?: number;
+  deadlinePractice?: boolean;
   setCodePolicy?: SetCodePolicy;
   title: string;
   content: string;
@@ -868,6 +870,8 @@ export function parseHomeworkSnapshot(raw: unknown): HomeworkSnapshot {
       deadlineDate: padDateText(requireString(record.datePenaltyText, 'penaltySinceDate'), 'penaltySinceDate'),
       deadlineTime: padTimeText(requireString(record.timePenaltyText, 'penaltySinceTime'), 'penaltySinceTime'),
       extensionDays,
+      ...(record.deadlineRevision === undefined ? {} : { deadlineRevision: requireNonNegativeInt(record.deadlineRevision, 'deadlineRevision'),
+        deadlinePractice: readBoolean(record, 'deadlinePractice', false) }),
       penaltyRules: parsePenaltyRules(record.penaltyRules),
       personalMinutes: readPersonalMinutes(tdoc),
       pids: tdoc && hasOwn(tdoc, 'pids') ? readPositiveInts(tdoc.pids, 'pids') : readPositiveInts(record.pids ?? '', 'pids'),
@@ -994,6 +998,10 @@ export function homeworkFormBody(state: HomeworkFormState): URLSearchParams {
   body.set('penaltySinceDate', state.deadlineDate);
   body.set('penaltySinceTime', state.deadlineTime);
   body.set('extensionDays', formatDecimal(state.extensionDays, 'extensionDays'));
+  if (state.deadlineRevision !== undefined) {
+    body.set('deadlineRevision', String(state.deadlineRevision));
+    body.set('deadlinePractice', flag(state.deadlinePractice === true));
+  }
   body.set('penaltyRules', penaltyPayload(state));
   body.set('title', state.title);
   body.set('content', state.content);

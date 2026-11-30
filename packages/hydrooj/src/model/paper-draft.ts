@@ -49,6 +49,7 @@ export interface PaperDraft {
     /** SHA-256 of problem judging fields at draft-create. */
     problemFingerprint: string;
     updatedAt: Date;
+    contentAcceptedAt?: Date;
     createdAt: Date;
 }
 
@@ -78,7 +79,7 @@ export interface UpsertDraftPayload {
  * force-unlock is detectable). Caller is responsible for comparing the
  * stored fingerprint against the current one on load and reacting.
  */
-export async function upsertDraft(domainId: string, tid: ObjectId, pid: number, uid: number, payload: UpsertDraftPayload): Promise<PaperDraft> {
+export async function upsertDraft(domainId: string, tid: ObjectId, pid: number, uid: number, payload: UpsertDraftPayload, acceptedAt = new Date()): Promise<PaperDraft> {
     await ensureIndexes();
     const now = new Date();
     const setOnInsert: Partial<PaperDraft> = {
@@ -92,6 +93,7 @@ export async function upsertDraft(domainId: string, tid: ObjectId, pid: number, 
         createdAt: now,
     };
     const $set: Partial<PaperDraft> = { updatedAt: now };
+    if (payload.answers !== undefined || payload.code !== undefined) $set.contentAcceptedAt = acceptedAt;
     if (payload.answers !== undefined) $set.answers = payload.answers;
     if (payload.code !== undefined) $set.code = payload.code;
     if (payload.lang !== undefined) $set.lang = payload.lang;

@@ -1,4 +1,4 @@
-import { readStoredSetConfig } from '@hydrooj/common';
+import { formalSetEnd, readStoredSetConfig } from '@hydrooj/common';
 import { createHash } from 'node:crypto';
 /**
  * Paper-mode HTTP routes — answer-sheet save/lock/submit/finalize for
@@ -695,7 +695,8 @@ class PaperBaseHandler extends Handler {
     }
 
     isInWindow(): boolean {
-        return isExamPaperInWindow(this.tdoc, this.tsdoc, new Date());
+        const endAt = this.tdoc.legacyDeadline ? formalSetEnd(this.tdoc.legacyDeadline.late, this.tdoc.endAt) : this.tdoc.endAt;
+        return isExamPaperInWindow({ ...this.tdoc, endAt }, this.tsdoc, new Date());
     }
 }
 
@@ -1372,11 +1373,16 @@ class PaperDraftUpsertHandler extends PaperBaseHandler {
             lang = validated.lang;
         }
         const fp = problemFingerprint(config);
-        const draft = await PaperDraftModel.upsertDraft(domainId, this.tid, pid, this.user._id, {
-            answers: parsedAnswers,
-            code,
-            lang,
-            problemFingerprint: fp,
+        const draft = await withContestTeamBoundary(domainId, this.tid, async () => {
+            const current = await contest.get(domainId, this.tid);
+            const endAt = current.legacyDeadline ? formalSetEnd(current.legacyDeadline.late, current.endAt) : current.endAt;
+            const acceptedAt = new Date();
+            if (!isExamPaperInWindow({ ...current, endAt }, this.tsdoc, acceptedAt) || (current.legacyDeadline && acceptedAt >= endAt)) {
+                throw new ValidationError('contest', null, localizedErrorText`Contest not in active window`);
+            }
+            return PaperDraftModel.upsertDraft(domainId, this.tid, pid, this.user._id, {
+                answers: parsedAnswers, code, lang, problemFingerprint: fp,
+            }, acceptedAt);
         });
         this.response.body = { draft, fingerprintChanged: draft.problemFingerprint !== fp };
     }
@@ -1589,9 +1595,8 @@ export async function finalizePaperForUser(
     );
     const rids: ObjectId[] = [];
     const manualRids = new Set<string>();
-    const recordMeta = options.meta ? { meta: options.meta } : {};
-
     for (const draft of drafts) {
+        const recordMeta = { ...(options.meta ? { meta: options.meta } : {}), legacyDraftAcceptedAt: draft.contentAcceptedAt ?? draft.updatedAt };
         const pdoc = pdict[draft.pid];
         if (!pdoc) continue;
         const config = parsedProblemConfig(pdoc);

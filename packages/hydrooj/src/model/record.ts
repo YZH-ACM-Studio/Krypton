@@ -269,6 +269,8 @@ export default class RecordModel {
             virtualAttemptId?: ObjectId;
             sourceContestId?: ObjectId;
             setAutoSave?: { id: string; hash: string };
+            /** Content timestamp from an already persisted legacy exam answer during hand-in. */
+            legacyDraftAcceptedAt?: Date;
         } = { type: 'judge' },
     ) {
         const data: RecordDoc = {
@@ -395,13 +397,13 @@ export default class RecordModel {
             if (isContest && args.contest && !args.virtualAttemptId && !args.practiceContext && args.type !== 'verify') {
                 const { bindCodeSubmitToRound, participantKey } = require('./set-round') as typeof import('./set-round');
                 res = await withSetParticipantBoundary(domainId, args.contest, participantKey(uid, data.contestTeamId), async () => {
-                    const binding = await bindCodeSubmitToRound(domainId, args.contest, uid, pid, data.contestTeamId);
-                    if (binding) {
+                    const binding = await bindCodeSubmitToRound(domainId, args.contest, uid, pid, data.contestTeamId, new Date(), args.legacyDraftAcceptedAt);
+                    if (binding) data.setAcceptedAt = binding.acceptedAt;
+                    if (binding?.roundId) {
                         if (!setProblemFact({ ...currentProblem, config: currentConfig }).judged) {
                             throw new ValidationError('type', null, localizedErrorText`非编程题请使用题目集的保存按钮提交答案。`);
                         }
                         data.setRoundId = binding.roundId;
-                        data.setAcceptedAt = binding.acceptedAt;
                     }
                     return RecordModel.coll.insertOne(data);
                 });

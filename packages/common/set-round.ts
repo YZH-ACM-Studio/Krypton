@@ -1,6 +1,6 @@
 import { drawExamPaperPids, type ExamPaperQuotas } from './exam-paper';
 import { STATUS } from './status';
-import type { SetSettings } from './set-config';
+import { formalSetEnd, type SetSettings } from './set-config';
 import type { ProblemKind } from './problem-kind';
 import { paperAward, paperPointEntry, roundPaperPoints, type SetPaperPoints } from './set-points';
 
@@ -90,23 +90,25 @@ export function personalLimitMs(settings: SetSettings): number | null {
 }
 
 export function roundPersonalEnd(settings: SetSettings, finalEnd: Date, startedAt: Date): Date {
+    const end = formalSetEnd(settings.late, finalEnd);
     const limit = personalLimitMs(settings);
-    if (limit === null) return new Date(finalEnd.getTime());
-    return new Date(Math.min(startedAt.getTime() + limit, finalEnd.getTime()));
+    if (limit === null) return new Date(end.getTime());
+    return new Date(Math.min(startedAt.getTime() + limit, end.getTime()));
 }
 
 export function lateCoefficient(settings: Pick<SetSettings, 'late'>, acceptedAt: Date): number {
-    if (!settings.late.enabled) return 1;
-    const elapsed = acceptedAt.getTime() - settings.late.onTimeAt.getTime();
+    const late = settings.late.history?.find((period) => acceptedAt < period.until)?.terms ?? settings.late;
+    if (!late.enabled) return 1;
+    const elapsed = acceptedAt.getTime() - late.onTimeAt.getTime();
     if (elapsed < 0) return 1;
     const hours = elapsed / HOUR_MS;
-    const keys = Object.keys(settings.late.rules)
+    const keys = Object.keys(late.rules)
         .map((key) => Number(key))
         .filter((key) => Number.isFinite(key))
         .sort((left, right) => left - right);
     let coefficient = 1;
     for (const key of keys) {
-        if (key <= hours) coefficient = settings.late.rules[String(key)] ?? coefficient;
+        if (key <= hours) coefficient = late.rules[String(key)] ?? coefficient;
         else break;
     }
     return coefficient;
@@ -137,6 +139,7 @@ export function planRoundEntry(
     liveDate(clock.beginAt, 'set_round_not_open');
     liveDate(clock.endAt, 'set_round_not_open');
     liveDate(clock.now, 'set_round_not_open');
+    clock = { ...clock, endAt: formalSetEnd(settings.late, clock.endAt) };
     if (clock.now.getTime() < clock.beginAt.getTime()) return { action: 'deny', code: 'set_round_not_open' };
     if (clock.now.getTime() >= clock.endAt.getTime()) return { action: 'deny', code: 'set_round_closed' };
     const open = rounds.find((round) => round.state === 'open');

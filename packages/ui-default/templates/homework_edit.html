@@ -5,6 +5,10 @@
     <div class="section">
       <div class="section__body">
         <form method="post">
+          {% if deadlineRevision %}
+            <input type="hidden" name="deadlineRevision" value="{{ deadlineRevision }}">
+            <input type="hidden" name="deadlinePractice" value="{{ 'true' if deadlinePractice else 'false' }}">
+          {% endif %}
           {% if fromCourse %}
             <input type="hidden" name="fromCourse" value="{{ fromCourse }}">
             <input type="hidden" name="chapter" value="{{ chapter }}">

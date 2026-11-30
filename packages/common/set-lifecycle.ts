@@ -1,5 +1,6 @@
 import {
     createDraftConfig,
+    currentDeadlineTerms,
     parseSetConfig,
     parseSetSettings,
     readStoredSetConfig,
@@ -71,7 +72,7 @@ export function copyConfigAsDraft(source: SetConfig): SetConfig {
         purpose: parsed.purpose,
         publication: 'draft',
         revision: 1,
-        settings: parseSetSettings(parsed.settings),
+        settings: parseSetSettings({ ...parsed.settings, late: currentDeadlineTerms(parsed.settings.late) }),
     };
 }
 

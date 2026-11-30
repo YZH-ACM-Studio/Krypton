@@ -450,6 +450,7 @@ export interface Tdoc extends Document {
      * that was never given a setConfig.
      */
     setConfig?: import('@hydrooj/common').SetConfig;
+    legacyDeadline?: { revision: number; late: import('@hydrooj/common').SetLatePolicy };
     setPoints?: import('@hydrooj/common').SetPaperPoints;
     setTargetScore?: number | null;
     /** True only after the teacher confirms who the set is for. Missing is unconfirmed. */

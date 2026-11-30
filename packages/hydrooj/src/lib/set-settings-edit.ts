@@ -1,13 +1,50 @@
-import { parseSetConfig, parseSetSettings } from '@hydrooj/common';
+import {
+    changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, legacyHomeworkLate, parseSetConfig, parseSetSettings, readDeadlineTerms, readLate,
+    type SetDeadlineTerms, type SetLatePolicy,
+} from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { allowsPostContestPractice, allowsPostContestSubmit, allowsPostContestView } from './contest-correction';
 import { contestAllowsVirtual } from './virtual-contest';
 
-export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, roundCount: number, expectedRevision?: number) {
+export function legacyDeadlineSettings(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'endAt'>) {
+    if (doc.rule !== 'homework' && doc.rule !== 'exam') throw new TypeError('set_config_late_invalid');
+    if (!doc.legacyDeadline) return { revision: 1, late: doc.rule === 'homework' ? legacyHomeworkLate({ ...doc }) : { enabled: false } as const };
+    const { revision, late } = doc.legacyDeadline;
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new TypeError('set_config_revision_invalid');
+    return { revision, late: readLate(late) };
+}
+
+export function deadlineAfterSwitch(previous: SetLatePolicy, next: SetDeadlineTerms, endAt: Date, now: Date) {
+    if (previous.enabled && !next.enabled) {
+        return new Date(Math.min(endAt.getTime(), Math.max(previous.onTimeAt.getTime(), now.getTime())));
+    }
+    return endAt;
+}
+
+export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'beginAt' | 'endAt' | 'entryMode'>, posted: unknown, expectedRevision: number, now: Date, requestedEnd = doc.endAt) {
+    const current = legacyDeadlineSettings(doc);
+    if (current.revision !== expectedRevision) throw new TypeError('set_config_revision_conflict');
+    const next = readDeadlineTerms(posted);
+    if (next.enabled && (next.onTimeAt < doc.beginAt || next.onTimeAt >= requestedEnd)) throw new TypeError('set_config_late_outside_window');
+    const endAt = current.late.enabled && !next.enabled
+        ? doc.entryMode === 'client_required' ? doc.endAt : deadlineAfterSwitch(current.late, next, doc.endAt, now) : requestedEnd;
+    const late = changeDeadlinePolicy(current.late, next, current.revision, doc, now);
+    return { legacyDeadline: { revision: current.revision + 1, late }, endAt,
+        ...(doc.rule === 'homework' ? { penaltySince: next.enabled ? next.onTimeAt : endAt, penaltyRules: next.enabled ? next.rules : {} } : {}) };
+}
+
+export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, roundCount: number, expectedRevision?: number,
+    schedule: { beginAt?: Date; endAt?: Date } = {}, now = new Date()) {
     const currentConfig = parseSetConfig(current);
     if (expectedRevision !== undefined && expectedRevision !== currentConfig.revision) throw new TypeError('set_config_revision_conflict');
     const parsed = parseSetSettings(nextSettings);
+    if (currentConfig.purpose !== 'homework' && currentConfig.purpose !== 'exam' && deadlineMode(parsed.late) === 'practice') {
+        throw new TypeError('set_config_late_invalid');
+    }
+    const next = currentDeadlineTerms(parsed.late);
+    parsed.late = currentConfig.purpose === 'contest' ? next : changeDeadlinePolicy(currentConfig.settings.late, next, currentConfig.revision,
+        currentConfig.publication === 'published' ? schedule : {}, now);
     if (
         roundCount > 0
         && (

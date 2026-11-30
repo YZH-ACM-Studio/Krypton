@@ -42,6 +42,8 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
+import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
+import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { projectStudentPdict } from '../lib/student-pdict';
 import { decideContainerVisibility } from '../lib/container-visibility';
@@ -1094,7 +1096,8 @@ function serializedHomeworkEdit(_target: unknown, _key: string, descriptor: Prop
         const tid = args[1];
         if (!tid) return original.apply(this, args);
         if (!(tid instanceof ObjectId)) throw new ValidationError('tid');
-        return withContestEditBoundary(String(this.domain?._id), tid, () => original.apply(this, args));
+        const domainId = String(this.domain?._id);
+        return withContestEditBoundary(domainId, tid, () => withContestTeamBoundary(domainId, tid, () => original.apply(this, args)));
     };
     return descriptor;
 }
@@ -1122,7 +1125,7 @@ class HomeworkEditHandler extends Handler {
         );
         const extensionDays = setConfig ? 0 : dated
             ? Math.round((tdoc.endAt.getTime() - tdoc.penaltySince.getTime()) / (Time.day / 100)) / 100
-            : 1;
+            : 0;
         const beginAt = dated
             ? moment(tdoc.beginAt).tz(this.user.timeZone)
             : moment().add(1, 'day').tz(this.user.timeZone).hour(0).minute(0).millisecond(0);
@@ -1171,6 +1174,7 @@ class HomeworkEditHandler extends Handler {
             datePenaltyText: penaltySince.format('YYYY-M-D'),
             timePenaltyText: penaltySince.format('H:mm'),
             extensionDays,
+            ...(tdoc && !setConfig ? { deadlineRevision: legacyDeadlineSettings(tdoc).revision, deadlinePractice: tdoc.legacyDeadline?.late.enabled === false && tdoc.legacyDeadline.late.practice === true } : {}),
             penaltyRules: setConfig ? null : tid ? yaml.dump(tdoc.penaltyRules) : null,
             pids: tid ? tdoc.pids.join(',') : '',
             page_name: tid ? 'homework_edit' : 'homework_create',
@@ -1240,6 +1244,8 @@ class HomeworkEditHandler extends Handler {
     @param('hidden', Types.Boolean)
     @param('endAtDate', Types.Date, true)
     @param('endAtTime', Types.Time, true)
+    @param('deadlinePractice', Types.Boolean, true)
+    @param('deadlineRevision', Types.PositiveInt, true)
     @serializedHomeworkEdit
     async postUpdate(
         _domainId: string,
@@ -1267,6 +1273,8 @@ class HomeworkEditHandler extends Handler {
         hidden = false,
         endAtDate?: string,
         endAtTime?: string,
+        deadlinePractice?: boolean,
+        deadlineRevision?: number,
     ) {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
@@ -1379,6 +1387,17 @@ class HomeworkEditHandler extends Handler {
                 }
             }
         } else {
+            let deadlinePatch: ReturnType<typeof planLegacyDeadline> | undefined;
+            if (!setConfig && (deadlineRevision !== undefined || tdoc.legacyDeadline)) {
+                const previous = legacyDeadlineSettings(tdoc);
+                if (deadlineRevision !== previous.revision) throw new ValidationError('deadlineRevision', null, localizedErrorText`设置已经更新，请刷新后再保存。`);
+                if (deadlinePractice && extensionDays > 0) throw new ValidationError('deadlinePractice', 'extensionDays');
+                const next = extensionDays > 0
+                    ? { enabled: true, onTimeAt: penaltySince.toDate(), rules: penaltyRules }
+                    : { enabled: false, ...(deadlinePractice ? { practice: true } : {}) };
+                const finalEnd = Math.floor(tdoc.endAt.getTime() / 60000) === Math.floor(endAt.valueOf() / 60000) ? tdoc.endAt : endAt.toDate();
+                deadlinePatch = planLegacyDeadline(tdoc, next, deadlineRevision, new Date(), finalEnd);
+            }
             const scoresChanged = nextScores != null && pids.some((pid) => contestProblemScoreWeight(tdoc, pid) !== nextScores[pid]);
             const needsRecalc = scoresChanged || Boolean(tdoc.statusRecalcToken)
                 || tdoc.beginAt?.getTime() !== beginAt.valueOf()
@@ -1392,7 +1411,7 @@ class HomeworkEditHandler extends Handler {
                 beginAt: beginAt.toDate(),
                 endAt: endAt.toDate(),
                 pids,
-                ...(!setConfig ? { penaltySince: penaltySince.toDate(), penaltyRules } : {}),
+                ...(!setConfig ? { penaltySince: penaltySince.toDate(), penaltyRules, ...deadlinePatch } : {}),
                 rated,
                 maintainer,
                 assign,

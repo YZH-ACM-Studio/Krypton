@@ -1,4 +1,4 @@
-import { parseSetSettings, type SetSettings } from '@hydrooj/common';
+import { currentDeadlineTerms, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
 export const CONTEST_DEFAULTS = {
   allowVirtual: true,
   allowPostContestView: true,
@@ -118,7 +118,7 @@ export function localDate(date: Date): string {
   const pad = (part: number) => String(part).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
-export function tiersOf(settings: SetSettings): LateTier[] {
+export function tiersOf(settings: Pick<SetSettings, 'late'>): LateTier[] {
   return settings.late.enabled
     ? Object.entries(settings.late.rules).map(([hours, coefficient]) => ({ hours, coefficient: String(coefficient) }))
     : [{ hours: '0', coefficient: '0.8' }];
@@ -141,12 +141,11 @@ export function draftOf(response: SettingsResponse): SettingsDraft {
     langs: response.langs,
   };
 }
-export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse) {
-  let settings = draft.settings;
-  if (settings.late.enabled) {
+export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): SetDeadlineTerms {
+  if (late.enabled) {
     const rules: Record<string, number> = {};
-    if (!draft.tiers.length) throw new Error('请至少填写一档迟交扣分。');
-    for (const tier of draft.tiers) {
+    if (!tiers.length) throw new Error('请至少填写一档迟交扣分。');
+    for (const tier of tiers) {
       const hours = Number(tier.hours);
       const coefficient = Number(tier.coefficient);
       if (
@@ -161,8 +160,12 @@ export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse)
       if (Object.hasOwn(rules, String(hours))) throw new Error('迟交小时数不能重复。');
       rules[String(hours)] = coefficient;
     }
-    settings = { ...settings, late: { ...settings.late, rules } };
+    return { enabled: true, onTimeAt: late.onTimeAt, rules };
   }
+  return currentDeadlineTerms(late);
+}
+export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse) {
+  const settings = { ...draft.settings, late: deadlineWithTiers(draft.settings.late, draft.tiers) };
   let basic = draft.basic;
   if (basic) {
     if (!/^.{1,64}$/.test(basic.title.trim())) throw new Error('标题须为 1 到 64 个字符。');

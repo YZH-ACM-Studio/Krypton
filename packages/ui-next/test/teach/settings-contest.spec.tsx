@@ -665,6 +665,21 @@ describe('contest and exam settings', () => {
     expect(openWindowMinutes(posted.get('contestDuration'))).toBe(45);
   });
 
+  it('keeps a newer exam closing time when only the title is edited', async () => {
+    const user = userEvent.setup();
+    const raw = examDocument('期末整卷');
+    const tab = await loadSettingsContest();
+    const calls = renderSettings(tab.SettingsContestTab, 'exam', 'exam', '期末整卷', raw, true);
+    await screen.findByLabelText('标题');
+    const tdoc = raw.tdoc;
+    if (!tdoc || typeof tdoc !== 'object' || !('endAt' in tdoc)) throw new Error('missing exam end');
+    tdoc.endAt = new Date(+BEGIN + 3600000).toISOString();
+    raw.duration = 1;
+    setInputValue(inputByLabel('标题'), '期末复习');
+    await user.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
+    expect(postedParams(calls).get('duration')).toBe('1');
+  });
   it('saves an exam pass score and attempt limit without dropping the rest of the snapshot', async () => {
     const user = userEvent.setup();
     const title = '期末整卷';

@@ -1,7 +1,7 @@
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { buildDraftFields, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose } from '@hydrooj/common';
+import { buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -573,8 +573,10 @@ const oi = buildContestRule({
                 continue;
             }
             if (!detail[j.pid] || detail[j.pid].score < j.score || this.submitAfterAccept) {
-                detail[j.pid] = { ...j };
-                display[j.pid] = { ...j };
+                const score = tdoc.rule === 'exam' && tdoc.legacyDeadline
+                    ? j.score * lateCoefficient(tdoc.legacyDeadline, j.setAcceptedAt ?? j.rid.getTimestamp()) : j.score;
+                detail[j.pid] = { ...j, score };
+                display[j.pid] = { ...j, score };
             }
         }
         for (const i in display) {
@@ -984,6 +986,7 @@ const homework = buildContestRule({
 
         function penaltyScore(jdoc) {
             const rate = (tdoc.score?.[jdoc.pid] || 100) / 100;
+            if (tdoc.legacyDeadline) return rate * jdoc.score * lateCoefficient(tdoc.legacyDeadline, jdoc.setAcceptedAt ?? jdoc.rid.getTimestamp());
             const exceedSeconds = Math.floor((jdoc.rid.getTimestamp().getTime() - tdoc.penaltySince.getTime()) / 1000);
             if (exceedSeconds < 0) return rate * jdoc.score;
             let coefficient = 1;
@@ -1333,7 +1336,13 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
     if ($set.beginAt && $set.beginAt.getTime() !== current.beginAt.getTime()) {
         throw new ValidationError('beginAt', null, localizedErrorText`已经有人开始作答，不能再改开始时间。`);
     }
-    if ($set.endAt && $set.endAt < current.endAt) {
+    const deadlinePeriod = $set.setConfig?.settings.late.history?.at(-1);
+    const previousLate = current.setConfig?.settings.late;
+    const closedLateWindow = previousLate?.enabled && $set.setConfig?.settings.late.enabled === false
+        && deadlinePeriod?.revision === current.setConfig.revision
+        && deadlinePeriod.endAt.getTime() === current.endAt.getTime()
+        && $set.endAt?.getTime() === Math.min(current.endAt.getTime(), Math.max(previousLate.onTimeAt.getTime(), deadlinePeriod.until.getTime()));
+    if ($set.endAt && $set.endAt < current.endAt && !closedLateWindow) {
         throw new ValidationError('endAt', null, localizedErrorText`已经有人开始作答，不能缩短截止时间。`);
     }
     const withdrawal = confirmedCorrection && current.pids.some((pid) => $set.setPoints?.[pid]?.excluded && !current.setPoints?.[pid]?.excluded);
@@ -1703,6 +1712,7 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
         }
         if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) await addBalloon(domainId, tid, uid, rid, pid);
         const incomingJournalEntry: ExamJournalEntry = {
+            ...(result.setAcceptedAt ? { setAcceptedAt: result.setAcceptedAt } : {}),
             rid,
             pid,
             status,

@@ -78,7 +78,18 @@ export interface SetPersonalLimit {
     requireFullWindow: boolean;
 }
 
-export type SetLatePolicy = { enabled: false } | { enabled: true; onTimeAt: Date; rules: Record<string, number> };
+export type SetDeadlineTerms = { enabled: false; practice?: true } | { enabled: true; onTimeAt: Date; rules: Record<string, number> };
+export interface SetDeadlinePeriod {
+    until: Date;
+    endAt: Date;
+    revision: number;
+    terms: SetDeadlineTerms;
+}
+export type SetLatePolicy = SetDeadlineTerms & { history?: SetDeadlinePeriod[] };
+
+export function deadlineMode(terms: SetDeadlineTerms) {
+    return terms.enabled === true ? 'late' : terms.practice ? 'practice' : 'off';
+}
 
 export interface SetRetake {
     extra: number;
@@ -417,12 +428,13 @@ function readPersonalLimit(value: unknown): SetPersonalLimit {
     return { hours, requireFullWindow };
 }
 
-function readLate(value: unknown): SetLatePolicy {
+export function readDeadlineTerms(value: unknown): SetDeadlineTerms {
     const raw = readObject(value, 'set_config_late_invalid');
     const enabled = readBoolean(raw.enabled, 'set_config_late_invalid');
     if (!enabled) {
-        rejectUnknown(raw, ['enabled'], 'set_config_late_invalid');
-        return { enabled: false };
+        rejectUnknown(raw, ['enabled', 'practice'], 'set_config_late_invalid');
+        if (Object.hasOwn(raw, 'practice') && raw.practice !== true) fail('set_config_late_invalid');
+        return raw.practice === true ? { enabled: false, practice: true } : { enabled: false };
     }
     rejectUnknown(raw, ['enabled', 'onTimeAt', 'rules'], 'set_config_late_invalid');
     return {
@@ -430,6 +442,53 @@ function readLate(value: unknown): SetLatePolicy {
         onTimeAt: readDate(raw.onTimeAt, 'set_config_late_invalid'),
         rules: readPenaltyRules(raw.rules, 'set_config_late_invalid'),
     };
+}
+
+export function readLate(value: unknown): SetLatePolicy {
+    const { history, ...current } = readObject(value, 'set_config_late_invalid');
+    const terms = readDeadlineTerms(current);
+    if (history === undefined) return terms;
+    if (!Array.isArray(history) || !history.length) fail('set_config_late_invalid');
+    let lastTime = -Infinity;
+    let lastRevision = 0;
+    return { ...terms, history: history.map((entry) => {
+        const period = readObject(entry, 'set_config_late_invalid');
+        rejectUnknown(period, ['until', 'endAt', 'revision', 'terms'], 'set_config_late_invalid');
+        const until = readDate(period.until, 'set_config_late_invalid');
+        const revision = readRevision(period.revision);
+        if (until.getTime() <= lastTime || revision <= lastRevision) fail('set_config_late_invalid');
+        lastTime = until.getTime();
+        lastRevision = revision;
+        return { until, revision, endAt: readDate(period.endAt, 'set_config_late_invalid'), terms: readDeadlineTerms(period.terms) };
+    }) };
+}
+
+export function currentDeadlineTerms(policy: SetLatePolicy): SetDeadlineTerms {
+    return policy.enabled === true ? { enabled: true, onTimeAt: policy.onTimeAt, rules: policy.rules }
+        : policy.practice ? { enabled: false, practice: true } : { enabled: false };
+}
+
+export function changeDeadlinePolicy(previous: SetLatePolicy, next: SetDeadlineTerms, revision: number,
+    schedule: { beginAt?: Date; endAt?: Date }, now: Date): SetLatePolicy {
+    const terms = readDeadlineTerms(next);
+    const history = previous.history ?? [];
+    if (deadlineMode(previous) === deadlineMode(terms) || !schedule.beginAt || !schedule.endAt
+        || (now <= schedule.beginAt && !(previous.enabled && !terms.enabled))) {
+        return history.length ? { ...terms, history } : terms;
+    }
+    if (history.length && history[history.length - 1].until >= now) fail('set_config_revision_conflict');
+    return { ...terms, history: [...history, { until: now, endAt: schedule.endAt, revision, terms: currentDeadlineTerms(previous) }] };
+}
+
+/** A supervised exam keeps its scheduled end for Vigil after a teacher closes late submissions. */
+export function formalSetEnd(policy: SetLatePolicy, scheduledEnd: Date): Date {
+    if (policy.enabled || !policy.history) return scheduledEnd;
+    for (let i = policy.history.length - 1; i >= 0; i--) {
+        const period = policy.history[i];
+        if (period.terms.enabled) return +period.endAt === +scheduledEnd
+            ? new Date(Math.min(+scheduledEnd, Math.max(+period.terms.onTimeAt, +period.until))) : scheduledEnd;
+    }
+    return scheduledEnd;
 }
 
 function readRetake(value: unknown): SetRetake {
@@ -754,7 +813,7 @@ function legacyPurpose(rule: LegacyContestRule): SetPurpose {
     return 'contest';
 }
 
-function legacyLate(record: Record<string, unknown>): SetLatePolicy {
+export function legacyHomeworkLate(record: Record<string, unknown>): SetLatePolicy {
     if (!present(record, 'penaltySince') || !present(record, 'endAt')) fail('set_legacy_field_invalid');
     const rules = present(record, 'penaltyRules') ? readPenaltyRules(record.penaltyRules, 'set_legacy_field_invalid') : {};
     const onTimeAt = legacyDate(record.penaltySince);
@@ -808,7 +867,8 @@ export function mapLegacyContest(doc: unknown): SetConfig {
                 hours,
                 requireFullWindow: exam && hours !== null,
             },
-            late: rule === 'homework' ? legacyLate(record) : { enabled: false },
+            late: record.legacyDeadline !== undefined ? readLate(readObject(record.legacyDeadline, 'set_config_late_invalid').late)
+                : rule === 'homework' ? legacyHomeworkLate(record) : { enabled: false },
             retake: exam
                 ? {
                       extra: legacyAttemptExtra(record),
@@ -839,7 +899,7 @@ export function summarizeSetSettings(settings: SetSettings): string {
     }[settings.scoreboard];
     if (!code || !board) throw new TypeError('set_config_invalid');
     const hours = settings.personalLimit.hours === null ? '不限个人时间' : `个人限时 ${settings.personalLimit.hours} 小时`;
-    const late = settings.late.enabled ? '允许迟交' : '不允许迟交';
+    const late = { late: '允许迟交', practice: '截止后可补题', off: '不允许迟交' }[deadlineMode(settings.late)];
     const draw = settings.draw.enabled ? '开启抽题' : '不抽题';
     return `${code}。${board}。${hours}。${late}。${draw}。`;
 }

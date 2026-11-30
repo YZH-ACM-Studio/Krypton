@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  deadlineMode,
+  readDeadlineTerms,
+  type SetDeadlineTerms,
   ptaKindName,
   PTA_KIND_ORDER,
   SET_CODE_POLICIES,
@@ -34,6 +37,9 @@ import { SetGroupPermissions } from './set-group-permissions';
 import {
   CONTEST_KEYS,
   CONTEST_LABELS,
+  deadlineWithTiers,
+  tiersOf,
+  type LateTier,
   draftOf,
   localDate,
   parseResponse,
@@ -119,6 +125,132 @@ function Choice<T extends string>({
     </Field>
   );
 }
+export function DeadlineModeField({ mode, allowLate = true, onChange }: {
+  mode: ReturnType<typeof deadlineMode>; allowLate?: boolean; onChange: (value: ReturnType<typeof deadlineMode>) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      <Check label="开启截止后作答" value={mode !== 'off'} onChange={(on) => onChange(on ? 'practice' : 'off')} />
+      {mode !== 'off' && <fieldset className="flex flex-wrap gap-4">
+        <legend className="sr-only">截止后作答方式</legend>
+        <label><input type="radio" checked={mode === 'practice'} onChange={() => onChange('practice')} /> 自由补题（不计入正式成绩）</label>
+        <label><input type="radio" checked={mode === 'late'} disabled={!allowLate} onChange={() => onChange('late')} /> 迟交（计入正式成绩）</label>
+      </fieldset>}
+    </div>
+  );
+}
+
+function DeadlinePanel({ late, setLate, tiers, setTiers, beginAt, allowPractice }: {
+  late: SetDeadlineTerms; setLate: (value: SetDeadlineTerms) => void; tiers: LateTier[]; setTiers: (value: LateTier[]) => void;
+  beginAt?: string | null; allowPractice: boolean;
+}) {
+  function change(mode: ReturnType<typeof deadlineMode>) {
+    if (mode === 'late') setLate({ enabled: true, onTimeAt: new Date(beginAt ?? Date.now()), rules: { 0: 0.8 } });
+    else setLate(mode === 'practice' ? { enabled: false, practice: true } : { enabled: false });
+  }
+  return (
+    <Panel title={allowPractice ? '截止后作答' : '迟交'}>
+      <div className="flex flex-col gap-5">
+        {allowPractice
+          ? <DeadlineModeField mode={deadlineMode(late)} onChange={change} />
+          : <Check label="允许迟交" value={late.enabled} onChange={(on) => change(on ? 'late' : 'off')} />}
+      {late.enabled ? (
+        <>
+          <Field label="按时提交截止">
+            <Input
+              aria-label="按时提交截止"
+              type="datetime-local"
+              value={localDate(late.onTimeAt)}
+              onChange={(event) => {
+                if (late.enabled) setLate({ ...late, onTimeAt: new Date(event.currentTarget.value) });
+              }}
+            />
+          </Field>
+          <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，迟交只延续当前轮。</p>
+          {tiers.map((tier, index) => (
+            <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
+              <Field label="超过小时数">
+                <Input
+                  aria-label={`第 ${index + 1} 档超过小时数`}
+                  type="number"
+                  min={0}
+                  value={tier.hours}
+                  onChange={(event) =>
+                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)))
+                  }
+                />
+              </Field>
+              <Field label="得分系数">
+                <Input
+                  aria-label={`第 ${index + 1} 档得分系数`}
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={tier.coefficient}
+                  onChange={(event) =>
+                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)))
+                  }
+                />
+              </Field>
+              <Button variant="ghost" onClick={() => setTiers(tiers.filter((_, offset) => offset !== index))}>
+                删除第 {index + 1} 档
+              </Button>
+            </div>
+          ))}
+          <div>
+            <Button variant="secondary" onClick={() => setTiers([...tiers, { hours: '', coefficient: '0.5' }])}>
+              增加扣分档
+            </Button>
+          </div>
+        </>
+      ) : null}
+      </div>
+    </Panel>
+  );
+}
+
+function readLegacyDeadline(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || !('late' in raw) || !('revision' in raw) || typeof raw.revision !== 'number'
+    || !Number.isSafeInteger(raw.revision) || raw.revision < 1 || !('beginAt' in raw) || typeof raw.beginAt !== 'string'
+    || !Number.isFinite(Date.parse(raw.beginAt))) throw new Error('截止后设置响应无效。');
+  return { late: readDeadlineTerms(raw.late), revision: raw.revision, beginAt: raw.beginAt, pending: 'pending' in raw && raw.pending === true };
+}
+
+export function LegacyExamDeadline({ id }: { id: string }) {
+  const url = `/teach/exam/${id}/set-settings`;
+  const [saved, setSaved] = useState<ReturnType<typeof readLegacyDeadline> | null>(null);
+  const [late, setLate] = useState<SetDeadlineTerms>({ enabled: false });
+  const [tiers, setTiers] = useState<LateTier[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [version, reload] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setSaved(null);
+    getJson(url, '无法读取截止后设置。').then(readLegacyDeadline).then((result) => {
+      if (active) { setSaved(result); setLate(result.late); setTiers(tiersOf(result)); setError(''); }
+    }).catch((cause: unknown) => { if (active) setError(errorText(cause)); });
+    return () => { active = false; };
+  }, [url, version]);
+  async function save() {
+    if (!saved || busy) return;
+    setBusy(true);
+    try {
+      const result = readLegacyDeadline(await postJson(url, { expectedRevision: saved.revision, late: deadlineWithTiers(late, tiers) }, '保存失败'));
+      setSaved(result); setLate(result.late); setTiers(tiersOf(result)); setError('');
+    } catch (cause) { setError(errorText(cause)); }
+    finally { setBusy(false); }
+  }
+  return <div className="flex flex-col items-start gap-2">
+    {error && <Alert tone="danger" action={<Button onClick={() => reload(version + 1)}>重新读取</Button>}>{error}</Alert>}
+    {saved && <fieldset className="w-full" disabled={busy}>
+      <DeadlinePanel late={late} setLate={setLate} tiers={tiers} setTiers={setTiers} beginAt={saved.beginAt} allowPractice />
+      <Button onClick={() => void save()} disabled={!saved.pending && JSON.stringify([late, tiers]) === JSON.stringify([saved.late, tiersOf(saved)])}>{saved.pending ? '重试成绩重算' : '保存截止后设置'}</Button>
+    </fieldset>}
+  </div>;
+}
+
 function NumberField({
   label,
   value,
@@ -471,77 +603,8 @@ export function SetAdvancedSettings({
               <p className="mt-2 text-xs text-fg-muted">留空表示不限制；具体题目仍使用自身支持的编译器。</p>
             </div>
           </Panel>
-          <Panel title="迟交">
-            <div className="flex flex-col gap-5">
-              <Check
-                label="允许迟交"
-                value={current.late.enabled}
-                onChange={(enabled) =>
-                  patch({
-                    ...current,
-                    late: enabled ? { enabled: true, onTimeAt: new Date(basic?.beginAt ?? Date.now()), rules: { 0: 0.8 } } : { enabled: false },
-                  })
-                }
-              />
-              {current.late.enabled ? (
-                <>
-                  <Field label="按时提交截止">
-                    <Input
-                      aria-label="按时提交截止"
-                      type="datetime-local"
-                      value={localDate(current.late.onTimeAt)}
-                      onChange={(event) => {
-                        if (current.late.enabled) patch({ ...current, late: { ...current.late, onTimeAt: new Date(event.currentTarget.value) } });
-                      }}
-                    />
-                  </Field>
-                  <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，迟交只延续当前轮。</p>
-                  {draft.tiers.map((tier, index) => (
-                    <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
-                      <Field label="超过小时数">
-                        <Input
-                          aria-label={`第 ${index + 1} 档超过小时数`}
-                          type="number"
-                          min={0}
-                          value={tier.hours}
-                          onChange={(event) =>
-                            update({
-                              ...draft,
-                              tiers: draft.tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)),
-                            })
-                          }
-                        />
-                      </Field>
-                      <Field label="得分系数">
-                        <Input
-                          aria-label={`第 ${index + 1} 档得分系数`}
-                          type="number"
-                          min={0}
-                          max={1}
-                          step={0.01}
-                          value={tier.coefficient}
-                          onChange={(event) =>
-                            update({
-                              ...draft,
-                              tiers: draft.tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)),
-                            })
-                          }
-                        />
-                      </Field>
-                      <Button variant="ghost" onClick={() => update({ ...draft, tiers: draft.tiers.filter((_, offset) => offset !== index) })}>
-                        删除第 {index + 1} 档
-                      </Button>
-                    </div>
-                  ))}
-                  <div>
-                    <Button variant="secondary" onClick={() => update({ ...draft, tiers: [...draft.tiers, { hours: '', coefficient: '0.5' }] })}>
-                      增加扣分档
-                    </Button>
-                  </div>
-                </>
-              ) : null}
-            </div>
-          </Panel>
+          <DeadlinePanel late={current.late} setLate={(late) => patch({ ...current, late })} tiers={draft.tiers}
+            setTiers={(tiers) => update({ ...draft, tiers })} beginAt={basic?.beginAt} allowPractice={type === 'homework' || type === 'exam'} />
         </>
       ) : null}
       {category === 'feedback' ? (
@@ -737,7 +800,7 @@ export function SetAdvancedSettings({
           </Panel>
           <Panel title="竞赛与赛后">
             <div className={GRID}>
-              {CONTEST_KEYS.map((key) => (
+              {CONTEST_KEYS.filter((key) => !['homework', 'exam'].includes(type) || !['allowVirtual', 'allowPostContestPractice', 'allowPostContestSubmit'].includes(key)).map((key) => (
                 <Check
                   key={key}
                   label={CONTEST_LABELS[key]}

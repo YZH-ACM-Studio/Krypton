@@ -1,16 +1,18 @@
-import { assertSetPublishable, parseSetConfig, parseTeachType, setConfigMessage, type TeachType } from '@hydrooj/common';
+import { assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, parseTeachType, setConfigMessage, type TeachType } from '@hydrooj/common';
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
 import { localizeError, LocalizedErrorText, NotFoundError, ValidationError } from '../error';
-import { parseSetBasicInfo, planSetSettingsUpdate, postedSetContestOptions, setBasicInfo, setContestOptions } from '../lib/set-settings-edit';
+import { deadlineAfterSwitch, legacyDeadlineSettings, planLegacyDeadline, parseSetBasicInfo, planSetSettingsUpdate, postedSetContestOptions, setBasicInfo, setContestOptions } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
+import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { assertTeachManage } from '../lib/teach-access';
 import { assertGroupsAttachable, listAttachableGroups, describeGroupRefs } from '../lib/user-group-attach';
 import type { Tdoc } from '../interface';
 import { PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
+import * as document from '../model/document';
 import db from '../service/db';
 import * as setting from '../model/setting';
 import { Handler, param, Types } from '../service/server';
@@ -94,6 +96,12 @@ class SetSettingsHandler extends Handler {
     @param('id', Types.String)
     async get(_domainId: string, typeRaw: string, idRaw: string) {
         const loaded = await this.load(typeRaw, idRaw);
+        if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
+            const { revision, late } = legacyDeadlineSettings(loaded.tdoc);
+            this.response.template = null;
+            this.response.body = { revision, pending: !!loaded.tdoc.statusRecalcToken, late: currentDeadlineTerms(late), beginAt: loaded.tdoc.beginAt, endAt: loaded.tdoc.endAt };
+            return;
+        }
         let config;
         try {
             config = parseSetConfig(storedConfig(loaded.tdoc));
@@ -117,17 +125,47 @@ class SetSettingsHandler extends Handler {
     @param('id', Types.String)
     async post(_domainId: string, typeRaw: string, idRaw: string) {
         const tid = parseId(idRaw);
-        return withContestEditBoundary(this.domain._id, tid, async () => this.saveSettings(typeRaw, idRaw));
+        return withContestEditBoundary(this.domain._id, tid, () => withContestTeamBoundary(this.domain._id, tid, () => this.saveSettings(typeRaw, idRaw)));
     }
 
     async saveSettings(typeRaw: string, idRaw: string) {
         const loaded = await this.load(typeRaw, idRaw);
-        const settings = postedSettings(this);
         const body = isRecord(this.request.body) ? this.request.body : this.args;
         const expectedRevision = body.expectedRevision;
         if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision)) {
             throw new ValidationError('expectedRevision', null, chineseError('设置版本无效，请刷新后再保存。'));
         }
+        const now = new Date();
+        if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
+            const before = legacyDeadlineSettings(loaded.tdoc);
+            const pending = loaded.tdoc.statusRecalcToken;
+            let changes: ReturnType<typeof planLegacyDeadline>;
+            try {
+                const next = readDeadlineTerms(body.late);
+                const retry = pending && before.revision === expectedRevision + 1
+                    && JSON.stringify(currentDeadlineTerms(before.late)) === JSON.stringify(next);
+                changes = retry ? { legacyDeadline: before, endAt: loaded.tdoc.endAt }
+                    : planLegacyDeadline(loaded.tdoc, next, expectedRevision, now);
+            } catch (error) { rejectSettings(error); }
+            const regrade = before.late.enabled && changes.legacyDeadline.late.enabled
+                && JSON.stringify(currentDeadlineTerms(before.late)) !== JSON.stringify(currentDeadlineTerms(changes.legacyDeadline.late));
+            const token = pending ?? (regrade ? randomUUID() : undefined);
+            if (changes.legacyDeadline.revision !== before.revision) {
+                await contest.edit(loaded.domainId, loaded.id, { ...changes, ...(token ? { statusRecalcToken: token } : {}) });
+            }
+            logger.info('legacy deadline updated domain=%s tid=%s mode=%s revision=%d', loaded.domainId, loaded.id,
+                deadlineMode(changes.legacyDeadline.late), changes.legacyDeadline.revision);
+            if (token) {
+                await contest.recalcStatus(loaded.domainId, loaded.id);
+                await document.coll.updateOne({ domainId: loaded.domainId, docType: document.TYPE_CONTEST, docId: loaded.id, statusRecalcToken: token },
+                    { $unset: { statusRecalcToken: '' } });
+            }
+            this.response.template = null;
+            this.response.body = { revision: changes.legacyDeadline.revision, late: currentDeadlineTerms(changes.legacyDeadline.late),
+                beginAt: loaded.tdoc.beginAt, endAt: changes.endAt };
+            return;
+        }
+        const settings = postedSettings(this);
         const basic = Object.hasOwn(body, 'basic') ? parseSetBasicInfo(body.basic) : null;
         const basicPatch: Partial<Tdoc> = {};
         if (basic) {
@@ -168,7 +206,16 @@ class SetSettingsHandler extends Handler {
         let clearPoints = false;
         let result;
         try {
-            result = planSetSettingsUpdate(storedConfig(loaded.tdoc), settings, roundCount, expectedRevision);
+            result = planSetSettingsUpdate(storedConfig(loaded.tdoc), settings, roundCount, expectedRevision, loaded.tdoc, now);
+            if (candidate.entryMode !== 'client_required' && candidate.endAt && result.setConfig.purpose !== 'contest' && before.late.enabled && !result.setConfig.settings.late.enabled
+                && candidate.endAt.getTime() === loaded.tdoc.endAt.getTime()) {
+                candidate.endAt = deadlineAfterSwitch(before.late, result.setConfig.settings.late, candidate.endAt, now);
+                basicPatch.endAt = candidate.endAt;
+                if (lockAt && lockAt >= candidate.endAt) {
+                    if (+lockAt !== loaded.tdoc.lockAt?.getTime()) throw new ValidationError('lockAt', null, chineseError('封榜时间必须早于截止时间。'));
+                    lockAt = null;
+                }
+            }
             clearPoints = before.codePolicy !== 'acm' && result.setConfig.settings.codePolicy === 'acm';
             if (clearPoints) {
                 delete candidate.setPoints;
@@ -216,13 +263,14 @@ class SetSettingsHandler extends Handler {
         }
         if (needsRecalc) await contest.recalcConfiguredSet({ ...loaded.tdoc, ...patch });
         logger.info(
-            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s',
+            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s deadline=%s',
             loaded.domainId,
             loaded.id.toHexString(),
             loaded.type,
             roundCount,
             result.setConfig.revision,
             Boolean(basic),
+            deadlineMode(after.late),
         );
         this.response.template = null;
         this.response.body = { basic: setBasicInfo(candidate), settings: result.setConfig.settings, revision: result.setConfig.revision, langs,

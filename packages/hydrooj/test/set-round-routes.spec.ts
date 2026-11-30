@@ -186,6 +186,37 @@ describe('registered formal-round route boundaries', () => {
         expect(h.response.body).to.deep.equal({ accepted: false, error: { message: 'answer version conflict' } });
         expect(calls).to.deep.equal(['save']);
     });
+    it('accepts another student while the first student is still waiting for the updated grade', async () => {
+        const body = { roundId: round._id.toHexString(), kind: 'single', operationId: 'save-0101',
+            items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 0 }] };
+        let ready!: () => void;
+        let release!: () => void;
+        const projecting = new Promise<void>((resolve) => { ready = resolve; });
+        const delay = new Promise<void>((resolve) => { release = resolve; });
+        const original = roundModel.projectParticipantStatus;
+        roundModel.projectParticipantStatus = async () => {
+            roundModel.projectParticipantStatus = original;
+            ready();
+            await delay;
+            return {};
+        };
+        const first = handler('set_round_save_paper', body).post();
+        let timeout: ReturnType<typeof setTimeout>;
+        try {
+            await projecting;
+            const second = handler('set_round_save_paper', { ...body, operationId: 'save-0102' });
+            second.user._id = 8;
+            await Promise.race([second.post(), new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error('another student is waiting for the first projection')), 1000);
+            })]);
+            expect(calls.filter((call) => call === 'save')).to.have.length(2);
+        } finally {
+            clearTimeout(timeout);
+            release();
+            roundModel.projectParticipantStatus = original;
+            await first;
+        }
+    });
     it('keeps accepted operations and failed acceptance lookups uncertain for exact-request retry', async () => {
         const body = { roundId: round._id.toHexString(), kind: 'single',
             operationId: 'save-0001', items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 0 }] };

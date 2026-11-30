@@ -51,7 +51,9 @@ Module._load = function load(request, parent, isMain) {
       } };
 }
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
-    if (request === '../lib/set-publish-facts') return { loadSetPublishFacts: async () => { throw new Error('unexpected publish facts'); } };
+    if (request === '../lib/set-publish-facts') return { loadSetPublishFacts: async (doc: Tdoc) => ({
+        beginAt: doc.beginAt, endAt: doc.endAt, problemCount: doc.pids.length, audienceConfirmed: true,
+    }) };
     if (request === '../model/contest') {
  return {
         get: async () => current,
@@ -59,6 +61,7 @@ Module._load = function load(request, parent, isMain) {
             writes.push(patch);
             current = { ...current, ...patch };
         },
+        recalcStatus: async () => { recalcCalls += 1; if (failRecalc) throw new Error('fixture recalc failure'); },
         recalcConfiguredSet: async () => {
             recalcCalls += 1;
             if (failRecalc) throw new Error('fixture recalc failure');
@@ -66,6 +69,9 @@ Module._load = function load(request, parent, isMain) {
         },
     };
 }
+    if (request === '../model/document') return { TYPE_CONTEST: 30, coll: { updateOne: async (filter: Partial<Tdoc>) => {
+        if (current.statusRecalcToken === filter.statusRecalcToken) delete current.statusRecalcToken;
+    } } };
     if (request === '../service/db') return { __esModule: true, default: { collection: () => ({ countDocuments: async () => rounds }) } };
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -99,6 +105,62 @@ beforeEach(() => {
 });
 
 describe('set settings persistence', () => {
+    it('clears a future standing freeze when the teacher closes the grace period, then accepts a title edit', async () => {
+        const day = 86400000;
+        const now = Date.now();
+        current.beginAt = new Date(now - 4 * day);
+        current.endAt = new Date(now + 3 * day);
+        current.lockAt = new Date(now + day);
+        current.pids = [1];
+        current.rule = 'homework';
+        current.setConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        current.setConfig.settings.late = { enabled: true, onTimeAt: new Date(now - day), rules: { 0: 0.8 } };
+        const next = { ...current.setConfig.settings, late: { enabled: false, practice: true } };
+        await handler({ settings: next, lockAt: current.lockAt.toISOString(), expectedRevision: 1 }).post('system', 'homework', String(id));
+        expect(current.lockAt).to.equal(null);
+        expect(+current.endAt).to.be.within(now, Date.now());
+        const read = handler();
+        await read.get('system', 'homework', String(id));
+        await handler({ settings: next, expectedRevision: 2, basic: { ...read.response.body.basic as object, title: 'Updated' } })
+            .post('system', 'homework', String(id));
+        expect(current.title).to.equal('Updated');
+    });
+    it('retries failed legacy regrading with the same revision and settings', async () => {
+        delete current.setConfig;
+        current.rule = 'homework';
+        current.penaltySince = new Date(+current.endAt - 60000);
+        current.penaltyRules = { 0: 0.8 };
+        const body = { late: { enabled: true, onTimeAt: current.penaltySince, rules: { 0: 0.5 } }, expectedRevision: 1 };
+        failRecalc = true;
+        await rejects(handler(body).post('system', 'homework', String(id)), /fixture recalc failure/);
+        expect(current.statusRecalcToken).to.be.a('string');
+        failRecalc = false;
+        await handler(body).post('system', 'homework', String(id));
+        expect(current.statusRecalcToken).to.be.undefined;
+        expect(writes).to.have.length(1);
+        expect(recalcCalls).to.equal(2);
+    });
+    for (const unified of [true, false]) {
+        it(`allows only one of two simultaneous teacher edits for ${unified ? 'unified' : 'legacy'} homework`, async () => {
+            current.rule = 'homework';
+            current.allowPostContestPractice = true;
+            if (unified) current.setConfig = createDraftConfig('homework');
+            else { delete current.setConfig; current.penaltySince = current.endAt; current.penaltyRules = {}; }
+            const get = handler();
+            await get.get('system', 'homework', String(id));
+            const settings = unified ? current.setConfig.settings : null;
+            expect(settings?.late ?? get.response.body.late).to.deep.equal({ enabled: false });
+            const late = { enabled: false, practice: true };
+            const body = { ...(unified ? { settings: { ...settings, late } } : { late }), expectedRevision: get.response.body.revision };
+            const results = await Promise.allSettled([handler(body).post('system', 'homework', String(id)), handler(body).post('system', 'homework', String(id))]);
+            expect(results.map((r) => r.status).sort()).to.deep.equal(['fulfilled', 'rejected']);
+            expect(writes).to.have.length(1);
+            await get.get('system', 'homework', String(id));
+            expect(get.response.body.revision).to.equal(2);
+            expect(unified ? current.setConfig.settings.late : get.response.body.late).to.deep.equal(late);
+            if (!unified) expect(current).not.to.have.property('setConfig');
+        });
+    }
     (['homework', 'exam', 'contest'] as const).forEach((purpose) => {
         it(`loads an unscheduled ${purpose} draft, saves policies and initializes its first window`, async () => {
             Object.assign(current, buildDraftFields(purpose, 'New draft'));

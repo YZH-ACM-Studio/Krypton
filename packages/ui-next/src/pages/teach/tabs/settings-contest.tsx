@@ -24,7 +24,7 @@ import {
   useLegacySnapshot,
   useWorkbenchDirty,
 } from '../settings-kit';
-import { SetAdvancedSettings } from './set-advanced-settings';
+import { LegacyExamDeadline, SetAdvancedSettings } from './set-advanced-settings';
 
 const TIME_DESCRIPTION = '开放时间 + 可选的个人限时。';
 const MARKDOWN_HINT = '学生在详情页看到，支持 Markdown';
@@ -286,7 +286,6 @@ function hasFieldErrors(errors: FieldErrors): boolean {
 }
 
 function settingsPatch(
-  state: ContestFormState,
   base: SettingsDraft,
   draft: SettingsDraft,
   type: ContestTeachType,
@@ -295,16 +294,8 @@ function settingsPatch(
   const errors = fieldErrorsOf(draft, type, fullScore);
   if (timeInvalid(draft.time) || hasFieldErrors(errors)) throw new TypeError('teach_settings_invalid');
   const timeUnchanged = JSON.stringify(draft.time) === JSON.stringify(base.time);
-  // An unedited window keeps the snapshot duration. Recomputing hours from the
-  // date inputs can drift and would rewrite a contest the teacher did not change.
-  const timePatch: Pick<ContestFormState, 'beginDate' | 'beginTime' | 'windowHours' | 'personalHours'> = timeUnchanged
-    ? {
-      beginDate: state.beginDate,
-      beginTime: state.beginTime,
-      windowHours: state.windowHours,
-      personalHours: state.personalHours,
-    }
-    : {
+  // The rest of the form is merged onto a fresh snapshot at save time.
+  const timePatch = timeUnchanged ? {} : {
       beginDate: draft.time.beginDate,
       beginTime: draft.time.beginTime,
       windowHours: windowHoursFrom(draft.time),
@@ -449,7 +440,7 @@ function SettingsContestForm({
     setSaveError(null);
     setShowErrors(false);
     try {
-      const patch = settingsPatch(snapshot.state, base, draft, kind, fullScore);
+      const patch = settingsPatch(base, draft, kind, fullScore);
       await save((latest) => {
         if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
         const body = contestFormBody({ ...latest.value.state, ...patch });
@@ -482,7 +473,8 @@ function SettingsContestForm({
           <p className="text-sm text-fg">{summary}</p>
         </Panel>
       ) : null}
-      {configured ? <SetAdvancedSettings type={payload.container.type} id={payload.container.id} onDirtyChange={setAdvancedDirty} /> : null}
+      {configured ? <SetAdvancedSettings type={payload.container.type} id={payload.container.id} onDirtyChange={setAdvancedDirty} />
+        : kind === 'exam' ? <LegacyExamDeadline id={payload.container.id} /> : null}
       <Panel title="基本信息">
         <div className="flex flex-col gap-5">
           <FormField inline label="标题" htmlFor={`${fieldId}-title`}>

@@ -101,6 +101,18 @@ describe('problem set settings autosave', () => {
       vi.useRealTimers();
     }
   });
+  it('saves practice explicitly and sends a mutually exclusive late setting on the next edit', async () => {
+    const user = await open('作答与时间');
+    expect(screen.getByRole('switch', { name: '开启截止后作答' })).not.toBeChecked();
+    await user.click(screen.getByRole('switch', { name: '开启截止后作答' }));
+    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+    await saved();
+    expect(transport.postJson.mock.calls[0][1].settings.late).toEqual({ enabled: false, practice: true });
+    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
+    await saved();
+    expect(transport.postJson.mock.calls[1][1].settings.late).toMatchObject({ enabled: true, rules: { 0: 0.8 } });
+    expect(transport.postJson.mock.calls[1][1].settings.late).not.toHaveProperty('practice');
+  });
   it('groups feedback and only publishes grades through the explicit action', async () => {
     const value = response();
     value.settings.feedback.objective.when = 'after_release';

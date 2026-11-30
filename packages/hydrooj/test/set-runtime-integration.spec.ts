@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { rejects } from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, parseSetConfig, STATUS, type SetSettings } from '@hydrooj/common';
@@ -437,6 +438,27 @@ describe('configured sets runtime integrations', () => {
         }
         expect(failure).to.have.property('params').that.includes('type');
         expect(data.get('record') ?? []).to.have.length(0);
+    });
+
+    it('materializes saved legacy exam answers after expiry with their original acceptance time', async () => {
+        const endAt = new Date(Date.now() - 60000);
+        const savedAt = new Date(+endAt - 1000);
+        delete storedContest.setConfig;
+        storedContest.rule = 'exam';
+        storedContest.endAt = endAt;
+        const previousBus = global.bus;
+        global.bus = { broadcast() {} } as unknown as typeof global.bus;
+        try {
+            for (const configured of [false, true]) {
+                if (configured) storedContest.legacyDeadline = { revision: 2, late: { enabled: false, practice: true } };
+                const rid = await record.add('test', 1, 7, 'cpp', 'int main() {}', false,
+                    { type: 'judge', contest: storedContest.docId, legacyDraftAcceptedAt: savedAt });
+                const row = data.get('record')!.find((item) => item._id.equals(rid));
+                expect(row.setAcceptedAt).to.deep.equal(savedAt);
+                expect(row.setRoundId).to.be.undefined;
+            }
+            await rejects(record.add('test', 1, 7, 'cpp', 'int main() {}', false, { type: 'judge', contest: storedContest.docId }));
+        } finally { global.bus = previousBus; }
     });
 
     it('stores the final acceptance timestamp and marks the bound round before a code insert', async () => {

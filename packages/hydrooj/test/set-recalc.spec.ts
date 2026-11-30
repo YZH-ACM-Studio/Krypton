@@ -238,6 +238,23 @@ for (const pick of ['highest_total', 'last_round'] as const) {
     });
 }
 
+it('retains an 80-point official grade for code judged before or after switching out of the late window', async () => {
+    for (const judgeAt of [at(140), at(180)]) {
+        const f = fixture();
+        f.config.settings.late = { enabled: false, practice: true, history: [
+            { revision: 1, until: at(150), endAt: at(200), terms: { enabled: true, onTimeAt: at(100), rules: { 0: 0.8 } } },
+        ] };
+        f.config.revision = 2;
+        f.collections.answers.docs = [];
+        f.collections.records.docs = [{ domainId, _id: idAt(110), setRoundId: f.rounds[0]._id, setAcceptedAt: at(110),
+            pid: 2, score: 100, status: STATUS.STATUS_ACCEPTED, judgeAt }];
+        f.input.changedPids = [2];
+        await recalcSetScores(f.input);
+        assert.equal(f.rounds[0].total, 80);
+        assert.equal(f.statuses[0].score, 80);
+    }
+});
+
 it('completes an entirely locked set using its original scores without reading incomplete grading records', async () => {
     const f = fixture();
     Object.assign(f.rounds[0], { legacy: { scoreLocked: true }, total: 85 });

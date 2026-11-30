@@ -120,7 +120,9 @@ class SetRoundStartHandler extends SetRoundHandler {
 class SetRoundSaveHandler extends SetRoundHandler {
     async post() {
         const body = parseSaveBody(requestBody(this));
-        return this.run(true, async (loaded) => {
+        const tid = this.routeId();
+        const tdoc = await contest.get(this.domain._id, tid);
+        const accept = () => this.run(true, async (loaded) => {
             const request = {
                 domainId: loaded.domainId, tid: loaded.tid, uid: loaded.uid, contestTeamId: loaded.contestTeamId,
                 roundId: body.roundId, kind: body.kind, operationId: body.operationId, items: body.items,
@@ -130,12 +132,7 @@ class SetRoundSaveHandler extends SetRoundHandler {
                 if (!round) throw new ValidationError('roundId');
                 const saved = await saveOfficialKind({ ...request, round, settings: loaded.config.settings,
                     now: new Date(), finalEnd: loaded.tdoc.endAt });
-                await persistProjection(loaded, round._id);
-                const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId);
-                // A retry acknowledges its own round, never a newer round's answers.
-                const matchingDrafts = state.round?._id.equals(round._id)
-                    && Object.entries(saved.versions).every(([pid, version]) => state.answers.find((answer) => answer.pid === Number(pid))?.version === version);
-                this.response.body = { ...saved, ...(matchingDrafts ? { drafts: state.answers } : {}) };
+                return { loaded, round, saved };
             } catch (error) {
                 // Stay under the participant lock so no same-request writer can be accepted between this check and the response.
                 if (await wasOfficialSaveAccepted(request)) throw error;
@@ -144,7 +141,20 @@ class SetRoundSaveHandler extends SetRoundHandler {
                     loaded.domainId, loaded.tid, loaded.uid, body.roundId, body.operationId,
                     error instanceof Error ? error.message : String(error), transport.traceId ?? '');
                 this.response.body = { accepted: false, error: transport.error };
+                return null;
             }
+        });
+        const result = tdoc.setConfig?.purpose === 'homework' || tdoc.setConfig?.purpose === 'exam'
+            ? await withContestTeamBoundary(this.domain._id, tid, accept) : await accept();
+        if (!result) return;
+        const { loaded, round, saved } = result;
+        await withSetParticipantBoundary(loaded.domainId, tid, participantKey(loaded.uid, loaded.contestTeamId), async () => {
+            await persistProjection(loaded, round._id);
+            const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId);
+            // A retry acknowledges its own round, never a newer round's answers.
+            const matchingDrafts = state.round?._id.equals(round._id)
+                && Object.entries(saved.versions).every(([pid, version]) => state.answers.find((answer) => answer.pid === Number(pid))?.version === version);
+            this.response.body = { ...saved, ...(matchingDrafts ? { drafts: state.answers } : {}) };
         });
     }
 }

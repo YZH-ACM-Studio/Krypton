@@ -6,6 +6,8 @@ export default async (ctx: KoaContext, next) => {
     // User Layer
     const { args, domain } = ctx.HydroContext;
     const domainId = domain ? args.domainId : 'system';
+    // Older proctor lockouts persisted a BSON null when clearing the guest scope.
+    if (ctx.session.uid === 0 && ctx.session.scope === null) ctx.session.scope = PERM.PERM_ALL.toString();
     let user = await UserModel.getById(domainId, ctx.session.uid, ctx.session.scope);
     if (!user) {
         ctx.session.uid = 0;

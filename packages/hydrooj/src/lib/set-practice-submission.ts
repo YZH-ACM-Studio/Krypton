@@ -18,14 +18,10 @@ import { requirePracticePaper, type PracticePaper } from './set-practice';
 import { getSetResultVisibility } from './set-result-visibility';
 import { homeworkShowsObjectiveVerdict } from './homework-objective-verdict';
 import { withSetParticipantBoundary } from './set-participant-boundary';
-import { setProblemFact } from './set-problem-fact';
+import { canSubmitSetPractice, setProblemFact } from './set-problem-fact';
 import { storedSetConfigOrNull } from './set-publication';
 
 const logger = new Logger('set-practice');
-type PracticeKind = NonNullable<RecordDoc['setPractice']>['kind'];
-export function practiceKind(kind: string): kind is PracticeKind {
-    return kind === 'programming' || kind === 'function' || kind === 'program_fill';
-}
 
 export function practiceResult(tdoc: Tdoc, rdoc: RecordDoc) {
     const binding = rdoc.setPractice;
@@ -56,39 +52,40 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
     const domainId = handler.domain._id, uid = handler.user._id;
     if (typeof raw.operationId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(raw.operationId) || typeof raw.code !== 'string'
         || !raw.code.trim() || typeof raw.lang !== 'string' || typeof raw.paperKey !== 'string') throw new ValidationError('submission');
-    if (raw.code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
     const operationId = raw.operationId, code = raw.code.replace(/\r\n/g, '\n');
     const participant = `u:${uid}`;
-    const accepted = await withContestTeamBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
+    const rid = await withContestTeamBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
+        const existing = await record.coll.findOne({ domainId, uid, 'setPractice.tid': tid, 'setPractice.operationId': operationId });
+        if (existing) {
+            // Structured answers use the template's language recorded at acceptance.
+            if (existing.pid !== pid || existing.code !== code || existing.setPractice.paperKey !== raw.paperKey
+                || (existing.setPractice.kind === 'programming' && existing.lang !== raw.lang)) throw new ValidationError('operationId');
+            if (!existing.setPractice.queued) logger.info('resuming accepted domain=%s tid=%s uid=%d pid=%d rid=%s', domainId, tid, uid, pid, existing._id);
+            return existing._id;
+        }
+        if (code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
         const tdoc = await contest.get(domainId, tid);
         const paper = await requirePracticePaper(handler, tdoc, pid);
         if (raw.paperKey !== paper.key) throw new ValidationError('paperKey', null, localizedErrorText`正式计分卷已变更，请重新打开补题。`);
         const { doc } = await readProblem(domainId, pid);
         const fact = setProblemFact(doc);
-        if (!practiceKind(fact.kind)) throw new ValidationError('pid', null, localizedErrorText`该题在补题模式下只读。`);
+        if (!canSubmitSetPractice(fact.kind, doc.config)) throw new ValidationError('pid', null, localizedErrorText`该题在补题模式下只读。`);
         const cfg = doc.config;
         const structured = fact.kind !== 'programming';
         if (structured && cfg?.type !== fact.kind) throw new ValidationError('config');
         const lang = structured ? fact.judged ? cfg.template.lang : '_' : raw.lang as string;
         if (fact.judged && (!setting.langs[lang] || setting.langs[lang].disabled || (cfg?.langs && !cfg.langs.includes(lang)))) throw new ValidationError('lang');
         if (structured) parseStructuredRegionSubmission(fact.kind as 'program_fill' | 'function', cfg.template, code);
-        const key = { domainId, uid, 'setPractice.tid': tid, 'setPractice.operationId': operationId };
-        let rdoc = await record.coll.findOne(key);
-        if (rdoc && (rdoc.pid !== pid || rdoc.code !== code || rdoc.lang !== lang || rdoc.setPractice.paperKey !== paper.key)) throw new ValidationError('operationId');
-        if (!rdoc) {
-            await handler.limitRate('add_record', 60, SystemModel.get('limit.submission_user'), '{{user}}');
-            await handler.limitRate('add_record', 60, SystemModel.get('limit.submission'));
-            const rid = await record.add(domainId, pid, uid, lang, code, false, { type: 'judge',
-                setPractice: { tid, paperKey: paper.key, operationId, kind: fact.kind, judged: fact.judged } });
-            rdoc = await record.get(domainId, rid);
-            if (!rdoc) throw new Error('set_practice_record_missing');
-            logger.info('accepted domain=%s tid=%s uid=%d paper=%s pid=%d rid=%s revision=%d', domainId, tid, uid, paper.key, pid, rid,
-                tdoc.setConfig?.revision ?? tdoc.legacyDeadline.revision);
-        }
-        return { rid: rdoc._id, tdoc };
+        await handler.limitRate('add_record', 60, SystemModel.get('limit.submission_user'), '{{user}}');
+        await handler.limitRate('add_record', 60, SystemModel.get('limit.submission'));
+        const id = await record.add(domainId, pid, uid, lang, code, false, { type: 'judge',
+            setPractice: { tid, paperKey: paper.key, operationId, kind: fact.kind, judged: fact.judged } });
+        logger.info('accepted domain=%s tid=%s uid=%d paper=%s pid=%d rid=%s revision=%d', domainId, tid, uid, paper.key, pid, id,
+            tdoc.setConfig?.revision ?? tdoc.legacyDeadline.revision);
+        return id;
     }));
-    return withSetParticipantBoundary(domainId, tid, participant, async () => {
-        const rdoc = await record.get(domainId, accepted.rid);
+    const accepted = await withSetParticipantBoundary(domainId, tid, participant, async () => {
+        const rdoc = await record.get(domainId, rid);
         if (!rdoc?.setPractice) throw new Error('set_practice_record_missing');
         const problemKey = { domainId, docType: document.TYPE_PROBLEM, docId: pid };
         const userKey = { domainId, uid };
@@ -114,6 +111,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
         } } } }];
         await Promise.all([document.coll.updateOne({ ...problemKey, pendingPracticeSubmits: rdoc._id }, clearReceipt),
             domain.collUser.updateOne({ ...userKey, pendingPracticeSubmits: rdoc._id }, clearReceipt)]);
-        return practiceResult(accepted.tdoc, rdoc);
+        return rdoc;
     });
+    return recordPracticeResult(handler, accepted);
 }

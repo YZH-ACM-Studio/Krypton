@@ -15,7 +15,7 @@ import {
 } from '../lib/problem-config';
 import db from '../service/db';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
-import { setProblemFact } from '../lib/set-problem-fact';
+import { canSubmitSetPractice, setProblemFact } from '../lib/set-problem-fact';
 import { withContestTeamBoundary } from './contest-team-gate';
 import { MaybeArray, NumberKeys } from '../typeutils';
 import { ArgMethod, buildProjection, Time } from '../utils';
@@ -357,7 +357,7 @@ export default class RecordModel {
         );
         const currentConfig = parseProblemConfigObject(currentProblem);
         const currentKind = effectiveProblemKind(currentProblem);
-        if (args.setPractice && (currentKind !== args.setPractice.kind || (currentKind === 'programming' && ['objective', 'subjective', 'submit_answer'].includes(currentConfig?.type)))) {
+        if (args.setPractice && (currentKind !== args.setPractice.kind || !canSubmitSetPractice(currentKind, currentConfig))) {
             throw new ValidationError('setPractice');
         }
         if (

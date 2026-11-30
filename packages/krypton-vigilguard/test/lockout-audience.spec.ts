@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { PERM } from '@hydrooj/common';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { after, beforeEach, describe, it } from 'node:test';
@@ -140,7 +141,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (parent?.filename === lockoutPath) {
         if (request === 'hydrooj/src/model/builtin') {
             return {
-                PERM: { PERM_EDIT_CONTEST: 2 },
+                PERM: { PERM_EDIT_CONTEST: 2, PERM_ALL: PERM.PERM_ALL },
                 PRIV: { PRIV_EDIT_SYSTEM: 1 },
             };
         }
@@ -729,6 +730,7 @@ describe('P2.9 file-collect lockout isolation', () => {
             expect(request.context.status).to.equal(302);
             expect(request.redirects).to.deep.equal([notice]);
             expect(request.context.session.uid).to.equal(0);
+            expect(request.context.session.scope).to.equal(PERM.PERM_ALL.toString());
         }
 
         const recovery = ordinaryBrowserRequestContext('/login', { uid: 70 });

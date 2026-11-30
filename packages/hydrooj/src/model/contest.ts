@@ -29,7 +29,7 @@ import {
 } from '../interface';
 import avatar from '../lib/avatar';
 import { contestScoreboardRankValue } from '../lib/contest-unrank';
-import { requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
+import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { setProblemFact } from '../lib/set-problem-fact';
@@ -2276,10 +2276,10 @@ export async function getScoreboard(
     if (!await canShowScoreboardForUser.call(this, tdoc)) throw new ContestScoreboardHiddenError(tid);
     const setConfig = storedSetConfigOrNull(tdoc);
     const manager = setConfig ? isSetManager(tdoc, this.user) : this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-    const { practicePaperFor, practicePurpose } = require('../lib/set-practice') as typeof import('../lib/set-practice');
     const practiceBoard = practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team'
         && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt) && (!isLocked(tdoc) || config.revealLocked);
-    const practicePaper = practiceBoard && !manager ? await practicePaperFor(this, tdoc) : null;
+    const practiceAccess = practiceBoard && !manager ? require('../lib/set-practice') as typeof import('../lib/set-practice') : null;
+    const practicePaper = practiceAccess ? await practiceAccess.practicePaperFor(this, tdoc) : null;
     const legacyDraw = !setConfig && tdoc.rule === 'exam' && readExamPaperQuotas(tdoc.examPaperQuotas) !== null;
     const legacyStatus = legacyDraw && !manager ? await getStatus(domainId, tid, this.user._id) : null;
     const visibleTdoc = await projectCurrentSetTdoc(tdoc, this.user._id, manager, legacyStatus, practicePaper?.pids);

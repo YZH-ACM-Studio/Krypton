@@ -22,6 +22,10 @@ export function deadlineAfterSwitch(previous: SetLatePolicy, next: SetDeadlineTe
     return endAt;
 }
 
+function practiceSubmitOption(late: SetDeadlineTerms) {
+    return deadlineMode(late) === 'practice' ? { allowPostContestSubmit: true } : {};
+}
+
 export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'beginAt' | 'endAt' | 'entryMode'>, posted: unknown, expectedRevision: number, now: Date, requestedEnd = doc.endAt) {
     const current = legacyDeadlineSettings(doc);
     if (current.revision !== expectedRevision) throw new TypeError('set_config_revision_conflict');
@@ -30,7 +34,7 @@ export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | '
     const endAt = current.late.enabled && !next.enabled
         ? doc.entryMode === 'client_required' ? doc.endAt : deadlineAfterSwitch(current.late, next, doc.endAt, now) : requestedEnd;
     const late = changeDeadlinePolicy(current.late, next, current.revision, doc, now);
-    return { legacyDeadline: { revision: current.revision + 1, late }, endAt,
+    return { ...practiceSubmitOption(next), legacyDeadline: { revision: current.revision + 1, late }, endAt,
         ...(doc.rule === 'homework' ? { penaltySince: next.enabled ? next.onTimeAt : endAt, penaltyRules: next.enabled ? next.rules : {} } : {}) };
 }
 
@@ -54,7 +58,7 @@ export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, r
     ) {
         throw new TypeError('set_structure_locked');
     }
-    return { setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
+    return { ...practiceSubmitOption(next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
 }
 
 export const SET_CONTEST_OPTION_KEYS = [

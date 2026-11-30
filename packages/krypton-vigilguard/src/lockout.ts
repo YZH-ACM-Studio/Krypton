@@ -386,7 +386,7 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
     // doesn't continue calling `next()`.
     if (ctx.session) {
         ctx.session.uid = 0;
-        ctx.session.scope = undefined;
+        ctx.session.scope = PERM.PERM_ALL.toString();
     }
     const notice = `/client-required-notice?tid=${encodeURIComponent(decision.contestId)}`;
     (ctx as any).status = 302;

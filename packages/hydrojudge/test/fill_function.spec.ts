@@ -46,6 +46,7 @@ function context(overrides: Record<string, unknown> = {}) {
     const events: any[] = [];
     return {
         ctx: {
+            request: {},
             config: {
                 type: 'function',
                 template: {

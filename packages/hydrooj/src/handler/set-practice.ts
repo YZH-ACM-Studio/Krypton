@@ -5,7 +5,8 @@ import { NotFoundError } from '../error';
 import { sendProblemAttachment } from '../lib/problem-attachment';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { requirePracticePaper } from '../lib/set-practice';
-import { acceptPractice, practiceKind, practiceResult, readPracticeResult } from '../lib/set-practice-submission';
+import { acceptPractice, practiceResult, readPracticeResult } from '../lib/set-practice-submission';
+import { canSubmitSetPractice } from '../lib/set-problem-fact';
 import record from '../model/record';
 import * as setting from '../model/setting';
 import { PRIV } from '../model/builtin';
@@ -44,7 +45,7 @@ export class SetPracticeHandler extends Handler {
             const latest = rid ? await record.get(domainId, rid) : await record.coll.findOne({ domainId, uid: this.user._id, pid, 'setPractice.tid': tid, 'setPractice.paperKey': paper.key }, { sort: { _id: -1 } });
             if (rid) await readPracticeResult(this, tdoc, paper, latest, pid);
             statement = { pid, title: doc.title, kind, content: projected.content,
-                submission: practiceKind(kind) ? { url: this.url('set_practice_problem', { tid, pid }), paperKey: paper.key,
+                submission: canSubmitSetPractice(kind, doc.config) ? { url: this.url('set_practice_problem', { tid, pid }), paperKey: paper.key,
                     languages: Object.fromEntries(Object.entries(setting.langs).filter(([id, lang]) => id !== '_' && !lang.disabled && (!doc.config?.langs || doc.config.langs.includes(id))).map(([id, lang]) => [id, lang.display || id])),
                     recent: latest ? { ...practiceResult(tdoc, latest), url: this.url('set_practice_result', { tid, pid, rid: latest._id }) } : null } : null,
                 programmingStatement: projected.programmingStatementView, config: projected.config,

@@ -15,7 +15,6 @@ Module._load = function (name, parent, ...args) {
         if (name === '../model/record') return fakeRecord;
         if (name === '../model/contest') return {};
         if (name === '../model/user') return users;
-        if (name === './set-practice-submission') return { practiceKind: (kind) => ['programming', 'function', 'program_fill'].includes(kind) };
         if (name === '../model/set-round') return { participantKey: String,
             scoringRoundPapers: async () => [{ _id: first, participantKey: '7', paperPids: [1, 2, 3] }],
             listRounds: async () => [first, last].map((_id) => ({ _id, paperPids: [1, 2, 3] })) };
@@ -50,7 +49,7 @@ it('isolates the scoring paper and set, keeps official rank and total and distin
                 ...['60', '-', '-'].map((value) => ({ type: 'record' as const, value }))],
         ];
         const dict = { 7: { uname: 'student7' } };
-        await attachPracticeScores(doc, rows, dict, { 1: {}, 2: { problemKind: 'function' }, 3: { problemKind: 'single' } }, new Map([[7, first]]));
+        await attachPracticeScores(doc, rows, dict, { 1: {}, 2: { problemKind: 'function' }, 3: { config: { type: 'objective' } } }, new Map([[7, first]]));
         assert.deepEqual(rows[1].slice(3).map((cell) => cell.practice),
             [{ formal: 60, best: 80, pending: false }, { formal: null, best: 0, pending: false }, { formal: null, best: null, pending: false }]);
         assert.deepEqual([rows[1][0].value, rows[1][2].value], ['1', '60']);

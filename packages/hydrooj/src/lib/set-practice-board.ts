@@ -6,8 +6,9 @@ import record from '../model/record';
 import { participantKey, scoringRoundPapers } from '../model/set-round';
 import user from '../model/user';
 import { effectiveLockoutWindow } from './contest-lockout';
-import { practicePaperFromRound, practicePurpose } from './set-practice';
-import { practiceKind } from './set-practice-submission';
+import { practicePaperFromRound } from './set-practice';
+import { practicePurpose } from './set-publication';
+import { canSubmitSetPractice } from './set-problem-fact';
 
 type Cell = NonNullable<ScoreboardNode['practice']>;
 interface Best { _id: { uid: number; paper: string; pid: number }; best: number | null; pending: number; accepted: number }
@@ -45,7 +46,7 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
         if (cell.type !== 'problem') continue;
         const pid = Number(cell.raw);
         if (!pdict[pid]) throw new Error('set_practice_board_problem_missing');
-        cell.practiceColumn = practiceKind(effectiveProblemKind(pdict[pid])) ? 'code' : 'readonly';
+        cell.practiceColumn = canSubmitSetPractice(effectiveProblemKind(pdict[pid]), pdict[pid].config) ? 'code' : 'readonly';
         problems.set(pid, i);
     }
     if (!problems.size) return;

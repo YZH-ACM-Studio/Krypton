@@ -9,6 +9,7 @@ import {
 import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError } from '../error';
 import type { Tdoc } from '../interface';
+import { legacyDeadlineSettings } from './set-settings-edit';
 
 const logger = new Logger('set-publication');
 
@@ -44,9 +45,17 @@ export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
     }
 }
 
+export function practicePurpose(tdoc: Tdoc) {
+    const config = storedSetConfigOrNull(tdoc);
+    const purpose = config?.purpose ?? tdoc.rule;
+    if (purpose !== 'homework' && purpose !== 'exam') return null;
+    const late = config?.settings.late ?? (tdoc.legacyDeadline && legacyDeadlineSettings(tdoc).late);
+    if (!late || deadlineMode(late) !== 'practice' || (config && config.publication !== 'published')) return null;
+    return purpose;
+}
+
 export async function setPracticeLink(handler: Pick<import('../service/server').Handler, 'user' | 'domain' | 'session' | 'url'>, tdoc: Tdoc, browser: boolean) {
-    const late = tdoc.setConfig?.settings.late ?? tdoc.legacyDeadline?.late;
-    if (!browser || !late || deadlineMode(late) !== 'practice') return null;
+    if (!browser || !practicePurpose(tdoc)) return null;
     const { practicePaperFor } = require('./set-practice') as typeof import('./set-practice');
     return (await practicePaperFor(handler, tdoc)) ? handler.url('set_practice', { tid: tdoc.docId }) : null;
 }

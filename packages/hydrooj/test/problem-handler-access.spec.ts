@@ -473,7 +473,7 @@ const emptyModel = {
     async updateStatus(...args: any[]) {
         calls.contestUpdates.push(args);
     },
-    canShowSelfRecord() {
+    async canShowSelfRecordForUser() {
         return true;
     },
     isDone() {
@@ -5190,7 +5190,7 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         expect(calls.contestUpdates).to.deep.equal([]);
     });
 
-    it('stores an eligible post-contest submission as personal practice without updating contest status', async () => {
+    for (const pretest of [false, true]) it(`stores a post-contest ${pretest ? 'pretest' : 'judged submission'} outside formal contest records`, async () => {
         const handler = makeHandler(ProblemSubmitHandler, {});
         handler.pdoc = {
             domainId: 'system',
@@ -5209,13 +5209,14 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         handler.tsdoc = { attend: 1 };
         contestOngoing = false;
 
-        await handler.post('forged', 'cpp', 'int main() { return 0; }', false, [], 'contest' as any);
+        await handler.post('forged', 'cpp', 'int main() { return 0; }', pretest, pretest ? ['42'] : [], 'contest' as any);
 
         expect(calls.recordAdd).to.have.length(1);
-        expect(calls.recordAdd[0][6]).to.deep.include({
-            contest: undefined,
-            type: 'judge',
-        });
+        const options = calls.recordAdd[0][6];
+        expect(options.type).to.equal(pretest ? 'pretest' : 'judge');
+        expect(options.contest).to.equal(undefined);
+        expect(options.contestContext).to.equal(undefined);
+        if (pretest) expect(options.input).to.deep.equal(['42']);
         expect(calls.contestUpdates).to.deep.equal([]);
         expect(handler.response.body).to.deep.equal({ rid: 'rid' });
     });

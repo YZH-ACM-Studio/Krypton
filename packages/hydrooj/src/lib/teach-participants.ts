@@ -8,6 +8,7 @@ import {
     ValidationError,
 } from '../error';
 import type { Udict } from '../interface';
+import { practicePurpose } from './set-publication';
 import { assertTeachManage, type TeachActor, type TeachDoc } from './teach-access';
 import { logger } from '../logger';
 import { PERM, PRIV } from '../model/builtin';
@@ -287,7 +288,6 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
     }
     if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     if (!practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {
-        const { practicePurpose } = require('./set-practice') as typeof import('./set-practice');
         if (practicePurpose(doc as import('../interface').Tdoc) === 'homework') {
             const { default: record } = require('../model/record') as typeof import('../model/record');
             const missed = await record.coll.distinct('uid', { domainId, 'setPractice.tid': id, 'setPractice.paperKey': 'fixed', scoreCancellation: { $exists: false } });

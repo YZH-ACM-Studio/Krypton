@@ -1,5 +1,11 @@
 import { effectiveProblemKind, type ProblemKind, type SetProblemFact } from '@hydrooj/common';
 
+export function canSubmitSetPractice(kind: ProblemKind, config: unknown): kind is 'programming' | 'function' | 'program_fill' {
+    if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return false;
+    const type = typeof config === 'object' && config !== null && 'type' in config ? config.type : undefined;
+    return type !== 'objective' && type !== 'subjective' && type !== 'submit_answer';
+}
+
 function configMode(config: unknown): string | null {
     if (typeof config !== 'object' || config === null || Array.isArray(config)) return null;
     const mode = (config as { mode?: unknown }).mode;

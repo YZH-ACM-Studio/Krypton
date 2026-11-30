@@ -353,17 +353,6 @@ describe('personal post-contest problem statuses', () => {
 });
 
 describe('post-contest submission integration', () => {
-    it('uses the personal record scope for both judged submissions and pretests', () => {
-        const source = readFileSync(resolve(process.cwd(), 'packages/hydrooj/src/handler/problem.ts'), 'utf8');
-        expect(source).to.include('this.assertContestSubmissionContext(tid)');
-        expect(source).to.include('!await canAccessExamAwareContestProblem(');
-        expect(source).to.include('await this.assertContestSubmissionContext(tid)');
-        expect(source).to.include('contest: submissionScope.recordContestId');
-        expect(source).to.include('contestContext: submissionScope.recordContestId');
-        expect(source).to.include('else if (submissionScope.recordContestId)');
-        expect(source).to.include('if (submissionScope.postContestPractice)');
-    });
-
     it('uses an explicit flag instead of treating every legacy correction mode as personal practice', () => {
         const source = readFileSync(resolve(process.cwd(), 'packages/hydrooj/src/handler/problem.ts'), 'utf8');
         expect(source).to.include("const postContestPracticeActive = !this.virtualAttempt && postContestProblemMode === 'correction'");

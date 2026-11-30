@@ -142,3 +142,5 @@ wiki_help: Help
 确认后才能重测虚拟参赛记录: Confirmation is required to rejudge virtual contest records
 比赛或 VP 提交不能使用真实性训练上下文: Contest and virtual contest submissions cannot use a practice integrity context
 虚拟参赛记录不能被 hack: Virtual contest records cannot be hacked
+正式计分卷已变更，请重新打开补题。: Your scoring paper has changed. Reopen practice to continue.
+该题在补题模式下只读。: This problem is read-only in practice.

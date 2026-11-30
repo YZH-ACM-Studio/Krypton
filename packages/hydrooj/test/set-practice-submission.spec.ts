@@ -13,7 +13,7 @@ const emptyCounter: Pick<Collection, 'updateOne'> = { updateOne: async () => ({ 
 const documents = { TYPE_PROBLEM: 10, coll: emptyCounter };
 const domain = { collUser: emptyCounter };
 const mock = {
-    coll: { findOne: async () => rdoc, updateOne: async () => { rdoc.setPractice.queued = true; } },
+    coll: { findOne: async (key) => rdoc?.setPractice.operationId === key['setPractice.operationId'] ? rdoc : null, updateOne: async () => { rdoc.setPractice.queued = true; } },
     get: async () => rdoc, submissionPriority: async () => 0,
     add: async (domainId, pid, uid, lang, code, immediate, options) => {
         assert.equal(immediate, false);
@@ -67,6 +67,26 @@ describe('practice submissions', () => {
         assert.equal(rdoc, null); selected = 'new'; await assert.rejects(request('programming')); assert.equal(rdoc, null);
         selected = 'fixed'; await request('programming');
         await assert.rejects(request('programming', '', { code: 'different' })); assert.equal(judgeCount, 1);
+    });
+    it('rejects legacy read-only judge configurations before recording a submission', async () => {
+        for (const type of ['objective', 'subjective', 'submit_answer']) {
+            await assert.rejects(acceptPractice(handler, tid, 1, { code: 'x', lang: 'cpp', operationId: '12345678-abcd-1234', paperKey: 'fixed' },
+                async () => ({ doc: { config: { type } } })), { params: ['pid', null, '该题在补题模式下只读。'] });
+        }
+        assert.equal(rdoc, null); assert.equal(judgeCount, 0);
+    });
+    it('finishes an accepted enqueue after closure without reopening submission or verdict access', async () => {
+        failQueue = true;
+        await assert.rejects(request('programming'), /queue unavailable/);
+        const rid = rdoc._id;
+        allowed = false; failQueue = false;
+        for (const change of [{ code: 'changed' }, { lang: 'other' }, { paperKey: 'other' }, { operationId: 'different-attempt-123' }]) {
+            await assert.rejects(request('programming', '', change));
+        }
+        assert.equal(judgeCount, 0);
+        await assert.rejects(request('programming'), /closed/);
+        assert.equal(rdoc._id, rid); assert.equal(rdoc.setPractice.queued, true); assert.equal(judgeCount, 1);
+        await assert.rejects(request('programming'), /closed/); assert.equal(judgeCount, 1);
     });
     it('retries a failed queue write with the original record', async () => {
         failQueue = true; await assert.rejects(request('programming'), /queue unavailable/);

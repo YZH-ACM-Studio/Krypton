@@ -247,7 +247,7 @@ class SetSettingsHandler extends Handler {
             || before.retake.pick !== after.retake.pick || before.retake.passScore !== after.retake.passScore));
         const lockChanged = (loaded.tdoc.lockAt?.getTime() ?? null) !== (lockAt?.getTime() ?? null);
         const patch = {
-            ...basicPatch, setConfig: result.setConfig, lockAt, langs, ...contestOptions,
+            ...basicPatch, lockAt, langs, ...contestOptions, ...result,
             ...(lockChanged ? { unlocked: false } : {}),
             ...(needsRecalc ? { statusRecalcToken: randomUUID() } : {}),
         };
@@ -274,7 +274,7 @@ class SetSettingsHandler extends Handler {
         );
         this.response.template = null;
         this.response.body = { basic: setBasicInfo(candidate), settings: result.setConfig.settings, revision: result.setConfig.revision, langs,
-            lockAt: lockAt?.toISOString() ?? null, ...setContestOptions({ ...loaded.tdoc, ...contestOptions }) };
+            lockAt: lockAt?.toISOString() ?? null, ...setContestOptions({ ...loaded.tdoc, ...patch }) };
     }
 }
 

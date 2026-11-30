@@ -55,6 +55,21 @@ describe('post-deadline grading', () => {
         }
     });
 
+    it('opens the historical submit switch only when the teacher selects free practice', () => {
+        for (const purpose of ['homework', 'exam'] as const) {
+            const old = createDraftConfig(purpose);
+            const historic = { rule: purpose, allowPostContestSubmit: false, allowPostContestView: false, beginAt, endAt, penaltySince: endAt };
+            for (const [late, expected] of [[{ enabled: false }, false], [practice, true]] as const) {
+                const unified = { ...historic, ...planSetSettingsUpdate(old, { ...old.settings, late }, 0, old.revision) };
+                const legacy = { ...historic, ...planLegacyDeadline(historic, late, 1, beginAt) };
+                for (const doc of [unified, legacy]) {
+                    expect(setContestOptions(doc).allowPostContestSubmit).to.equal(expected);
+                    expect(setContestOptions(doc).allowPostContestView).to.equal(false);
+                }
+            }
+        }
+    });
+
     it('retains the accepted-time discount across late judge results, recounts, and later manual grading', () => {
         const next = planSetSettingsUpdate(config, { ...config.settings, late: practice }, 1, 1, { beginAt, endAt }, switched).setConfig;
         const stored = parseSetConfig(JSON.parse(JSON.stringify(next)));

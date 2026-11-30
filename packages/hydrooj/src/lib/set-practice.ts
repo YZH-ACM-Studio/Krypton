@@ -1,4 +1,4 @@
-import { activePaperPids, asExamPaperDate, deadlineMode, pointsForIssuedRound, resolveExamPaperPids, type SetPaperPoints } from '@hydrooj/common';
+import { activePaperPids, asExamPaperDate, pointsForIssuedRound, resolveExamPaperPids, type SetPaperPoints } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { ContestNotFoundError, ForbiddenError, NotAssignedError, ValidationError } from '../error';
@@ -13,21 +13,11 @@ import { decideContainerVisibility } from './container-visibility';
 import { assertCourseExamWatchGate } from './course-exam-gate';
 import { assertSetAudience } from './set-participation-access';
 import { canUseSetCapability } from './set-permissions';
-import { storedSetConfigOrNull } from './set-publication';
-import { legacyDeadlineSettings } from './set-settings-edit';
+import { practicePurpose, storedSetConfigOrNull } from './set-publication';
 
 const logger = new Logger('set-practice');
 export interface PracticePaper { key: string; pids: number[]; points?: SetPaperPoints }
 type Actor = Pick<Handler, 'domain' | 'user' | 'session'>;
-
-export function practicePurpose(tdoc: Tdoc) {
-    const config = storedSetConfigOrNull(tdoc);
-    const purpose = config?.purpose ?? tdoc.rule;
-    if (purpose !== 'homework' && purpose !== 'exam') return null;
-    const late = config?.settings.late ?? (tdoc.legacyDeadline && legacyDeadlineSettings(tdoc).late);
-    if (!late || deadlineMode(late) !== 'practice' || (config && config.publication !== 'published')) return null;
-    return purpose;
-}
 
 type PracticeRound = { _id: ObjectId; paperPids: number[]; issuedWithPaperPoints?: true };
 type PracticeStatus = Awaited<ReturnType<typeof contest.getStatus>>;
@@ -56,38 +46,41 @@ export async function scoringPracticePaper(tdoc: Tdoc, uid: number, status: Prac
     return practicePaperFromRound(tdoc, status, round);
 }
 
-export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Date()): Promise<PracticePaper | null> {
+export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Date(), denied?: (reason: string) => void): Promise<PracticePaper | null> {
+    const reject = (reason: string): null => { denied?.(reason); return null; };
     const purpose = practicePurpose(tdoc);
-    if (!purpose || !allowsPostContestView(tdoc) || !allowsPostContestSubmit(tdoc) || handler.domain._id !== tdoc.domainId) return null;
+    if (!purpose || !allowsPostContestView(tdoc) || !allowsPostContestSubmit(tdoc)) return reject('practice_closed');
+    if (handler.domain._id !== tdoc.domainId) return reject('wrong_domain');
     const unlock = effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt;
     if (!(unlock instanceof Date) || !Number.isFinite(+unlock)) throw new TypeError('set_practice_invalid_end');
-    if (now < unlock) return null;
+    if (now < unlock) return reject('before_unlock');
     const { user } = handler;
     const homework = purpose === 'homework';
-    if (user.own(tdoc) || user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST)
-        || !user.hasPriv(PRIV.PRIV_USER_PROFILE) || !user.hasPerm(PERM.PERM_SUBMIT_PROBLEM)
+    if (user.own(tdoc) || user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST)) return reject('manager');
+    if (!user.hasPriv(PRIV.PRIV_USER_PROFILE) || !user.hasPerm(PERM.PERM_SUBMIT_PROBLEM)
         || !user.hasPerm(homework ? PERM.PERM_VIEW_HOMEWORK : PERM.PERM_VIEW_CONTEST)
-        || !user.hasPerm(homework ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST)) return null;
+        || !user.hasPerm(homework ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST)) return reject('participant_permission');
     const guard = (global.Hydro.model as unknown as { vigilguard?: { clientSessionKeyFromSession(session: unknown): string; currentClientSession(key: string): Promise<unknown> } }).vigilguard;
     const sessionKey = guard?.clientSessionKeyFromSession(handler.session);
-    if (sessionKey && await guard.currentClientSession(sessionKey)) return null;
-    if (!await canUseSetCapability(tdoc, user, 'answer', now)) return null;
+    if (sessionKey && await guard.currentClientSession(sessionKey)) return reject('client_session');
+    if (!await canUseSetCapability(tdoc, user, 'answer', now)) return reject('answer_permission');
     const status = await contest.getStatus(tdoc.domainId, tdoc.docId, user._id);
-    if (tdoc._code && !status?.attend) return null;
+    if (tdoc._code && !status?.attend) return reject('invite_unused');
     try {
         await decideContainerVisibility(tdoc.domainId, tdoc, user);
         await assertSetAudience(tdoc.domainId, tdoc, user, purpose, 'participant');
         await assertCourseExamWatchGate({ domainId: tdoc.domainId, user, contest: tdoc });
     } catch (err) {
-        if (err instanceof ContestNotFoundError || err instanceof ForbiddenError || err instanceof NotAssignedError || err instanceof ValidationError) return null;
+        if (err instanceof ContestNotFoundError || err instanceof ForbiddenError || err instanceof NotAssignedError || err instanceof ValidationError) return reject(err.name);
         throw err;
     }
-    return scoringPracticePaper(tdoc, user._id, status);
+    return (await scoringPracticePaper(tdoc, user._id, status)) ?? reject('no_scoring_paper');
 }
 
 export async function requirePracticePaper(handler: Actor, tdoc: Tdoc, pid?: number) {
-    const paper = await practicePaperFor(handler, tdoc);
+    let reason = 'outside_scoring_paper';
+    const paper = await practicePaperFor(handler, tdoc, new Date(), (value) => { reason = value; });
     if (paper && (pid === undefined || paper.pids.includes(pid))) return paper;
-    logger.info('access denied domain=%s tid=%s uid=%d pid=%s reason=%s', tdoc.domainId, tdoc.docId, handler.user._id, String(pid ?? ''), paper ? 'outside_scoring_paper' : 'practice_unavailable');
+    logger.info('access denied domain=%s tid=%s uid=%d pid=%s reason=%s', tdoc.domainId, tdoc.docId, handler.user._id, String(pid ?? ''), reason);
     throw new ContestNotFoundError(tdoc.domainId, tdoc.docId);
 }

@@ -83,6 +83,8 @@ interface ContestFormState {
 }
 
 interface HomeworkFormState {
+  deadlineRevision?: number;
+  deadlinePractice?: boolean;
   title: string;
   content: string;
   beginDate: string;
@@ -666,8 +668,13 @@ describe('homework form body', () => {
 
   it('posts the legacy homework update fields without configured end dates, course links, or null scores', async () => {
     const api = await loadLegacyForms();
-    const state = homeworkState();
+    const state = homeworkState({ deadlineRevision: 0, deadlinePractice: false });
     const body = api.homeworkFormBody(state);
+    expect(body.get('deadlinePractice')).toBe('false');
+    expect(body.get('deadlineRevision')).toBe('0');
+    const old = api.homeworkFormBody(homeworkState());
+    expect(old.has('deadlineRevision')).toBe(false);
+    expect(old.has('deadlinePractice')).toBe(false);
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/homework.ts'), 'HomeworkEditHandler').filter(
       (name) => !['tid', 'fromCourse', 'chapter', 'endAtDate', 'endAtTime'].includes(name) && (name !== 'problemScores' || state.scores !== null),
     );

@@ -322,6 +322,7 @@ describe('personal post-contest problem statuses', () => {
             contest: { $exists: false },
             contestTeamId: { $exists: false },
             virtualAttemptId: { $exists: false },
+            setPractice: { $exists: false },
             hackTarget: { $exists: false },
             input: { $exists: false },
         });
@@ -336,6 +337,7 @@ describe('personal post-contest problem statuses', () => {
             { _id: rid, pid: 1, status: 1, contest: '000000000000000000000001' },
             { _id: rid, pid: 1, status: 1, contestTeamId: 'team' },
             { _id: rid, pid: 1, status: 1, virtualAttemptId: 'vp-attempt' },
+            { _id: rid, pid: 1, status: 1, setPractice: { paperKey: 'fixed' } },
             { _id: rid, pid: 1, status: 1, hackTarget: 'target-rid' },
             { _id: rid, pid: 1, status: 1, input: 'self-test' },
         ]) {

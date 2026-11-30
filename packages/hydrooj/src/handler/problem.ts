@@ -2487,7 +2487,8 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         }
         if (!this.response.body.tdoc) {
             if (this.psdoc?.rid) {
-                this.response.body.rdoc = await record.get(this.pdoc.domainId, this.psdoc.rid);
+                const recent = await record.get(this.pdoc.domainId, this.psdoc.rid);
+                if (recent && !recent.setPractice) this.response.body.rdoc = recent;
             }
             const canEditContest = this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
             const canBrowseAssignRestricted = canBrowseAssignRestrictedContests(this.user);

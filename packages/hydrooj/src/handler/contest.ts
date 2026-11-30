@@ -1651,6 +1651,15 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
                       : Promise.resolve([]),
               ])
             : [hiddenContestRecords, []];
+        const correction = this.response.body.correction;
+        if (correction) {
+            for (const [pid, entry] of Object.entries(correction) as [string, { rid: ObjectId }][]) {
+                if (this.response.body.rdict[String(entry.rid)]?.setPractice) delete correction[pid];
+            }
+            for (const rid of Object.keys(this.response.body.rdict)) {
+                if (this.response.body.rdict[rid]?.setPractice) delete this.response.body.rdict[rid];
+            }
+        }
         if (teamMode && this.response.body.rdocs.length) {
             Object.assign(
                 this.response.body.udict,

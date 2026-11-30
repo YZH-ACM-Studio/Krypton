@@ -11,11 +11,12 @@ const fixture = { domainId: 'class', docId: 1, title: '试题', problemKind: 'pr
     config: { type: 'default' }, additional_file: [{ name: 'example.png' }] };
 Module._load = function (name, parent, ...args) {
     if (parent?.filename.endsWith('/handler/set-practice.ts')) {
-        if (name === '../service/server') return { Handler: class {}, route: () => () => {}, Types: {} };
+        if (name === '../service/server') return { Handler: class {}, route: () => () => {}, query: () => () => {}, Types: {} };
         if (name === '../model/contest') return { get: async (domain) => { assert.equal(domain, 'class'); return { docId: tid, title: '作业' }; } };
         if (name === '../lib/set-practice') return { requirePracticePaper: async (_h, _doc, pid) => {
             reads.push('gate'); if (pid !== undefined && pid !== 1) throw new Error('outside'); return { key: 'fixed', pids: [1] };
         } };
+        if (name === '../model/record' || name === '../model/setting' || name === '../lib/set-practice-submission') return {};
         if (name === '../model/problem') return { PROJECTION_CONTEST_DETAIL: [], getList: async () => { reads.push('list'); return { 1: fixture }; },
             get: async () => { reads.push('read'); return fixture; } };
         if (name === '../lib/problem-attachment') return { sendProblemAttachment: async (_h, path) => reads.push(path) };

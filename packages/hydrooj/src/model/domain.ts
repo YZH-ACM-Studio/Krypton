@@ -373,8 +373,9 @@ class DomainModel {
     static async incUserInDomain(domainId: string, uid: number, field: string, n: number = 1) {
         // @ts-ignore
         const dudoc = await DomainModel.getDomainUser(domainId, { _id: uid });
-        dudoc[field] = dudoc[field] + n || n;
-        await DomainModel.setUserInDomain(domainId, uid, { [field]: dudoc[field] });
+        const updated = await collUser.findOneAndUpdate({ domainId, uid }, { $inc: { [field]: n } }, { upsert: true, returnDocument: 'after' });
+        dudoc[field] = updated[field];
+        deleteUserCache(await UserModel.getById(domainId, uid));
         return dudoc;
     }
 

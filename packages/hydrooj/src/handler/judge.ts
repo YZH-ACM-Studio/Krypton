@@ -105,7 +105,7 @@ export class JudgeResultCallbackContext {
                 { upsert: true },
             );
         } else {
-            const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, $inc);
+            const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, $inc, { judgeRun: this.task.setPractice?.run ?? null });
             body.key = 'next';
             if (rdoc) this.ctx.broadcast('record/change', rdoc, $set, $push, body);
         }
@@ -114,7 +114,7 @@ export class JudgeResultCallbackContext {
     static async next(domainId: string, rid: ObjectId, body: Partial<JudgeResultBody>) {
         const { $set, $push, $unset, $inc } = processPayload(body);
         body.key = 'next';
-        const rdoc = await record.update(domainId, rid, $set, $push, $unset, $inc);
+        const rdoc = await record.update(domainId, rid, $set, $push, $unset, $inc, { judgeRun: null });
         if (rdoc) app.broadcast('record/change', rdoc, $set, $push, body);
     }
 
@@ -125,6 +125,8 @@ export class JudgeResultCallbackContext {
 
     static async postJudge(rdoc: RecordDoc, context?: JudgeResultCallbackContext) {
         if (rdoc.contest?.toString().startsWith('0'.repeat(23))) return;
+        if (rdoc.setPractice) logger.info('practice graded domain=%s tid=%s paper=%s uid=%d pid=%d rid=%s status=%d score=%d',
+            rdoc.domainId, rdoc.setPractice.tid, rdoc.setPractice.paperKey, rdoc.uid, rdoc.pid, rdoc._id, rdoc.status, rdoc.score);
         const accept = rdoc.status === builtin.STATUS.STATUS_ACCEPTED;
         const updated = await problem.updateStatus(rdoc.domainId, rdoc.pid, rdoc.uid, rdoc._id, rdoc.status, rdoc.score);
         if (rdoc.virtualAttemptId) {
@@ -185,7 +187,7 @@ export class JudgeResultCallbackContext {
             return;
         }
 
-        const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset);
+        const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, undefined, { judgeRun: this.task.setPractice?.run ?? null });
         if (rdoc) {
             body.key = 'end';
             bus.broadcast('record/change', rdoc, null, null, body); // trigger a full update
@@ -199,7 +201,7 @@ export class JudgeResultCallbackContext {
         const $unset: any = { progress: '' };
         $set.judgeAt = new Date();
         $set.judger = body.judger ?? 1;
-        const rdoc = await record.update(domainId, rid, $set, $push, $unset);
+        const rdoc = await record.update(domainId, rid, $set, $push, $unset, undefined, { judgeRun: null });
         if (rdoc) {
             body.key = 'end';
             app.broadcast('record/change', rdoc, null, null, body); // trigger a full update
@@ -215,7 +217,8 @@ export class JudgeResultCallbackContext {
 
     reset() {
         return this.operationPromise.then(async () => {
-            const rdoc = await record.reset(this.task.domainId, this.task.rid, false);
+            const rdoc = await record.reset(this.task.domainId, this.task.rid, false, this.task.setPractice ? this.task.setPractice.run ?? null : undefined);
+            if (this.task.setPractice && !rdoc) return null;
             this.ctx.broadcast('record/change', rdoc);
             return task.add(this.task);
         });

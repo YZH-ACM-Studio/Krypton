@@ -198,7 +198,7 @@ export default class RecordModel {
         let rdocs: RecordDoc[];
         const _rids = rids instanceof Array ? rids : rids instanceof ObjectId ? [rids] : [rids._id];
         if (!_rids.length) return null;
-        if (rids instanceof Array || rids instanceof ObjectId || ObjectId.isValid(rids.toString())) {
+        if (rids instanceof Array || rids instanceof ObjectId || rids.setPractice || ObjectId.isValid(rids.toString())) {
             rdocs = await RecordModel.getMulti(domainId, { _id: { $in: _rids } }, { readPreference: 'primary' }).toArray();
         } else rdocs = [rids];
         if (!rdocs.length) return null;
@@ -269,6 +269,7 @@ export default class RecordModel {
             virtualAttemptId?: ObjectId;
             sourceContestId?: ObjectId;
             setAutoSave?: { id: string; hash: string };
+            setPractice?: RecordDoc['setPractice'];
             /** Content timestamp from an already persisted legacy exam answer during hand-in. */
             legacyDraftAcceptedAt?: Date;
         } = { type: 'judge' },
@@ -294,6 +295,10 @@ export default class RecordModel {
         const contestContext = args.contestContext || args.contest;
         let isContest = !!args.contest;
         if (args.contest) data.contest = args.contest;
+        if (args.setPractice) {
+            if (args.type !== 'judge' || args.contest || args.practiceContext || args.virtualAttemptId || args.sourceContestId) throw new ValidationError('setPractice');
+            data.setPractice = args.setPractice;
+        }
         if (args.files) data.files = args.files;
         if (args.hackTarget) data.hackTarget = args.hackTarget;
         if (args.notify) data.notify = true;
@@ -352,6 +357,9 @@ export default class RecordModel {
         );
         const currentConfig = parseProblemConfigObject(currentProblem);
         const currentKind = effectiveProblemKind(currentProblem);
+        if (args.setPractice && (currentKind !== args.setPractice.kind || (currentKind === 'programming' && ['objective', 'subjective', 'submit_answer'].includes(currentConfig?.type)))) {
+            throw new ValidationError('setPractice');
+        }
         if (
             args.type !== 'generate' &&
             ['program_fill', 'function'].includes(currentConfig?.type) &&
@@ -504,6 +512,7 @@ export default class RecordModel {
         $push?: PushOperator<RecordDoc>,
         $unset?: OnlyFieldsOfType<RecordDoc, any, true | '' | 1>,
         $inc?: Partial<Record<NumberKeys<RecordDoc>, number>>,
+        options: { judgeRun?: string | null; renewPracticeRun?: boolean } = {},
     ): Promise<RecordDoc | null> {
         const $update: UpdateFilter<RecordDoc> = {};
         if ($set && Object.keys($set).length) $update.$set = $set;
@@ -512,15 +521,22 @@ export default class RecordModel {
         if ($inc && Object.keys($inc).length) $update.$inc = $inc;
         if (_id instanceof Array) {
             for (const chunk of recalcChunks(_id)) {
-                await Promise.all(chunk.map((rid) => RecordModel.update(domainId, rid, $set, $push, $unset, $inc)));
+                await Promise.all(chunk.map((rid) => RecordModel.update(domainId, rid, $set, $push, $unset, $inc, options)));
             }
             return null;
         }
         if (Object.keys($update).length) {
             const scoringFields = new Set(['score', 'status', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
-            if ([$set, $push, $unset, $inc].some((update) => Object.keys(update ?? {}).some((field) => scoringFields.has(field)))) {
+            const affectsScore = [$set, $push, $unset, $inc].some((update) => Object.keys(update ?? {}).some((field) => scoringFields.has(field)));
+            if (options.judgeRun !== undefined || affectsScore) {
                 const current = await RecordModel.get(domainId, _id);
-                if (current?.setRoundId) {
+                if (current?.setPractice) {
+                    if (options.judgeRun !== undefined) return RecordModel.coll.findOneAndUpdate(
+                        { domainId, _id, judgeAt: null, 'setPractice.run': options.judgeRun }, $update, { returnDocument: 'after' },
+                    );
+                    if (options.renewPracticeRun) $update.$set = { ...$update.$set, 'setPractice.run': new ObjectId().toHexString() };
+                }
+                if (affectsScore && current?.setRoundId) {
                     return RecordModel.withSetScoreMutation(current, () => RecordModel.coll.findOneAndUpdate(
                         { _id, domainId }, $update, { returnDocument: 'after' },
                     ));
@@ -546,7 +562,7 @@ export default class RecordModel {
         return res.modifiedCount;
     }
 
-    static async reset(domainId: string, rid: MaybeArray<ObjectId>, isRejudge: boolean) {
+    static async reset(domainId: string, rid: MaybeArray<ObjectId>, isRejudge: boolean, interruptedPracticeRun?: string | null) {
         const rids = Array.isArray(rid) ? rid : [rid];
         if (isRejudge) {
             const rdocs = await RecordModel.coll.find({ domainId, _id: { $in: rids } }, { readPreference: 'primary' }).toArray();
@@ -572,6 +588,7 @@ export default class RecordModel {
             judgeAt: null,
             judger: null,
         };
+        if (interruptedPracticeRun !== undefined) return RecordModel.update(domainId, rid, upd, undefined, undefined, undefined, { judgeRun: interruptedPracticeRun });
         if (isRejudge) upd.rejudged = true;
         const [rdocs] = await Promise.all([
             RecordModel.coll.find({ _id: { $in: rids }, judgeAt: { $exists: true, $ne: null } }).toArray(),
@@ -599,7 +616,7 @@ export default class RecordModel {
                 })),
             );
         }
-        return RecordModel.update(domainId, rid, upd, undefined, isRejudge ? { scoreCancellation: '' } : undefined);
+        return RecordModel.update(domainId, rid, upd, undefined, isRejudge ? { scoreCancellation: '' } : undefined, undefined, { renewPracticeRun: isRejudge });
     }
 
     static async resetCanceledScore(domainId: string, rid: ObjectId, expectedCancellationAt: Date) {
@@ -634,6 +651,7 @@ export default class RecordModel {
                     judgeAt: null,
                     judger: null,
                     rejudged: true,
+                    ...(current.setPractice ? { 'setPractice.run': new ObjectId().toHexString() } : {}),
                 },
                 $unset: {
                     progress: '',
@@ -790,6 +808,8 @@ export async function apply(ctx: Context) {
         db.ensureIndexes(
             RecordModel.coll,
             { key: { domainId: 1, pid: 1 }, name: 'delete' },
+            { key: { domainId: 1, 'setPractice.tid': 1, uid: 1, 'setPractice.operationId': 1 },
+                name: 'setPracticeOperation', unique: true, partialFilterExpression: { 'setPractice.tid': { $exists: true } } },
             { key: { domainId: 1, contest: 1, _id: -1 }, name: 'basic' },
             { key: { domainId: 1, contest: 1, uid: 1, _id: -1 }, name: 'withUser' },
             { key: { domainId: 1, uid: 1, pid: 1, status: 1, contest: 1 }, name: 'userStatistics' },

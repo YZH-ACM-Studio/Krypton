@@ -20,6 +20,7 @@ export interface PersonalPracticeRecord {
     contest?: unknown;
     contestTeamId?: unknown;
     virtualAttemptId?: unknown;
+    setPractice?: unknown;
     hackTarget?: unknown;
     input?: unknown;
 }
@@ -68,6 +69,7 @@ export function buildPersonalPracticeRecordQuery(uid: number, problemIds: number
         contest: { $exists: false },
         contestTeamId: { $exists: false },
         virtualAttemptId: { $exists: false },
+        setPractice: { $exists: false },
         hackTarget: { $exists: false },
         input: { $exists: false },
     };
@@ -114,6 +116,7 @@ export function buildPersonalPracticeStatusByPid(
             Object.hasOwn(record, 'contest') ||
             Object.hasOwn(record, 'contestTeamId') ||
             Object.hasOwn(record, 'virtualAttemptId') ||
+            Object.hasOwn(record, 'setPractice') ||
             Object.hasOwn(record, 'hackTarget') ||
             Object.hasOwn(record, 'input')
         ) {

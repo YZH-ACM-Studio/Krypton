@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import { localizedErrorText } from '@hydrooj/framework';
 import { ObjectId } from 'mongodb';
-import { beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import { templateSourceHash } from '../src/lib/problem-config';
 
 const Module = require('module');
@@ -49,6 +49,7 @@ const recordCollectionStub = {
         },
     }),
     findOne: async (query: any) => {
+        if (query._id instanceof ObjectId) return storedRecords.find((r) => r._id.equals(query._id)) ?? null;
         const ids = query?._id?.$in;
         if (!Array.isArray(ids)) return null;
         return (
@@ -191,7 +192,14 @@ try {
     Module._load = originalLoad;
 }
 
+afterEach(() => { Module._load = originalLoad; });
 beforeEach(() => {
+    Module._load = function (request, parent, ...args) {
+        if (parent?.filename === recordPath && request === './set-round') return {
+            participantKey: (uid, team) => team ? 't:' + team : 'u:' + uid, bindCodeSubmitToRound: async () => null,
+        };
+        return originalLoad.call(this, request, parent, ...args);
+    };
     problemConfig = undefined;
     problemKind = undefined;
     codeEvaluationStatus = undefined;
@@ -537,6 +545,17 @@ describe('record judge problem config', () => {
         expect(insertedRecords[0].code).to.equal('gen.cpp\nstd.cpp');
         expect(queuedTasks).to.have.length(1);
         expect(queuedTasks[0].type).to.equal('generate');
+    });
+
+    it('rejects case-only and final judge updates after a practice record has finished', async () => {
+        const rid = new ObjectId();
+        storedRecords.push({ _id: rid, domainId: 'system', setPractice: { paperKey: 'fixed' }, judgeAt: new Date() });
+        await recordModel.update('system', rid, {}, { testCases: { id: 1 } as never }, undefined, undefined, { judgeRun: null });
+        await recordModel.update('system', rid, { status: 1, judgeAt: new Date() }, undefined, undefined, undefined, { judgeRun: 'rejudge' });
+        expect(resetUpdates.map((op) => op.query)).to.deep.equal([
+            { domainId: 'system', _id: rid, judgeAt: null, 'setPractice.run': null },
+            { domainId: 'system', _id: rid, judgeAt: null, 'setPractice.run': 'rejudge' },
+        ]);
     });
 
     it('inserts a manual submission as already-judged waiting without enqueueing a task', async () => {

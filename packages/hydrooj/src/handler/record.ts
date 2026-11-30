@@ -428,6 +428,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         const dateRange = recordDateRange(from, to);
         if (dateRange) q.$and = [...(q.$and || []), { _id: dateRange }];
         q.setPractice = { $exists: false };
+        q.setPracticePretest = { $exists: false };
         let cursor = record.getMulti(allDomain ? '' : domainId, q).sort('_id', -1);
         if (!full) cursor = cursor.project(buildProjection(record.PROJECTION_LIST));
         const limit = full ? 10 : system.get('pagination.record');
@@ -542,7 +543,20 @@ export class RecordListHandler extends ContestDetailBaseHandler {
     }
 }
 
+async function practiceRecordPayload(handler: Pick<ContestDetailBaseHandler, 'domain' | 'user' | 'session' | 'translate'>, rdoc: RecordDoc) {
+    const { recordPracticeResult, requirePracticePretest } = require('../lib/set-practice-submission') as typeof import('../lib/set-practice-submission');
+    const base = { _id: rdoc._id, pid: rdoc.pid, uid: rdoc.uid, lang: rdoc.lang, status: rdoc.status, score: rdoc.judgeAt ? rdoc.score : null };
+    if (rdoc.setPracticePretest) {
+        await requirePracticePretest(handler, rdoc);
+        const diagnostics = rdoc.setPracticePretest.kind === 'programming' ? { compilerTexts: rdoc.compilerTexts, judgeTexts: rdoc.judgeTexts } : {};
+        return { rdoc: formatRecordJudgeMessages({ ...base, ...diagnostics, testCases: rdoc.testCases ?? [] }, handler.translate.bind(handler)) };
+    }
+    const result = await recordPracticeResult(handler, rdoc);
+    return { result, rdoc: { ...base, testCases: result.cases ?? [], ...(result.cases && { time: rdoc.time, memory: rdoc.memory }) } };
+}
+
 export class RecordDetailHandler extends ContestDetailBaseHandler {
+    practicePayload?: Awaited<ReturnType<typeof practiceRecordPayload>>;
     rdoc: RecordDoc;
     authorizedSetRecord = false;
     teamRecordAccess = false;
@@ -565,7 +579,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                 : undefined;
         if (rid) {
             const rdoc = await record.get(domainId, rid);
-            if (rdoc?.setPractice || isVerifyRecord(rdoc?.contest)) {
+            if (rdoc?.setPractice || rdoc?.setPracticePretest || isVerifyRecord(rdoc?.contest)) {
                 this.tdoc = undefined;
                 this.tsdoc = undefined;
                 return;
@@ -579,10 +593,9 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
     async prepare(domainId: string, rid: ObjectId, practice = false) {
         this.rdoc = await record.get(domainId, rid);
         if (!this.rdoc) throw new RecordNotFoundError(rid);
-        if (this.rdoc.setPractice) {
-            if (this.request.method.toLowerCase() === 'post' && this.user.hasPerm(PERM.PERM_REJUDGE)) return;
-            const { recordPracticeResult } = require('../lib/set-practice-submission') as typeof import('../lib/set-practice-submission');
-            await recordPracticeResult(this, this.rdoc);
+        if (this.rdoc.setPractice || this.rdoc.setPracticePretest) {
+            if (this.rdoc.setPractice && this.request.method.toLowerCase() === 'post' && this.user.hasPerm(PERM.PERM_REJUDGE)) return;
+            this.practicePayload = await practiceRecordPayload(this, this.rdoc);
             return;
         }
         assertVerifyRecordVisible(this.rdoc, this.user, practice);
@@ -670,8 +683,18 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
     @param('rev', Types.ObjectId, true)
     async get(domainId: string, rid: ObjectId, download = false, rev?: ObjectId) {
         let rdoc = this.rdoc;
-        if (rdoc.setPractice) {
-            this.response.redirect = this.url('set_practice_problem', { tid: rdoc.setPractice.tid, pid: rdoc.pid }, { rid });
+        const practice = rdoc.setPractice ?? rdoc.setPracticePretest;
+        if (practice) {
+            if (!this.practicePayload) throw new RecordNotFoundError(rid);
+            this.response.addHeader('Cache-Control', 'private, no-store');
+            if (download) return this.download();
+            const pdoc = await problem.get(domainId, rdoc.pid, ['docId', 'title']);
+            if (!pdoc) throw new RecordNotFoundError(rid);
+            this.response.template = 'record_detail.html';
+            this.response.body = { ...this.practicePayload, code: rdoc.code, pdoc: { docId: pdoc.docId, title: pdoc.title, problemKind: practice.kind },
+                udoc: { _id: this.user._id, uname: this.user.uname },
+                setPracticeUrls: { problem: this.url('set_practice', { tid: practice.tid, query: { section: 'problems', q: rdoc.pid } }),
+                    records: this.url('set_practice', { tid: practice.tid, query: { section: 'records' } }) } };
             return;
         }
         let currentRecordTeam: contestTeam.ContestTeamDoc | null = null;
@@ -1152,7 +1175,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         if (!(msg.rids instanceof Array)) return;
         const rids = msg.rids.map((id) => new ObjectId(id));
         const rdocs = await record
-            .getMulti(this.args.domainId, { _id: { $in: rids }, setPractice: { $exists: false } })
+            .getMulti(this.args.domainId, { _id: { $in: rids }, setPractice: { $exists: false }, setPracticePretest: { $exists: false } })
             .project<RecordDoc>({ ...buildProjection(record.PROJECTION_LIST), input: 1 })
             .toArray();
         for (const rdoc of rdocs) await this.onRecordChange(rdoc);
@@ -1160,7 +1183,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
 
     @subscribe('record/change')
     async onRecordChange(rdoc: RecordDoc) {
-        if (rdoc.setPractice) return;
+        if (rdoc.setPractice || rdoc.setPracticePretest) return;
         if (this.searchUids && !this.searchUids.includes(rdoc.uid)) return;
         if (this.applyProjection && this.tdoc?.setConfig && rdoc.contest?.equals(this.tdoc.docId)) {
             this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
@@ -1334,7 +1357,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     async prepare(domainId: string, rid: ObjectId, tid?: ObjectId, practice = false, noTemplate = false) {
         const rdoc = await record.get(domainId, rid);
         if (!rdoc) return;
-        if (rdoc.setPractice) {
+        if (rdoc.setPractice || rdoc.setPracticePretest) {
             this.rid = rid.toHexString();
             await this.sendUpdate(rdoc);
             return;
@@ -1472,9 +1495,8 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     }
 
     async sendUpdate(rdoc: RecordDoc) {
-        if (rdoc.setPractice) {
-            const { recordPracticeResult } = require('../lib/set-practice-submission') as typeof import('../lib/set-practice-submission');
-            this.send({ result: await recordPracticeResult(this, rdoc) });
+        if (rdoc.setPractice || rdoc.setPracticePretest) {
+            this.send(await practiceRecordPayload(this, rdoc));
             return;
         }
         if (this.tdoc?.setConfig && !this.postContestPracticeRecordAccess && !this.contestPretestRecordAccess) {
@@ -1526,7 +1548,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     // eslint-disable-next-line
     async onRecordChange(rdoc: RecordDoc, $set?: any, $push?: any) {
         if (rdoc._id.toString() !== this.rid) return;
-        if (rdoc.setPractice) { await this.sendUpdate(rdoc); return; }
+        if (rdoc.setPractice || rdoc.setPracticePretest) { await this.sendUpdate(rdoc); return; }
         if (
             this.postContestPracticeRecordAccess &&
             (rdoc.uid !== this.user._id ||

@@ -4,6 +4,14 @@ import { MarkdownView, type ContentValue } from '@/components/markdown-renderer'
 import { ProgrammingStatementView, type ProgrammingStatementViewData } from '@/components/programming-statement';
 import { ResizableSplit } from '@/components/resizable-split';
 import { Button } from '@/components/ui/button';
+import type { WorkspaceProblem } from './model';
+
+export function WorkspaceAttachments({ files }: { files: WorkspaceProblem['attachments'] }) {
+  if (!files?.length) return null;
+  return <ul aria-label="题目附件" className="mt-3 space-y-1">
+    {files.map(({ name, href }) => <li key={name}><a className="text-brand underline" href={href}>{name}</a></li>)}
+  </ul>;
+}
 
 interface LimitPair { time: string | null; memory: string | null }
 

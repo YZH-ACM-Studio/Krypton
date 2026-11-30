@@ -42,7 +42,7 @@ const CHROME_HEIGHT_BEFORE_MEASURE_PX = 48;
  * Templates that render their own SPA shell (no main OJ sidebar/topbar).
  * For these we skip `AppShell` entirely and let `PageResolver` paint its own.
  */
-const STANDALONE_TEMPLATES = new Set(['exam_mode_home.html', 'exam_contest.html', 'exam_paper.html', 'contest_workspace.html', 'set_workspace.html', 'set_practice.html', 'teach_paper_print.html']);
+const STANDALONE_TEMPLATES = new Set(['exam_mode_home.html', 'exam_contest.html', 'exam_paper.html', 'contest_workspace.html', 'set_workspace.html', 'teach_paper_print.html']);
 
 const THEME_TABS: MiniTabItem<ThemePreference>[] = [
   { value: 'light', label: null, ariaLabel: '亮色', icon: Sun },

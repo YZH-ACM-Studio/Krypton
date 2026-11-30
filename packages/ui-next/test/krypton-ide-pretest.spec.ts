@@ -55,6 +55,8 @@ describe('krypton IDE multi-case pretest results', () => {
     expect(selfTestVerdict(accepted, '42\n')).to.equal('ac');
     expect(selfTestVerdict(accepted, '41\n')).to.equal('wa');
     expect(selfTestVerdict(accepted, '')).to.equal('ran');
+    expect(selfTestVerdict(accepted, '', true)).to.equal('wa');
+    expect(selfTestVerdict({ status: 1, stdout: '' }, '', true)).to.equal('ac');
     expect(selfTestVerdict({ ...accepted, status: 7 }, '42\n')).to.equal('fail');
     expect(selfTestVerdict({ status: 31 }, '42\n')).to.equal('fail');
     expect(selfTestVerdict({ status: 21 }, '42\n')).to.equal('pending');

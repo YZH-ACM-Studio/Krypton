@@ -13,9 +13,16 @@ const emptyCounter: Pick<Collection, 'updateOne'> = { updateOne: async () => ({ 
 const documents = { TYPE_PROBLEM: 10, coll: emptyCounter };
 const domain = { collUser: emptyCounter };
 const mock = {
+    RECORD_PRETEST: new ObjectId('000000000000000000000000'),
     coll: { findOne: async (key) => rdoc?.setPractice.operationId === key['setPractice.operationId'] ? rdoc : null, updateOne: async () => { rdoc.setPractice.queued = true; } },
     get: async () => rdoc, submissionPriority: async () => 0,
     add: async (domainId, pid, uid, lang, code, immediate, options) => {
+        if (options.type === 'pretest') {
+            assert.equal(immediate, true);
+            assert.deepEqual(Object.keys(options).sort(), ['input', 'setPracticePretest', 'type']);
+            rdoc = { domainId, pid, uid, code, lang, ...options, _id: new ObjectId(), contest: mock.RECORD_PRETEST };
+            return rdoc._id;
+        }
         assert.equal(immediate, false);
         assert.deepEqual(Object.keys(options).sort(), ['setPractice', 'type']);
         assert.equal(rdoc, null);
@@ -40,7 +47,7 @@ Module._load = function (name, parent, ...args) {
     }
     return load.call(this, name, parent, ...args);
 };
-const { acceptPractice, recordPracticeResult } = require('../src/lib/set-practice-submission');
+const { acceptPractice, acceptPracticePretest, requirePracticePretest, recordPracticeResult } = require('../src/lib/set-practice-submission');
 Module._load = load;
 beforeEach(() => {
     const config = createDraftConfig('homework');
@@ -54,6 +61,24 @@ const request = (kind: string, mode?: string, change = {}) => {
         async () => ({ doc: { problemKind: kind, config: { type: structured ? kind : 'default', mode, template: { lang: 'cpp', regions: [{ id: region }] } } } }));
 };
 describe('practice submissions', () => {
+    it('runs the supplied samples in order under an owner-only, unscored pretest record', async () => {
+        const run = (key = 'fixed', type = 'default') => acceptPracticePretest(handler, tid, 1, key,
+            { pretest: true, input: ['3', '-4'], code: 'int main() {}', lang: 'cpp' }, async () => ({ doc: { config: { type } } }));
+        await assert.rejects(run('previous')); await assert.rejects(run('fixed', 'objective'));
+        assert.equal(rdoc, null);
+        assert.equal(await run(), rdoc._id);
+        assert.deepEqual(rdoc.input, ['3', '-4']);
+        assert.equal(rdoc.setPractice, undefined);
+        assert.deepEqual(rdoc.setPracticePretest, { tid, paperKey: 'fixed', kind: 'programming' });
+        await requirePracticePretest(handler, rdoc);
+        await assert.rejects(requirePracticePretest({ ...handler, user: { _id: 8 } }, rdoc));
+        selected = 'next';
+        await assert.rejects(requirePracticePretest(handler, rdoc));
+        selected = 'fixed';
+        cfg.setConfig.settings.experience = { ...cfg.setConfig.settings.experience, allowSelfTest: false };
+        await assert.rejects(requirePracticePretest(handler, rdoc));
+        await assert.rejects(run());
+    });
     for (const [kind, mode, language] of [['programming', '', 'cpp'], ['function', '', 'cpp'], ['program_fill', 'compile', 'cpp'], ['program_fill', 'text', '_']]) {
         it(`sends ${kind} ${mode} to the ordinary judge once under concurrent identical requests`, async () => {
             const [a, b] = await Promise.all([request(kind, mode), request(kind, mode)]);

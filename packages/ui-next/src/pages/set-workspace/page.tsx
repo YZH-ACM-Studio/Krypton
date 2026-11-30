@@ -443,7 +443,8 @@ export function SetWorkspacePage(): ReactElement {
   const ws = parseSetWorkspace(field(data, 'workspace'));
   const problems = parseWorkspaceProblems(field(data, 'workspaceProblems'));
   const langRange = parseLangRange(field(data, 'langRange'));
-  const query = readSection(window.location.search);
+  const query = readSection(ws.practice && !new URLSearchParams(window.location.search).has('section')
+    ? '?section=problems' : window.location.search);
   const collapsed = useColumnCollapsed(ws.tid);
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drafts, setDrafts] = useState<Map<number, WsDraft>>(() => new Map());

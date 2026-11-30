@@ -173,6 +173,7 @@ interface RecordExamModeData {
 }
 
 interface RecordDetailPageData extends RecordLanguageContext {
+  setPracticeUrls?: { problem: string; records: string };
   allRevs?: Record<string, string>;
   code?: unknown;
   examMode?: RecordExamModeData;
@@ -1296,8 +1297,8 @@ export function RecordDetailPage() {
   const problemUrlBase = examUrls.problem
     ? String(examUrls.problem).replace('__PID__', String(rdoc.pid))
     : replaceRouteTokens(bs.urls.problemDetail, { PID: String(rdoc.pid) });
-  const problemUrl = buildUrlWithQuery(problemUrlBase, { tid: practiceTid, virtual: virtualAttemptOpen || undefined });
-  const recordListUrl = virtualRecords
+  const problemUrl = data.setPracticeUrls?.problem ?? buildUrlWithQuery(problemUrlBase, { tid: practiceTid, virtual: virtualAttemptOpen || undefined });
+  const recordListUrl = data.setPracticeUrls?.records ?? (virtualRecords
     ? buildUrlWithQuery(bs.urls.records, {
         tid: practiceTid,
         virtual: true,
@@ -1310,7 +1311,7 @@ export function RecordDetailPage() {
           pid: rdoc.pid,
           uidOrName: bs.user?.id,
         })
-      : examUrls.records || examUrls.problems || bs.urls.records;
+      : examUrls.records || examUrls.problems || bs.urls.records);
 
   useRecordSocket({
     path: '/record-detail-conn',
@@ -1425,7 +1426,7 @@ export function RecordDetailPage() {
         ) : (
           <>
             <Verdict status={verdictStatus(rdoc.status)} texts={detailVerdictTexts} size="lg" />
-            <span className={cn('font-semibold', scoreToneClass(rdoc.score, detailFullScore))}>{rdoc.score ?? '—'}</span>
+            <span className={cn('font-semibold', scoreToneClass(rdoc.score, detailFullScore))}>{data.setPracticeUrls ? '评测原始分 ' : ''}{rdoc.score ?? '—'}</span>
             <span>{langDisplay(data.langs, rdoc.lang)}</span>
             <span>{formatRecordTime(rdoc._id, locale)}</span>
             <span className="tabular">{formatTime(rdoc.time, rdoc.status)}</span>

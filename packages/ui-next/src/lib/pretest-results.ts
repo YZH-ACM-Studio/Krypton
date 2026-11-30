@@ -76,12 +76,13 @@ export function pretestActualOutput(result: Pick<PretestResult, 'testCases' | 's
 export function selfTestVerdict(
   result: Pick<PretestResult, 'status' | 'testCases' | 'stdout' | 'judgeTexts'> | null | undefined,
   expectedOutput: string,
+  hasExpected = expectedOutput.trim().length > 0,
 ): SelfTestVerdict {
   const status = result?.status;
   if (status == null) return 'none';
   if (isPendingJudgeStatus(status)) return 'pending';
   if (status !== 1) return 'fail';
-  if (expectedOutput.trim().length === 0) return 'ran';
+  if (!hasExpected) return 'ran';
   return pretestOutputsMatch(pretestActualOutput(result), expectedOutput) ? 'ac' : 'wa';
 }
 

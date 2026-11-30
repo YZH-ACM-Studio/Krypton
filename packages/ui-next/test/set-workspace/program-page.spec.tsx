@@ -192,6 +192,7 @@ function workspace(overrides: WorkspaceOverrides = {}): SetWorkspace {
   };
   return {
     kind,
+    practice: overrides.practice,
     codePolicy: overrides.codePolicy ?? (overrides.officialRound === undefined ? undefined : 'highest'),
     officialRound: overrides.officialRound,
     flavor: overrides.flavor ?? (kind === 'contest' ? 'acm' : kind),
@@ -586,10 +587,16 @@ describe('program problem page', () => {
 
   it.each([
     ['program_fill', 'browser'], ['function', 'browser'], ['program_fill', 'client'], ['function', 'client'],
+    ['program_fill', 'practice'], ['function', 'practice'],
   ] as const)('connects %s workbench pretests, samples and records in %s mode', async (kind, mode) => {
     const Page = await loadProgramPage();
     const current = item(1001, { kind });
-    const ws = workspace({ mode, groups: [groupOf(kind, '代码题', [current], 5)] });
+    const practice = mode === 'practice';
+    const practiceUrl = `/sets/${TID}/practice/__PID__`;
+    const ws = workspace({ mode: practice ? 'browser' : mode, groups: [groupOf(kind, '代码题', [current], 5)],
+      ...(practice && { practice: { paperKey: 'fixed', submitPids: [1001] }, phase: 'ended', urls: {
+        pretest: `${practiceUrl}/pretest?paperKey=fixed`, submit: practiceUrl, recordDetail: '/record/__RID__',
+      } }) });
     const problem = problemOf(1001, '题面', { type: kind, mode: 'compile', template: { lang: 'c', surface: [
       { type: 'code', code: 'int solve() {' }, { type: 'region', id: 'body', title: '函数体' }, { type: 'code', code: '}' },
     ] } }, { programmingStatementView: statementView({ examples: { items: [
@@ -602,7 +609,7 @@ describe('program problem page', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => new Response(JSON.stringify(
       init?.method === 'POST' ? { rid: 'selftest' } : { rdoc: { status: 1, testCases: [{ id: 1, status: 1, time: 2, memory: 128, message: '4' }] } },
     ), { headers: { 'Content-Type': 'application/json' } }));
-    const view = mount(Page, ws, current, new Map([[1001, problem]]));
+    const view = mount(Page, ws, current, new Map([[1001, problem]]), { c: 'C', ...BOTH_LANGS });
     if (kind === 'function') act(() => replaceEditor('return 2;'));
     else fireEvent.change(screen.getByRole('textbox', { name: '函数体' }), { target: { value: 'return 2;' } });
     await waitFor(() => expect(screen.getByRole('button', { name: /^提交记录/ })).toHaveTextContent('1'));
@@ -616,17 +623,45 @@ describe('program problem page', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.keyDown(screen.getByLabelText('结构化代码工作台'), { key: 'F9' });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { timeout: 2500 });
-    expect(fetchTarget(fetchMock.mock.calls[0][0])).toBe(`/p/1001/submit?tid=${TID}`);
+    expect(fetchTarget(fetchMock.mock.calls[0][0])).toBe(practice ? `/sets/${TID}/practice/1001/pretest?paperKey=fixed` : `/p/1001/submit?tid=${TID}`);
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ lang: 'c', code: '{"body":"return 2;"}', pretest: true, input: ['3'] });
-    expect(fetchTarget(fetchMock.mock.calls[1][0])).toBe(`/record/selftest?tid=${TID}`);
+    expect(fetchTarget(fetchMock.mock.calls[1][0])).toBe(practice ? '/record/selftest' : `/record/selftest?tid=${TID}`);
     expect(await screen.findByText('输出匹配')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '收起提交记录' }));
-    clickSubmit();
+    if (practice) fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    else clickSubmit();
     await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
-    expect(transport.postJson.mock.calls[0][0]).toBe(`/p/1001/submit?tid=${TID}`);
-    expect(transport.postJson.mock.calls[0][1]).toEqual({ code: '{"body":"return 2;"}', lang: 'c', tid: TID, examShell: mode === 'client' });
+    expect(transport.postJson.mock.calls[0][0]).toBe(practice ? `/sets/${TID}/practice/1001` : `/p/1001/submit?tid=${TID}`);
+    expect(transport.postJson.mock.calls[0][1]).toEqual({ code: '{"body":"return 2;"}', lang: 'c',
+      ...(practice ? { paperKey: 'fixed', operationId: expect.any(String) } : { tid: TID, examShell: mode === 'client' }) });
     expect(screen.getByRole('separator', { name: '调整题面和提交记录的高度' })).toBeInTheDocument();
     view.unmount();
+  });
+
+  it('keeps practice drafts scoped to the paper and retries the scored submission with its original operation', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001);
+    const ws = workspace({ phase: 'ended', practice: { paperKey: 'first', submitPids: [1001] },
+      groups: [groupOf('programming', '编程题', [current], 7)], urls: { submit: '/practice/__PID__' } });
+    const problems = new Map([[1001, problemOf(1001, '整数翻倍', { type: 'default', langs: ['disabled', 'cc'] })]]);
+    const open = (state: SetWorkspace) => mount(Page, state, current, problems, { cc: 'C++' });
+    const first = open(ws);
+    act(() => replaceEditor('int main() {}'));
+    transport.postJson.mockRejectedValueOnce(new Error('连接中断')).mockResolvedValueOnce({ rid: RID });
+    const submit = () => fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    submit();
+    await screen.findByText('连接中断');
+    submit();
+    await waitFor(() => expect(transport.postJson).toHaveBeenCalledTimes(2));
+    const [firstCall, retry] = transport.postJson.mock.calls;
+    expect(retry).toEqual(firstCall);
+    expect(firstCall[1]).toEqual({ lang: 'cc', code: 'int main() {}', operationId: expect.any(String), paperKey: 'first' });
+    first.unmount();
+    const next = open({ ...ws, practice: { paperKey: 'second', submitPids: [1001] } });
+    expect(document.querySelector('.cm-content')?.textContent).not.toContain('int main()');
+    next.unmount();
+    open(ws);
+    expect(document.querySelector('.cm-content')?.textContent).toContain('int main()');
   });
 
   it('keeps record reopening available on a read-only programming workspace', async () => {

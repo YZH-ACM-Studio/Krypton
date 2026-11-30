@@ -230,6 +230,7 @@ function BackControl({ href, locked }: { href: string | null; locked: boolean })
 }
 
 function ModeMark({ ws }: { ws: SetWorkspace }) {
+  if (ws.practice) return <Badge tone="info" variant="outline" size="sm">自由补题</Badge>;
   if (showExamMode(ws)) {
     return (
       <span className="inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm bg-surface-active px-2 text-xs whitespace-nowrap text-fg-muted">
@@ -329,7 +330,7 @@ export function SetWorkspaceShell({ ws, section, column, onFinalize, onNavigate,
       actions={(
         <>
           <Badge tone={phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">
-            {phaseLabel(ws.phase)}
+            {ws.practice ? '不计入正式成绩' : phaseLabel(ws.phase)}
           </Badge>
           {timer ? <TimerBlock view={timer} now={now} /> : null}
           {ws.action.canFinalize ? (

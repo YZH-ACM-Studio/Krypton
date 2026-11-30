@@ -1,14 +1,18 @@
-import { effectiveProblemKind } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
 import type { Context } from '../context';
-import { NotFoundError } from '../error';
+import { localizedErrorText, NotFoundError, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
 import { sendProblemAttachment } from '../lib/problem-attachment';
-import { parseProblemConfigObject } from '../lib/problem-config';
-import { requirePracticePaper } from '../lib/set-practice';
-import { acceptPractice, practiceResult, readPracticeResult } from '../lib/set-practice-submission';
-import { canSubmitSetPractice } from '../lib/set-problem-fact';
+import { clientQuestions, parseProblemConfigObject } from '../lib/problem-config';
+import { recordDateRange } from '../lib/record-list-filter';
+import { requirePracticePaper, type PracticePaper } from '../lib/set-practice';
+import { acceptPractice, acceptPracticePretest, readPracticeResult } from '../lib/set-practice-submission';
+import { canSubmitSetPractice, setPracticeAward, setProblemFact } from '../lib/set-problem-fact';
+import { buildSetWorkspace, scoreWorkspaceProblems, type JournalFacts } from '../lib/set-workspace';
+import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import record from '../model/record';
 import * as setting from '../model/setting';
+import system from '../model/system';
 import { PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import problem from '../model/problem';
@@ -24,6 +28,64 @@ export async function practiceProblem(domainId: string, pid: number) {
     return { doc: { ...doc, config: parseProblemConfigObject(source), additional_file: source.additional_file }, source };
 }
 
+function practiceFilter(tdoc: Tdoc, uid: number, paper: PracticePaper) {
+    return { domainId: tdoc.domainId, uid, pid: { $in: paper.pids }, 'setPractice.tid': tdoc.docId, 'setPractice.paperKey': paper.key };
+}
+
+async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePaper) {
+    const tid = tdoc.docId, uid = handler.user._id;
+    const [docs, totals] = await Promise.all([
+        Promise.all(paper.pids.map(async (pid) => (await practiceProblem(tdoc.domainId, pid)).doc)),
+        record.coll.aggregate<JournalFacts & { _id: number }>([
+            { $match: practiceFilter(tdoc, uid, paper) }, { $sort: { _id: -1 } },
+            { $group: { _id: '$pid', submits: { $sum: 1 }, lastStatus: { $first: { $cond: ['$judgeAt', '$status', null] } },
+                lastScore: { $first: { $cond: ['$judgeAt', '$score', null] } } } },
+        ]).toArray(),
+    ]);
+    const facts = docs.map((doc) => {
+        const fact = setProblemFact(doc);
+        // Older objective problems store their presentation in the judge config.
+        if (fact.kind === 'programming' && doc.config?.type === 'objective') {
+            const [question] = clientQuestions(doc.config);
+            fact.kind = question?.presentation === 'truefalse' ? 'true_false'
+                : question?.kind === 'single' || question?.kind === 'multi' || question?.kind === 'blank' ? question.kind : 'subjective';
+            fact.judged = false;
+        }
+        return { ...fact, pid: doc.docId, title: doc.title };
+    });
+    const problems = await scoreWorkspaceProblems(problem, tdoc.domainId, { ...tdoc, setPoints: paper.points }, facts);
+    const projected = projectAndAbsolutizeStudentPdict(handler, Object.fromEntries(docs.map((doc) => [doc.docId, doc])), tid, true);
+    const workspaceProblems = Object.fromEntries(docs.map((doc) => {
+        const { title, content, config, programmingStatementView, difficulty } = projected[doc.docId];
+        const attachments = (doc.additional_file ?? []).map(({ name }) => ({
+            name, href: handler.url('set_practice_file', { tid, pid: doc.docId, filename: name }),
+        }));
+        return [doc.docId, { title, content, config, programmingStatementView, difficulty, attachments }];
+    }));
+    const submitPids = facts.filter((fact, i) => canSubmitSetPractice(fact.kind, docs[i].config)).map((fact) => fact.pid);
+    const kind = (tdoc.setConfig?.purpose ?? tdoc.rule) === 'homework' ? 'homework' : 'paper';
+    const workspace = buildSetWorkspace({
+        kind, tdoc, tsdoc: null, now: new Date(), mode: 'browser', problems,
+        practice: { paperKey: paper.key, submitPids }, drafts: new Map(),
+        journal: new Map(totals.map((item) => [item._id, { ...item,
+            lastScore: item.lastScore == null ? null : setPracticeAward(tdoc, paper.points, item._id, item.lastScore),
+        }])),
+        paperFacts: null, team: null, canAttend: false, canUnrank: false, canShowScoreboard: false, postContestPracticeOpen: false,
+        postContestViewClosed: false, virtualAvailable: false, canClarify: false, announcements: [], clarifications: [],
+        student: { name: handler.user.uname, studentId: null },
+        urls: {
+            back: handler.url(kind === 'homework' ? 'homework_detail' : 'paper_layout', { tid }), manage: null,
+            overview: handler.url('set_practice', { tid }), problem: null, submit: handler.url('set_practice_problem', { tid, pid: '__PID__' }),
+            pretest: handler.url('set_practice_pretest', { tid, pid: '__PID__', query: { paperKey: paper.key } }), submitCode: null,
+            recordDetail: handler.url('record_detail', { rid: '__RID__' }), records: handler.url('set_practice_records', { tid, query: { paperKey: paper.key } }),
+            ranking: null, clarify: null, print: null, start: null, attend: null, draftList: null, draftUpsert: null,
+            submitKind: null, lockKind: null, finalize: null, virtual: null, practice: null, teamProblem: null,
+        },
+    });
+    const langRange = Object.fromEntries(Object.entries(setting.langs).filter(([id, lang]) => id !== '_' && !lang.disabled).map(([id, lang]) => [id, lang.display || id]));
+    return setWorkspaceResponse(tdoc, { workspace, workspaceProblems, langRange });
+}
+
 export class SetPracticeHandler extends Handler {
     @route('tid', Types.ObjectId)
     @route('pid', Types.PositiveInt, true)
@@ -32,35 +94,23 @@ export class SetPracticeHandler extends Handler {
         const domainId = this.domain._id;
         const tdoc = await contest.get(domainId, tid);
         const paper = await requirePracticePaper(this, tdoc, pid);
-        const docs = await problem.getList(domainId, paper.pids, true, true, ['docId', 'title', 'problemKind']);
-        const problems = paper.pids.map((id) => {
-            if (!docs[id]) throw new NotFoundError(id);
-            return { pid: id, title: docs[id].title, href: this.url('set_practice_problem', { tid, pid: id }) };
-        });
-        let statement = null;
+        this.response.addHeader('Cache-Control', 'private, no-store');
         if (pid !== undefined) {
-            const { doc } = await practiceProblem(domainId, pid);
-            const projected = projectAndAbsolutizeStudentPdict(this, { [pid]: doc }, tid, true)[pid];
-            const kind = effectiveProblemKind(doc);
-            const latest = rid ? await record.get(domainId, rid) : await record.coll.findOne({ domainId, uid: this.user._id, pid, 'setPractice.tid': tid, 'setPractice.paperKey': paper.key }, { sort: { _id: -1 } });
-            if (rid) await readPracticeResult(this, tdoc, paper, latest, pid);
-            statement = { pid, title: doc.title, kind, content: projected.content,
-                submission: canSubmitSetPractice(kind, doc.config) ? { url: this.url('set_practice_problem', { tid, pid }), paperKey: paper.key,
-                    languages: Object.fromEntries(Object.entries(setting.langs).filter(([id, lang]) => id !== '_' && !lang.disabled && (!doc.config?.langs || doc.config.langs.includes(id))).map(([id, lang]) => [id, lang.display || id])),
-                    recent: latest ? { ...practiceResult(tdoc, latest), url: this.url('set_practice_result', { tid, pid, rid: latest._id }) } : null } : null,
-                programmingStatement: projected.programmingStatementView, config: projected.config,
-                files: (doc.additional_file ?? []).map(({ name }) => ({ name, href: this.url('set_practice_file', { tid, pid, filename: name }) })) };
+            if (rid) {
+                await readPracticeResult(this, tdoc, paper, await record.get(domainId, rid), pid);
+                this.response.redirect = this.url('record_detail', { rid });
+            } else this.response.redirect = this.url('set_practice', { tid, query: { section: 'problems', q: pid } });
+            return;
         }
-        this.response.template = 'set_practice.html';
-        this.response.body = { practice: { title: tdoc.title, problems, statement,
-            home: this.url('set_practice', { tid }), overview: this.url(tdoc.rule === 'homework' ? 'homework_detail' : 'paper_layout', { tid }) } };
+        this.response.template = 'set_workspace.html';
+        this.response.body = await practiceWorkspace(this, tdoc, paper);
     }
 
     @route('tid', Types.ObjectId)
     @route('pid', Types.PositiveInt)
     async post({}, tid: ObjectId, pid: number) {
         const result = await acceptPractice(this, tid, pid, this.request.body, practiceProblem);
-        this.response.body = { result: { ...result, url: this.url('set_practice_result', { tid, pid, rid: result.rid }) } };
+        this.response.body = { rid: result.rid, result: { ...result, url: this.url('set_practice_result', { tid, pid, rid: result.rid }) } };
     }
 }
 
@@ -73,6 +123,44 @@ export class SetPracticeResultHandler extends Handler {
         const paper = await requirePracticePaper(this, tdoc, pid);
         const rdoc = await record.get(this.domain._id, rid);
         this.response.body = { result: await readPracticeResult(this, tdoc, paper, rdoc, pid) };
+        this.response.addHeader('Cache-Control', 'private, no-store');
+    }
+}
+
+export class SetPracticePretestHandler extends Handler {
+    @route('tid', Types.ObjectId)
+    @route('pid', Types.PositiveInt)
+    @query('paperKey', Types.ShortString)
+    async post({}, tid: ObjectId, pid: number, paperKey: string) {
+        const rid = await acceptPracticePretest(this, tid, pid, paperKey, this.request.body, practiceProblem);
+        this.response.body = { rid, url: this.url('record_detail', { rid }) };
+    }
+}
+
+export class SetPracticeRecordsHandler extends Handler {
+    @route('tid', Types.ObjectId)
+    @query('paperKey', Types.ShortString)
+    @query('pid', Types.PositiveInt, true)
+    @query('page', Types.PositiveInt, true)
+    @query('lang', Types.String, true)
+    @query('status', Types.Int, true)
+    @query('from', Types.String, true)
+    @query('to', Types.String, true)
+    @query('uidOrName', Types.String, true)
+    async get({}, tid: ObjectId, paperKey: string, pid?: number, page = 1, lang = '', status?: number, from = '', to = '', uidOrName = '') {
+        const tdoc = await contest.get(this.domain._id, tid);
+        const paper = await requirePracticePaper(this, tdoc, pid);
+        if (paper.key !== paperKey) throw new ValidationError('paperKey', null, localizedErrorText`计分试卷已变更，请刷新页面。`);
+        const uid = this.user._id, range = recordDateRange(from, to);
+        const filter = { ...practiceFilter(tdoc, uid, paper), ...(pid && { pid }), ...(lang && { lang }),
+            ...(status != null && { status }), ...(range && { _id: range }) };
+        const limit = system.get('pagination.record');
+        const rows = !uidOrName || uidOrName === String(uid) || uidOrName === this.user.uname
+            ? await record.coll.find(filter, { projection: { pid: 1, uid: 1, status: 1, lang: 1, score: 1, judgeAt: 1 } })
+                .sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray() : [];
+        this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt }) => ({
+            _id, pid: problemId, uid, status: verdict, lang: language, score: judgeAt ? setPracticeAward(tdoc, paper.points, problemId, score) : null,
+        })), udict: { [uid]: { uname: this.user.uname } }, langs: Object.fromEntries(Object.entries(setting.langs).filter(([, value]) => !value.disabled).map(([id, value]) => [id, { display: value.display || id }])) };
         this.response.addHeader('Cache-Control', 'private, no-store');
     }
 }
@@ -94,6 +182,8 @@ export class SetPracticeFileHandler extends Handler {
 
 export function apply(ctx: Context) {
     ctx.Route('set_practice', '/sets/:tid/practice', SetPracticeHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('set_practice_records', '/sets/:tid/practice-records', SetPracticeRecordsHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('set_practice_pretest', '/sets/:tid/practice/:pid/pretest', SetPracticePretestHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('set_practice_problem', '/sets/:tid/practice/:pid', SetPracticeHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('set_practice_result', '/sets/:tid/practice/:pid/record/:rid', SetPracticeResultHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('set_practice_file', '/sets/:tid/practice/:pid/file/:filename', SetPracticeFileHandler, PRIV.PRIV_USER_PROFILE);

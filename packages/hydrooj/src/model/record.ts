@@ -270,6 +270,7 @@ export default class RecordModel {
             sourceContestId?: ObjectId;
             setAutoSave?: { id: string; hash: string };
             setPractice?: RecordDoc['setPractice'];
+            setPracticePretest?: RecordDoc['setPracticePretest'];
             /** Content timestamp from an already persisted legacy exam answer during hand-in. */
             legacyDraftAcceptedAt?: Date;
         } = { type: 'judge' },
@@ -295,6 +296,12 @@ export default class RecordModel {
         const contestContext = args.contestContext || args.contest;
         let isContest = !!args.contest;
         if (args.contest) data.contest = args.contest;
+        if (args.setPracticePretest) {
+            if (args.type !== 'pretest' || contestContext || args.setPractice || args.practiceContext || args.virtualAttemptId || args.sourceContestId) {
+                throw new ValidationError('setPracticePretest');
+            }
+            data.setPracticePretest = args.setPracticePretest;
+        }
         if (args.setPractice) {
             if (args.type !== 'judge' || args.contest || args.practiceContext || args.virtualAttemptId || args.sourceContestId) throw new ValidationError('setPractice');
             data.setPractice = args.setPractice;

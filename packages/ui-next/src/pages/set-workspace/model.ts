@@ -153,6 +153,7 @@ export interface WsTeam {
 }
 
 export interface SetWorkspace {
+  practice?: { paperKey: string; submitPids: number[] };
   rules?: { autoSaveBeforeEnd: boolean; prohibitCodePaste: boolean; showDifficulty: boolean; discussion: boolean };
   kind: WsKind;
   flavor: WsFlavor;
@@ -182,6 +183,7 @@ export interface SetWorkspace {
 }
 
 export interface WorkspaceProblem {
+  attachments?: { name: string; href: string }[];
   title: string;
   content: string;
   questions: ObjectiveClientQuestion[] | null;
@@ -581,6 +583,11 @@ function parseProblem(value: unknown, path: string): WorkspaceProblem {
   const config = Object.hasOwn(record, 'config') ? record.config : undefined;
   const view = parseProblemConfig(config, `${path}.config`);
   return {
+    ...(record.attachments !== undefined && { attachments: requireArray(record.attachments, `${path}.attachments`).map((entry, i) => {
+      const key = `${path}.attachments.${i}`;
+      const file = requireRecord(entry, key);
+      return { name: requireString(file.name, `${key}.name`), href: requireString(file.href, `${key}.href`) };
+    }) }),
     title: requireString(read(record, 'title', `${path}.title`), `${path}.title`),
     content: requireString(read(record, 'content', `${path}.content`), `${path}.content`),
     questions: view.questions,
@@ -687,7 +694,15 @@ export function parseSetWorkspace(raw: unknown): SetWorkspace {
   const announcements = requireArray(read(record, 'announcements', 'announcements'), 'announcements');
   const clarifications = requireArray(read(record, 'clarifications', 'clarifications'), 'clarifications');
   const info = requireArray(read(record, 'info', 'info'), 'info');
+  const practice = record.practice === undefined ? null : requireRecord(record.practice, 'practice');
   return {
+    ...(practice && { practice: {
+      paperKey: requireString(practice.paperKey, 'practice.paperKey'),
+      submitPids: requireArray(practice.submitPids, 'practice.submitPids').map((pid) => {
+        if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) throw new TypeError('invalid practice pid');
+        return pid;
+      }),
+    } }),
     ...(record.rules === undefined ? {} : { rules: parseWorkspaceRules(record.rules) }),
     ...(record.officialRound === undefined ? {} : {
       officialRound: parseOfficialRound(record.officialRound),
@@ -752,6 +767,7 @@ export function readSection(search: string): SectionQuery {
 }
 
 export function sectionHref(ws: SetWorkspace, section: SectionName, extra?: SectionExtra): string {
+  if (ws.practice && section === 'overview' && ws.urls.back) return ws.urls.back;
   const params = new URLSearchParams();
   params.set('section', section);
   if (extra?.kind !== undefined) params.set('kind', extra.kind);
@@ -765,6 +781,7 @@ export function isAcmWorkspace(ws: SetWorkspace): boolean {
 
 export function railItems(ws: SetWorkspace): RailItem[] {
   const items: RailItem[] = [RAIL.overview, RAIL.problems, RAIL.records];
+  if (ws.practice) return items;
   if (ws.urls.ranking) items.push(RAIL.ranking);
   if (ws.kind !== 'homework' || ws.announcements.length > 0) items.push(RAIL.notice);
   if (ws.kind !== 'homework' && (ws.urls.clarify || ws.clarifications.length > 0)) items.push(RAIL.clar);

@@ -1,9 +1,13 @@
-import { effectiveProblemKind, type ProblemKind, type SetProblemFact } from '@hydrooj/common';
+import { effectiveProblemKind, paperAward, paperPointEntry, scaleByContestProblemScore, type ProblemKind, type SetPaperPoints, type SetProblemFact } from '@hydrooj/common';
 
 export function canSubmitSetPractice(kind: ProblemKind, config: unknown): kind is 'programming' | 'function' | 'program_fill' {
     if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return false;
     const type = typeof config === 'object' && config !== null && 'type' in config ? config.type : undefined;
     return type !== 'objective' && type !== 'subjective' && type !== 'submit_answer';
+}
+
+export function setPracticeAward(tdoc: { score?: unknown }, points: SetPaperPoints | undefined, pid: number, raw: number): number {
+    return points ? paperAward(paperPointEntry(points, pid), raw) : scaleByContestProblemScore(tdoc, pid, raw);
 }
 
 function configMode(config: unknown): string | null {

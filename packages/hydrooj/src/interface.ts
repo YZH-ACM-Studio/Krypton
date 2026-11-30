@@ -332,6 +332,7 @@ export type RecordDoc = {
     /** Open problem-set round this official code submit belongs to. */
     setRoundId?: ObjectId;
     setPractice?: { tid: ObjectId; paperKey: string; operationId: string; queued?: true; run?: string; kind: 'programming' | 'function' | 'program_fill'; judged: boolean };
+    setPracticePretest?: { tid: ObjectId; paperKey: string; kind: 'programming' | 'program_fill' | 'function' };
     /** Server acceptance time for an official round submission, independent of judging time. */
     setAcceptedAt?: Date;
     /** Exact official subjective-answer revision represented by this manual record. */

@@ -21,6 +21,7 @@ import { formatMoment } from '@/pages/problem-sets/model';
 import { parseDraftList, SAVE_HAS_NEW_EDITS, saveRejection, validateSaveItems } from '@/pages/set-workspace/answers';
 import type { DraftMap, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem } from '@/pages/set-workspace/model';
 import { postForm, postJson } from '@/pages/teach/api';
+import { WorkspaceAttachments } from './problem-layout';
 import { WorkspaceSubjectiveEditor } from './subjective-editor';
 
 const SAVE_FALLBACK = '保存答案失败。';
@@ -141,7 +142,7 @@ function kindLocked(ws: SetWorkspace, kind: ProblemKind): boolean {
 }
 
 function pageReadOnly(ws: SetWorkspace): boolean {
-  return ws.locked !== null || !ws.action.canSubmit;
+  return !!ws.practice || ws.locked !== null || !ws.action.canSubmit;
 }
 
 function verifyObjectiveUrl(ws: SetWorkspace): string | null {
@@ -238,6 +239,7 @@ function overlayTouched(base: AnswerMap, local: AnswerMap, touched: ReadonlySet<
 }
 
 function readOnlyNote(ws: SetWorkspace, now: number): string {
+  if (ws.practice) return '补题时本题型仅供查看。';
   if (ws.officialRound !== undefined && ws.phase === 'submitted') return '本轮已结束，仅显示已保存答案和已公布的结果。';
   if (ws.kind === 'paper' && ws.phase === 'submitted') {
     return `已交卷，${formatMoment(ws.window.endAt, now)} 后公布成绩`;
@@ -468,6 +470,7 @@ function ProblemBlock({
         </div>
       </div>
       {problem.content ? <MarkdownView content={problem.content} className="mt-3 min-w-0" /> : null}
+      <WorkspaceAttachments files={problem.attachments} />
       <div className="mt-3 flex flex-col gap-4">
         {questions.map((question) => (
           <ObjectiveQuestion

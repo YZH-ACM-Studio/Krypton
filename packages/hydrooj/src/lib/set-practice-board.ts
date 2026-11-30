@@ -1,4 +1,4 @@
-import { effectiveProblemKind, paperAward, paperPointEntry, scaleByContestProblemScore, STATUS } from '@hydrooj/common';
+import { effectiveProblemKind, STATUS } from '@hydrooj/common';
 import type { Collection, ObjectId } from 'mongodb';
 import type { BaseUserDict, ProblemDict, RecordDoc, ScoreboardNode, ScoreboardRow, Tdoc } from '../interface';
 import * as contest from '../model/contest';
@@ -6,6 +6,7 @@ import record from '../model/record';
 import { participantKey, scoringRoundPapers } from '../model/set-round';
 import user from '../model/user';
 import { effectiveLockoutWindow } from './contest-lockout';
+import { setPracticeAward } from './set-problem-fact';
 import { practicePaperFromRound } from './set-practice';
 import { practicePurpose } from './set-publication';
 import { canSubmitSetPractice } from './set-problem-fact';
@@ -101,8 +102,7 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
         for (const result of current) {
             const cell = row[problems.get(result._id.pid)];
             const raw = result.best;
-            cell.practice.best = raw === null ? null : acm ? result.accepted : paper.points
-                ? paperAward(paperPointEntry(paper.points, result._id.pid), raw) : scaleByContestProblemScore(tdoc, result._id.pid, raw);
+            cell.practice.best = raw === null ? null : acm ? result.accepted : setPracticeAward(tdoc, paper.points, result._id.pid, raw);
             cell.practice.pending = result.pending === 1;
         }
     }

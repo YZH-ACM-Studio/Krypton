@@ -748,6 +748,7 @@ describe('post-contest practice record handlers', () => {
             hackTarget: { $exists: false },
             input: { $exists: false },
             setPractice: { $exists: false },
+            setPracticePretest: { $exists: false },
         });
         expect(handler.response.body.postContestPracticeActive).to.equal(true);
         expect(calls.viewableProblems).to.deep.equal([]);

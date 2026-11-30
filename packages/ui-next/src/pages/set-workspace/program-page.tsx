@@ -17,7 +17,7 @@ import {
   type StatementState,
 } from '@/components/programming-statement';
 import { WorkspaceStructuredBench } from './structured-workbench';
-import { resolvedLimits, WorkspaceProblemLayout, WorkspaceStatement } from './problem-layout';
+import { resolvedLimits, WorkspaceAttachments, WorkspaceProblemLayout, WorkspaceStatement } from './problem-layout';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -558,7 +558,8 @@ function isStructuredKind(kind: ProblemKind): boolean {
 
 function allowsPretest(config: Record<string, unknown>): boolean {
   const type = config.type;
-  return type == null || type === 'default' || type === 'programming' || type === 'function' || (type === 'program_fill' && config.mode !== 'text');
+  return type == null || type === 'default' || type === 'programming' || type === 'remote_judge'
+    || type === 'function' || (type === 'program_fill' && config.mode !== 'text');
 }
 
 function problemSamples(face: ProblemFace | null): SampleCase[] {
@@ -758,6 +759,7 @@ function contestRule(flavor: WsFlavor): string {
 }
 
 function footerCopy(ws: SetWorkspace, group: WsGroup): { left: string; right: string } {
+  if (ws.practice) return { left: '补题取本题最高分', right: '不计入正式成绩' };
   if (ws.codePolicy !== undefined) {
     const policies = {
       highest: '编程题取本轮最高分', last: '编程题取本轮最后一次提交',
@@ -793,6 +795,7 @@ function resultWord(state: CellState): string {
 }
 
 function showVerdict(ws: SetWorkspace, item: WsItem): boolean {
+  if (ws.practice) return true;
   if (item.feedback) return item.feedback.verdict;
   const kind = item.kind;
   if ((ws.kind === 'homework' || ws.kind === 'paper') && homeworkKindRevealsVerdict(kind)) return true;
@@ -838,25 +841,39 @@ export function ProgramProblemPage({
   const problem = problems.get(item.pid) ?? null;
   const face = problem ? faceFromProblem(problem) : null;
   const config = face?.config ?? {};
-  const options = languageOptions(config, langRange);
+  const available = languageOptions(config, langRange);
+  const options = ws.practice ? available.filter(({ value }) => Object.hasOwn(langRange, value)) : available;
   const optionKey = options.map((option) => option.value).join('\0');
   const located = locateItem(ws, item.pid);
   const draftKey = codeKey(ws.tid, item.pid);
   const structured = isStructuredKind(item.kind);
+  const practiceKey = ws.practice && ws.urls.submit
+    ? `set-practice:${JSON.stringify([bs.domain.id, bs.user.id, fillToken(ws.urls.submit, '__PID__', String(item.pid)), ws.practice.paperKey])}` : null;
+  const surface = structured ? readSurface(config) : null;
+  const regionIds = surface?.flatMap((segment) => segment.type === 'region' ? [segment.id] : []) ?? [];
+  function readCode() {
+    if (practiceKey) return structured ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, sessionStorage.getItem(`${practiceKey}/${id}`) ?? '']))) : '';
+    return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(draftKey) ?? '');
+  }
   const kindLocked = ws.paper?.lockedKinds.includes(item.kind) ?? false;
   const textFill = isTextProgramFill(item.kind, config);
   const memoryGrade = textFill && ws.mode === 'preview';
   const formalText = textFill && ws.officialRound !== undefined && ws.mode !== 'preview';
   const objectiveUrl = memoryGrade ? verifyObjectiveUrl(ws) : null;
   const verifyUrl = memoryGrade ? null : verifySubmitUrl(ws);
-  const canEdit = !item.excluded && (memoryGrade || verifyUrl !== null || (ws.action.canSubmit && ws.locked === null && !kindLocked && ws.mode !== 'preview'));
+  const practiceLanguageAvailable = textFill || (structured
+    ? options.some(({ value }) => value === structuredLanguage(item.kind, config, options))
+    : options.length > 0);
+  const canEdit = !item.excluded && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
+    (memoryGrade || verifyUrl !== null || (ws.action.canSubmit && ws.locked === null && !kindLocked && ws.mode !== 'preview'));
   const limits = resolvedLimits(config, problem?.raw.programmingStatementView);
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const countedRid = useRef<string | null>(null);
+  const practiceOperation = useRef<{ payload: string; id: string } | null>(null);
   const ephemeralCode = formalText || memoryGrade || verifyUrl !== null;
   const [columnCollapsed, setColumnCollapsed] = useState(() => localStorage.getItem(columnStorageKey(ws.tid)) === COLUMN_COLLAPSED);
-  const [code, setCode] = useState(() => formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(draftKey) ?? ''));
+  const [code, setCode] = useState(readCode);
   const codeRef = useRef(code);
   codeRef.current = code;
   const draftsRef = useRef(drafts);
@@ -888,8 +905,6 @@ export function ProgramProblemPage({
   const draftAbortRef = useRef<AbortController | null>(null);
   const flushRef = useRef<() => Promise<boolean>>(async () => true);
 
-  const surface = structured ? readSurface(config) : null;
-  const regionIds = surface?.flatMap((segment) => (segment.type === 'region' ? [segment.id] : [])) ?? [];
   const regionValues = structured && regionIds.length > 0
     ? (parseStructuredRegionDraft(code, regionIds, item.kind === 'program_fill') ?? createEmptyStructuredRegionDraft(regionIds))
     : {};
@@ -898,7 +913,7 @@ export function ProgramProblemPage({
     : code;
   const submitLang = structured ? structuredLanguage(item.kind, config, options) : lang;
 
-  if (item.kind === 'programming' && lang) {
+  if (!practiceKey && item.kind === 'programming' && lang) {
     try {
       if (localStorage.getItem('krypton:ide-lang') !== lang) localStorage.setItem('krypton:ide-lang', lang);
     } catch (cause) {
@@ -910,7 +925,7 @@ export function ProgramProblemPage({
     countedRid.current = null;
     savedTextRef.current = null;
     setLang(pickLang(ws.tid, item.pid, optionsRef.current));
-    const nextCode = formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(codeKey(ws.tid, item.pid)) ?? '');
+    const nextCode = readCode();
     codeRef.current = nextCode;
     setCode(nextCode);
     setSeenSubmits(item.submits);
@@ -923,7 +938,7 @@ export function ProgramProblemPage({
     setVerifyAttempts([]);
     setRegionGrades({});
     regionStamp.current = {};
-  }, [ws.tid, item.pid, item.submits, optionKey, memoryGrade]);
+  }, [ws.tid, item.pid, item.submits, optionKey, memoryGrade, practiceKey]);
 
   useEffect(() => {
     mounted.current = true;
@@ -1088,7 +1103,7 @@ export function ProgramProblemPage({
     if (!canEdit || (!formalText && submittingRef.current) || next === codeRef.current) return;
     codeRef.current = next;
     setCode(next);
-    if (ephemeralCode) return;
+    if (practiceKey || ephemeralCode) return;
     writeCode(next);
     if (!formalText) {
       try {
@@ -1116,6 +1131,13 @@ export function ProgramProblemPage({
     }
     const next = JSON.stringify(Object.fromEntries(regionIds.map((current) => [current, current === id ? value : currentValues[current] || ''])));
     updateCode(next);
+    if (practiceKey && canEdit && !submittingRef.current) {
+      try {
+        sessionStorage.setItem(`${practiceKey}/${id}`, value);
+      } catch (cause) {
+        setError(`无法在当前标签页保留草稿：${failureText(cause, DRAFT_FAILURE)}`);
+      }
+    }
   }
 
   function chooseLang(next: string) {
@@ -1266,7 +1288,16 @@ export function ProgramProblemPage({
         return;
       }
       let posted: Record<string, unknown>;
-      if (ws.officialRound !== undefined) {
+      if (ws.practice) {
+        if (!ws.urls.submit) throw new TypeError('补题提交地址缺失。');
+        const payload = JSON.stringify([ws.practice.paperKey, item.pid, nextLang, source]);
+        if (practiceOperation.current?.payload !== payload) practiceOperation.current = { payload, id: createRequestId() };
+        posted = await postJson(fillToken(ws.urls.submit, '__PID__', String(item.pid)), {
+          code: source, lang: nextLang, operationId: practiceOperation.current.id, paperKey: ws.practice.paperKey,
+        }, SUBMIT_FAILURE);
+        if (typeof posted.rid !== 'string' || !posted.rid) throw new TypeError('补题回执缺少记录编号。');
+        practiceOperation.current = null;
+      } else if (ws.officialRound !== undefined) {
         if (!ws.officialRound || !ws.urls.submitCode) throw new Error('当前没有可提交的作答轮次，请刷新页面。');
         const autoSaveId = endCodeRequestId(ws, item.pid, source, nextLang);
         posted = await postJson(fillToken(ws.urls.submitCode, '__PID__', String(item.pid)), { code: source, lang: nextLang, roundId: ws.officialRound.id, ...(autoSaveId ? { autoSaveId } : {}) }, SUBMIT_FAILURE);
@@ -1287,7 +1318,7 @@ export function ProgramProblemPage({
       } else {
         posted = await submitProgram(source, nextLang);
       }
-      acknowledgeEndCode(ws, item.pid, source, nextLang);
+      if (!ws.practice) acknowledgeEndCode(ws, item.pid, source, nextLang);
       if (!mounted.current) return;
       const outcome = classifySubmit(posted);
       if (outcome.kind === 'deferred') {
@@ -1335,9 +1366,9 @@ export function ProgramProblemPage({
   const samples = problemSamples(face);
   const pretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
   const canPretest = canEdit && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
-  const hasHistory = !textFill && reveal && face !== null;
+  const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const scoreText = result && !deferred && !judging && result.score !== null && (!isAcmWorkspace(ws) || !reveal) && (item.feedback ? item.feedback.score : reveal)
-    ? `得分 ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
+    ? `${ws.practice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
     : null;
   const passed = result?.status === 1;
   const attemptText = result && !deferred && !judging && reveal && result.status !== null && isAcmWorkspace(ws)
@@ -1359,7 +1390,7 @@ export function ProgramProblemPage({
       detailTemplate={ws.urls.recordDetail}
       linkDetails={ws.mode !== 'client'}
       allHref={sectionHref(ws, 'records')}
-      refreshKey={rid}
+      refreshKey={rid && result && !result.judging ? `${rid}:done` : rid}
       onCountChange={setRecordsCount}
       onClose={() => setRecordsVisible(false)}
     />
@@ -1386,7 +1417,7 @@ export function ProgramProblemPage({
     </Button>
   ) : canEdit ? (
     <Button variant="primary" size="sm" onClick={() => { void handleSubmit(); }} disabled={submitting} loading={submitting}>
-      <Send />{memoryGrade ? '判分' : verifyUrl ? '提交验题' : '提交'}<Kbd>F10</Kbd>
+      <Send />{memoryGrade ? '判分' : verifyUrl ? '提交验题' : ws.practice ? '提交补题' : '提交'}<Kbd>F10</Kbd>
     </Button>
   ) : <span className="text-xs text-fg-subtle">只读</span>;
 
@@ -1419,6 +1450,7 @@ export function ProgramProblemPage({
             statement={(
               <div className="h-full min-h-0 overflow-y-auto p-4">
                 {problem ? null : <Alert tone="danger">{LOAD_FAILURE}</Alert>}
+                {ws.practice?.submitPids.includes(item.pid) && !practiceLanguageAvailable ? <Alert tone="danger">本题没有可用的评测语言。</Alert> : null}
                 {face ? <WorkspaceStatement
                   content={face.content}
                   statement={face.statement}
@@ -1428,6 +1460,7 @@ export function ProgramProblemPage({
                     if (!pretestApiRef.current) throw new Error('自测面板尚未就绪');
                     pretestApiRef.current.openSampleTab(sampleId);
                   } : undefined} /> : null}
+                <WorkspaceAttachments files={problem?.attachments} />
               </div>
             )}
             history={verifyAttempts.length > 0 ? (
@@ -1469,17 +1502,20 @@ export function ProgramProblemPage({
                 mode={canEdit ? 'full' : 'readonly'}
                 className="h-full min-h-0 flex-1 rounded-none border-x-0 border-t-0"
                 langs={options.map((option) => option.value)}
-                defaultLang={lang}
-                value={code}
-                onValueChange={canEdit ? updateCode : undefined}
-                onLanguageChange={canEdit ? chooseLang : undefined}
+                defaultLang={practiceKey && options.some((option) => option.value === 'cc') ? 'cc' : lang}
+                value={practiceKey ? undefined : code}
+                cacheKey={practiceKey ?? undefined}
+                draftStorage={practiceKey ? sessionStorage : undefined}
+                isolateDraftByLanguage={!!practiceKey}
+                onValueChange={canEdit && !practiceKey ? updateCode : undefined}
+                onLanguageChange={canEdit && !practiceKey ? chooseLang : undefined}
                 samples={samples}
                 canPretest={canPretest}
                 pretestUrl={pretestUrl ?? undefined}
                 pretestRecordUrlTemplate={ws.urls.recordDetail}
                 pretestApiRef={pretestApiRef}
                 onSubmit={canEdit ? (nextLang, source) => handleSubmit(source, nextLang) : undefined}
-                submitLabel={verifyUrl ? '提交验题' : '提交'}
+                submitLabel={verifyUrl ? '提交验题' : ws.practice ? '提交补题' : '提交'}
                 showRecordsButton={hasHistory}
                 recordsVisible={recordsVisible}
                 recordsCount={recordsCount}

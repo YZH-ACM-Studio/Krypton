@@ -1,7 +1,7 @@
 import type { ObjectId } from 'mongodb';
 import { examShowsVerdict, STATUS } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, NotFoundError, ValidationError } from '../error';
+import { localizedErrorText, NotFoundError, ProblemNotAllowPretestError, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
 import * as contest from '../model/contest';
 import * as document from '../model/document';
@@ -13,7 +13,7 @@ import SystemModel from '../model/system';
 import task from '../model/task';
 import type { Handler } from '../service/server';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
-import { parseStructuredRegionSubmission } from './problem-config';
+import { parseStructuredRegionSubmission, type parseProblemConfigObject } from './problem-config';
 import { requirePracticePaper, type PracticePaper } from './set-practice';
 import { getSetResultVisibility } from './set-result-visibility';
 import { homeworkShowsObjectiveVerdict } from './homework-objective-verdict';
@@ -22,6 +22,56 @@ import { canSubmitSetPractice, setProblemFact } from './set-problem-fact';
 import { storedSetConfigOrNull } from './set-publication';
 
 const logger = new Logger('set-practice');
+
+type PracticeProblemReader = (domainId: string, pid: number) => Promise<{
+    doc: { problemKind?: unknown; config: ReturnType<typeof parseProblemConfigObject> };
+}>;
+
+function practiceCode(doc: Awaited<ReturnType<PracticeProblemReader>>['doc'], code: string, selectedLang: string) {
+    const fact = setProblemFact(doc);
+    const cfg = doc.config;
+    if (!canSubmitSetPractice(fact.kind, cfg)) throw new ValidationError('pid', null, localizedErrorText`该题在补题模式下只读。`);
+    const structured = fact.kind !== 'programming';
+    if (structured && cfg?.type !== fact.kind) throw new ValidationError('config');
+    const lang = structured ? fact.judged ? cfg.template.lang : '_' : selectedLang;
+    if (fact.judged && (!setting.langs[lang] || setting.langs[lang].disabled || (cfg?.langs && !cfg.langs.includes(lang)))) throw new ValidationError('lang');
+    if (fact.kind !== 'programming') parseStructuredRegionSubmission(fact.kind, cfg.template, code);
+    return { kind: fact.kind, judged: fact.judged, lang };
+}
+
+export async function acceptPracticePretest(handler: Handler, tid: ObjectId, pid: number, paperKey: string,
+    raw: Record<string, unknown>, readProblem: PracticeProblemReader) {
+    if (raw.pretest !== true || typeof raw.code !== 'string' || !raw.code.trim() || typeof raw.lang !== 'string'
+        || !Array.isArray(raw.input) || !raw.input.length || !raw.input.every((value) => typeof value === 'string')) throw new ValidationError('pretest');
+    const code = raw.code.replace(/\r\n/g, '\n'), input: string[] = raw.input;
+    const selected = raw.lang;
+    if (code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
+    const domainId = handler.domain._id, uid = handler.user._id;
+    return withContestTeamBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, `u:${uid}`, async () => {
+        const tdoc = await contest.get(domainId, tid);
+        const paper = await requirePracticePaper(handler, tdoc, pid);
+        if (paperKey !== paper.key) throw new ValidationError('paperKey');
+        if (storedSetConfigOrNull(tdoc)?.settings.experience?.allowSelfTest === false) throw new ProblemNotAllowPretestError('pretest');
+        const { doc } = await readProblem(domainId, pid);
+        const { kind, judged, lang } = practiceCode(doc, code, selected);
+        if (!judged || (kind === 'programming' && !['default', 'remote_judge'].includes(doc.config?.type ?? 'default'))) throw new ProblemNotAllowPretestError('type');
+        await handler.limitRate('add_record', 60, SystemModel.get('limit.submission_user'), '{{user}}');
+        await handler.limitRate('add_record', 60, SystemModel.get('limit.pretest'));
+        const pretestLang = setting.langs[lang].pretest;
+        const language = kind === 'programming' && typeof pretestLang === 'string' ? pretestLang : lang;
+        const rid = await record.add(domainId, pid, uid, language, code, true, { type: 'pretest', input, setPracticePretest: { tid, paperKey, kind } });
+        logger.info('pretest domain=%s tid=%s uid=%d pid=%d rid=%s', domainId, tid, uid, pid, rid);
+        return rid;
+    }));
+}
+
+export async function requirePracticePretest(handler: Pick<Handler, 'domain' | 'user' | 'session'>, rdoc: RecordDoc) {
+    const binding = rdoc?.setPracticePretest;
+    if (!binding || !record.RECORD_PRETEST.equals(rdoc.contest) || rdoc.domainId !== handler.domain._id || rdoc.uid !== handler.user._id) throw new NotFoundError();
+    const tdoc = await contest.get(handler.domain._id, binding.tid);
+    const paper = await requirePracticePaper(handler, tdoc, rdoc.pid);
+    if (paper.key !== binding.paperKey || storedSetConfigOrNull(tdoc)?.settings.experience?.allowSelfTest === false) throw new NotFoundError();
+}
 
 export function practiceResult(tdoc: Tdoc, rdoc: RecordDoc) {
     const binding = rdoc.setPractice;
@@ -48,7 +98,7 @@ export async function recordPracticeResult(handler: Pick<Handler, 'domain' | 'us
 }
 
 export async function acceptPractice(handler: Handler, tid: ObjectId, pid: number, raw: Record<string, unknown>,
-    readProblem: (domainId: string, pid: number) => Promise<{ doc: { problemKind?: unknown; config: ReturnType<typeof import('./problem-config').parseProblemConfigObject> } }>) {
+    readProblem: PracticeProblemReader) {
     const domainId = handler.domain._id, uid = handler.user._id;
     if (typeof raw.operationId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(raw.operationId) || typeof raw.code !== 'string'
         || !raw.code.trim() || typeof raw.lang !== 'string' || typeof raw.paperKey !== 'string') throw new ValidationError('submission');
@@ -68,14 +118,8 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
         const paper = await requirePracticePaper(handler, tdoc, pid);
         if (raw.paperKey !== paper.key) throw new ValidationError('paperKey', null, localizedErrorText`正式计分卷已变更，请重新打开补题。`);
         const { doc } = await readProblem(domainId, pid);
-        const fact = setProblemFact(doc);
-        if (!canSubmitSetPractice(fact.kind, doc.config)) throw new ValidationError('pid', null, localizedErrorText`该题在补题模式下只读。`);
-        const cfg = doc.config;
-        const structured = fact.kind !== 'programming';
-        if (structured && cfg?.type !== fact.kind) throw new ValidationError('config');
-        const lang = structured ? fact.judged ? cfg.template.lang : '_' : raw.lang as string;
-        if (fact.judged && (!setting.langs[lang] || setting.langs[lang].disabled || (cfg?.langs && !cfg.langs.includes(lang)))) throw new ValidationError('lang');
-        if (structured) parseStructuredRegionSubmission(fact.kind as 'program_fill' | 'function', cfg.template, code);
+        const fact = practiceCode(doc, code, raw.lang as string);
+        const lang = fact.lang;
         await handler.limitRate('add_record', 60, SystemModel.get('limit.submission_user'), '{{user}}');
         await handler.limitRate('add_record', 60, SystemModel.get('limit.submission'));
         const id = await record.add(domainId, pid, uid, lang, code, false, { type: 'judge',

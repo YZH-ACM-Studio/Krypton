@@ -359,7 +359,7 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
               // Badge reflects whether the program output matches THIS tab's
               // expected output — not the raw backend AC (which only means
               // "compiled & ran"; the self-test isn't diffed server-side).
-              const tabVerdict = selfTestVerdict(tabResult, tab.expectedOutput || '');
+              const tabVerdict = selfTestVerdict(tabResult, tab.expectedOutput, tab.id.startsWith('sample-') || !!tab.expectedOutput.trim());
               const canCloseCustom =
                 tab.id.startsWith('custom') && pretestTabs.filter((item) => item.id.startsWith('custom') || item.id === 'custom').length > 1;
               return (
@@ -526,6 +526,7 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
                     <PretestResultInline
                       result={result}
                       expectedOutput={activeTab.expectedOutput}
+                      hasExpected={isSampleTab || !!activeTab.expectedOutput.trim()}
                       activeResultTab={pretestResultTab}
                       onResultTabChange={setPretestResultTab}
                     />
@@ -613,11 +614,13 @@ function diffLines(actual: string, expected: string): { type: 'same' | 'add' | '
 export function PretestResultInline({
   result,
   expectedOutput,
+  hasExpected = expectedOutput.trim().length > 0,
   activeResultTab,
   onResultTabChange,
 }: {
   result: PretestResult;
   expectedOutput: string;
+  hasExpected?: boolean;
   activeResultTab: 'output' | 'diff' | 'compiler';
   onResultTabChange: (t: 'output' | 'diff' | 'compiler') => void;
 }) {
@@ -625,7 +628,7 @@ export function PretestResultInline({
   // The judge returns AC for any program that compiles+runs (it does NOT diff
   // the self-test output), so derive the shown verdict from the user's
   // expected output instead of the raw backend status. See selfTestVerdict.
-  const verdict = selfTestVerdict(result, expectedOutput);
+  const verdict = selfTestVerdict(result, expectedOutput, hasExpected);
   const verdictDisplay =
     verdict === 'ac'
       ? { label: '通过 (Accepted)', className: 'text-success-fg' }
@@ -639,7 +642,6 @@ export function PretestResultInline({
   const actualOutput = pretestActualOutput(result);
   const compilerOutput = result.compilerTexts?.join('\n') || '';
   const stderr = result.stderr || '';
-  const hasExpected = expectedOutput.trim().length > 0;
   const outputMatch = hasExpected && pretestOutputsMatch(actualOutput, expectedOutput);
 
   const tabs: { id: 'output' | 'diff' | 'compiler'; label: string; show: boolean }[] = [

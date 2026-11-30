@@ -78,6 +78,7 @@ export interface WsClarification {
 }
 
 export interface SetWorkspace {
+    practice?: { paperKey: string; submitPids: number[] };
     rules?: { autoSaveBeforeEnd: boolean; prohibitCodePaste: boolean; showDifficulty: boolean; discussion: boolean };
     kind: WsKind;
     flavor: WsFlavor;
@@ -184,6 +185,7 @@ export interface JournalFacts {
 }
 
 export interface SetWorkspaceInput {
+    practice?: SetWorkspace['practice'];
     permissions?: SetPermissions | null;
     kind: WsKind;
     tdoc: Tdoc;
@@ -765,10 +767,10 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     const locked = workspaceLock(kind, mode, phase, input.tdoc, input.postContestViewClosed || accessEnded);
     const objectiveFeedback = config?.settings.feedback.objective;
     const objectiveOpen = config && objectiveFeedback ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, input.tdoc.endAt) : true;
-    const verdictVisible = config ? true : flavor !== 'paper' || mode === 'preview' || examShowsVerdict(input.tdoc);
-    const concealObjective = config
+    const verdictVisible = !!input.practice || !!config || flavor !== 'paper' || mode === 'preview' || examShowsVerdict(input.tdoc);
+    const concealObjective = !input.practice && (config
         ? mode !== 'preview' && (!objectiveOpen || objectiveFeedback?.reveal !== 'full')
-        : flavor === 'homework' && mode !== 'preview' && !homeworkShowsObjectiveVerdict(input.tdoc);
+        : flavor === 'homework' && mode !== 'preview' && !homeworkShowsObjectiveVerdict(input.tdoc));
     const handedIn = flavor === 'paper' && paperHandedIn(input.tdoc, input.tsdoc, input.now);
     const problems = input.officialRound?.scoreLocked && input.tdoc.setPoints ? input.problems.map((problem) => ({
         ...problem, excluded: false,
@@ -784,7 +786,14 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         input.drafts,
         input.journal,
     );
-    if (config) {
+    if (input.practice) {
+        for (const item of groups.flatMap((group) => group.items)) {
+            const facts = input.journal.get(item.pid);
+            item.state = facts?.lastStatus == null && facts?.submits ? 'submitted' : journalState(facts, true);
+            item.submits = facts?.submits ?? 0;
+            item.lastScore = facts?.lastScore ?? null;
+        }
+    } else if (config) {
         for (const group of groups) {
             for (const item of group.items) {
                 const draft = input.drafts.get(item.pid);
@@ -832,7 +841,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         locked,
         numbering: contestLike ? 'letter' : 'pta',
         window: workspaceWindow(input.tdoc, input.tsdoc, input.now, input.officialRound),
-        ...(config ? { officialRound: input.officialRound ? { ...input.officialRound, startedAt: input.officialRound.startedAt.toISOString(), closedAt: input.officialRound.closedAt?.toISOString() ?? null } : null } : {}),
+        ...(input.practice ? { practice: input.practice } : config ? { officialRound: input.officialRound ? { ...input.officialRound, startedAt: input.officialRound.startedAt.toISOString(), closedAt: input.officialRound.closedAt?.toISOString() ?? null } : null } : {}),
         groups,
         totals: {
             problemCount: input.problems.length,
@@ -860,7 +869,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             canFinalize: (!input.permissions || input.permissions.problems === 'answer') && (config ? config.settings.earlyHandIn && !!input.urls.finalize : kind === 'paper') && phase === 'answering' && mode !== 'preview' && input.team?.role !== 'member',
             canAttend: input.invitationRequired === true ? mode !== 'preview' : input.canAttend,
             canUnrank: input.canUnrank,
-            canSubmit: (!input.permissions || input.permissions.problems === 'answer') && mode !== 'preview' && input.team?.role !== 'member' && (
+            canSubmit: input.practice ? input.practice.submitPids.length > 0 : (!input.permissions || input.permissions.problems === 'answer') && mode !== 'preview' && input.team?.role !== 'member' && (
                 (phase === 'answering' && locked === null)
                 || (contestLike && phase === 'ended' && input.postContestPracticeOpen)
             ),
@@ -870,7 +879,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         },
         urls: {
             ...input.urls,
-            ...(config ? { discussion: !accessEnded && config.settings.experience?.discussion !== false && input.permissions?.problems !== 'hidden'
+            ...(config && !input.practice ? { discussion: !accessEnded && config.settings.experience?.discussion !== false && input.permissions?.problems !== 'hidden'
                 ? mode === 'client' ? `/exam-mode/${input.tdoc.docId.toHexString()}/discussion` : `/discuss/contest/${input.tdoc.docId.toHexString()}` : null } : {}),
             ...(config?.settings.experience?.allowSelfTest === false ? { pretest: null } : {}),
             ...verifyWorkspaceUrls(mode, input.tdoc.rule, input.tdoc.docId.toHexString()),

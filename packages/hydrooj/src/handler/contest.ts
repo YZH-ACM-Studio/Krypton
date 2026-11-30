@@ -3411,13 +3411,12 @@ export async function apply(ctx: Context) {
                         ...(lockView.revealLocked ? { revealLocked: true } : {}),
                         ...(lockView.lockAtActive && this.tdoc.lockAt ? { lockAt: this.tdoc.lockAt } : {}),
                     };
-                    const [, loadedRows, udict, pdict] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, config);
+                    const [boardDoc, loadedRows, udict, pdict] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, config);
                     const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
                         ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
                         : loadedRows;
-                    const canManageContest = this.canManageLoadedContest();
-                    const studentTdoc = await this.projectLoadedContestForStudent();
-                    const visiblePids = await this.studentVisibleProblemPids();
+                    const studentTdoc = { ...boardDoc };
+                    delete studentTdoc.unrankRosterUids;
 
                     const page_name = tdoc.rule === 'homework' ? 'homework_scoreboard' : 'contest_scoreboard';
                     const availableViews = scoreboard.getAvailableViews(tdoc.rule);
@@ -3451,7 +3450,7 @@ export async function apply(ctx: Context) {
                         tsdoc: this.tsdocAsPublic(),
                         rows,
                         udict,
-                        pdict: canManageContest ? pdict : pdictForStudentPids(pdict, visiblePids),
+                        pdict: pdictForStudentPids(pdict, boardDoc.pids),
                         page_name,
                         groups,
                         availableViews,

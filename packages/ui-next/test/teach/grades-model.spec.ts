@@ -2,6 +2,9 @@
 // A static import fails collection while src/pages/teach/grades-model.ts is absent.
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { describe, expect, it } from 'vitest';
+import { readZip } from '../lib/read-zip';
+import { buildXlsx } from '../../src/lib/xlsx';
+import { gradesSheet } from '../../src/pages/teach/grades-load';
 import type { TeachPaper, TeachParticipant, TeachParticipantsPayload } from '../../src/pages/teach/model.ts';
 import { paperFromPayload, type PaperState } from '../../src/pages/teach/paper.ts';
 
@@ -399,6 +402,28 @@ function sheetRow(cells: Record<string, string>): GradeRow {
 }
 
 describe('teach grades model', () => {
+  it('reopens a missed student’s CSV and XLSX with a blank official grade and numeric practice score', async () => {
+    const header = [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+      { type: 'problem', value: 'A', raw: 101, practiceColumn: 'code' }];
+    const missed = [{ type: 'rank', value: '' }, { type: 'user', value: 'student7', raw: 7, practiceOnly: true, formalSubmitted: false },
+      { type: 'total_score', value: '' }, { type: 'record', value: '', practice: { formal: null, best: 100, pending: false } }];
+    const { buildGrades, parseScoreboard, gradesCsv } = await import('../../src/pages/teach/grades-model');
+    const table = buildGrades({ type: 'homework', rule: 'homework', paper: paperOf('homework', 'homework', [problem(101, 'programming', 100)]),
+      board: parseScoreboard({ rows: [header, missed] }), participants: people([person({ uid: 7, studentId: '070', realName: '小林', attended: false })]),
+      roster: null, groupsById: new Map() });
+    const keys = ['formalStatus', 'formalScore', 'practiceState:101', 'practiceScore:101'];
+    const indexes = keys.map((key) => table.columns.findIndex((c) => c.key === key));
+    expect(indexes.every((i) => i >= 0)).toBe(true);
+    const csv = csvLines(gradesCsv(table.columns, table.rows)).map(parseCsvLine);
+    expect(indexes.map((i) => csv[1][i])).toEqual(['未交', '', '已补', '100']);
+    const sheet = gradesSheet('作业', table.columns, table.rows);
+    expect(indexes.map((i) => sheet.rows[1][i])).toEqual(['未交', null, '已补', 100]);
+    const book = readZip(new Uint8Array(await (await buildXlsx([sheet])).arrayBuffer()));
+    const xml = book.get('xl/worksheets/sheet1.xml');
+    expect(xml).toContain('未交');
+    expect(xml).toContain('已补');
+    expect(xml).toMatch(/<c [^>]*><v>100<\/v><\/c>/);
+  });
   it('orders oi columns and rows by numeric rank', async () => {
     const groupsById = new Map([['g1', '计科 2401']]);
     const table = await gradesFor({

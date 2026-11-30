@@ -1,3 +1,4 @@
+import { practiceScoreText, type PracticeScore } from '@/lib/scoreboard-practice';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { readProblemCounts } from '@/lib/scoreboard-problem-counts';
 import {
@@ -111,6 +112,8 @@ interface ScoreboardProblemBrief {
 }
 
 interface ScoreboardCell {
+  practice?: PracticeScore;
+  practiceOnly?: boolean;
   selfVisible?: boolean;
   type?: string;
   value?: string | number;
@@ -1346,7 +1349,8 @@ export function ContestScoreboardPage() {
   function exportCellText(cell: ScoreboardCell, columnIndex: number): string {
     if (teamMode && columnIndex === participantColumn) return exportTeamIdentity(cell);
     if (cell.type === 'rank' && (cell.value === 0 || cell.value === '0')) return '*';
-    if (cell.type === 'user') return scoreboardExportPlainText(cell.value);
+    if (cell.practice) return practiceScoreText(cell.practice);
+    if (cell.type === 'user') return `${scoreboardExportPlainText(cell.value)}${cell.practiceOnly ? '（仅补题）' : ''}`;
     if (cell.type === 'records' && Array.isArray(cell.raw)) {
       return cell.raw.map((record: ScoreboardCell) => scoreboardExportPlainText(record.value)).join(' / ') || '—';
     }
@@ -1630,6 +1634,13 @@ export function ContestScoreboardPage() {
   }
 
   function renderBodyCell(cell: ScoreboardCell) {
+    if (cell.practice) {
+      if (cell.practice.onPaper === false) return '—';
+      const x = String(cell.practice.formal ?? '—');
+      return renderMarkedCell(cell, <span className="tabular" title="正式得分 / 本卷补题最高分">
+        {cell.type === 'record' && cell.raw ? renderRecordCell({ ...cell, value: x }, false) : x}{practiceScoreText(cell.practice).slice(x.length)}
+      </span>);
+    }
     if (cell.type === 'rank') {
       const numeric = typeof cell.value === 'number' ? cell.value : Number(cell.value);
       const medal = Number.isInteger(numeric) && numeric > 0 ? rankMedal(numeric) : null;
@@ -1644,6 +1655,7 @@ export function ContestScoreboardPage() {
     if (cell.type === 'user') {
       const user = udict[String(cell.raw)] || null;
       const name = user?.uname || cellText(cell);
+      if (cell.practiceOnly) return <span>{name} <small className="text-fg-muted">仅补题</small></span>;
       if (inExamMode) return <span className="font-medium">{name}</span>;
       return cell.raw ? (
         <a href={recordsHref(String(cell.raw))} className="font-medium text-fg hover:text-brand-fg hover:underline">

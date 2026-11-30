@@ -1,3 +1,4 @@
+import { practiceScoreText } from '@/lib/scoreboard-practice';
 import { isAcmWorkspace } from '@/pages/set-workspace/model';
 import { homeworkKindRevealsVerdict } from '@hydrooj/common';
 import {
@@ -178,6 +179,7 @@ function recordsText(raw: unknown): string | null {
 }
 
 function boardCellText(cell: BoardCell, names: ReadonlyMap<string, string>): string {
+  if (cell.practice) return practiceScoreText(cell.practice);
   if (cell.type === 'records' && Array.isArray(cell.raw)) {
     const joined = recordsText(cell.raw);
     if (joined !== null) return joined;
@@ -185,6 +187,7 @@ function boardCellText(cell: BoardCell, names: ReadonlyMap<string, string>): str
   if (cell.type === 'rank' && (cell.value === 0 || cell.value === '0' || cell.value === '*')) return '*';
   if (cell.type === 'user' && (typeof cell.raw === 'string' || typeof cell.raw === 'number')) {
     const name = names.get(String(cell.raw));
+    if (cell.practiceOnly) return `${name ?? plainBoardText(cell.value)}（仅补题）`;
     if (name) return name;
   }
   return plainBoardText(cell.value);
@@ -914,7 +917,7 @@ function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
             className={BOARD_PANEL_CLASS}
             footer={(
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-fg-subtle">
-                <span>{`共 ${board.body.length} 人${acm ? ' · 「*」是打星选手，不计名次' : ''}`}</span>
+                <span>{`共 ${summary.total} 人${acm ? ' · 「*」是打星选手，不计名次' : ''}`}</span>
                 <span>{acm ? '封榜后别人的新提交显示为「?」' : '按总分排名，同分同名次'}</span>
               </div>
             )}

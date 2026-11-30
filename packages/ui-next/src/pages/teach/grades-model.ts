@@ -1,3 +1,4 @@
+import { readPracticeScore } from '@/lib/scoreboard-practice';
 import { groupByPta, isOnePerPageKind, parseTeachType, ptaKindName } from '@hydrooj/common';
 import type { TeachType } from '@hydrooj/common';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
@@ -6,6 +7,7 @@ import { paperFullScore, paperNumbering } from './paper';
 import type { PaperItem, PaperState } from './paper';
 
 export interface ScoreCell {
+  practice?: ReturnType<typeof readPracticeScore>;
   value: string;
   score: number | null;
   counts?: ScoreboardProblemCounts;
@@ -14,6 +16,8 @@ export interface ScoreCell {
 /** `uname` is the scoreboard user cell. The row contract has no other place to keep an admin's username. */
 export interface ScoreboardRow {
   uid: number | null;
+  practiceOnly?: boolean;
+  formalSubmitted?: boolean;
   uname: string | null;
   teamName: string | null;
   teamMemberUids: number[];
@@ -25,7 +29,7 @@ export interface ScoreboardRow {
 }
 
 export interface ScoreboardTable {
-  columns: Array<{ docId: number; header: string; counts?: ScoreboardProblemCounts }>;
+  columns: Array<{ docId: number; header: string; counts?: ScoreboardProblemCounts; practiceColumn?: 'code' | 'readonly' }>;
   rows: ScoreboardRow[];
 }
 
@@ -193,7 +197,9 @@ function parseHeader(raw: unknown): { cells: HeaderCell[]; columns: ScoreboardTa
       const header = requireString(item.value, '排行榜题目无效');
       if (header === '' || seenDocIds.has(docId)) invalid('排行榜题目无效');
       seenDocIds.add(docId);
-      columns.push({ docId, header });
+      const practiceColumn = item.practiceColumn;
+      if (practiceColumn !== undefined && practiceColumn !== 'code' && practiceColumn !== 'readonly') invalid('补题列类型无效');
+      columns.push({ docId, header, ...(practiceColumn === 'code' || practiceColumn === 'readonly' ? { practiceColumn } : {}) });
       return { kind, docId };
     }
     if (seenKinds.has(kind)) invalid('排行榜表头无效');
@@ -208,6 +214,8 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   let uid: number | null = null;
   let uname: string | null = null;
   let sawUser = false;
+  let practiceOnly = false;
+  let formalSubmitted: boolean | undefined;
   let team: { name: string; memberUids: number[] } | null = null;
   let rank = '';
   let total = '';
@@ -226,6 +234,8 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
     if (column.kind === 'rank') rank = cellText(cell, '排行榜名次无效');
     if (column.kind === 'user') {
       sawUser = true;
+      practiceOnly = cell.practiceOnly === true;
+      if (typeof cell.formalSubmitted === 'boolean') formalSubmitted = cell.formalSubmitted;
       uname = cellText(cell, '排行榜用户无效');
       uid = requireSafeInt(cell.raw, '排行榜用户无效');
     }
@@ -237,7 +247,14 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
       penalty = split === -1 ? '' : text.slice(split + 1);
     }
     if (column.kind === 'problem' && column.docId !== null) {
-      cells.set(column.docId, problemScoreCell(cell));
+      const parsed = problemScoreCell(cell);
+      const p = readPracticeScore(cell.practice);
+      if (p) {
+        parsed.practice = p;
+        parsed.score = p.formal;
+        parsed.value = p.formal === null ? '' : String(p.formal);
+      }
+      cells.set(column.docId, parsed);
     }
   }
   if (team) {
@@ -259,6 +276,8 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
     uname,
     teamName: null,
     teamMemberUids: [],
+    ...(practiceOnly && { practiceOnly }),
+    ...(formalSubmitted !== undefined && { formalSubmitted }),
     rank,
     cells,
     total,
@@ -782,6 +801,7 @@ function buildContest(input: {
     if (seenParticipants.has(person.uid)) invalid(`参与者重复：${person.uid}`);
     seenParticipants.add(person.uid);
   }
+  const practiceColumns = input.board?.columns.filter((col) => col.practiceColumn) ?? [];
   const boardRows = input.board?.rows ?? [];
   const teamRows = boardRows.filter((row): row is ScoreboardRow & { teamName: string } => row.teamName !== null);
   const memberUids = new Set(teamRows.flatMap((row) => row.teamMemberUids));
@@ -845,13 +865,32 @@ function buildContest(input: {
     .map((draft, index) => ({ draft, index }))
     .sort((left, right) => compareDrafts(left.draft, right.draft) || left.index - right.index)
     .map(({ draft }) => {
-      if (usesGradeMatrix(input.type, input.paper)) {
-        const matrix = matrixRecord(input.type, input.paper, draft);
-        return finishRow(draft, matrix.entries, matrix.attempts);
+      const matrix = usesGradeMatrix(input.type, input.paper) ? matrixRecord(input.type, input.paper, draft) : null;
+      const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft), matrix?.attempts);
+      if (practiceColumns.length) {
+        const submitted = draft.board && !draft.board.practiceOnly && (draft.board.formalSubmitted ?? true);
+        row.cells.formalStatus = submitted ? '已交' : '未交';
+        if (!submitted) row.cells.total = '';
+        const total = submitted ? (draft.board?.total || draft.board?.solved || '').split('/')[0].trim() : '';
+        row.cells.formalScore = total && Number.isFinite(Number(total)) ? total : '';
+        for (const col of practiceColumns) {
+          const p = draft.board?.cells.get(col.docId)?.practice;
+          row.cells[`practiceState:${col.docId}`] = p?.onPaper === false ? '非本卷' : col.practiceColumn === 'readonly' ? '只读' : p?.pending ? '待评测' : p?.best != null ? '已补' : '未补';
+          row.cells[`practiceScore:${col.docId}`] = p?.best != null ? String(p.best) : '';
+        }
       }
-      return finishRow(draft, contestEntries(input.type, input.paper, draft));
+      return row;
     });
-  return { columns: contestColumns(input.type, input.paper, input.board), rows };
+  const columns = contestColumns(input.type, input.paper, input.board);
+  if (practiceColumns.length) {
+    columns.push({ key: 'formalStatus', header: '正式交卷状态', align: 'center' }, { key: 'formalScore', header: '正式成绩', align: 'right' });
+    for (const col of practiceColumns) {
+      const label = input.paper.items.find((item) => item.docId === col.docId)?.title || col.header;
+      columns.push({ key: `practiceState:${col.docId}`, header: `${label} 补题状态`, align: 'center' },
+        { key: `practiceScore:${col.docId}`, header: `${label} 补题最高分`, align: 'right' });
+    }
+  }
+  return { columns, rows };
 }
 
 export function buildPracticeGrades(input: {

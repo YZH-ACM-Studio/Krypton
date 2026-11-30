@@ -371,6 +371,10 @@ export interface ScoreboardNode {
     };
     score?: number; // 原始分数（100，不含赛制加成）
     scorePercentage?: number; // 按该题实际满分归一化后的展示百分比
+    practiceColumn?: 'code' | 'readonly';
+    practice?: { formal: number | null; best: number | null; pending: boolean; onPaper?: false };
+    practiceOnly?: true;
+    formalSubmitted?: boolean;
     /** Per-participant counts for the teacher grade sheet. */
     problemCounts?: { nAccept: number; nSubmit: number };
     style?: string;
@@ -876,6 +880,8 @@ export interface ScoreboardConfig {
     revealLocked?: boolean;
     /** Default page only. The viewer identity comes from the authenticated handler. */
     showSelfResults?: boolean;
+    /** Include issued exam paper columns when the post-deadline practice board is visible. */
+    setPracticeColumns?: boolean;
 }
 
 export type Feature = 'scoreboard' | 'download';

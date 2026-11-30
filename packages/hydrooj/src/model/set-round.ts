@@ -141,6 +141,11 @@ export function participantKey(uid: number, contestTeamId?: ObjectId | null): st
     return contestTeamId ? `t:${contestTeamId.toHexString()}` : `u:${uid}`;
 }
 
+export function scoringRoundPapers(domainId: string, tid: ObjectId, ids: ObjectId[]) {
+    return rounds.find({ domainId, tid, _id: { $in: ids } })
+        .project<Pick<RoundDoc, '_id' | 'participantKey' | 'paperPids' | 'issuedWithPaperPoints'>>({ participantKey: 1, paperPids: 1, issuedWithPaperPoints: 1 }).toArray();
+}
+
 export async function listRounds(domainId: string, tid: ObjectId | ObjectId[], key: string): Promise<RoundDoc[]> {
     return rounds.find({ domainId, tid: Array.isArray(tid) ? { $in: tid } : tid, participantKey: key }).sort({ roundNo: 1 }).toArray();
 }
@@ -688,7 +693,7 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
         };
     };
     let factLoad: ReturnType<typeof loadFacts> | undefined;
-    return async (key: string) => {
+    return async (key: string, selectedRound?: ObjectId | null) => {
         const existing = await listRounds(domainId, tid, key);
         if (!existing.length) return { ...setParticipantProjection(null, config.revision), problemStats: new Map() as ParticipantProblemCounts };
         const facts = await (factLoad ??= loadFacts());
@@ -745,16 +750,17 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
             publicRounds.push({ ...round, paperPids, total: scored.total, accept: scored.accept,
                 penaltySeconds: scored.penaltySeconds, detail: setRoundDetail(scored), scoreRevision: config.revision });
         }
-        const selected = selectRound(config.settings, publicRounds);
+        const selected = selectedRound === undefined ? selectRound(config.settings, publicRounds)
+            : publicRounds.find((round) => round._id.equals(selectedRound)) ?? null;
         return { ...setParticipantProjection(selected, config.revision), problemStats };
     };
 }
 
 export function createParticipantScoreReader(tdoc: Tdoc, options: SetScoreReadOptions = {}) {
     const read = scoreRoundsForSet(tdoc, options);
-    return (uid: number, contestTeamId?: ObjectId | null) => {
+    return (uid: number, contestTeamId?: ObjectId | null, selectedRound?: ObjectId | null) => {
         const key = participantKey(uid, contestTeamId);
-        return withSetParticipantBoundary(tdoc.domainId, tdoc.docId, key, () => read(key));
+        return withSetParticipantBoundary(tdoc.domainId, tdoc.docId, key, () => read(key, selectedRound));
     };
 }
 

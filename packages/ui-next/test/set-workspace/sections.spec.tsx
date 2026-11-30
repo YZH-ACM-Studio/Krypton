@@ -1225,6 +1225,20 @@ describe('set workspace sections', () => {
     expect(text).not.toContain('按总分排名');
   });
 
+  it('shows X/Y in the workspace and excludes practice-only rows from the formal participant count', async () => {
+    const { RankingSection } = await loadSections();
+    const header = [{ type: 'rank', value: '名次' }, { type: 'user', value: '选手' }, { type: 'total_score', value: '总分' }, { type: 'problem', raw: 1001, value: 'A' }];
+    const student = [{ type: 'rank', value: 1 }, { type: 'user', raw: UID, value: '张三' }, { type: 'total_score', value: 60 },
+      { type: 'record', value: '60', practice: { formal: 60, best: 80, pending: false } }];
+    const missed = [{ type: 'rank', value: '' }, { type: 'user', raw: 8, value: '陈思远', practiceOnly: true }, { type: 'total_score', value: '' },
+      { type: 'record', value: '', practice: { formal: null, best: 100, pending: false } }];
+    installFetch(() => jsonResponse({ ...acmBoard(), rows: [header, student, missed] }));
+    const view = renderSection(RankingSection, rankingContest());
+    expect(await screen.findByText('60/80')).toBeInTheDocument();
+    const text = rankingText(view.container);
+    expect(text).toContain('—/100'); expect(text).toContain('仅补题'); expect(text).toMatch(/共\s*1\s*人/);
+  });
+
   it('shows the signed-in acm rank, solved count, penalty, and frozen badge', async () => {
     const { RankingSection } = await loadSections();
     installFetch((url) => {

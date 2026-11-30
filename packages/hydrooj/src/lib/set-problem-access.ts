@@ -32,8 +32,8 @@ export async function currentSetProblemPids(tdoc: Tdoc, uid: number, manager: bo
 }
 
 export async function projectCurrentSetTdoc(tdoc: Tdoc, uid: number, manager: boolean,
-    legacyStatus?: Parameters<typeof projectStudentContestTdoc>[1]): Promise<Tdoc> {
-    const pids = await currentSetProblemPids(tdoc, uid, manager);
+    legacyStatus?: Parameters<typeof projectStudentContestTdoc>[1], authorizedPracticePids?: number[]): Promise<Tdoc> {
+    const pids = tdoc.setConfig && authorizedPracticePids ? authorizedPracticePids : await currentSetProblemPids(tdoc, uid, manager);
     if (pids === null || manager) return projectStudentContestTdoc(tdoc, legacyStatus, manager);
     const visible = new Set(pids);
     const copy = { ...tdoc, pids };

@@ -88,6 +88,17 @@ describe('frozen IOI scoreboard presentation', () => {
     expect(screen.queryByRole('button', { name: '解除封榜' })).to.equal(null);
   });
 
+  it('renders the official and best practice score, zero, pending and an unranked missed student', () => {
+    const columns = [{ type: 'rank', value: '#' }, { type: 'user', value: '用户' }, { type: 'total_score', value: '总分' },
+      { type: 'problem', value: 'A', raw: 11 }, { type: 'problem', value: 'B', raw: 12 }];
+    const pair = (formal: number | null, best: number | null, pending = false) => ({ type: 'record', value: '', practice: { formal, best, pending } });
+    renderBoard({ scoreboardLocked: false, rows: [columns,
+      [{ type: 'rank', value: 1 }, { type: 'user', raw: 7, value: 'me' }, { type: 'total_score', value: 60 }, pair(60, 80), pair(null, 0)],
+      [{ type: 'rank', value: '' }, { type: 'user', raw: 8, value: 'other', practiceOnly: true }, { type: 'total_score', value: '' }, pair(null, 100), pair(null, null, true)],
+    ] });
+    for (const text of ['60/80', '—/0', '仅补题', '—/100', '—/待评测']) expect(screen.getByText(text)).toBeTruthy();
+  });
+
   it('labels the administrator live view separately from personal results and allows returning to the frozen view', () => {
     window.history.replaceState(null, '', '/contest/freeze-fixture/scoreboard?realtime=true');
     renderBoard({ canViewLockedRealtime: true, scoreboardSnapshotMode: 'realtime', rows: [] });

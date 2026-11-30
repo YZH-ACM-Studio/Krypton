@@ -99,8 +99,13 @@ export function maskHomeworkObjectiveScoreboard(rows: ScoreboardRow[], kinds: Re
     const rankIndex = header.findIndex((cell) => cell?.type === 'rank');
     const ranked: Array<{ row: ScoreboardRow; visible: number }> = [];
     const starred: ScoreboardRow[] = [];
+    const practiceOnly: ScoreboardRow[] = [];
     for (const source of rows.slice(1)) {
         const row = source.map((cell) => ({ ...cell })) as ScoreboardRow;
+        if (row.some((cell) => cell.practiceOnly)) {
+            practiceOnly.push(row);
+            continue;
+        }
         let visible = 0;
         let visibleMinutes = 0;
         for (const column of columns) {
@@ -112,7 +117,8 @@ export function maskHomeworkObjectiveScoreboard(rows: ScoreboardRow[], kinds: Re
                 continue;
             }
             const text = cell?.value == null ? '' : String(cell.value).trim();
-            row[column.index] = { type: 'record', value: text === '' ? '' : PENDING };
+            row[column.index] = { type: 'record', value: text === '' ? '' : PENDING,
+                ...(cell?.practice && { practice: { ...cell.practice, formal: null } }) };
         }
         const star = rankIndex >= 0 && String(source[rankIndex]?.value) === '*';
         if (totalIndex >= 0 && !star) row[totalIndex] = { ...row[totalIndex], type: row[totalIndex]?.type ?? 'total_score', value: String(visible) };
@@ -137,5 +143,5 @@ export function maskHomeworkObjectiveScoreboard(rows: ScoreboardRow[], kinds: Re
         }
         if (rankIndex >= 0) item.row[rankIndex] = { ...item.row[rankIndex], type: 'rank', value: String(place) };
     });
-    return [header, ...ranked.map((item) => item.row), ...starred];
+    return [header, ...ranked.map((item) => item.row), ...starred, ...practiceOnly];
 }

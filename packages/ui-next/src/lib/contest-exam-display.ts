@@ -2,6 +2,7 @@ import { scoreTone } from '@/components/ui/verdict';
 import { readToken } from '@/lib/read-token';
 
 export interface ScoreboardDisplayCell {
+  practiceOnly?: boolean;
   type?: string;
   raw?: unknown;
   value?: string | number;
@@ -146,7 +147,7 @@ export function scoreboardRankCell<T extends ScoreboardDisplayCell>(row: T[]): T
 }
 
 export function filterOfficialScoreboardRows<T extends ScoreboardDisplayCell[]>(rows: T[]): T[] {
-  return rows.filter((row) => !isUnofficialScoreboardRank(scoreboardRankCell(row)?.value));
+  return rows.filter((row) => !row.some((cell) => cell.practiceOnly) && !isUnofficialScoreboardRank(scoreboardRankCell(row)?.value));
 }
 
 export function officialOnlyFromLocation(hash: string, stored?: string | null): boolean {

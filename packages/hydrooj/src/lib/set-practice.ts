@@ -1,5 +1,6 @@
-import { activePaperPids, asExamPaperDate, deadlineMode, resolveExamPaperPids } from '@hydrooj/common';
+import { activePaperPids, asExamPaperDate, deadlineMode, pointsForIssuedRound, resolveExamPaperPids, type SetPaperPoints } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
+import type { ObjectId } from 'mongodb';
 import { ContestNotFoundError, ForbiddenError, NotAssignedError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { PERM, PRIV } from '../model/builtin';
@@ -16,7 +17,7 @@ import { storedSetConfigOrNull } from './set-publication';
 import { legacyDeadlineSettings } from './set-settings-edit';
 
 const logger = new Logger('set-practice');
-export interface PracticePaper { key: string; pids: number[] }
+export interface PracticePaper { key: string; pids: number[]; points?: SetPaperPoints }
 type Actor = Pick<Handler, 'domain' | 'user' | 'session'>;
 
 export function practicePurpose(tdoc: Tdoc) {
@@ -28,23 +29,31 @@ export function practicePurpose(tdoc: Tdoc) {
     return purpose;
 }
 
-export async function scoringPracticePaper(tdoc: Tdoc, uid: number, status: Awaited<ReturnType<typeof contest.getStatus>>): Promise<PracticePaper | null> {
+type PracticeRound = { _id: ObjectId; paperPids: number[]; issuedWithPaperPoints?: true };
+type PracticeStatus = Awaited<ReturnType<typeof contest.getStatus>>;
+export function practicePaperFromRound(tdoc: Tdoc, status: PracticeStatus, round?: PracticeRound): PracticePaper | null {
     const config = storedSetConfigOrNull(tdoc);
     if (config) {
-        const score = await createParticipantScoreReader(tdoc)(uid);
-        if (score.setRoundId) {
-            const rounds = await listRounds(tdoc.domainId, tdoc.docId, participantKey(uid));
-            const round = rounds.find((r) => r._id.equals(score.setRoundId));
-            if (!round) throw new Error('set_practice_scoring_round_missing');
-            return { key: round._id.toHexString(), pids: activePaperPids(round.paperPids, tdoc.setPoints) };
+        if (round) {
+            const points = pointsForIssuedRound(tdoc.setPoints, round);
+            return { key: round._id.toHexString(), pids: activePaperPids(round.paperPids, tdoc.setPoints), ...(points && { points }) };
         }
         if (config.purpose !== 'homework' || config.settings.draw.enabled) return null;
     } else if (tdoc.rule === 'exam') {
         const started = asExamPaperDate(status?.startAt);
         if (!started) return null;
-        return { key: `exam:${started.toISOString()}`, pids: activePaperPids(resolveExamPaperPids(tdoc, status), tdoc.setPoints) };
+        return { key: `exam:${started.toISOString()}`, pids: activePaperPids(resolveExamPaperPids(tdoc, status), tdoc.setPoints), ...(tdoc.setPoints && { points: tdoc.setPoints }) };
     } else if (tdoc.rule !== 'homework') return null;
-    return { key: 'fixed', pids: activePaperPids(tdoc.pids, tdoc.setPoints) };
+    return { key: 'fixed', pids: activePaperPids(tdoc.pids, tdoc.setPoints), ...(tdoc.setPoints && { points: tdoc.setPoints }) };
+}
+
+export async function scoringPracticePaper(tdoc: Tdoc, uid: number, status: PracticeStatus): Promise<PracticePaper | null> {
+    const selected = tdoc.setConfig ? (await createParticipantScoreReader(tdoc)(uid)).setRoundId : null;
+    if (!selected) return practicePaperFromRound(tdoc, status);
+    const rounds = await listRounds(tdoc.domainId, tdoc.docId, participantKey(uid));
+    const round = rounds.find((item) => item._id.equals(selected));
+    if (!round) throw new Error('set_practice_scoring_round_missing');
+    return practicePaperFromRound(tdoc, status, round);
 }
 
 export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Date()): Promise<PracticePaper | null> {

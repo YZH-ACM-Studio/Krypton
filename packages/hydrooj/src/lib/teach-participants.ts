@@ -286,6 +286,15 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
         rememberFact(facts, readUid(row), readStatusFact(row, { isExam, penaltySince, countLate }));
     }
     if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
+    if (!practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {
+        const { practicePurpose } = require('./set-practice') as typeof import('./set-practice');
+        if (practicePurpose(doc as import('../interface').Tdoc) === 'homework') {
+            const { default: record } = require('../model/record') as typeof import('../model/record');
+            const missed = await record.coll.distinct('uid', { domainId, 'setPractice.tid': id, 'setPractice.paperKey': 'fixed', scoreCancellation: { $exists: false } });
+            for (const uid of missed) if (uid > 1 && !facts.has(uid)) facts.set(uid, absentFact());
+            if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
+        }
+    }
     const groupIds = audienceGroupIds(doc, parsed);
     if (groupIds.length > 0) {
         const bound = await studentDirectory().findBoundStudentsByGroupIds(domainId, groupIds);

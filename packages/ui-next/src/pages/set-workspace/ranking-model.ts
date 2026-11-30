@@ -1,3 +1,4 @@
+import { readPracticeScore, type PracticeScore } from '@/lib/scoreboard-practice';
 import { scoreboardParticipantColumn, scoreboardRowMatches } from '@/lib/contest-exam-display';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
 
@@ -10,6 +11,8 @@ export interface BoardCell {
   value: string | number;
   raw: unknown;
   team: BoardTeam | null;
+  practice?: PracticeScore;
+  practiceOnly?: boolean;
 }
 
 export interface BoardStudent {
@@ -57,6 +60,7 @@ export function parseCell(value: unknown, path: string): BoardCell {
   if (typeof value.value !== 'string' && typeof value.value !== 'number') throw new TypeError(`${path}.value 必须是文字或数字`);
   return {
     type: value.type, value: value.value, raw: value.raw, team: parseTeam(value.team, path),
+    ...(value.practice !== undefined && { practice: readPracticeScore(value.practice) }), ...(value.practiceOnly === true && { practiceOnly: true }),
   };
 }
 
@@ -187,7 +191,7 @@ export function rankingSummary(board: Board, viewerId: number, teamMode: boolean
   return {
     rowIndex,
     rank: row ? columnText(board, row, 'rank') : null,
-    total: board.body.length,
+    total: board.body.filter((item) => !item.some((cell) => cell.practiceOnly)).length,
     solved: totals.solved,
     penalty: totals.penalty,
     score: row ? columnText(board, row, 'total_score') : null,

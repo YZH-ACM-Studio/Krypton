@@ -36,7 +36,7 @@ import {
     type SetWorkspace,
 } from '../lib/set-workspace';
 import { parseProblemConfigObject } from '../lib/problem-config';
-import { storedSetConfigOrNull } from '../lib/set-publication';
+import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { assertSetParticipation } from '../lib/set-participation-access';
@@ -818,7 +818,7 @@ async function readHomeworkStatements(
 }
 
 async function attachHomeworkWorkspace(
-    handler: HomeworkWorkspaceHost,
+    handler: HomeworkWorkspaceHost & Pick<Handler, 'domain' | 'session' | 'user'>,
     authoritativeDomainId: string,
     tsdoc: { attend?: number; startAt?: Date | null; journal?: unknown } | null | undefined,
     workspaceProblems: Record<string, Record<string, unknown>>,
@@ -862,7 +862,8 @@ async function attachHomeworkWorkspace(
         announcements: [],
         clarifications: [],
         student: await homeworkWorkspaceStudent(handler, authoritativeDomainId),
-        urls: homeworkWorkspaceUrls(handler, handler.user._id, preview, canAttend, timed),
+        urls: { ...homeworkWorkspaceUrls(handler, handler.user._id, preview, canAttend, timed),
+            practice: await setPracticeLink(handler, handler.tdoc, !preview) },
     });
     handler.response.body.workspaceProblems = workspaceProblems;
     handler.response.body.langRange = homeworkLangRange();

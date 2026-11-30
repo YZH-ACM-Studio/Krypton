@@ -112,6 +112,7 @@ import { TeachPaperPrintPage } from '@/pages/teach/paper-print';
 import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 import { ProblemSetRosterPage } from '@/pages/problem-set-roster';
 import { StudentSetsPage } from '@/pages/problem-sets/list';
+import { SetPracticePage } from '@/pages/set-practice';
 import { SetWorkspacePage } from '@/pages/set-workspace/page';
 import { UserDetailPage } from '@/pages/user';
 import { UserAccountPage } from '@/pages/user-account';
@@ -320,6 +321,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
   'exam_contest.html': ExamContestPage,
   'exam_paper.html': SetWorkspacePage,
   'set_workspace.html': SetWorkspacePage,
+  'set_practice.html': SetPracticePage,
   // Phase 4: client-required workspace (all-rule contest entry)
   'contest_workspace.html': ContestWorkspacePage,
   'client_required_notice.html': ClientRequiredNoticePage,

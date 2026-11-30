@@ -803,6 +803,7 @@ describe('homework workspace route', { concurrency: false }, () => {
 
     it('reads the configured formal round instead of legacy status scores and draft routes', async () => {
         const config: SetConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        config.settings.feedback.objective.when = 'immediate';
         currentHomework = openHomework({ pids: [OBJECTIVE_PID], setConfig: config });
         const roundId = new ObjectId('64b0000000000000000000d4');
         const startedAt = at(-30 * 60 * 1000);

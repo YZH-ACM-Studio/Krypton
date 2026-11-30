@@ -61,6 +61,15 @@ function plainNodes(value: unknown, nodes: Record<string, unknown>[] = []): Reco
 }
 
 describe('homework student scope', () => {
+    it('requires the assigned class for practice even when a viewer may inspect hidden homework', async () => {
+        const observer = actor(17, false);
+        const { PERM } = require('../src/model/builtin');
+        observer.hasPerm = (permission) => permission === PERM.PERM_VIEW_HIDDEN_HOMEWORK;
+        const homework = homeworkDoc({ docId: homeworkId, assign: ['class A'] });
+        await assertHomeworkAccess('school', homework, observer);
+        expect(await thrownName(() => assertHomeworkAccess('school', homework, observer, 'participant'))).to.equal('NotAssignedError');
+    });
+
     it('returns false for a missing, none, or other scope and true when any group matches', () => {
         expect(homeworkParticipantScopeAllows(homeworkDoc({}), new Set()), 'missing scope').to.equal(false);
         expect(homeworkParticipantScopeAllows(homeworkDoc({ participantScopeMode: 'none' }), new Set()), 'none scope').to.equal(false);

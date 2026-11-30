@@ -371,6 +371,7 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
     const buttons: ActionLink[] = [
       { label: '查看答卷', variant: retake ? 'secondary' : 'primary', href: problemsHome(ws) },
     ];
+    if (ws.urls.practice) buttons.push({ label: '去补题', variant: 'secondary', href: ws.urls.practice });
     if (retake) buttons.unshift({ label: ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
     return {
       tone: 'neutral',
@@ -456,7 +457,8 @@ function homeworkAction(ws: SetWorkspace, now: number, handlers: ActionHandlers)
       status: '已结束',
       headline: ws.totals.showScore ? scoreHeadline(ws) : '待评测',
       sentence: '只按截止前最后一次提交计分',
-      buttons: [{ label: '查看答卷', variant: 'secondary', href: problemsHome(ws) }],
+      buttons: [{ label: '查看答卷', variant: 'secondary', href: problemsHome(ws) },
+        ...(ws.urls.practice ? [{ label: '去补题', variant: 'secondary' as const, href: ws.urls.practice }] : [])],
     };
   }
   throw new TypeError(`homework overview has no action for phase ${ws.phase}`);

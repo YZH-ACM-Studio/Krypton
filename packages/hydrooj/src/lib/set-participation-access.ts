@@ -28,6 +28,20 @@ export function assertSetPreviewWindow(tdoc: Tdoc, manager: boolean) {
     }
 }
 
+export async function assertSetAudience(domainId: string, tdoc: Tdoc, user: Handler['user'], purpose: string, audience: 'viewer' | 'participant' = 'viewer') {
+    const uid = user._id;
+    if (purpose === 'homework') await assertHomeworkAccess(domainId, tdoc, user, audience);
+    else {
+        if (tdoc.assign?.length && !tdoc.assign.some((group) => user.group.includes(group))) {
+            throw new ContestNotFoundError(domainId, tdoc.docId);
+        }
+        if (!await contest.studentRecordHitsContestScope(domainId, uid, tdoc)) {
+            logger.info('round access denied domain=%s tid=%s uid=%d reason=participant_scope', domainId, tdoc.docId, uid);
+            throw new ContestNotFoundError(domainId, tdoc.docId);
+        }
+    }
+}
+
 /** Every formal-round route has the same entry checks as the original submission routes. */
 export async function assertSetParticipation(handler: Pick<Handler, 'domain' | 'user' | 'session'>, tdoc: Tdoc, writing: boolean, allowClientOnlyView = false, starting = false) {
     const config = readStoredSetConfig(tdoc);
@@ -59,16 +73,7 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     }
     if (needsClient && contest.isClientFinished(status)) throw new ContestClientFinishedError();
     if (!manager) {
-        if (config.purpose === 'homework') await assertHomeworkAccess(domainId, tdoc, handler.user);
-        else {
-            if (tdoc.assign?.length && !tdoc.assign.some((group) => handler.user.group.includes(group))) {
-                throw new ContestNotFoundError(domainId, tdoc.docId);
-            }
-            if (!await contest.studentRecordHitsContestScope(domainId, uid, tdoc)) {
-                logger.info('round access denied domain=%s tid=%s uid=%d reason=participant_scope', domainId, tdoc.docId, uid);
-                throw new ContestNotFoundError(domainId, tdoc.docId);
-            }
-        }
+        await assertSetAudience(domainId, tdoc, handler.user, config.purpose);
         if (writing && tdoc._code && !status?.attend) {
             throw new ValidationError('attend', null, localizedErrorText`请先在题目集入口使用邀请码参加。`);
         }

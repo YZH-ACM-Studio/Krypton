@@ -1,5 +1,6 @@
 import {
     copyConfigAsDraft,
+    deadlineMode,
     mapLegacyContest,
     readStoredSetConfig,
     type SetConfig,
@@ -41,6 +42,13 @@ export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
         if (error instanceof TypeError && error.message === 'set_config_missing') return null;
         throw error;
     }
+}
+
+export async function setPracticeLink(handler: Pick<import('../service/server').Handler, 'user' | 'domain' | 'session' | 'url'>, tdoc: Tdoc, browser: boolean) {
+    const late = tdoc.setConfig?.settings.late ?? tdoc.legacyDeadline?.late;
+    if (!browser || !late || deadlineMode(late) !== 'practice') return null;
+    const { practicePaperFor } = require('./set-practice') as typeof import('./set-practice');
+    return (await practicePaperFor(handler, tdoc)) ? handler.url('set_practice', { tid: tdoc.docId }) : null;
 }
 
 /** The publication gate applies to configured sets; legacy containers keep their own access checks. */

@@ -42,7 +42,7 @@ import {
     ValidationError,
 } from 'hydrooj';
 import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundError, ContestNotLiveError, ContestTeamConflictError } from '../error';
-import { storedSetConfigOrNull } from '../lib/set-publication';
+import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
@@ -130,7 +130,7 @@ import { RecordDetailHandler, RecordListHandler } from './record';
  * Normalise BOTH forms to an absolute, domain-correct file URL so images render
  * regardless of page depth or load type.
  */
-function absolutizeProblemFileUrls(handler: Handler, content: string, pdoc: any, tid: ObjectId | string): string {
+function absolutizeProblemFileUrls(handler: Handler, content: string, pdoc: any, tid: ObjectId | string, practice = false): string {
     if (!content || !pdoc) return content;
     const docId = pdoc.docId;
     const tidHex = typeof tid === 'string' ? tid : tid.toHexString();
@@ -138,7 +138,8 @@ function absolutizeProblemFileUrls(handler: Handler, content: string, pdoc: any,
     // A plain alnum placeholder isn't URL-encoded by handler.url, so slicing it
     // back off yields a clean prefix.
     const ph = 'KRYPTONFILEPH';
-    const sample = handler.url('problem_file_download', { pid: docId, filename: ph });
+    const sample = practice ? handler.url('set_practice_file', { tid, pid: docId, filename: ph })
+        : handler.url('problem_file_download', { pid: docId, filename: ph });
     const absBase = sample.slice(0, sample.lastIndexOf(ph));
     const withTid = (url: string) => `${url}${url.includes('?') ? '&' : '?'}tid=${tidHex}`;
     // 1) raw file:// — JSON-load path + getProblemDict's untouched raw pdoc.
@@ -150,7 +151,7 @@ function absolutizeProblemFileUrls(handler: Handler, content: string, pdoc: any,
             /* keep encoded */
         }
         if (!pdoc.additional_file?.find((i: any) => i.name === filename)) return str;
-        return withTid(`${absBase}${fileinfo}`);
+        return practice ? `${absBase}${fileinfo}` : withTid(`${absBase}${fileinfo}`);
     });
     // 2) relative ./<docId>/file/ — non-JSON path where super.get() already
     //    rewrote (and already appended ?tid=); only swap the prefix.
@@ -159,15 +160,15 @@ function absolutizeProblemFileUrls(handler: Handler, content: string, pdoc: any,
     return out;
 }
 
-function absolutizeProgrammingStatementFileUrls(handler: Handler, view: any, pdoc: any, tid: ObjectId | string): void {
+function absolutizeProgrammingStatementFileUrls(handler: Handler, view: any, pdoc: any, tid: ObjectId | string, practice = false): void {
     if (!view) return;
     for (const section of ['background', 'description', 'input', 'output', 'hints']) {
         if (typeof view[section]?.content === 'string') {
-            view[section].content = absolutizeProblemFileUrls(handler, view[section].content, pdoc, tid);
+            view[section].content = absolutizeProblemFileUrls(handler, view[section].content, pdoc, tid, practice);
         }
     }
     for (const item of view.examples?.items || []) {
-        if (typeof item.note === 'string') item.note = absolutizeProblemFileUrls(handler, item.note, pdoc, tid);
+        if (typeof item.note === 'string') item.note = absolutizeProblemFileUrls(handler, item.note, pdoc, tid, practice);
     }
 }
 
@@ -175,14 +176,15 @@ export function projectAndAbsolutizeStudentPdict(
     handler: Handler,
     pdict: Record<string | number, Record<string, unknown>>,
     tid: ObjectId | string,
+    practice = false,
 ): Record<string, Record<string, unknown>> {
     const projected = projectStudentPdict(pdict);
     for (const pdoc of Object.values(projected)) {
         if (typeof pdoc.content === 'string') {
-            pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, pdoc, tid);
+            pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, pdoc, tid, practice);
         }
         if (pdoc.programmingStatementView) {
-            absolutizeProgrammingStatementFileUrls(handler, pdoc.programmingStatementView, pdoc, tid);
+            absolutizeProgrammingStatementFileUrls(handler, pdoc.programmingStatementView, pdoc, tid, practice);
         }
     }
     return projected;
@@ -1162,6 +1164,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 useRoundRoutes: storedSetConfigOrNull(this.tdoc) !== null,
             }),
         });
+        workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
         const statementsOpen = workspace.locked === null;
         const studentPdict = statementsOpen ? this.sanitizePdictForClient(pdict) : {};
         const visibleCells = statementsOpen ? cells : [];
@@ -1256,6 +1259,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 teamAcm: team !== null, submitByKind: false, useRoundRoutes: true,
             }),
         });
+        if (config.purpose !== 'contest') workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
         const studentPdict = workspace.locked === null ? this.sanitizePdictForClient(pdict) : {};
         this.response.template = 'exam_paper.html';
         this.response.body = {

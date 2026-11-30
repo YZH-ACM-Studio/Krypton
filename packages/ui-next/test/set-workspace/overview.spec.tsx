@@ -603,6 +603,13 @@ describe('workspace overview', () => {
     expect(document.querySelector('[data-slot="button"]')).toBeNull();
   });
 
+  it.each(['homework', 'paper'] as const)('offers the authorized practice paper beside the ended %s answer sheet', async (kind) => {
+    const href = '/sets/example/practice';
+    await renderOverview(workspace({ kind, phase: 'ended', urls: urlsOf(PAPER_OVERVIEW, { practice: href }) }));
+    expect(controlByName('去补题')).toHaveAttribute('href', href);
+    expect(controlByName('查看答卷')).toBeInTheDocument();
+  });
+
   it('uses a secondary action while a paper is being answered', async () => {
     await renderOverview(workspace({
       kind: 'paper',

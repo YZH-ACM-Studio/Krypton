@@ -35,8 +35,8 @@ export function homeworkParticipantScopeAllows(tdoc: Tdoc, groupIds: Set<string>
     return (tdoc.participantGroupIds || []).some((groupId) => groupIds.has(String(groupId)));
 }
 
-export async function assertHomeworkAccess(domainId: string, tdoc: Tdoc, user: any): Promise<void> {
-    if (canBypassHomeworkAccess(user, tdoc)) return;
+export async function assertHomeworkAccess(domainId: string, tdoc: Tdoc, user: any, audience: 'viewer' | 'participant' = 'viewer'): Promise<void> {
+    if (audience === 'viewer' && canBypassHomeworkAccess(user, tdoc)) return;
     if (tdoc.assign?.length && !new Set(tdoc.assign).intersection(new Set(user.group || [])).size) {
         throw new NotAssignedError(localizedErrorText`homework`, tdoc.docId);
     }

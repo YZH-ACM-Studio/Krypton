@@ -6,20 +6,18 @@ import { parseDraftList, saveRejection, validateSaveItems } from './answers';
 import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
-import { ChevronLeft, ChevronRight, History, PanelLeftClose, PanelLeftOpen, Send, X } from 'lucide-react';
+import { History, Send, X } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { KryptonIDE, getLangEntry, getStatus } from '@/components/krypton-ide';
 import type { IdePretestHandle } from '@/components/ide-pretest-panel';
-import { MarkdownView } from '@/components/markdown-renderer';
 import {
-  ProgrammingStatementView,
   structuredStatementSamples,
   type ProgrammingStatementExample,
   type ProgrammingStatementViewData,
   type StatementState,
 } from '@/components/programming-statement';
 import { WorkspaceStructuredBench } from './structured-workbench';
-import { ResizableSplit } from '@/components/resizable-split';
+import { resolvedLimits, WorkspaceProblemLayout, WorkspaceStatement } from './problem-layout';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -90,11 +88,6 @@ interface PendingCodeDraft {
   generation: number;
   tid: string;
   pid: number;
-}
-
-interface LimitPair {
-  time: string | null;
-  memory: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -180,28 +173,6 @@ function writeStorage(key: string, value: string | null): void {
 function readConfig(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {};
   return value;
-}
-
-function limitText(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  return null;
-}
-
-function firstLimit(source: Record<string, unknown>, keys: readonly string[]): string | null {
-  for (const key of keys) {
-    const text = limitText(source[key]);
-    if (text) return text;
-  }
-  return null;
-}
-
-function resolvedLimits(config: Record<string, unknown>, statement: unknown): LimitPair {
-  const view = isRecord(statement) && isRecord(statement.limits) ? statement.limits : null;
-  return {
-    time: firstLimit(config, ['time', 'timeMax', 'timeMin']) ?? (view ? limitText(view.time) : null),
-    memory: firstLimit(config, ['memory', 'memoryMax', 'memoryMin']) ?? (view ? limitText(view.memory) : null),
-  };
 }
 
 function readState(value: unknown, allowed: readonly StatementState[]): StatementState | null {
@@ -843,56 +814,6 @@ function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: stri
   throw new TypeError('提交响应缺少记录编号');
 }
 
-function StepControl({ label, href }: { label: string; href: string | null }) {
-  const icon = label === '上一题' ? <ChevronLeft /> : <ChevronRight />;
-  if (!href) {
-    return (
-      <Button type="button" variant="secondary" size="sm" iconOnly disabled aria-label={label}>
-        {icon}
-      </Button>
-    );
-  }
-  return (
-    <Button asChild variant="secondary" size="sm" iconOnly>
-      <a href={href} aria-label={label}>{icon}</a>
-    </Button>
-  );
-}
-
-function LimitsLine({ time, memory }: LimitPair) {
-  const parts = [time, memory].filter((part): part is string => part !== null);
-  if (parts.length === 0) return null;
-  return <p className="font-mono text-sm tabular text-fg">{parts.join(' · ')}</p>;
-}
-
-function StatementBody({
-  face,
-  preferred,
-  limits,
-  onOpenSample,
-}: {
-  face: ProblemFace;
-  preferred: string;
-  limits: LimitPair;
-  onOpenSample?: (sampleId: number) => void;
-}) {
-  const line = <LimitsLine time={limits.time} memory={limits.memory} />;
-  if (face.statement) {
-    return <ProgrammingStatementView statement={face.statement} preferredLang={preferred} limits={line} onOpenSample={onOpenSample} />;
-  }
-  return (
-    <>
-      <MarkdownView content={face.content} preferredLang={preferred} />
-      {line ? (
-        <section className="min-w-0 space-y-3">
-          <h2 className="text-lg font-semibold">时空限制</h2>
-          {line}
-        </section>
-      ) : null}
-    </>
-  );
-}
-
 export function ProgramProblemPage({
   ws,
   item,
@@ -1470,47 +1391,37 @@ export function ProgramProblemPage({
   ) : <span className="text-xs text-fg-subtle">只读</span>;
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
+    <>
       {verifyAttempts.map((row) => (
         <VerifyAttemptPoll key={row.rid} rid={row.rid} stopped={row.stopped} onResult={applyVerifyResult} />
       ))}
-      <header className="sticky top-0 z-10 flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface px-4 py-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          iconOnly
-          aria-label="收起或展开题目总览"
-          aria-pressed={columnCollapsed}
-          onClick={toggleColumn}
-        >
-          {columnCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
-        </Button>
-        <span className="font-mono text-sm font-semibold">{item.label}</span>
-        <h2 className="min-w-0 truncate text-md font-semibold">{item.title}</h2>
-        {ws.rules?.showDifficulty && typeof problem?.raw.difficulty === 'number' ? <Difficulty level={problem.raw.difficulty} /> : null}
-        {isAcmWorkspace(ws) ? (
-          <span className="text-sm text-fg-muted">我的结果 {resultWord(item.state)}</span>
-        ) : (
-          <Badge variant="outline" size="sm">{item.excluded ? '已剔除' : `分数 ${item.score}`}</Badge>
+      <WorkspaceProblemLayout
+        label={item.label}
+        title={item.title}
+        previous={previous}
+        next={next}
+        columnCollapsed={columnCollapsed}
+        toggleColumn={toggleColumn}
+        meta={(
+          <>
+            {ws.rules?.showDifficulty && typeof problem?.raw.difficulty === 'number' ? <Difficulty level={problem.raw.difficulty} /> : null}
+            {isAcmWorkspace(ws) ? (
+              <span className="text-sm text-fg-muted">我的结果 {resultWord(item.state)}</span>
+            ) : (
+              <Badge variant="outline" size="sm">{item.excluded ? '已剔除' : `分数 ${item.score}`}</Badge>
+            )}
+            {limits.time ? <Badge variant="outline" size="sm">{limits.time}</Badge> : null}
+            {limits.memory ? <Badge variant="outline" size="sm">{limits.memory}</Badge> : null}
+          </>
         )}
-        {limits.time ? <Badge variant="outline" size="sm">{limits.time}</Badge> : null}
-        {limits.memory ? <Badge variant="outline" size="sm">{limits.memory}</Badge> : null}
-        <span className="ml-auto flex items-center gap-1">
-          <StepControl label="上一题" href={previous} />
-          <StepControl label="下一题" href={next} />
-        </span>
-      </header>
-      <ResizableSplit
-        defaultLeftPercent={44}
-        handleLabel="调整题面和编辑器的宽度"
-        left={(
+        statement={(
           <StatementHistorySplit
             statement={(
               <div className="h-full min-h-0 overflow-y-auto p-4">
                 {problem ? null : <Alert tone="danger">{LOAD_FAILURE}</Alert>}
-                {face ? <StatementBody
-                  face={face}
+                {face ? <WorkspaceStatement
+                  content={face.content}
+                  statement={face.statement}
                   preferred={preferredMarkdown}
                   limits={limits}
                   onOpenSample={canPretest ? (sampleId) => {
@@ -1527,7 +1438,7 @@ export function ProgramProblemPage({
             ) : historyPanel}
           />
         )}
-        right={(
+        editor={(
           <section className="flex h-full min-h-0 min-w-0 flex-col bg-surface">
             {structured && surface ? (
               <WorkspaceStructuredBench
@@ -1590,6 +1501,6 @@ export function ProgramProblemPage({
           </section>
         )}
       />
-    </div>
+    </>
   );
 }

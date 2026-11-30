@@ -31,6 +31,7 @@ import {
   type WsAnnouncement,
   type WsFlavor,
   type WsPhase,
+  type WsStudent,
 } from './model';
 
 export interface SetWorkspaceShellProps {
@@ -210,18 +211,18 @@ function PreviewBanner({ href }: { href: string | null }) {
   );
 }
 
-function BackControl({ ws }: { ws: SetWorkspace }) {
-  if (ws.mode === 'client') {
+function BackControl({ href, locked }: { href: string | null; locked: boolean }) {
+  if (locked) {
     return (
       <span className="inline-flex size-7 shrink-0 items-center justify-center text-fg-muted" aria-hidden>
         <Lock className="size-3.5" />
       </span>
     );
   }
-  if (!ws.urls.back) return null;
+  if (!href) return null;
   return (
     <Button variant="ghost" size="sm" iconOnly asChild>
-      <a href={ws.urls.back} aria-label="返回题目集">
+      <a href={href} aria-label="返回题目集">
         <ArrowLeft />
       </a>
     </Button>
@@ -254,30 +255,28 @@ function TimerBlock({ view, now }: { view: TimerView; now: number }) {
   );
 }
 
-function StudentMark({ ws }: { ws: SetWorkspace }) {
-  const studentId = studentIdText(ws.student.studentId);
+function StudentMark({ student }: { student: WsStudent }) {
+  const studentId = studentIdText(student.studentId);
   return (
     <div className="flex shrink-0 items-center gap-2">
       <div className="hidden min-w-0 text-right leading-tight sm:block">
-        <p className="truncate text-xs text-fg">{ws.student.name}</p>
+        <p className="truncate text-xs text-fg">{student.name}</p>
         {studentId ? <p className="truncate font-mono text-2xs text-fg-subtle">{studentId}</p> : null}
       </div>
       <Avatar className="size-7">
-        <AvatarFallback className="text-2xs">{makeInitials(ws.student.name)}</AvatarFallback>
+        <AvatarFallback className="text-2xs">{makeInitials(student.name)}</AvatarFallback>
       </Avatar>
     </div>
   );
 }
 
 function WorkspaceNavLink({
-  ws,
   item,
   section,
   compact,
   unread,
 }: {
-  ws: SetWorkspace;
-  item: RailItem;
+  item: RailItem & { href: string };
   section: SectionName;
   compact: boolean;
   unread: boolean;
@@ -287,7 +286,7 @@ function WorkspaceNavLink({
   const label = compact ? shortRailLabel(item.label) : item.label;
   return (
     <a
-      href={sectionHref(ws, item.section)}
+      href={item.href}
       aria-current={current ? 'page' : undefined}
       className={cn(
         'relative flex flex-col items-center gap-0.5 text-2xs text-fg-muted',
@@ -320,26 +319,15 @@ export function SetWorkspaceShell({ ws, section, column, onFinalize, onNavigate,
   }, [section, ws.tid, latestNoticeAt]);
 
   return (
-    <div
-className="flex h-dvh min-h-0 flex-col overflow-hidden bg-bg"
-onClickCapture={(event) => {
-      if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
-      const link = event.target.closest('a');
-      if (!(link instanceof HTMLAnchorElement) || link.target === '_blank' || link.hasAttribute('download') || !link.href) return;
-      const url = new URL(link.href);
-      if (url.origin !== window.location.origin || (url.pathname === window.location.pathname && url.search === window.location.search && url.hash)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onNavigate(link.href);
-    }}>
-      {ws.mode === 'preview' ? <PreviewBanner href={exitPreviewHref(ws)} /> : null}
-      <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-surface px-2 short:h-11 sm:gap-2.5 sm:px-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <BackControl ws={ws} />
-          <span className="min-w-0 truncate text-sm font-semibold">{ws.title}</span>
-          <ModeMark ws={ws} />
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
+    <WorkspaceFrame
+      title={ws.title}
+      student={ws.student}
+      backHref={ws.urls.back}
+      locked={ws.mode === 'client'}
+      modeMark={<ModeMark ws={ws} />}
+      banner={ws.mode === 'preview' ? <PreviewBanner href={exitPreviewHref(ws)} /> : null}
+      actions={(
+        <>
           <Badge tone={phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">
             {phaseLabel(ws.phase)}
           </Badge>
@@ -354,13 +342,69 @@ onClickCapture={(event) => {
               <a href={ws.urls.manage}>管理</a>
             </Button>
           ) : null}
-          <StudentMark ws={ws} />
+        </>
+      )}
+      items={items.map((item) => ({ ...item, href: sectionHref(ws, item.section) }))}
+      section={section}
+      unread={unread}
+      column={column}
+      onNavigate={onNavigate}
+    >
+      {children}
+    </WorkspaceFrame>
+  );
+}
+
+interface WorkspaceFrameProps {
+  title: string;
+  student: WsStudent;
+  backHref: string | null;
+  locked?: boolean;
+  modeMark: ReactNode;
+  actions?: ReactNode;
+  banner?: ReactNode;
+  items: (RailItem & { href: string })[];
+  section: SectionName;
+  unread?: boolean;
+  column?: ReactNode;
+  onNavigate?: (href: string) => void;
+  children: ReactNode;
+}
+
+export function WorkspaceFrame({
+  title, student, backHref, locked = false, modeMark, actions, banner, items, section,
+  unread = false, column, onNavigate, children,
+}: WorkspaceFrameProps) {
+  return (
+    <div
+      className="flex h-dvh min-h-0 flex-col overflow-hidden bg-bg"
+      onClickCapture={(event) => {
+        if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
+        const link = event.target.closest('a');
+        if (!(link instanceof HTMLAnchorElement) || link.target === '_blank' || link.hasAttribute('download') || !link.href) return;
+        const url = new URL(link.href);
+        if (url.origin !== window.location.origin || (url.pathname === window.location.pathname && url.search === window.location.search && url.hash)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onNavigate(link.href);
+      }}
+    >
+      {banner}
+      <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-surface px-2 short:h-11 sm:gap-2.5 sm:px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <BackControl href={backHref} locked={locked} />
+          <span className="min-w-0 truncate text-sm font-semibold">{title}</span>
+          {modeMark}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {actions}
+          <StudentMark student={student} />
         </div>
       </header>
       <div className="flex min-h-0 flex-1">
         <nav aria-label="题目集导航" className="hidden w-16 shrink-0 flex-col gap-1 overflow-y-auto border-r border-line bg-surface py-2.5 lg:flex">
           {items.map((item) => (
-            <WorkspaceNavLink key={item.section} ws={ws} item={item} section={section} compact={false} unread={unread} />
+            <WorkspaceNavLink key={item.section} item={item} section={section} compact={false} unread={unread} />
           ))}
         </nav>
         {column ? (
@@ -374,7 +418,7 @@ onClickCapture={(event) => {
         className="flex shrink-0 border-t border-line bg-surface lg:hidden pb-[env(safe-area-inset-bottom)]"
       >
         {items.slice(0, BOTTOM_LIMIT).map((item) => (
-          <WorkspaceNavLink key={item.section} ws={ws} item={item} section={section} compact unread={unread} />
+          <WorkspaceNavLink key={item.section} item={item} section={section} compact unread={unread} />
         ))}
       </nav>
     </div>

@@ -552,6 +552,8 @@ export interface KryptonIDEProps {
   minHeight?: number;
   /** localStorage key suffix for code caching (e.g. "uid/domain/pid") */
   cacheKey?: string;
+  /** Use scoped storage for both a workspace draft and its selected language. */
+  draftStorage?: Storage;
   /** Auto-detected sample test cases from the problem statement */
   samples?: SampleCase[];
   /** Open a statement sample in the self-test drawer without running it. */
@@ -624,6 +626,7 @@ export function KryptonIDE({
   className,
   minHeight: minHeightProp,
   cacheKey,
+  draftStorage,
   samples = [],
   pretestApiRef,
   onRecordsChange,
@@ -664,10 +667,11 @@ export function KryptonIDE({
   const mountedRef = useRef(true);
 
   /* ── state ── */
+  const langKey = draftStorage && cacheKey ? `krypton:code-lang:${cacheKey}` : LANG_KEY;
   const [selectedLang, setSelectedLang] = useState(() => {
     if (!isReadOnly) {
       try {
-        const saved = localStorage.getItem(LANG_KEY);
+        const saved = (draftStorage ?? localStorage).getItem(langKey);
         if (saved && (langs.length === 0 || langs.includes(saved))) return saved;
       } catch {
         /* empty */
@@ -701,11 +705,11 @@ export function KryptonIDE({
   useEffect(() => {
     if (isReadOnly) return;
     try {
-      localStorage.setItem(LANG_KEY, selectedLang);
+      (draftStorage ?? localStorage).setItem(langKey, selectedLang);
     } catch {
       /* empty */
     }
-  }, [isReadOnly, selectedLang]);
+  }, [draftStorage, isReadOnly, langKey, selectedLang]);
 
   /* A read-only record owns its language. Never reuse the author's cached
    * IDE choice, and update highlighting when another record opens. */
@@ -847,7 +851,7 @@ export function KryptonIDE({
           clearTimeout(cacheTimer.current);
           const save = () => {
             try {
-              localStorage.setItem(codeCacheKey, update.state.doc.toString());
+              (draftStorage ?? localStorage).setItem(codeCacheKey, update.state.doc.toString());
             } catch {
               /* empty */
             }
@@ -880,6 +884,7 @@ export function KryptonIDE({
     config,
     editorTheme,
     codeCacheKey,
+    draftStorage,
     isReadOnly,
     onValueChange,
     prohibitExternalCodeInjection,
@@ -897,7 +902,7 @@ export function KryptonIDE({
     let initialDoc = value ?? defaultCode;
     const initialCacheKey = codeCacheKeyRef.current;
     if (value == null && initialCacheKey) {
-      const cached = localStorage.getItem(initialCacheKey);
+      const cached = (draftStorage ?? localStorage).getItem(initialCacheKey);
       if (cached !== null) initialDoc = cached;
     }
 
@@ -913,7 +918,7 @@ export function KryptonIDE({
       const key = codeCacheKeyRef.current;
       if (key) {
         try {
-          localStorage.setItem(key, view.state.doc.toString());
+          (draftStorage ?? localStorage).setItem(key, view.state.doc.toString());
         } catch {
           /* The existing IDE cache is best-effort; submit remains available. */
         }
@@ -938,7 +943,7 @@ export function KryptonIDE({
     let next = defaultCode;
     if (codeCacheKey) {
       try {
-        next = localStorage.getItem(codeCacheKey) ?? defaultCode;
+        next = (draftStorage ?? localStorage).getItem(codeCacheKey) ?? defaultCode;
       } catch {
         next = defaultCode;
       }
@@ -946,7 +951,7 @@ export function KryptonIDE({
     if (view.state.doc.toString() !== next) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } });
     }
-  }, [codeCacheKey, defaultCode, isolateDraftByLanguage]);
+  }, [codeCacheKey, defaultCode, draftStorage, isolateDraftByLanguage]);
 
   /* ── External value sync (controlled mode) ──
    *  When the caller changes `value` (e.g. swapping the file being edited),
@@ -1136,7 +1141,7 @@ export function KryptonIDE({
       clearTimeout(cacheTimer.current);
       if (!codeCacheKey || !viewRef.current) return;
       try {
-        localStorage.setItem(codeCacheKey, viewRef.current.state.doc.toString());
+        (draftStorage ?? localStorage).setItem(codeCacheKey, viewRef.current.state.doc.toString());
       } catch {
         /* The existing IDE cache is best-effort; submit remains available. */
       }
@@ -1146,7 +1151,7 @@ export function KryptonIDE({
       window.removeEventListener('pagehide', flushDraft);
       flushDraft();
     };
-  }, [codeCacheKey]);
+  }, [codeCacheKey, draftStorage]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1208,12 +1213,12 @@ export function KryptonIDE({
     }
     if (codeCacheKey) {
       try {
-        localStorage.removeItem(codeCacheKey);
+        (draftStorage ?? localStorage).removeItem(codeCacheKey);
       } catch {
         /* empty */
       }
     }
-  }, [defaultCode, codeCacheKey, isReadOnly]);
+  }, [defaultCode, codeCacheKey, draftStorage, isReadOnly]);
 
   const handleLanguageChange = useCallback(
     (next: string) => {
@@ -1221,7 +1226,7 @@ export function KryptonIDE({
       if (isolateDraftByLanguage && codeCacheKey) {
         clearTimeout(cacheTimer.current);
         try {
-          localStorage.setItem(codeCacheKey, getCode());
+          (draftStorage ?? localStorage).setItem(codeCacheKey, getCode());
         } catch {
           /* The existing IDE cache is best-effort; submit remains available. */
         }
@@ -1229,7 +1234,7 @@ export function KryptonIDE({
       setSelectedLang(next);
       onLanguageChange?.(next);
     },
-    [codeCacheKey, getCode, isolateDraftByLanguage, onLanguageChange, selectedLang],
+    [codeCacheKey, draftStorage, getCode, isolateDraftByLanguage, onLanguageChange, selectedLang],
   );
 
   /* ── Derived values ── */

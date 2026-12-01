@@ -825,8 +825,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         : !concealObjective || scoredProblems.length > 0;
     return {
         ...(config ? { rules: {
-            autoSaveBeforeEnd: config.settings.experience?.autoSaveBeforeEnd === true,
-            prohibitCodePaste: config.settings.experience?.prohibitCodePaste === true,
+            autoSaveBeforeEnd: !input.practice && config.settings.experience?.autoSaveBeforeEnd === true,
+            prohibitCodePaste: !input.practice && config.settings.experience?.prohibitCodePaste === true,
             showDifficulty: config.settings.experience?.showDifficulty === true,
             discussion: config.settings.experience?.discussion !== false,
         } } : {}),

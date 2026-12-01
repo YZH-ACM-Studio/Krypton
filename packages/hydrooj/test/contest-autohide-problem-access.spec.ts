@@ -380,6 +380,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (fromContest && request === '../model/builtin') return { PERM, PRIV, STATUS: {} };
     if (fromContest && request === '../model/contest') return contestStub;
+    if (fromContest && request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: unknown, _t: unknown, work: () => unknown) => work() };
     if (fromContest && request === '../model/problem') return problemStub;
     if (fromContest && request === '../model/problem-access') return problemAccessStub;
     if (fromContest && request === '../model/contest-team-batch') return contestTeamBatchStub;

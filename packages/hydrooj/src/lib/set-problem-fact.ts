@@ -2,8 +2,10 @@ import { effectiveProblemKind, paperAward, paperPointEntry, scaleByContestProble
 
 export function canSubmitSetPractice(kind: ProblemKind, config: unknown): kind is 'programming' | 'function' | 'program_fill' {
     if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return false;
-    const type = typeof config === 'object' && config !== null && 'type' in config ? config.type : undefined;
-    return type !== 'objective' && type !== 'subjective' && type !== 'submit_answer';
+    if (typeof config !== 'object' || config === null || Array.isArray(config)) return false;
+    const type = 'type' in config ? config.type : undefined;
+    return type === undefined || type === 'default' || type === 'programming' || type === 'remote_judge'
+        || (kind !== 'programming' && type === kind);
 }
 
 export function setPracticeAward(tdoc: { score?: unknown }, points: SetPaperPoints | undefined, pid: number, raw: number): number {

@@ -7,6 +7,7 @@ import moment from 'moment-timezone';
 import { ObjectId } from 'mongodb';
 import {
     assertSetCreateAllowed,
+    deadlineMode,
     effectiveProblemKind,
     groupByPta,
     legacyRuleCreateKind,
@@ -109,6 +110,7 @@ import {
 import { isContestGloballyEnded } from '../lib/virtual-contest';
 import { virtualContestService } from '../model/virtual-contest';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
+import { withContestTeamBoundary } from '../model/contest-team-gate';
 import {
     assertGroupsAttachable,
     describeGroupRefs,
@@ -677,13 +679,13 @@ function serializedContestEdit(_target: unknown, _key: string, descriptor: Prope
         const tid = args[1] as ObjectId | null;
         if (!tid) return original.apply(this, args);
         const domainId = String(this.domain?._id);
-        return await withContestEditBoundary(domainId, tid, async (waited) => {
+        return await withContestEditBoundary(domainId, tid, (waited) => withContestTeamBoundary(domainId, tid, async () => {
             if (waited || storedSetConfigOrNull(this.tdoc)) this.tdoc = await contest.get(domainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
             if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
             else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
             return await original.apply(this, args);
-        });
+        }));
     };
     return descriptor;
 }
@@ -2150,6 +2152,23 @@ export class ContestEditHandler extends Handler {
         );
         if (actorUnhideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, actorUnhideTargets, this.user);
         const effectiveParticipationMode = participationMode || (this.tdoc ? contest.getParticipationMode(this.tdoc) : 'individual');
+        if (!creatingContest && this.tdoc && effectiveParticipationMode === 'team') {
+            const practiceEnabled = setConfig
+                ? deadlineMode(setConfig.settings.late) === 'practice'
+                : Boolean(this.tdoc.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice');
+            if (practiceEnabled) {
+                throw new ValidationError('participationMode', null, localizedErrorText`小组模式不支持截止后补题`);
+            }
+        }
+        if (!creatingContest && !setConfig && rule === 'exam' && this.tdoc?.legacyDeadline?.late.enabled) {
+            const onTimeAt = this.tdoc.legacyDeadline.late.onTimeAt;
+            if (beginAt > onTimeAt || endAt <= onTimeAt) {
+                const gateMessage = setConfigMessage('set_config_late_outside_window');
+                const strings = [gateMessage] as unknown as TemplateStringsArray;
+                Object.defineProperty(strings, 'raw', { value: [gateMessage] });
+                throw new ValidationError('duration', null, new LocalizedErrorText(strings, []));
+            }
+        }
         if (!creatingContest && this.tdoc && readUnrankRoster(this.tdoc).kind !== 'off') {
             try {
                 assertUnrankRosterCanEnable(unrankRosterRule(this.tdoc), effectiveParticipationMode);
@@ -2376,6 +2395,10 @@ export class ContestEditHandler extends Handler {
         const unsetExamPassOnRuleChange = !setConfig && rule !== 'exam' && this.tdoc?.examPassScore != null;
         const unsetExamLimitOnRuleChange = !setConfig && rule !== 'exam' && this.tdoc?.examAttemptLimit != null;
         const unsetExamShowVerdictOnRuleChange = !setConfig && rule !== 'exam' && this.tdoc && 'examShowVerdict' in this.tdoc;
+        const unsetLegacyDeadlineOnRuleChange = !creatingContest && !setConfig && rule !== 'exam' && Boolean(this.tdoc?.legacyDeadline);
+        const effectiveAllowPostContestSubmit = !creatingContest && !setConfig && rule === 'exam'
+            && this.tdoc?.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice'
+            ? true : allowPostContestSubmit;
         await contest.edit(authoritativeDomainId, tid, {
             assign,
             hidden,
@@ -2394,7 +2417,7 @@ export class ContestEditHandler extends Handler {
             ...(!setConfig && allowVirtual != null ? { allowVirtual } : {}),
             ...(!setConfig && allowPostContestPractice != null ? { allowPostContestPractice } : {}),
             ...(!setConfig && allowPostContestView != null ? { allowPostContestView } : {}),
-            ...(!setConfig && allowPostContestSubmit != null ? { allowPostContestSubmit } : {}),
+            ...(!setConfig && effectiveAllowPostContestSubmit != null ? { allowPostContestSubmit: effectiveAllowPostContestSubmit } : {}),
             langs,
             vigilEnabled,
             entryMode,
@@ -2419,12 +2442,13 @@ export class ContestEditHandler extends Handler {
             participantSchoolIds: sids,
             participantGroupIds: gids,
         }, {
-            ...(unsetExamPassScore || unsetExamAttemptLimit || unsetExamPassOnRuleChange || unsetExamLimitOnRuleChange || unsetExamShowVerdictOnRuleChange
+            ...(unsetExamPassScore || unsetExamAttemptLimit || unsetExamPassOnRuleChange || unsetExamLimitOnRuleChange || unsetExamShowVerdictOnRuleChange || unsetLegacyDeadlineOnRuleChange
                 ? {
                     unset: {
                         ...(unsetExamPassScore || unsetExamPassOnRuleChange ? { examPassScore: 1 as const } : {}),
                         ...(unsetExamAttemptLimit || unsetExamLimitOnRuleChange ? { examAttemptLimit: 1 as const } : {}),
                         ...(unsetExamShowVerdictOnRuleChange ? { examShowVerdict: 1 as const } : {}),
+                        ...(unsetLegacyDeadlineOnRuleChange ? { legacyDeadline: 1 as const } : {}),
                     },
                 }
                 : {}),

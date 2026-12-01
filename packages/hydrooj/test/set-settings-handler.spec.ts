@@ -51,9 +51,11 @@ Module._load = function load(request, parent, isMain) {
       } };
 }
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
-    if (request === '../lib/set-publish-facts') return { loadSetPublishFacts: async (doc: Tdoc) => ({
+    if (request === '../lib/set-publish-facts') {
+ return { loadSetPublishFacts: async (doc: Tdoc) => ({
         beginAt: doc.beginAt, endAt: doc.endAt, problemCount: doc.pids.length, audienceConfirmed: true,
     }) };
+}
     if (request === '../model/contest') {
  return {
         get: async () => current,
@@ -69,9 +71,11 @@ Module._load = function load(request, parent, isMain) {
         },
     };
 }
-    if (request === '../model/document') return { TYPE_CONTEST: 30, coll: { updateOne: async (filter: Partial<Tdoc>) => {
+    if (request === '../model/document') {
+ return { TYPE_CONTEST: 30, coll: { updateOne: async (filter: Partial<Tdoc>) => {
         if (current.statusRecalcToken === filter.statusRecalcToken) delete current.statusRecalcToken;
     } } };
+}
     if (request === '../service/db') return { __esModule: true, default: { collection: () => ({ countDocuments: async () => rounds }) } };
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -136,16 +140,20 @@ describe('set settings persistence', () => {
         expect(current.statusRecalcToken).to.be.a('string');
         failRecalc = false;
         await handler(body).post('system', 'homework', String(id));
-        expect(current.statusRecalcToken).to.be.undefined;
+        expect(current.statusRecalcToken).to.equal(undefined);
         expect(writes).to.have.length(1);
         expect(recalcCalls).to.equal(2);
     });
-    for (const unified of [true, false]) {
+    [true, false].forEach((unified) => {
         it(`allows only one of two simultaneous teacher edits for ${unified ? 'unified' : 'legacy'} homework`, async () => {
             current.rule = 'homework';
             current.allowPostContestPractice = true;
             if (unified) current.setConfig = createDraftConfig('homework');
-            else { delete current.setConfig; current.penaltySince = current.endAt; current.penaltyRules = {}; }
+            else {
+                delete current.setConfig;
+                current.penaltySince = current.endAt;
+                current.penaltyRules = {};
+            }
             const get = handler();
             await get.get('system', 'homework', String(id));
             const settings = unified ? current.setConfig.settings : null;
@@ -160,7 +168,7 @@ describe('set settings persistence', () => {
             expect(unified ? current.setConfig.settings.late : get.response.body.late).to.deep.equal(late);
             if (!unified) expect(current).not.to.have.property('setConfig');
         });
-    }
+    });
     (['homework', 'exam', 'contest'] as const).forEach((purpose) => {
         it(`loads an unscheduled ${purpose} draft, saves policies and initializes its first window`, async () => {
             Object.assign(current, buildDraftFields(purpose, 'New draft'));
@@ -323,5 +331,39 @@ describe('experience, compiler and group settings', () => {
         rejectGroups = false;
         for (const langs of [['missing'], ['cc', 'cc'], 'cc']) await rejects(handler({ settings: current.setConfig.settings, langs, expectedRevision: current.setConfig.revision }).post('system', 'exam', String(id)));
         expect(writes).to.have.length(0);
+    });
+
+    it('rejects post-deadline practice on team containers and reschedules autoHide on endAt change without basic', async () => {
+        current.participationMode = 'team';
+        current.rule = 'homework';
+        current.setConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        await rejects(handler({
+            settings: { ...current.setConfig.settings, late: { enabled: false, practice: true } },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'homework', String(id)), /ValidationError|late/);
+        expect(writes).to.have.length(0);
+
+        const day = 86400000;
+        const now = Date.now();
+        current.participationMode = 'individual';
+        current.pids = [1];
+        current.autoHide = true;
+        current.autoHideProblemPids = [11];
+        current.beginAt = new Date(now - 2 * day);
+        current.endAt = new Date(now + 2 * day);
+        current.setConfig = {
+            ...createDraftConfig('homework'),
+            publication: 'published',
+            settings: {
+                ...createDraftConfig('homework').settings,
+                late: { enabled: true, onTimeAt: new Date(now - day), rules: { 0: 0.8 } },
+            },
+        };
+        await handler({
+            settings: { ...current.setConfig.settings, late: { enabled: false, practice: true } },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'homework', String(id));
+        expect(schedules).to.have.length(1);
+        expect(schedules[0].pids).to.deep.equal([11]);
     });
 });

@@ -57,11 +57,11 @@ describe('post-deadline grading', () => {
 
     it('opens the historical submit switch only when the teacher selects free practice', () => {
         for (const purpose of ['homework', 'exam'] as const) {
-            const old = createDraftConfig(purpose);
+            const draft = createDraftConfig(purpose);
             const historic = { rule: purpose, allowPostContestSubmit: false, allowPostContestView: false, beginAt, endAt, penaltySince: endAt };
-            for (const [late, expected] of [[{ enabled: false }, false], [practice, true]] as const) {
-                const unified = { ...historic, ...planSetSettingsUpdate(old, { ...old.settings, late }, 0, old.revision) };
-                const legacy = { ...historic, ...planLegacyDeadline(historic, late, 1, beginAt) };
+            for (const [terms, expected] of [[{ enabled: false }, false], [practice, true]] as const) {
+                const unified = { ...historic, ...planSetSettingsUpdate(draft, { ...draft.settings, late: terms }, 0, draft.revision) };
+                const legacy = { ...historic, ...planLegacyDeadline(historic, terms, 1, beginAt) };
                 for (const doc of [unified, legacy]) {
                     expect(setContestOptions(doc).allowPostContestSubmit).to.equal(expected);
                     expect(setContestOptions(doc).allowPostContestView).to.equal(false);
@@ -121,6 +121,15 @@ describe('post-deadline grading', () => {
         expect(currentDeadlineTerms(saved.late)).to.deep.equal(practice);
         expect(effectiveScore(saved, 100, acceptedAt)).to.equal(80);
         expect(() => planLegacyDeadline({ ...doc, ...update }, late, 1, endAt)).to.throw('set_config_revision_conflict');
+    });
+
+    it('rejects post-deadline practice on team sets and preserves explicit legacy requestedEnd edits', () => {
+        expect(() => planSetSettingsUpdate(config, { ...config.settings, late: practice }, 0, config.revision,
+            { beginAt, endAt, participationMode: 'team' })).to.throw('set_config_late_invalid');
+        const doc = { rule: 'homework', beginAt, endAt, penaltySince: onTimeAt, penaltyRules: late.rules };
+        const explicitEnd = new Date('2026-11-30T00:00Z');
+        const kept = planLegacyDeadline(doc, practice, 1, switched, explicitEnd);
+        expect(kept.endAt).to.deep.equal(explicitEnd);
     });
 });
 

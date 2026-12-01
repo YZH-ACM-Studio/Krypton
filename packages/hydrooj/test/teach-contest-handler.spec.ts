@@ -381,6 +381,7 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (request === '../lib/set-student-state') return { loadSetStudentState: async () => null, setWorkspaceState: () => ({}) };
     if (request === '../lib/course-exam-gate') return { async assertCourseExamWatchGate() { return undefined; } };
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: unknown, work: () => unknown) => work() };
     if (request === '../model/contest-team') return contestTeamStub;
     if (request === '../model/problem') return problemStub;
     if (request === '../model/problem-access') return problemAccessStub;
@@ -862,5 +863,55 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         await handler.get('forged-domain');
         expect(handler.response.body.inviteCode).to.equal('');
         expect(handler.response.body.page_name).to.equal('contest_create');
+    });
+
+    it('blocks switching to team mode when post-deadline practice is active and preserves legacy exam deadline invariants', async () => {
+        const handler = makeEditor('exam', [5]);
+        handler.user.hasPriv = () => true;
+        handler.tdoc.setConfig = createDraftConfig('exam');
+        handler.tdoc.setConfig.settings.late = { enabled: false, practice: true };
+        const switchArgs = postUpdateArgs('exam', '5');
+        switchArgs[47] = 'team';
+        switchArgs[48] = 0;
+        let teamErr: unknown;
+        try {
+            await handler.postUpdate(...switchArgs);
+        } catch (error) { teamErr = error; }
+        expect(errorView(teamErr).field).to.equal('participationMode');
+        expect(edits).to.have.length(0);
+
+        const legacyExam = makeEditor('exam', [5]);
+        (legacyExam.tdoc as any).legacyDeadline = {
+            revision: 2,
+            late: { enabled: true, onTimeAt: new Date('2099-01-01T01:00:00Z'), rules: { 0: 0.8 } },
+        };
+        const outOfRange = postUpdateArgs('exam', '5');
+        outOfRange[2] = '2099-01-01';
+        outOfRange[3] = '09:30';
+        let windowErr: unknown;
+        try {
+            await legacyExam.postUpdate(...outOfRange);
+        } catch (error) { windowErr = error; }
+        expect(errorView(windowErr).field).to.equal('duration');
+
+        const practiceExam = makeEditor('exam', [5]);
+        (practiceExam.tdoc as any).legacyDeadline = {
+            revision: 2,
+            late: { enabled: false, practice: true },
+        };
+        const syncArgs = postUpdateArgs('exam', '5');
+        syncArgs[21] = true;
+        syncArgs[22] = true;
+        syncArgs[23] = false;
+        await practiceExam.postUpdate(...syncArgs);
+        const submitEdit = edits.map((call) => call[2] as Record<string, unknown>).find((patch) => 'allowPostContestSubmit' in patch);
+        expect(submitEdit?.allowPostContestSubmit).to.equal(true);
+
+        edits.length = 0;
+        const switchRule = makeEditor('exam', [5]);
+        (switchRule.tdoc as any).legacyDeadline = { revision: 2, late: { enabled: false, practice: true } };
+        await switchRule.postUpdate(...postUpdateArgs('oi', '5'));
+        const unsetCall = edits.map((call) => call[3] as { unset?: Record<string, unknown> } | undefined).find((opts) => opts?.unset);
+        expect(unsetCall?.unset?.legacyDeadline).to.equal(1);
     });
 });

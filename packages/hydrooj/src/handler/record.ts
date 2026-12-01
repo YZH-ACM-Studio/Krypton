@@ -9,7 +9,9 @@ import {
     localizedErrorText,
     ContestClientFinishedError,
     ContestNotFoundError,
+    ForbiddenError,
     HackRejudgeFailedError,
+    NotFoundError,
     PermissionError,
     PretestRejudgeFailedError,
     ProblemConfigError,
@@ -545,14 +547,37 @@ export class RecordListHandler extends ContestDetailBaseHandler {
 
 async function practiceRecordPayload(handler: Pick<ContestDetailBaseHandler, 'domain' | 'user' | 'session' | 'translate'>, rdoc: RecordDoc) {
     const { recordPracticeResult, requirePracticePretest } = require('../lib/set-practice-submission') as typeof import('../lib/set-practice-submission');
-    const base = { _id: rdoc._id, pid: rdoc.pid, uid: rdoc.uid, lang: rdoc.lang, status: rdoc.status, score: rdoc.judgeAt ? rdoc.score : null };
+    const base = { _id: rdoc._id, pid: rdoc.pid, uid: rdoc.uid, lang: rdoc.lang, status: rdoc.status, score: rdoc.judgeAt ? rdoc.score : null, judgeAt: rdoc.judgeAt ?? null };
     if (rdoc.setPracticePretest) {
         await requirePracticePretest(handler, rdoc);
         const diagnostics = rdoc.setPracticePretest.kind === 'programming' ? { compilerTexts: rdoc.compilerTexts, judgeTexts: rdoc.judgeTexts } : {};
-        return { rdoc: formatRecordJudgeMessages({ ...base, ...diagnostics, testCases: rdoc.testCases ?? [] }, handler.translate.bind(handler)) };
+        return { rdoc: formatRecordJudgeMessages({ ...base, ...diagnostics, time: rdoc.time, memory: rdoc.memory, testCases: rdoc.testCases ?? [] }, handler.translate.bind(handler)) };
     }
     const result = await recordPracticeResult(handler, rdoc);
     return { result, rdoc: { ...base, testCases: result.cases ?? [], ...(result.cases && { time: rdoc.time, memory: rdoc.memory }) } };
+}
+
+function sanitizePracticeRecordConfig(config: unknown): Record<string, unknown> {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return { type: 'default' };
+    const cfg = config as Record<string, any>;
+    const out: Record<string, unknown> = { type: typeof cfg.type === 'string' && cfg.type ? cfg.type : 'default' };
+    if (Array.isArray(cfg.langs) && cfg.langs.length) out.langs = cfg.langs;
+    if (typeof cfg.subType === 'string' && cfg.subType) out.subType = cfg.subType;
+    if (out.type === 'program_fill' && typeof cfg.mode === 'string') out.mode = cfg.mode;
+    if ((out.type === 'program_fill' || out.type === 'function') && cfg.template && typeof cfg.template === 'object') {
+        if ('surface' in cfg.template && cfg.template.surface) {
+            out.template = {
+                ...(typeof cfg.template.lang === 'string' && cfg.template.lang ? { lang: cfg.template.lang } : {}),
+                surface: cfg.template.surface,
+            };
+        } else if ('source' in cfg.template) {
+            Object.assign(out, clientProblemConfig(cfg));
+        }
+    }
+    if (typeof cfg.maxScore === 'number' && Number.isFinite(cfg.maxScore) && cfg.maxScore > 0) {
+        out.maxScore = cfg.maxScore;
+    }
+    return out;
 }
 
 export class RecordDetailHandler extends ContestDetailBaseHandler {
@@ -688,13 +713,33 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             if (!this.practicePayload) throw new RecordNotFoundError(rid);
             this.response.addHeader('Cache-Control', 'private, no-store');
             if (download) return this.download();
-            const pdoc = await problem.get(domainId, rdoc.pid, ['docId', 'title']);
+            const pdoc = await problem.get(domainId, rdoc.pid, ['docId', 'title', 'problemKind', 'config', 'data', 'reference']);
             if (!pdoc) throw new RecordNotFoundError(rid);
+            const source = pdoc.reference
+                ? await problem.get(pdoc.reference.domainId, pdoc.reference.pid, ['config', 'data'])
+                : null;
+            if (pdoc.reference && !source) throw new RecordNotFoundError(rid);
+            const configOwner = source ?? pdoc;
+            let parsedCfg: unknown = configOwner.config;
+            if (typeof parsedCfg === 'string' || (parsedCfg && typeof parsedCfg === 'object' && !('maxScore' in parsedCfg) && Array.isArray((parsedCfg as any).subtasks))) {
+                try {
+                    parsedCfg = await parseConfig(parsedCfg as string | ProblemConfigFile, configOwner.data?.map((item) => item.name) || []);
+                } catch {
+                    parsedCfg = null;
+                }
+            }
             this.response.template = 'record_detail.html';
-            this.response.body = { ...this.practicePayload, code: rdoc.code, pdoc: { docId: pdoc.docId, title: pdoc.title, problemKind: practice.kind },
+            this.response.body = {
+                ...this.practicePayload,
+                code: rdoc.code,
+                langs,
+                pdoc: { docId: pdoc.docId, title: pdoc.title, problemKind: practice.kind, config: sanitizePracticeRecordConfig(parsedCfg) },
                 udoc: { _id: this.user._id, uname: this.user.uname },
-                setPracticeUrls: { problem: this.url('set_practice', { tid: practice.tid, query: { section: 'problems', q: rdoc.pid } }),
-                    records: this.url('set_practice', { tid: practice.tid, query: { section: 'records' } }) } };
+                setPracticeUrls: {
+                    problem: this.url('set_practice', { tid: practice.tid, query: { section: 'problems', q: rdoc.pid } }),
+                    records: this.url('set_practice', { tid: practice.tid, query: { section: 'records' } }),
+                },
+            };
             return;
         }
         let currentRecordTeam: contestTeam.ContestTeamDoc | null = null;
@@ -1548,7 +1593,18 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     // eslint-disable-next-line
     async onRecordChange(rdoc: RecordDoc, $set?: any, $push?: any) {
         if (rdoc._id.toString() !== this.rid) return;
-        if (rdoc.setPractice || rdoc.setPracticePretest) { await this.sendUpdate(rdoc); return; }
+        if (rdoc.setPractice || rdoc.setPracticePretest) {
+            try {
+                await this.sendUpdate(rdoc);
+            } catch (error) {
+                if (error instanceof ContestNotFoundError || error instanceof NotFoundError || error instanceof ForbiddenError) {
+                    this.close(4003, 'Practice record access revoked');
+                    return;
+                }
+                throw error;
+            }
+            return;
+        }
         if (
             this.postContestPracticeRecordAccess &&
             (rdoc.uid !== this.user._id ||

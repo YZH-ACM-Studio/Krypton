@@ -1,13 +1,18 @@
 import type { ObjectId } from 'mongodb';
+import { examShowsVerdict, type SetProblemFact } from '@hydrooj/common';
 import type { Context } from '../context';
 import { localizedErrorText, NotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { homeworkShowsObjectiveVerdict } from '../lib/homework-objective-verdict';
 import { sendProblemAttachment } from '../lib/problem-attachment';
-import { clientQuestions, parseProblemConfigObject } from '../lib/problem-config';
+import { clientQuestions, parsePracticeConfigObject } from '../lib/problem-config';
 import { recordDateRange } from '../lib/record-list-filter';
 import { requirePracticePaper, type PracticePaper } from '../lib/set-practice';
+import { practiceLangAllowed } from '../lib/set-practice-lang';
 import { acceptPractice, acceptPracticePretest, readPracticeResult } from '../lib/set-practice-submission';
 import { canSubmitSetPractice, setPracticeAward, setProblemFact } from '../lib/set-problem-fact';
+import { storedSetConfigOrNull } from '../lib/set-publication';
+import { getSetResultVisibility } from '../lib/set-result-visibility';
 import { buildSetWorkspace, scoreWorkspaceProblems, type JournalFacts } from '../lib/set-workspace';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import record from '../model/record';
@@ -25,7 +30,7 @@ export async function practiceProblem(domainId: string, pid: number) {
     const ref = doc.reference;
     const source = ref ? await problem.get(ref.domainId, ref.pid, ['domainId', 'docId', 'config', 'additional_file'], true) : doc;
     if (!source) throw new NotFoundError(pid);
-    return { doc: { ...doc, config: parseProblemConfigObject(source), additional_file: source.additional_file }, source };
+    return { doc: { ...doc, config: parsePracticeConfigObject(source), additional_file: source.additional_file }, source };
 }
 
 function practiceFilter(tdoc: Tdoc, uid: number, paper: PracticePaper) {
@@ -33,7 +38,8 @@ function practiceFilter(tdoc: Tdoc, uid: number, paper: PracticePaper) {
 }
 
 async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePaper) {
-    const tid = tdoc.docId, uid = handler.user._id;
+    const tid = tdoc.docId;
+    const uid = handler.user._id;
     const [docs, totals] = await Promise.all([
         Promise.all(paper.pids.map(async (pid) => (await practiceProblem(tdoc.domainId, pid)).doc)),
         record.coll.aggregate<JournalFacts & { _id: number }>([
@@ -55,8 +61,32 @@ async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePa
     });
     const problems = await scoreWorkspaceProblems(problem, tdoc.domainId, { ...tdoc, setPoints: paper.points }, facts);
     const projected = projectAndAbsolutizeStudentPdict(handler, Object.fromEntries(docs.map((doc) => [doc.docId, doc])), tid, true);
+    const langRange = Object.fromEntries(
+        Object.entries(setting.langs)
+            .filter(([id]) => id !== '_' && practiceLangAllowed(id, setting.langs, null, tdoc, handler.domain, false))
+            .map(([id, lang]) => [id, lang.display || id]),
+    );
+    const factByPid = new Map(facts.map((fact) => [fact.pid, fact]));
     const workspaceProblems = Object.fromEntries(docs.map((doc) => {
         const { title, content, config, programmingStatementView, difficulty } = projected[doc.docId];
+        const fact = factByPid.get(doc.docId)!;
+        const structured = fact.kind !== 'programming';
+        if (fact.judged) {
+            const resolved = structured
+                ? (() => {
+                    const lang = typeof doc.config?.template?.lang === 'string' ? doc.config.template.lang : '';
+                    return lang && lang !== '_' && practiceLangAllowed(lang, setting.langs, doc.config, tdoc, handler.domain, true)
+                        ? [lang]
+                        : [];
+                })()
+                : Object.keys(setting.langs).filter((id) =>
+                    id !== '_' && practiceLangAllowed(id, setting.langs, doc.config, tdoc, handler.domain, false),
+                );
+            if (config && typeof config === 'object') (config as { langs?: string[] }).langs = resolved;
+            for (const id of resolved) {
+                if (!langRange[id] && setting.langs[id]) langRange[id] = setting.langs[id].display || id;
+            }
+        }
         const attachments = (doc.additional_file ?? []).map(({ name }) => ({
             name, href: handler.url('set_practice_file', { tid, pid: doc.docId, filename: name }),
         }));
@@ -82,7 +112,6 @@ async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePa
             submitKind: null, lockKind: null, finalize: null, virtual: null, practice: null, teamProblem: null,
         },
     });
-    const langRange = Object.fromEntries(Object.entries(setting.langs).filter(([id, lang]) => id !== '_' && !lang.disabled).map(([id, lang]) => [id, lang.display || id]));
     return setWorkspaceResponse(tdoc, { workspace, workspaceProblems, langRange });
 }
 
@@ -151,15 +180,32 @@ export class SetPracticeRecordsHandler extends Handler {
         const tdoc = await contest.get(this.domain._id, tid);
         const paper = await requirePracticePaper(this, tdoc, pid);
         if (paper.key !== paperKey) throw new ValidationError('paperKey', null, localizedErrorText`计分试卷已变更，请刷新页面。`);
-        const uid = this.user._id, range = recordDateRange(from, to);
+        const uid = this.user._id;
+        const range = recordDateRange(from, to);
         const filter = { ...practiceFilter(tdoc, uid, paper), ...(pid && { pid }), ...(lang && { lang }),
             ...(status != null && { status }), ...(range && { _id: range }) };
         const limit = system.get('pagination.record');
         const rows = !uidOrName || uidOrName === String(uid) || uidOrName === this.user.uname
-            ? await record.coll.find(filter, { projection: { pid: 1, uid: 1, status: 1, lang: 1, score: 1, judgeAt: 1 } })
+            ? await record.coll.find(filter, { projection: { pid: 1, uid: 1, status: 1, lang: 1, score: 1, judgeAt: 1, time: 1, memory: 1, setPractice: 1 } })
                 .sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray() : [];
-        this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt }) => ({
+        const cfg = storedSetConfigOrNull(tdoc);
+        const now = new Date();
+        const detailsVisible = (language: string, binding?: { kind?: unknown; judged?: unknown }) => {
+            const bindingKind: 'programming' | 'function' | 'program_fill' | null =
+                binding?.kind === 'programming' || binding?.kind === 'function' || binding?.kind === 'program_fill'
+                    ? binding.kind
+                    : null;
+            const fact: SetProblemFact = bindingKind && typeof binding?.judged === 'boolean'
+                ? { kind: bindingKind, judged: binding.judged }
+                : { kind: 'programming', judged: language !== '_' };
+            return cfg
+                ? getSetResultVisibility(cfg.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: tdoc.endAt }).details
+                : examShowsVerdict(tdoc) && (fact.judged || homeworkShowsObjectiveVerdict(tdoc));
+        };
+        this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt, time, memory, setPractice }) => ({
             _id, pid: problemId, uid, status: verdict, lang: language, score: judgeAt ? setPracticeAward(tdoc, paper.points, problemId, score) : null,
+            ...(judgeAt ? { judgeAt } : {}),
+            ...(detailsVisible(language, setPractice) ? { time, memory } : {}),
         })), udict: { [uid]: { uname: this.user.uname } }, langs: Object.fromEntries(Object.entries(setting.langs).filter(([, value]) => !value.disabled).map(([id, value]) => [id, { display: value.display || id }])) };
         this.response.addHeader('Cache-Control', 'private, no-store');
     }

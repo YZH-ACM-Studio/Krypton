@@ -6,18 +6,22 @@ import { createDraftConfig, STATUS } from '@hydrooj/common';
 import type { ScoreboardRow } from '../src/interface';
 
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
-const tid = new ObjectId(), first = new ObjectId(), last = new ObjectId();
+const tid = new ObjectId();
+const first = new ObjectId();
+const last = new ObjectId();
 const fakeRecord = { coll: null };
-const users = { getListForRender: async (_: string, ids: number[]) => Object.fromEntries(ids.map((uid) => [uid, { uname: 'student' + uid }])) };
-const Module = require('module'), load = Module._load;
+const users = { getListForRender: async (_: string, ids: number[]) => Object.fromEntries(ids.map((uid) => [uid, { uname: `student${uid}` }])) };
+const Module = require('module'); const load = Module._load;
 Module._load = function (name, parent, ...args) {
     if (/\/lib\/set-practice(?:-board)?\.ts$/.test(parent?.filename ?? '')) {
         if (name === '../model/record') return fakeRecord;
         if (name === '../model/contest') return {};
         if (name === '../model/user') return users;
-        if (name === '../model/set-round') return { participantKey: String,
+        if (name === '../model/set-round') {
+ return { participantKey: String,
             scoringRoundPapers: async () => [{ _id: first, participantKey: '7', paperPids: [1, 2, 3] }],
             listRounds: async () => [first, last].map((_id) => ({ _id, paperPids: [1, 2, 3] })) };
+}
         if (['./container-visibility', './course-exam-gate', './set-participation-access', './set-permissions'].includes(name)) return {};
     }
     return load.call(this, name, parent, ...args);
@@ -57,6 +61,35 @@ it('isolates the scoring paper and set, keeps official rank and total and distin
         assert.deepEqual([rows[2][0].value, rows[2][2].value, rows[2][3].practice.best, rows[2][4].practice.pending], ['', '', 100, true]);
         assert.equal(rows[0][5].practiceColumn, 'readonly');
         assert.equal(dict[8].uname, 'student8');
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('fails closed on corrupt problem YAML config strings in attachPracticeScores and canSubmitSetPractice', async () => {
+    const { canSubmitSetPractice } = require('../src/lib/set-problem-fact');
+    const { parsePracticeConfigObject } = require('../src/lib/problem-config');
+    assert.equal(parsePracticeConfigObject({ config: 'type: [broken' }), null);
+    assert.equal(canSubmitSetPractice('programming', null), false);
+    assert.equal(canSubmitSetPractice('programming', { type: 'remote_judge' }), true);
+    assert.equal(canSubmitSetPractice('programming', { type: 'unknown_custom' }), false);
+
+    const mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
+    const client = await new MongoClient(mongo.getUri()).connect();
+    try {
+        fakeRecord.coll = client.db('practice_corrupt').collection('record');
+        const cfg = createDraftConfig('homework');
+        const doc = { domainId: 'class', docId: tid, rule: 'homework', pids: [1], endAt: new Date(0),
+            setConfig: { ...cfg, publication: 'published', settings: { ...cfg.settings, late: { enabled: false, practice: true } } } };
+        const rows: ScoreboardRow[] = [
+            [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+                { type: 'problem' as const, value: '1', raw: 1 }],
+            [{ type: 'rank', value: '1' }, { type: 'user', raw: 7, value: 'student7' }, { type: 'total_score', value: '0' },
+                { type: 'record' as const, value: '0' }],
+        ];
+        await attachPracticeScores(doc, rows, { 7: { uname: 'student7' } }, { 1: { config: '::bad yaml' } }, new Map());
+        assert.equal(rows[0][3].practiceColumn, 'readonly');
     } finally {
         await client.close();
         await mongo.stop();

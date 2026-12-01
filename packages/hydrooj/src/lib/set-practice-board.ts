@@ -6,10 +6,10 @@ import record from '../model/record';
 import { participantKey, scoringRoundPapers } from '../model/set-round';
 import user from '../model/user';
 import { effectiveLockoutWindow } from './contest-lockout';
-import { setPracticeAward } from './set-problem-fact';
+import { parsePracticeConfigObject } from './problem-config';
+import { canSubmitSetPractice, setPracticeAward } from './set-problem-fact';
 import { practicePaperFromRound } from './set-practice';
 import { practicePurpose } from './set-publication';
-import { canSubmitSetPractice } from './set-problem-fact';
 
 type Cell = NonNullable<ScoreboardNode['practice']>;
 interface Best { _id: { uid: number; paper: string; pid: number }; best: number | null; pending: number; accepted: number }
@@ -35,7 +35,7 @@ function displayedFormal(cell: ScoreboardNode, acm: boolean): Cell['formal'] {
     const label = String(source.value ?? '').trim();
     if (acm) return label.startsWith('+') ? 1 : label.startsWith('-') && label.length > 1 ? 0 : null;
     if (!/^\d+(?:\.\d+)?(?:\s|\/|$)/.test(label)) return null;
-    const value = parseFloat(label);
+    const value = Number.parseFloat(label);
     return Number.isFinite(value) ? value : null;
 }
 
@@ -47,7 +47,7 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
         if (cell.type !== 'problem') continue;
         const pid = Number(cell.raw);
         if (!pdict[pid]) throw new Error('set_practice_board_problem_missing');
-        cell.practiceColumn = canSubmitSetPractice(effectiveProblemKind(pdict[pid]), pdict[pid].config) ? 'code' : 'readonly';
+        cell.practiceColumn = canSubmitSetPractice(effectiveProblemKind(pdict[pid]), parsePracticeConfigObject(pdict[pid])) ? 'code' : 'readonly';
         problems.set(pid, i);
     }
     if (!problems.size) return;

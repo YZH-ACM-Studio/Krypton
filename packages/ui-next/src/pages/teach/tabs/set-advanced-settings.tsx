@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   deadlineMode,
   readDeadlineTerms,
@@ -24,6 +24,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Switch } from '@/components/ui/switch';
 import { SimpleSelect } from '@/components/ui/select';
 import { MultiSelect } from '@/components/ui/multi-select';
@@ -125,99 +126,180 @@ function Choice<T extends string>({
     </Field>
   );
 }
-export function DeadlineModeField({ mode, allowLate = true, onChange }: {
-  mode: ReturnType<typeof deadlineMode>; allowLate?: boolean; onChange: (value: ReturnType<typeof deadlineMode>) => void;
+export function DeadlineModeField({
+  mode,
+  allowLate = true,
+  onChange,
+}: {
+  mode: ReturnType<typeof deadlineMode>;
+  allowLate?: boolean;
+  onChange: (value: ReturnType<typeof deadlineMode>) => void;
 }) {
+  const groupName = useId();
   return (
     <div className="flex flex-col gap-3">
       <Check label="开启截止后作答" value={mode !== 'off'} onChange={(on) => onChange(on ? 'practice' : 'off')} />
-      {mode !== 'off' && <fieldset className="flex flex-wrap gap-4">
-        <legend className="sr-only">截止后作答方式</legend>
-        <label><input type="radio" checked={mode === 'practice'} onChange={() => onChange('practice')} /> 自由补题（不计入正式成绩）</label>
-        <label><input type="radio" checked={mode === 'late'} disabled={!allowLate} onChange={() => onChange('late')} /> 迟交（计入正式成绩）</label>
-      </fieldset>}
+      {mode !== 'off' ? (
+        <RadioGroup orientation="horizontal" aria-label="截止后作答方式">
+          <RadioGroupItem
+            name={groupName}
+            label="自由补题（不计入正式成绩）"
+            checked={mode === 'practice'}
+            onChange={() => onChange('practice')}
+          />
+          <RadioGroupItem
+            name={groupName}
+            label="迟交（计入正式成绩）"
+            checked={mode === 'late'}
+            disabled={!allowLate}
+            onChange={() => onChange('late')}
+          />
+        </RadioGroup>
+      ) : null}
     </div>
   );
 }
 
-function DeadlinePanel({ late, setLate, tiers, setTiers, beginAt, allowPractice }: {
-  late: SetDeadlineTerms; setLate: (value: SetDeadlineTerms) => void; tiers: LateTier[]; setTiers: (value: LateTier[]) => void;
-  beginAt?: string | null; allowPractice: boolean;
+function validateDeadlineCutoff(
+  late: SetDeadlineTerms,
+  beginAt?: string | null,
+  endAt?: string | null,
+): string | null {
+  if (!late.enabled) return null;
+  const onTime = late.onTimeAt.getTime();
+  if (!Number.isFinite(onTime)) return '请填写有效的按时提交截止时间。';
+  if (beginAt && Number.isFinite(Date.parse(beginAt)) && onTime <= Date.parse(beginAt)) {
+    return '按时提交截止须晚于开放时间。';
+  }
+  if (endAt && Number.isFinite(Date.parse(endAt)) && onTime >= Date.parse(endAt)) {
+    return '按时提交截止须早于统一结束时间。';
+  }
+  return null;
+}
+
+function DeadlinePanel({
+  late,
+  setLate,
+  tiers,
+  setTiers,
+  allowPractice,
+  footer,
+}: {
+  late: SetDeadlineTerms;
+  setLate: (value: SetDeadlineTerms) => void;
+  tiers: LateTier[];
+  setTiers: (value: LateTier[]) => void;
+  allowPractice: boolean;
+  footer?: ReactNode;
 }) {
   function change(mode: ReturnType<typeof deadlineMode>) {
-    if (mode === 'late') setLate({ enabled: true, onTimeAt: new Date(beginAt ?? Date.now()), rules: { 0: 0.8 } });
-    else setLate(mode === 'practice' ? { enabled: false, practice: true } : { enabled: false });
+    if (mode === 'late') {
+      setLate({ enabled: true, onTimeAt: new Date(Number.NaN), rules: { 0: 0.8 } });
+    } else {
+      setLate(mode === 'practice' ? { enabled: false, practice: true } : { enabled: false });
+    }
   }
   return (
     <Panel title={allowPractice ? '截止后作答' : '迟交'}>
       <div className="flex flex-col gap-5">
-        {allowPractice
-          ? <DeadlineModeField mode={deadlineMode(late)} onChange={change} />
-          : <Check label="允许迟交" value={late.enabled} onChange={(on) => change(on ? 'late' : 'off')} />}
-      {late.enabled ? (
-        <>
-          <Field label="按时提交截止">
-            <Input
-              aria-label="按时提交截止"
-              type="datetime-local"
-              value={localDate(late.onTimeAt)}
-              onChange={(event) => {
-                if (late.enabled) setLate({ ...late, onTimeAt: new Date(event.currentTarget.value) });
-              }}
-            />
-          </Field>
-          <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，迟交只延续当前轮。</p>
-          {tiers.map((tier, index) => (
-            <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
-              <Field label="超过小时数">
-                <Input
-                  aria-label={`第 ${index + 1} 档超过小时数`}
-                  type="number"
-                  min={0}
-                  value={tier.hours}
-                  onChange={(event) =>
-                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)))
-                  }
-                />
-              </Field>
-              <Field label="得分系数">
-                <Input
-                  aria-label={`第 ${index + 1} 档得分系数`}
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={tier.coefficient}
-                  onChange={(event) =>
-                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)))
-                  }
-                />
-              </Field>
-              <Button variant="ghost" onClick={() => setTiers(tiers.filter((_, offset) => offset !== index))}>
-                删除第 {index + 1} 档
+        {allowPractice ? (
+          <DeadlineModeField mode={deadlineMode(late)} onChange={change} />
+        ) : (
+          <Check label="允许迟交" value={late.enabled} onChange={(on) => change(on ? 'late' : 'off')} />
+        )}
+        {late.enabled ? (
+          <>
+            <Field label="按时提交截止">
+              <Input
+                aria-label="按时提交截止"
+                type="datetime-local"
+                value={localDate(late.onTimeAt)}
+                onChange={(event) => {
+                  if (late.enabled) setLate({ ...late, onTimeAt: new Date(event.currentTarget.value) });
+                }}
+              />
+            </Field>
+            <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，迟交只延续当前轮。</p>
+            {tiers.map((tier, index) => (
+              <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
+                <Field label="超过小时数">
+                  <Input
+                    aria-label={`第 ${index + 1} 档超过小时数`}
+                    type="number"
+                    min={0}
+                    value={tier.hours}
+                    onChange={(event) =>
+                      setTiers(tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)))
+                    }
+                  />
+                </Field>
+                <Field label="得分系数">
+                  <Input
+                    aria-label={`第 ${index + 1} 档得分系数`}
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={tier.coefficient}
+                    onChange={(event) =>
+                      setTiers(tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)))
+                    }
+                  />
+                </Field>
+                <Button variant="ghost" onClick={() => setTiers(tiers.filter((_, offset) => offset !== index))}>
+                  删除第 {index + 1} 档
+                </Button>
+              </div>
+            ))}
+            <div>
+              <Button variant="secondary" onClick={() => setTiers([...tiers, { hours: '', coefficient: '0.5' }])}>
+                增加扣分档
               </Button>
             </div>
-          ))}
-          <div>
-            <Button variant="secondary" onClick={() => setTiers([...tiers, { hours: '', coefficient: '0.5' }])}>
-              增加扣分档
-            </Button>
-          </div>
-        </>
-      ) : null}
+          </>
+        ) : null}
+        {footer}
       </div>
     </Panel>
   );
 }
 
 function readLegacyDeadline(raw: unknown) {
-  if (!raw || typeof raw !== 'object' || !('late' in raw) || !('revision' in raw) || typeof raw.revision !== 'number'
-    || !Number.isSafeInteger(raw.revision) || raw.revision < 1 || !('beginAt' in raw) || typeof raw.beginAt !== 'string'
-    || !Number.isFinite(Date.parse(raw.beginAt))) throw new Error('截止后设置响应无效。');
-  return { late: readDeadlineTerms(raw.late), revision: raw.revision, beginAt: raw.beginAt, pending: 'pending' in raw && raw.pending === true };
+  if (
+    !raw
+    || typeof raw !== 'object'
+    || !('late' in raw)
+    || !('revision' in raw)
+    || typeof raw.revision !== 'number'
+    || !Number.isSafeInteger(raw.revision)
+    || raw.revision < 1
+    || !('beginAt' in raw)
+    || typeof raw.beginAt !== 'string'
+    || !Number.isFinite(Date.parse(raw.beginAt))
+  ) {
+    throw new Error('截止后设置响应无效。');
+  }
+  const endAt = 'endAt' in raw && typeof raw.endAt === 'string' && Number.isFinite(Date.parse(raw.endAt))
+    ? raw.endAt
+    : null;
+  return {
+    late: readDeadlineTerms(raw.late),
+    revision: raw.revision,
+    beginAt: raw.beginAt,
+    endAt,
+    pending: 'pending' in raw && raw.pending === true,
+  };
 }
 
-export function LegacyExamDeadline({ id }: { id: string }) {
+export function LegacyExamDeadline({
+  id,
+  onDirtyChange,
+  onSaved,
+}: {
+  id: string;
+  onDirtyChange?: (dirty: boolean) => void;
+  onSaved?: () => void;
+}) {
   const url = `/teach/exam/${id}/set-settings`;
   const [saved, setSaved] = useState<ReturnType<typeof readLegacyDeadline> | null>(null);
   const [late, setLate] = useState<SetDeadlineTerms>({ enabled: false });
@@ -225,30 +307,85 @@ export function LegacyExamDeadline({ id }: { id: string }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [version, reload] = useState(0);
+  const dirty = saved !== null && JSON.stringify([late, tiers]) !== JSON.stringify([saved.late, tiersOf(saved)]);
+  const { guardDialog } = useUnsavedChangesGuard(dirty || busy);
+  useEffect(() => {
+    onDirtyChange?.(dirty || busy);
+    return () => onDirtyChange?.(false);
+  }, [dirty, busy, onDirtyChange]);
   useEffect(() => {
     let active = true;
     setSaved(null);
     getJson(url, '无法读取截止后设置。').then(readLegacyDeadline).then((result) => {
-      if (active) { setSaved(result); setLate(result.late); setTiers(tiersOf(result)); setError(''); }
-    }).catch((cause: unknown) => { if (active) setError(errorText(cause)); });
-    return () => { active = false; };
+      if (!active) return;
+      setSaved(result);
+      setLate(result.late);
+      setTiers(tiersOf(result));
+      setError('');
+    }).catch((cause: unknown) => {
+      if (active) setError(errorText(cause));
+    });
+    return () => {
+      active = false;
+    };
   }, [url, version]);
   async function save() {
     if (!saved || busy) return;
+    const cutoffError = validateDeadlineCutoff(late, saved.beginAt, saved.endAt);
+    if (cutoffError) {
+      setError(cutoffError);
+      return;
+    }
     setBusy(true);
     try {
-      const result = readLegacyDeadline(await postJson(url, { expectedRevision: saved.revision, late: deadlineWithTiers(late, tiers) }, '保存失败'));
-      setSaved(result); setLate(result.late); setTiers(tiersOf(result)); setError('');
-    } catch (cause) { setError(errorText(cause)); }
-    finally { setBusy(false); }
+      const result = readLegacyDeadline(
+        await postJson(url, { expectedRevision: saved.revision, late: deadlineWithTiers(late, tiers) }, '保存失败'),
+      );
+      setSaved(result);
+      setLate(result.late);
+      setTiers(tiersOf(result));
+      setError('');
+      onSaved?.();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
   }
-  return <div className="flex flex-col items-start gap-2">
-    {error && <Alert tone="danger" action={<Button onClick={() => reload(version + 1)}>重新读取</Button>}>{error}</Alert>}
-    {saved && <fieldset className="w-full" disabled={busy}>
-      <DeadlinePanel late={late} setLate={setLate} tiers={tiers} setTiers={setTiers} beginAt={saved.beginAt} allowPractice />
-      <Button onClick={() => void save()} disabled={!saved.pending && JSON.stringify([late, tiers]) === JSON.stringify([saved.late, tiersOf(saved)])}>{saved.pending ? '重试成绩重算' : '保存截止后设置'}</Button>
-    </fieldset>}
-  </div>;
+  return (
+    <div className="flex flex-col items-start gap-2">
+      {error ? (
+        <Alert tone="danger" action={<Button onClick={() => reload(version + 1)}>重新读取</Button>}>
+          {error}
+        </Alert>
+      ) : null}
+      {saved ? (
+        <fieldset className="w-full" disabled={busy}>
+          <DeadlinePanel
+            late={late}
+            setLate={(next) => {
+              setLate(next);
+              setError('');
+            }}
+            tiers={tiers}
+            setTiers={(next) => {
+              setTiers(next);
+              setError('');
+            }}
+            allowPractice
+            footer={(
+              <div>
+                <Button onClick={() => { void save(); }} disabled={!saved.pending && !dirty}>
+                  {saved.pending ? '重试成绩重算' : '保存截止后设置'}
+                </Button>
+              </div>
+            )}
+          />
+        </fieldset>
+      ) : null}
+      {guardDialog}
+    </div>
+  );
 }
 
 function NumberField({
@@ -304,6 +441,8 @@ export function SetAdvancedSettings({
   const locale = useBootstrap().user.viewLang;
   const [loaded, setLoaded] = useState<SettingsResponse | null>(null);
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
+  const [deadlineDraft, setDeadlineDraft] = useState<{ late: SetDeadlineTerms; tiers: LateTier[] } | null>(null);
+  const [deadlineError, setDeadlineError] = useState<string | null>(null);
   const [category, setCategory] = useState<Category>('basic');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -312,15 +451,20 @@ export function SetAdvancedSettings({
   const mounted = useRef(true);
   const loadedRef = useRef(loaded);
   const draftRef = useRef(draft);
+  const deadlineRef = useRef(deadlineDraft);
   loadedRef.current = loaded;
   draftRef.current = draft;
+  deadlineRef.current = deadlineDraft;
   const fingerprint = JSON.stringify(draft);
   const dirty = loaded !== null && draft !== null && fingerprint !== JSON.stringify(draftOf(loaded));
-  const { guardDialog } = useUnsavedChangesGuard(dirty || saving);
+  const deadlineDirty = loaded !== null
+    && deadlineDraft !== null
+    && JSON.stringify(deadlineDraft) !== JSON.stringify({ late: loaded.settings.late, tiers: tiersOf(loaded.settings) });
+  const { guardDialog } = useUnsavedChangesGuard(dirty || deadlineDirty || saving);
   useEffect(() => {
-    onDirtyChange?.(dirty || saving);
+    onDirtyChange?.(dirty || deadlineDirty || saving);
     return () => onDirtyChange?.(false);
-  }, [dirty, saving, onDirtyChange]);
+  }, [dirty, deadlineDirty, saving, onDirtyChange]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -331,6 +475,8 @@ export function SetAdvancedSettings({
     let cancelled = false;
     setLoaded(null);
     setDraft(null);
+    setDeadlineDraft(null);
+    setDeadlineError(null);
     setError(null);
     getJson(`/teach/${type}/${id}/set-settings`, '无法读取题目集设置。')
       .then((raw) => {
@@ -338,6 +484,7 @@ export function SetAdvancedSettings({
         if (cancelled) return;
         setLoaded(result);
         setDraft(draftOf(result));
+        setDeadlineDraft({ late: result.settings.late, tiers: tiersOf(result.settings) });
       })
       .catch((caught: unknown) => {
         if (!cancelled) setError(errorText(caught));
@@ -347,18 +494,44 @@ export function SetAdvancedSettings({
     };
   }, [type, id, loadAttempt]);
 
-  async function save(releaseGrades = false) {
+  async function save(releaseGrades = false, commitDeadline = false) {
     const initial = loadedRef.current;
     const snapshot = draftRef.current;
+    const deadline = deadlineRef.current;
     if (!initial || !snapshot || activeRequest.current) return;
+    if (commitDeadline && deadline) {
+      const cutoffError = validateDeadlineCutoff(
+        deadline.late,
+        snapshot.basic?.beginAt ?? initial.basic?.beginAt,
+        snapshot.basic?.endAt ?? initial.basic?.endAt,
+      );
+      if (cutoffError) {
+        setDeadlineError(cutoffError);
+        return;
+      }
+      try {
+        deadlineWithTiers(deadline.late, deadline.tiers);
+      } catch (caught: unknown) {
+        setDeadlineError(errorText(caught));
+        return;
+      }
+    }
     const sent = JSON.stringify(snapshot);
+    const sentDeadline = commitDeadline ? JSON.stringify(deadline) : null;
     activeRequest.current = true;
     setSaving(true);
     setError(null);
+    if (commitDeadline) setDeadlineError(null);
     try {
-      const candidate = releaseGrades
-        ? { ...snapshot, settings: { ...snapshot.settings, feedback: { ...snapshot.settings.feedback, gradesReleased: true } } }
-        : snapshot;
+      const candidate: SettingsDraft = {
+        ...snapshot,
+        settings: {
+          ...snapshot.settings,
+          ...(commitDeadline && deadline ? { late: deadline.late } : { late: initial.settings.late }),
+          ...(releaseGrades ? { feedback: { ...snapshot.settings.feedback, gradesReleased: true } } : {}),
+        },
+        tiers: commitDeadline && deadline ? deadline.tiers : tiersOf(initial.settings),
+      };
       const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, settingsRequest(candidate, initial), '保存失败'));
       if (!mounted.current) return;
       const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups };
@@ -368,18 +541,41 @@ export function SetAdvancedSettings({
       if (JSON.stringify(draftRef.current) === sent) {
         draftRef.current = draftOf(result);
         setDraft(draftRef.current);
-      } else if (releaseGrades && draftRef.current) {
+      } else if (draftRef.current) {
         const pending = draftRef.current;
+        const committedSettings = commitDeadline
+          ? {
+              ...pending.settings,
+              late: result.settings.late,
+              feedback: releaseGrades
+                ? { ...pending.settings.feedback, gradesReleased: result.settings.feedback.gradesReleased }
+                : pending.settings.feedback,
+            }
+          : releaseGrades
+            ? {
+                ...pending.settings,
+                feedback: { ...pending.settings.feedback, gradesReleased: result.settings.feedback.gradesReleased },
+              }
+            : pending.settings;
         draftRef.current = {
           ...pending,
-          settings: { ...pending.settings, feedback: { ...pending.settings.feedback, gradesReleased: result.settings.feedback.gradesReleased } },
+          settings: committedSettings,
+          ...(commitDeadline ? { tiers: tiersOf(result.settings) } : {}),
         };
         setDraft(draftRef.current);
+      }
+      if (commitDeadline && JSON.stringify(deadlineRef.current) === sentDeadline) {
+        const nextDeadline = { late: result.settings.late, tiers: tiersOf(result.settings) };
+        deadlineRef.current = nextDeadline;
+        setDeadlineDraft(nextDeadline);
       }
       onSaved?.(result);
     } catch (caught: unknown) {
       console.error('Problem set settings save failed', { type, id, revision: initial.revision, cause: caught });
-      if (mounted.current) setError(errorText(caught));
+      if (mounted.current) {
+        if (commitDeadline) setDeadlineError(errorText(caught));
+        else setError(errorText(caught));
+      }
     } finally {
       activeRequest.current = false;
       if (mounted.current) setSaving(false);
@@ -603,8 +799,51 @@ export function SetAdvancedSettings({
               <p className="mt-2 text-xs text-fg-muted">留空表示不限制；具体题目仍使用自身支持的编译器。</p>
             </div>
           </Panel>
-          <DeadlinePanel late={current.late} setLate={(late) => patch({ ...current, late })} tiers={draft.tiers}
-            setTiers={(tiers) => update({ ...draft, tiers })} beginAt={basic?.beginAt} allowPractice={type === 'homework' || type === 'exam'} />
+          <DeadlinePanel
+            late={(deadlineDraft ?? { late: current.late, tiers: draft.tiers }).late}
+            setLate={(late) => {
+              setDeadlineError(null);
+              setDeadlineDraft((existing) => ({
+                late,
+                tiers: existing?.tiers ?? draft.tiers,
+              }));
+            }}
+            tiers={(deadlineDraft ?? { late: current.late, tiers: draft.tiers }).tiers}
+            setTiers={(tiers) => {
+              setDeadlineError(null);
+              setDeadlineDraft((existing) => ({
+                late: existing?.late ?? current.late,
+                tiers,
+              }));
+            }}
+            allowPractice={type === 'homework' || type === 'exam'}
+            footer={(
+              <div className="flex flex-col gap-3">
+                {deadlineError ? <Alert tone="danger">{deadlineError}</Alert> : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    disabled={!deadlineDirty || saving}
+                    onClick={() => { void save(false, true); }}
+                  >
+                    保存截止后设置
+                  </Button>
+                  {deadlineDirty ? (
+                    <Button
+                      variant="ghost"
+                      disabled={saving}
+                      onClick={() => {
+                        setDeadlineError(null);
+                        setDeadlineDraft({ late: loaded.settings.late, tiers: tiersOf(loaded.settings) });
+                      }}
+                    >
+                      放弃未保存更改
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            )}
+          />
         </>
       ) : null}
       {category === 'feedback' ? (

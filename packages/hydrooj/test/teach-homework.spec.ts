@@ -1124,4 +1124,64 @@ describe('homework personal limit', { concurrency: false }, () => {
         });
         expect(setCalls.length).to.equal(1);
     });
+
+    it('uses the updated beginAt when moving homework open time earlier, preserves explicit deadlines, and wraps TypeError as ValidationError', async () => {
+        currentHomework = openHomework({
+            owner: UID,
+            pids: [3],
+            beginAt: new Date('2026-07-13T00:00:00.000Z'),
+            endAt: new Date('2026-07-13T02:00:00.000Z'),
+            penaltySince: new Date('2026-07-13T02:00:00.000Z'),
+        });
+        const movedView = await trySave({
+            tid: homeworkId,
+            beginAtDate: '2026-07-10',
+            beginAtTime: '00:00',
+            penaltySinceDate: '2026-07-13',
+            penaltySinceTime: '02:00',
+            extensionDays: 2,
+            content: '说明',
+            pids: '3',
+        });
+        expect(movedView.text).to.equal('');
+        const firstPayload = edits[0]?.[2] as { beginAt?: Date; endAt?: Date; penaltySince?: Date };
+        expect(firstPayload.beginAt).to.deep.equal(new Date('2026-07-10T00:00:00.000Z'));
+        expect(firstPayload.endAt).to.deep.equal(new Date('2026-07-15T02:00:00.000Z'));
+
+        edits.length = 0;
+        currentHomework = {
+            ...currentHomework,
+            beginAt: new Date('2026-07-10T00:00:00.000Z'),
+            endAt: new Date('2026-07-15T02:00:00.000Z'),
+            penaltySince: new Date('2026-07-13T02:00:00.000Z'),
+        };
+        const clearedView = await trySave({
+            tid: homeworkId,
+            beginAtDate: '2026-07-10',
+            beginAtTime: '00:00',
+            penaltySinceDate: '2026-07-13',
+            penaltySinceTime: '02:00',
+            extensionDays: 0,
+            content: '说明',
+            pids: '3',
+        });
+        expect(clearedView.text).to.equal('');
+        const secondPayload = edits[0]?.[2] as { endAt?: Date; penaltySince?: Date };
+        expect(secondPayload.penaltySince).to.deep.equal(new Date('2026-07-13T02:00:00.000Z'));
+        expect(secondPayload.endAt).to.deep.equal(new Date('2026-07-13T02:00:00.000Z'));
+
+        edits.length = 0;
+        const badOrderView = await trySave({
+            tid: homeworkId,
+            beginAtDate: '2026-07-15',
+            beginAtTime: '00:00',
+            penaltySinceDate: '2026-07-13',
+            penaltySinceTime: '02:00',
+            extensionDays: 0,
+            content: '说明',
+            pids: '3',
+        });
+        expect(badOrderView.name).to.equal('ValidationError');
+        expect(edits).to.have.length(0);
+    });
 });

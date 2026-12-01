@@ -1,7 +1,7 @@
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose } from '@hydrooj/common';
+import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -28,6 +28,13 @@ import {
     Tdoc,
 } from '../interface';
 import avatar from '../lib/avatar';
+import {
+    allowsPostContestPractice,
+    allowsPostContestSubmit,
+    allowsPostContestView,
+    getPostContestPracticeState,
+    isPostContestPracticeRule,
+} from '../lib/contest-correction';
 import { contestScoreboardRankValue } from '../lib/contest-unrank';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
@@ -573,10 +580,10 @@ const oi = buildContestRule({
                 continue;
             }
             if (!detail[j.pid] || detail[j.pid].score < j.score || this.submitAfterAccept) {
-                const score = tdoc.rule === 'exam' && tdoc.legacyDeadline
+                const adjustedScore = tdoc.rule === 'exam' && tdoc.legacyDeadline
                     ? j.score * lateCoefficient(tdoc.legacyDeadline, j.setAcceptedAt ?? j.rid.getTimestamp()) : j.score;
-                detail[j.pid] = { ...j, score };
-                display[j.pid] = { ...j, score };
+                detail[j.pid] = { ...j, score: adjustedScore };
+                display[j.pid] = { ...j, score: adjustedScore };
             }
         }
         for (const i in display) {
@@ -732,14 +739,35 @@ const oi = buildContestRule({
             }
         }
 
-        if (!config.setPracticeColumns && isDone(tdoc)) {
+        const practiceAllowed = isPostContestPracticeRule(tdoc.rule)
+            && allowsPostContestPractice(tdoc)
+            && allowsPostContestView(tdoc)
+            && allowsPostContestSubmit(tdoc)
+            && (tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date ? getPostContestPracticeState(tdoc, null).open : true);
+        if (!config.setPracticeColumns && isDone(tdoc) && practiceAllowed) {
             const psdocs = await Promise.all(
                 tdoc.pids.map((pid) => problem.getMultiStatus(tdoc.domainId, { docId: pid, uid: { $in: uids } }).toArray()),
             );
-            for (const tpsdoc of psdocs) {
-                for (const psdoc of tpsdoc) {
-                    psdict[`${psdoc.uid}/${psdoc.domainId}/${psdoc.docId}`] = psdoc;
-                }
+            const loaded = psdocs.flat().filter((psdoc) => psdoc?.rid instanceof ObjectId);
+            const excludedRids = new Set<string>();
+            if (loaded.length) {
+                const nonFormal = await RecordModel.coll
+                    .find({
+                        domainId: tdoc.domainId,
+                        _id: { $in: loaded.map((psdoc) => psdoc.rid) },
+                        $or: [
+                            { setPractice: { $exists: true } },
+                            { setPracticePretest: { $exists: true } },
+                            { virtualAttemptId: { $exists: true } },
+                        ],
+                    })
+                    .project({ _id: 1 })
+                    .toArray();
+                for (const rdoc of nonFormal) excludedRids.add(rdoc._id.toHexString());
+            }
+            for (const psdoc of loaded) {
+                if (excludedRids.has(psdoc.rid.toHexString())) continue;
+                psdict[`${psdoc.uid}/${psdoc.domainId}/${psdoc.docId}`] = psdoc;
             }
         }
         const columns = await this.scoreboardHeader(config, _, tdoc, pdict);
@@ -2185,7 +2213,6 @@ async function individualScoreboard(
         const { createParticipantScoreReader } = require('./set-round') as typeof import('./set-round');
         const options = await setScoreboardReadOptions(tdoc, config, privileged);
         const readScore = createParticipantScoreReader(tdoc, options);
-        const readOfficial = practiceRounds && options.visibility ? createParticipantScoreReader(tdoc) : null;
         const statuses = await getMultiStatus(domainId, { docId: tid }).project({ _id: 0, uid: 1, unrank: 1 }).toArray();
         const udict = await UserModel.getListForRender(
             domainId,
@@ -2195,13 +2222,8 @@ async function individualScoreboard(
         const scores: SetBoardParticipant[] = [];
         for (const chunk of recalcChunks(statuses)) {
             scores.push(...await Promise.all(chunk.map(async (tsdoc) => {
-                const selected = readOfficial ? (await readOfficial(tsdoc.uid)).setRoundId : undefined;
                 const score = await readScore(tsdoc.uid);
-                practiceRounds?.set(tsdoc.uid, selected === undefined ? score.setRoundId : selected);
-                if (selected && !selected.equals(score.setRoundId)) {
-                    const scoringPaper = await readScore(tsdoc.uid, null, selected);
-                    score.detail = scoringPaper.detail;
-                }
+                practiceRounds?.set(tsdoc.uid, score.setRoundId);
                 return { ...score, uid: tsdoc.uid, uname: udict[tsdoc.uid]?.uname || `UID ${tsdoc.uid}`, unrank: tsdoc.unrank === true };
             })));
         }
@@ -2275,14 +2297,27 @@ export async function getScoreboard(
     const tdoc = await get(domainId, tid);
     if (!await canShowScoreboardForUser.call(this, tdoc)) throw new ContestScoreboardHiddenError(tid);
     const setConfig = storedSetConfigOrNull(tdoc);
-    const manager = setConfig ? isSetManager(tdoc, this.user) : this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+    const manager = setConfig
+        ? isSetManager(tdoc, this.user)
+        : this.user.own(tdoc) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(tdoc.rule === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
     const practiceBoard = practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team'
         && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt) && (!isLocked(tdoc) || config.revealLocked);
     const practiceAccess = practiceBoard && !manager ? require('../lib/set-practice') as typeof import('../lib/set-practice') : null;
     const practicePaper = practiceAccess ? await practiceAccess.practicePaperFor(this, tdoc) : null;
+    let visiblePracticePids = practicePaper?.pids;
+    if (setConfig?.settings.draw.enabled && practicePaper && !manager && !canViewHiddenScoreboard.call(this, tdoc)) {
+        const { createParticipantScoreReader, scoringRoundPapers } = require('./set-round') as typeof import('./set-round');
+        const maskedOptions = await setScoreboardReadOptions(tdoc, config, false);
+        const maskedRoundId = (await createParticipantScoreReader(tdoc, maskedOptions)(this.user._id)).setRoundId;
+        if (!maskedRoundId) visiblePracticePids = [];
+        else if (maskedRoundId.toHexString() !== practicePaper.key) {
+            const [maskedRound] = await scoringRoundPapers(domainId, tid, [maskedRoundId]);
+            visiblePracticePids = maskedRound ? activePaperPids(maskedRound.paperPids, tdoc.setPoints) : [];
+        }
+    }
     const legacyDraw = !setConfig && tdoc.rule === 'exam' && readExamPaperQuotas(tdoc.examPaperQuotas) !== null;
     const legacyStatus = legacyDraw && !manager ? await getStatus(domainId, tid, this.user._id) : null;
-    const visibleTdoc = await projectCurrentSetTdoc(tdoc, this.user._id, manager, legacyStatus, practicePaper?.pids);
+    const visibleTdoc = await projectCurrentSetTdoc(tdoc, this.user._id, manager, legacyStatus, visiblePracticePids);
     const pdict = await problem.getList(domainId, visibleTdoc.pids, true, true, [...problem.PROJECTION_CONTEST_DETAIL, 'problemKind']);
     if (setConfig && !manager) config = { ...config, showDisplayName: false };
     if (practiceBoard && (!legacyDraw || manager || practicePaper)) config = { ...config, setPracticeColumns: true };

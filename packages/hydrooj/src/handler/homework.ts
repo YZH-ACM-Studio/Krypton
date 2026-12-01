@@ -1396,21 +1396,42 @@ class HomeworkEditHandler extends Handler {
                 const next = extensionDays > 0
                     ? { enabled: true, onTimeAt: penaltySince.toDate(), rules: penaltyRules }
                     : { enabled: false, ...(deadlinePractice ? { practice: true } : {}) };
-                const finalEnd = Math.floor(tdoc.endAt.getTime() / 60000) === Math.floor(endAt.valueOf() / 60000) ? tdoc.endAt : endAt.toDate();
-                deadlinePatch = planLegacyDeadline(tdoc, next, deadlineRevision, new Date(), finalEnd);
+                const deadlineEdited = previous.late.enabled && extensionDays === 0 && tdoc.penaltySince instanceof Date
+                    ? Math.floor(tdoc.penaltySince.getTime() / 60000) !== Math.floor(penaltySince.valueOf() / 60000)
+                    : Math.floor(tdoc.endAt.getTime() / 60000) !== Math.floor(endAt.valueOf() / 60000);
+                const finalEnd = deadlineEdited ? endAt.toDate() : tdoc.endAt;
+                try {
+                    deadlinePatch = planLegacyDeadline(
+                        { ...tdoc, beginAt: beginAt.toDate() },
+                        next,
+                        deadlineRevision,
+                        new Date(),
+                        finalEnd,
+                        deadlineEdited,
+                    );
+                } catch (error) {
+                    if (!(error instanceof TypeError)) throw error;
+                    const message = setConfigMessage(error.message);
+                    const strings = [message] as unknown as TemplateStringsArray;
+                    Object.defineProperty(strings, 'raw', { value: [message] });
+                    throw new ValidationError('penaltySinceDate', null, new LocalizedErrorText(strings, []));
+                }
             }
+            const effectiveEndAt = deadlinePatch?.endAt ?? endAt.toDate();
+            const effectivePenaltySince = deadlinePatch && 'penaltySince' in deadlinePatch && deadlinePatch.penaltySince
+                ? deadlinePatch.penaltySince : penaltySince.toDate();
             const scoresChanged = nextScores != null && pids.some((pid) => contestProblemScoreWeight(tdoc, pid) !== nextScores[pid]);
             const needsRecalc = scoresChanged || Boolean(tdoc.statusRecalcToken)
                 || tdoc.beginAt?.getTime() !== beginAt.valueOf()
-                || tdoc.endAt?.getTime() !== endAt.valueOf()
-                || (!setConfig && tdoc.penaltySince?.getTime() !== penaltySince.valueOf())
+                || tdoc.endAt?.getTime() !== effectiveEndAt.getTime()
+                || (!setConfig && tdoc.penaltySince?.getTime() !== effectivePenaltySince.getTime())
                 || tdoc.pids.join(' ') !== pids.join(' ');
             const statusRecalcToken = needsRecalc ? randomstring(24) : null;
             await contest.edit(authoritativeDomainId, tid, {
                 title,
                 content,
                 beginAt: beginAt.toDate(),
-                endAt: endAt.toDate(),
+                endAt: effectiveEndAt,
                 pids,
                 ...(!setConfig ? { penaltySince: penaltySince.toDate(), penaltyRules, ...deadlinePatch } : {}),
                 rated,

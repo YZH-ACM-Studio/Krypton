@@ -1236,7 +1236,9 @@ describe('set workspace sections', () => {
     const view = renderSection(RankingSection, rankingContest());
     expect(await screen.findByText('60/80')).toBeInTheDocument();
     const text = rankingText(view.container);
-    expect(text).toContain('—/100'); expect(text).toContain('仅补题'); expect(text).toMatch(/共\s*1\s*人/);
+    expect(text).toContain('—/100');
+    expect(text).toContain('仅补题');
+    expect(text).toMatch(/共\s*1\s*人/);
   });
 
   it('shows the signed-in acm rank, solved count, penalty, and frozen badge', async () => {
@@ -1578,5 +1580,23 @@ describe('set workspace sections', () => {
     const link = screen.getByRole('link', { name: '打开打印' });
     expect(link).toHaveAttribute('href', PRINT_URL);
     expect(link).toHaveAttribute('data-variant', 'secondary');
+  });
+
+  it('hides the own-only user filter input in RecordsSection when practice mode is active', async () => {
+    const { RecordsSection } = await loadSections();
+    installFetch(() => jsonResponse(recordsPayload([recordDocument()])));
+
+    const formalView = renderSection(RecordsSection, workspace({ groups: [programmingGroup()] }));
+    expect(screen.getByLabelText('用户')).toBeInTheDocument();
+    formalView.unmount();
+
+    renderSection(RecordsSection, workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [RECORD_PID] },
+      groups: [programmingGroup()],
+      urls: urls({ records: `/sets/${TID}/practice/records?paperKey=fixed` }),
+    }));
+    await screen.findByRole('row', { name: new RegExp(RECORD_TITLE) });
+    expect(screen.queryByLabelText('用户')).toBeNull();
   });
 });

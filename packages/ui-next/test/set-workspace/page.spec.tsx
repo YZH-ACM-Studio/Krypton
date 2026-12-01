@@ -1,12 +1,12 @@
 // A static import fails collection while src/pages/set-workspace/page.tsx is absent.
 import { EditorView } from '@codemirror/view';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { formatMoment } from '../../src/pages/problem-sets/model.ts';
-import { sectionHref, type SetWorkspace, type WsGroup, type WsItem, type WsPaper } from '../../src/pages/set-workspace/model.ts';
+import { sectionHref, type SetWorkspace, type WsGroup, type WsItem, type WsPaper, type WsUrls } from '../../src/pages/set-workspace/model.ts';
 
 const transport = vi.hoisted(() => ({
   getJson: vi.fn<(path: string, fallback: string) => Promise<unknown>>(),
@@ -95,6 +95,9 @@ interface WorkspaceOptions {
   canFinalize?: boolean;
   canSubmit?: boolean;
   paper?: WsPaper | null;
+  practice?: SetWorkspace['practice'];
+  rules?: SetWorkspace['rules'];
+  urls?: Partial<WsUrls>;
 }
 
 interface PageExtra {
@@ -234,6 +237,8 @@ function workspace(options: WorkspaceOptions = {}): SetWorkspace {
   return {
     kind,
     flavor,
+    practice: options.practice,
+    rules: options.rules,
     tid: TID,
     title: TITLE,
     description: OVERVIEW_ONLY,
@@ -299,6 +304,7 @@ function workspace(options: WorkspaceOptions = {}): SetWorkspace {
       practice: null,
       teamProblem: null,
       pretest: null,
+      ...options.urls,
     },
   };
 }
@@ -1087,5 +1093,68 @@ describe('set workspace page', () => {
     await drain();
     expect(formPaths()).toEqual([]);
     expect(choiceInput('B').checked).toBe(true);
+  });
+
+  it('suppresses the autoSaveBeforeEnd banner in post-deadline practice mode', async () => {
+    await openAt('?section=problems&q=1002', {
+      kind: 'homework',
+      phase: 'answering',
+      rules: {
+        showDifficulty: false,
+        discussion: true,
+        prohibitCodePaste: false,
+        autoSaveBeforeEnd: true,
+      },
+    });
+    expect(screen.getByText(/已启用结束前保存/)).toBeInTheDocument();
+
+    cleanup();
+    await openAt('?section=problems&q=1002', {
+      kind: 'homework',
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [PROGRAM_PID] },
+      rules: {
+        showDifficulty: false,
+        discussion: true,
+        prohibitCodePaste: false,
+        autoSaveBeforeEnd: true,
+      },
+      urls: {
+        overview: `/homework/${TID}?practice=1`,
+        submit: `/sets/${TID}/practice/__PID__`,
+        submitCode: null,
+        saveAnswers: null,
+        finalize: null,
+      },
+    });
+    expect(screen.getByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+    expect(screen.queryByText(/已启用结束前保存/)).toBeNull();
+  });
+
+  it('preserves ?q= and ?kind= when section is omitted in practice URLs', async () => {
+    await openAt(`?practice=1&q=${PROGRAM_PID}`, {
+      kind: 'homework',
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [PROGRAM_PID] },
+      urls: {
+        overview: `/homework/${TID}?practice=1`,
+        submit: `/sets/${TID}/practice/__PID__`,
+        submitCode: null,
+      },
+    });
+    expect(screen.getByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+
+    cleanup();
+    await openAt('?practice=1&kind=single', {
+      kind: 'homework',
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [PROGRAM_PID] },
+      urls: {
+        overview: `/homework/${TID}?practice=1`,
+        submit: `/sets/${TID}/practice/__PID__`,
+        submitCode: null,
+      },
+    });
+    expect(screen.getByText(SINGLE_BODY)).toBeInTheDocument();
   });
 });

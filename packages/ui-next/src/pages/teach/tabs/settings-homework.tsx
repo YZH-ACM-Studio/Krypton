@@ -553,9 +553,11 @@ export function SettingsHomeworkTab({
                   }))}
                 />
                 {!configured ? <div className="divide-y divide-line-subtle border-t border-line-subtle">
-                  <DeadlineModeField mode={draft.lateOn ? 'late' : draft.practice ? 'practice' : 'off'}
+                  <DeadlineModeField
+                    mode={draft.lateOn ? 'late' : draft.practice ? 'practice' : 'off'}
                     allowLate={!personalLocksLate}
-                    onChange={(mode) => commit((current) => ({ ...withLate(current, mode === 'late'), practice: mode === 'practice' }))} />
+                    onChange={(mode) => commit((current) => ({ ...withLate(current, mode === 'late'), practice: mode === 'practice' }))}
+                  />
                   <div className="py-3">
                     <FormField label="迟交截止" htmlFor={lateDateId} inline>
                       <div className="flex min-w-0 flex-wrap items-center gap-2">

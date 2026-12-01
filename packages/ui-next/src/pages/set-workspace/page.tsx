@@ -443,8 +443,9 @@ export function SetWorkspacePage(): ReactElement {
   const ws = parseSetWorkspace(field(data, 'workspace'));
   const problems = parseWorkspaceProblems(field(data, 'workspaceProblems'));
   const langRange = parseLangRange(field(data, 'langRange'));
-  const query = readSection(ws.practice && !new URLSearchParams(window.location.search).has('section')
-    ? '?section=problems' : window.location.search);
+  const searchParams = new URLSearchParams(window.location.search);
+  if (ws.practice && !searchParams.has('section')) searchParams.set('section', 'problems');
+  const query = readSection(ws.practice ? `?${searchParams.toString()}` : window.location.search);
   const collapsed = useColumnCollapsed(ws.tid);
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drafts, setDrafts] = useState<Map<number, WsDraft>>(() => new Map());
@@ -709,7 +710,7 @@ export function SetWorkspacePage(): ReactElement {
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {draftError ? <Alert tone="danger">{draftError}</Alert> : null}
-        {ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
+        {!ws.practice && ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
           {endSaveState === 'saving' ? '正在保存截止前答案…' : endSaveState === 'saved' ? '截止前答案已保存，之后的修改请手动保存。' : endSaveState === 'failed' ? <Alert tone="danger" action={<Button size="sm" variant="secondary" disabled={!endSaveDue(ws, now)} onClick={() => { void saveBeforeEnd(); }}>重试</Button>}>{endSaveError}</Alert> : '已启用结束前保存：保持页面打开，截止前 30 秒保存届时未提交的答案。'}
         </div> : null}
         {columnProps && narrow ? (

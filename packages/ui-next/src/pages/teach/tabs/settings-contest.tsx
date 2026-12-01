@@ -366,7 +366,7 @@ function SettingsContestForm({
   const rootRef = useRef<HTMLDivElement>(null);
   const fieldId = useId();
   const locale = useBootstrap().locale;
-  const { save } = useLegacySnapshot();
+  const { save, reload } = useLegacySnapshot();
   const { setTabDirty } = useWorkbenchDirty();
   const fullScore = paperFullScore(paperFromPayload(payload.paper, payload.container));
   const dirtyCount = countChangedKeys(comparableSettings(base), comparableSettings(draft), DRAFT_KEYS);
@@ -474,7 +474,7 @@ function SettingsContestForm({
         </Panel>
       ) : null}
       {configured ? <SetAdvancedSettings type={payload.container.type} id={payload.container.id} onDirtyChange={setAdvancedDirty} />
-        : kind === 'exam' ? <LegacyExamDeadline id={payload.container.id} /> : null}
+        : kind === 'exam' ? <LegacyExamDeadline id={payload.container.id} onDirtyChange={setAdvancedDirty} onSaved={() => { void reload(); }} /> : null}
       <Panel title="基本信息">
         <div className="flex flex-col gap-5">
           <FormField inline label="标题" htmlFor={`${fieldId}-title`}>

@@ -238,11 +238,18 @@ function assertFrozenExamPaperPids(tdoc: any, tsdoc: any) {
     }
 }
 
+function formalPaperDoc(tdoc: any) {
+    if (!tdoc?.legacyDeadline) return tdoc;
+    return { ...tdoc, endAt: formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) };
+}
+
 function assertExamPaperCanStart(tdoc: any, tsdoc: any) {
     const now = new Date();
-    if (isExamPaperStarted(tsdoc) || canStartExamPaper(tdoc, now)) return;
-    const endAt = tdoc.endAt instanceof Date ? tdoc.endAt.getTime() : Number.NaN;
-    if (typeof tdoc.duration === 'number' && tdoc.duration > 0 && Number.isFinite(endAt) && now.getTime() <= endAt) {
+    const formal = formalPaperDoc(tdoc);
+    const closedAtFormal = Boolean(formal.legacyDeadline && !isExamPaperStarted(tsdoc) && formal.endAt instanceof Date && now >= formal.endAt);
+    if (!closedAtFormal && (isExamPaperStarted(tsdoc) || canStartExamPaper(formal, now))) return;
+    const endAt = formal.endAt instanceof Date ? formal.endAt.getTime() : Number.NaN;
+    if (!closedAtFormal && typeof formal.duration === 'number' && formal.duration > 0 && Number.isFinite(endAt) && now.getTime() <= endAt) {
         throw new ValidationError('contest', null, localizedErrorText`剩余时间不足，不能开始考试`);
     }
     throw new ValidationError('contest', null, localizedErrorText`Contest not in active window`);
@@ -354,31 +361,35 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
 
 function assertExamPaperCanRetake(tdoc: any, tsdoc: any) {
     const now = new Date();
-    if (canRetakeExamPaper(tdoc, tsdoc, now)) return;
+    const formal = formalPaperDoc(tdoc);
+    const closedAtFormal = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
+    if (!closedAtFormal && canRetakeExamPaper(formal, tsdoc, now)) return;
     if (!isExamPaperFinalized(tsdoc)) {
         throw new ValidationError('contest', null, localizedErrorText`还不能再考`);
     }
     if (isExamAttemptJudgePending(tsdoc)) {
         throw new ValidationError('contest', null, localizedErrorText`评测尚未结束，不能再考`);
     }
-    if (isExamAttemptPassed(tdoc, tsdoc)) {
+    if (isExamAttemptPassed(formal, tsdoc)) {
         throw new ValidationError('contest', null, localizedErrorText`已经及格，不能再考`);
     }
-    if (readExamPassScore(tdoc) === null) {
+    if (readExamPassScore(formal) === null) {
         throw new ValidationError('contest', null, localizedErrorText`还不能再考`);
     }
-    if (examAttemptsUsed(tsdoc) >= readExamAttemptLimit(tdoc)) {
+    if (examAttemptsUsed(tsdoc) >= readExamAttemptLimit(formal)) {
         throw new ValidationError('contest', null, localizedErrorText`补考次数已用完`);
     }
-    assertExamPaperCanStart({ ...tdoc }, { startAt: undefined, examPaperPids: undefined, paperFinalizedAt: undefined });
+    assertExamPaperCanStart({ ...formal }, { startAt: undefined, examPaperPids: undefined, paperFinalizedAt: undefined });
     throw new ValidationError('contest', null, localizedErrorText`还不能再考`);
 }
 
 async function writeExamPaperRetakeStart(domainId: string, tid: ObjectId, uid: number, tdoc: any, tsdoc: any): Promise<any> {
     assertExamPaperCanRetake(tdoc, tsdoc);
     const live = await contest.get(domainId, tid);
+    if (!live) throw new NotFoundError(localizedErrorText`Contest`);
+    const formalLive = formalPaperDoc(live);
     const latest = await contest.getStatus(domainId, tid, uid);
-    assertExamPaperCanRetake(live, latest);
+    assertExamPaperCanRetake(formalLive, latest);
     let examPaperPids: number[] | undefined;
     if (isExamPaperDrawEnabled(live)) {
         const quotas = readExamPaperQuotas(live.examPaperQuotas);
@@ -697,8 +708,10 @@ class PaperBaseHandler extends Handler {
     }
 
     isInWindow(): boolean {
-        const endAt = this.tdoc.legacyDeadline ? formalSetEnd(this.tdoc.legacyDeadline.late, this.tdoc.endAt) : this.tdoc.endAt;
-        return isExamPaperInWindow({ ...this.tdoc, endAt }, this.tsdoc, new Date());
+        const formal = formalPaperDoc(this.tdoc);
+        const now = new Date();
+        if (formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt) return false;
+        return isExamPaperInWindow(formal, this.tsdoc, now);
     }
 }
 
@@ -1114,9 +1127,12 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const draftFacts = paperDraftFacts(await PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id));
         const messages = workspaceMessages(clarificationDocs, this.user._id, this.tdoc.rule, workspaceProblemRows);
         const studentRow = await resolveExamModeStudent(this, domainId);
+        const formal = formalPaperDoc(this.tdoc);
+        const legacyFormalClosed = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
+        const canRetakeLegacy = !this.examPaperAdminPreview && !legacyFormalClosed && canRetakeExamPaper(formal, this.tsdoc, now);
         const workspace = buildSetWorkspace({
             kind: 'paper',
-            tdoc: this.tdoc,
+            tdoc: formal,
             tsdoc: this.tsdoc ?? null,
             now,
             mode,
@@ -1130,7 +1146,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 passScore: readExamPassScore(this.tdoc),
                 attemptLimit: readExamAttemptLimit(this.tdoc),
                 attemptsUsed: examAttemptsUsed(this.tsdoc),
-                canRetake: !this.examPaperAdminPreview && canRetakeExamPaper(this.tdoc, this.tsdoc, now),
+                canRetake: canRetakeLegacy,
                 submitByKind,
                 lockedKinds: draftFacts.lockedKinds,
             },
@@ -1171,7 +1187,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
 
         this.response.template = 'exam_paper.html';
         this.response.body = {
-            tdoc: projectStudentExamPaperTdoc(this.tdoc, this.tsdoc, this.examPaperAllowPool),
+            tdoc: projectStudentExamPaperTdoc(formal, this.tsdoc, this.examPaperAllowPool),
             pdict: studentPdict,
             workspaceProblems: studentPdict,
             langRange: workspaceCodeLangRange(),
@@ -1181,16 +1197,16 @@ class PaperLayoutHandler extends PaperBaseHandler {
             inWindow: this.isInWindow(),
             paperStarted,
             paperFinalized,
-            canStartPaper: !this.examPaperAdminPreview && (
-                (!paperStarted && !paperFinalized && canStartExamPaper(this.tdoc, new Date()))
-                || canRetakeExamPaper(this.tdoc, this.tsdoc, new Date())
+            canStartPaper: !this.examPaperAdminPreview && !legacyFormalClosed && (
+                (!paperStarted && !paperFinalized && canStartExamPaper(formal, now))
+                || canRetakeExamPaper(formal, this.tsdoc, now)
             ),
             canViewPaper,
             contestBeginAt: this.tdoc.beginAt,
-            contestEndAt: this.tdoc.endAt,
+            contestEndAt: formal.endAt,
             durationHours: typeof this.tdoc.duration === 'number' && this.tdoc.duration > 0 ? this.tdoc.duration : null,
             paperOutline: examPaperOutline(this.tdoc),
-            canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(this.tdoc, this.tsdoc, new Date()),
+            canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(formal, this.tsdoc, now),
             examShowVerdict: this.examPaperAdminPreview || examShowsVerdict(this.tdoc),
             examPassScore: readExamPassScore(this.tdoc),
             examAttemptLimit: readExamAttemptLimit(this.tdoc),
@@ -1198,7 +1214,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             examScore: examAttemptScore(this.tsdoc),
             examJudging: paperFinalized && isExamAttemptJudgePending(this.tsdoc),
             examPassed: isExamAttemptPassed(this.tdoc, this.tsdoc),
-            canRetake: !this.examPaperAdminPreview && canRetakeExamPaper(this.tdoc, this.tsdoc, new Date()),
+            canRetake: canRetakeLegacy,
             examMinProblemsToPass: (() => {
                 const pass = readExamPassScore(this.tdoc);
                 if (pass === null || !canViewPaper) return null;
@@ -1543,19 +1559,27 @@ class PaperStartHandler extends PaperBaseHandler {
         if (!this.tsdoc?.attend) {
             throw new ContestNotAttendedError(this.tid);
         }
-        let tsdoc = this.tsdoc;
-        if (isExamPaperFinalized(tsdoc)) {
-            tsdoc = await writeExamPaperRetakeStart(domainId, this.tid, this.user._id, this.tdoc, tsdoc);
-        } else if (!isExamPaperStarted(tsdoc)) {
-            assertExamPaperCanStart(this.tdoc, tsdoc);
-            tsdoc = await writeExamPaperStart(domainId, this.tid, this.user._id, this.tdoc);
-        }
+        const { tsdoc, formal } = await withContestTeamBoundary(domainId, this.tid, async () => {
+            const current = await contest.get(domainId, this.tid);
+            if (!current) throw new NotFoundError(localizedErrorText`Contest`);
+            let latest = await contest.getStatus(domainId, this.tid, this.user._id);
+            if (!latest?.attend) throw new ContestNotAttendedError(this.tid);
+            const formalDoc = formalPaperDoc(current);
+            if (isExamPaperFinalized(latest)) {
+                latest = await writeExamPaperRetakeStart(domainId, this.tid, this.user._id, formalDoc, latest);
+            } else if (!isExamPaperStarted(latest)) {
+                assertExamPaperCanStart(formalDoc, latest);
+                latest = await writeExamPaperStart(domainId, this.tid, this.user._id, formalDoc);
+            }
+            return { tsdoc: latest, formal: formalDoc };
+        });
+        this.tdoc = formal;
         this.tsdoc = tsdoc;
         await OplogModel.log(this, 'paper.start', { tid: this.tid, startAt: tsdoc.startAt });
         this.response.body = {
             started: true,
             startAt: tsdoc.startAt,
-            endAt: examPaperPersonalEnd(this.tdoc, tsdoc),
+            endAt: examPaperPersonalEnd(formal, tsdoc),
         };
     }
 }
@@ -1695,12 +1719,19 @@ class PaperFinalizeHandler extends PaperBaseHandler {
         if (this.examPaperAdminPreview) {
             throw new ValidationError('contest', null, localizedErrorText`预览考试不能交卷`);
         }
-        assertExamPaperStartedForWrite(this);
-        if (isExamPaperWindowClosed(this.tdoc, this.tsdoc, new Date())) {
-            throw new ValidationError('contest', null, localizedErrorText`Contest finalize window has closed`);
-        }
-
-        const rids = await finalizePaperForUser(domainId, this.tid, this.user._id, { tdoc: this.tdoc });
+        const rids = await withContestTeamBoundary(domainId, this.tid, async () => {
+            const current = await contest.get(domainId, this.tid);
+            if (!current) throw new NotFoundError(localizedErrorText`Contest`);
+            const latest = await contest.getStatus(domainId, this.tid, this.user._id);
+            this.tdoc = current;
+            this.tsdoc = latest;
+            assertExamPaperStartedForWrite(this);
+            const formal = formalPaperDoc(current);
+            if (isExamPaperWindowClosed(formal, latest, new Date())) {
+                throw new ValidationError('contest', null, localizedErrorText`Contest finalize window has closed`);
+            }
+            return finalizePaperForUser(domainId, this.tid, this.user._id, { tdoc: formal });
+        });
         const closedVigilSession = await this.closeVigilClientSession(domainId);
         await OplogModel.log(this, 'paper.finalize', { tid: this.tid, count: rids.length });
         this.response.body = { rids, count: rids.length, closedVigilSession };

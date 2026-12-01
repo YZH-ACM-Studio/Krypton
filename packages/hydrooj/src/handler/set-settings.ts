@@ -6,6 +6,7 @@ import { localizeError, LocalizedErrorText, NotFoundError, ValidationError } fro
 import { deadlineAfterSwitch, legacyDeadlineSettings, planLegacyDeadline, parseSetBasicInfo, planSetSettingsUpdate, postedSetContestOptions, setBasicInfo, setContestOptions } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { getParticipationMode } from '../model/contest-participation';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { assertTeachManage } from '../lib/teach-access';
 import { assertGroupsAttachable, listAttachableGroups, describeGroupRefs } from '../lib/user-group-attach';
@@ -152,6 +153,9 @@ class SetSettingsHandler extends Handler {
             const token = pending ?? (regrade ? randomUUID() : undefined);
             if (changes.legacyDeadline.revision !== before.revision) {
                 await contest.edit(loaded.domainId, loaded.id, { ...changes, ...(token ? { statusRecalcToken: token } : {}) });
+                if (loaded.tdoc.autoHide && changes.endAt instanceof Date && changes.endAt.getTime() !== loaded.tdoc.endAt?.getTime()) {
+                    await scheduleContestUnhide(loaded.domainId, loaded.id, changes.endAt, loaded.tdoc.autoHideProblemPids ?? loaded.tdoc.pids);
+                }
             }
             logger.info('legacy deadline updated domain=%s tid=%s mode=%s revision=%d', loaded.domainId, loaded.id,
                 deadlineMode(changes.legacyDeadline.late), changes.legacyDeadline.revision);
@@ -206,7 +210,8 @@ class SetSettingsHandler extends Handler {
         let clearPoints = false;
         let result;
         try {
-            result = planSetSettingsUpdate(storedConfig(loaded.tdoc), settings, roundCount, expectedRevision, loaded.tdoc, now);
+            result = planSetSettingsUpdate(storedConfig(loaded.tdoc), settings, roundCount, expectedRevision,
+                { beginAt: candidate.beginAt, endAt: candidate.endAt, participationMode: getParticipationMode(loaded.tdoc) }, now);
             if (candidate.entryMode !== 'client_required' && candidate.endAt && result.setConfig.purpose !== 'contest' && before.late.enabled && !result.setConfig.settings.late.enabled
                 && candidate.endAt.getTime() === loaded.tdoc.endAt.getTime()) {
                 candidate.endAt = deadlineAfterSwitch(before.late, result.setConfig.settings.late, candidate.endAt, now);
@@ -252,7 +257,7 @@ class SetSettingsHandler extends Handler {
             ...(needsRecalc ? { statusRecalcToken: randomUUID() } : {}),
         };
         await contest.edit(loaded.domainId, loaded.id, patch, clearPoints ? { unset: { setPoints: true, setTargetScore: true } } : {});
-        if (basic && candidate.autoHide && candidate.endAt instanceof Date) {
+        if ((basic || candidate.endAt?.getTime() !== loaded.tdoc.endAt?.getTime()) && candidate.autoHide && candidate.endAt instanceof Date) {
             try {
                 await scheduleContestUnhide(loaded.domainId, loaded.id, candidate.endAt, candidate.autoHideProblemPids ?? candidate.pids);
             } catch (error) {

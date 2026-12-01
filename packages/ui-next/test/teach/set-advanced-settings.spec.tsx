@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { confirmDialog } from '@/components/ui/dialog';
-import { SetAdvancedSettings } from '../../src/pages/teach/tabs/set-advanced-settings';
+import { LegacyExamDeadline, SetAdvancedSettings } from '../../src/pages/teach/tabs/set-advanced-settings';
 import { settingsRequest, draftOf, parseResponse } from '../../src/pages/teach/tabs/set-settings-model';
 
 const transport = vi.hoisted(() => ({ getJson: vi.fn(), postJson: vi.fn() }));
@@ -101,15 +101,54 @@ describe('problem set settings autosave', () => {
       vi.useRealTimers();
     }
   });
-  it('saves practice explicitly and sends a mutually exclusive late setting on the next edit', async () => {
+  it('requires explicit commit for deadline mode changes and validates onTimeAt strictly without placeholder beginAt', async () => {
     const user = await open('作答与时间');
     expect(screen.getByRole('switch', { name: '开启截止后作答' })).not.toBeChecked();
     await user.click(screen.getByRole('switch', { name: '开启截止后作答' }));
-    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+
+    const practiceRadio = screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' });
+    const lateRadio = screen.getByRole('radio', { name: '迟交（计入正式成绩）' });
+    expect(practiceRadio).toBeChecked();
+    expect(practiceRadio.getAttribute('name')).toBeTruthy();
+    expect(lateRadio.getAttribute('name')).toBe(practiceRadio.getAttribute('name'));
+
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '放弃未保存更改' }));
+    expect(screen.getByRole('switch', { name: '开启截止后作答' })).not.toBeChecked();
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('switch', { name: '开启截止后作答' }));
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
     await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
     expect(transport.postJson.mock.calls[0][1].settings.late).toEqual({ enabled: false, practice: true });
+
     await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
+    const cutoffInput = screen.getByLabelText('按时提交截止');
+    expect(cutoffInput).toHaveValue('');
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    expect(await screen.findByText('请填写有效的按时提交截止时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(cutoffInput, { target: { value: '2099-11-01T00:00' } });
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    expect(await screen.findByText('按时提交截止须晚于开放时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(cutoffInput, { target: { value: '2099-11-23T00:00' } });
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    expect(await screen.findByText('按时提交截止须早于统一结束时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(cutoffInput, { target: { value: '2099-11-10T12:00' } });
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
     await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
     expect(transport.postJson.mock.calls[1][1].settings.late).toMatchObject({ enabled: true, rules: { 0: 0.8 } });
     expect(transport.postJson.mock.calls[1][1].settings.late).not.toHaveProperty('practice');
   });
@@ -229,5 +268,52 @@ describe('problem set settings autosave', () => {
     fireEvent.change(screen.getByLabelText('封榜开始'), { target: { value: '' } });
     await saved();
     expect(transport.postJson.mock.calls[0][1].lockAt).toBeNull();
+  });
+});
+
+describe('legacy exam deadline panel', () => {
+  it('tracks dirty state, rejects invalid onTimeAt cutoffs, and invokes onSaved after commit', async () => {
+    const legacyPayload = {
+      late: { enabled: false },
+      revision: 2,
+      beginAt: '2099-11-01T00:00:00.000Z',
+      endAt: '2099-11-21T23:59:00.000Z',
+    };
+    transport.getJson.mockResolvedValueOnce(legacyPayload);
+    transport.postJson.mockResolvedValueOnce({
+      late: { enabled: false, practice: true },
+      revision: 3,
+      beginAt: legacyPayload.beginAt,
+      endAt: legacyPayload.endAt,
+    });
+    const onDirtyChange = vi.fn<(dirty: boolean) => void>();
+    const onSaved = vi.fn<() => void>();
+
+    render(<LegacyExamDeadline id="exam-9" onDirtyChange={onDirtyChange} onSaved={onSaved} />);
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    expect(screen.getByRole('button', { name: '保存截止后设置' })).toBeDisabled();
+
+    await user.click(toggle);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByRole('button', { name: '保存截止后设置' })).toBeEnabled();
+
+    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
+    const cutoffInput = screen.getByLabelText('按时提交截止');
+    expect(cutoffInput).toHaveValue('');
+    fireEvent.change(cutoffInput, { target: { value: '2099-11-01T00:00' } });
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    expect(await screen.findByText('按时提交截止须晚于开放时间。')).toBeVisible();
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' }));
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(transport.postJson).toHaveBeenCalledWith(
+      '/teach/exam/exam-9/set-settings',
+      { expectedRevision: 2, late: { enabled: false, practice: true } },
+      '保存失败',
+    );
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 });

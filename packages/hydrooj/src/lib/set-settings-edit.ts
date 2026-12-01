@@ -26,12 +26,12 @@ function practiceSubmitOption(late: SetDeadlineTerms) {
     return deadlineMode(late) === 'practice' ? { allowPostContestSubmit: true } : {};
 }
 
-export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'beginAt' | 'endAt' | 'entryMode'>, posted: unknown, expectedRevision: number, now: Date, requestedEnd = doc.endAt) {
+export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'beginAt' | 'endAt' | 'entryMode'>, posted: unknown, expectedRevision: number, now: Date, requestedEnd = doc.endAt, keepRequestedEnd = requestedEnd.getTime() !== doc.endAt.getTime()) {
     const current = legacyDeadlineSettings(doc);
     if (current.revision !== expectedRevision) throw new TypeError('set_config_revision_conflict');
     const next = readDeadlineTerms(posted);
     if (next.enabled && (next.onTimeAt < doc.beginAt || next.onTimeAt >= requestedEnd)) throw new TypeError('set_config_late_outside_window');
-    const endAt = current.late.enabled && !next.enabled
+    const endAt = !keepRequestedEnd && current.late.enabled && !next.enabled
         ? doc.entryMode === 'client_required' ? doc.endAt : deadlineAfterSwitch(current.late, next, doc.endAt, now) : requestedEnd;
     const late = changeDeadlinePolicy(current.late, next, current.revision, doc, now);
     return { ...practiceSubmitOption(next), legacyDeadline: { revision: current.revision + 1, late }, endAt,
@@ -39,11 +39,12 @@ export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | '
 }
 
 export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, roundCount: number, expectedRevision?: number,
-    schedule: { beginAt?: Date; endAt?: Date } = {}, now = new Date()) {
+    schedule: { beginAt?: Date; endAt?: Date; participationMode?: string } = {}, now = new Date()) {
     const currentConfig = parseSetConfig(current);
     if (expectedRevision !== undefined && expectedRevision !== currentConfig.revision) throw new TypeError('set_config_revision_conflict');
     const parsed = parseSetSettings(nextSettings);
-    if (currentConfig.purpose !== 'homework' && currentConfig.purpose !== 'exam' && deadlineMode(parsed.late) === 'practice') {
+    if (((currentConfig.purpose !== 'homework' && currentConfig.purpose !== 'exam') || schedule.participationMode === 'team')
+        && deadlineMode(parsed.late) === 'practice') {
         throw new TypeError('set_config_late_invalid');
     }
     const next = currentDeadlineTerms(parsed.late);

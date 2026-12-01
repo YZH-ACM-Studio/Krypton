@@ -4,35 +4,64 @@ import { ObjectId } from 'mongodb';
 
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 const tid = new ObjectId();
-const Module = require('module'), original = Module._load;
+const Module = require('module'); const original = Module._load;
 const reads: string[] = [];
-const fake = { domain: { _id: 'class' }, user: { _id: 7, uname: 'student' }, response: { body: null, template: '', redirect: '', addHeader() {} }, url: (name) => '/' + name };
-const fixture = { domainId: 'class', docId: 1, title: '试题', problemKind: 'programming', content: '题面',
+const fake: any = { domain: { _id: 'class' }, user: { _id: 7, uname: 'student' }, response: { body: null, template: '', redirect: '', addHeader() {} }, url: (name) => `/${name}` };
+const fixture: any = { domainId: 'class', docId: 1, title: '试题', problemKind: 'programming', content: '题面',
     config: { type: 'default', maxScore: 100 }, additional_file: [{ name: 'example.png' }] };
-let current: typeof fixture | Omit<typeof fixture, 'problemKind'> = fixture;
+let current: any = fixture;
+let paperPids: number[] = [1];
+let problemsByPid: Record<number, any> = {};
+let contestDoc: any = {
+    domainId: 'class', docId: tid, title: '作业', rule: 'homework', content: '', beginAt: new Date(0), endAt: new Date(1000), pids: [1], score: { 1: 20 },
+};
+let recordRow: any = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date(), time: 15, memory: 2048 };
+const settingLangs: Record<string, any> = { cc: { display: 'C++' } };
 Module._load = function (name, parent, ...args) {
     if (parent?.filename.endsWith('/handler/set-practice.ts')) {
         if (name === '../service/server') return { Handler: class {}, route: () => () => {}, query: () => () => {}, Types: {} };
-        if (name === '../model/contest') return { get: async (domain) => { assert.equal(domain, 'class'); return {
-            domainId: domain, docId: tid, title: '作业', rule: 'homework', content: '', beginAt: new Date(0), endAt: new Date(1000), pids: [1], score: { 1: 20 },
-        }; } };
-        if (name === '../lib/set-practice') return { requirePracticePaper: async (_h, _doc, pid) => {
-            reads.push('gate'); if (pid !== undefined && pid !== 1) throw new Error('outside'); return { key: 'fixed', pids: [1] };
+        if (name === '../model/contest') {
+            return {
+                get: async (domain) => {
+                    assert.equal(domain, 'class');
+                    return contestDoc;
+                },
+            };
+        }
+        if (name === '../lib/set-practice') {
+ return { requirePracticePaper: async (_h, _doc, pid) => {
+            reads.push('gate');
+            if (pid !== undefined && !paperPids.includes(pid)) throw new Error('outside');
+            return { key: 'fixed', pids: paperPids };
         } };
-        if (name === '../model/record') return { coll: { aggregate: (pipeline) => {
-            assert.deepEqual(pipeline[0].$match, { domainId: 'class', uid: 7, pid: { $in: [1] }, 'setPractice.tid': tid, 'setPractice.paperKey': 'fixed' });
+}
+        if (name === '../model/record') {
+ return { coll: { aggregate: (pipeline) => {
+            assert.deepEqual(pipeline[0].$match, { domainId: 'class', uid: 7, pid: { $in: paperPids }, 'setPractice.tid': tid, 'setPractice.paperKey': 'fixed' });
             return { toArray: async () => [{ _id: 1, submits: 1, lastStatus: 1, lastScore: 100 }] };
         }, find: (filter) => {
             assert.deepEqual(filter, { domainId: 'class', uid: 7, pid: 1, 'setPractice.tid': tid, 'setPractice.paperKey': 'fixed' });
             const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor,
-                toArray: async () => [{ _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date() }] };
+                toArray: async () => [recordRow] };
             return cursor;
         } } };
-        if (name === '../model/setting') return { langs: { cc: { display: 'C++' } } };
+}
+        if (name === '../model/setting') return { langs: settingLangs };
         if (name === '../model/system') return { get: () => 20 };
         if (name === '../lib/set-practice-submission') return {};
-        if (name === '../model/problem') return { PROJECTION_CONTEST_DETAIL: [], getList: async () => { reads.push('list'); return { 1: fixture }; },
-            get: async () => { reads.push('read'); return current; } };
+        if (name === '../model/problem') {
+            return {
+                PROJECTION_CONTEST_DETAIL: [],
+                getList: async (_domain: string, pids?: number[]) => {
+                    reads.push('list');
+                    return Object.fromEntries((pids ?? [1]).map((pid) => [pid, problemsByPid[pid] ?? fixture]));
+                },
+                get: async (_domain: string, pid: number) => {
+                    reads.push('read');
+                    return problemsByPid[pid] ?? current;
+                },
+            };
+        }
         if (name === '../lib/problem-attachment') return { sendProblemAttachment: async (_h, path) => reads.push(path) };
         if (name === './paper') return { projectAndAbsolutizeStudentPdict: (_h, rows) => rows };
     }
@@ -40,7 +69,19 @@ Module._load = function (name, parent, ...args) {
 };
 const { SetPracticeFileHandler, SetPracticeHandler, SetPracticeRecordsHandler } = require('../src/handler/set-practice');
 Module._load = original;
-beforeEach(() => { reads.length = 0; current = fixture; });
+beforeEach(() => {
+    reads.length = 0;
+    current = fixture;
+    paperPids = [1];
+    problemsByPid = {};
+    contestDoc = {
+        domainId: 'class', docId: tid, title: '作业', rule: 'homework', content: '', beginAt: new Date(0), endAt: new Date(1000), pids: [1], score: { 1: 20 },
+    };
+    recordRow = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date(), time: 15, memory: 2048 };
+    for (const key of Object.keys(settingLangs)) delete settingLangs[key];
+    settingLangs.cc = { display: 'C++' };
+    fake.domain = { _id: 'class' };
+});
 it('limits the index to the scoring paper and rechecks membership for the statement and every attachment', async () => {
     await SetPracticeHandler.prototype.get.call(fake, {}, tid);
     assert.deepEqual(reads, ['gate', 'read', 'list']);
@@ -78,4 +119,96 @@ it('displays legacy objective questions in the read-only question group', async 
     const { workspace } = fake.response.body as any;
     assert.deepEqual(workspace.practice.submitPids, []);
     assert.equal(workspace.groups[0].kind, 'single');
+});
+it('filters practice workspace langs by tdoc, domain, validAs, hidden, and remote_judge restrictions', async () => {
+    Object.assign(settingLangs, {
+        'cc.cc17': { display: 'C++17' },
+        py: { display: 'Python' },
+        vj: { display: 'VJ', remote: true },
+        secret: { display: 'Secret', hidden: true },
+        alias: { display: 'Alias', validAs: { cc: true } },
+    });
+    contestDoc.langs = ['cc'];
+    fake.domain = { _id: 'class', langs: 'cc, alias' };
+    await SetPracticeHandler.prototype.get.call(fake, {}, tid);
+    const { langRange } = fake.response.body as any;
+    assert.deepEqual(Object.keys(langRange).sort(), ['alias', 'cc', 'cc.cc17']);
+
+    current = { ...fixture, config: { type: 'remote_judge', subType: 'vj', langs: ['vj'] } };
+    delete contestDoc.langs;
+    fake.domain = { _id: 'class' };
+    await SetPracticeHandler.prototype.get.call(fake, {}, tid);
+    const remoteBody = fake.response.body as any;
+    assert.deepEqual(remoteBody.workspaceProblems[1].config.langs, ['vj']);
+    assert.equal(remoteBody.langRange.vj, 'VJ');
+});
+it('gates time and memory in SetPracticeRecordsHandler by feedback visibility and always forwards judgeAt', async () => {
+    const { createDraftConfig } = require('@hydrooj/common');
+    const draft = createDraftConfig('homework');
+    draft.publication = 'published';
+    draft.settings.feedback.code = { when: 'after_deadline', reveal: 'verdict', afterDeadline: 'same' };
+    contestDoc.setConfig = draft;
+    await SetPracticeRecordsHandler.prototype.get.call(fake, {}, tid, 'fixed', 1);
+    const hiddenRow = (fake.response.body as any).rdocs[0];
+    assert.ok(hiddenRow.judgeAt);
+    assert.equal('time' in hiddenRow, false);
+    assert.equal('memory' in hiddenRow, false);
+
+    draft.settings.feedback.code.reveal = 'full';
+    await SetPracticeRecordsHandler.prototype.get.call(fake, {}, tid, 'fixed', 1);
+    const visibleRow = (fake.response.body as any).rdocs[0];
+    assert.equal(visibleRow.time, 15);
+    assert.equal(visibleRow.memory, 2048);
+});
+it('isolates sibling programming langs, preserves empty intersections, and resolves compiled structured langs', async () => {
+    Object.assign(settingLangs, {
+        py: { display: 'Python' },
+        vj: { display: 'VJ', remote: true },
+        secret: { display: 'Secret', hidden: true },
+    });
+    paperPids = [1, 2, 3, 4, 5];
+    problemsByPid = {
+        1: { ...fixture, docId: 1, config: { type: 'default', maxScore: 100 } },
+        2: { ...fixture, docId: 2, config: { type: 'remote_judge', subType: 'vj', maxScore: 100, langs: ['vj'] } },
+        3: { ...fixture, docId: 3, config: { type: 'default', maxScore: 100, langs: ['secret'] } },
+        4: {
+            ...fixture,
+            docId: 4,
+            problemKind: 'function',
+            config: {
+                type: 'function',
+                maxScore: 100,
+                langs: ['secret'],
+                template: { lang: 'secret', surface: [{ type: 'region', id: 'f1' }] },
+            },
+        },
+        5: {
+            ...fixture,
+            docId: 5,
+            problemKind: 'function',
+            config: {
+                type: 'function',
+                maxScore: 100,
+                langs: ['cc'],
+                template: { lang: 'py', surface: [{ type: 'region', id: 'f2' }] },
+            },
+        },
+    };
+    delete contestDoc.langs;
+    await SetPracticeHandler.prototype.get.call(fake, {}, tid);
+    const { langRange, workspaceProblems } = fake.response.body as any;
+    assert.equal(langRange.vj, 'VJ');
+    assert.equal(langRange.secret, 'Secret');
+    assert.deepEqual(workspaceProblems[1].config.langs, ['cc', 'py']);
+    assert.deepEqual(workspaceProblems[2].config.langs, ['vj']);
+    assert.deepEqual(workspaceProblems[3].config.langs, ['secret']);
+    assert.deepEqual(workspaceProblems[4].config.langs, ['secret']);
+    assert.deepEqual(workspaceProblems[5].config.langs, []);
+
+    paperPids = [1];
+    contestDoc.langs = ['py'];
+    problemsByPid = { 1: { ...fixture, docId: 1, config: { type: 'default', maxScore: 100, langs: ['cc'] } } };
+    await SetPracticeHandler.prototype.get.call(fake, {}, tid);
+    const disjointBody = fake.response.body as any;
+    assert.deepEqual(disjointBody.workspaceProblems[1].config.langs, []);
 });

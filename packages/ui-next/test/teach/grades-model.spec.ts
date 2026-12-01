@@ -1079,4 +1079,35 @@ describe('teach grades model', () => {
     expect(csvLines(api.gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'say "hi"' })]))).toEqual(['备注', '"say ""hi"""']);
     expect(csvBody(api.gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'a\nb' })])).startsWith('备注\n"a\nb"')).toBe(true);
   });
+
+  it('marks absent students as 非本卷 on drawn sets and fixed exams, while keeping 未补 on regular homework', async () => {
+    const header = [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+      { type: 'problem', value: '7-1', raw: 101, practiceColumn: 'code' }];
+    const present = [{ type: 'rank', value: '1' }, { type: 'user', value: 'student1', raw: 1, formalSubmitted: true },
+      { type: 'total_score', value: '100' }, { type: 'record', value: '100', practice: { formal: 100, best: null, pending: false } }];
+    const peoplePayload = people([
+      person({ uid: 1, uname: 's1', studentId: '001', realName: '同学甲' }),
+      person({ uid: 2, uname: 's2', studentId: '002', realName: '同学乙', attended: false }),
+    ]);
+
+    const drawnPaper = paperOf('homework', 'homework', [problem(101, 'programming', 100)], null, { programming: 1 });
+    const drawnTable = await gradesFor({
+      type: 'homework', rule: 'homework', paper: drawnPaper,
+      board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
+    });
+    expect(drawnTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('非本卷');
+
+    const examPaper = paperOf('exam', 'exam', [problem(101, 'programming', 100)]);
+    const examTable = await gradesFor({
+      type: 'exam', rule: 'exam', paper: examPaper,
+      board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
+    });
+    expect(examTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('非本卷');
+
+    const homeworkTable = await gradesFor({
+      type: 'homework', rule: 'homework', paper: paperOf('homework', 'homework', [problem(101, 'programming', 100)]),
+      board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
+    });
+    expect(homeworkTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('未补');
+  });
 });

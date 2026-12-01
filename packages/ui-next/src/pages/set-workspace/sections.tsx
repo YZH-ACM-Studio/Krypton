@@ -320,9 +320,11 @@ export function RecordsSection({ ws }: { ws: SetWorkspace }) {
       {ws.mode !== 'client' ? (
         <form method="get" action={ws.urls.overview} className="mb-4 flex flex-wrap items-end gap-3">
           <input type="hidden" name="section" value="records" />
-          <FormField label="用户" htmlFor="workspace-record-user">
-            <SearchInput id="workspace-record-user" name="uidOrName" defaultValue={query.get('uidOrName') ?? String(bs.user.id)} placeholder={loaded.value?.canSearchStudents ? '学号、姓名、用户名或 UID' : '用户名或 UID'} />
-          </FormField>
+          {!ws.practice ? (
+            <FormField label="用户" htmlFor="workspace-record-user">
+              <SearchInput id="workspace-record-user" name="uidOrName" defaultValue={query.get('uidOrName') ?? String(bs.user.id)} placeholder={loaded.value?.canSearchStudents ? '学号、姓名、用户名或 UID' : '用户名或 UID'} />
+            </FormField>
+          ) : null}
           <FormField label="题目">
             <SimpleSelect
               ariaLabel="题目"

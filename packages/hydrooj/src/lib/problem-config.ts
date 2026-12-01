@@ -52,6 +52,18 @@ export function parseProblemConfigObject(pdoc: { config?: unknown } | null | und
     return null;
 }
 
+/**
+ * Parse config for fail-closed practice gating: absent/blank config defaults
+ * to an empty object (`{}`), whereas corrupt YAML or non-object configs return `null`.
+ */
+export function parsePracticeConfigObject(pdoc: { config?: unknown } | null | undefined): Record<string, any> | null {
+    if (!pdoc) return null;
+    const parsed = parseProblemConfigObject(pdoc);
+    if (parsed && !Array.isArray(parsed)) return parsed;
+    if (pdoc.config == null || (typeof pdoc.config === 'string' && !pdoc.config.trim())) return {};
+    return null;
+}
+
 export function isProblemConfigFilename(name: string): boolean {
     return /^config\.ya?ml$/i.test(name);
 }

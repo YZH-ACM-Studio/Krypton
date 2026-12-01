@@ -9,6 +9,7 @@ import {
 import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError } from '../error';
 import type { Tdoc } from '../interface';
+import { getParticipationMode } from '../model/contest-participation';
 import { legacyDeadlineSettings } from './set-settings-edit';
 
 const logger = new Logger('set-publication');
@@ -46,6 +47,7 @@ export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
 }
 
 export function practicePurpose(tdoc: Tdoc) {
+    if (getParticipationMode(tdoc) === 'team') return null;
     const config = storedSetConfigOrNull(tdoc);
     const purpose = config?.purpose ?? tdoc.rule;
     if (purpose !== 'homework' && purpose !== 'exam') return null;

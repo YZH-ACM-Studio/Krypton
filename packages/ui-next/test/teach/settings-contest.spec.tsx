@@ -864,4 +864,75 @@ describe('contest and exam settings', () => {
     expect(screen.queryByRole('tab', { name: 'Ledo' })).toBeNull();
     expect(ruleTabNames()).toEqual(['OI', 'IOI', '严格 IOI']);
   });
+
+  it('tracks LegacyExamDeadline dirty state and refreshes endAt in SettingsContestForm after save', async () => {
+    const title = '期末考试';
+    const raw = examDocument(title);
+    const updatedEnd = new Date(END.getTime() + 60 * 60 * 1000);
+    let currentEndIso = END.toISOString();
+    let currentDuration = WINDOW_HOURS;
+    let deadlineState: Record<string, unknown> = {
+      late: { enabled: false },
+      revision: 1,
+      beginAt: BEGIN.toISOString(),
+      endAt: currentEndIso,
+    };
+
+    const { SettingsContestTab } = await loadSettingsContest();
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
+      const url = requestUrl(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = await readRequestBody(init?.body);
+      if (method === 'GET' && url.pathname.endsWith('/set-settings')) return jsonResponse(deadlineState);
+      if (method === 'POST' && url.pathname.endsWith('/set-settings')) {
+        currentEndIso = updatedEnd.toISOString();
+        currentDuration = WINDOW_HOURS + 1;
+        const parsedBody = JSON.parse(body) as { expectedRevision: number; late: Record<string, unknown> };
+        deadlineState = {
+          late: parsedBody.late,
+          revision: parsedBody.expectedRevision + 1,
+          beginAt: BEGIN.toISOString(),
+          endAt: currentEndIso,
+        };
+        return jsonResponse(deadlineState);
+      }
+      if (method === 'GET' && url.pathname === EDIT_PATH) {
+        const snapshotTdoc = { ...(raw.tdoc as Record<string, unknown>), endAt: currentEndIso };
+        return jsonResponse({ ...raw, duration: currentDuration, tdoc: snapshotTdoc });
+      }
+      if (method === 'GET' && url.pathname === `/teach/exam/${CONTEST_ID}/share`) return jsonResponse(shareState());
+      if (method === 'POST' && url.pathname === '/d/system/api/users') {
+        return jsonResponse(userIds(body).map((id) => ({ _id: id, uname: 'teacher', displayName: '协作者' })));
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payload = workbench('exam', 'exam', title, true);
+    render(
+      <BootstrapProvider bootstrap={pageBootstrap()}>
+        <WorkbenchDirtyProvider>
+          <LegacySnapshotProvider type="exam" id={CONTEST_ID}>
+            <DirtyProbe />
+            <SettingsContestTab payload={payload} onNavigateTab={() => undefined} />
+          </LegacySnapshotProvider>
+        </WorkbenchDirtyProvider>
+      </BootstrapProvider>,
+    );
+
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    expect(screen.getByTestId('settings-dirty').textContent).toBe('');
+
+    await user.click(toggle);
+    await waitFor(() => expect(screen.getByTestId('settings-dirty').textContent).toBe('settings'));
+
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    const nextEnd = localStamp(updatedEnd);
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-dirty').textContent).toBe('');
+      expect(inputByLabel('结束日期')).toHaveValue(nextEnd.date);
+      expect(inputByLabel('结束时间')).toHaveValue(nextEnd.time);
+    });
+  });
 });

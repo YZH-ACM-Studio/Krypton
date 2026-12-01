@@ -8,6 +8,7 @@ import { localizedErrorText, ProblemConfigError, ProblemNotFoundError, Validatio
 import { JudgeMeta, ProblemDataWriteConfirmation, RecordDoc } from '../interface';
 import { assertTrustedPracticeContextBinding, type TrustedPracticeContextReference } from './practice-integrity';
 import {
+    parsePracticeConfigObject,
     parseProblemConfigObject,
     parseStructuredRegionSubmission,
     validateCompiledStructuredConfig,
@@ -363,8 +364,9 @@ export default class RecordModel {
             uid,
         );
         const currentConfig = parseProblemConfigObject(currentProblem);
+        const practiceConfig = args.setPractice ? parsePracticeConfigObject(currentProblem) : currentConfig;
         const currentKind = effectiveProblemKind(currentProblem);
-        if (args.setPractice && (currentKind !== args.setPractice.kind || !canSubmitSetPractice(currentKind, currentConfig))) {
+        if (args.setPractice && (currentKind !== args.setPractice.kind || !canSubmitSetPractice(currentKind, practiceConfig))) {
             throw new ValidationError('setPractice');
         }
         if (
@@ -538,9 +540,11 @@ export default class RecordModel {
             if (options.judgeRun !== undefined || affectsScore) {
                 const current = await RecordModel.get(domainId, _id);
                 if (current?.setPractice) {
-                    if (options.judgeRun !== undefined) return RecordModel.coll.findOneAndUpdate(
-                        { domainId, _id, judgeAt: null, 'setPractice.run': options.judgeRun }, $update, { returnDocument: 'after' },
-                    );
+                    if (options.judgeRun !== undefined) {
+                        return RecordModel.coll.findOneAndUpdate(
+                            { domainId, _id, judgeAt: null, 'setPractice.run': options.judgeRun }, $update, { returnDocument: 'after' },
+                        );
+                    }
                     if (options.renewPracticeRun) $update.$set = { ...$update.$set, 'setPractice.run': new ObjectId().toHexString() };
                 }
                 if (affectsScore && current?.setRoundId) {

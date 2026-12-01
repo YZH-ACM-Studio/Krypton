@@ -375,6 +375,7 @@ function normalizeSubtasks(value: unknown): SubtaskView[] {
  */
 function langDisplay(langs: RecordLanguages | undefined, id: string | undefined): string {
   if (!id) return '—';
+  if (id === '_') return '文本比对';
   const entry = (langs || {})[id];
   return entry?.display || entry?.name || id;
 }
@@ -1579,7 +1580,14 @@ export function RecordDetailPage() {
                             return (
                               <TableRow key={`${subtaskId ?? 'case'}-${caseId}-${absoluteIndex}`}>
                                 <TableCell className="font-mono text-xs tabular text-fg-subtle">
-                                  {subtaskId != null ? `${subtaskId}-${caseId}` : caseId}
+                                  {(pdoc.problemKind === 'program_fill'
+                                    && typeof pdoc.config === 'object'
+                                    && pdoc.config !== null
+                                    && !Array.isArray(pdoc.config)
+                                    && (pdoc.config as { mode?: unknown }).mode === 'text')
+                                    || rdoc.lang === '_'
+                                    ? `第 ${subtaskId ?? caseId} 空`
+                                    : subtaskId != null ? `${subtaskId}-${caseId}` : caseId}
                                 </TableCell>
                                 <TableCell>
                                   <Verdict status={verdictStatus(c.status)} texts={detailVerdictTexts} compact />

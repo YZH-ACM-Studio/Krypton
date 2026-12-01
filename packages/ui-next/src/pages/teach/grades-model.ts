@@ -875,7 +875,8 @@ function buildContest(input: {
         row.cells.formalScore = total && Number.isFinite(Number(total)) ? total : '';
         for (const col of practiceColumns) {
           const p = draft.board?.cells.get(col.docId)?.practice;
-          row.cells[`practiceState:${col.docId}`] = p?.onPaper === false ? '非本卷' : col.practiceColumn === 'readonly' ? '只读' : p?.pending ? '待评测' : p?.best != null ? '已补' : '未补';
+          const ineligible = p?.onPaper === false || (draft.board === null && (input.paper.draw || input.type === 'exam'));
+          row.cells[`practiceState:${col.docId}`] = ineligible ? '非本卷' : col.practiceColumn === 'readonly' ? '只读' : p?.pending ? '待评测' : p?.best != null ? '已补' : '未补';
           row.cells[`practiceScore:${col.docId}`] = p?.best != null ? String(p.best) : '';
         }
       }

@@ -193,6 +193,7 @@ function workspace(overrides: WorkspaceOverrides = {}): SetWorkspace {
   return {
     kind,
     practice: overrides.practice,
+    rules: overrides.rules,
     codePolicy: overrides.codePolicy ?? (overrides.officialRound === undefined ? undefined : 'highest'),
     officialRound: overrides.officialRound,
     flavor: overrides.flavor ?? (kind === 'contest' ? 'acm' : kind),
@@ -1301,5 +1302,231 @@ describe('program problem page', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('allows paste when rules.prohibitCodePaste is set under practice mode', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001, { label: '7-1', title: '括号匹配' });
+    const ws = workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      rules: { showDifficulty: false, discussion: true, prohibitCodePaste: true, autoSaveBeforeEnd: false },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submit: `/sets/${TID}/practice/__PID__` },
+    });
+
+    const formalView = mount(
+      Page,
+      workspace({
+        phase: 'answering',
+        rules: { showDifficulty: false, discussion: true, prohibitCodePaste: true, autoSaveBeforeEnd: false },
+        groups: [groupOf('programming', '编程题', [current], 7)],
+      }),
+      current,
+      new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]),
+    );
+    const blockedEditor = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('.cm-content');
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    const blockedPaste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(blockedPaste, 'clipboardData', {
+      value: { types: ['text/plain'], getData: (mime: string) => (mime === 'text/plain' ? 'int blocked = 1;' : '') },
+    });
+    act(() => {
+      blockedEditor.dispatchEvent(blockedPaste);
+    });
+    expect(blockedEditor.textContent).not.toContain('int blocked = 1;');
+    formalView.unmount();
+
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    const editor = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('.cm-content');
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', {
+      value: { types: ['text/plain'], getData: (mime: string) => (mime === 'text/plain' ? 'int x = 1;' : '') },
+    });
+    act(() => {
+      editor.dispatchEvent(paste);
+    });
+    expect(editor.textContent).toContain('int x = 1;');
+    expect(screen.queryByText(/禁止粘贴|已拦截/)).toBeNull();
+  });
+
+  it('ignores stored formal language picks in practice mode', async () => {
+    const Page = await loadProgramPage();
+    localStorage.setItem(langKey(1001), 'py.py3');
+    const current = item(1001, { label: '7-1', title: '括号匹配' });
+    const ws = workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submit: `/sets/${TID}/practice/__PID__` },
+    });
+
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]));
+    expect(languageTrigger()).toHaveTextContent('C++17');
+    expect(languageTrigger()).not.toHaveTextContent('Python (py3)');
+  });
+
+  it('renders inline per-blank verdicts and text-match history labels for text program_fill in practice mode', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001, { kind: 'program_fill', label: '5-1', title: '字符串填空', score: 20 });
+    const ws = workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      groups: [groupOf('program_fill', '程序填空题', [current], 5)],
+      urls: {
+        submit: `/sets/${TID}/practice/__PID__`,
+        records: `/sets/${TID}/practice/records?paperKey=fixed`,
+      },
+    });
+    const problem = problemOf(1001, '补全程序', {
+      type: 'program_fill',
+      mode: 'text',
+      template: {
+        surface: [
+          { type: 'region', id: 'b1', title: '第一空' },
+          { type: 'region', id: 'b2', title: '第二空' },
+        ],
+      },
+    });
+
+    transport.getJson.mockResolvedValue({
+      rdocs: [{
+        _id: '507f1f77bcf86cd799439011',
+        pid: 1001,
+        status: 1,
+        score: 50,
+        lang: '_',
+        time: 12,
+        memory: 2048,
+      }],
+    });
+    transport.postJson.mockResolvedValue({
+      rid: '507f1f77bcf86cd799439011',
+      result: {
+        done: true,
+        status: 2,
+        score: 50,
+        cases: [
+          { id: 1, subtaskId: 1, status: 1, score: 50 },
+          { id: 2, subtaskId: 2, status: 2, score: 0 },
+        ],
+      },
+    });
+
+    mount(Page, ws, current, new Map([[1001, problem]]));
+    fireEvent.change(screen.getByRole('textbox', { name: '第一空' }), { target: { value: 'ans1' } });
+    fireEvent.change(screen.getByRole('textbox', { name: '第二空' }), { target: { value: 'ans2' } });
+    fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+
+    const heading = await screen.findByText('逐空对错');
+    const feedback = heading.parentElement;
+    if (!feedback) throw new TypeError('missing inline fill feedback container');
+    expect(feedback).toHaveTextContent('第 1 空');
+    expect(feedback).toHaveTextContent('第 2 空');
+    const historyCell = await screen.findByText('12 ms');
+    const historyRow = historyCell.closest('tr');
+    expect(historyRow).not.toBeNull();
+    expect(historyRow).toHaveTextContent('文本比对');
+    expect(historyRow).toHaveTextContent('2 MB');
+  });
+
+  it('suppresses ACM header and attempt formatting when codePolicy is acm in practice mode', async () => {
+    const Page = await loadProgramPage();
+    vi.useFakeTimers();
+    const current = item(1001, { label: 'A', title: '最短路计数', score: 100, submits: 2 });
+    const ws = workspace({
+      kind: 'contest',
+      flavor: 'acm',
+      codePolicy: 'acm',
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      numbering: 'letter',
+      groups: [groupOf('programming', '题目', [current], null)],
+      urls: { overview: `/contest/${TID}?practice=1`, problem: null, submit: `/sets/${TID}/practice/__PID__` },
+    });
+    seedCode(1001);
+    transport.getJson.mockResolvedValue(recordBody(2, 0));
+
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    expect(screen.getByText('分数 100')).toBeInTheDocument();
+    expect(screen.queryByText(/我的结果/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    await settle(() => shows('补题得分 0 / 100'));
+    expect(document.body).not.toHaveTextContent('错误 1 次');
+  });
+
+  it('disables practice submission when config.langs is empty instead of falling back to langRange', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001, { label: '7-1', title: '语言交集为空' });
+    const ws = workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submit: `/sets/${TID}/practice/__PID__` },
+    });
+
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: [] })]]), BOTH_LANGS);
+    expect(screen.getByText('本题没有可用的评测语言。')).toBeInTheDocument();
+    expect(screen.getByText('只读')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /提交补题/ })).toBeNull();
+  });
+
+  it('isolates sibling langRange entries and allows compiled structured problems with problem-explicit hidden langs', async () => {
+    const Page = await loadProgramPage();
+    const user = userEvent.setup();
+    const p1 = item(1001, { label: '7-1', title: '普通编程' });
+    const p2 = item(1002, { kind: 'function', label: '6-1', title: '隐藏语言函数题' });
+    const p3 = item(1003, { kind: 'function', label: '6-2', title: '无可用语言函数题' });
+    const ws = workspace({
+      phase: 'ended',
+      practice: { paperKey: 'fixed', submitPids: [1001, 1002, 1003] },
+      groups: [
+        groupOf('programming', '编程题', [p1], 7),
+        groupOf('function', '函数题', [p2, p3], 6),
+      ],
+      urls: { submit: `/sets/${TID}/practice/__PID__` },
+    });
+    const combinedLangs = { ...BOTH_LANGS, vj: 'VJ', secret: 'Secret' };
+    const problems = new Map<number, WorkspaceProblem>([
+      [1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['cc.cc17', 'py.py3'] })],
+      [1002, problemOf(1002, '补全函数', {
+        type: 'function',
+        langs: ['secret'],
+        template: { lang: 'secret', surface: [{ type: 'region', id: 'f1', title: '函数实现' }] },
+      })],
+      [1003, problemOf(1003, '受限函数', {
+        type: 'function',
+        langs: [],
+        template: { lang: 'secret', surface: [{ type: 'region', id: 'f2', title: '函数实现' }] },
+      })],
+    ]);
+
+    const first = mount(Page, ws, p1, problems, combinedLangs);
+    await openLanguages(user);
+    expect(optionNames()).toEqual(['C++17', 'Python (py3)']);
+    expect(optionNames()).not.toContain('VJ');
+    expect(optionNames()).not.toContain('Secret');
+    first.unmount();
+
+    transport.postJson.mockResolvedValue({ rid: '507f1f77bcf86cd799439012' });
+    const second = mount(Page, ws, p2, problems, combinedLangs);
+    expect(screen.queryByText('本题没有可用的评测语言。')).toBeNull();
+    act(() => replaceEditor('int f(){return 1;}'));
+    fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
+    expect(jsonCalls()[0]?.body.lang).toBe('secret');
+    second.unmount();
+
+    mount(Page, ws, p3, problems, combinedLangs);
+    expect(screen.getByText('本题没有可用的评测语言。')).toBeInTheDocument();
+    expect(screen.getByText('只读')).toBeInTheDocument();
   });
 });

@@ -1157,4 +1157,33 @@ describe('set workspace page', () => {
     });
     expect(screen.getByText(SINGLE_BODY)).toBeInTheDocument();
   });
+
+  it('links both the header and read-only coding banner to the exact problem in practice mode', async () => {
+    const practiceUrl = `/sets/${TID}/practice`;
+    await openAt(`?section=problems&q=${PROGRAM_PID}`, {
+      kind: 'homework',
+      phase: 'ended',
+      canSubmit: false,
+      urls: { practice: practiceUrl },
+    });
+    const practiceLinks = screen.getAllByRole('link', { name: '去补题' });
+    expect(practiceLinks).toHaveLength(2);
+    for (const link of practiceLinks) {
+      expect(link).toHaveAttribute('href', `${practiceUrl}?section=problems&q=${PROGRAM_PID}`);
+    }
+    expect(practiceLinks.filter((link) => link.getAttribute('data-variant') === 'primary')).toHaveLength(1);
+    expect(practiceLinks.filter((link) => link.getAttribute('data-variant') === 'secondary')).toHaveLength(1);
+
+    cleanup();
+    await openAt('?section=problems&kind=single', {
+      kind: 'homework',
+      phase: 'ended',
+      canSubmit: false,
+      urls: { practice: practiceUrl },
+    });
+    const objectivePracticeLinks = screen.getAllByRole('link', { name: '去补题' });
+    expect(objectivePracticeLinks).toHaveLength(1);
+    expect(objectivePracticeLinks[0]).toHaveAttribute('href', practiceUrl);
+    expect(objectivePracticeLinks[0]).toHaveAttribute('data-variant', 'secondary');
+  });
 });

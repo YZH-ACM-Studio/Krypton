@@ -29,6 +29,7 @@ import { createEmptyStructuredRegionDraft, parseStructuredRegionDraft } from '@/
 import { formatMoment } from '@/pages/problem-sets/model';
 import { getJson, postForm, postJson } from '@/pages/teach/api';
 import {
+  postDeadlinePracticeHref,
   sectionHref,
   type CellState,
   type SetWorkspace,
@@ -45,6 +46,7 @@ const RECORD_FAILURE = '加载评测结果失败。';
 const RECORD_LIST_FAILURE = '加载提交记录失败。';
 const DEFERRED_RESULT = '已提交，结束后公布成绩';
 const PRACTICE_NOTE = '比赛已结束：这里是赛后补题，提交不计入比赛成绩。';
+const READONLY_PRACTICE_NOTE = '当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。';
 const PAPER_NOTE = '这道题随整卷评测，交卷后才显示对错。';
 const DRAFT_NOT_SAVED = '代码没有保存，不能提交。';
 const POLL_MS = 2000;
@@ -1436,6 +1438,7 @@ export function ProgramProblemPage({
     ? `${Math.round(result.time)}ms`
     : null;
   const practice = ws.kind === 'contest' && ws.phase === 'ended' && ws.urls.practice ? PRACTICE_NOTE : null;
+  const practiceHref = !canEdit && !item.excluded ? postDeadlinePracticeHref(ws, item.pid) : null;
   const paperHint = ws.kind === 'paper' && !reveal ? PAPER_NOTE : null;
   const applyVerifyResult = useCallback((target: string, patch: VerifyPollPatch) => {
     if (!mounted.current) return;
@@ -1531,6 +1534,17 @@ export function ProgramProblemPage({
         )}
         editor={(
           <section className="flex h-full min-h-0 min-w-0 flex-col bg-surface">
+            {practiceHref ? (
+              <div
+                role="status"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-info-line bg-info-soft px-3 py-2 text-xs text-fg"
+              >
+                <span className="min-w-0">{READONLY_PRACTICE_NOTE}</span>
+                <Button variant="primary" size="sm" asChild className="shrink-0">
+                  <a href={practiceHref}>去补题</a>
+                </Button>
+              </div>
+            ) : null}
             {structured && surface ? (
               <WorkspaceStructuredBench
                 key={`${ws.tid}:${item.pid}`}

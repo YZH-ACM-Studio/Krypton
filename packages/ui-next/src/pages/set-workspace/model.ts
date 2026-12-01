@@ -775,6 +775,20 @@ export function sectionHref(ws: SetWorkspace, section: SectionName, extra?: Sect
   return `${ws.urls.overview}?${params.toString()}`;
 }
 
+export function postDeadlinePracticeHref(ws: SetWorkspace, pid?: number): string | null {
+  if (ws.practice || ws.kind === 'contest' || ws.mode !== 'browser' || !ws.urls.practice) return null;
+  if (pid === undefined) return ws.urls.practice;
+  const hashIndex = ws.urls.practice.indexOf('#');
+  const withoutHash = hashIndex === -1 ? ws.urls.practice : ws.urls.practice.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? '' : ws.urls.practice.slice(hashIndex);
+  const queryIndex = withoutHash.indexOf('?');
+  const base = queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const params = new URLSearchParams(queryIndex === -1 ? '' : withoutHash.slice(queryIndex + 1));
+  params.set('section', 'problems');
+  params.set('q', String(pid));
+  return `${base}?${params.toString()}${hash}`;
+}
+
 export function isAcmWorkspace(ws: SetWorkspace): boolean {
   return ws.codePolicy === undefined ? ws.flavor === 'acm' : ws.codePolicy === 'acm';
 }

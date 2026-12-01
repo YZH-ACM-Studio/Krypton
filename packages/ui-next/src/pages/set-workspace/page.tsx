@@ -644,6 +644,7 @@ export function SetWorkspacePage(): ReactElement {
 
   const other = sectionBody(ws, query.section);
   const focus = other === null && ws.locked === null ? resolveFocus(ws, query) : null;
+  const practicePid = focus?.mode === 'program' && !focus.item.excluded ? focus.item.pid : undefined;
   const columnProps = focus
     ? {
       ws,
@@ -699,6 +700,7 @@ export function SetWorkspacePage(): ReactElement {
     <SetWorkspaceShell
       ws={ws}
       section={query.section}
+      practicePid={practicePid}
       onNavigate={navigateProblem}
       column={columnProps && !collapsed ? <AnswerColumn {...columnProps} /> : null}
       onFinalize={() => {

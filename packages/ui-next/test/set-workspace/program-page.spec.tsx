@@ -1529,4 +1529,67 @@ describe('program problem page', () => {
     expect(screen.getByText('本题没有可用的评测语言。')).toBeInTheDocument();
     expect(screen.getByText('只读')).toBeInTheDocument();
   });
+
+  it('shows a read-only practice notice with a direct problem link on ended coding views', async () => {
+    const Page = await loadProgramPage();
+    const prog = item(1001, { label: '7-1', title: '二维数组' });
+    const fn = item(1002, { kind: 'function', label: '6-1', title: '矩阵求和' });
+    const excluded = item(1003, { label: '7-2', title: '已剔除题', excluded: true });
+    const problems = new Map<number, WorkspaceProblem>([
+      [1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['cc.cc17'] })],
+      [1002, problemOf(1002, '补全函数', {
+        type: 'function',
+        langs: ['cc.cc17'],
+        template: { lang: 'cc.cc17', surface: [{ type: 'region', id: 'f1', title: '函数实现' }] },
+      })],
+      [1003, problemOf(1003, HOMEWORK_STATEMENT, { type: 'programming', langs: ['cc.cc17'] })],
+    ]);
+    const base = {
+      kind: 'homework' as const,
+      phase: 'ended' as const,
+      action: { canSubmit: false },
+      groups: [
+        groupOf('programming', '编程题', [prog, excluded], 7),
+        groupOf('function', '函数题', [fn], 6),
+      ],
+      urls: { practice: `/sets/${TID}/practice` },
+    };
+
+    const progView = mount(Page, workspace(base), prog, problems);
+    expect(screen.getByText('当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。')).toBeInTheDocument();
+    const progLink = screen.getByRole('link', { name: '去补题' });
+    expect(progLink).toHaveAttribute('href', `/sets/${TID}/practice?section=problems&q=1001`);
+    expect(progLink).toHaveAttribute('data-variant', 'primary');
+    progView.unmount();
+
+    const fnView = mount(Page, workspace(base), fn, problems);
+    expect(screen.getByText('当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。')).toBeInTheDocument();
+    const fnLink = screen.getByRole('link', { name: '去补题' });
+    expect(fnLink).toHaveAttribute('href', `/sets/${TID}/practice?section=problems&q=1002`);
+    expect(fnLink).toHaveAttribute('data-variant', 'primary');
+    fnView.unmount();
+
+    const excludedView = mount(Page, workspace(base), excluded, problems);
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    excludedView.unmount();
+
+    const closedView = mount(Page, workspace({ ...base, urls: { practice: null } }), prog, problems);
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    closedView.unmount();
+
+    const contestView = mount(Page, workspace({ ...base, kind: 'contest', flavor: 'acm' }), prog, problems);
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    expect(screen.getByText('比赛已结束：这里是赛后补题，提交不计入比赛成绩。')).toBeInTheDocument();
+    contestView.unmount();
+
+    const inPracticeView = mount(Page, workspace({
+      ...base,
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      action: { canSubmit: true },
+      urls: { submit: `/sets/${TID}/practice/__PID__`, practice: `/sets/${TID}/practice` },
+    }), prog, problems);
+    expect(screen.queryByText('当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。')).toBeNull();
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    inPracticeView.unmount();
+  });
 });

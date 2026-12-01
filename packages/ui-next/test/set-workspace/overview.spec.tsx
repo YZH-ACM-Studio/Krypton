@@ -603,11 +603,41 @@ describe('workspace overview', () => {
     expect(document.querySelector('[data-slot="button"]')).toBeNull();
   });
 
-  it.each(['homework', 'paper'] as const)('offers the authorized practice paper beside the ended %s answer sheet', async (kind) => {
+  it.each([
+    { label: 'legacy homework', kind: 'homework' as const, officialRound: undefined },
+    { label: 'configured homework', kind: 'homework' as const, officialRound: null },
+    { label: 'paper', kind: 'paper' as const, officialRound: undefined },
+  ])('promotes the authorized practice entry to primary ahead of the ended $label answer sheet', async ({ kind, officialRound }) => {
     const href = '/sets/example/practice';
-    await renderOverview(workspace({ kind, phase: 'ended', urls: urlsOf(PAPER_OVERVIEW, { practice: href }) }));
-    expect(controlByName('去补题')).toHaveAttribute('href', href);
-    expect(controlByName('查看答卷')).toBeInTheDocument();
+    await renderOverview(workspace({
+      kind,
+      phase: 'ended',
+      ...(officialRound !== undefined ? { officialRound } : {}),
+      urls: urlsOf(PAPER_OVERVIEW, { practice: href }),
+    }));
+    const practice = controlByName('去补题');
+    const review = controlByName('查看答卷');
+    expect(practice).toHaveAttribute('href', href);
+    expect(practice).toHaveAttribute('data-variant', 'primary');
+    expect(review).toHaveAttribute('data-variant', 'secondary');
+    expect(practice.compareDocumentPosition(review) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(document.querySelectorAll('[data-slot="button"][data-variant="primary"]')).toHaveLength(1);
+  });
+
+  it('keeps retake primary when both retake and practice are present on an ended paper', async () => {
+    const href = '/sets/example/practice';
+    await renderOverview(workspace({
+      kind: 'paper',
+      flavor: 'paper',
+      phase: 'ended',
+      action: actionOf({ canRetake: true, canSubmit: false }),
+      paper: paperFacts({ canRetake: true, attemptsUsed: 1, attemptLimit: 2 }),
+      urls: urlsOf(PAPER_OVERVIEW, { start: PAPER_START, practice: href }),
+    }));
+    expect(controlByName('再考一次')).toHaveAttribute('data-variant', 'primary');
+    expect(controlByName('去补题')).toHaveAttribute('data-variant', 'secondary');
+    expect(controlByName('查看答卷')).toHaveAttribute('data-variant', 'secondary');
+    expect(document.querySelectorAll('[data-slot="button"][data-variant="primary"]')).toHaveLength(1);
   });
 
   it('uses a secondary action while a paper is being answered', async () => {

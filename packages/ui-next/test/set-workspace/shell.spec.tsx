@@ -47,6 +47,7 @@ const ICON_CLASS: Record<string, string> = {
 interface ShellProps {
   ws: SetWorkspace;
   section: SectionName;
+  practicePid?: number;
   column: ReactNode;
   onFinalize: () => void;
   children: ReactNode;
@@ -55,6 +56,7 @@ interface ShellProps {
 type ShellComponent = ComponentType<ShellProps>;
 
 interface WorkspacePatch {
+  practice?: SetWorkspace['practice'];
   kind?: SetWorkspace['kind'];
   flavor?: SetWorkspace['flavor'];
   title?: string;
@@ -72,6 +74,7 @@ interface WorkspacePatch {
 
 interface MountOptions {
   section?: SectionName;
+  practicePid?: number;
   generatedAt?: string;
   onFinalize?: () => void;
   column?: ReactNode;
@@ -353,6 +356,7 @@ function mount(Shell: ShellComponent, ws: SetWorkspace, options: MountOptions = 
       <Shell
         ws={ws}
         section={options.section ?? 'overview'}
+        practicePid={options.practicePid}
         column={options.column ?? <aside>题目总览栏</aside>}
         onFinalize={onFinalize}
       >
@@ -792,5 +796,40 @@ describe('set workspace shell', () => {
 
     mount(Shell, ws, { section: 'overview' });
     expect(hasDangerDot(linkByExactText(railElement(), '公告'))).toBe(false);
+  });
+
+  it('shows a secondary header link to post-deadline practice outside practice and contest modes', async () => {
+    const Shell = await getShell();
+    const practiceHref = `/sets/${TID}/practice`;
+    const base = {
+      kind: 'homework' as const,
+      flavor: 'homework' as const,
+      phase: 'ended' as const,
+      mode: 'browser' as const,
+      urls: { overview: `/homework/${TID}`, practice: practiceHref, manage: null },
+    };
+
+    const overviewView = mount(Shell, workspace(base), { section: 'overview' });
+    const link = screen.getByRole('link', { name: '去补题' });
+    expect(link).toHaveAttribute('href', practiceHref);
+    expect(link).toHaveAttribute('data-variant', 'secondary');
+    expect(primaryButtons()).toHaveLength(0);
+    overviewView.unmount();
+
+    const problemView = mount(Shell, workspace(base), { section: 'problems', practicePid: 4073 });
+    expect(screen.getByRole('link', { name: '去补题' })).toHaveAttribute('href', `${practiceHref}?section=problems&q=4073`);
+    problemView.unmount();
+
+    const inPractice = mount(Shell, workspace({ ...base, practice: { paperKey: 'fixed', submitPids: [4073] } }));
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    inPractice.unmount();
+
+    const contestView = mount(Shell, workspace({ ...base, kind: 'contest', flavor: 'acm' }));
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    contestView.unmount();
+
+    const clientView = mount(Shell, workspace({ ...base, mode: 'client' }));
+    expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
+    clientView.unmount();
   });
 });

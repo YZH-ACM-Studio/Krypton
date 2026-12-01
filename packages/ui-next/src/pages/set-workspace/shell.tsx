@@ -20,6 +20,7 @@ import { cn } from '@/lib/cn';
 import { useExamNow } from '@/lib/exam-server-clock';
 import { makeInitials } from '@/lib/format';
 import {
+  postDeadlinePracticeHref,
   railItems,
   sectionHref,
   timerView,
@@ -37,6 +38,7 @@ import {
 export interface SetWorkspaceShellProps {
   ws: SetWorkspace;
   section: SectionName;
+  practicePid?: number;
   column: ReactNode;
   onFinalize: () => void;
   onNavigate?: (href: string) => void;
@@ -304,11 +306,12 @@ function WorkspaceNavLink({
   );
 }
 
-export function SetWorkspaceShell({ ws, section, column, onFinalize, onNavigate, children }: SetWorkspaceShellProps) {
+export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize, onNavigate, children }: SetWorkspaceShellProps) {
   const { generatedAt } = useBootstrap();
   const now = useExamNow(generatedAt);
   const timer = timerView(ws, now);
   const items = railItems(ws);
+  const practiceHref = postDeadlinePracticeHref(ws, practicePid);
   const latestNoticeAt = latestAnnouncementAt(ws.announcements);
   const [noticeSeenAt, setNoticeSeenAt] = useState<number | null>(() => readNoticeSeen(ws.tid));
   const unread = noticeUnread(latestNoticeAt, noticeSeenAt);
@@ -336,6 +339,11 @@ export function SetWorkspaceShell({ ws, section, column, onFinalize, onNavigate,
           {ws.action.canFinalize ? (
             <Button type="button" variant="primary" size="sm" onClick={onFinalize}>
               交卷
+            </Button>
+          ) : null}
+          {practiceHref ? (
+            <Button variant="secondary" size="sm" asChild>
+              <a href={practiceHref}>去补题</a>
             </Button>
           ) : null}
           {ws.urls.manage ? (

@@ -16,7 +16,7 @@ import { cn } from '@/lib/cn';
 import { useExamNow } from '@/lib/exam-server-clock';
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
 import { postForm, postJson } from '@/pages/teach/api';
-import { isAcmWorkspace, firstOpenTarget, sectionHref, objectiveVerdictPending, type CellState, type SetWorkspace, type WsGroup, type WsInfoRow, type WsItem, type WsPaper } from '@/pages/set-workspace/model';
+import { isAcmWorkspace, firstOpenTarget, postDeadlinePracticeHref, sectionHref, objectiveVerdictPending, type CellState, type SetWorkspace, type WsGroup, type WsInfoRow, type WsItem, type WsPaper } from '@/pages/set-workspace/model';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -368,11 +368,11 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
   }
   if (ws.phase === 'ended') {
     const retake = ws.action.canRetake;
-    const buttons: ActionLink[] = [
-      { label: '查看答卷', variant: retake ? 'secondary' : 'primary', href: problemsHome(ws) },
-    ];
-    if (ws.urls.practice) buttons.push({ label: '去补题', variant: 'secondary', href: ws.urls.practice });
-    if (retake) buttons.unshift({ label: ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
+    const practice = postDeadlinePracticeHref(ws);
+    const buttons: ActionLink[] = [];
+    if (retake) buttons.push({ label: ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
+    if (practice) buttons.push({ label: '去补题', variant: retake ? 'secondary' : 'primary', href: practice });
+    buttons.push({ label: '查看答卷', variant: retake || practice ? 'secondary' : 'primary', href: problemsHome(ws) });
     return {
       tone: 'neutral',
       status: '已结束',
@@ -452,13 +452,19 @@ function homeworkAction(ws: SetWorkspace, now: number, handlers: ActionHandlers)
     };
   }
   if (ws.phase === 'submitted' || ws.phase === 'ended') {
+    const practice = postDeadlinePracticeHref(ws);
+    const buttons: ActionLink[] = practice
+      ? [
+          { label: '去补题', variant: 'primary', href: practice },
+          { label: '查看答卷', variant: 'secondary', href: problemsHome(ws) },
+        ]
+      : [{ label: '查看答卷', variant: 'secondary', href: problemsHome(ws) }];
     return {
       tone: 'neutral',
       status: '已结束',
       headline: ws.totals.showScore ? scoreHeadline(ws) : '待评测',
       sentence: '只按截止前最后一次提交计分',
-      buttons: [{ label: '查看答卷', variant: 'secondary', href: problemsHome(ws) },
-        ...(ws.urls.practice ? [{ label: '去补题', variant: 'secondary' as const, href: ws.urls.practice }] : [])],
+      buttons,
     };
   }
   throw new TypeError(`homework overview has no action for phase ${ws.phase}`);

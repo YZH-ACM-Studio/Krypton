@@ -7,6 +7,7 @@ import { Download, FileSpreadsheet, Trophy } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { DataTable } from '@/components/ui/data-table';
 import type { Column, SortState } from '@/components/ui/data-table';
@@ -24,7 +25,7 @@ import { buildXlsx } from '@/lib/xlsx';
 import { gradesSheet, loadGrades } from '@/pages/teach/grades-load';
 import type { ReadyGrades } from '@/pages/teach/grades-load';
 import { gradesCsv, practicePassCounts } from '@/pages/teach/grades-model';
-import type { GradeColumn, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
+import type { GradeColumn, GradePracticeCell, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
 
 const LOAD_FAILED = '读取成绩失败';
@@ -117,7 +118,62 @@ function renderHeader(column: GradeColumn, rows: readonly GradeRow[]): ReactNode
   return column.header;
 }
 
+function formatGradeNumber(value: number): string {
+  const scaled = Math.round(value * 1000) / 1000;
+  return String(Object.is(scaled, -0) ? 0 : scaled);
+}
+
+function scoreClass(value: number, full: number | null): string {
+  if (full !== null && value === full) return 'text-success-fg';
+  if (value === 0) return 'text-danger-fg';
+  return 'text-fg';
+}
+
+function renderPracticePair(practice: GradePracticeCell, full: number | null): ReactNode {
+  if (!practice.onPaper) return <span className="text-fg-subtle" title="非本卷题目">{DASH}</span>;
+  const formalText = practice.formal === null ? DASH : formatGradeNumber(practice.formal);
+  const formalClass = practice.formal === null ? 'text-fg-subtle' : scoreClass(practice.formal, full);
+  const practiceText = practice.best !== null
+    ? `${formatGradeNumber(practice.best)}${practice.pending ? '（待评测）' : ''}`
+    : practice.pending
+      ? '待评测'
+      : DASH;
+  const practiceClass = practice.best !== null
+    ? scoreClass(practice.best, full)
+    : practice.pending
+      ? 'text-warning-fg'
+      : 'text-fg-subtle';
+  return (
+    <span className="tabular" title="赛时成绩 / 补题成绩">
+      <span className={formalClass}>{formalText}</span>
+      <span className="text-fg-subtle">/</span>
+      <span className={practiceClass}>{practiceText}</span>
+    </span>
+  );
+}
+
 function renderMatrixScore(column: GradeColumn, row: GradeRow, text: string): ReactNode {
+  const practice = row.practice?.[column.key];
+  if (practice) {
+    if (!practice.onPaper) return <span className="text-fg-subtle" title="非本卷题目">{DASH}</span>;
+    const attempt = row.attempts[column.key];
+    return (
+      <span className="inline-flex flex-col items-center leading-tight">
+        {renderPracticePair(practice, column.matrix?.full ?? null)}
+        {attempt ? (
+          <span className="text-xs text-fg-subtle">
+            {`${attempt.submits} 次`}
+            {attempt.late ? (
+              <>
+                {` ${DOT} `}
+                <span className="text-warning-fg">迟</span>
+              </>
+            ) : null}
+          </span>
+        ) : null}
+      </span>
+    );
+  }
   if (text === DASH) return <span className="text-fg-subtle">{DASH}</span>;
   const attempt = row.attempts[column.key];
   if (!attempt) throw new TypeError(`成绩提交次数缺失：${column.key}`);
@@ -139,10 +195,35 @@ function renderMatrixScore(column: GradeColumn, row: GradeRow, text: string): Re
   );
 }
 
+function renderTotalWithPractice(row: GradeRow, text: string): ReactNode {
+  const summary = row.practiceSummary;
+  if (!summary) return null;
+  const tone = row.tones.total ?? null;
+  const toneClass = tone === 'success' ? 'text-success-fg' : tone === 'danger' ? 'text-danger-fg' : 'text-fg';
+  const formalNode = summary.formalSubmitted && text !== '' && text !== DASH
+    ? <span className={cn('tabular', toneClass)}>{text}</span>
+    : <span className="text-fg-subtle">未交</span>;
+  const practiceLabel = summary.bestTotal !== null
+    ? `补题 ${formatGradeNumber(summary.bestTotal)}${summary.pending ? '（待评测）' : ''}`
+    : summary.pending
+      ? '补题 待评测'
+      : null;
+  if (!practiceLabel) return formalNode;
+  return (
+    <span className="inline-flex flex-col items-center leading-tight" title="赛时总分与补题得分合计，补题不计入正式成绩">
+      {formalNode}
+      <span className="text-xs tabular text-fg-subtle">{practiceLabel}</span>
+    </span>
+  );
+}
+
 function renderStudent(row: GradeRow, evidence?: RapidPassEvidence): ReactNode {
   return (
     <PinFirstColumn>
-      <span className="block font-medium text-fg">{row.name}</span>
+      <span className="flex items-center gap-1.5 font-medium text-fg">
+        <span>{row.name}</span>
+        {row.practiceSummary?.practiceOnly ? <Badge variant="outline" size="sm">仅补题</Badge> : null}
+      </span>
       {evidence ? <RapidPassMark evidence={evidence} /> : null}
       {row.studentId !== '' ? <span className="block font-mono text-xs text-fg-muted">{row.studentId}</span> : null}
     </PinFirstColumn>
@@ -154,8 +235,11 @@ function renderGradeCell(column: GradeColumn, row: GradeRow, evidence?: RapidPas
   if (typeof text !== 'string') throw new TypeError(`成绩单元格缺失：${column.key}`);
   if (column.key === 'student') return renderStudent(row, evidence);
   if (column.key === 'name' && evidence) return <>{text}<RapidPassMark evidence={evidence} /></>;
-  if (text === DASH) return <span className="text-fg-subtle">{DASH}</span>;
   if (column.matrix) return renderMatrixScore(column, row, text);
+  if (column.key === 'total' && row.practiceSummary) return renderTotalWithPractice(row, text);
+  const practice = row.practice?.[column.key];
+  if (practice) return renderPracticePair(practice, null);
+  if (text === DASH) return <span className="text-fg-subtle">{DASH}</span>;
   const tone = row.tones[column.key] ?? null;
   const toneClass = tone === 'success' ? 'text-success-fg' : tone === 'danger' ? 'text-danger-fg' : undefined;
   if (column.key === 'studentId') return <span className="font-mono text-xs">{text}</span>;
@@ -278,7 +362,9 @@ function GradesTable({
       return member;
     });
   }, [filtered, practice]);
-  const columns: Column<GradeRow>[] = grades.columns.map((column) => ({
+  const hasExportOnlyPractice = grades.columns.some((column) => column.exportOnly);
+  const visibleColumns = grades.columns.filter((column) => !column.exportOnly);
+  const columns: Column<GradeRow>[] = visibleColumns.map((column) => ({
     key: column.key,
     header: renderHeader(column, shown),
     align: column.align,
@@ -373,7 +459,16 @@ function GradesTable({
           className="w-64"
         />
       </Toolbar>
-      <Panel flush footer={<p className="text-sm text-fg-subtle">{filtered.length} 人</p>}>
+      <Panel
+        flush
+        footer={(
+          <p className="text-sm text-fg-subtle">
+            {hasExportOnlyPractice
+              ? `${filtered.length} 人 ${DOT} 编程题显示赛时成绩/补题成绩（导出含补题明细）`
+              : `${filtered.length} 人`}
+          </p>
+        )}
+      >
         <DataTable
           columns={columns}
           rows={shown}

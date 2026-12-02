@@ -414,6 +414,9 @@ describe('teach grades model', () => {
     const keys = ['formalStatus', 'formalScore', 'practiceState:101', 'practiceScore:101'];
     const indexes = keys.map((key) => table.columns.findIndex((c) => c.key === key));
     expect(indexes.every((i) => i >= 0)).toBe(true);
+    expect(indexes.every((i) => table.columns[i]?.exportOnly === true)).toBe(true);
+    expect(table.rows[0]?.practice?.['problem:101']).toEqual({ formal: null, best: 100, pending: false, onPaper: true });
+    expect(table.rows[0]?.practiceSummary).toEqual({ formalSubmitted: false, practiceOnly: true, bestTotal: 100, pending: false });
     const csv = csvLines(gradesCsv(table.columns, table.rows)).map(parseCsvLine);
     expect(indexes.map((i) => csv[1][i])).toEqual(['未交', '', '已补', '100']);
     const sheet = gradesSheet('作业', table.columns, table.rows);

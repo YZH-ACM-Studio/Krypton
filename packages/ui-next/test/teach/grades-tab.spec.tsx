@@ -855,4 +855,132 @@ describe('teach grades tab', () => {
     expect(participantCalls).toBeGreaterThanOrEqual(2);
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  it('merges post-deadline practice scores as formal/practice inside coding cells without extra table columns', async () => {
+    const Tab = await loadGradesTab();
+    const hwId = '64c000000000000000000022';
+    const hwPayload = workbench({
+      type: 'homework',
+      rule: 'homework',
+      id: hwId,
+      title: '二维数组',
+      paper: {
+        problems: [
+          problem(301, 'single', 10, '选择题'),
+          problem(302, 'programming', 20, '简化的插入排序'),
+          problem(303, 'programming', 20, '逆序存放'),
+        ],
+        stages: null,
+        examPaperQuotas: null,
+      },
+      canGrade: false,
+      link: links({
+        studentView: `/homework/${hwId}`,
+        scoreboard: `/homework/${hwId}/scoreboard`,
+        manage: `/homework/${hwId}/management`,
+        files: `/homework/${hwId}/management`,
+      }),
+    });
+    const hwParticipants = {
+      participants: [
+        participant({
+          uid: 10,
+          uname: 'fu',
+          studentId: '260240882',
+          realName: '付冰玉',
+          groupIds: ['g1'],
+          problems: { 301: { submits: 1, late: false }, 302: { submits: 2, late: false }, 303: { submits: 1, late: false } },
+        }),
+        participant({
+          uid: 11,
+          uname: 'shi',
+          studentId: '260340901',
+          realName: '石志国',
+          groupIds: ['g1'],
+          problems: { 301: { submits: 1, late: false }, 302: { submits: 3, late: false }, 303: { submits: 1, late: false } },
+        }),
+        participant({
+          uid: 12,
+          uname: 'lin',
+          studentId: '260340902',
+          realName: '小林',
+          groupIds: ['g1'],
+        }),
+      ],
+      groups: [{ id: 'g1', name: '计科 2401' }],
+    };
+    const hwBoard = {
+      rows: [
+        [
+          { type: 'rank', value: '#' },
+          { type: 'user', value: 'User' },
+          { type: 'total_score', value: 'Total' },
+          { type: 'problem', value: '2-1', raw: 301, practiceColumn: 'readonly' },
+          { type: 'problem', value: '7-1', raw: 302, practiceColumn: 'code' },
+          { type: 'problem', value: '7-2', raw: 303, practiceColumn: 'code' },
+        ],
+        [
+          { type: 'rank', value: '1' },
+          { type: 'user', value: 'fu', raw: 10, formalSubmitted: true },
+          { type: 'total_score', value: '50/50' },
+          { type: 'record', value: '10', practice: { formal: 10, best: null, pending: false } },
+          { type: 'record', value: '20', practice: { formal: 20, best: null, pending: false } },
+          { type: 'record', value: '20', practice: { formal: 20, best: null, pending: false } },
+        ],
+        [
+          { type: 'rank', value: '2' },
+          { type: 'user', value: 'shi', raw: 11, formalSubmitted: true },
+          { type: 'total_score', value: '30/50' },
+          { type: 'record', value: '10', practice: { formal: 10, best: null, pending: false } },
+          { type: 'record', value: '0', practice: { formal: 0, best: 20, pending: false } },
+          { type: 'record', value: '20', practice: { formal: 20, best: null, pending: false } },
+        ],
+        [
+          { type: 'rank', value: '' },
+          { type: 'user', value: 'lin', raw: 12, practiceOnly: true, formalSubmitted: false },
+          { type: 'total_score', value: '' },
+          { type: 'record', value: '', practice: { formal: null, best: null, pending: false } },
+          { type: 'record', value: '', practice: { formal: null, best: 20, pending: false } },
+          { type: 'record', value: '', practice: { formal: null, best: null, pending: true } },
+        ],
+      ],
+    };
+    installFetch((url) => {
+      if (url.pathname === `/teach/homework/${hwId}/participants`) return jsonResponse(hwParticipants);
+      if (url.pathname === `/homework/${hwId}/scoreboard`) return jsonResponse(hwBoard);
+      return hydroError(`未知请求 ${url.pathname}`, 404);
+    });
+
+    renderGrades(Tab, hwPayload);
+    expect(await screen.findByRole('cell', { name: /付冰玉/ })).toBeInTheDocument();
+
+    const headers = headerTexts();
+    expect(headers).toHaveLength(6);
+    expect(headers.some((h) => h.includes('补题状态') || h.includes('补题最高分') || h.includes('正式交卷状态') || h.includes('正式成绩'))).toBe(false);
+
+    const fuRow = rowByName('付冰玉');
+    const fuCells = within(fuRow).getAllByRole('cell').map((c) => c.textContent ?? '');
+    expect(fuCells[1]).toContain('10');
+    expect(fuCells[1]).not.toContain('/');
+    expect(fuCells[2]).toContain('20/—');
+    expect(fuCells[2]).toContain('2 次');
+    expect(fuCells[4]).toBe('50/50');
+
+    const shiRow = rowByName('石志国');
+    const shiCells = within(shiRow).getAllByRole('cell').map((c) => c.textContent ?? '');
+    expect(shiCells[2]).toContain('0/20');
+    expect(shiCells[4]).toContain('30/50');
+    expect(shiCells[4]).toContain('补题 20');
+
+    const linRow = rowByName('小林');
+    const linCells = within(linRow).getAllByRole('cell').map((c) => c.textContent ?? '');
+    expect(linCells[0]).toContain('仅补题');
+    expect(linCells[2]).toContain('—/20');
+    expect(linCells[3]).toContain('—/待评测');
+    expect(linCells[4]).toContain('未交');
+    expect(linCells[4]).toContain('补题 20（待评测）');
+
+    expect(footerText()).toContain('3 人');
+    expect(footerText()).toContain('赛时成绩/补题成绩');
+  });
 });

@@ -46,12 +46,28 @@ export interface GradeColumn {
   align: 'left' | 'right' | 'center';
   matrix?: GradeMatrix;
   counts?: ScoreboardProblemCounts;
+  /** Included in CSV/Excel exports, omitted from the on-screen table where practice merges into problem cells. */
+  exportOnly?: boolean;
 }
 
 /** Submit count and lateness for one matrix cell that has a score. */
 export interface GradeAttempt {
   submits: number;
   late: boolean;
+}
+
+export interface GradePracticeCell {
+  formal: number | null;
+  best: number | null;
+  pending: boolean;
+  onPaper: boolean;
+}
+
+export interface GradePracticeSummary {
+  formalSubmitted: boolean;
+  practiceOnly: boolean;
+  bestTotal: number | null;
+  pending: boolean;
 }
 
 export interface GradeRow {
@@ -64,6 +80,8 @@ export interface GradeRow {
   cells: Record<string, string>;
   tones: Record<string, 'success' | 'danger' | null>;
   attempts: Record<string, GradeAttempt>;
+  practice?: Record<string, GradePracticeCell>;
+  practiceSummary?: GradePracticeSummary;
 }
 
 export interface PracticeRosterMember {
@@ -873,22 +891,52 @@ function buildContest(input: {
         if (!submitted) row.cells.total = '';
         const total = submitted ? (draft.board?.total || draft.board?.solved || '').split('/')[0].trim() : '';
         row.cells.formalScore = total && Number.isFinite(Number(total)) ? total : '';
+        const practiceCells: Record<string, GradePracticeCell> = {};
+        let bestSum = 0;
+        let hasBest = false;
+        let anyPending = false;
         for (const col of practiceColumns) {
           const p = draft.board?.cells.get(col.docId)?.practice;
           const ineligible = p?.onPaper === false || (draft.board === null && (input.paper.draw || input.type === 'exam'));
           row.cells[`practiceState:${col.docId}`] = ineligible ? '非本卷' : col.practiceColumn === 'readonly' ? '只读' : p?.pending ? '待评测' : p?.best != null ? '已补' : '未补';
           row.cells[`practiceScore:${col.docId}`] = p?.best != null ? String(p.best) : '';
+          if (col.practiceColumn === 'code') {
+            const onPaper = !ineligible;
+            practiceCells[`problem:${col.docId}`] = {
+              formal: onPaper ? (p?.formal ?? null) : null,
+              best: onPaper ? (p?.best ?? null) : null,
+              pending: onPaper && Boolean(p?.pending),
+              onPaper,
+            };
+            if (onPaper && p?.best != null) {
+              bestSum += p.best;
+              hasBest = true;
+            }
+            if (onPaper && p?.pending) anyPending = true;
+          }
         }
+        if (Object.keys(practiceCells).length > 0) row.practice = practiceCells;
+        row.practiceSummary = {
+          formalSubmitted: Boolean(submitted),
+          practiceOnly: Boolean(draft.board?.practiceOnly),
+          bestTotal: hasBest ? Math.round(bestSum * 1000) / 1000 : null,
+          pending: anyPending,
+        };
       }
       return row;
     });
   const columns = contestColumns(input.type, input.paper, input.board);
   if (practiceColumns.length) {
-    columns.push({ key: 'formalStatus', header: '正式交卷状态', align: 'center' }, { key: 'formalScore', header: '正式成绩', align: 'right' });
+    columns.push(
+      { key: 'formalStatus', header: '正式交卷状态', align: 'center', exportOnly: true },
+      { key: 'formalScore', header: '正式成绩', align: 'right', exportOnly: true },
+    );
     for (const col of practiceColumns) {
       const label = input.paper.items.find((item) => item.docId === col.docId)?.title || col.header;
-      columns.push({ key: `practiceState:${col.docId}`, header: `${label} 补题状态`, align: 'center' },
-        { key: `practiceScore:${col.docId}`, header: `${label} 补题最高分`, align: 'right' });
+      columns.push(
+        { key: `practiceState:${col.docId}`, header: `${label} 补题状态`, align: 'center', exportOnly: true },
+        { key: `practiceScore:${col.docId}`, header: `${label} 补题最高分`, align: 'right', exportOnly: true },
+      );
     }
   }
   return { columns, rows };

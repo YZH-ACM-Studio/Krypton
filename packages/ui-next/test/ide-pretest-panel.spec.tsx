@@ -104,6 +104,24 @@ describe('shared IDE self-test panel', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).input).toEqual(['3\n']);
   });
 
+  it('terminates non-empty sample and custom pretest inputs with LF while keeping empty input empty', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue(response({ rid: 'nl-record' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useIdePretest(options({
+      samples: [
+        { id: 1, input: 'HELLO World!', output: '4' },
+        { id: 2, input: '', output: '0' },
+      ],
+    })));
+    act(() => {
+      result.current.openSampleTab(1);
+      result.current.updateTabField('custom', 'input', 'line1\r\nline2');
+    });
+    await act(async () => result.current.handleRunAll());
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).input).toEqual(['HELLO World!\n', '', 'line1\nline2\n']);
+  });
+
   it('aborts an in-flight request on unmount and shows invalid responses as errors', async () => {
     const fetchMock = vi.fn().mockResolvedValue(response({ missing: 'rid' }));
     vi.stubGlobal('fetch', fetchMock);

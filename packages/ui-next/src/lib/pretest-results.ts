@@ -58,6 +58,17 @@ export function normalizePretestLineEndings(value: string): string {
   return value.replace(/\r\n?/g, '\n');
 }
 
+/**
+ * Standard OJ `.in` files and interactive terminal stdin terminate non-empty
+ * lines with LF. Structured/extracted samples and web textareas omit the final
+ * newline, breaking line-oriented readers such as `getchar() != '\n'`.
+ */
+export function normalizePretestInput(value: string): string {
+  const normalized = normalizePretestLineEndings(value);
+  if (normalized.length === 0 || normalized.endsWith('\n')) return normalized;
+  return `${normalized}\n`;
+}
+
 export function pretestOutputsMatch(actual: string, expected: string): boolean {
   return normalizePretestLineEndings(actual).trim() === normalizePretestLineEndings(expected).trim();
 }

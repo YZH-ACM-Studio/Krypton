@@ -162,7 +162,7 @@ describe('structured workspace bench', () => {
       lang: 'c',
       code: '{"first":"return 1;","second":""}',
       pretest: true,
-      input: ['second'],
+      input: ['second\n'],
     });
     fireEvent.keyDown(screen.getByRole('textbox', { name: '第一空' }), { key: 'F10' });
     expect(onSubmit).toHaveBeenCalledOnce();

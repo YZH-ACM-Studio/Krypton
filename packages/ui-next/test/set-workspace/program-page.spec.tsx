@@ -625,7 +625,7 @@ describe('program problem page', () => {
     fireEvent.keyDown(screen.getByLabelText('结构化代码工作台'), { key: 'F9' });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { timeout: 2500 });
     expect(fetchTarget(fetchMock.mock.calls[0][0])).toBe(practice ? `/sets/${TID}/practice/1001/pretest?paperKey=fixed` : `/p/1001/submit?tid=${TID}`);
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ lang: 'c', code: '{"body":"return 2;"}', pretest: true, input: ['3'] });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ lang: 'c', code: '{"body":"return 2;"}', pretest: true, input: ['3\n'] });
     expect(fetchTarget(fetchMock.mock.calls[1][0])).toBe(practice ? '/record/selftest' : `/record/selftest?tid=${TID}`);
     expect(await screen.findByText('输出匹配')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '收起提交记录' }));

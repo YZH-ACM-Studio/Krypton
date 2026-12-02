@@ -28,7 +28,7 @@ import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presente
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
 import { practiceDraftIdentity, practiceProblemEntryUrl, readPracticeEnforcement, readPracticeIntegrityPageContext } from '@/lib/practice-integrity';
-import { parseRecordResponse, preferredPretestResultTab, type PretestResult, type PretestResultTab } from '@/lib/pretest-results';
+import { normalizePretestInput, parseRecordResponse, preferredPretestResultTab, type PretestResult, type PretestResultTab } from '@/lib/pretest-results';
 import { createEmptyStructuredRegionDraft, parseStructuredRegionDraft } from '@/lib/structured-region-draft';
 
 interface StructuredSubmitConfig {
@@ -276,7 +276,7 @@ export function ProblemSubmitPage() {
           lang,
           code,
           pretest: true,
-          input: [selfTestInput],
+          input: [normalizePretestInput(selfTestInput)],
           ...(practiceContextId ? { practiceContextId } : {}),
         }),
         credentials: 'same-origin',

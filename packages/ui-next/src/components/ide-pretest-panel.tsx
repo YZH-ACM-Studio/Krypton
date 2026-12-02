@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, Play, Plus, XCircle } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { distributePretestRecord, isTerminalJudgeStatus, normalizePretestLineEndings, parseRecordResponse,
+import { distributePretestRecord, isTerminalJudgeStatus, normalizePretestInput, normalizePretestLineEndings, parseRecordResponse,
   preferredPretestResultTab, pretestActualOutput, pretestOutputsMatch, selfTestVerdict, type PretestResult } from '@/lib/pretest-results';
 import type { SampleCase } from '@/lib/samples';
 import { Button } from '@/components/ui/button';
@@ -165,7 +165,7 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
             lang: getLang(),
             code,
             pretest: true,
-            input: tabs.map((t) => t.input),
+            input: tabs.map((t) => normalizePretestInput(t.input)),
             ...(practiceContextId ? { practiceContextId } : {}),
           }),
           signal: abort.signal,

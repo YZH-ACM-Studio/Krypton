@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   distributePretestRecord,
+  normalizePretestInput,
   parseRecordResponse,
   preferredPretestResultTab,
   pretestActualOutput,
@@ -69,6 +70,13 @@ describe('krypton IDE multi-case pretest results', () => {
     };
 
     expect(selfTestVerdict(accepted, 'first\nsecond\n')).to.equal('ac');
+  });
+
+  it('normalizes non-empty pretest input with LF line endings and a trailing newline', () => {
+    expect(normalizePretestInput('HELLO World!')).to.equal('HELLO World!\n');
+    expect(normalizePretestInput('a\r\nb')).to.equal('a\nb\n');
+    expect(normalizePretestInput('1\n')).to.equal('1\n');
+    expect(normalizePretestInput('')).to.equal('');
   });
 
   it('opens compiler diagnostics when a self-test ends with a compile error', () => {

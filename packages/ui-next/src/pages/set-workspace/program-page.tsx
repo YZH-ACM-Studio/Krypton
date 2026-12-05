@@ -1449,7 +1449,7 @@ export function ProgramProblemPage({
       url={ws.urls.records}
       pid={item.pid}
       detailTemplate={ws.urls.recordDetail}
-      linkDetails={ws.mode !== 'client'}
+      linkDetails
       allHref={sectionHref(ws, 'records')}
       refreshKey={rid && result && !result.judging ? `${rid}:done` : rid}
       onCountChange={setRecordsCount}

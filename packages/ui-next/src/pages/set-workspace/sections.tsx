@@ -270,9 +270,7 @@ export function RecordsSection({ ws }: { ws: SetWorkspace }) {
     params.set('page', String(page));
     return `${ws.urls.overview}?${params}`;
   };
-  const linked = ws.mode !== 'client' && (
-    ws.verdictVisible || ws.groups.some((group) => group.items.some((item) => homeworkKindRevealsVerdict(item.kind)))
-  );
+  const linked = ws.verdictVisible || ws.groups.some((group) => group.items.some((item) => homeworkKindRevealsVerdict(item.kind)));
   const columns: Column<Submission>[] = [
     { key: 'user', header: '用户', cell: (row) => row.user || '—' },
     {

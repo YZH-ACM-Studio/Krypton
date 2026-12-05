@@ -614,7 +614,7 @@ describe('program problem page', () => {
     if (kind === 'function') act(() => replaceEditor('return 2;'));
     else fireEvent.change(screen.getByRole('textbox', { name: '函数体' }), { target: { value: 'return 2;' } });
     await waitFor(() => expect(screen.getByRole('button', { name: /^提交记录/ })).toHaveTextContent('1'));
-    expect(screen.queryByRole('link', { name: '详情' }) !== null).toBe(mode !== 'client');
+    expect(screen.getByRole('link', { name: '详情' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '收起提交记录' }));
     expect(screen.queryByRole('separator', { name: '调整题面和提交记录的高度' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^提交记录/ })).toHaveAttribute('aria-pressed', 'false');
@@ -736,14 +736,25 @@ describe('program problem page', () => {
         overview: `/exam-mode/${TID}`,
         problem: null,
         submit: `/p/__PID__/submit?tid=${TID}`,
+        records: `/exam-mode/${TID}/record`,
+        recordDetail: `/exam-mode/${TID}/record/__RID__`,
       },
     });
     seedCode(1001);
 
+    transport.getJson.mockImplementation((path: string) => {
+      if (path.includes(`/exam-mode/${TID}/record`)) {
+        return Promise.resolve({
+          rdocs: [{ _id: '656f10000000000000000001', pid: 1001, status: 1, lang: 'c', score: 100 }],
+        });
+      }
+      if (/\/record\?/.test(path)) return Promise.resolve({ rdocs: [] });
+      return Promise.resolve(recordBody(1, 0));
+    });
     mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     expect(screen.getByText(STATEMENT)).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: '详情' })).not.toBeInTheDocument();
-    expect(transport.getJson.mock.calls.every((call) => /\/record\?/.test(call[0]))).toBe(true);
+    await waitFor(() => expect(screen.getByRole('link', { name: '详情' })).toHaveAttribute('href', `/exam-mode/${TID}/record/656f10000000000000000001`));
+    expect(transport.getJson.mock.calls.some((call) => call[0].includes(`/exam-mode/${TID}/record`))).toBe(true);
     expect(transport.postJson).not.toHaveBeenCalled();
 
     clickSubmit();

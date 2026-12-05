@@ -905,22 +905,28 @@ describe('set workspace sections', () => {
     expectFrame(view.container);
   });
 
-  it('does not link record rows in client mode', async () => {
+  it('links record rows to exam-mode detail in client mode', async () => {
+    const EXAM_RECORDS_URL = `/exam-mode/${TID}/record`;
+    const EXAM_DETAIL_URL = `/exam-mode/${TID}/record/__RID__`;
     const { RecordsSection } = await loadSections();
     installFetch((url) => {
-      if (`${url.pathname}${url.search}` === RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
+      if (`${url.pathname}${url.search}` === EXAM_RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
     const view = renderSection(RecordsSection, workspace({
       mode: 'client',
       groups: [programmingGroup()],
-      urls: urls({ overview: `/exam-mode/${TID}`, back: null }),
+      urls: urls({
+        overview: `/exam-mode/${TID}`,
+        back: null,
+        records: EXAM_RECORDS_URL,
+        recordDetail: EXAM_DETAIL_URL,
+      }),
     }));
     const row = await screen.findByRole('row', { name: new RegExp(RECORD_TITLE) });
     expect(row).toHaveTextContent(RECORD_LABEL);
     expect(row).toHaveTextContent(RECORD_TITLE);
-    expect(recordHrefs(view.container).some((href) => href.includes(RECORD_ID))).toBe(false);
-    expect(view.container.querySelector('a')).toBeNull();
+    expect(recordHrefs(view.container).some((href) => href.includes(`/exam-mode/${TID}/record/${RECORD_ID}`))).toBe(true);
   });
 
   it('hides the verdict and the record link when a paper keeps results private', async () => {

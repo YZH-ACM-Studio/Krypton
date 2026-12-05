@@ -516,6 +516,9 @@ export function UserDetailPage() {
   const tdocs = data.tdocs || [];
   const psdocs = data.psdocs || [];
   const pdict = data.pdict || {};
+  const solutionsHref = udoc._id === undefined || udoc._id === null
+    ? ''
+    : `${replaceRouteTokens(bs.urls.userDetail, { UID: String(udoc._id) })}/solutions`;
   const isSelfProfile = !!data.isSelfProfile || Number(udoc._id) === Number(bs.user.id);
   const externalRatingView = readExternalRatingView(data);
   const canViewPrivateExternalRating =
@@ -714,7 +717,15 @@ export function UserDetailPage() {
           ) : null}
 
           {psdocs.length ? (
-            <Panel title="最近题解" flush>
+            <Panel
+              title="最近题解"
+              flush
+              actions={solutionsHref ? (
+                <a href={solutionsHref} className="text-xs font-medium text-brand-fg underline-offset-4 hover:underline">
+                  全部题解
+                </a>
+              ) : null}
+            >
               <div className="divide-y divide-line-subtle">
                 {psdocs.slice(0, 8).map((ps) => {
                   const p = pdict[String(ps.parentId)];

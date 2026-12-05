@@ -114,6 +114,7 @@ import { ProblemSetRosterPage } from '@/pages/problem-set-roster';
 import { StudentSetsPage } from '@/pages/problem-sets/list';
 import { SetWorkspacePage } from '@/pages/set-workspace/page';
 import { UserDetailPage } from '@/pages/user';
+import { UserSolutionsPage } from '@/pages/user-solutions';
 import { UserAccountPage } from '@/pages/user-account';
 import {
   AdminUserbindGroupDetailPage,
@@ -248,6 +249,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
 
   // User pages
   'user_detail.html': UserDetailPage,
+  'user_solutions.html': UserSolutionsPage,
   'home_security.html': UserAccountPage,
   'home_settings.html': UserAccountPage,
   'home_domain.html': DomainsPage,

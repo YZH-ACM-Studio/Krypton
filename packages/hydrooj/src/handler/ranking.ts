@@ -2,6 +2,7 @@ import { rankingDate, rankingDay, rankingWindow, type ActivityBoard, type Activi
 import type { Context } from '../context';
 import { ValidationError } from '../error';
 import { SUPERADMIN_UID } from '../lib/admin-account';
+import { normalizeStoredRp } from '../lib/user-record-statistics';
 import avatar from '../lib/avatar';
 import { hasRankingFilters, rankingPublicRatings, rankingQuery, RankingQueryError, selectRankingPage, type RankingEntry } from '../lib/domain-ranking';
 import { activityStandings } from '../lib/activity-ranking';
@@ -113,7 +114,7 @@ export class DomainRankHandler extends Handler {
                   _id: this.user._id,
                   uname: this.user.uname,
                   avatar: this.user.avatar,
-                  rp: this.user.rp,
+                  rp: normalizeStoredRp(this.user.rp),
                   rpInfo: this.user.rpInfo,
                   nAccept: this.user.nAccept,
                   rank: entries.find((row) => row.uid === this.user._id)?.rank,

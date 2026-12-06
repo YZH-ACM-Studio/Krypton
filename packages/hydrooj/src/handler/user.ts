@@ -678,7 +678,7 @@ class UserDetailHandler extends Handler {
         this.response.body = {
             isSelfProfile,
             udoc,
-            profileStats: profileStatisticsPayload(recordStatistics, udoc),
+            profileStats: profileStatisticsPayload(recordStatistics, { rp: udoc.rp, rank: udoc.rank }),
             sdoc,
             pdocs,
             tags,

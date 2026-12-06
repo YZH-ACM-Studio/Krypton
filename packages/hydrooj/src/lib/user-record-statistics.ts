@@ -52,12 +52,39 @@ export async function getUserRecordStatistics(
     return statistics ? { nSubmit: statistics.nSubmit, nAccept: statistics.nAccept } : { nSubmit: 0, nAccept: 0 };
 }
 
-/** A new account has no stored RP. The profile contract still requires a finite number, and an absent rank stays unranked. */
+function isStatisticCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * DomainUserSetting declares default 0 for rp/rank, but User's `||` fallback drops 0 to undefined
+ * until the rating script writes domain.user. Project absent values explicitly and fail fast on
+ * corrupted types instead of hiding invalid data as 0 or unranked.
+ */
+export function normalizeStoredRp(value: unknown): number {
+    if (value === undefined || value === null) return 0;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    throw new TypeError('profile_statistics_rp_invalid');
+}
+
+export function normalizeStoredRank(value: unknown): number | null {
+    if (value === undefined || value === null || value === 0) return null;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+    throw new TypeError('profile_statistics_rank_invalid');
+}
+
+/** A new account has no stored RP. The profile contract still requires a finite number, and an absent or zero rank stays unranked. */
 export function profileStatisticsPayload(
     counts: Pick<UserRecordStatistics, 'nSubmit' | 'nAccept'>,
     rating: { rp?: unknown; rank?: unknown },
 ): { nSubmit: number; nAccept: number; rp: number; rank: number | null } {
-    const rp = typeof rating.rp === 'number' && Number.isFinite(rating.rp) ? rating.rp : 0;
-    const rank = typeof rating.rank === 'number' && Number.isSafeInteger(rating.rank) && rating.rank >= 0 ? rating.rank : null;
-    return { nSubmit: counts.nSubmit, nAccept: counts.nAccept, rp, rank };
+    if (!isStatisticCount(counts.nSubmit) || !isStatisticCount(counts.nAccept) || counts.nAccept > counts.nSubmit) {
+        throw new TypeError('profile_statistics_counts_invalid');
+    }
+    return {
+        nSubmit: counts.nSubmit,
+        nAccept: counts.nAccept,
+        rp: normalizeStoredRp(rating.rp),
+        rank: normalizeStoredRank(rating.rank),
+    };
 }

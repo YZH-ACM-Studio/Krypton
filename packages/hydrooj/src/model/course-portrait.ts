@@ -2,7 +2,7 @@ import { MongoServerError, ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import type { CoursePortraitConfig, CoursePortraitConfigInput, CoursePortraitResult } from '@hydrooj/common';
 import { Context } from '../context';
-import { localizedErrorText, ValidationError } from '../error';
+import { CoursePortraitConflictError, localizedErrorText, ValidationError } from '../error';
 import db from '../service/db';
 
 const logger = new Logger('course-portrait');
@@ -70,11 +70,7 @@ export function isPortraitResultStale(doc: CoursePortraitDoc, now = new Date()):
 }
 
 function casConflictError() {
-    return new ValidationError(
-        'expectedRevision',
-        null,
-        localizedErrorText`画像配置已被其他页面更新，请刷新后重试`,
-    );
+    return new CoursePortraitConflictError();
 }
 
 export async function saveCoursePortraitCas(params: {
@@ -83,6 +79,7 @@ export async function saveCoursePortraitCas(params: {
     actorUid: number;
     now: Date;
     input: CoursePortraitConfigInput;
+    validateBeforeWrite?: (existing: CoursePortraitDoc | null) => Promise<void>;
     computeForRevision: (revision: number, config: CoursePortraitConfig) => Promise<CoursePortraitResult>;
 }): Promise<CoursePortraitDoc> {
     return withCoursePortraitBoundary(params.domainId, params.courseId, async () => {
@@ -98,6 +95,10 @@ export async function saveCoursePortraitCas(params: {
                 currentRevision,
             );
             throw casConflictError();
+        }
+
+        if (params.validateBeforeWrite) {
+            await params.validateBeforeWrite(existing);
         }
 
         const nextRevision = currentRevision + 1;

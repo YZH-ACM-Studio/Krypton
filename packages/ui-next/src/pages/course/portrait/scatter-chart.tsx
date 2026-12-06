@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { ScatterSeriesOption } from 'echarts/charts';
 import { EChart, type KryptonEChartsOption } from '@/components/ui/echart';
 import { readEchartTheme } from '@/components/ui/echart-theme';
+import { useColorMode } from '@/lib/use-color-mode';
 import type { FeatureVector7, StudentPortraitClusterView, StudentPortraitScatterPoint } from './types';
 
 export interface PortraitAnonymousPoint {
@@ -54,6 +55,7 @@ export function PortraitScatterChart({
   heightClassName,
   className,
 }: PortraitScatterChartProps) {
+  const colorMode = useColorMode();
   const activeClusters = useMemo(
     () => clusters.filter((item) => !item.isLowActivity),
     [clusters],
@@ -69,6 +71,7 @@ export function PortraitScatterChart({
   }, [activeClusters]);
 
   const option = useMemo((): KryptonEChartsOption => {
+    void colorMode;
     const theme = readEchartTheme();
     const palette = theme.palette;
     const isProjection = variant === 'projection';
@@ -250,7 +253,7 @@ export function PortraitScatterChart({
       },
       series,
     };
-  }, [activeClusters, myPointIndex, pcaExplainedVariance, points, selectedClusterId, variant]);
+  }, [activeClusters, colorMode, myPointIndex, pcaExplainedVariance, points, selectedClusterId, variant]);
 
   return (
     <EChart

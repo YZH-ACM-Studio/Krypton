@@ -279,4 +279,25 @@ describe('course portrait student view', () => {
 
     expect(await screen.findByText('你不在本课程统计名单内')).toBeTruthy();
   });
+
+  it('shows empty-source notice instead of not-in-roster when teacher published with zero sources', async () => {
+    portraitPayload = makeStudentPortraitPayload({
+      mode: 'empty',
+      sourceCount: 0,
+      closedSourceCount: 0,
+      ongoingSourceCount: 0,
+      clusters: [],
+      scatter: [],
+      myPointIndex: null,
+      me: null,
+    });
+    render(
+      <BootstrapProvider bootstrap={makeDetailBootstrap({ portraitPublished: true, view: 'portrait' })}>
+        <CourseDetailPage />
+      </BootstrapProvider>,
+    );
+
+    expect(await screen.findByText('暂未纳入统计题目集')).toBeTruthy();
+    expect(screen.queryByText('你不在本课程统计名单内')).toBeNull();
+  });
 });

@@ -249,6 +249,10 @@ export function StudentPortraitView({ courseId }: { courseId: string }) {
           <PortraitPersonalCard me={data.me} cluster={myCluster} mode={data.mode} />
           <PortraitRhythmBars features={data.me.features} classMeans={data.classMeans} />
         </>
+      ) : data.mode === 'empty' && data.sourceCount === 0 ? (
+        <Alert tone="info" title="暂未纳入统计题目集">
+          老师尚未勾选用于生成画像的题目集，请稍后再来查看。
+        </Alert>
       ) : (
         <Alert tone="info" title="你不在本课程统计名单内">
           你不在本课程统计名单内，以下展示全班匿名分布。

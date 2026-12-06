@@ -1,7 +1,8 @@
+import { presetSettings, SET_CONFIG_SCHEMA_VERSION } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { beforeEach, describe, it } from 'node:test';
-import { NotFoundError, PermissionError, TrainingNotFoundError, ValidationError } from '../src/error';
+import { CoursePortraitConflictError, NotFoundError, PermissionError, TrainingNotFoundError, ValidationError } from '../src/error';
 import { registerStudentDirectory, withStudentDirectory, type StudentDirectory } from '../src/service/student-directory';
 
 const Module = require('module');
@@ -49,7 +50,9 @@ let recordDocs: any[] = [];
 let roundDocs: any[] = [];
 let answerDocs: any[] = [];
 let statusDocs: any[] = [];
+const problemDocs = new Map<number, any>();
 let recordFindCount = 0;
+let recordAggregateCount = 0;
 
 function docKey(domainId: string, id: ObjectId | string): string {
     const hex = id instanceof ObjectId ? id.toHexString() : String(id);
@@ -194,6 +197,26 @@ const portraitCollectionStub = {
     },
 };
 
+function runSimpleAggregate(items: any[], pipeline: Array<Record<string, any>>) {
+    let rows = [...items];
+    for (const stage of pipeline) {
+        if ('$match' in stage) {
+            rows = rows.filter((d) => matchesSimpleFilter(d, stage.$match));
+        } else if ('$group' in stage && typeof stage.$group?._id === 'string' && stage.$group._id.startsWith('$')) {
+            const field = stage.$group._id.slice(1);
+            const seen = new Map<string, unknown>();
+            for (const row of rows) {
+                const val = row[field];
+                if (val === undefined) continue;
+                const key = val instanceof ObjectId ? `oid:${val.toHexString()}` : `${typeof val}:${String(val)}`;
+                if (!seen.has(key)) seen.set(key, val);
+            }
+            rows = [...seen.values()].map((val) => ({ _id: val }));
+        }
+    }
+    return makeCursor(rows);
+}
+
 const dbStub = {
     collection(name: string) {
         if (name === 'course.portraits') return portraitCollectionStub;
@@ -203,12 +226,29 @@ const dbStub = {
                     recordFindCount++;
                     return makeCursor(recordDocs.filter((d) => matchesSimpleFilter(d, filter)));
                 },
+                aggregate(pipeline: Array<Record<string, any>>) {
+                    recordAggregateCount++;
+                    return runSimpleAggregate(recordDocs, pipeline);
+                },
             };
         }
         if (name === 'contest.rounds') {
             return {
                 find(filter: Record<string, any>) {
                     return makeCursor(roundDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+                aggregate(pipeline: Array<Record<string, any>>) {
+                    return runSimpleAggregate(roundDocs, pipeline);
+                },
+            };
+        }
+        if (name === 'document.status') {
+            return {
+                find(filter: Record<string, any>) {
+                    return makeCursor(statusDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+                aggregate(pipeline: Array<Record<string, any>>) {
+                    return runSimpleAggregate(statusDocs, pipeline);
                 },
             };
         }
@@ -221,6 +261,7 @@ const dbStub = {
         }
         return {
             find: () => makeCursor([]),
+            aggregate: () => makeCursor([]),
             findOne: async () => null,
             insertOne: async () => ({ insertedId: new ObjectId() }),
             updateOne: async () => ({ matchedCount: 0 }),
@@ -347,6 +388,14 @@ const problemStub = {
     PROJECTION_LIST: ['_id', 'docId', 'pid', 'title'],
     assertProblemAclDomain() {
         return undefined;
+    },
+    async getList(_domainId: string, pids: number[]) {
+        const out: Record<number, any> = {};
+        for (const pid of pids) {
+            const found = problemDocs.get(pid);
+            if (found) out[pid] = found;
+        }
+        return out;
     },
     async getListViewableAuthorized() {
         return {};
@@ -713,11 +762,11 @@ function seedFixture() {
         endAt: pastEnd1,
         pids: [11],
         setConfig: {
-            version: 1,
+            schemaVersion: SET_CONFIG_SCHEMA_VERSION,
             purpose: 'homework',
             publication: 'draft',
             revision: 1,
-            settings: {},
+            settings: presetSettings('homework'),
         },
     });
 
@@ -801,8 +850,8 @@ function seedFixture() {
             code: longSecretCode,
         });
         statusDocs.push(
-            { domainId: DOMAIN_ID, docId: hw1Id, uid, attend: 1, score: 300 - idx * 20 },
-            { domainId: DOMAIN_ID, docId: hw2Id, uid, attend: 1, score: 200 - idx * 15 },
+            { domainId: DOMAIN_ID, docType: 30, docId: hw1Id, uid, attend: 1, score: 300 - idx * 20 },
+            { domainId: DOMAIN_ID, docType: 30, docId: hw2Id, uid, attend: 1, score: 200 - idx * 15 },
         );
     }
 
@@ -838,7 +887,9 @@ beforeEach(() => {
     roundDocs = [];
     answerDocs = [];
     statusDocs = [];
+    problemDocs.clear();
     recordFindCount = 0;
+    recordAggregateCount = 0;
     rosterStudents = [];
 });
 
@@ -954,7 +1005,7 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const stuStillUnpub = instantiateHandler(CoursePortraitHandler, student1);
             await expectError(() => stuStillUnpub.get(DOMAIN_ID, courseId, ''), NotFoundError);
 
-            // 3. Stale expectedRevision: 0 -> CAS ValidationError
+            // 3. Stale expectedRevision: 0 -> CAS 409 CoursePortraitConflictError
             const staleSave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
                 expectedRevision: 0,
                 sources: [{ tid: hw1Id.toHexString(), optional: false }],
@@ -963,7 +1014,8 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
                 showSpeedBurstAward: true,
                 archetypeOverrides: {},
             });
-            await expectError(() => staleSave.post(DOMAIN_ID, courseId), ValidationError);
+            const casErr = await expectError(() => staleSave.post(DOMAIN_ID, courseId), CoursePortraitConflictError);
+            expect((casErr as unknown as { code: number }).code).to.equal(409);
 
             // 4. Valid CAS expectedRevision: 1 -> publishes portrait!
             const save2 = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
@@ -1026,11 +1078,13 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const outsiderGet = instantiateHandler(CoursePortraitHandler, outsiderStudent);
             await expectError(() => outsiderGet.get(DOMAIN_ID, courseId, ''), TrainingNotFoundError);
 
-            // Reset record query counter to prove student GET NEVER scans `record` collection!
+            // Reset record query counters to prove student GET NEVER scans `record` collection!
             recordFindCount = 0;
+            recordAggregateCount = 0;
             const stuGet = instantiateHandler(CoursePortraitHandler, student1);
             await stuGet.get(DOMAIN_ID, courseId, '');
             expect(recordFindCount).to.equal(0);
+            expect(recordAggregateCount).to.equal(0);
 
             const body = stuGet.response.body;
             const jsonText = JSON.stringify(body);
@@ -1141,6 +1195,190 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             editForDelete.tdoc = coursesStore.get(docKey(DOMAIN_ID, courseId));
             await editForDelete.postDelete(DOMAIN_ID, courseId);
             expect(portraitStore.has(docKey(DOMAIN_ID, courseId))).to.equal(false);
+        });
+    });
+
+    it('uses $group aggregation for candidate submission detection, prevents cross-group course existence leaks, allows saving after a persisted source is deleted, ignores empty opened rounds, and uses real problem rawMax', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id, hw2Id } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+
+            // 1. Outsider belonging to ANOTHER class group must get TrainingNotFoundError (NOT 403 PermissionError)
+            const outsiderInAnotherGroup = makeActor(2998, []);
+            rosterStudents.push({
+                uid: 2998,
+                studentId: '269999998',
+                realName: '外班有组同学',
+                groupIds: [OUTSIDER_GROUP_ID],
+            });
+            const outsiderCfg = instantiateHandler(CoursePortraitConfigHandler, outsiderInAnotherGroup, {
+                expectedRevision: 0,
+                sources: [{ tid: hw1Id.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => outsiderCfg.post(DOMAIN_ID, courseId), TrainingNotFoundError);
+            const outsiderRefresh = instantiateHandler(CoursePortraitRefreshHandler, outsiderInAnotherGroup);
+            await expectError(() => outsiderRefresh.post(DOMAIN_ID, courseId), TrainingNotFoundError);
+            const outsiderCsv = instantiateHandler(CoursePortraitCsvHandler, outsiderInAnotherGroup);
+            await expectError(() => outsiderCsv.get(DOMAIN_ID, courseId), TrainingNotFoundError);
+
+            // 2. Candidate submission detection uses $group aggregate instead of unbounded record.find
+            recordFindCount = 0;
+            recordAggregateCount = 0;
+            const saveInitial = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                ],
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await saveInitial.post(DOMAIN_ID, courseId);
+            expect(recordAggregateCount).to.be.greaterThan(0);
+
+            // 3. Delete hw2 after persistence -> teacher can still publish or edit overrides without lockout, and can remove hw2
+            contestsStore.delete(docKey(DOMAIN_ID, hw2Id));
+            const publishWithStaleSource = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 1,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await publishWithStaleSource.post(DOMAIN_ID, courseId);
+            expect(publishWithStaleSource.response.body.config.published).to.equal(true);
+            expect(publishWithStaleSource.response.body.result.invalidSourceTids).to.deep.equal([hw2Id.toHexString()]);
+
+            // Adding a brand-new deleted/non-existent tid is STILL rejected
+            const addFakeSource = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 2,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: '66b700000000000000000fff', optional: false },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => addFakeSource.post(DOMAIN_ID, courseId), ValidationError);
+
+            // 4. setConfig homework: empty opened round does NOT count as participated; non-100 rawMax computes exact score ratio
+            const setHwId = new ObjectId('66b700000000000000000b99');
+            const now = Date.now();
+            const setBegin = new Date(now - 10 * 86400_000);
+            const setEnd = new Date(now - 2 * 86400_000);
+            contestsStore.set(docKey(DOMAIN_ID, setHwId), {
+                docId: setHwId,
+                domainId: DOMAIN_ID,
+                title: '新版 PAT 20分题集',
+                rule: 'homework',
+                owner: TEACHER_A_UID,
+                maintainer: [],
+                beginAt: setBegin,
+                endAt: setEnd,
+                pids: [501, 502],
+                setConfig: {
+                    schemaVersion: SET_CONFIG_SCHEMA_VERSION,
+                    purpose: 'homework',
+                    publication: 'published',
+                    revision: 1,
+                    settings: presetSettings('homework'),
+                },
+            });
+            problemDocs.set(501, { docId: 501, problemKind: 'programming', config: { type: 'default', maxScore: 20 } });
+            problemDocs.set(502, { docId: 502, problemKind: 'programming', config: { type: 'default', maxScore: 20 } });
+
+            // Student 1001 submits both 20-point problems and scores 40/40 => ratio must be 1.0 (NOT 40/200 = 0.2)
+            recordDocs.push(
+                {
+                    _id: oidAt(new Date(setBegin.getTime() + 3600_000)),
+                    domainId: DOMAIN_ID,
+                    contest: setHwId,
+                    uid: 1001,
+                    pid: 501,
+                    lang: 'cc.cc17o2',
+                    status: STATUS.STATUS_ACCEPTED,
+                    score: 20,
+                    setAcceptedAt: new Date(setBegin.getTime() + 3600_000),
+                    code: 'int main() { return 0; }',
+                },
+                {
+                    _id: oidAt(new Date(setBegin.getTime() + 7200_000)),
+                    domainId: DOMAIN_ID,
+                    contest: setHwId,
+                    uid: 1001,
+                    pid: 502,
+                    lang: 'cc.cc17o2',
+                    status: STATUS.STATUS_ACCEPTED,
+                    score: 20,
+                    setAcceptedAt: new Date(setBegin.getTime() + 7200_000),
+                    code: 'int main() { return 0; }',
+                },
+            );
+            roundDocs.push(
+                {
+                    _id: new ObjectId(),
+                    domainId: DOMAIN_ID,
+                    tid: setHwId,
+                    participantKey: 'u:1001',
+                    roundNo: 1,
+                    state: 'closed',
+                    startedAt: setBegin,
+                    closedAt: setEnd,
+                    paperPids: [501, 502],
+                    total: 40,
+                    passed: true,
+                    accept: 2,
+                },
+                // Student 1010 (0 submissions) only opened the round with total=0, accept=0 -> must NOT count as participated!
+                {
+                    _id: new ObjectId(),
+                    domainId: DOMAIN_ID,
+                    tid: setHwId,
+                    participantKey: 'u:1010',
+                    roundNo: 1,
+                    state: 'open',
+                    startedAt: setBegin,
+                    closedAt: null,
+                    paperPids: [501, 502],
+                    total: 0,
+                    passed: false,
+                    accept: 0,
+                },
+            );
+
+            const saveSetHw = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 2,
+                sources: [{ tid: setHwId.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await saveSetHw.post(DOMAIN_ID, courseId);
+
+            const studentsAfter: any[] = saveSetHw.response.body.students;
+            const stu1001 = studentsAfter.find((s) => s.uid === 1001);
+            const stu1010 = studentsAfter.find((s) => s.uid === 1010);
+            expect(stu1001.rawMetrics.participatedRequiredCount).to.equal(1);
+            expect(stu1001.rawMetrics.avgScoreRatio).to.be.closeTo(1, 1e-6);
+            expect(stu1010.rawMetrics.participatedRequiredCount).to.equal(0);
+            expect(stu1010.lowActivity).to.equal(true);
         });
     });
 });

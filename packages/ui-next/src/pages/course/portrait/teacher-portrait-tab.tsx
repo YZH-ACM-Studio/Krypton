@@ -206,6 +206,24 @@ export function CoursePortraitTab({
     return list.filter((c) => `${c.title} ${PURPOSE_LABELS[c.purpose]}`.toLowerCase().includes(needle));
   }, [data?.candidateSources, sourceSearch]);
 
+  const invalidSourceSet = useMemo(
+    () => new Set(data?.result.invalidSourceTids ?? []),
+    [data?.result.invalidSourceTids],
+  );
+
+  const missingSelectedSourceTids = useMemo((): string[] => {
+    const out: string[] = [];
+    for (const src of data?.config.sources ?? []) {
+      if (!candidateByTid.has(src.tid)) out.push(src.tid);
+    }
+    return out;
+  }, [candidateByTid, data?.config.sources]);
+
+  const applyPortraitResponse = (next: TeacherPortraitResponse) => {
+    setData(next);
+    setSelectedClusterId((cur) => (cur && next.result.clusters.some((c) => c.clusterId === cur) ? cur : null));
+  };
+
   const saveConfig = async (patch: ConfigPatch) => {
     if (!data || busy) return;
     setBusy(true);
@@ -224,7 +242,7 @@ export function CoursePortraitTab({
         payload,
         '保存学情画像配置失败',
       );
-      setData(parseTeacherPortraitResponse(raw));
+      applyPortraitResponse(parseTeacherPortraitResponse(raw));
     } catch (err: unknown) {
       setError(err instanceof Error && err.message ? err.message : '保存学情画像配置失败');
     } finally {
@@ -246,7 +264,7 @@ export function CoursePortraitTab({
         {},
         '刷新学情画像失败',
       );
-      setData(parseTeacherPortraitResponse(raw));
+      applyPortraitResponse(parseTeacherPortraitResponse(raw));
     } catch (err: unknown) {
       setError(err instanceof Error && err.message ? err.message : '刷新学情画像失败');
     } finally {
@@ -434,6 +452,7 @@ export function CoursePortraitTab({
                   <div className="flex flex-wrap gap-2">
                     {data.config.sources.map((src) => {
                       const meta = candidateByTid.get(src.tid);
+                      const isInvalid = invalidSourceSet.has(src.tid);
                       const title = meta?.title ?? `题目集 ${src.tid.slice(-6)}`;
                       return (
                         <div
@@ -441,7 +460,11 @@ export function CoursePortraitTab({
                           className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-fg shadow-xs"
                         >
                           <span className="max-w-xs truncate font-medium">{title}</span>
-                          {meta ? (
+                          {isInvalid ? (
+                            <Badge tone="warning" size="sm">
+                              已失效
+                            </Badge>
+                          ) : meta ? (
                             <Badge tone={meta.closed ? 'neutral' : 'info'} size="sm">
                               {meta.closed ? '已截止' : '进行中'}
                             </Badge>
@@ -816,10 +839,32 @@ export function CoursePortraitTab({
                   placeholder="按标题搜索题目集"
                   aria-label="搜索候选题目集"
                 />
-                {filteredCandidates.length === 0 ? (
+                {filteredCandidates.length === 0 && missingSelectedSourceTids.length === 0 ? (
                   <EmptyState compact title="没有匹配的已发布题目集" />
                 ) : (
                   <ul className="divide-y divide-line-subtle rounded-lg border border-line">
+                    {missingSelectedSourceTids.map((tid) => (
+                      <li key={tid} className="flex flex-wrap items-center justify-between gap-3 bg-warning-soft/40 px-3.5 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <Checkbox
+                            checked={draftSources.has(tid)}
+                            onCheckedChange={(nextChecked) => {
+                              setDraftSources((prev) => {
+                                const copy = new Map(prev);
+                                if (nextChecked) copy.set(tid, prev.get(tid) ?? false);
+                                else copy.delete(tid);
+                                return copy;
+                              });
+                            }}
+                            label={`题目集 ${tid.slice(-6)}`}
+                            description={invalidSourceSet.has(tid) ? '已删除、转草稿或无访问权限（取消勾选即可清理）' : '已纳入但不在当前候选前 200 项内'}
+                          />
+                        </div>
+                        <Badge tone="warning" size="sm">
+                          {invalidSourceSet.has(tid) ? '已失效' : '历史已选'}
+                        </Badge>
+                      </li>
+                    ))}
                     {filteredCandidates.map((cand) => {
                       const checked = draftSources.has(cand.tid);
                       const optional = draftSources.get(cand.tid) ?? false;

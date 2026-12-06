@@ -1,6 +1,8 @@
 import { ObjectId } from 'mongodb';
 import {
     issuedPaperMaximum,
+    judgePointMaximum,
+    paperProblemMaximum,
     readStoredSetConfig,
     selectRound,
     STATUS,
@@ -18,9 +20,12 @@ import type {
     PortraitRawSubmission,
 } from '../lib/course-portrait-engine';
 import { uniqueBoundUserIds } from '../lib/practice-roster';
+import { setProblemFact } from '../lib/set-problem-fact';
 import { canManageTeachContainer, type TeachActor } from '../lib/teach-permissions';
 import { PERM, PRIV } from './builtin';
 import * as contest from './contest';
+import * as document from './document';
+import problem from './problem';
 import record from './record';
 import db from '../service/db';
 import { studentDirectory, StudentDirectoryUnavailableError } from '../service/student-directory';
@@ -208,40 +213,48 @@ async function detectSourcesWithSubmissions(
     const active = new Set<string>();
     if (oids.length === 0) return active;
 
-    const [recordTids, roundTids, statusDocs] = await Promise.all([
+    const [recordGroups, roundGroups, statusGroups] = await Promise.all([
         record.coll
-            .find(
+            .aggregate<{ _id: ObjectId }>([
                 {
-                    domainId,
-                    contest: { $in: [...oids] },
-                    status: { $ne: STATUS.STATUS_CANCELED },
-                    setPractice: { $exists: false },
-                    setPracticePretest: { $exists: false },
-                    virtualAttemptId: { $exists: false },
-                    hackTarget: { $exists: false },
-                    input: { $exists: false },
+                    $match: {
+                        domainId,
+                        contest: { $in: [...oids] },
+                        status: { $ne: STATUS.STATUS_CANCELED },
+                        setPractice: { $exists: false },
+                        setPracticePretest: { $exists: false },
+                        virtualAttemptId: { $exists: false },
+                        hackTarget: { $exists: false },
+                        input: { $exists: false },
+                    },
                 },
-                { projection: { contest: 1 } },
-            )
+                { $group: { _id: '$contest' } },
+            ])
             .toArray(),
         db
-            .collection<{ tid: ObjectId }>('contest.rounds')
-            .find({ domainId, tid: { $in: [...oids] } }, { projection: { tid: 1 } })
+            .collection('contest.rounds')
+            .aggregate<{ _id: ObjectId }>([
+                { $match: { domainId, tid: { $in: [...oids] } } },
+                { $group: { _id: '$tid' } },
+            ])
             .toArray(),
-        contest
-            .getMultiStatus(domainId, { docId: { $in: [...oids] }, attend: 1 })
-            .project<{ docId: ObjectId }>({ docId: 1 })
+        db
+            .collection('document.status')
+            .aggregate<{ _id: ObjectId }>([
+                { $match: { domainId, docType: document.TYPE_CONTEST, docId: { $in: [...oids] }, attend: 1 } },
+                { $group: { _id: '$docId' } },
+            ])
             .toArray(),
     ]);
 
-    for (const row of recordTids) {
-        if (row.contest instanceof ObjectId) active.add(row.contest.toHexString());
+    for (const row of recordGroups) {
+        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
     }
-    for (const row of roundTids) {
-        if (row.tid instanceof ObjectId) active.add(row.tid.toHexString());
+    for (const row of roundGroups) {
+        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
     }
-    for (const row of statusDocs) {
-        if (row.docId instanceof ObjectId) active.add(row.docId.toHexString());
+    for (const row of statusGroups) {
+        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
     }
     return active;
 }
@@ -315,28 +328,48 @@ export async function listCandidatePortraitSources(
     return mapped;
 }
 
-function legacyMaxScore(cdoc: Tdoc): number {
+async function loadRawMaxByPid(domainId: string, pids: readonly number[]): Promise<Map<number, number>> {
+    const uniquePids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))];
+    const map = new Map<number, number>();
+    if (uniquePids.length === 0 || typeof problem.getList !== 'function') return map;
+
+    const docs = await problem.getList(domainId, uniquePids, true, true, ['docId', 'config', 'problemKind'], true);
+    for (const pid of uniquePids) {
+        const doc = docs[pid];
+        if (!doc) continue;
+        try {
+            const fact = setProblemFact(doc);
+            const rawMax = judgePointMaximum(fact.kind, doc.config);
+            if (Number.isFinite(rawMax) && rawMax > 0) map.set(pid, rawMax);
+        } catch {
+            // Fall back to default 100 per problem when problem metadata is incomplete
+        }
+    }
+    return map;
+}
+
+function legacyMaxScore(cdoc: Tdoc, rawMaxByPid: ReadonlyMap<number, number>): number {
     const pids = Array.isArray(cdoc.pids) ? cdoc.pids : [];
     if (cdoc.rule === 'acm') return Math.max(1, pids.length);
     if (pids.length === 0) return 100;
     let total = 0;
     for (const pid of pids) {
-        const w = cdoc.score?.[pid];
-        total += typeof w === 'number' && w > 0 ? w : 100;
+        const raw = rawMaxByPid.get(pid) ?? 100;
+        total += paperProblemMaximum({ score: cdoc.score }, pid, raw);
     }
     return Math.max(1, total);
 }
 
-function setConfigMaxScore(cdoc: Tdoc, round: StoredRoundLite): number {
+function setConfigMaxScore(cdoc: Tdoc, round: StoredRoundLite, rawMaxByPid: ReadonlyMap<number, number>): number {
     try {
-        const maxPts = issuedPaperMaximum(cdoc, round, () => 100);
+        const maxPts = issuedPaperMaximum(cdoc, round, (pid) => rawMaxByPid.get(pid) ?? 100);
         if (Number.isFinite(maxPts) && maxPts > 0) return maxPts;
     } catch {
         // Fallback if rawMax lookup unavailable
     }
     if (typeof round.maxPoints === 'number' && round.maxPoints > 0) return round.maxPoints;
     const pids = Array.isArray(round.paperPids) && round.paperPids.length > 0 ? round.paperPids : (cdoc.pids || []);
-    return Math.max(1, pids.length * 100);
+    return Math.max(1, pids.reduce((sum, pid) => sum + (rawMaxByPid.get(pid) ?? 100), 0));
 }
 
 export async function collectCoursePortraitData(params: {
@@ -396,46 +429,54 @@ export async function collectCoursePortraitData(params: {
         const uidSet = new Set<number>();
 
         if (validOids.length > 0) {
-            const [recRows, roundRows, statusRows] = await Promise.all([
+            const [recGroups, roundGroups, statusGroups] = await Promise.all([
                 record.coll
-                    .find(
+                    .aggregate<{ _id: number }>([
                         {
-                            domainId,
-                            contest: { $in: validOids },
-                            status: { $ne: STATUS.STATUS_CANCELED },
-                            setPractice: { $exists: false },
-                            setPracticePretest: { $exists: false },
-                            virtualAttemptId: { $exists: false },
-                            hackTarget: { $exists: false },
-                            input: { $exists: false },
+                            $match: {
+                                domainId,
+                                contest: { $in: validOids },
+                                status: { $ne: STATUS.STATUS_CANCELED },
+                                setPractice: { $exists: false },
+                                setPracticePretest: { $exists: false },
+                                virtualAttemptId: { $exists: false },
+                                hackTarget: { $exists: false },
+                                input: { $exists: false },
+                            },
                         },
-                        { projection: { uid: 1 } },
-                    )
+                        { $group: { _id: '$uid' } },
+                    ])
                     .toArray(),
                 db
-                    .collection<{ participantKey: string }>('contest.rounds')
-                    .find({ domainId, tid: { $in: validOids } }, { projection: { participantKey: 1 } })
+                    .collection('contest.rounds')
+                    .aggregate<{ _id: string }>([
+                        { $match: { domainId, tid: { $in: validOids } } },
+                        { $group: { _id: '$participantKey' } },
+                    ])
                     .toArray(),
-                contest
-                    .getMultiStatus(domainId, { docId: { $in: validOids }, attend: 1 })
-                    .project<{ uid: number }>({ uid: 1 })
+                db
+                    .collection('document.status')
+                    .aggregate<{ _id: number }>([
+                        { $match: { domainId, docType: document.TYPE_CONTEST, docId: { $in: validOids }, attend: 1 } },
+                        { $group: { _id: '$uid' } },
+                    ])
                     .toArray(),
             ]);
 
-            for (const r of recRows) {
-                if (typeof r.uid === 'number' && Number.isSafeInteger(r.uid) && !excludedStaff.has(r.uid)) {
-                    uidSet.add(r.uid);
+            for (const r of recGroups) {
+                if (typeof r._id === 'number' && Number.isSafeInteger(r._id) && !excludedStaff.has(r._id)) {
+                    uidSet.add(r._id);
                 }
             }
-            for (const r of roundRows) {
-                if (typeof r.participantKey === 'string' && r.participantKey.startsWith('u:')) {
-                    const parsed = Number(r.participantKey.slice(2));
+            for (const r of roundGroups) {
+                if (typeof r._id === 'string' && r._id.startsWith('u:')) {
+                    const parsed = Number(r._id.slice(2));
                     if (Number.isSafeInteger(parsed) && !excludedStaff.has(parsed)) uidSet.add(parsed);
                 }
             }
-            for (const r of statusRows) {
-                if (typeof r.uid === 'number' && Number.isSafeInteger(r.uid) && !excludedStaff.has(r.uid)) {
-                    uidSet.add(r.uid);
+            for (const r of statusGroups) {
+                if (typeof r._id === 'number' && Number.isSafeInteger(r._id) && !excludedStaff.has(r._id)) {
+                    uidSet.add(r._id);
                 }
             }
         }
@@ -659,6 +700,18 @@ export async function collectCoursePortraitData(params: {
         }
     }
 
+    // Batch-load real problem rawMax so non-100-point problems compute accurate score ratios
+    const allPidsForMax: number[] = [];
+    for (const { cdoc } of validDocs) {
+        if (Array.isArray(cdoc.pids)) allPidsForMax.push(...cdoc.pids);
+    }
+    for (const list of roundsByTid.values()) {
+        for (const r of list) {
+            if (Array.isArray(r.paperPids)) allPidsForMax.push(...r.paperPids);
+        }
+    }
+    const rawMaxByPid = await loadRawMaxByPid(domainId, allPidsForMax);
+
     // Assemble PortraitEngineSourceInput[]
     const engineSources: PortraitEngineSourceInput[] = validDocs.map(({ item, cdoc }) => {
         const hex = cdoc.docId.toHexString();
@@ -682,17 +735,19 @@ export async function collectCoursePortraitData(params: {
             for (const [uid, userRounds] of byUid) {
                 const chosen = selectRound(cfg.settings, userRounds);
                 if (!chosen) continue;
+                const hasActivity = (chosen.total || 0) > 0 || (chosen.accept || 0) > 0 || participatedUids.has(uid);
+                if (!hasActivity) continue;
                 participatedUids.add(uid);
                 if (cfg.settings.codePolicy === 'acm') {
                     const maxAccept = Math.max(1, (chosen.paperPids?.length || cdoc.pids?.length || 1));
                     scoresByUid.set(uid, Math.max(0, Math.min(1, (chosen.accept || 0) / maxAccept)));
                 } else {
-                    const maxPts = setConfigMaxScore(cdoc, chosen);
+                    const maxPts = setConfigMaxScore(cdoc, chosen, rawMaxByPid);
                     scoresByUid.set(uid, Math.max(0, Math.min(1, (chosen.total || 0) / maxPts)));
                 }
             }
         } else {
-            const maxPts = legacyMaxScore(cdoc);
+            const maxPts = legacyMaxScore(cdoc, rawMaxByPid);
             for (const st of legacyStatusByTid.get(hex) ?? []) {
                 const val = cdoc.rule === 'acm' ? (st.accept ?? 0) : (st.score ?? 0);
                 if (val > 0 || participatedUids.has(st.uid)) {

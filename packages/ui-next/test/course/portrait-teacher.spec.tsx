@@ -585,4 +585,60 @@ describe('course portrait teacher workbench & classroom projection mode', () => 
     expect(await screen.findByText('当前活跃作答人数少于 8 人，已启用个人特征模式')).toBeTruthy();
     expect(screen.getByText('张三丰')).toBeTruthy();
   });
+
+  it('clears stale cluster filter after recompute and lets teachers uncheck invalid sources in the source picker', async () => {
+    const DELETED_HW_ID = '66b700000000000000000b99';
+    const base = basePortraitPayload();
+    currentServerState = basePortraitPayload({
+      config: {
+        ...base.config,
+        sources: [
+          ...base.config.sources,
+          { tid: DELETED_HW_ID, optional: false },
+        ],
+      },
+      result: {
+        ...base.result,
+        invalidSourceTids: [DELETED_HW_ID],
+      },
+    });
+
+    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit?tab=portrait`);
+    const user = userEvent.setup();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(makeEditorData())}>
+        <CourseEditPage />
+      </BootstrapProvider>,
+    );
+
+    expect(await screen.findByText('已失效')).toBeTruthy();
+    // Filter by cluster c_1 (DDL 踩点大师) -> only 李莫愁 shown
+    const filterButtons = screen.getAllByRole('button', { name: '筛选' });
+    await user.click(filterButtons[1]);
+    expect(screen.queryByText('张三丰')).toBeNull();
+    expect(screen.getByText('李莫愁')).toBeTruthy();
+
+    // Open source picker, uncheck the deleted invalid source, and confirm
+    await user.click(screen.getByRole('button', { name: '添加作业' }));
+    const pickerDialog = await screen.findByRole('dialog', { name: '选择纳入画像的题目集' });
+    const invalidCheckbox = within(pickerDialog).getByRole('checkbox', { name: new RegExp(DELETED_HW_ID.slice(-6)) });
+    await user.click(invalidCheckbox);
+
+    // Simulate server returning fewer clusters where c_1 no longer exists
+    currentServerState = basePortraitPayload({
+      result: {
+        ...base.result,
+        clusters: [base.result.clusters[0]],
+        invalidSourceTids: [],
+      },
+    });
+
+    await user.click(within(pickerDialog).getByRole('button', { name: /确认并重算/ }));
+    await waitFor(() => {
+      expect(configPosts).toHaveLength(1);
+    });
+    expect(configPosts[0].sources).toEqual(base.config.sources);
+    // Stale c_1 filter was automatically cleared so 张三丰 is visible again
+    expect(await screen.findByText('张三丰')).toBeTruthy();
+  });
 });

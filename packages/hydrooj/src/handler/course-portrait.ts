@@ -23,7 +23,7 @@ import {
     ValidationError,
 } from '../error';
 import type { TrainingDoc } from '../interface';
-import { assertCourseAccessible, canManageCourse, courseUserGroupIds, isCourseHidden } from '../lib/course-access';
+import { assertCourseAccessible, canManageCourse, isCourseHidden } from '../lib/course-access';
 import { computeCoursePortrait } from '../lib/course-portrait-engine';
 import { csvTable } from '../lib/course-video-csv';
 import { isCourseKind } from '../lib/training-kind';
@@ -56,15 +56,10 @@ async function loadCourseOrThrow(domainId: string, tid: ObjectId): Promise<Train
 
 async function assertCanManageCoursePortrait(handler: Handler, domainId: string, tdoc: TrainingDoc): Promise<void> {
     if (canManageCourse(handler.user, tdoc, PERM.PERM_EDIT_COURSE)) return;
-    const myGroups = await courseUserGroupIds(domainId, handler.user._id);
-    const accessible = !isCourseHidden(tdoc)
-        && (!(tdoc.courseGroupIds || []).length || (await assertCourseAccessible(domainId, handler.user._id, tdoc).then(() => true, () => false)) || myGroups.size > 0);
-    if (!accessible) {
-        if ((tdoc.courseGroupIds || []).length) {
-            await assertCourseAccessible(domainId, handler.user._id, tdoc);
-        }
-        if (isCourseHidden(tdoc)) throw new ValidationError('tid', null, localizedErrorText`该课程已隐藏`);
+    if (isCourseHidden(tdoc)) {
+        throw new ValidationError('tid', null, localizedErrorText`该课程已隐藏`);
     }
+    await assertCourseAccessible(domainId, handler.user._id, tdoc);
     throw new PermissionError(PERM.PERM_EDIT_COURSE);
 }
 
@@ -399,8 +394,6 @@ class CoursePortraitConfigHandler extends Handler {
             throw new ValidationError('config', null, localizedErrorText`画像配置参数无效：${msg}`);
         }
 
-        await assertAuthorizedPortraitSources(domainId, this.user, course, parsedInput.sources);
-
         const now = new Date();
         let latestIdentities = new Map<number, StudentIdentityView>();
         const saved = await saveCoursePortraitCas({
@@ -409,6 +402,11 @@ class CoursePortraitConfigHandler extends Handler {
             actorUid: this.user._id,
             now,
             input: parsedInput,
+            validateBeforeWrite: async (existing) => {
+                const persistedTids = new Set((existing?.config.sources ?? []).map((s) => s.tid));
+                const addedSources = parsedInput.sources.filter((s) => !persistedTids.has(s.tid));
+                await assertAuthorizedPortraitSources(domainId, this.user, course, addedSources);
+            },
             computeForRevision: async (_rev, cfg) => {
                 const computed = await computePortraitAndIdentities(domainId, course, cfg, now);
                 latestIdentities = computed.identitiesByUid;

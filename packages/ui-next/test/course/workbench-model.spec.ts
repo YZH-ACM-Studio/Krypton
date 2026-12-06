@@ -81,7 +81,7 @@ const RAW_CHAPTERS: Record<string, unknown>[] = [
   },
 ];
 
-type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'settings';
+type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'portrait' | 'settings';
 
 interface ChapterCounts {
   videos: number;
@@ -305,7 +305,7 @@ describe('course workbench model', () => {
 
   it('keeps known course tabs and falls back to chapters', async () => {
     const model = await loadModel();
-    const tabs: CourseTab[] = ['chapters', 'students', 'exam', 'mindmap', 'videos', 'settings'];
+    const tabs: CourseTab[] = ['chapters', 'students', 'exam', 'mindmap', 'videos', 'portrait', 'settings'];
     for (const tab of tabs) expect(model.parseCourseTab(tab)).toBe(tab);
     const illegal: unknown[] = [null, undefined, '', 'chapter', 'VIDEOS', 1, { tab: 'exam' }];
     for (const value of illegal) expect(model.parseCourseTab(value)).toBe('chapters');

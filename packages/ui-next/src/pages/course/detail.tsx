@@ -38,6 +38,7 @@ import { ChapterOutline } from './chapter-outline';
 import { useChapterQuery } from './chapter-query';
 import { CourseExamCard } from './course-exam-card';
 import { CourseMindmapView } from './mindmap';
+import { StudentPortraitView } from './portrait/student-portrait-view';
 import {
   courseAssignsUserGroups,
   readCourseExam,
@@ -311,7 +312,8 @@ export function CourseDetailPage() {
     canDownloadFiles: boolean;
     tsdoc?: CourseRecord;
     files: CourseFile[];
-    view: 'overview' | 'mindmap' | 'roster';
+    view: 'overview' | 'mindmap' | 'portrait' | 'roster';
+    portraitPublished?: boolean;
     courseMindmap: CourseMindmapData | null;
     staleReferencedProblemSetIds?: string[];
     integrityControlled?: boolean;
@@ -334,7 +336,14 @@ export function CourseDetailPage() {
   const activeChapter = chapters.find((chapter) => chapter._id === activeId) || chapters[0];
   const chapterSections = activeChapter?.sections || [];
   const activeSection = chapterSections.find((section) => section._id === activeSectionId) || null;
-  const activeView = data.view === 'mindmap' ? 'mindmap' : data.view === 'roster' ? 'roster' : 'overview';
+  const portraitPublished = data.portraitPublished === true;
+  const activeView: 'overview' | 'mindmap' | 'portrait' | 'roster' = data.view === 'mindmap'
+    ? 'mindmap'
+    : data.view === 'portrait' && portraitPublished
+      ? 'portrait'
+      : data.view === 'roster'
+        ? 'roster'
+        : 'overview';
   const [outlineOpen, setOutlineOpen] = useState(false);
   useEffect(() => {
     // WeChat's webview reports a wide layout width and mishandles the fixed grid.
@@ -356,10 +365,13 @@ export function CourseDetailPage() {
     setOutlineOpen(false);
   };
 
-  const viewItems: MiniTabItem<'overview' | 'mindmap' | 'roster'>[] = [
+  const viewItems: MiniTabItem<'overview' | 'mindmap' | 'portrait' | 'roster'>[] = [
     { value: 'overview', label: '内容', href: `/course/${tid}` },
     { value: 'mindmap', label: '知识导图', href: `/course/${tid}?view=mindmap` },
   ];
+  if (portraitPublished) {
+    viewItems.push({ value: 'portrait', label: '我的画像', href: `/course/${tid}?view=portrait` });
+  }
   if (data.canViewRoster) {
     viewItems.push({ value: 'roster', label: '名单', icon: Users, href: `/course/${tid}?view=roster` });
   }
@@ -390,7 +402,9 @@ export function CourseDetailPage() {
               href={
                 activeView === 'mindmap'
                   ? `/course/${tid}/edit#course-mindmap-settings`
-                  : `/course/${tid}/edit?chapter=${activeChapter?._id || ''}`
+                  : activeView === 'portrait'
+                    ? `/course/${tid}/edit?tab=portrait`
+                    : `/course/${tid}/edit?chapter=${activeChapter?._id || ''}`
               }
             >
               <Pencil strokeWidth={1.75} />
@@ -435,7 +449,7 @@ export function CourseDetailPage() {
         ) : null}
       </Toolbar>
       <div className="shrink-0 border-b border-line px-2 py-1.5">
-        <MiniTabs<'overview' | 'mindmap' | 'roster'> aria-label="课程视图" size="sm" value={activeView} items={viewItems} />
+        <MiniTabs<'overview' | 'mindmap' | 'portrait' | 'roster'> aria-label="课程视图" size="sm" value={activeView} items={viewItems} />
       </div>
       {/* ds-allow DS004: 左栏 18rem 加剩余内容的工作区分栏，间距档位写不出这条轨道 */}
       {/* WeChat's webview collapses a fixed-height grid when the panes are min-h-0, and the outline paints over the chapter. Below lg the grid only grows with the page. */}
@@ -505,6 +519,8 @@ export function CourseDetailPage() {
               canManage={data.canManage}
               integrityControlled={data.integrityControlled === true}
             />
+          ) : activeView === 'portrait' ? (
+            <StudentPortraitView courseId={tid} />
           ) : activeView === 'roster' ? (
             <PracticeRosterCard
               className="mt-0"

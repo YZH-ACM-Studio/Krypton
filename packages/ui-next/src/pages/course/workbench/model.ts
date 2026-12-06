@@ -1,7 +1,7 @@
 import type { DomainUserOption } from '@/components/domain-user-search';
 import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, CourseFile, CourseRecord, GroupRefView, SectionDraft } from '../types';
 
-export type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'settings';
+export type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'portrait' | 'settings';
 
 const EXAM_GATE_BLOCK = '这一章是结业考试的解锁条件，先在「结业考试」里改掉';
 
@@ -12,6 +12,7 @@ export function parseCourseTab(value: unknown): CourseTab {
     || value === 'exam'
     || value === 'mindmap'
     || value === 'videos'
+    || value === 'portrait'
     || value === 'settings'
   ) {
     return value;
@@ -26,6 +27,7 @@ export const COURSE_TABS: ReadonlyArray<{ value: CourseTab; label: string }> = [
   { value: 'exam', label: '结业考试' },
   { value: 'mindmap', label: '导图' },
   { value: 'videos', label: '观看统计' },
+  { value: 'portrait', label: '学情画像' },
   { value: 'settings', label: '设置' },
 ];
 

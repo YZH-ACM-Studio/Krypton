@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, LineChart, PieChart } from 'echarts/charts';
+import { BarChart, LineChart, PieChart, ScatterChart } from 'echarts/charts';
 import { DataZoomComponent, GridComponent, LegendComponent, TooltipComponent } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { cn } from '@/lib/cn';
@@ -9,22 +9,26 @@ import { applyEchartDefaults, type KryptonEChartsOption } from './echart-theme';
 
 export type { KryptonEChartsOption };
 
-echarts.use([BarChart, LineChart, PieChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, CanvasRenderer]);
+echarts.use([BarChart, LineChart, PieChart, ScatterChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, CanvasRenderer]);
 
 export function EChart({
   option,
   className,
   heightClassName,
+  onSeriesClick,
 }: {
   option: KryptonEChartsOption;
   className?: string;
   heightClassName?: string;
+  onSeriesClick?: (seriesName: string) => void;
 }) {
   const colorMode = useColorMode();
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
   const optionRef = useRef(option);
   optionRef.current = option;
+  const clickHandlerRef = useRef(onSeriesClick);
+  clickHandlerRef.current = onSeriesClick;
 
   useLayoutEffect(() => {
     const el = containerRef.current;
@@ -46,6 +50,16 @@ export function EChart({
         chart.dispose();
         chartRef.current = null;
         throw error;
+      }
+      if (typeof chart.on === 'function') {
+        chart.on('click', (params: unknown) => {
+          if (typeof params === 'object' && params !== null && 'seriesName' in params) {
+            const name = Reflect.get(params, 'seriesName');
+            if (typeof name === 'string' && name !== '') {
+              clickHandlerRef.current?.(name);
+            }
+          }
+        });
       }
     };
 

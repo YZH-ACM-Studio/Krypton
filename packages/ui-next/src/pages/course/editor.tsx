@@ -36,6 +36,7 @@ import {
   type CourseEditorPageData,
   type CourseTab,
 } from './workbench/model';
+import { CoursePortraitTab } from './portrait/teacher-portrait-tab';
 import { OutlinePanel } from './workbench/outline-panel';
 import { CourseSettingsTab } from './workbench/settings-tab';
 import { CourseStudentsTab } from './workbench/students-tab';
@@ -551,6 +552,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
       </form>
       {/* Outline buttons omit type. This host is outside the form so they cannot submit the course. */}
       <div ref={setMindmapHost} hidden={!mindmapLayout} className={mindmapLayout ? 'contents' : undefined} />
+      <CoursePortraitTab courseId={courseId} active={tab === 'portrait'} />
       </div>
       <SaveBar
         dirtyCount={dirty ? 1 : 0}

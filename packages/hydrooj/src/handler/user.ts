@@ -35,6 +35,15 @@ import {
     type ProfileCompletionItem,
 } from '../lib/user-profile-progress';
 import { getUserRecordStatistics, profileStatisticsPayload } from '../lib/user-record-statistics';
+import {
+    ACCEPTED_SOLUTION_STATUS,
+    pickProblemDictForSolutions,
+    projectUserSolutionSummary,
+    resolveViewableUserSolutionProblems,
+    USER_SOLUTION_SUMMARY_PROJECTION,
+    userSolutionViewMode,
+    viewableSolutionFilter,
+} from '../lib/user-solutions';
 import { verifyTFA } from '../lib/verifyTFA';
 import BlackListModel from '../model/blacklist';
 import { PERM, PRIV, STATUS } from '../model/builtin';
@@ -687,15 +696,35 @@ class UserDetailHandler extends Handler {
             tdocs,
             daily,
         };
-        if (this.user.hasPerm(PERM.PERM_VIEW_PROBLEM_SOLUTION)) {
-            const solutionDocs = await SolutionModel.getByUser(domainId, uid).limit(10).toArray();
-            this.response.body.psdocs = solutionDocs;
-            this.response.body.pdict = await problem.getListViewableAuthorized(
+        const solutionViewMode = userSolutionViewMode(this.user);
+        if (solutionViewMode !== 'none') {
+            const { viewablePids, pdict } = await resolveViewableUserSolutionProblems(
+                {
+                    listSolutionParentIds: (d, targetUid) => SolutionModel.getParentIdsByUser(d, targetUid),
+                    getViewableProblems: (d, pids, viewer, projection) =>
+                        problem.getListViewableAuthorized(d, pids, viewer, [...projection], false, true),
+                    getAcceptedProblemIds: async (d, viewerUid, pids) => {
+                        const rows = await problem
+                            .getMultiStatus(d, { uid: viewerUid, status: ACCEPTED_SOLUTION_STATUS, docId: { $in: pids } })
+                            .project({ docId: 1 })
+                            .toArray();
+                        return rows.map((row) => row.docId);
+                    },
+                    projection: problem.PROJECTION_LIST,
+                },
                 domainId,
-                solutionDocs.map((i) => i.parentId),
+                uid,
                 this.user,
-                problem.PROJECTION_LIST,
             );
+            const solutionDocs = viewablePids.length
+                ? await SolutionModel.getByUser(domainId, uid, viewableSolutionFilter(viewablePids))
+                      .project(USER_SOLUTION_SUMMARY_PROJECTION)
+                      .limit(10)
+                      .toArray()
+                : [];
+            const summaries = solutionDocs.map((doc) => projectUserSolutionSummary(doc));
+            this.response.body.psdocs = summaries;
+            this.response.body.pdict = pickProblemDictForSolutions(pdict, summaries);
         }
         this.UiContext.extraTitleContent = udoc.uname;
     }
@@ -705,31 +734,43 @@ class UserSolutionListHandler extends Handler {
     @param('uid', Types.Int)
     @param('page', Types.PositiveInt, true)
     async get(domainId: string, uid: number, page = 1) {
-        this.checkPerm(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        if (userSolutionViewMode(this.user) === 'none') {
+            this.checkPerm(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        }
         if (uid === 0) throw new UserNotFoundError(0);
         const udoc = await user.getById(domainId, uid);
         if (!udoc) throw new UserNotFoundError(uid);
-        const [solutionDocs, pageCount, count] = await this.paginate(
-            SolutionModel.getByUser(domainId, uid),
-            page,
-            'solution',
+        const { viewablePids, pdict } = await resolveViewableUserSolutionProblems(
+            {
+                listSolutionParentIds: (d, targetUid) => SolutionModel.getParentIdsByUser(d, targetUid),
+                getViewableProblems: (d, pids, viewer, projection) =>
+                    problem.getListViewableAuthorized(d, pids, viewer, [...projection], false, true),
+                getAcceptedProblemIds: async (d, viewerUid, pids) => {
+                    const rows = await problem
+                        .getMultiStatus(d, { uid: viewerUid, status: ACCEPTED_SOLUTION_STATUS, docId: { $in: pids } })
+                        .project({ docId: 1 })
+                        .toArray();
+                    return rows.map((row) => row.docId);
+                },
+                projection: problem.PROJECTION_LIST,
+            },
+            domainId,
+            uid,
+            this.user,
         );
-        const psdocs = solutionDocs.map((doc) => {
-            const item = { ...doc };
-            Reflect.deleteProperty(item, 'content');
-            Reflect.deleteProperty(item, 'reply');
-            return item;
-        });
+        const [solutionDocs, pageCount, count] = viewablePids.length
+            ? await this.paginate(
+                  SolutionModel.getByUser(domainId, uid, viewableSolutionFilter(viewablePids)).project(USER_SOLUTION_SUMMARY_PROJECTION),
+                  page,
+                  'solution',
+              )
+            : [[], 0, 0];
+        const psdocs = solutionDocs.map((doc) => projectUserSolutionSummary(doc));
         this.response.template = 'user_solutions.html';
         this.response.body = {
             udoc: { _id: udoc._id, uname: udoc.uname },
             psdocs,
-            pdict: await problem.getListViewableAuthorized(
-                domainId,
-                psdocs.map((item) => item.parentId),
-                this.user,
-                problem.PROJECTION_LIST,
-            ),
+            pdict: pickProblemDictForSolutions(pdict, psdocs),
             page,
             pageCount,
             count,

@@ -12,14 +12,13 @@ interface SolutionDocument {
   _id?: unknown;
   docId?: unknown;
   parentId?: string | number;
-  title?: string;
   vote?: number;
 }
 
 interface UserSolutionsData {
   udoc?: { _id?: string | number; uname?: string };
   psdocs?: unknown;
-  pdict?: Record<string, { title?: string }>;
+  pdict?: Record<string, { pid?: string; title?: string }>;
   page?: unknown;
   pageCount?: unknown;
   count?: unknown;
@@ -78,13 +77,14 @@ export function UserSolutionsPage() {
             {psdocs.map((ps) => {
               const id = solutionId(ps.docId) || solutionId(ps._id);
               const problem = pdict[String(ps.parentId)];
-              const title = problem?.title || ps.title || '题解';
+              const displayPid = problem?.pid || ps.parentId || '—';
+              const title = problem?.title || '题解';
               const href = id && ps.parentId !== undefined && ps.parentId !== null
                 ? `${replaceRouteTokens(bs.urls.problemDetail, { PID: String(ps.parentId) })}/solution/${id}`
                 : '';
               const row = (
                 <>
-                  <span className="font-mono text-2xs text-fg-subtle">{ps.parentId ?? '—'}</span>
+                  <span className="font-mono text-2xs text-fg-subtle">{displayPid}</span>
                   <span className="truncate">{title}</span>
                   {ps.vote ? (
                     <Badge variant="outline" size="sm" className="ml-auto">

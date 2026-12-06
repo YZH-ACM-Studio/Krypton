@@ -45,8 +45,17 @@ class SolutionModel {
             .sort({ vote: -1 });
     }
 
-    static getByUser(domainId: string, uid: number) {
-        return document.getMulti(domainId, document.TYPE_PROBLEM_SOLUTION, { parentType: document.TYPE_PROBLEM, owner: uid }).sort({ _id: -1 });
+    static getByUser(domainId: string, uid: number, query: Record<string, any> = {}) {
+        return document
+            .getMulti(domainId, document.TYPE_PROBLEM_SOLUTION, { parentType: document.TYPE_PROBLEM, owner: uid, ...query })
+            .sort({ _id: -1 });
+    }
+
+    static async getParentIdsByUser(domainId: string, uid: number): Promise<number[]> {
+        const docs = await document
+            .getMulti(domainId, document.TYPE_PROBLEM_SOLUTION, { parentType: document.TYPE_PROBLEM, owner: uid }, ['parentId'])
+            .toArray();
+        return docs.map((doc) => doc.parentId);
     }
 
     static reply(domainId: string, psid: ObjectId, owner: number, content: string) {

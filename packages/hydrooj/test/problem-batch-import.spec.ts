@@ -341,6 +341,16 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
             expect(batchAfter.fingerprint).not.to.equal(batchBefore.fingerprint);
             expect(batchAfter.problems[0].fingerprint).not.to.equal(batchBefore.problems[0].fingerprint);
 
+            const cleanMinConfig = {
+                time: '1s', memory: '256m', checker_type: 'default',
+                subtasks: [
+                    { type: 'min', score: 70, cases: cases.slice(0, 7) },
+                    { type: 'min', score: 30, cases: cases.slice(7) },
+                ],
+            };
+            await fsp.writeFile(configPath, yaml.dump(cleanMinConfig));
+            await validateProblemBatchManifest(filename);
+
             const invalidConfigs = [
                 { ...config, cases },
                 { ...config, subtasks: [{ type: 'sum', cases: [] }] },
@@ -348,6 +358,20 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
                 { ...config, subtasks: [{ type: 'sum', cases: [...cases, cases[0]] }] },
                 { ...config, subtasks: [{ type: 'sum', cases: cases.map((testcase) => ({ ...testcase, output: cases[0].output })) }] },
                 { ...config, checker_type: 'testlib' },
+                {
+                    ...config,
+                    subtasks: [
+                        { type: 'min', score: 70, cases: cases.slice(0, 7).map((testcase) => ({ ...testcase, score: 10 })) },
+                        { type: 'min', score: 30, cases: cases.slice(7) },
+                    ],
+                },
+                {
+                    ...config,
+                    subtasks: [
+                        { score: 70, cases: cases.slice(0, 7).map((testcase) => ({ ...testcase, score: 10 })) },
+                        { score: 30, cases: cases.slice(7) },
+                    ],
+                },
             ];
             for (const invalid of invalidConfigs) {
                 await fsp.writeFile(configPath, yaml.dump(invalid));

@@ -9,6 +9,7 @@ import {
     normalizeProgrammingStatement,
     type ProgrammingStatement,
 } from './programming-statement';
+import { assertValidSubtaskScoring } from './problem-testdata-upload';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
@@ -690,6 +691,13 @@ export async function validateProblemBatchManifest(manifestPathInput: string): P
                 `${prefix}.testdata.config subtasks must contain explicit non-empty cases`,
                 'BATCH_IMPORT_CONFIG_INVALID',
             );
+            try {
+                assertValidSubtaskScoring(config);
+            } catch (error) {
+                throw new ProblemBatchImportError(`${prefix}.testdata.config has invalid subtask scoring`, 'BATCH_IMPORT_CONFIG_INVALID', undefined, {
+                    cause: error as Error,
+                });
+            }
             configuredCases = config.subtasks.flatMap((subtask: { cases: unknown[] }) => subtask.cases);
         }
         invariant(

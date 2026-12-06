@@ -340,6 +340,8 @@ function handlerUrl(name: string, ...kwargsList: UrlArgs[]): string {
         set_round_hand_in_paper: (routeArgs) => `/paper/${routeArgs.tid}/round/hand-in`,
         contest_virtual: (routeArgs) => `/contest/${routeArgs.tid}/virtual`,
         exam_mode_problem_detail: (routeArgs) => `/exam-mode/${routeArgs.tid}/problem/${routeArgs.pid}`,
+        exam_mode_record_list: (routeArgs) => `/exam-mode/${routeArgs.tid}/record`,
+        exam_mode_record_detail: (routeArgs) => `/exam-mode/${routeArgs.tid}/record/${routeArgs.rid}`,
         problem_file_download: (routeArgs) => `/p/${routeArgs.pid}/file/${routeArgs.filename}`,
     };
     const build = routes[name];
@@ -357,8 +359,8 @@ function acmClientUrls(tid: string): Record<string, string | null> {
         problem: null,
         submit: `/p/__PID__/submit?tid=${tid}`,
         submitCode: null,
-        recordDetail: `/record/__RID__?tid=${tid}`,
-        records: `/record?tid=${tid}&uidOrName=${CLIENT_UID}`,
+        recordDetail: `/exam-mode/${tid}/record/__RID__`,
+        records: `/exam-mode/${tid}/record`,
         ranking: `/exam-mode/${tid}/ranking`,
         clarify: `/exam-mode/${tid}/announcements`,
         print: `/exam-mode/${tid}/print`,
@@ -387,8 +389,8 @@ function paperClientUrls(tid: string, lockKind: boolean): Record<string, string 
         problem: null,
         submit: null,
         submitCode: `/paper/${tid}/submit-code/__PID__`,
-        recordDetail: `/record/__RID__?tid=${tid}`,
-        records: `/record?tid=${tid}&uidOrName=${CLIENT_UID}`,
+        recordDetail: `/exam-mode/${tid}/record/__RID__`,
+        records: `/exam-mode/${tid}/record`,
         // A running exam inherits OI: the scoreboard stays hidden until endAt.
         ranking: null,
         clarify: `/exam-mode/${tid}/announcements`,

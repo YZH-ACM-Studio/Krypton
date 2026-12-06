@@ -2323,6 +2323,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
 }
 
 class ExamModeRecordListHandler extends RecordListHandler {
+    // RecordListHandler has no prepare. The signed-in student is pinned in get().
     @param('page', Types.PositiveInt, true)
     @param('pid', Types.ProblemId, true)
     @param('tid', Types.ObjectId, true)
@@ -2388,6 +2389,19 @@ class ExamModeRecordDetailHandler extends RecordDetailHandler {
     @param('rev', Types.ObjectId, true)
     async get(_domainId: string, rid: ObjectId, download = false, rev?: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
+        // Self-test records use the pretest sentinel, not this contest id.
+        // The shell polls this same route, and the result needs compiler text
+        // and per-case output, which the formal exam payload strips.
+        if (this.contestPretestRecordAccess) {
+            const pretestTid = this.tdoc?.docId;
+            if (!pretestTid) throw new NotFoundError(localizedErrorText`Record`);
+            const pretestAccess = await ensureExamModeAccess(this, authoritativeDomainId, pretestTid, this.tdoc);
+            if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD);
+            await super.get(authoritativeDomainId, rid, download, rev);
+            if (download || this.response.redirect) return;
+            await decorateExamMode(this, this.tdoc, 'problems', 'record_detail.html', pretestAccess.previewMode, pretestAccess.teamContext);
+            return;
+        }
         // RecordDetailHandler.prepare clears tdoc for the student's own
         // non-team record. The route contest is still args.tid.
         const routeTidArg = this.args?.tid;

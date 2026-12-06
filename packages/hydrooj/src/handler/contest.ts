@@ -223,8 +223,12 @@ export function buildWorkspaceUrls(
         submit: paper ? null : url('problem_submit', { pid: '__PID__', query: { tid: tidHex } }),
         pretest: url('problem_submit', { pid: '__PID__', query: { tid: tidHex } }),
         submitCode: paper || options.useRoundRoutes ? url('paper_submit_code', { tid, pid: '__PID__' }) : null,
-        recordDetail: url('record_detail', { rid: '__RID__', query: { tid: tidHex } }),
-        records: url('record_main', { query: { tid: tidHex, uidOrName: String(options.uid) } }),
+        recordDetail: client
+            ? url('exam_mode_record_detail', { tid, rid: '__RID__' })
+            : url('record_detail', { rid: '__RID__', query: { tid: tidHex } }),
+        records: client
+            ? url('exam_mode_record_list', { tid })
+            : url('record_main', { query: { tid: tidHex, uidOrName: String(options.uid) } }),
         ranking: options.showScoreboard ? url(client ? 'exam_mode_ranking' : 'contest_scoreboard', { tid }) : null,
         clarify: options.canClarify ? url(client ? 'exam_mode_announcements' : 'contest_problemlist', { tid }) : null,
         print: client && options.allowPrint ? url('exam_mode_print', { tid }) : null,

@@ -177,6 +177,8 @@ describe('Exam Mode record code payload', () => {
         expect(sanitizeAt).to.be.greaterThan(-1);
         expect(decorateAt).to.be.greaterThan(sanitizeAt);
         expect(paperSource).to.include('if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD)');
+        expect(paperSource).to.include('if (this.contestPretestRecordAccess)');
+        expect(paperSource).to.include('String(this.user._id)');
         expect(paperSource).to.include('teamContext && !teamContext.canEditCode ? { examRecordDownloadAvailable: false } : {}');
 
         const recordSource = readFileSync(resolve(__dirname, '../src/handler/record.ts'), 'utf8');

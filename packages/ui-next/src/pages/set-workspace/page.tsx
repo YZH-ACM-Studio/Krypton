@@ -92,6 +92,7 @@ function parseLangRange(raw: unknown): Record<string, string> {
 
 function shouldLoadDrafts(ws: SetWorkspace): boolean {
   if (!ws.urls.draftList || ws.locked !== null) return false;
+  if (ws.officialRound === null && ws.mode !== 'preview') return false;
   if (ws.kind === 'paper' && ws.mode !== 'preview' && ws.window.startAt === null) return false;
   return true;
 }

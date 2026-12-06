@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, EXAM_PAPER_FINALIZE_GRACE_MS, EXAM_PAPER_HOUR_MS, STATUS, type ProblemKind } from '@hydrooj/common';
+import { createDraftConfig, EXAM_PAPER_FINALIZE_GRACE_MS, EXAM_PAPER_HOUR_MS, SET_EXPERIENCE_DEFAULTS, STATUS, type ProblemKind } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
 import {
     buildSetWorkspace,
@@ -1672,5 +1672,46 @@ describe('configured problem-set workspace', () => {
         expect(ws.groups[1].items[0]).to.include({ state: 'submitted', lastScore: null });
         expect(ws.groups[1].items[0].feedback).to.deep.equal({ score: false, verdict: false, details: false });
         expect(ws.paper).to.equal(null);
+    });
+
+    it('opens post-contest practice submit and relaxes live-only rules for ended configured contests', () => {
+        const contestDocCfg = configured('contest', 'oi');
+        contestDocCfg.setConfig.settings.experience = {
+            ...SET_EXPERIENCE_DEFAULTS,
+            autoSaveBeforeEnd: true,
+            prohibitCodePaste: true,
+        };
+        const closedRound = { id: 'round-1', roundNo: 1, startedAt: at('09:00:00'), closedAt: at('20:00:00') };
+        const base = input({
+            kind: 'contest',
+            tdoc: contestDocCfg,
+            tsdoc: statusOf({ attend: 1, startAt: at('09:00:00') }),
+            now: at('21:00:00'),
+            officialRound: closedRound,
+            problems: [problem(1, 'programming', '代码', 25)],
+            postContestPracticeOpen: true,
+        });
+        const open = buildSetWorkspace(base);
+        expect(open.phase).to.equal('ended');
+        expect(open.action.canSubmit).to.equal(true);
+        expect(open.rules?.autoSaveBeforeEnd).to.equal(false);
+        expect(open.rules?.prohibitCodePaste).to.equal(false);
+
+        const closed = buildSetWorkspace({ ...base, postContestPracticeOpen: false });
+        expect(closed.phase).to.equal('ended');
+        expect(closed.action.canSubmit).to.equal(false);
+        expect(closed.rules?.autoSaveBeforeEnd).to.equal(true);
+        expect(closed.rules?.prohibitCodePaste).to.equal(true);
+
+        for (const [kind, rule] of [['homework', 'homework'], ['paper', 'exam']] as const) {
+            const other = buildSetWorkspace({
+                ...base,
+                kind,
+                tdoc: configured(kind, rule),
+                postContestPracticeOpen: true,
+            });
+            expect(other.phase, kind).to.equal('ended');
+            expect(other.action.canSubmit, kind).to.equal(false);
+        }
     });
 });

@@ -793,6 +793,10 @@ export function isAcmWorkspace(ws: SetWorkspace): boolean {
   return ws.codePolicy === undefined ? ws.flavor === 'acm' : ws.codePolicy === 'acm';
 }
 
+export function isContestPostPractice(ws: SetWorkspace): boolean {
+  return !ws.practice && ws.kind === 'contest' && ws.phase === 'ended' && Boolean(ws.urls.practice);
+}
+
 export function railItems(ws: SetWorkspace): RailItem[] {
   const items: RailItem[] = [RAIL.overview, RAIL.problems, RAIL.records];
   if (ws.practice) return items;

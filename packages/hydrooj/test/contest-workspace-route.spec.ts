@@ -56,6 +56,7 @@ interface StatusDoc {
     startAt?: Date | null;
     clientFinishedAt?: Date;
     paperFinalizedAt?: Date;
+    examPaperPids?: number[];
     journal?: Array<{ pid: number; status: number; score: number }>;
 }
 
@@ -81,6 +82,8 @@ interface ContestDoc {
     participationMode?: string;
     keepScoreboardHidden?: boolean;
     allowPostContestView?: boolean;
+    allowPostContestPractice?: boolean;
+    allowPostContestSubmit?: boolean;
     setConfig?: SetConfig;
     _code?: string;
 }
@@ -1872,5 +1875,99 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(handler.response.body.pdict, 'closed paper pdict').to.deep.equal({});
         expect(handler.response.body.workspaceProblems, 'closed paper statements').to.deep.equal({});
         expect(handler.response.body.cells, 'closed paper cells').to.deep.equal([]);
+    });
+
+    it('opens in-place post-contest practice for attended configured contest students and keeps non-attendees read-only', async () => {
+        const HIDDEN_PID = 22;
+        const tid = new ObjectId('64b00000000000000000a5eb');
+        const config: SetConfig = { ...createDraftConfig('contest'), publication: 'published' };
+        config.settings.authorization = {
+            defaults: { problems: 'answer', scoreboard: true, records: 'self', afterEnd: true },
+            groups: [],
+        };
+        problemDocs.set(HIDDEN_PID, { ...statementProblem(), docId: HIDDEN_PID, pid: HIDDEN_PID, title: 'Hidden', hidden: true });
+        const doc = makeContest({
+            docId: tid,
+            rule: 'oi',
+            entryMode: 'client_required',
+            beginAt: at(-3 * HOUR),
+            endAt: at(-HOUR),
+            allowPostContestView: true,
+            allowPostContestPractice: true,
+            allowPostContestSubmit: true,
+            pids: [PROBLEM_PID, HIDDEN_PID],
+            setConfig: config,
+        });
+        const startedAt = at(-3 * HOUR);
+        const closedAt = at(-HOUR);
+        storedRounds = [{
+            _id: new ObjectId(), domainId: DOMAIN, tid, participantKey: `u:${CLIENT_UID}`, roundNo: 1,
+            state: 'closed', startedAt, closedAt, paperPids: [PROBLEM_PID, HIDDEN_PID], total: 0, passed: false,
+            detail: {}, scoreRevision: config.revision,
+        }];
+        const attended: StatusDoc = { attend: 1, startAt: startedAt, examPaperPids: [PROBLEM_PID, HIDDEN_PID] };
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+
+        // 1. Attended student after client lockout: both /contest/:tid and /paper/:tid open post-contest practice.
+        const detail = bindDetail(student, doc, attended);
+        await detail.__prepare(DOMAIN, tid);
+        await detail.get(DOMAIN, tid);
+        const detailWs = readWorkspace(detail.response.body);
+        expect(detailWs?.phase, 'detail phase').to.equal('ended');
+        expect(detailWs?.action?.canSubmit, 'detail canSubmit').to.equal(true);
+        expect(detailWs?.urls?.practice, 'detail practice url').to.equal(`/contest/${tid.toHexString()}?section=problems`);
+
+        const paper = bindPaper(student, doc, attended);
+        await paper._prepare(DOMAIN, tid);
+        await paper.get({ domainId: DOMAIN });
+        const paperWs = readWorkspace(paper.response.body);
+        expect(paperWs?.phase, 'paper phase').to.equal('ended');
+        expect(paperWs?.action?.canSubmit, 'paper canSubmit').to.equal(true);
+        expect(paperWs?.urls?.practice, 'paper practice url').to.equal(`/paper/${tid.toHexString()}?section=problems`);
+
+        // 2. View-only authorization keeps submit and practice closed on both routes.
+        const viewOnlyConfig: SetConfig = structuredClone(config);
+        viewOnlyConfig.settings.authorization = {
+            defaults: { problems: 'view', scoreboard: true, records: 'self', afterEnd: true },
+            groups: [],
+        };
+        const viewOnlyDoc = makeContest({ ...doc, setConfig: viewOnlyConfig });
+        const viewOnlyDetail = bindDetail(student, viewOnlyDoc, attended);
+        await viewOnlyDetail.__prepare(DOMAIN, tid);
+        await viewOnlyDetail.get(DOMAIN, tid);
+        expect(readWorkspace(viewOnlyDetail.response.body)?.action?.canSubmit, 'view-only detail canSubmit').to.equal(false);
+        expect(readWorkspace(viewOnlyDetail.response.body)?.urls?.practice, 'view-only detail practice').to.equal(null);
+
+        const viewOnlyPaper = bindPaper(student, viewOnlyDoc, attended);
+        await viewOnlyPaper._prepare(DOMAIN, tid);
+        await viewOnlyPaper.get({ domainId: DOMAIN });
+        expect(readWorkspace(viewOnlyPaper.response.body)?.action?.canSubmit, 'view-only paper canSubmit').to.equal(false);
+        expect(readWorkspace(viewOnlyPaper.response.body)?.urls?.practice, 'view-only paper practice').to.equal(null);
+
+        // 3. During the 30-minute client lockout window, practice stays closed.
+        const lockoutDoc = makeContest({ ...doc, endAt: at(-10 * 60 * 1000) });
+        const lockoutDetail = bindDetail(student, lockoutDoc, attended);
+        await lockoutDetail.__prepare(DOMAIN, tid);
+        await lockoutDetail.get(DOMAIN, tid);
+        expect(readWorkspace(lockoutDetail.response.body)?.action?.canSubmit, 'lockout detail canSubmit').to.equal(false);
+        expect(readWorkspace(lockoutDetail.response.body)?.urls?.practice, 'lockout detail practice').to.equal(null);
+
+        const lockoutPaper = bindPaper(student, lockoutDoc, attended);
+        await lockoutPaper._prepare(DOMAIN, tid);
+        await lockoutPaper.get({ domainId: DOMAIN });
+        expect(readWorkspace(lockoutPaper.response.body)?.action?.canSubmit, 'lockout paper canSubmit').to.equal(false);
+        expect(readWorkspace(lockoutPaper.response.body)?.urls?.practice, 'lockout paper practice').to.equal(null);
+
+        // 4. Non-attendee sees public contest problems read-only, never hidden problems, and gets no practice URL.
+        storedRounds = [];
+        const nonAttendeeDetail = bindDetail(student, doc, null);
+        await nonAttendeeDetail.__prepare(DOMAIN, tid);
+        await nonAttendeeDetail.get(DOMAIN, tid);
+        const nonAttendeeWs = readWorkspace(nonAttendeeDetail.response.body);
+        expect(nonAttendeeWs?.phase, 'non-attendee phase').to.equal('ended');
+        expect(nonAttendeeWs?.action?.canSubmit, 'non-attendee canSubmit').to.equal(false);
+        expect(nonAttendeeWs?.urls?.practice, 'non-attendee practice url').to.equal(null);
+        const visiblePids = (nonAttendeeWs?.groups ?? []).flatMap((group) => (group.items ?? []).map((item) => item.pid));
+        expect(visiblePids, 'non-attendee visible pids').to.deep.equal([PROBLEM_PID]);
     });
 });

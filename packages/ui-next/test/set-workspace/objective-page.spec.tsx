@@ -48,7 +48,7 @@ const LOCK_NOTE = '提交后这一题型不能再修改。';
 const SINGLE_LOCK_NOTE = '判断题和单选题会一起锁定。';
 
 type User = ReturnType<typeof userEvent.setup>;
-type WorkspaceKind = 'homework' | 'paper';
+type WorkspaceKind = 'homework' | 'paper' | 'contest';
 
 interface WorkspacePatch {
   phase?: SetWorkspace['phase'];
@@ -59,6 +59,7 @@ interface WorkspacePatch {
   paper?: SetWorkspace['paper'];
   totals?: Partial<SetWorkspace['totals']>;
   window?: Partial<SetWorkspace['window']>;
+  urls?: Partial<SetWorkspace['urls']>;
 }
 
 interface ObjectivePageProps {
@@ -213,12 +214,12 @@ function paperFacts(submitByKind: boolean, lockedKinds: string[] = []): WsPaper 
 }
 
 function workspace(kind: WorkspaceKind, group: WsGroup, patch: WorkspacePatch = {}): SetWorkspace {
-  const overview = kind === 'homework' ? `/homework/${TID}` : `/paper/${TID}`;
+  const overview = kind === 'homework' ? `/homework/${TID}` : kind === 'contest' ? `/contest/${TID}` : `/paper/${TID}`;
   const base: SetWorkspace = {
     kind,
     codePolicy: 'highest',
     officialRound: patch.paper?.submitByKind ? undefined : { id: 'round-1', roundNo: 1, startedAt: NOW_ISO, closedAt: null },
-    flavor: kind,
+    flavor: kind === 'contest' ? 'oi' : kind,
     tid: TID,
     title: kind === 'homework' ? '第三次作业' : '期中考试',
     description: '',
@@ -295,6 +296,7 @@ function workspace(kind: WorkspaceKind, group: WsGroup, patch: WorkspacePatch = 
     window: { ...base.window, ...patch.window },
     totals: { ...base.totals, ...patch.totals },
     action: { ...base.action, ...patch.action },
+    urls: { ...base.urls, ...patch.urls },
     paper: patch.paper === undefined ? base.paper : patch.paper,
   };
 }
@@ -1140,5 +1142,26 @@ describe('objective kind page', () => {
     if (!call) throw new TypeError('missing round save');
     expect(call.path).toBe(`/paper/${TID}/round/save`);
     expect(saveItems(call.body)).toEqual([{ pid: 201, answers: { main: 'B' } }]);
+  });
+
+  it('keeps objective questions read-only during contest post-contest practice even when action.canSubmit is true', async () => {
+    const row = item(201, '2-1', 'single', 5, 'correct');
+    const group = groupOf('single', '单选题', [row], 5);
+    await renderPage({
+      ws: workspace('contest', group, {
+        phase: 'ended',
+        action: { canSubmit: true },
+        urls: { practice: `/contest/${TID}?section=problems` },
+      }),
+      group,
+      problems: problemsOf([[201, [singleQuestion()], '赛后补题单选']]),
+      drafts: new Map([[201, draftOf({ main: 'A' })]]),
+      onDraftsChange: vi.fn<(drafts: DraftMap) => void>(),
+    });
+
+    expectAnswerControls(true);
+    expect(screen.getByText('补题时本题型仅供查看。')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /保存本题型/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^提交/ })).toBeNull();
   });
 });

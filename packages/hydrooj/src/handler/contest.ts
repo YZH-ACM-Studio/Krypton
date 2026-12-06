@@ -54,6 +54,7 @@ import {
 } from '../lib/homework-objective-verdict';
 import { canManageTeachContainer } from '../lib/teach-access';
 import { storedSetConfigOrNull } from '../lib/set-publication';
+import { canUseSetCapability } from '../lib/set-permissions';
 import { assertSetPreviewWindow } from '../lib/set-participation-access';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
@@ -467,11 +468,28 @@ async function contestWorkspaceFields(
     // unlocks the workspace and keeps canSubmit false; tsdoc stays unchanged.
     const mode: SetWorkspace['mode'] = (canManage || facts.schoolPreview) ? 'preview' : 'browser';
     const canManageContest = !!(handler.user.own(handler.tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST));
-    const configured = storedSetConfigOrNull(handler.tdoc) !== null;
+    const config = storedSetConfigOrNull(handler.tdoc);
+    const configured = config !== null;
     const official = configured && mode !== 'preview' && !facts.postContestViewClosed && !handler.clientOnlyView
         ? await loadSetStudentState(handler.tdoc, handler.user._id, facts.team?.teamId, now) : null;
-    const visiblePids = configured && mode !== 'preview' ? official?.pids ?? []
+    const configuredEndedFallback = config?.purpose === 'contest' && mode !== 'preview'
+        && !official?.round
+        && contest.isDone(handler.tdoc)
+        && !facts.postContestViewClosed
+        && !handler.clientOnlyView
+        && official?.permissions?.problems !== 'hidden'
+        && official?.permissions?.afterEnd !== false;
+    const visiblePids = configured && mode !== 'preview'
+        ? (configuredEndedFallback
+            ? studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest)
+            : official?.pids ?? [])
         : studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest);
+    const postContestPracticeOpen = facts.postContestPracticeOpen && (!configured || (
+        config.purpose === 'contest'
+        && mode === 'browser'
+        && official?.round != null
+        && (!official.permissions || (official.permissions.afterEnd && official.permissions.problems === 'answer'))
+    ));
     const clientOnly = handler.clientOnlyView;
     const showScoreboard = !clientOnly && (await contest.canShowScoreboardForUser.call(handler, handler.tdoc, true));
     const canClarify = !clientOnly && handler.tsdoc?.attend === 1 && contest.isOngoing(handler.tdoc);
@@ -494,11 +512,11 @@ async function contestWorkspaceFields(
         canClarify,
         allowPrint: !!handler.tdoc.allowPrint,
         canAttend,
-        practiceOpen: facts.postContestPracticeOpen,
+        practiceOpen: postContestPracticeOpen,
         virtualAvailable,
         teamAcm: contest.getParticipationMode(handler.tdoc) === 'team' && team !== null,
         submitByKind: false,
-        useRoundRoutes: storedSetConfigOrNull(handler.tdoc) !== null,
+        useRoundRoutes: configured,
     });
     const clarificationDocs = await contest.getMultiClarification(authoritativeDomainId, tid, handler.user._id);
     const teamMode = contest.getParticipationMode(handler.tdoc) === 'team';
@@ -516,7 +534,7 @@ async function contestWorkspaceFields(
         invitationRequired: configured && !!handler.tdoc._code && !handler.tsdoc?.attend,
         canUnrank: !clientOnly && contestCanUnrank(handler.tdoc, handler.tsdoc, mode),
         canShowScoreboard: showScoreboard,
-        postContestPracticeOpen: facts.postContestPracticeOpen,
+        postContestPracticeOpen,
         postContestViewClosed: facts.postContestViewClosed,
         virtualAvailable,
         canClarify,
@@ -1252,6 +1270,16 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
             canManageContest
         );
         const visiblePids = await this.studentVisibleProblemPids();
+        const endedPublicFallback = storedSetConfigOrNull(this.tdoc)?.purpose === 'contest'
+            && contestEnded
+            && !postContestViewClosed
+            && !this.clientOnlyView
+            && !canManageContest
+            && visiblePids.length === 0
+            && await canUseSetCapability(this.tdoc, this.user, 'view');
+        const tablePids = endedPublicFallback
+            ? studentContestProblemPids(this.tdoc, this.tsdoc, canManageContest)
+            : visiblePids;
         const studentTdoc = await this.projectLoadedContestForStudent();
         const [udict, pdict, teamContext, teamCount] = await Promise.all([
             user.getList(authoritativeDomainId, [this.tdoc.owner]),
@@ -1259,7 +1287,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
                 ? readContestProblemTable(
                       authoritativeDomainId,
                       this.user,
-                      visiblePids,
+                      tablePids,
                       // PROJECTION_CONTEST_LIST omits nSubmit/nAccept/difficulty/tag —
                       // include them so the detail page can show real pass/submit
                       // counts in its problem table.
@@ -1284,7 +1312,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
             tsdoc: this.tsdocAsPublic(),
             udict,
             pdict,
-            pids: visiblePids.filter((pid) => pdict[pid]),
+            pids: tablePids.filter((pid) => pdict[pid]),
             psdict,
             team: teamContext.team,
             teamStatus: publicTeamStatus(teamContext.status),
@@ -1320,7 +1348,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         if (this.tdoc.docId instanceof ObjectId) {
             const fields = await contestWorkspaceFields(this, authoritativeDomainId, tid, {
                 postContestViewClosed,
-                postContestPracticeOpen: postContestPractice.open,
+                postContestPracticeOpen: postContestPractice.eligible,
                 team: teamContext.team,
                 teamStatus: teamContext.status,
                 pdict,

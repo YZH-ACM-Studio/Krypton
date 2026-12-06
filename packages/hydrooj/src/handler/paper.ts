@@ -1262,11 +1262,16 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
             this.user._id, this.tdoc.rule, problems);
         const team = this.officialTeamId ? await contestTeam.getTeamByMember(domainId, this.tid, this.user._id) : null;
+        const practiceEligible = config.purpose === 'contest'
+            && mode === 'browser'
+            && official?.round != null
+            && (!official.permissions || (official.permissions.afterEnd && official.permissions.problems === 'answer'))
+            && getPostContestPracticeState(this.tdoc, this.tsdoc, now).eligible;
         const workspace = buildSetWorkspace({
             kind, tdoc: this.tdoc, tsdoc: this.tsdoc, now, mode, problems,
             ...setWorkspaceState(official), paperFacts: null,
             canAttend: invitationRequired, invitationRequired, canUnrank: false, canShowScoreboard: showRanking,
-            postContestPracticeOpen: false,
+            postContestPracticeOpen: practiceEligible,
             postContestViewClosed,
             virtualAvailable: false, canClarify,
             team: workspaceTeamOf(team, this.user._id),
@@ -1275,7 +1280,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             urls: buildWorkspaceUrls(this.url.bind(this), {
                 mode, kind, tid: this.tid, uid: this.user._id, overview: 'paper_layout', canManage,
                 teachType: teachTypeOfContestRule(this.tdoc.rule), showScoreboard: showRanking, canClarify,
-                allowPrint: !!this.tdoc.allowPrint, canAttend: invitationRequired, practiceOpen: false, virtualAvailable: false,
+                allowPrint: !!this.tdoc.allowPrint, canAttend: invitationRequired, practiceOpen: practiceEligible, virtualAvailable: false,
                 teamAcm: team !== null, submitByKind: false, useRoundRoutes: true,
             }),
         });

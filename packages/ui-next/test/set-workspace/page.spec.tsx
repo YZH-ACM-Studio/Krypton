@@ -95,6 +95,8 @@ interface WorkspaceOptions {
   canFinalize?: boolean;
   canSubmit?: boolean;
   paper?: WsPaper | null;
+  codePolicy?: SetWorkspace['codePolicy'];
+  officialRound?: SetWorkspace['officialRound'];
   practice?: SetWorkspace['practice'];
   rules?: SetWorkspace['rules'];
   urls?: Partial<WsUrls>;
@@ -238,6 +240,8 @@ function workspace(options: WorkspaceOptions = {}): SetWorkspace {
     kind,
     flavor,
     practice: options.practice,
+    codePolicy: options.codePolicy,
+    officialRound: options.officialRound,
     rules: options.rules,
     tid: TID,
     title: TITLE,
@@ -1185,5 +1189,25 @@ describe('set workspace page', () => {
     expect(objectivePracticeLinks).toHaveLength(1);
     expect(objectivePracticeLinks[0]).toHaveAttribute('href', practiceUrl);
     expect(objectivePracticeLinks[0]).toHaveAttribute('data-variant', 'secondary');
+  });
+
+  it('skips loading formal round drafts for a browser student whose officialRound is null', async () => {
+    const CONTEST_DRAFT = `/contest/${TID}/round/answers`;
+    await openAt(`?section=problems&q=${PROGRAM_PID}`, {
+      kind: 'contest',
+      flavor: 'oi',
+      phase: 'ended',
+      mode: 'browser',
+      locked: null,
+      codePolicy: 'highest',
+      officialRound: null,
+      draftList: CONTEST_DRAFT,
+      canSubmit: false,
+    });
+
+    expect(screen.getByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+    await drain();
+    expect(transport.getJson.mock.calls.map((call) => call[0])).not.toContain(CONTEST_DRAFT);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

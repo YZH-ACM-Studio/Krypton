@@ -1,7 +1,7 @@
 import { paperAward } from '@hydrooj/common';
 import { rememberEndCode, acknowledgeEndCode, endCodeRequestId } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
-import { isAcmWorkspace } from '@/pages/set-workspace/model';
+import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, validateSaveItems } from './answers';
 import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
@@ -557,6 +557,12 @@ function fillToken(template: string, token: string, value: string): string {
   return template.replace(token, value);
 }
 
+function withPracticeQuery(template: string): string {
+  const url = new URL(template, 'http://localhost');
+  url.searchParams.set('practice', '1');
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 function locateItem(ws: SetWorkspace, pid: number): { group: WsGroup; index: number } {
   for (const group of ws.groups) {
     const index = group.items.findIndex((entry) => entry.pid === pid);
@@ -847,7 +853,7 @@ function resultWord(state: CellState): string {
 }
 
 function showVerdict(ws: SetWorkspace, item: WsItem): boolean {
-  if (ws.practice) return true;
+  if (ws.practice || isContestPostPractice(ws)) return true;
   if (item.feedback) return item.feedback.verdict;
   const kind = item.kind;
   if ((ws.kind === 'homework' || ws.kind === 'paper') && homeworkKindRevealsVerdict(kind)) return true;
@@ -907,10 +913,13 @@ export function ProgramProblemPage({
     if (practiceKey) return structured ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, sessionStorage.getItem(`${practiceKey}/${id}`) ?? '']))) : '';
     return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(draftKey) ?? '');
   }
+  const contestPostPractice = isContestPostPractice(ws);
+  const recordDetailTemplate = contestPostPractice ? withPracticeQuery(ws.urls.recordDetail) : ws.urls.recordDetail;
+  const historyRecordsUrl = contestPostPractice ? withPracticeQuery(ws.urls.records) : ws.urls.records;
   const kindLocked = ws.paper?.lockedKinds.includes(item.kind) ?? false;
   const textFill = isTextProgramFill(item.kind, config);
   const memoryGrade = textFill && ws.mode === 'preview';
-  const formalText = textFill && ws.officialRound !== undefined && ws.mode !== 'preview';
+  const formalText = textFill && ws.officialRound !== undefined && ws.mode !== 'preview' && !contestPostPractice;
   const objectiveUrl = memoryGrade ? verifyObjectiveUrl(ws) : null;
   const verifyUrl = memoryGrade ? null : verifySubmitUrl(ws);
   const practiceLanguageAvailable = textFill || (structured
@@ -1011,7 +1020,7 @@ export function ProgramProblemPage({
 
   useEffect(() => {
     if (!rid || settledRid.current === rid || (!showVerdict(ws, item) && item.feedback?.score !== true)) return undefined;
-    const recordUrl = fillToken(ws.urls.recordDetail, '__RID__', rid);
+    const recordUrl = fillToken(recordDetailTemplate, '__RID__', rid);
     let cancelled = false;
     const started = Date.now();
     const run = async () => {
@@ -1040,7 +1049,7 @@ export function ProgramProblemPage({
     return () => {
       cancelled = true;
     };
-  }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, ws.kind, ws.flavor, ws.verdictVisible, ws.objectiveVerdictVisible, ws.urls.recordDetail, ws.tid]);
+  }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
 
   function writeCode(next: string) {
     try {
@@ -1159,7 +1168,7 @@ export function ProgramProblemPage({
     setCode(next);
     if (practiceKey || ephemeralCode) return;
     writeCode(next);
-    if (!formalText) {
+    if (!formalText && !contestPostPractice) {
       try {
         rememberEndCode(ws, item.pid, next, submitLang);
       } catch (cause) {
@@ -1199,7 +1208,7 @@ export function ProgramProblemPage({
     setLang(next);
     try {
       localStorage.setItem(langStorageKey(ws.tid, item.pid), next);
-      if (!formalText) rememberEndCode(ws, item.pid, answerCode, next);
+      if (!formalText && !contestPostPractice) rememberEndCode(ws, item.pid, answerCode, next);
     } catch (cause) {
       console.error('Failed to store language', { tid: ws.tid, pid: item.pid, cause });
       setError('语言选择无法保存在本机。');
@@ -1351,6 +1360,8 @@ export function ProgramProblemPage({
         }, SUBMIT_FAILURE);
         if (typeof posted.rid !== 'string' || !posted.rid) throw new TypeError('补题回执缺少记录编号。');
         practiceOperation.current = null;
+      } else if (contestPostPractice) {
+        posted = await submitProgram(source, nextLang);
       } else if (ws.officialRound !== undefined) {
         if (!ws.officialRound || !ws.urls.submitCode) throw new Error('当前没有可提交的作答轮次，请刷新页面。');
         const autoSaveId = endCodeRequestId(ws, item.pid, source, nextLang);
@@ -1372,7 +1383,7 @@ export function ProgramProblemPage({
       } else {
         posted = await submitProgram(source, nextLang);
       }
-      if (!ws.practice) acknowledgeEndCode(ws, item.pid, source, nextLang);
+      if (!ws.practice && !contestPostPractice) acknowledgeEndCode(ws, item.pid, source, nextLang);
       if (!mounted.current) return;
       const outcome = classifySubmit(posted);
       const immediateResult = ws.practice && isRecord(posted.result) && posted.result.done === true && typeof posted.result.status === 'number'
@@ -1427,8 +1438,8 @@ export function ProgramProblemPage({
   const canPretest = canEdit && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
   const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const acm = !ws.practice && isAcmWorkspace(ws);
-  const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || (item.feedback ? item.feedback.score : reveal))
-    ? `${ws.practice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
+  const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
+    ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
     : null;
   const passed = result?.status === 1;
   const attemptText = result && !deferred && !judging && reveal && result.status !== null && acm
@@ -1437,7 +1448,7 @@ export function ProgramProblemPage({
   const timeText = result && !deferred && !judging && result.time !== null && item.feedback?.details !== false
     ? `${Math.round(result.time)}ms`
     : null;
-  const practice = ws.kind === 'contest' && ws.phase === 'ended' && ws.urls.practice ? PRACTICE_NOTE : null;
+  const practice = contestPostPractice ? PRACTICE_NOTE : null;
   const practiceHref = !canEdit && !item.excluded ? postDeadlinePracticeHref(ws, item.pid) : null;
   const paperHint = ws.kind === 'paper' && !reveal ? PAPER_NOTE : null;
   const applyVerifyResult = useCallback((target: string, patch: VerifyPollPatch) => {
@@ -1446,9 +1457,9 @@ export function ProgramProblemPage({
   }, []);
   const historyPanel = hasHistory && recordsVisible ? (
     <SubmissionHistory
-      url={ws.urls.records}
+      url={historyRecordsUrl}
       pid={item.pid}
-      detailTemplate={ws.urls.recordDetail}
+      detailTemplate={recordDetailTemplate}
       linkDetails
       allHref={sectionHref(ws, 'records')}
       refreshKey={rid && result && !result.judging ? `${rid}:done` : rid}
@@ -1549,7 +1560,7 @@ export function ProgramProblemPage({
               <WorkspaceStructuredBench
                 key={`${ws.tid}:${item.pid}`}
                 surface={surface}
-                prohibitExternalCodeInjection={!ws.practice && ws.rules?.prohibitCodePaste === true}
+                prohibitExternalCodeInjection={!ws.practice && !contestPostPractice && ws.rules?.prohibitCodePaste === true}
                 values={regionValues}
                 onChange={updateRegion}
                 kind={item.kind === 'program_fill' ? 'program_fill' : 'function'}
@@ -1562,7 +1573,7 @@ export function ProgramProblemPage({
                 recordsVisible={recordsVisible}
                 recordsCount={recordsCount}
                 onToggleRecords={hasHistory ? () => setRecordsVisible((visible) => !visible) : undefined}
-                pretest={canPretest && pretestUrl ? { url: pretestUrl, resolveRecordUrl: (recordId) => fillToken(ws.urls.recordDetail, '__RID__', recordId), samples } : undefined}
+                pretest={canPretest && pretestUrl ? { url: pretestUrl, resolveRecordUrl: (recordId) => fillToken(recordDetailTemplate, '__RID__', recordId), samples } : undefined}
                 pretestApiRef={pretestApiRef}
               />
             ) : null}
@@ -1570,7 +1581,7 @@ export function ProgramProblemPage({
             {useFullIde ? (
               <KryptonIDE
                 key={item.pid}
-                prohibitExternalCodeInjection={!ws.practice && ws.rules?.prohibitCodePaste === true}
+                prohibitExternalCodeInjection={!ws.practice && !contestPostPractice && ws.rules?.prohibitCodePaste === true}
                 mode={canEdit ? 'full' : 'readonly'}
                 className="h-full min-h-0 flex-1 rounded-none border-x-0 border-t-0"
                 langs={options.map((option) => option.value)}
@@ -1584,10 +1595,10 @@ export function ProgramProblemPage({
                 samples={samples}
                 canPretest={canPretest}
                 pretestUrl={pretestUrl ?? undefined}
-                pretestRecordUrlTemplate={ws.urls.recordDetail}
+                pretestRecordUrlTemplate={recordDetailTemplate}
                 pretestApiRef={pretestApiRef}
                 onSubmit={canEdit ? (nextLang, source) => handleSubmit(source, nextLang) : undefined}
-                submitLabel={verifyUrl ? '提交验题' : ws.practice ? '提交补题' : '提交'}
+                submitLabel={verifyUrl ? '提交验题' : (ws.practice || contestPostPractice) ? '提交补题' : '提交'}
                 showRecordsButton={hasHistory}
                 recordsVisible={recordsVisible}
                 recordsCount={recordsCount}

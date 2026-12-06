@@ -1603,4 +1603,75 @@ describe('program problem page', () => {
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     inPracticeView.unmount();
   });
+
+  it('submits configured ended contest practice via problem_submit and uses practice=1 for records and pretest', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001, { label: '7-1', title: '画地为牢', score: 20, rawMax: 100 });
+    const ws = workspace({
+      kind: 'contest',
+      flavor: 'oi',
+      phase: 'ended',
+      numbering: 'pta',
+      officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T08:00:00+08:00', closedAt: '2026-10-18T11:00:00+08:00' },
+      action: { canSubmit: true },
+      rules: { showDifficulty: false, discussion: true, prohibitCodePaste: true, autoSaveBeforeEnd: false },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: {
+        practice: `/contest/${TID}?section=problems`,
+        submit: `/p/__PID__/submit?tid=${TID}`,
+        submitCode: `/paper/${TID}/submit-code/__PID__`,
+        pretest: `/p/__PID__/submit?tid=${TID}`,
+        recordDetail: `/record/__RID__?tid=${TID}`,
+        records: `/record?tid=${TID}&uidOrName=7`,
+      },
+    });
+    seedCode(1001);
+    transport.postJson.mockResolvedValue({ rid: RID });
+    transport.getJson.mockImplementation((url) => Promise.resolve(
+      url.includes('/record?')
+        ? { rdocs: [{ _id: '656f10000000000000000099', pid: 1001, status: 1, lang: 'cc.cc17', score: 100 }] }
+        : recordBody(1, 100),
+    ));
+
+    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]), BOTH_LANGS);
+    expect(screen.getByText('比赛已结束：这里是赛后补题，提交不计入比赛成绩。')).toBeInTheDocument();
+
+    // History queries use practice=1 so hidden contest problems stay accessible.
+    await waitFor(() => expect(transport.getJson.mock.calls.some(([url]) =>
+      url.startsWith('/record?') && url.includes(`tid=${TID}`) && url.includes('practice=1') && url.includes('pid=1001'),
+    )).toBe(true));
+    const detailLink = await screen.findByRole('link', { name: '详情' });
+    expect(detailLink).toHaveAttribute('href', `/record/656f10000000000000000099?tid=${TID}&practice=1`);
+
+    // Paste is allowed during post-contest practice even when prohibitCodePaste was enabled for the live contest.
+    const editor = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('.cm-content');
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', {
+      value: { types: ['text/plain'], getData: (mime: string) => (mime === 'text/plain' ? '/* ok */' : '') },
+    });
+    act(() => {
+      editor.dispatchEvent(paste);
+    });
+    expect(editor.textContent).toContain('/* ok */');
+
+    // Submit routes through /p/:pid/submit?tid=... (never /paper/:tid/submit-code/:pid) and polls with practice=1.
+    fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    await waitFor(() => expect(transport.postJson).toHaveBeenCalledTimes(1));
+    expect(jsonCalls()[0]?.path).toBe(`/p/1001/submit?tid=${TID}`);
+    expect(jsonCalls()[0]?.body).toEqual({
+      code: expect.stringContaining(CODE),
+      lang: 'cc.cc17',
+      tid: TID,
+      examShell: false,
+    });
+    await waitFor(() => expect(transport.getJson.mock.calls.some(([url]) =>
+      url === `/record/${RID}?tid=${TID}&practice=1`,
+    )).toBe(true));
+    expect(await screen.findByText('补题得分 20 / 20')).toBeInTheDocument();
+    view.unmount();
+  });
 });

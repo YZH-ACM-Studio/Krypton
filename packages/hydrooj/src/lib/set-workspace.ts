@@ -812,6 +812,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     }
     const answered = groups.reduce((count, group) => count + group.items.filter((item) => item.state !== 'empty').length, 0);
     const contestLike = !config && (flavor === 'acm' || flavor === 'ioi' || flavor === 'oi');
+    const contestPostPractice = kind === 'contest' && phase === 'ended' && input.postContestPracticeOpen
+        && (contestLike || config?.purpose === 'contest');
     const scoredProblems = !config && concealObjective
         ? problems.filter((problem) => homeworkKindRevealsVerdict(problem.kind))
         : problems;
@@ -825,8 +827,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         : !concealObjective || scoredProblems.length > 0;
     return {
         ...(config ? { rules: {
-            autoSaveBeforeEnd: !input.practice && config.settings.experience?.autoSaveBeforeEnd === true,
-            prohibitCodePaste: !input.practice && config.settings.experience?.prohibitCodePaste === true,
+            autoSaveBeforeEnd: !input.practice && !contestPostPractice && config.settings.experience?.autoSaveBeforeEnd === true,
+            prohibitCodePaste: !input.practice && !contestPostPractice && config.settings.experience?.prohibitCodePaste === true,
             showDifficulty: config.settings.experience?.showDifficulty === true,
             discussion: config.settings.experience?.discussion !== false,
         } } : {}),
@@ -871,7 +873,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             canUnrank: input.canUnrank,
             canSubmit: input.practice ? input.practice.submitPids.length > 0 : (!input.permissions || input.permissions.problems === 'answer') && mode !== 'preview' && input.team?.role !== 'member' && (
                 (phase === 'answering' && locked === null)
-                || (contestLike && phase === 'ended' && input.postContestPracticeOpen)
+                || contestPostPractice
             ),
             attended: attended(input.tsdoc),
             canRetake: (!input.permissions || input.permissions.problems === 'answer') && input.invitationRequired !== true && input.team?.role !== 'member' && (config ? input.canRetakeRound === true : input.paperFacts?.canRetake === true),

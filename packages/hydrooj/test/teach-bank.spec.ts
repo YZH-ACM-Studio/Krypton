@@ -39,6 +39,7 @@ const ITEM_KEYS = [
     'nodePath',
     'ownerName',
     'pid',
+    'rawMax',
     'schoolShared',
     'tags',
     'title',
@@ -100,6 +101,7 @@ interface Item {
     ownerName: string;
     courseId: string | null;
     nodePath: string[];
+    rawMax: number | null;
 }
 
 interface Page {
@@ -878,6 +880,7 @@ function readItem(value: unknown): Item {
     expect(typeof value.ownerName).to.equal('string');
     expect(value.courseId === null || typeof value.courseId === 'string').to.equal(true);
     expect(isStringArray(value.nodePath)).to.equal(true);
+    expect(isNullableNumber(value.rawMax)).to.equal(true);
     if (
         typeof value.docId !== 'number'
         || typeof value.pid !== 'string'
@@ -893,6 +896,7 @@ function readItem(value: unknown): Item {
         || typeof value.ownerName !== 'string'
         || (value.courseId !== null && typeof value.courseId !== 'string')
         || !isStringArray(value.nodePath)
+        || !isNullableNumber(value.rawMax)
     ) throw new TypeError('bank item');
     let courseId: string | null;
     if (typeof value.courseId === 'string') courseId = value.courseId;
@@ -913,6 +917,7 @@ function readItem(value: unknown): Item {
         ownerName: value.ownerName,
         courseId,
         nodePath: value.nodePath,
+        rawMax: value.rawMax,
     };
 }
 
@@ -1335,6 +1340,7 @@ describe('teach bank', () => {
             ownerName: '老师甲',
             courseId: null,
             nodePath: [],
+            rawMax: 100,
         });
         expectOwners([TEACHER]);
         const second = await bank(teacher(), { type: 'oi', page: '2' });
@@ -1413,6 +1419,22 @@ describe('teach bank', () => {
         expect(fn.limits).to.deep.equal({ timeMs: null, memoryMb: null });
         const absent = await rejectionOf(() => preview(teacher(), 99, 'exam'));
         expect(absent instanceof NotFoundError).to.equal(true);
+    });
+
+    it('exposes judged rawMax from problem config for code problems and null for objective problems', async () => {
+        problems.push(
+            problem(31, {
+                config: 'subtasks:\n  - id: 1\n    score: 10\n    cases:\n      - input: 1.in\n        output: 1.out\n  - id: 2\n    score: 15\n    cases:\n      - input: 2.in\n        output: 2.out\n',
+            }),
+            problem(32, {
+                problemKind: 'single',
+                config: { type: 'objective', answers: { 1: ['A', 5] } },
+            }),
+        );
+        const page = await bank(teacher(), { type: 'exam' });
+        const byId = new Map(page.items.map((item) => [item.docId, item]));
+        expect(byId.get(31)?.rawMax).to.equal(25);
+        expect(byId.get(32)?.rawMax).to.equal(null);
     });
 
     it('fails when the knowledge source provider is not registered', async () => {

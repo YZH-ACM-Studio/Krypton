@@ -102,3 +102,44 @@ it('allows a withdrawal and replacement or lower draw quota in the same edit', a
     doc.setConfig.settings.codePolicy = 'acm';
     await assert.rejects(save());
 });
+
+it('auto-refreshes stale rawMax when unstarted and requires explicit syncRawMax with confirmation after rounds exist', async () => {
+    doc.setPoints = {
+        1: { rawMax: 25, points: 20 },
+        2: { rawMax: 20, points: 25 },
+        3: { rawMax: 100, points: 30 },
+    };
+    edit.points = { 1: 20, 2: 25, 3: 30 };
+
+    // Unstarted (0 rounds): bank maxScore for pid 1 is 10 and pid 2 is 100 -> automatically synced on save.
+    const unstarted = await save();
+    assert.equal(unstarted.confirmation, undefined);
+    assert.deepEqual(unstarted.patch?.setPoints?.[1], { rawMax: 10, points: 20 });
+    assert.deepEqual(unstarted.patch?.setPoints?.[2], { rawMax: 100, points: 25 });
+    assert.deepEqual(unstarted.changedPids?.sort((a, b) => a - b), [1, 2]);
+    assert.equal(unstarted.needsRecalc, true);
+
+    // Started (>0 rounds): editing pid 3 points without syncRawMax must NOT silently overwrite stale rawMax of pid 1 or 2.
+    issued = [{ participantKey: 'u:1', paperPids: [1, 2, 3] }];
+    const editOther = await save({ points: { 1: 20, 2: 25, 3: 40 } });
+    assert.ok(editOther.confirmation);
+    const savedOther = await save({ points: { 1: 20, 2: 25, 3: 40 }, confirm: editOther.confirmation.fingerprint, reason: '调整第 3 题分值' });
+    assert.deepEqual(savedOther.patch?.setPoints?.[1], { rawMax: 25, points: 20 });
+    assert.deepEqual(savedOther.patch?.setPoints?.[2], { rawMax: 20, points: 25 });
+    assert.deepEqual(savedOther.patch?.setPoints?.[3], { rawMax: 100, points: 40 });
+
+    // Explicit syncRawMax on started set requires confirmation + reason, updates rawMax, omits no-op total change.
+    const syncPreview = await save({ syncRawMax: [1, 2] });
+    assert.ok(syncPreview.confirmation);
+    assert.equal(syncPreview.confirmation.participants, 1);
+    assert.deepEqual(syncPreview.confirmation.changes, []);
+    const synced = await save({ syncRawMax: [1, 2], confirm: syncPreview.confirmation.fingerprint, reason: '测试数据改分后同步评测满分' });
+    assert.deepEqual(synced.patch?.setPoints?.[1], { rawMax: 10, points: 20 });
+    assert.deepEqual(synced.patch?.setPoints?.[2], { rawMax: 100, points: 25 });
+    assert.deepEqual(synced.changedPids?.sort((a, b) => a - b), [1, 2]);
+    assert.equal(synced.audit?.changed.length, 2);
+
+    // Rejects invalid syncRawMax entries (outside pool or duplicate).
+    await assert.rejects(save({ syncRawMax: [999] }));
+    await assert.rejects(save({ syncRawMax: [1, 1] }));
+});

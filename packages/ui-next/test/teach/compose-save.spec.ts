@@ -7,7 +7,7 @@ import { paperFromPayload, paperIssues, paperQuotas, paperScores } from '../../s
 import type { PaperItem, PaperStage, PaperState } from '../../src/pages/teach/paper';
 
 const transport = vi.hoisted(() => ({
-  reason: vi.fn<() => Promise<string | null>>(),
+  reason: vi.fn<(options: unknown) => Promise<string | null>>(),
   getJson: vi.fn<(path: string, fallback: string) => Promise<unknown>>(),
   postForm: vi.fn<(path: string, body: URLSearchParams, fallback: string) => Promise<Record<string, unknown>>>(),
 }));
@@ -490,5 +490,42 @@ describe('compose save', () => {
     const posted = callAt(transport.postForm.mock.calls, 0);
     expect(posted[0]).toBe(`/contest/${ROUTE_ID}/edit`);
     expect(posted[2]).toBe('保存失败');
+  });
+
+  it('sends syncRawMax in paperEdit and includes sync count in confirmation prompt', async () => {
+    const save = await loadSave();
+    const current: PaperState = {
+      ...paperState('oi', 'oi', [
+        { ...item(3661, 'programming', 20), rawMax: 25, currentRawMax: 20, syncRawMax: true },
+        { ...item(3664, 'programming', 25), rawMax: 25, currentRawMax: 25 },
+      ]),
+      setCodePolicy: 'highest',
+      revision: 9,
+      target: 45,
+    };
+    transport.postForm
+      .mockResolvedValueOnce({
+        confirmation: { fingerprint: 'fp-sync-1', participants: 42, changes: [], locked: 0, passScore: null },
+      })
+      .mockResolvedValueOnce({ revision: 10 });
+    transport.reason.mockResolvedValueOnce('同步题库测试点满分');
+
+    await save.saveComposition({ type: 'oi', id: ROUTE_ID, current });
+
+    const first = callAt(transport.postForm.mock.calls, 0);
+    expect(first[1]).toBeInstanceOf(URLSearchParams);
+    if (!(first[1] instanceof URLSearchParams)) throw new TypeError('expected URLSearchParams');
+    const firstEdit = JSON.parse(requiredParam(first[1], 'paperEdit')) as Record<string, unknown>;
+    expect(firstEdit.syncRawMax).toEqual([3661]);
+    expect(transport.reason).toHaveBeenCalledTimes(1);
+    const promptMessage = transport.reason.mock.calls[0]?.[0];
+    expect(String(promptMessage)).toContain('将同步 1 道题的评测满分基数。');
+    const second = callAt(transport.postForm.mock.calls, 1);
+    expect(second[1]).toBeInstanceOf(URLSearchParams);
+    if (!(second[1] instanceof URLSearchParams)) throw new TypeError('expected URLSearchParams');
+    const secondEdit = JSON.parse(requiredParam(second[1], 'paperEdit')) as Record<string, unknown>;
+    expect(secondEdit.syncRawMax).toEqual([3661]);
+    expect(secondEdit.confirm).toBe('fp-sync-1');
+    expect(secondEdit.reason).toBe('同步题库测试点满分');
   });
 });

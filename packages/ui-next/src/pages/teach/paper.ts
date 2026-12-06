@@ -13,6 +13,9 @@ export interface PaperItem {
   title: string;
   kind: ProblemKind;
   score: number | null;
+  rawMax?: number;
+  currentRawMax?: number;
+  syncRawMax?: boolean;
   hidden: boolean;
   stageId: number | null;
 }
@@ -71,9 +74,28 @@ function copyItem(item: PaperItem): PaperItem {
     kind: item.kind,
     ...(item.excluded ? { excluded: true } : {}),
     score: item.score,
+    ...(item.rawMax === undefined ? {} : { rawMax: item.rawMax }),
+    ...(item.currentRawMax === undefined ? {} : { currentRawMax: item.currentRawMax }),
+    ...(item.syncRawMax ? { syncRawMax: true } : {}),
     hidden: item.hidden,
     stageId: item.stageId,
   };
+}
+
+export function isCodeScaleKind(kind: ProblemKind): boolean {
+  return kind === 'programming' || kind === 'function' || kind === 'program_fill';
+}
+
+export function itemHasRawMaxDrift(item: Pick<PaperItem, 'excluded' | 'rawMax' | 'currentRawMax'>): boolean {
+  return !item.excluded
+    && typeof item.rawMax === 'number'
+    && typeof item.currentRawMax === 'number'
+    && item.rawMax !== item.currentRawMax;
+}
+
+export function itemEffectiveRawMax(item: Pick<PaperItem, 'rawMax' | 'currentRawMax' | 'syncRawMax'>): number | null {
+  const value = item.syncRawMax ? (item.currentRawMax ?? item.rawMax) : (item.rawMax ?? item.currentRawMax);
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function copyStages(stages: PaperStage[] | null): PaperStage[] | null {
@@ -294,6 +316,8 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
     title: problem.title,
     kind: problem.kind,
     score: problem.score,
+    ...(problem.rawMax === undefined ? {} : { rawMax: problem.rawMax }),
+    ...(problem.currentRawMax === undefined ? {} : { currentRawMax: problem.currentRawMax }),
     ...(problem.excluded ? { excluded: true } : {}),
     hidden: problem.hidden,
     stageId,
@@ -354,7 +378,16 @@ export function insertItems(state: PaperState, items: readonly PaperItem[], targ
   const practice = state.type === 'practice';
   let next: readonly PaperItem[] = state.items;
   for (const item of items) {
-    const score = item.score === null && scored ? defaultScoreFor(state, item.kind) : item.score;
+    const candidateRaw = item.currentRawMax ?? item.rawMax;
+    const score = item.score === null && scored
+      ? state.setCodePolicy !== undefined
+        && state.setCodePolicy !== 'acm'
+        && isCodeScaleKind(item.kind)
+        && typeof candidateRaw === 'number'
+        && validPaperPoints(candidateRaw)
+        ? candidateRaw
+        : defaultScoreFor(state, item.kind)
+      : item.score;
     const placed = copyItem({
       ...item,
       score,
@@ -388,6 +421,31 @@ export function setItemScore(state: PaperState, docId: number, score: number): P
   assertScore(score, state.setCodePolicy !== undefined);
   requireItem(state, docId);
   return { ...state, items: state.items.map((item) => (item.docId === docId ? { ...item, score } : item)) };
+}
+
+export function setItemSyncRawMax(state: PaperState, docId: number, sync: boolean): PaperState {
+  const target = requireItem(state, docId);
+  if (sync && !itemHasRawMaxDrift(target)) return state;
+  return {
+    ...state,
+    items: state.items.map((item) => {
+      if (item.docId !== docId) return item;
+      const next = copyItem(item);
+      if (sync) next.syncRawMax = true;
+      else delete next.syncRawMax;
+      return next;
+    }),
+  };
+}
+
+export function syncAllDriftedRawMax(state: PaperState): PaperState {
+  let changed = false;
+  const items = state.items.map((item) => {
+    if (!itemHasRawMaxDrift(item) || item.syncRawMax) return item;
+    changed = true;
+    return { ...copyItem(item), syncRawMax: true };
+  });
+  return changed ? { ...state, items } : state;
 }
 
 export function setGroupScore(state: PaperState, kind: ProblemKind, score: number): PaperState {
@@ -559,7 +617,8 @@ export function paperChangeCount(base: PaperState, next: PaperState): number {
   for (const item of next.items) {
     const previous = baseById.get(paperItemKey(item));
     if (!previous) continue;
-    if (previous.score !== item.score || Boolean(previous.excluded) !== Boolean(item.excluded)) scoreChanges += 1;
+    if (previous.score !== item.score || Boolean(previous.excluded) !== Boolean(item.excluded)
+      || Boolean(previous.syncRawMax) !== Boolean(item.syncRawMax)) scoreChanges += 1;
   }
   const baseOrder = base.items.map(paperItemKey).filter((key) => nextIds.has(key));
   const nextOrder = next.items.map(paperItemKey).filter((key) => baseIds.has(key));

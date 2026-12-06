@@ -13,7 +13,9 @@ import {
   setDraw,
   setGroupScore,
   setItemScore,
+  setItemSyncRawMax,
   setQuota,
+  syncAllDriftedRawMax,
 } from '../paper';
 import type { PaperItem, PaperState, PaperTarget } from '../paper';
 
@@ -33,6 +35,8 @@ export type ComposeAction =
   | { type: 'toggleExcluded'; docId: number }
   | { type: 'setItemScore'; docId: number; score: number }
   | { type: 'setGroupScore'; kind: ProblemKind; score: number }
+  | { type: 'syncRawMax'; docId: number; sync: boolean }
+  | { type: 'syncAllRawMax' }
   | { type: 'setQuota'; kind: ProblemKind; count: number }
   | { type: 'setDraw'; on: boolean }
   | { type: 'setActiveKind'; kind: ProblemKind }
@@ -105,6 +109,10 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
       return applyPaper(state, (paper) => setItemScore(paper, action.docId, action.score));
     case 'setGroupScore':
       return applyPaper(state, (paper) => setGroupScore(paper, action.kind, action.score));
+    case 'syncRawMax':
+      return applyPaper(state, (paper) => setItemSyncRawMax(paper, action.docId, action.sync));
+    case 'syncAllRawMax':
+      return applyPaper(state, (paper) => syncAllDriftedRawMax(paper));
     case 'setQuota':
       return applyPaper(state, (paper) => setQuota(paper, action.kind, action.count));
     case 'setDraw':

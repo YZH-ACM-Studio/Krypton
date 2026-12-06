@@ -17,7 +17,19 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { KindTabs } from '@/components/teach/kind-tabs';
 import type { ComposeAction, ComposeState } from '@/pages/teach/compose/draft';
 import { TEACH_KIND_LABEL } from '@/pages/teach/model';
-import { configuredPaperRange, groupPointTotal, paperAllowedKinds, paperIsGrouped, paperIsScored, paperIssues, paperItemKey, paperNumbering } from '@/pages/teach/paper';
+import {
+  configuredPaperRange,
+  groupPointTotal,
+  isCodeScaleKind,
+  itemEffectiveRawMax,
+  itemHasRawMaxDrift,
+  paperAllowedKinds,
+  paperIsGrouped,
+  paperIsScored,
+  paperIssues,
+  paperItemKey,
+  paperNumbering,
+} from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
@@ -54,6 +66,7 @@ export function PaperPane({
   const paper = state.current;
   const hint = footerHint(paper);
   const quotaInvalid = paperIssues(paper).some((issue) => issue.issue === 'quota_invalid');
+  const driftedItems = paperIsScored(paper) ? paper.items.filter((item) => itemHasRawMaxDrift(item) && !item.syncRawMax) : [];
   return (
     <section aria-label="试卷" className="flex h-full min-h-0 flex-col">
       <ScrollArea className="min-h-0 flex-1" viewportLayout="block">
@@ -75,6 +88,24 @@ export function PaperPane({
                 {targetSummary(paper)}
               </span>
             </div>
+          ) : null}
+          {driftedItems.length > 0 ? (
+            <Alert
+              tone="warning"
+              action={paper.revision !== undefined ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={state.locked}
+                  onClick={() => dispatch({ type: 'syncAllRawMax' })}
+                >
+                  同步全部评测满分
+                </Button>
+              ) : undefined}
+            >
+              {`有 ${driftedItems.length} 道题的试卷折算基数与当前题库评测满分不一致，AC 得分会按旧基数折算。若已完成测试数据调整，请同步评测满分并保存。`}
+            </Alert>
           ) : null}
           {quotaInvalid ? <Alert tone="warning">{QUOTA_ALERT}</Alert> : null}
           {paperIsGrouped(paper) ? (
@@ -393,6 +424,45 @@ function ProblemRow({
       {showKind ? <Badge variant="outline" size="sm" className="shrink-0">{kindLabel(item.kind)}</Badge> : null}
       {scored ? (
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {!item.excluded && itemHasRawMaxDrift(item) ? (
+            item.syncRawMax ? (
+              <>
+                <Badge tone="info" size="sm" className="shrink-0">{`保存后按 ${item.currentRawMax} 分折算`}</Badge>
+                {allowCorrection ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => dispatch({ type: 'syncRawMax', docId: item.docId, sync: false })}
+                  >
+                    取消同步
+                  </Button>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <Badge tone="warning" size="sm" className="shrink-0">{`基数过期：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
+                {allowCorrection ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => dispatch({ type: 'syncRawMax', docId: item.docId, sync: true })}
+                  >
+                    同步基数
+                  </Button>
+                ) : null}
+              </>
+            )
+          ) : !item.excluded
+            && isCodeScaleKind(item.kind)
+            && itemEffectiveRawMax(item) !== null
+            && typeof item.score === 'number'
+            && itemEffectiveRawMax(item) !== item.score ? (
+              <span className="shrink-0 text-xs text-fg-subtle tabular">{`原题 ${itemEffectiveRawMax(item)} 分折算`}</span>
+            ) : null}
           <CommitNumber
             label={`${item.pid} 分值`}
             value={typeof item.score === 'number' ? item.score : null}

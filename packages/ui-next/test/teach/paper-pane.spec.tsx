@@ -911,3 +911,32 @@ it('shows the possible totals and target gap when a draw includes different poin
   renderPane(Pane, composeOf({ ...paper, revision: 1, setCodePolicy: 'highest', target: 40 }));
   expect(screen.getByText('每份卷满分 20–30 分，还差 10–20 分')).toBeInTheDocument();
 });
+
+it('displays rawMax scaling hints, drift warnings, and stages rawMax synchronization', async () => {
+  const Pane = await loadPane();
+  const paper: PaperState = {
+    ...paperOf({
+      type: 'oi',
+      items: [
+        { ...problem({ docId: 3661, pid: 'P5091', kind: 'programming', title: '字符串展开', score: 20 }), rawMax: 25, currentRawMax: 20 },
+        { ...problem({ docId: 3664, pid: 'P5094', kind: 'programming', title: '干饭神的KPI', score: 25 }), rawMax: 100, currentRawMax: 100 },
+      ],
+    }),
+    revision: 7,
+    setCodePolicy: 'highest',
+  };
+  const { user, dispatched } = renderPane(Pane, composeOf(paper, 'running'));
+  expect(screen.getByText(/有 1 道题的试卷折算基数与当前题库评测满分不一致/)).toBeInTheDocument();
+  expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
+  expect(screen.getByText('原题 100 分折算')).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: '同步基数' }));
+  expect(ofType(dispatched, 'syncRawMax')).toEqual([{ type: 'syncRawMax', docId: 3661, sync: true }]);
+  expect(screen.getByText('保存后按 20 分折算')).toBeInTheDocument();
+  expect(screen.queryByText(/有 1 道题的试卷折算基数与当前题库评测满分不一致/)).toBeNull();
+
+  await user.click(screen.getByRole('button', { name: '取消同步' }));
+  expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: '同步全部评测满分' }));
+  expect(ofType(dispatched, 'syncAllRawMax')).toEqual([{ type: 'syncAllRawMax' }]);
+});

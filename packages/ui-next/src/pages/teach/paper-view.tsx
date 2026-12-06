@@ -1,12 +1,21 @@
 import { useEffect, useRef } from 'react';
 import { TEACH_KIND_ORDER } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { KindTabs } from '@/components/teach/kind-tabs';
 import { TEACH_KIND_LABEL } from '@/pages/teach/model';
-import { groupPointTotal, paperIsGrouped, paperIsScored, paperNumbering } from '@/pages/teach/paper';
+import {
+  groupPointTotal,
+  isCodeScaleKind,
+  itemEffectiveRawMax,
+  itemHasRawMaxDrift,
+  paperIsGrouped,
+  paperIsScored,
+  paperNumbering,
+} from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
@@ -24,11 +33,21 @@ export function PaperView({
   onActiveKindChange: (kind: ProblemKind) => void;
 }) {
   if (state.items.length === 0) return <PaperEmpty />;
-  if (paperIsGrouped(state)) {
-    return <GroupedPaper state={state} activeKind={activeKind} onActiveKindChange={onActiveKindChange} />;
-  }
-  if (state.type === 'practice' && (state.stages?.length ?? 0) > 1) return <PracticeStages state={state} />;
-  return <FlatPaper state={state} />;
+  const driftedCount = paperIsScored(state) ? state.items.filter((item) => itemHasRawMaxDrift(item)).length : 0;
+  const content = paperIsGrouped(state)
+    ? <GroupedPaper state={state} activeKind={activeKind} onActiveKindChange={onActiveKindChange} />
+    : state.type === 'practice' && (state.stages?.length ?? 0) > 1
+      ? <PracticeStages state={state} />
+      : <FlatPaper state={state} />;
+  if (driftedCount === 0) return content;
+  return (
+    <div className="grid min-w-0 gap-3">
+      <Alert tone="warning">
+        {`有 ${driftedCount} 道题的试卷折算基数与当前题库评测满分不一致，请进入「编辑题目」同步评测满分后再保存。`}
+      </Alert>
+      {content}
+    </div>
+  );
 }
 
 function PaperEmpty() {
@@ -180,7 +199,17 @@ function ProblemRows({
             <Badge variant="outline" size="sm">{kindLabel(item.kind)}</Badge>
           ) : null}
           {showScore && !item.excluded ? (
-            <span className="ml-auto shrink-0 tabular text-sm text-fg-muted">{scoreLabel(item.score)}</span>
+            <span className="ml-auto flex shrink-0 items-center gap-2">
+              {itemHasRawMaxDrift(item) ? (
+                <Badge tone="warning" size="sm" className="shrink-0">{`基数过期：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
+              ) : isCodeScaleKind(item.kind)
+                && itemEffectiveRawMax(item) !== null
+                && typeof item.score === 'number'
+                && itemEffectiveRawMax(item) !== item.score ? (
+                  <span className="shrink-0 text-xs text-fg-subtle tabular">{`原题 ${itemEffectiveRawMax(item)} 分折算`}</span>
+                ) : null}
+              <span className="shrink-0 tabular text-sm text-fg-muted">{scoreLabel(item.score)}</span>
+            </span>
           ) : null}
         </div>
       ))}

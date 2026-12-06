@@ -81,6 +81,7 @@ interface BankRef {
   title: string;
   kind: ProblemKind;
   hidden: boolean;
+  rawMax?: number | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -121,12 +122,14 @@ function unlockMessage(status: TeachStatus): string {
 }
 
 function bankToPaper(item: BankRef): PaperItem {
+  const rawMax = typeof item.rawMax === 'number' && Number.isFinite(item.rawMax) ? item.rawMax : undefined;
   return {
     docId: item.docId,
     pid: item.pid,
     title: item.title,
     kind: item.kind,
     score: null,
+    ...(rawMax === undefined ? {} : { rawMax, currentRawMax: rawMax }),
     hidden: item.hidden,
     stageId: null,
   };
@@ -146,12 +149,14 @@ function readBankRef(value: unknown): BankRef | null {
     console.error('teach compose bank item kind is invalid', { docId, error });
     return null;
   }
+  const rawMax = typeof value.rawMax === 'number' && Number.isFinite(value.rawMax) ? value.rawMax : null;
   return {
     docId,
     pid: value.pid,
     title: value.title,
     kind,
     hidden: value.hidden,
+    ...(rawMax === null ? {} : { rawMax }),
   };
 }
 
@@ -696,7 +701,13 @@ export function TeachComposePage(): JSX.Element {
     let settled: ComposeState | null = null;
     try {
       const revision = await saveComposition({ type: container.type, id: container.id, current: snapshot });
-      const savedPaper = revision === undefined ? snapshot : { ...snapshot, revision };
+      const normalizedItems = snapshot.items.map((item) => {
+        if (!item.syncRawMax) return item;
+        const nextItem: PaperItem = { ...item, rawMax: item.currentRawMax ?? item.rawMax };
+        delete nextItem.syncRawMax;
+        return nextItem;
+      });
+      const savedPaper = revision === undefined ? snapshot : { ...snapshot, revision, items: normalizedItems };
       if (!mountedRef.current) return;
       const savedState = composeReducer(stateRef.current, { type: 'saved', paper: savedPaper });
       const pending = takePendingEdits(savedState);

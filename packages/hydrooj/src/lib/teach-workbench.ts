@@ -94,6 +94,8 @@ export interface TeachPaperProblem {
     title: string;
     kind: ProblemKind;
     score: number | null;
+    rawMax?: number;
+    currentRawMax?: number;
     hidden: boolean;
     mine: boolean;
     difficulty: number | null;
@@ -519,14 +521,28 @@ async function paperProblems(
 ): Promise<TeachPaperProblem[]> {
     // indexByDocIdOnly keeps a missing docId absent. The default filler would look like a real problem.
     const listed = pids.length
-        ? await problem.getList(domainId, [...pids], true, false, scoredDoc && !scoredDoc.setPoints ? [...PAPER_PROJECTION, 'config'] : PAPER_PROJECTION, true)
+        ? await problem.getList(domainId, [...pids], true, false, scoredDoc ? [...PAPER_PROJECTION, 'config'] : PAPER_PROJECTION, true)
         : {};
     return pids.map((docId) => {
         const weight = scoreFor(type, rule, score, docId);
         const row = readProblemRow(docId, listed[docId], actorId);
         if (row) {
-            row.score = scoredDoc ? paperProblemMaximum(scoredDoc, docId, scoredDoc.setPoints ? 0 : judgePointMaximum(row.kind, listed[docId].config)) : weight;
-            if (scoredDoc?.setPoints?.[docId]?.excluded) row.excluded = true;
+            if (scoredDoc) {
+                let liveRawMax: number | undefined;
+                try {
+                    liveRawMax = judgePointMaximum(row.kind, listed[docId].config);
+                } catch (error) {
+                    if (!scoredDoc.setPoints) throw error;
+                }
+                row.score = paperProblemMaximum(scoredDoc, docId, scoredDoc.setPoints ? 0 : liveRawMax!);
+                const storedRawMax = scoredDoc.setPoints?.[docId]?.rawMax;
+                if (storedRawMax !== undefined) row.rawMax = storedRawMax;
+                else if (liveRawMax !== undefined) row.rawMax = liveRawMax;
+                if (liveRawMax !== undefined) row.currentRawMax = liveRawMax;
+                if (scoredDoc.setPoints?.[docId]?.excluded) row.excluded = true;
+            } else {
+                row.score = weight;
+            }
             return row;
         }
         logger.error('Teach workbench problem missing domain=%s id=%s docId=%d', domainId, containerId, docId);

@@ -3,6 +3,7 @@ import { type Filter, ObjectId } from 'mongodb';
 import {
     effectiveProblemKind,
     isTeachKindAllowed,
+    judgePointMaximum,
     parseProblemKind,
     parseTeachType,
     TEACH_ALLOWED_KINDS,
@@ -13,6 +14,8 @@ import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { localizedErrorText, NotFoundError, ValidationError } from '../error';
 import { readProblemSchoolBank } from './teach-fields';
 import { parseProblemConfigObject } from './problem-config';
+import { setProblemFact } from './set-problem-fact';
+import { parseConfig } from './testdataConfig';
 import { objectiveOf, readContent, type TeachObjectivePreview } from './teach-paper-export';
 import { buildProblemContainerSelectionScope, type ProblemAclUser } from '../model/problem-access';
 import problem, { type ProblemDoc } from '../model/problem';
@@ -39,8 +42,9 @@ const LIST_PROJECTION: (keyof ProblemDoc)[] = [
     'knowledgeMapId',
     'knowledgeNodeIds',
     'managedAuthoring',
+    'config',
 ];
-const PREVIEW_PROJECTION: (keyof ProblemDoc)[] = [...LIST_PROJECTION, 'content', 'config'];
+const PREVIEW_PROJECTION: (keyof ProblemDoc)[] = [...LIST_PROJECTION, 'content'];
 
 type BankSource = (typeof SOURCES)[number];
 
@@ -78,6 +82,7 @@ export interface TeachBankItem {
     ownerName: string;
     courseId: string | null;
     nodePath: string[];
+    rawMax: number | null;
 }
 
 export interface TeachBankPage {
@@ -585,14 +590,34 @@ function readText(value: unknown, field: string, fallback: string | null): strin
     throw new TypeError(`teach bank ${field} is invalid`);
 }
 
-function itemOf(doc: ProblemDoc, actor: ProblemAclUser, sources: readonly IndexedSource[], names: ReadonlyMap<number, string>): TeachBankItem {
+async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<number | null> {
+    if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return null;
+    try {
+        const parsed = typeof doc.config === 'object' && doc.config !== null && !Array.isArray(doc.config) && 'maxScore' in doc.config
+            ? doc.config
+            : await parseConfig((doc.config ?? {}) as string | Record<string, any>, []);
+        const fact = setProblemFact({ problemKind: doc.problemKind, config: parsed });
+        if (!fact.judged) return null;
+        return judgePointMaximum(fact.kind, parsed);
+    } catch {
+        return null;
+    }
+}
+
+async function itemOf(
+    doc: ProblemDoc,
+    actor: ProblemAclUser,
+    sources: readonly IndexedSource[],
+    names: ReadonlyMap<number, string>,
+): Promise<TeachBankItem> {
     const owner = readOwner(doc);
     const place = placement(hitOf(doc), sources);
+    const kind = effectiveProblemKind(doc);
     return {
         docId: readDocId(doc),
         pid: readText(doc.pid, 'pid', String(doc.docId)),
         title: readText(doc.title, 'title', null),
-        kind: effectiveProblemKind(doc),
+        kind,
         difficulty: readDifficulty(doc.difficulty),
         tags: readTags(doc),
         nSubmit: readCount(doc.nSubmit, 'nSubmit'),
@@ -603,6 +628,7 @@ function itemOf(doc: ProblemDoc, actor: ProblemAclUser, sources: readonly Indexe
         ownerName: names.get(owner) ?? '',
         courseId: place.courseId,
         nodePath: place.nodePath,
+        rawMax: await judgedRawMaxOf(doc, kind),
     };
 }
 
@@ -671,9 +697,9 @@ function readTotal(value: unknown): number {
     return value;
 }
 
-function bankPage(query: BankQuery, total: number, pageDocs: ProblemDoc[], actor: ProblemAclUser, sources: readonly IndexedSource[], names: ReadonlyMap<number, string>): TeachBankPage {
+async function bankPage(query: BankQuery, total: number, pageDocs: ProblemDoc[], actor: ProblemAclUser, sources: readonly IndexedSource[], names: ReadonlyMap<number, string>): Promise<TeachBankPage> {
     return {
-        items: pageDocs.map((doc) => itemOf(doc, actor, sources, names)),
+        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, sources, names))),
         page: query.page,
         pageCount: Math.max(1, Math.ceil(total / PAGE_SIZE)),
         total,
@@ -717,7 +743,7 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     const names = await ownerNames(domainId, [doc]);
     const kind = effectiveProblemKind(doc);
     return {
-        item: itemOf(doc, actor, sources, names),
+        item: await itemOf(doc, actor, sources, names),
         content: readContent(doc),
         objective: objectiveOf(kind, doc.config),
         limits: limitsOf(doc.config),

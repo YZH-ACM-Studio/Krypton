@@ -180,6 +180,8 @@ export interface TeachPaperProblem {
   title: string;
   kind: ProblemKind;
   score: number | null;
+  rawMax?: number;
+  currentRawMax?: number;
   hidden: boolean;
   mine: boolean;
   difficulty: number | null;
@@ -260,6 +262,7 @@ export interface TeachBankItem {
   ownerName: string;
   courseId: string | null;
   nodePath: string[];
+  rawMax?: number | null;
 }
 
 export interface TeachBankPreview {
@@ -873,14 +876,25 @@ function readOptionalString(record: JsonRecord, key: string, parent: string): st
   return readString(record, key, parent);
 }
 
+function readOptionalFinite(record: JsonRecord, key: string, parent: string): number | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`${join(parent, key)} must be a finite number`);
+  return value;
+}
+
 function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
   const record = asRecord(value, path);
+  const rawMax = readOptionalFinite(record, 'rawMax', path);
+  const currentRawMax = readOptionalFinite(record, 'currentRawMax', path);
   return {
     docId: readInteger(record, 'docId', path),
     pid: readString(record, 'pid', path),
     title: readString(record, 'title', path),
     kind: readProblemKind(record, 'kind', path),
     score: readFiniteOrNull(record, 'score', path),
+    ...(rawMax === undefined ? {} : { rawMax }),
+    ...(currentRawMax === undefined ? {} : { currentRawMax }),
     ...(Object.hasOwn(record, 'excluded') ? { excluded: readBoolean(record, 'excluded', path) } : {}),
     hidden: readBoolean(record, 'hidden', path),
     mine: readBoolean(record, 'mine', path),
@@ -999,6 +1013,7 @@ function readBankItem(value: unknown, path: string): TeachBankItem {
     ownerName: readString(record, 'ownerName', path),
     courseId: readStringOrNull(record, 'courseId', path),
     nodePath: readStrings(record, 'nodePath', path),
+    ...(Object.hasOwn(record, 'rawMax') ? { rawMax: readFiniteOrNull(record, 'rawMax', path) } : {}),
   };
 }
 

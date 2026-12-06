@@ -83,9 +83,11 @@ function formBody(type: TeachType, raw: unknown, current: PaperState): URLSearch
 
 async function savePaperPoints(path: string, paper: PaperState): Promise<number> {
   if (paper.revision === undefined) throw new Error('请刷新组卷页后保存卷内分值。');
+  const syncRawMax = paper.items.filter((item) => item.syncRawMax).map((item) => item.docId);
   const edit = {
     revision: paper.revision, target: paper.target ?? null, points: paperScores(paper),
     excluded: paper.items.filter((item) => item.excluded).map((item) => item.docId), quotas: paperQuotas(paper),
+    ...(syncRawMax.length ? { syncRawMax } : {}),
   };
   const body = new URLSearchParams({ operation: 'update_problems', pids: paperPids(paper).join(','), paperEdit: JSON.stringify(edit) });
   for (;;) {
@@ -100,6 +102,7 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
       || !preview.changes.every((range) => typeof range === 'string') || !('locked' in preview) || typeof preview.locked !== 'number'
       || !('passScore' in preview) || (preview.passScore !== null && typeof preview.passScore !== 'number')) throw new Error('改分影响信息无效。');
     const lines = [`将更新 ${preview.participants} 名参与者的成绩。`];
+    if (syncRawMax.length) lines.push(`将同步 ${syncRawMax.length} 道题的评测满分基数。`);
     if (preview.changes.length) lines.push(`卷面满分变动为 ${preview.changes.join('、')} 分。`);
     if (preview.passScore !== null) lines.push(`及格线为 ${preview.passScore} 分。`);
     if (preview.locked) lines.push(`${preview.locked} 个锁定历史轮次保留原分。`);

@@ -31,6 +31,9 @@ interface PaperItem {
   title: string;
   kind: ProblemKind;
   score: number | null;
+  rawMax?: number;
+  currentRawMax?: number;
+  syncRawMax?: boolean;
   hidden: boolean;
   stageId: number | null;
 }
@@ -45,6 +48,7 @@ interface PaperState {
   type: 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
   rule: string;
   setCodePolicy?: SetCodePolicy;
+  revision?: number;
   items: PaperItem[];
   stages: PaperStage[] | null;
   draw: boolean;
@@ -1036,5 +1040,31 @@ describe('teach paper view', () => {
     expect(text).toContain('每题 3 分');
     expect(text).toContain('小计 0 分');
     expect(screen.queryByText(DRAW_MISMATCH)).toBeNull();
+  });
+
+  it('shows drift warning alert and scaling hints on read-only paper view', async () => {
+    const { PaperView } = await loadViews();
+    render(
+      <PaperHarness
+        View={PaperView}
+        state={{
+          ...paper({
+            type: 'oi',
+            items: [
+              { ...item({ docId: 3661, kind: 'programming', title: '字符串展开', score: 20, pid: 'P5091' }), rawMax: 25, currentRawMax: 20 },
+              { ...item({ docId: 3664, kind: 'programming', title: '干饭神的KPI', score: 25, pid: 'P5094' }), rawMax: 100, currentRawMax: 100 },
+            ],
+          }),
+          setCodePolicy: 'highest',
+          revision: 4,
+        }}
+        initialKind="programming"
+        onActiveKindChange={ignoreKind}
+      />,
+    );
+
+    expect(screen.getByText(/有 1 道题的试卷折算基数与当前题库评测满分不一致/)).toBeInTheDocument();
+    expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
+    expect(screen.getByText('原题 100 分折算')).toBeInTheDocument();
   });
 });

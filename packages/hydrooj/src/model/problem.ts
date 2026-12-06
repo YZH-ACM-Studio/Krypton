@@ -53,6 +53,7 @@ import {
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import { normalizeProblemTestdataUpload } from '../lib/problem-testdata-upload';
 import { problemWritePreflightFailure } from '../lib/problem-write-preflight';
+import { syncUnstartedSetRawMaxForProblem } from '../lib/set-points-sync';
 import { parseConfig } from '../lib/testdataConfig';
 import bus, { parallelAllSettled } from '../service/bus';
 import db from '../service/db';
@@ -3866,6 +3867,9 @@ export class ProblemModel {
         } else {
             result = await document.set(domainId, document.TYPE_PROBLEM, _id, $set, $unset);
         }
+        if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
+            await syncUnstartedSetRawMaxForProblem(domainId, _id);
+        }
         if (options.waitForObservers) await bus.parallel('problem/edit', result, undefined, { hidden: current.hidden });
         else bus.emit('problem/edit', result, undefined, { hidden: current.hidden });
         return result;
@@ -4677,6 +4681,9 @@ export class ProblemModel {
             }
         }
         if (!result) throw new Error(`problem write claim ownership lost during edit: ${claim.requestId}`);
+        if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
+            await syncUnstartedSetRawMaxForProblem(domainId, _id);
+        }
         bus.emit('problem/edit', result, claim.requestId, { hidden: current.hidden });
         return result;
     }
@@ -6221,7 +6228,10 @@ export async function apply(ctx: Context) {
         // Claimed writes commit testdata metadata and the config mirror in one
         // Mongo mutation before observers run. Re-entering generic edit guards
         // here would incorrectly reclassify this data write as content.
-        if (claim) return;
+        if (claim) {
+            await syncUnstartedSetRawMaxForProblem(domainId, docId);
+            return;
+        }
         const buf = await storage.get(`problem/${domainId}/${docId}/testdata/${name}`);
         const update = { config: (await streamToBuffer(buf)).toString() };
         await ProblemModel.edit(domainId, docId, update, { skipStructureGuard: true });
@@ -6229,14 +6239,22 @@ export async function apply(ctx: Context) {
     ctx.on('problem/delTestdata', async (domainId, docId, names, claim?: ProblemWriteClaim) => {
         if (!names.some(isProblemConfigFilename)) return;
         await assertConfigTestdataEventAllowed(domainId, docId);
-        if (claim) return;
+        if (claim) {
+            await syncUnstartedSetRawMaxForProblem(domainId, docId);
+            return;
+        }
         await ProblemModel.edit(domainId, docId, { config: '' }, { skipStructureGuard: true });
     });
     ctx.on('problem/renameTestdata', async (domainId, docId, file, newName, claim?: ProblemWriteClaim) => {
         if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) {
             await assertConfigTestdataEventAllowed(domainId, docId);
         }
-        if (claim) return;
+        if (claim) {
+            if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) {
+                await syncUnstartedSetRawMaxForProblem(domainId, docId);
+            }
+            return;
+        }
         if (isProblemConfigFilename(file)) {
             await ProblemModel.edit(domainId, docId, { config: '' }, { skipStructureGuard: true });
         }

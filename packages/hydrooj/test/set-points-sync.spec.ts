@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ObjectId } from 'mongodb';
+import type { SetPaperPoints } from '@hydrooj/common';
+import { syncUnstartedSetRawMaxForProblem, type SetRawMaxSyncDeps } from '../src/lib/set-points-sync';
+
+interface StoredSet {
+    docId: ObjectId;
+    domainId: string;
+    title: string;
+    setPoints: SetPaperPoints;
+    setConfig?: { revision: number };
+    rounds: number;
+}
+
+function makeDeps(initialRawMax: number | null, sets: StoredSet[], options: { casFail?: boolean } = {}) {
+    const infoLogs: string[] = [];
+    const warnLogs: string[] = [];
+    const boundaryCalls: string[] = [];
+    const byId = new Map(sets.map((s) => [s.docId.toHexString(), s]));
+    const deps: SetRawMaxSyncDeps = {
+        loadProblemRawMax: async () => initialRawMax,
+        listSetsWithPointEntry: async (_domainId, pid) => sets.filter((s) => Object.hasOwn(s.setPoints, pid)) as any,
+        getSet: async (_domainId, tid) => (byId.get(tid.toHexString()) ?? null) as any,
+        countRounds: async (_domainId, tid) => byId.get(tid.toHexString())?.rounds ?? 0,
+        updateSetPointEntry: async (_domainId, tid, pid, expectedRawMax, expectedRevision, nextEntry) => {
+            if (options.casFail) return false;
+            const current = byId.get(tid.toHexString());
+            if (!current || current.setPoints[pid]?.rawMax !== expectedRawMax) return false;
+            if (expectedRevision !== undefined && current.setConfig?.revision !== expectedRevision) return false;
+            current.setPoints[pid] = nextEntry;
+            if (current.setConfig && expectedRevision !== undefined) current.setConfig.revision = expectedRevision + 1;
+            return true;
+        },
+        withBoundary: async (_domainId, tid, work) => {
+            boundaryCalls.push(tid.toHexString());
+            return await work();
+        },
+        log: {
+            info: (fmt: string, ...args: unknown[]) => { infoLogs.push([fmt, ...args].join(' ')); },
+            warn: (fmt: string, ...args: unknown[]) => { warnLogs.push([fmt, ...args].join(' ')); },
+        } as any,
+    };
+    return { deps, infoLogs, warnLogs, boundaryCalls };
+}
+
+describe('syncUnstartedSetRawMaxForProblem', () => {
+    it('auto-syncs unstarted sets under contest edit boundary and leaves started sets untouched with warnings', async () => {
+        const unstarted: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '未开考模拟赛',
+            setPoints: { 3661: { rawMax: 25, points: 20, fromLegacyWeight: true } },
+            setConfig: { revision: 12 },
+            rounds: 0,
+        };
+        const started: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '已开考正式赛',
+            setPoints: { 3661: { rawMax: 25, points: 20 } },
+            setConfig: { revision: 18 },
+            rounds: 97,
+        };
+        const matching: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '已对齐试卷',
+            setPoints: { 3661: { rawMax: 20, points: 20 } },
+            setConfig: { revision: 3 },
+            rounds: 0,
+        };
+
+        const { deps, infoLogs, warnLogs, boundaryCalls } = makeDeps(20, [unstarted, started, matching]);
+        const result = await syncUnstartedSetRawMaxForProblem('system', 3661, deps);
+
+        assert.equal(result.updatedSets.length, 1);
+        assert.deepEqual(result.updatedSets[0], {
+            tid: unstarted.docId.toHexString(),
+            title: '未开考模拟赛',
+            previousRawMax: 25,
+            nextRawMax: 20,
+            points: 20,
+        });
+        assert.deepEqual(unstarted.setPoints[3661], { rawMax: 20, points: 20 });
+        assert.equal(unstarted.setConfig?.revision, 13);
+
+        assert.equal(result.driftedActiveSets.length, 1);
+        assert.deepEqual(result.driftedActiveSets[0], {
+            tid: started.docId.toHexString(),
+            title: '已开考正式赛',
+            setRawMax: 25,
+            currentRawMax: 20,
+            points: 20,
+            rounds: 97,
+        });
+        assert.deepEqual(started.setPoints[3661], { rawMax: 25, points: 20 });
+        assert.equal(started.setConfig?.revision, 18);
+
+        assert.deepEqual(boundaryCalls, [unstarted.docId.toHexString(), started.docId.toHexString()]);
+        assert.equal(infoLogs.length, 1);
+        assert.equal(warnLogs.length, 1);
+    });
+
+    it('preserves excluded flag during unstarted sync and skips zero rawMax when points are positive', async () => {
+        const excludedSet: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '含剔除题试卷',
+            setPoints: { 3664: { rawMax: 20, points: 25, excluded: true } },
+            setConfig: { revision: 4 },
+            rounds: 0,
+        };
+        const { deps } = makeDeps(25, [excludedSet]);
+        const synced = await syncUnstartedSetRawMaxForProblem('system', 3664, deps);
+        assert.equal(synced.updatedSets.length, 1);
+        assert.deepEqual(excludedSet.setPoints[3664], { rawMax: 25, points: 25, excluded: true });
+
+        const zeroCase: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '零满分保护',
+            setPoints: { 3664: { rawMax: 25, points: 25 } },
+            setConfig: { revision: 5 },
+            rounds: 0,
+        };
+        const { deps: zeroDeps, warnLogs } = makeDeps(0, [zeroCase]);
+        const skipped = await syncUnstartedSetRawMaxForProblem('system', 3664, zeroDeps);
+        assert.equal(skipped.updatedSets.length, 0);
+        assert.equal(skipped.skippedZeroSets.length, 1);
+        assert.equal(zeroCase.setPoints[3664].rawMax, 25);
+        assert.equal(warnLogs.length, 1);
+    });
+
+    it('returns empty safely on invalid config (null rawMax) and logs warning on CAS conflict', async () => {
+        const unstarted: StoredSet = {
+            docId: new ObjectId(),
+            domainId: 'system',
+            title: '并发更新试卷',
+            setPoints: { 3661: { rawMax: 25, points: 20 } },
+            setConfig: { revision: 7 },
+            rounds: 0,
+        };
+        const { deps: nullDeps } = makeDeps(null, [unstarted]);
+        const empty = await syncUnstartedSetRawMaxForProblem('system', 3661, nullDeps);
+        assert.deepEqual(empty, { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] });
+
+        const { deps: conflictDeps, warnLogs } = makeDeps(20, [unstarted], { casFail: true });
+        const conflict = await syncUnstartedSetRawMaxForProblem('system', 3661, conflictDeps);
+        assert.equal(conflict.updatedSets.length, 0);
+        assert.equal(unstarted.setPoints[3661].rawMax, 25);
+        assert.equal(warnLogs.length, 1);
+    });
+});

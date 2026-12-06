@@ -64,6 +64,9 @@ interface PaperItem {
   title: string;
   kind: ProblemKind;
   score: number | null;
+  rawMax?: number;
+  currentRawMax?: number;
+  syncRawMax?: boolean;
   hidden: boolean;
   stageId: number | null;
 }
@@ -78,6 +81,7 @@ interface PaperState {
   type: TeachType;
   rule: string;
   setCodePolicy?: SetCodePolicy;
+  revision?: number;
   items: PaperItem[];
   stages: PaperStage[] | null;
   draw: boolean;
@@ -946,5 +950,23 @@ describe('teach paper model', () => {
     expect(itemOf(scored, 1).score).toBe(5);
     expect(itemOf(scored, 2).score).toBe(2);
     expect(api.paperChangeCount(exam, scored)).toBe(1);
+  });
+
+  it('defaults newly added code problems in configured scored sets to their rawMax while keeping objective defaults', async () => {
+    const api = await loadPaper();
+    const base: PaperState = {
+      ...makePaper(api, 'oi', 'oi', [problem(1, 'programming', 15)]),
+      setCodePolicy: 'highest',
+      revision: 3,
+    };
+    const next = api.insertItems(base, [
+      { ...incoming(2, 'programming'), rawMax: 25, currentRawMax: 25 },
+      { ...incoming(3, 'function'), rawMax: 12, currentRawMax: 12 },
+      { ...incoming(4, 'single'), rawMax: 100, currentRawMax: 100 },
+    ], nowhere);
+
+    expect(itemOf(next, 2).score).toBe(25);
+    expect(itemOf(next, 3).score).toBe(12);
+    expect(itemOf(next, 4).score).toBe(2);
   });
 });

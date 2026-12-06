@@ -33,6 +33,7 @@ import {
 import { TrainingDoc, TrainingNode } from '../interface';
 import { PERM, PRIV, STATUS } from '../model/builtin';
 import { contextualCompletionService } from '../model/contextual-completion';
+import { deleteCoursePortrait, isCoursePortraitPublished } from '../model/course-portrait';
 import { deleteCourseVideoProgress, loadUserCourseProgress } from '../model/course-video-progress';
 import * as contest from '../model/contest';
 import * as oplog from '../model/oplog';
@@ -1155,13 +1156,20 @@ class CourseDetailHandler extends Handler {
         problem.assertProblemAclDomain(this.user, domainId);
         const tdoc = await training.get(domainId, tid);
         if (!isCourseKind(tdoc.kind)) throw new TrainingNotFoundError(domainId, tid);
-        const activeView = view === 'mindmap' ? 'mindmap' : view === 'roster' ? 'roster' : 'overview';
         const canManage = canManageCourse(this.user, tdoc, PERM.PERM_EDIT_COURSE);
         const canViewRoster = this.user.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS);
         if (!canManage) {
             if (isCourseHidden(tdoc)) throw new ValidationError('tid', null, localizedErrorText`该课程已隐藏`);
             await assertCourseAccessible(domainId, this.user._id, tdoc);
         }
+        const portraitPublished = await isCoursePortraitPublished(domainId, tid);
+        const activeView = view === 'mindmap'
+            ? 'mindmap'
+            : view === 'roster'
+              ? 'roster'
+              : view === 'portrait' && portraitPublished
+                ? 'portrait'
+                : 'overview';
         if (activeView === 'roster' && !canViewRoster && !canManage) {
             throw new PermissionError(PERM.PERM_USERBIND_MANAGE_STUDENTS);
         }
@@ -1345,6 +1353,7 @@ class CourseDetailHandler extends Handler {
             staleReferencedProblemSetIds,
             integrityControlled: !!publishedIntegrity,
             canViewRoster,
+            portraitPublished,
         };
         const courseExamContest = await hydrateCourseExamContest(domainId, tdoc, this.user._id);
         if (courseExamContest) this.response.body.courseExamContest = courseExamContest;
@@ -1770,6 +1779,7 @@ class CourseEditHandler extends Handler {
                 this.user._id,
             ),
             deleteCourseVideoProgress(domainId, tid),
+            deleteCoursePortrait(domainId, tid),
         ]);
         await oplog.log(this, 'course.delete', { tid });
         this.response.redirect = this.url('course_main');

@@ -1,0 +1,1146 @@
+import { expect } from 'chai';
+import { ObjectId } from 'mongodb';
+import { beforeEach, describe, it } from 'node:test';
+import { NotFoundError, PermissionError, TrainingNotFoundError, ValidationError } from '../src/error';
+import { registerStudentDirectory, withStudentDirectory, type StudentDirectory } from '../src/service/student-directory';
+
+const Module = require('module');
+
+if (!global.Hydro) {
+    (global as unknown as {
+        Hydro: {
+            version: Record<string, string>;
+            model: Record<string, unknown>;
+            script: Record<string, unknown>;
+            module: Record<string, Record<string, unknown>>;
+            ui: Record<string, unknown>;
+            error: Record<string, unknown>;
+            locales: Record<string, unknown>;
+        };
+    }).Hydro = {
+        version: { node: process.version, hydrooj: 'test' },
+        model: {},
+        script: {},
+        module: new Proxy({} as Record<string, Record<string, unknown>>, {
+            get(self, key: string) {
+                self[key] ||= {};
+                return self[key];
+            },
+        }),
+        ui: {},
+        error: {},
+        locales: {},
+    };
+}
+
+const { PERM, PRIV, STATUS } = require('../src/model/builtin.ts') as typeof import('../src/model/builtin');
+
+const DOMAIN_ID = 'system';
+const TEACHER_A_UID = 21;
+const TEACHER_B_UID = 44;
+const GROUP_ID = new ObjectId('66b700000000000000000a01');
+const OUTSIDER_GROUP_ID = new ObjectId('66b700000000000000000a02');
+
+// In-memory mock state
+const coursesStore = new Map<string, any>();
+const contestsStore = new Map<string, any>();
+const portraitStore = new Map<string, any>();
+let recordDocs: any[] = [];
+let roundDocs: any[] = [];
+let answerDocs: any[] = [];
+let statusDocs: any[] = [];
+let recordFindCount = 0;
+
+function docKey(domainId: string, id: ObjectId | string): string {
+    const hex = id instanceof ObjectId ? id.toHexString() : String(id);
+    return `${domainId}:${hex}`;
+}
+
+function makeCursor(items: any[]) {
+    let list = [...items];
+    const cursor = {
+        sort(spec?: Record<string, 1 | -1>) {
+            if (spec) {
+                const entries = Object.entries(spec);
+                list.sort((a, b) => {
+                    for (const [k, dir] of entries) {
+                        const va = a[k] instanceof Date ? a[k].getTime() : a[k];
+                        const vb = b[k] instanceof Date ? b[k].getTime() : b[k];
+                        if (va < vb) return dir === 1 ? -1 : 1;
+                        if (va > vb) return dir;
+                    }
+                    return 0;
+                });
+            }
+            return cursor;
+        },
+        limit(n: number) {
+            list = list.slice(0, n);
+            return cursor;
+        },
+        skip(n: number) {
+            list = list.slice(n);
+            return cursor;
+        },
+        project() {
+            return cursor;
+        },
+        async toArray() {
+            return [...list];
+        },
+    };
+    return cursor;
+}
+
+function matchesSimpleFilter(doc: any, filter: Record<string, any> = {}): boolean {
+    for (const [k, cond] of Object.entries(filter)) {
+        if (k === '$or') {
+            if (!Array.isArray(cond) || !cond.some((sub) => matchesSimpleFilter(doc, sub))) return false;
+            continue;
+        }
+        const val = k.includes('.')
+            ? k.split('.').reduce((acc, part) => (acc == null ? undefined : acc[part]), doc)
+            : doc[k];
+
+        if (cond instanceof ObjectId) {
+            if (!(val instanceof ObjectId) || !val.equals(cond)) return false;
+            continue;
+        }
+        if (cond && typeof cond === 'object' && !Array.isArray(cond) && !(cond instanceof Date)) {
+            if ('$in' in cond) {
+                const arr: any[] = cond.$in;
+                const hit = arr.some((item) =>
+                    item instanceof ObjectId
+                        ? val instanceof ObjectId && val.equals(item)
+                        : Array.isArray(val)
+                          ? val.some((v) => (v instanceof ObjectId && item instanceof ObjectId ? v.equals(item) : v === item))
+                          : val === item,
+                );
+                if (!hit) return false;
+            }
+            if ('$ne' in cond) {
+                if (val === cond.$ne) return false;
+            }
+            if ('$exists' in cond) {
+                const exists = val !== undefined;
+                if (exists !== cond.$exists) return false;
+            }
+            continue;
+        }
+        if (Array.isArray(val)) {
+            if (!val.includes(cond)) return false;
+            continue;
+        }
+        if (val !== cond) return false;
+    }
+    return true;
+}
+
+function cloneBsonDoc<T>(value: T): T {
+    if (value === null || value === undefined || typeof value !== 'object') return value;
+    if (value instanceof ObjectId) return new ObjectId(value.toHexString()) as unknown as T;
+    if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
+    if (Array.isArray(value)) return value.map((item) => cloneBsonDoc(item)) as unknown as T;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = cloneBsonDoc(v);
+    }
+    return out as T;
+}
+
+const portraitCollectionStub = {
+    async findOne(filter: Record<string, any>) {
+        const key = docKey(filter.domainId, filter.courseId);
+        const found = portraitStore.get(key) ?? null;
+        if (!found) return null;
+        if ('config.revision' in filter && found.config.revision !== filter['config.revision']) return null;
+        return cloneBsonDoc(found);
+    },
+    async insertOne(doc: any) {
+        const key = docKey(doc.domainId, doc.courseId);
+        if (portraitStore.has(key)) {
+            const err: any = new Error('E11000 duplicate key');
+            err.code = 11000;
+            throw err;
+        }
+        portraitStore.set(key, cloneBsonDoc(doc));
+        return { insertedId: doc._id };
+    },
+    async updateOne(filter: Record<string, any>, update: Record<string, any>) {
+        const key = docKey(filter.domainId, filter.courseId);
+        const current = portraitStore.get(key);
+        if (!current) return { matchedCount: 0, modifiedCount: 0 };
+        if ('config.revision' in filter && current.config.revision !== filter['config.revision']) {
+            return { matchedCount: 0, modifiedCount: 0 };
+        }
+        const next = cloneBsonDoc(current);
+        if (update.$set) {
+            for (const [k, v] of Object.entries(update.$set)) {
+                next[k] = cloneBsonDoc(v);
+            }
+        }
+        portraitStore.set(key, next);
+        return { matchedCount: 1, modifiedCount: 1 };
+    },
+    async deleteMany(filter: Record<string, any>) {
+        let deleted = 0;
+        for (const [key, doc] of portraitStore.entries()) {
+            if (filter.domainId && doc.domainId !== filter.domainId) continue;
+            if (filter.courseId && !doc.courseId.equals(filter.courseId)) continue;
+            portraitStore.delete(key);
+            deleted++;
+        }
+        return { deletedCount: deleted };
+    },
+};
+
+const dbStub = {
+    collection(name: string) {
+        if (name === 'course.portraits') return portraitCollectionStub;
+        if (name === 'record') {
+            return {
+                find(filter: Record<string, any>) {
+                    recordFindCount++;
+                    return makeCursor(recordDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+            };
+        }
+        if (name === 'contest.rounds') {
+            return {
+                find(filter: Record<string, any>) {
+                    return makeCursor(roundDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+            };
+        }
+        if (name === 'contest.answers') {
+            return {
+                find(filter: Record<string, any>) {
+                    return makeCursor(answerDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+            };
+        }
+        return {
+            find: () => makeCursor([]),
+            findOne: async () => null,
+            insertOne: async () => ({ insertedId: new ObjectId() }),
+            updateOne: async () => ({ matchedCount: 0 }),
+            deleteMany: async () => ({ deletedCount: 0 }),
+        };
+    },
+    async ensureIndexes() {
+        return undefined;
+    },
+};
+
+const busStub = {
+    parallel: async () => undefined,
+    emit: () => undefined,
+    on: () => () => undefined,
+    once: () => () => undefined,
+    parallelAllSettled: async () => undefined,
+};
+
+const trainingStub = {
+    async get(domainId: string, id: ObjectId | string) {
+        const found = coursesStore.get(docKey(domainId, id));
+        if (!found) throw new TrainingNotFoundError(domainId, id);
+        return found;
+    },
+    getMulti(domainId: string, filter: Record<string, any> = {}) {
+        const all = [...coursesStore.values()].filter((c) => c.domainId === domainId && matchesSimpleFilter(c, filter));
+        return makeCursor(all);
+    },
+    async getStatus() {
+        return null;
+    },
+    getMultiStatus() {
+        return makeCursor([]);
+    },
+    async add(domainId: string, title: string, content: string, owner: number, dag: any[], description: string, _pin: number, extra: any) {
+        const docId = new ObjectId();
+        coursesStore.set(docKey(domainId, docId), {
+            _id: docId,
+            docId,
+            domainId,
+            title,
+            content,
+            owner,
+            maintainer: [],
+            dag,
+            description,
+            ...extra,
+        });
+        return docId;
+    },
+    async edit(domainId: string, tid: ObjectId, $set: any) {
+        const cur = coursesStore.get(docKey(domainId, tid));
+        if (cur) Object.assign(cur, $set);
+    },
+    async del(domainId: string, tid: ObjectId) {
+        coursesStore.delete(docKey(domainId, tid));
+    },
+    getPids(dag: any[] = []) {
+        const out: number[] = [];
+        for (const n of dag) {
+            out.push(...(n.pids || []));
+            for (const s of n.sections || []) out.push(...(s.pids || []));
+        }
+        return [...new Set(out)];
+    },
+};
+
+const contestStub = {
+    async get(domainId: string, tid: ObjectId) {
+        const found = contestsStore.get(docKey(domainId, tid));
+        if (!found) {
+            const err = new Error('ContestNotFoundError');
+            err.name = 'ContestNotFoundError';
+            throw err;
+        }
+        return found;
+    },
+    getMulti(domainId: string, filter: Record<string, any> = {}) {
+        const all = [...contestsStore.values()].filter((c) => c.domainId === domainId && matchesSimpleFilter(c, filter));
+        return makeCursor(all);
+    },
+    getMultiStatus(domainId: string, filter: Record<string, any> = {}) {
+        const all = statusDocs.filter((s) => s.domainId === domainId && matchesSimpleFilter(s, filter));
+        return makeCursor(all);
+    },
+};
+
+const userStub = {
+    async getById(_domainId: string, uid: number) {
+        return { _id: uid, uname: `user_${uid}` };
+    },
+    async getList(_domainId: string, uids: number[]) {
+        const out: Record<number, any> = {};
+        for (const uid of uids) out[uid] = { _id: uid, uname: `user_${uid}` };
+        return out;
+    },
+    async getListForRender(_domainId: string, uids: number[]) {
+        const out: Record<number, any> = {};
+        for (const uid of uids) out[uid] = { _id: uid, uname: `acct_${uid}` };
+        return out;
+    },
+};
+
+const oplogStub = {
+    async log() {
+        return undefined;
+    },
+};
+
+const storageStub = {
+    async list() {
+        return [];
+    },
+    async del() {
+        return undefined;
+    },
+    async copy() {
+        return undefined;
+    },
+};
+
+const problemStub = {
+    PROJECTION_LIST: ['_id', 'docId', 'pid', 'title'],
+    assertProblemAclDomain() {
+        return undefined;
+    },
+    async getListViewableAuthorized() {
+        return {};
+    },
+    async getListStatus() {
+        return {};
+    },
+};
+
+const practiceIntegrityStub = {
+    practiceIntegrityService: {
+        async getLatestPublished() {
+            return null;
+        },
+    },
+};
+
+const contextualCompletionStub = {
+    contextualCompletionService: {
+        async getCompletedByScope() {
+            return new Map();
+        },
+    },
+};
+
+const collectStub = {
+    async listByCourse() {
+        return [];
+    },
+    async existsByCourse() {
+        return false;
+    },
+    async existsRequiringCourseExam() {
+        return false;
+    },
+};
+
+const problemSetAccessStub = {
+    canManageProblemSet: () => true,
+    problemSetAccessService: {
+        async listActiveTargetIds() {
+            return [];
+        },
+        async hasActiveEntitlement() {
+            return false;
+        },
+    },
+};
+
+const busPath = require.resolve('../src/service/bus.ts');
+const dbPath = require.resolve('../src/service/db.ts');
+const trainingPath = require.resolve('../src/model/training.ts');
+const contestPath = require.resolve('../src/model/contest.ts');
+const userPath = require.resolve('../src/model/user.ts');
+const oplogPath = require.resolve('../src/model/oplog.ts');
+const storagePath = require.resolve('../src/model/storage.ts');
+const problemPath = require.resolve('../src/model/problem.ts');
+const practiceIntegrityPath = require.resolve('../src/model/practice-integrity.ts');
+const contextualCompletionPath = require.resolve('../src/model/contextual-completion.ts');
+const problemSetAccessPath = require.resolve('../src/model/problem-set-access.ts');
+const problemAccessPath = require.resolve('../src/model/problem-access.ts');
+const userGroupAttachPath = require.resolve('../src/lib/user-group-attach.ts');
+
+for (const cached of [
+    require.resolve('../src/handler/course.ts'),
+    require.resolve('../src/handler/course-portrait.ts'),
+    require.resolve('../src/model/course-portrait.ts'),
+    require.resolve('../src/model/course-portrait-data.ts'),
+    require.resolve('../src/model/course-video-progress.ts'),
+]) {
+    delete require.cache[cached];
+}
+
+const originalLoad = Module._load;
+Module._load = function patchedLoad(request: string, parent: NodeModule, isMain: boolean) {
+    if (request === '@hydrooj/krypton-collect' || request === '@hydrooj/krypton-collect/src/course-query') {
+        return collectStub;
+    }
+    if (typeof request === 'string') {
+        try {
+            const resolved = Module._resolveFilename(request, parent, isMain);
+            if (resolved === busPath) return busStub;
+            if (resolved === dbPath) return dbStub;
+            if (resolved === trainingPath) return trainingStub;
+            if (resolved === contestPath) return contestStub;
+            if (resolved === userPath) return userStub;
+            if (resolved === oplogPath) return oplogStub;
+            if (resolved === storagePath) return storageStub;
+            if (resolved === problemPath) return problemStub;
+            if (resolved === practiceIntegrityPath) return practiceIntegrityStub;
+            if (resolved === contextualCompletionPath) return contextualCompletionStub;
+            if (resolved === problemSetAccessPath) return problemSetAccessStub;
+            if (resolved === problemAccessPath) {
+                return {
+                    PROBLEM_ACL_INTERNAL_FIELDS: [],
+                    assertProblemBankSelection: async () => undefined,
+                    readContextViewableProblems: async () => [],
+                };
+            }
+            if (resolved === userGroupAttachPath) {
+                return {
+                    assertGroupsAttachable: async () => undefined,
+                    describeGroupRefs: async () => [],
+                    listAttachableGroups: async () => [],
+                    parseGroupIdList: (_field: string, ids: string[]) => ids.map((id) => new ObjectId(id)),
+                };
+            }
+        } catch {
+            // Keep original loader
+        }
+    }
+    return originalLoad.call(this, request, parent, isMain);
+};
+
+const portraitHandlerMod = require('../src/handler/course-portrait.ts') as typeof import('../src/handler/course-portrait');
+const courseHandlerMod = require('../src/handler/course.ts') as typeof import('../src/handler/course');
+const portraitModelMod = require('../src/model/course-portrait.ts') as typeof import('../src/model/course-portrait');
+
+Module._load = function runtimeLoad(request: string, parent: NodeModule, isMain: boolean) {
+    if (request === '@hydrooj/krypton-collect' || request === '@hydrooj/krypton-collect/src/course-query') {
+        return collectStub;
+    }
+    return originalLoad.call(this, request, parent, isMain);
+};
+
+const routes: Record<string, any> = {};
+void portraitHandlerMod.apply({
+    Route(name: string, _path: string, Ctor: any) {
+        routes[name] = Ctor;
+    },
+});
+void courseHandlerMod.apply({
+    Route(name: string, _path: string, Ctor: any) {
+        routes[name] = Ctor;
+    },
+} as any);
+
+const CoursePortraitHandler = routes.course_portrait;
+const CoursePortraitConfigHandler = routes.course_portrait_config;
+const CoursePortraitRefreshHandler = routes.course_portrait_refresh;
+const CoursePortraitCsvHandler = routes.course_portrait_csv;
+const CourseDetailHandler = routes.course_detail;
+const CourseEditHandler = routes.course_edit;
+
+interface MockStudentRow {
+    uid: number;
+    studentId: string;
+    realName: string;
+    groupIds: ObjectId[];
+}
+
+let rosterStudents: MockStudentRow[] = [];
+
+const directoryAdapter: StudentDirectory = {
+    async listSchools() {
+        return [];
+    },
+    async getSchool() {
+        return null;
+    },
+    async listUserGroups() {
+        return [
+            { _id: GROUP_ID, domainId: DOMAIN_ID, schoolId: new ObjectId(), name: '计科2601班', ownerUid: TEACHER_A_UID },
+        ];
+    },
+    async findStudentByUserId(_domainId: string, uid: number) {
+        const hit = rosterStudents.find((s) => s.uid === uid);
+        if (!hit) return null;
+        return {
+            _id: new ObjectId(),
+            domainId: DOMAIN_ID,
+            schoolId: new ObjectId(),
+            studentId: hit.studentId,
+            realName: hit.realName,
+            groupIds: hit.groupIds,
+            boundUserId: hit.uid,
+            boundAt: new Date(),
+        };
+    },
+    async findStudentsByUserIds(_domainId: string, uids: number[]) {
+        const out: Record<string, any> = {};
+        for (const uid of uids) {
+            const hit = rosterStudents.find((s) => s.uid === uid);
+            if (hit) {
+                out[String(uid)] = {
+                    _id: new ObjectId(),
+                    domainId: DOMAIN_ID,
+                    schoolId: new ObjectId(),
+                    studentId: hit.studentId,
+                    realName: hit.realName,
+                    groupIds: hit.groupIds,
+                    boundUserId: hit.uid,
+                    boundAt: new Date(),
+                };
+            }
+        }
+        return out;
+    },
+    async searchBoundStudents() {
+        return [];
+    },
+    async findBoundStudentsByGroupIds(_domainId: string, groupIds: ObjectId[]) {
+        return rosterStudents
+            .filter((s) => s.groupIds.some((g) => groupIds.some((q) => q.equals(g))))
+            .map((s) => ({
+                _id: new ObjectId(),
+                domainId: DOMAIN_ID,
+                schoolId: new ObjectId(),
+                studentId: s.studentId,
+                realName: s.realName,
+                groupIds: s.groupIds,
+                boundUserId: s.uid,
+                boundAt: new Date(),
+            }));
+    },
+    async findStudentsByGroupIds(_domainId: string, groupIds: ObjectId[]) {
+        return this.findBoundStudentsByGroupIds(_domainId, groupIds);
+    },
+    async loadExamRosterUserbindSnapshot() {
+        throw new Error('not needed');
+    },
+    async lookupStudent() {
+        return { found: false, eligibleContestIds: [] };
+    },
+};
+
+try {
+    registerStudentDirectory(directoryAdapter);
+} catch {
+    // Already registered in shared process
+}
+
+function makeActor(uid: number, perms: bigint[], privs: number[] = [PRIV.PRIV_USER_PROFILE]) {
+    const permSet = new Set(perms);
+    const privSet = new Set(privs);
+    return {
+        _id: uid,
+        _problemAclLoaded: true,
+        _problemAclDomainId: DOMAIN_ID,
+        _pidNamespaceAclLoaded: true,
+        _pidNamespaceAclDomainId: DOMAIN_ID,
+        hasPerm: (...wanted: bigint[]) => wanted.some((p) => permSet.has(p)),
+        hasPriv: (...wanted: number[]) => wanted.some((p) => privSet.has(p)),
+        checkPriv(priv: number) {
+            if (!privSet.has(priv)) throw new PermissionError(priv);
+        },
+        own: (doc: { owner?: number; maintainer?: number[] }) =>
+            doc?.owner === uid || (doc?.maintainer || []).includes(uid),
+    };
+}
+
+function instantiateHandler(Ctor: any, actor: any, body: Record<string, unknown> = {}) {
+    const request = {
+        body,
+        headers: { accept: 'application/json' },
+        method: 'get',
+        path: '/course',
+        ip: '127.0.0.1',
+        json: true,
+    };
+    const response: { body: any; type?: string; disposition?: string; redirect?: string; template?: string | null } = {
+        body: {},
+    };
+    const context = {
+        session: {},
+        holdFiles: [],
+        HydroContext: {
+            args: {},
+            request,
+            response,
+            UiContext: {},
+        },
+    };
+    const h = new Ctor(context, { parallel: async () => undefined });
+    h.user = actor;
+    h.domain = { _id: DOMAIN_ID };
+    h.checkPriv = actor.checkPriv.bind(actor);
+    h.url = (route: string, params?: Record<string, unknown>) => `/${route}/${params?.tid ?? ''}`;
+    return h;
+}
+
+async function expectError<T extends Error>(fn: () => Promise<unknown>, ErrType: new (...args: any[]) => T): Promise<T> {
+    try {
+        await fn();
+    } catch (error) {
+        expect(error).to.be.instanceOf(ErrType);
+        return error as T;
+    }
+    throw new Error(`Expected ${ErrType.name} to be thrown`);
+}
+
+function oidAt(date: Date): ObjectId {
+    return ObjectId.createFromTime(Math.floor(date.getTime() / 1000));
+}
+
+function seedFixture() {
+    const hw1Id = new ObjectId('66b700000000000000000b01');
+    const hw2Id = new ObjectId('66b700000000000000000b02');
+    const ongoingHwId = new ObjectId('66b700000000000000000b03');
+    const otherTeacherPrivateHwId = new ObjectId('66b700000000000000000b04');
+    const draftHwId = new ObjectId('66b700000000000000000b05');
+    const courseId = new ObjectId('66b700000000000000000c01');
+
+    const now = Date.now();
+    const pastBegin1 = new Date(now - 20 * 86400_000);
+    const pastEnd1 = new Date(now - 15 * 86400_000);
+    const pastBegin2 = new Date(now - 12 * 86400_000);
+    const pastEnd2 = new Date(now - 7 * 86400_000);
+    const ongoingBegin = new Date(now - 86400_000);
+    const ongoingEnd = new Date(now + 5 * 86400_000);
+
+    contestsStore.set(docKey(DOMAIN_ID, hw1Id), {
+        docId: hw1Id,
+        domainId: DOMAIN_ID,
+        title: '实验一：顺序结构',
+        rule: 'homework',
+        owner: TEACHER_A_UID,
+        maintainer: [],
+        beginAt: pastBegin1,
+        endAt: pastEnd1,
+        pids: [1, 2, 3, 4],
+    });
+    contestsStore.set(docKey(DOMAIN_ID, hw2Id), {
+        docId: hw2Id,
+        domainId: DOMAIN_ID,
+        title: '实验二：分支结构拔高题',
+        rule: 'homework',
+        owner: TEACHER_A_UID,
+        maintainer: [],
+        beginAt: pastBegin2,
+        endAt: pastEnd2,
+        pids: [5, 6, 7],
+    });
+    contestsStore.set(docKey(DOMAIN_ID, ongoingHwId), {
+        docId: ongoingHwId,
+        domainId: DOMAIN_ID,
+        title: '实验三：循环结构（进行中）',
+        rule: 'homework',
+        owner: TEACHER_A_UID,
+        maintainer: [],
+        beginAt: ongoingBegin,
+        endAt: ongoingEnd,
+        pids: [8, 9],
+    });
+    contestsStore.set(docKey(DOMAIN_ID, otherTeacherPrivateHwId), {
+        docId: otherTeacherPrivateHwId,
+        domainId: DOMAIN_ID,
+        title: '其他老师私有作业',
+        rule: 'homework',
+        owner: TEACHER_B_UID,
+        maintainer: [],
+        beginAt: pastBegin1,
+        endAt: pastEnd1,
+        pids: [10],
+    });
+    contestsStore.set(docKey(DOMAIN_ID, draftHwId), {
+        docId: draftHwId,
+        domainId: DOMAIN_ID,
+        title: '未发布草稿作业',
+        rule: 'homework',
+        owner: TEACHER_A_UID,
+        maintainer: [],
+        beginAt: pastBegin1,
+        endAt: pastEnd1,
+        pids: [11],
+        setConfig: {
+            version: 1,
+            purpose: 'homework',
+            publication: 'draft',
+            revision: 1,
+            settings: {},
+        },
+    });
+
+    coursesStore.set(docKey(DOMAIN_ID, courseId), {
+        _id: courseId,
+        docId: courseId,
+        domainId: DOMAIN_ID,
+        kind: 'course',
+        title: '程序设计基础(I)',
+        content: '课程介绍',
+        description: '',
+        owner: TEACHER_A_UID,
+        maintainer: [],
+        courseGroupIds: [GROUP_ID],
+        courseHidden: false,
+        dag: [
+            {
+                _id: 1,
+                title: '第一章',
+                requireNids: [],
+                pids: [],
+                tids: [hw1Id, hw2Id, ongoingHwId],
+            },
+        ],
+    });
+
+    // 10 bound students (1001..1010), including formula-injection name on 1010 for CSV verification
+    rosterStudents = Array.from({ length: 10 }, (_, idx) => ({
+        uid: 1001 + idx,
+        studentId: `2603400${String(idx + 1).padStart(2, '0')}`,
+        realName: idx === 9 ? '=CMD("calc")' : `学员姓名_${idx + 1}`,
+        groupIds: [GROUP_ID],
+    }));
+
+    // Submissions:
+    // uid 1001 triggers speed_burst on hw1 (3 long code 1-shot ACs within 30s)
+    const burstBase = pastBegin1.getTime() + 3600_000;
+    const longSecretCode = `int main() { /* SECRET_STUDENT_SOURCE_CODE_TOKEN */ return ${'0 + '.repeat(40)}0; }`;
+    for (let p = 1; p <= 3; p++) {
+        recordDocs.push({
+            _id: oidAt(new Date(burstBase + p * 10_000)),
+            domainId: DOMAIN_ID,
+            contest: hw1Id,
+            uid: 1001,
+            pid: p,
+            lang: 'cc.cc17o2',
+            status: STATUS.STATUS_ACCEPTED,
+            score: 100,
+            setAcceptedAt: new Date(burstBase + p * 10_000),
+            code: longSecretCode,
+        });
+    }
+
+    // All students 1001..1009 submit across hw1 & hw2; 1010 has 0 submissions
+    for (let idx = 0; idx < 9; idx++) {
+        const uid = 1001 + idx;
+        if (uid !== 1001) {
+            recordDocs.push({
+                _id: oidAt(new Date(pastBegin1.getTime() + (idx + 2) * 7200_000)),
+                domainId: DOMAIN_ID,
+                contest: hw1Id,
+                uid,
+                pid: 1,
+                lang: 'cc.cc17o2',
+                status: STATUS.STATUS_ACCEPTED,
+                score: 100,
+                setAcceptedAt: new Date(pastBegin1.getTime() + (idx + 2) * 7200_000),
+                code: longSecretCode,
+            });
+        }
+        recordDocs.push({
+            _id: oidAt(new Date(pastBegin2.getTime() + (idx + 1) * 5400_000)),
+            domainId: DOMAIN_ID,
+            contest: hw2Id,
+            uid,
+            pid: 5,
+            lang: 'cc.cc17o2',
+            status: idx % 2 === 0 ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER,
+            score: idx % 2 === 0 ? 100 : 40,
+            setAcceptedAt: new Date(pastBegin2.getTime() + (idx + 1) * 5400_000),
+            code: longSecretCode,
+        });
+        statusDocs.push(
+            { domainId: DOMAIN_ID, docId: hw1Id, uid, attend: 1, score: 300 - idx * 20 },
+            { domainId: DOMAIN_ID, docId: hw2Id, uid, attend: 1, score: 200 - idx * 15 },
+        );
+    }
+
+    // Ongoing homework submission near its future endAt for 1002 -> must NOT count as rush or penalize 1001
+    recordDocs.push({
+        _id: oidAt(new Date()),
+        domainId: DOMAIN_ID,
+        contest: ongoingHwId,
+        uid: 1002,
+        pid: 8,
+        lang: 'cc.cc17o2',
+        status: STATUS.STATUS_ACCEPTED,
+        score: 100,
+        setAcceptedAt: new Date(ongoingEnd.getTime() - 1200_000),
+        code: longSecretCode,
+    });
+
+    return {
+        courseId,
+        hw1Id,
+        hw2Id,
+        ongoingHwId,
+        otherTeacherPrivateHwId,
+        draftHwId,
+    };
+}
+
+beforeEach(() => {
+    coursesStore.clear();
+    contestsStore.clear();
+    portraitStore.clear();
+    recordDocs = [];
+    roundDocs = [];
+    answerDocs = [];
+    statusDocs = [];
+    recordFindCount = 0;
+    rosterStudents = [];
+});
+
+describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', { concurrency: false }, () => {
+    it('enforces write/CSV permission gates: students are rejected with PermissionError on config, refresh, and csv', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id } = seedFixture();
+            const studentActor = makeActor(1001, []);
+
+            const cfgHandler = instantiateHandler(CoursePortraitConfigHandler, studentActor, {
+                expectedRevision: 0,
+                sources: [{ tid: hw1Id.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => cfgHandler.post(DOMAIN_ID, courseId), PermissionError);
+
+            const refreshHandler = instantiateHandler(CoursePortraitRefreshHandler, studentActor);
+            await expectError(() => refreshHandler.post(DOMAIN_ID, courseId), PermissionError);
+
+            const csvHandler = instantiateHandler(CoursePortraitCsvHandler, studentActor);
+            await expectError(() => csvHandler.get(DOMAIN_ID, courseId), PermissionError);
+        });
+    });
+
+    it('rejects cross-teacher unauthorized homework and unpublished drafts when saving config', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, otherTeacherPrivateHwId, draftHwId } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+
+            // Attempt to select Teacher B's private homework -> PermissionError
+            const h1 = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [{ tid: otherTeacherPrivateHwId.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => h1.post(DOMAIN_ID, courseId), PermissionError);
+            expect(portraitStore.size).to.equal(0);
+
+            // Attempt to select unpublished draft -> ValidationError
+            const h2 = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [{ tid: draftHwId.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => h2.post(DOMAIN_ID, courseId), ValidationError);
+            expect(portraitStore.size).to.equal(0);
+        });
+    });
+
+    it('keeps teacher first-open GET read-only, blocks student GET before publish, and enforces CAS revision on save', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id, hw2Id, ongoingHwId } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+            const student1 = makeActor(1001, []);
+
+            // 1. Teacher first-open GET previews auto-selected dag sources WITHOUT writing to MongoDB
+            const getPreview = instantiateHandler(CoursePortraitHandler, teacherA);
+            await getPreview.get(DOMAIN_ID, courseId, '');
+            expect(getPreview.response.body.role).to.equal('teacher');
+            expect(getPreview.response.body.persisted).to.equal(false);
+            expect(getPreview.response.body.config.revision).to.equal(0);
+            expect(getPreview.response.body.config.sources).to.have.length(3);
+            expect(portraitStore.size).to.equal(0);
+
+            // CourseDetailHandler projects portraitPublished: false
+            const detailBefore = instantiateHandler(CourseDetailHandler, student1);
+            await detailBefore.get(DOMAIN_ID, courseId, '');
+            expect(detailBefore.response.body.portraitPublished).to.equal(false);
+
+            // Student GET before publish -> NotFoundError
+            const stuBefore = instantiateHandler(CoursePortraitHandler, student1);
+            await expectError(() => stuBefore.get(DOMAIN_ID, courseId, ''), NotFoundError);
+
+            // 2. Teacher saves config with expectedRevision: 0, published: false
+            const save1 = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                    { tid: ongoingHwId.toHexString(), optional: false },
+                ],
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await save1.post(DOMAIN_ID, courseId);
+            expect(save1.response.body.persisted).to.equal(true);
+            expect(save1.response.body.config.revision).to.equal(1);
+
+            // Verify persisted document in MongoDB does NOT store source code!
+            const rawStoredJson = JSON.stringify([...portraitStore.values()]);
+            expect(rawStoredJson).to.not.include('SECRET_STUDENT_SOURCE_CODE_TOKEN');
+
+            // Still unpublished -> student blocked
+            const stuStillUnpub = instantiateHandler(CoursePortraitHandler, student1);
+            await expectError(() => stuStillUnpub.get(DOMAIN_ID, courseId, ''), NotFoundError);
+
+            // 3. Stale expectedRevision: 0 -> CAS ValidationError
+            const staleSave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [{ tid: hw1Id.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => staleSave.post(DOMAIN_ID, courseId), ValidationError);
+
+            // 4. Valid CAS expectedRevision: 1 -> publishes portrait!
+            const save2 = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 1,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                    { tid: ongoingHwId.toHexString(), optional: false },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await save2.post(DOMAIN_ID, courseId);
+            expect(save2.response.body.config.revision).to.equal(2);
+            expect(save2.response.body.config.published).to.equal(true);
+
+            // CourseDetailHandler now projects portraitPublished: true and supports view === 'portrait'
+            const detailAfter = instantiateHandler(CourseDetailHandler, student1);
+            await detailAfter.get(DOMAIN_ID, courseId, 'portrait');
+            expect(detailAfter.response.body.portraitPublished).to.equal(true);
+            expect(detailAfter.response.body.view).to.equal('portrait');
+        });
+    });
+
+    it('guarantees zero PII leakage in student JSON, never scans records on student GET, and honors showSpeedBurstAward', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id, hw2Id, ongoingHwId } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+            const student1 = makeActor(1001, []);
+            const outsiderStudent = makeActor(2999, []);
+            rosterStudents.push({
+                uid: 2999,
+                studentId: '269999999',
+                realName: '外班学生',
+                groupIds: [OUTSIDER_GROUP_ID],
+            });
+
+            // Save published portrait
+            const save = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                    { tid: ongoingHwId.toHexString(), optional: false },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await save.post(DOMAIN_ID, courseId);
+
+            // Outsider not in courseGroupIds cannot access course portrait
+            const outsiderGet = instantiateHandler(CoursePortraitHandler, outsiderStudent);
+            await expectError(() => outsiderGet.get(DOMAIN_ID, courseId, ''), TrainingNotFoundError);
+
+            // Reset record query counter to prove student GET NEVER scans `record` collection!
+            recordFindCount = 0;
+            const stuGet = instantiateHandler(CoursePortraitHandler, student1);
+            await stuGet.get(DOMAIN_ID, courseId, '');
+            expect(recordFindCount).to.equal(0);
+
+            const body = stuGet.response.body;
+            const jsonText = JSON.stringify(body);
+
+            expect(body.role).to.equal('student');
+            expect(body.me).to.not.equal(null);
+            expect(body.myPointIndex).to.be.a('number');
+            expect(body.me.awards.some((a: any) => a.id === 'speed_burst')).to.equal(true);
+            // Ongoing homework did not inflate closedRequiredCount! (Only hw1 is closed & required)
+            expect(body.me.rawMetrics.closedRequiredCount).to.equal(1);
+            expect(body.me.rawMetrics.participatedRequiredCount).to.equal(1);
+
+            // Strict PII scan across entire serialized JSON!
+            for (const st of rosterStudents) {
+                expect(jsonText).to.not.include(st.studentId);
+                expect(jsonText).to.not.include(st.realName);
+                expect(jsonText).to.not.include(`acct_${st.uid}`);
+            }
+            for (let uid = 1001; uid <= 1010; uid++) {
+                expect(jsonText).to.not.include(`"uid":${uid}`);
+                expect(jsonText).to.not.include(`"${uid}"`);
+            }
+            expect(jsonText).to.not.include('speedBurst');
+            expect(jsonText).to.not.include('SECRET_STUDENT_SOURCE_CODE_TOKEN');
+
+            // Teacher turns OFF showSpeedBurstAward -> student response drops speed_burst immediately
+            const saveHideBurst = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 1,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                    { tid: ongoingHwId.toHexString(), optional: false },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: false,
+                archetypeOverrides: {},
+            });
+            await saveHideBurst.post(DOMAIN_ID, courseId);
+
+            const stuGetAfterHide = instantiateHandler(CoursePortraitHandler, student1);
+            await stuGetAfterHide.get(DOMAIN_ID, courseId, '');
+            expect(JSON.stringify(stuGetAfterHide.response.body)).to.not.include('speed_burst');
+
+            // Teacher previewing student perspective gets me: null and anonymous scatter
+            const teacherPreview = instantiateHandler(CoursePortraitHandler, teacherA);
+            await teacherPreview.get(DOMAIN_ID, courseId, 'student');
+            expect(teacherPreview.response.body.role).to.equal('student');
+            expect(teacherPreview.response.body.me).to.equal(null);
+            expect(teacherPreview.response.body.myPointIndex).to.equal(null);
+        });
+    });
+
+    it('auto-refreshes teacher GET when persisted result is older than 10 minutes, exports safe CSV with BOM, and cleans up on course delete without copying on course copy', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id, hw2Id } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_EDIT_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+
+            const save = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: false },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await save.post(DOMAIN_ID, courseId);
+
+            // Backdate computedAt by 15 minutes (> PORTRAIT_STALE_MS)
+            const key = docKey(DOMAIN_ID, courseId);
+            const stored = portraitStore.get(key);
+            const staleTime = new Date(Date.now() - portraitModelMod.PORTRAIT_STALE_MS - 5 * 60_000);
+            stored.result.computedAt = staleTime;
+            portraitStore.set(key, stored);
+
+            const teacherGet = instantiateHandler(CoursePortraitHandler, teacherA);
+            await teacherGet.get(DOMAIN_ID, courseId, '');
+            const refreshedAt = new Date(teacherGet.response.body.result.computedAt).getTime();
+            expect(refreshedAt).to.be.greaterThan(staleTime.getTime());
+
+            // CSV export includes UTF-8 BOM and neutralizes `=CMD("calc")` formula injection!
+            const csvHandler = instantiateHandler(CoursePortraitCsvHandler, teacherA);
+            await csvHandler.get(DOMAIN_ID, courseId);
+            expect(csvHandler.response.type).to.equal('text/csv');
+            expect(csvHandler.response.disposition).to.include(`course-portrait-${courseId.toHexString()}.csv`);
+            const csvBody: string = csvHandler.response.body;
+            expect(csvBody.startsWith('\uFEFF')).to.equal(true);
+            expect(csvBody).to.include('\'=CMD(""calc"")');
+
+            // Copy course -> does NOT copy portrait document
+            const editForCopy = instantiateHandler(CourseEditHandler, teacherA);
+            editForCopy.tdoc = coursesStore.get(docKey(DOMAIN_ID, courseId));
+            await editForCopy.postCopy(DOMAIN_ID, courseId);
+            const copiedTid: ObjectId = editForCopy.response.body.tid;
+            expect(portraitStore.has(docKey(DOMAIN_ID, copiedTid))).to.equal(false);
+            expect(portraitStore.has(docKey(DOMAIN_ID, courseId))).to.equal(true);
+
+            // Delete original course -> deletes its portrait document
+            const editForDelete = instantiateHandler(CourseEditHandler, teacherA);
+            editForDelete.tdoc = coursesStore.get(docKey(DOMAIN_ID, courseId));
+            await editForDelete.postDelete(DOMAIN_ID, courseId);
+            expect(portraitStore.has(docKey(DOMAIN_ID, courseId))).to.equal(false);
+        });
+    });
+});

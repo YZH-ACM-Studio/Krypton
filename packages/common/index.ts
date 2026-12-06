@@ -1,4 +1,5 @@
 export * from './contest-replay';
+export * from './course-portrait';
 export * from './datetime';
 export * from './error-envelope';
 export * from './exam-paper';

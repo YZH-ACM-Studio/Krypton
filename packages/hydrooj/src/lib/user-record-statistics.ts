@@ -51,3 +51,13 @@ export async function getUserRecordStatistics(
     // An empty aggregation means this user has no counted submissions; query errors propagate.
     return statistics ? { nSubmit: statistics.nSubmit, nAccept: statistics.nAccept } : { nSubmit: 0, nAccept: 0 };
 }
+
+/** A new account has no stored RP. The profile contract still requires a finite number, and an absent rank stays unranked. */
+export function profileStatisticsPayload(
+    counts: Pick<UserRecordStatistics, 'nSubmit' | 'nAccept'>,
+    rating: { rp?: unknown; rank?: unknown },
+): { nSubmit: number; nAccept: number; rp: number; rank: number | null } {
+    const rp = typeof rating.rp === 'number' && Number.isFinite(rating.rp) ? rating.rp : 0;
+    const rank = typeof rating.rank === 'number' && Number.isSafeInteger(rating.rank) && rating.rank >= 0 ? rating.rank : null;
+    return { nSubmit: counts.nSubmit, nAccept: counts.nAccept, rp, rank };
+}

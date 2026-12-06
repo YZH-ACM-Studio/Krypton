@@ -34,7 +34,7 @@ import {
     rankCompletionItems,
     type ProfileCompletionItem,
 } from '../lib/user-profile-progress';
-import { getUserRecordStatistics } from '../lib/user-record-statistics';
+import { getUserRecordStatistics, profileStatisticsPayload } from '../lib/user-record-statistics';
 import { verifyTFA } from '../lib/verifyTFA';
 import BlackListModel from '../model/blacklist';
 import { PERM, PRIV, STATUS } from '../model/builtin';
@@ -678,7 +678,7 @@ class UserDetailHandler extends Handler {
         this.response.body = {
             isSelfProfile,
             udoc,
-            profileStats: { ...recordStatistics, rp: udoc.rp, rank: udoc.rank },
+            profileStats: profileStatisticsPayload(recordStatistics, udoc),
             sdoc,
             pdocs,
             tags,
@@ -698,6 +698,43 @@ class UserDetailHandler extends Handler {
             );
         }
         this.UiContext.extraTitleContent = udoc.uname;
+    }
+}
+
+class UserSolutionListHandler extends Handler {
+    @param('uid', Types.Int)
+    @param('page', Types.PositiveInt, true)
+    async get(domainId: string, uid: number, page = 1) {
+        this.checkPerm(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        if (uid === 0) throw new UserNotFoundError(0);
+        const udoc = await user.getById(domainId, uid);
+        if (!udoc) throw new UserNotFoundError(uid);
+        const [solutionDocs, pageCount, count] = await this.paginate(
+            SolutionModel.getByUser(domainId, uid),
+            page,
+            'solution',
+        );
+        const psdocs = solutionDocs.map((doc) => {
+            const item = { ...doc };
+            Reflect.deleteProperty(item, 'content');
+            Reflect.deleteProperty(item, 'reply');
+            return item;
+        });
+        this.response.template = 'user_solutions.html';
+        this.response.body = {
+            udoc: { _id: udoc._id, uname: udoc.uname },
+            psdocs,
+            pdict: await problem.getListViewableAuthorized(
+                domainId,
+                psdocs.map((item) => item.parentId),
+                this.user,
+                problem.PROJECTION_LIST,
+            ),
+            page,
+            pageCount,
+            count,
+        };
+        this.UiContext.extraTitleContent = `${udoc.uname} 的题解`;
     }
 }
 
@@ -949,6 +986,7 @@ export async function apply(ctx: Context) {
     ctx.Route('user_lostpass', '/lostpass', UserLostPassHandler);
     ctx.Route('user_lostpass_with_code', '/lostpass/:code', UserLostPassWithCodeHandler);
     ctx.Route('user_delete', '/user/delete', UserDeleteHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('user_solutions', '/user/:uid/solutions', UserSolutionListHandler);
     ctx.Route('user_detail', '/user/:uid', UserDetailHandler);
     if (system.get('server.contestmode')) {
         ctx.Route('contest_mode', '/contestmode', ContestModeHandler, PRIV.PRIV_EDIT_SYSTEM);

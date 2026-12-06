@@ -35,6 +35,7 @@ import { projectLiveExamRecord } from '../lib/exam-live-record';
 import { canViewVirtualContestRecord, isVirtualAttemptOpen } from '../lib/virtual-contest';
 import { buildPersonalPracticeRecordQuery } from '../lib/contest-problem-status';
 import { buildExamModeRecordCodePayload, shouldUseLiveClientRecordCodeOnly } from '../lib/exam-mode-record';
+import { assertSingleRecordRejudgeAllowed } from '../lib/rejudge-eligibility';
 import { formatRecordJudgeMessages } from '../lib/record-judge-presentation';
 import { matchesRecordConnectionScope, RECORD_PRETEST_CONTEST_ID } from '../lib/record-connection-scope';
 import { recordDateRange, resolveRecordUserIds } from '../lib/record-list-filter';
@@ -1004,6 +1005,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
     @param('rid', Types.ObjectId)
     async postRejudge(domainId: string, expectedCancellationAt: string | undefined, rid: ObjectId) {
         if (this.rdoc.virtualAttemptId) throw new ValidationError('rid', null, localizedErrorText`确认后才能重测虚拟参赛记录`);
+        await assertSingleRecordRejudgeAllowed(domainId, this.rdoc);
         if (expectedCancellationAt !== undefined || this.rdoc.status === STATUS.STATUS_CANCELED || this.rdoc.scoreCancellation) {
             if (!expectedCancellationAt) throw new ValidationError('expectedCancellationAt');
             const cancellationAt = new Date(expectedCancellationAt);

@@ -74,4 +74,23 @@ describe('problem rejudge dialog', () => {
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
     expect(consoleError).toHaveBeenCalledWith('Whole-problem rejudge failed', expect.objectContaining({ endpoint: '/p/P1000', pid: 'P1000' }));
   });
+
+  it('reports skipped ended-contest and locked-legacy counts and rejects malformed skip counts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ ok: true, rejudged: 5, skippedEndedContest: 39, skippedLockedLegacy: 2 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    const onOpenChange = vi.fn();
+    const onSuccess = vi.fn();
+    render(<ProblemRejudgeDialog {...baseProps} onOpenChange={onOpenChange} onSuccess={onSuccess} />);
+    expect(screen.getByText(/已结束比赛\/作业和历史锁定轮次的提交不会进入本次队列/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '确认重测' }));
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledWith(5));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
 });

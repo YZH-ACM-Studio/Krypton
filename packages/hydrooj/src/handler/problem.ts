@@ -91,6 +91,7 @@ import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigO
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { buildPracticeBar } from '../lib/practice-bar';
+import { filterRejudgeRecords, type RejudgeRecordCandidate } from '../lib/rejudge-eligibility';
 import { problemSetIntroPids, serializeProblemSetIntro, trainingNodeById } from '../lib/problem-set-stage';
 import {
     compileProgrammingStatement,
@@ -2543,7 +2544,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             throw new ValidationError('tid', null, localizedErrorText`整题重测仅支持从题目详情页执行`);
         }
         if (!this.pdoc.config || typeof this.pdoc.config === 'string') throw new ProblemConfigError();
-        const rdocs = await record
+        const candidates = await record
             .getMulti(domainId, {
                 pid: this.pdoc.docId,
                 contest: { $nin: [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY] },
@@ -2553,8 +2554,13 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 manualPending: { $ne: true },
                 manualGrade: { $exists: false },
             })
-            .project({ _id: 1, contest: 1 })
+            .project<RejudgeRecordCandidate>({ _id: 1, contest: 1, setRoundId: 1 })
             .toArray();
+        const { eligible: rdocs, skippedEndedContest, skippedLockedLegacy } = await filterRejudgeRecords(
+            domainId,
+            candidates,
+            { skipEndedContests: true },
+        );
         if (rdocs.length) {
             const priority = await record.submissionPriority(this.user._id, -10000 - rdocs.length * 5 - 50);
             await record.reset(
@@ -2580,18 +2586,27 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             ]);
         }
         logger.info(
-            'Whole-problem rejudge queued domain=%s pid=%d actor=%d count=%d result=success',
+            'Whole-problem rejudge queued domain=%s pid=%d actor=%d count=%d skippedEndedContest=%d skippedLockedLegacy=%d result=success',
             domainId,
             this.pdoc.docId,
             this.user._id,
             rdocs.length,
+            skippedEndedContest,
+            skippedLockedLegacy,
         );
         await oplog.log(this, 'problem.rejudge.all', {
             pid: this.pdoc.docId,
             count: rdocs.length,
+            skippedEndedContest,
+            skippedLockedLegacy,
             result: 'success',
         });
-        this.back({ ok: true, rejudged: rdocs.length });
+        this.back({
+            ok: true,
+            rejudged: rdocs.length,
+            ...(skippedEndedContest > 0 ? { skippedEndedContest } : {}),
+            ...(skippedLockedLegacy > 0 ? { skippedLockedLegacy } : {}),
+        });
     }
 
     async postDelete() {

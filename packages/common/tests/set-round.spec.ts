@@ -1,7 +1,14 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
 import { STATUS } from '../status';
-import { comparePaperScores, paperMaximum, paperProblemMaximum, pointsForIssuedRound, type SetPaperPoints } from '../set-points';
+import {
+    comparePaperScores,
+    paperMaximum,
+    paperProblemMaximum,
+    pointsForIssuedRound,
+    scoreboardRoundMaximum,
+    type SetPaperPoints,
+} from '../set-points';
 import { createDraftConfig, parseSetConfig, type SetSettings } from '../set-config';
 import {
     codeScoreForProblem,
@@ -85,6 +92,28 @@ describe('paper points', () => {
         expect(score({ paperPids: [1, 2] })).to.equal(4.13);
         expect(score({ paperPids: [1], issuedWithPaperPoints: true })).to.equal(4.13);
         expect(comparePaperScores({ score: 4.125, maxPoints: 33 }, { score: 4.13, maxPoints: 33.04 })).to.equal(0);
+    });
+
+    it('refuses to fabricate a smaller current-config denominator for locked legacy rounds with larger frozen scores', () => {
+        const rawMax = (pid: number) => (pid === 1 ? 15 : 20);
+        // Normal unlocked round returns current denominator (35)
+        expect(scoreboardRoundMaximum({}, { paperPids: [1, 2], total: 100 }, rawMax)).to.equal(35);
+        // Locked round with persisted maxPoints keeps persisted maxPoints
+        expect(scoreboardRoundMaximum({}, {
+            paperPids: [1, 2], total: 100, maxPoints: 200, legacy: { scoreLocked: true },
+        }, rawMax)).to.equal(200);
+        // Locked round without maxPoints whose frozen total exceeds current denominator hides denominator
+        expect(scoreboardRoundMaximum({}, {
+            paperPids: [1, 2], total: 200, detail: { 1: { score: 100 }, 2: { score: 100 } }, legacy: { scoreLocked: true },
+        }, rawMax)).to.equal(undefined);
+        // Locked round whose total fits (30 <= 35) but a single problem score exceeds its current max (30 > 15) also hides denominator
+        expect(scoreboardRoundMaximum({}, {
+            paperPids: [1, 2], total: 30, detail: { 1: { score: 30 } }, legacy: { scoreLocked: true },
+        }, rawMax)).to.equal(undefined);
+        // Locked round whose frozen scores fit within current scale keeps computed denominator
+        expect(scoreboardRoundMaximum({}, {
+            paperPids: [1, 2], total: 34, detail: { 1: { score: 14 }, 2: { score: 20 } }, legacy: { scoreLocked: true },
+        }, rawMax)).to.equal(35);
     });
 });
 

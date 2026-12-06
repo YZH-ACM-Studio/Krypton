@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
-    formalSetEnd, issuedPaperMaximum, paperMaximum, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, roundPassed, STATUS,
+    formalSetEnd, paperMaximum, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, roundPassed, scoreboardRoundMaximum, STATUS,
     roundPersonalEnd, roundTotal, selectRound, setRoundMessage, stableAnswerBody,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
@@ -703,7 +703,11 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
         for (const [index, round] of existing.entries()) {
             if (options.cutoff && round.startedAt > options.cutoff) continue;
             const closedAt = round.closedAt;
-            if (config.settings.codePolicy !== 'acm') round.maxPoints = issuedPaperMaximum(tdoc, round, (pid) => facts.metadata.get(pid)?.rawMax);
+            if (config.settings.codePolicy !== 'acm') {
+                const maxPoints = scoreboardRoundMaximum(tdoc, round, (pid) => facts.metadata.get(pid)?.rawMax);
+                if (maxPoints === undefined) delete round.maxPoints;
+                else round.maxPoints = maxPoints;
+            }
             if (round.closedAt && round.closedAt > viewAt) {
                 round.state = 'open';
                 round.closedAt = null;

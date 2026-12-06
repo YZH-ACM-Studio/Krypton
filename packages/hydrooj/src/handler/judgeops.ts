@@ -16,6 +16,7 @@
 import { ObjectId } from 'mongodb';
 import { Context, Handler, OplogModel, param, Types } from 'hydrooj';
 import { requireAuthToken } from '../lib/auth-token';
+import { filterRejudgeRecords, type RejudgeRecordCandidate } from '../lib/rejudge-eligibility';
 import { PERM, STATUS } from '../model/builtin';
 import record from '../model/record';
 import system from '../model/system';
@@ -189,45 +190,58 @@ class JudgeRejudgeHandler extends JudgeApiHandler {
             return;
         }
 
-        const rdocs = await record.getMulti(domainId, query).project({ _id: 1, contest: 1 }).limit(MAX_REJUDGE).toArray();
-        if (!rdocs.length) {
+        const candidates = await record
+            .getMulti(domainId, query)
+            .project<RejudgeRecordCandidate>({ _id: 1, contest: 1, setRoundId: 1 })
+            .limit(MAX_REJUDGE)
+            .toArray();
+        if (!candidates.length) {
             this.response.body = { dryRun: false, count: 0, capped: false, matched: 0 };
             return;
         }
+        const { eligible: rdocs, skippedLockedLegacy } = await filterRejudgeRecords(
+            domainId,
+            candidates,
+            { skipEndedContests: false },
+        );
         const ids = rdocs.map((r) => r._id);
         // execute caps at MAX_REJUDGE; tell the client if more matched so it can
         // re-run for the remainder instead of assuming everything was rejudged.
-        const capped = rdocs.length >= MAX_REJUDGE;
+        const capped = candidates.length >= MAX_REJUDGE;
         // Low priority so a big rejudge never crowds out live submissions.
-        const priority = await record.submissionPriority(this.user._id, -10000 - rdocs.length * 5 - 50);
-        await record.reset(domainId, ids, true);
-        await Promise.all([
-            record.judge(
-                domainId,
-                rdocs.filter((i) => i.contest).map((i) => i._id),
-                priority,
-                { detail: false },
-                { rejudge: true },
-            ),
-            record.judge(
-                domainId,
-                rdocs.filter((i) => !i.contest).map((i) => i._id),
-                priority,
-                {},
-                { rejudge: true },
-            ),
-        ]);
+        if (rdocs.length) {
+            const priority = await record.submissionPriority(this.user._id, -10000 - rdocs.length * 5 - 50);
+            await record.reset(domainId, ids, true);
+            await Promise.all([
+                record.judge(
+                    domainId,
+                    rdocs.filter((i) => i.contest).map((i) => i._id),
+                    priority,
+                    { detail: false },
+                    { rejudge: true },
+                ),
+                record.judge(
+                    domainId,
+                    rdocs.filter((i) => !i.contest).map((i) => i._id),
+                    priority,
+                    {},
+                    { rejudge: true },
+                ),
+            ]);
+        }
         await OplogModel.log(this as any, 'judge.rejudge', {
             worker: this.workerLabel,
             domainId,
             count: ids.length,
+            skippedLockedLegacy,
             stuckOnly: stuckOnly === true,
         });
         this.response.body = {
             dryRun: false,
             count: ids.length,
             capped,
-            matched: capped ? await record.count(domainId, query) : ids.length,
+            matched: capped ? await record.count(domainId, query) : candidates.length,
+            ...(skippedLockedLegacy > 0 ? { skippedLockedLegacy } : {}),
         };
     }
 }

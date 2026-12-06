@@ -15,7 +15,22 @@ interface ProblemRejudgeDialogProps {
   onSuccess?: (rejudged: number) => void;
 }
 
-async function readRejudgeSuccess(response: Response): Promise<number> {
+interface RejudgeResult {
+  rejudged: number;
+  skippedEndedContest: number;
+  skippedLockedLegacy: number;
+}
+
+function readOptionalNonNegativeInt(record: Record<string, unknown>, key: string): number {
+  const value = record[key];
+  if (value === undefined) return 0;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error('整题重测响应中的跳过计数无效');
+  }
+  return value;
+}
+
+async function readRejudgeSuccess(response: Response): Promise<RejudgeResult> {
   if (!response.ok) throw new Error(await readHydroResponseError(response, '整题重测失败'));
   if (response.redirected) throw new Error('整题重测请求发生了非预期重定向');
   const contentType = response.headers.get('content-type') || '';
@@ -28,7 +43,18 @@ async function readRejudgeSuccess(response: Response): Promise<number> {
   if (result.ok !== true || typeof result.rejudged !== 'number' || !Number.isSafeInteger(result.rejudged) || result.rejudged < 0) {
     throw new Error('整题重测响应缺少明确的成功计数');
   }
-  return Number(result.rejudged);
+  return {
+    rejudged: Number(result.rejudged),
+    skippedEndedContest: readOptionalNonNegativeInt(result, 'skippedEndedContest'),
+    skippedLockedLegacy: readOptionalNonNegativeInt(result, 'skippedLockedLegacy'),
+  };
+}
+
+function formatSkippedRejudgeParts(skippedEndedContest: number, skippedLockedLegacy: number): string {
+  const skippedParts: string[] = [];
+  if (skippedEndedContest > 0) skippedParts.push(`${skippedEndedContest} 条已结束比赛/作业记录`);
+  if (skippedLockedLegacy > 0) skippedParts.push(`${skippedLockedLegacy} 条历史锁定记录`);
+  return skippedParts.join('、');
 }
 
 export function ProblemRejudgeDialog({ open, endpoint, pid, title, onOpenChange, onSuccess }: ProblemRejudgeDialogProps) {
@@ -54,9 +80,18 @@ export function ProblemRejudgeDialog({ open, endpoint, pid, title, onOpenChange,
         },
         body: new URLSearchParams({ operation: 'rejudge' }),
       });
-      const rejudged = await readRejudgeSuccess(response);
+      const { rejudged, skippedEndedContest, skippedLockedLegacy } = await readRejudgeSuccess(response);
       onSuccess?.(rejudged);
-      toast.success(rejudged ? `已提交 ${rejudged} 条记录重新评测` : '没有符合整题重测条件的记录');
+      const skippedParts = formatSkippedRejudgeParts(skippedEndedContest, skippedLockedLegacy);
+      if (skippedParts) {
+        toast.success(
+          rejudged
+            ? `已提交 ${rejudged} 条记录重新评测（已跳过 ${skippedParts}）`
+            : `没有符合整题重测条件的记录（已跳过 ${skippedParts}）`,
+        );
+      } else {
+        toast.success(rejudged ? `已提交 ${rejudged} 条记录重新评测` : '没有符合整题重测条件的记录');
+      }
       onOpenChange(false);
     } catch (cause) {
       const message = cause instanceof Error && cause.message ? cause.message : '整题重测失败';
@@ -84,8 +119,8 @@ export function ProblemRejudgeDialog({ open, endpoint, pid, title, onOpenChange,
           </div>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-4">
-          <Alert tone="warning" title="所有可自动评测的历史提交都会使用当前配置和测试数据重新评测。">
-            预评测、生成器、Hack、已取消成绩和人工评分记录不会进入本次队列；相关比赛榜单会随新结果重新计算。
+          <Alert tone="warning" title="公开题库及进行中题目集的可自动评测提交都会使用当前配置和测试数据重新评测。">
+            预评测、生成器、Hack、已取消成绩、人工评分，以及已结束比赛/作业和历史锁定轮次的提交不会进入本次队列；进行中的比赛/作业榜单会随新结果重新计算。
           </Alert>
           {error ? <Alert tone="danger">{error}</Alert> : null}
         </DialogBody>

@@ -94,6 +94,39 @@ export function issuedPaperMaximum(doc: { score?: unknown; setPoints?: SetPaperP
     }, 0));
 }
 
+/**
+ * Resolve the scoreboard denominator for a round without fabricating a smaller
+ * current-config denominator for a locked legacy round whose frozen scores came
+ * from a larger historical scale (e.g. 100-point problems later changed to 20-point PAT scale).
+ */
+export function scoreboardRoundMaximum(
+    doc: { score?: unknown; setPoints?: SetPaperPoints },
+    round: {
+        paperPids: number[];
+        maxPoints?: number;
+        total?: number;
+        detail?: Record<number, { score?: number }>;
+        legacy?: { scoreLocked?: boolean };
+    },
+    rawMaximum: (pid: number) => number | undefined,
+): number | undefined {
+    const computed = issuedPaperMaximum(doc, round, rawMaximum);
+    if (!round.legacy?.scoreLocked || round.maxPoints !== undefined) return computed;
+    const eps = 1e-6;
+    if (typeof round.total === 'number' && Number.isFinite(round.total) && round.total > computed + eps) return undefined;
+    if (round.detail) {
+        for (const [pidKey, item] of Object.entries(round.detail)) {
+            const score = item?.score;
+            if (typeof score !== 'number' || !Number.isFinite(score)) continue;
+            const pid = Number(pidKey);
+            const raw = doc.setPoints?.[pid]?.rawMax ?? rawMaximum(pid);
+            if (raw === undefined) continue;
+            if (score > paperProblemMaximum({ score: doc.score }, pid, raw) + eps) return undefined;
+        }
+    }
+    return computed;
+}
+
 /** Compare the actual total, including sub-cent legacy scores, without rounding the rates. */
 export function comparePaperScores(left: { score: number; maxPoints?: number }, right: { score: number; maxPoints?: number }): number {
     if (!left.maxPoints || !right.maxPoints || left.maxPoints === right.maxPoints) return right.score - left.score;

@@ -813,8 +813,17 @@ const practiceIntegrityAccessStub = {
         return { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: false };
     },
 };
+let rejudgeFilterOverride: ((domainId: string, rdocs: any[], options: any) => Promise<any>) | null = null;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (request === '../error') return errors;
+    if (request === '../lib/rejudge-eligibility') {
+        return {
+            async filterRejudgeRecords(domainId: string, rdocs: any[], options: any) {
+                if (rejudgeFilterOverride) return await rejudgeFilterOverride(domainId, rdocs, options);
+                return { eligible: [...rdocs], skippedEndedContest: 0, skippedLockedLegacy: 0 };
+            },
+        };
+    }
     if (request === '../lib/problem-config') {
         return {
             getProblemConfigErrorText: () => undefined,
@@ -2603,7 +2612,45 @@ describe('P2.11 authoritative problem route domain', () => {
         ]);
         expect(handler.response.body).to.deep.equal({ ok: true, rejudged: 2 });
         expect(calls.oplog.at(-1)?.[1]).to.equal('problem.rejudge.all');
-        expect(calls.oplog.at(-1)?.[2]).to.deep.include({ pid: 7, count: 2 });
+        expect(calls.oplog.at(-1)?.[2]).to.deep.include({ pid: 7, count: 2, skippedEndedContest: 0, skippedLockedLegacy: 0 });
+    });
+
+    it('reports and audits skipped ended-contest and locked-legacy records during whole-problem rejudge', async () => {
+        const handler = makeHandler(ProblemDetailHandler, {});
+        handler.pdoc = { domainId: 'system', docId: 7, pid: 'P7', config: { type: 'default' } };
+        handler.checkPerm = () => undefined;
+        handler.back = (body: unknown) => {
+            handler.response.body = body;
+        };
+        recordGetMultiResults = [
+            [
+                { _id: 'rid-1', contest: null },
+                { _id: 'rid-2', contest: 'ended-contest' },
+                { _id: 'rid-3', contest: 'locked-contest', setRoundId: 'locked-round' },
+            ],
+        ];
+        rejudgeFilterOverride = async (_domainId, rdocs, options) => {
+            expect(options).to.deep.equal({ skipEndedContests: true });
+            return { eligible: [rdocs[0]], skippedEndedContest: 1, skippedLockedLegacy: 1 };
+        };
+        try {
+            await handler.postRejudge('system', 7);
+        } finally {
+            rejudgeFilterOverride = null;
+        }
+        expect(calls.recordReset).to.deep.equal([['system', ['rid-1'], true]]);
+        expect(handler.response.body).to.deep.equal({
+            ok: true,
+            rejudged: 1,
+            skippedEndedContest: 1,
+            skippedLockedLegacy: 1,
+        });
+        expect(calls.oplog.at(-1)?.[2]).to.deep.include({
+            pid: 7,
+            count: 1,
+            skippedEndedContest: 1,
+            skippedLockedLegacy: 1,
+        });
     });
 
     it('accepts an external alphanumeric PID when dispatching whole-problem rejudge', async () => {

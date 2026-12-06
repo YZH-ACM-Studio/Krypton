@@ -657,14 +657,14 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             return;
         }
         if (this.args.tid && this.tdoc && this.rdoc.contest instanceof ObjectId && record.RECORD_PRETEST.equals(this.rdoc.contest)) {
+            const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+            const allowedPids =
+                (await currentSetProblemPids(this.tdoc, this.user._id, canManageContest))
+                ?? studentContestProblemPids(this.tdoc, this.tsdoc, canManageContest);
             if (
                 this.rdoc.uid !== this.user._id ||
                 this.tsdoc?.attend !== 1 ||
-                !studentContestProblemPids(
-                    this.tdoc,
-                    this.tsdoc,
-                    this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
-                ).includes(this.rdoc.pid)
+                !allowedPids.includes(this.rdoc.pid)
             ) {
                 throw new PermissionError(PERM.PERM_VIEW_RECORD);
             }
@@ -875,7 +875,8 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             const virtualAttemptOpen = this.virtualAttempt ? isVirtualAttemptOpen(this.virtualAttempt) : false;
             // Public hints follow the test points. Function and programming show
             // those points as soon as they are judged, so their hints do too.
-            if (canViewDetail && canViewProblem && (!this.tdoc?.setConfig || rdoc.testCases?.length > 0)
+            if (canViewDetail && canViewProblem && !this.contestPretestRecordAccess && !isNonContestSentinel(rdoc.contest)
+                && (!this.tdoc?.setConfig || rdoc.testCases?.length > 0)
                 && (!inActiveContest || hintsWithVerdict) && !virtualAttemptOpen) {
                 const rawPdoc = await readRecordContextProblem(
                     rdoc.domainId,

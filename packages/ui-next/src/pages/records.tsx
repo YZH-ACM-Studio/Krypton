@@ -168,6 +168,8 @@ interface RecordExamModeData {
     problems?: string;
     record?: string;
     records?: string;
+    workspaceProblem?: string;
+    workspaceRecords?: string;
   };
   [key: string]: unknown;
 }
@@ -1295,9 +1297,11 @@ export function RecordDetailPage() {
     hasCodeFile: !!rdoc.files?.code,
     hasHackFile: !!rdoc.files?.hack,
   });
-  const problemUrlBase = examUrls.problem
-    ? String(examUrls.problem).replace('__PID__', String(rdoc.pid))
-    : replaceRouteTokens(bs.urls.problemDetail, { PID: String(rdoc.pid) });
+  const problemUrlBase = examUrls.workspaceProblem
+    ? String(examUrls.workspaceProblem).replace('__PID__', String(rdoc.pid))
+    : examUrls.problem
+      ? String(examUrls.problem).replace('__PID__', String(rdoc.pid))
+      : replaceRouteTokens(bs.urls.problemDetail, { PID: String(rdoc.pid) });
   const problemUrl = data.setPracticeUrls?.problem ?? buildUrlWithQuery(problemUrlBase, { tid: practiceTid, virtual: virtualAttemptOpen || undefined });
   const recordListUrl = data.setPracticeUrls?.records ?? (virtualRecords
     ? buildUrlWithQuery(bs.urls.records, {
@@ -1312,7 +1316,7 @@ export function RecordDetailPage() {
           pid: rdoc.pid,
           uidOrName: bs.user?.id,
         })
-      : examUrls.records || examUrls.problems || bs.urls.records);
+      : examUrls.workspaceRecords || examUrls.records || examUrls.problems || bs.urls.records);
 
   useRecordSocket({
     path: '/record-detail-conn',
@@ -1386,7 +1390,7 @@ export function RecordDetailPage() {
           code={code}
           problemUrl={problemUrl}
           username={recordIdentity.username}
-          student={recordIdentity.student}
+          student={detailMode === 'exam-code' ? null : recordIdentity.student}
           submittedAt={formatRecordTime(rdoc._id, locale)}
         />
         {recordScoreAction ? (

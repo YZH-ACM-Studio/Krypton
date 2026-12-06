@@ -729,6 +729,8 @@ function examModeContext(
     teamContext: ContestTeamExamModeContext | null = null,
 ) {
     const tid = tidOf(tdoc);
+    const usesPaperWorkspace = storedSetConfigOrNull(tdoc) !== null || tdoc?.rule === 'exam';
+    const workspaceBase = usesPaperWorkspace ? `/paper/${tid}` : `/exam-mode/${tid}`;
     return {
         enabled: true,
         tid,
@@ -743,16 +745,18 @@ function examModeContext(
         beginAt: tdoc?.beginAt instanceof Date ? tdoc.beginAt.toISOString() : tdoc?.beginAt,
         endAt: tdoc?.endAt instanceof Date ? tdoc.endAt.toISOString() : tdoc?.endAt,
         urls: {
-            overview: `/exam-mode/${tid}`,
-            problems: `/exam-mode/${tid}/problems`,
-            announcements: `/exam-mode/${tid}/announcements`,
+            overview: usesPaperWorkspace ? `/paper/${tid}` : `/exam-mode/${tid}`,
+            problems: usesPaperWorkspace ? `/paper/${tid}?section=problems` : `/exam-mode/${tid}/problems`,
+            announcements: usesPaperWorkspace ? `/paper/${tid}?section=notice` : `/exam-mode/${tid}/announcements`,
             discussion: `/exam-mode/${tid}/discussion`,
-            ranking: `/exam-mode/${tid}/ranking`,
+            ranking: usesPaperWorkspace ? `/paper/${tid}?section=ranking` : `/exam-mode/${tid}/ranking`,
             print: `/exam-mode/${tid}/print`,
             problem: `/exam-mode/${tid}/problem/__PID__`,
             submit: `/exam-mode/${tid}/problem/__PID__/submit`,
             records: `/exam-mode/${tid}/record`,
             record: `/exam-mode/${tid}/record/__RID__`,
+            workspaceProblem: `${workspaceBase}?section=problems&q=__PID__`,
+            workspaceRecords: `${workspaceBase}?section=records`,
             discussionDetail: `/exam-mode/${tid}/discussion/__DID__`,
             discussionCreate: `/exam-mode/${tid}/discussion/create`,
             ...(teamContext ? { teamCodeSnapshots: `/exam-mode/${tid}/team-code` } : {}),
@@ -2216,6 +2220,10 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
     @param('tid', Types.ObjectId)
     async _prepare(_domainId: string, pid: number | string, tid?: ObjectId) {
         if (!tid) throw new NotFoundError(localizedErrorText`Contest`);
+        if (this.tdoc?.setConfig || this.tdoc?.rule === 'exam') {
+            this.response.redirect = `${this.url('paper_layout', { tid })}?section=problems&q=${encodeURIComponent(String(pid))}`;
+            return;
+        }
         const authoritativeDomainId = this.authoritativeDomainId();
         if (await redirectEndedProgrammingWorkspaceBeforeClientAccess(this, authoritativeDomainId, this.tdoc, tid)) return;
         const { tsdoc, isAdminBypass } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
@@ -2354,13 +2362,14 @@ class ExamModeRecordListHandler extends RecordListHandler {
         const contestId = tid || this.tdoc?.docId;
         if (!contestId) throw new NotFoundError(localizedErrorText`Contest`);
         const authoritativeDomainId = this.authoritativeDomainId();
+        const boundClient = await boundClientSessionForDoc(this, contestId);
         const { previewMode, tsdoc, isAdminBypass, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, contestId, this.tdoc);
         this.tsdoc = tsdoc;
         if (!isAdminBypass && this.tdoc && contest.isNotStarted(this.tdoc)) {
             bounceExamOverview(this, contestId);
             return;
         }
-        if (redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;
+        if (!boundClient && redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;
         // The exam list is this contest and this user. Ignore the public list's
         // all / allDomain / stat switches so a student cannot widen the query.
         await super.get(
@@ -2378,7 +2387,7 @@ class ExamModeRecordListHandler extends RecordListHandler {
             false,
             false,
         );
-        if (this.response.redirect) return;
+        if (this.response.redirect || this.request.json) return;
         await decorateExamMode(this, this.tdoc, 'problems', 'record_main.html', previewMode, teamContext);
     }
 }
@@ -2389,27 +2398,27 @@ class ExamModeRecordDetailHandler extends RecordDetailHandler {
     @param('rev', Types.ObjectId, true)
     async get(_domainId: string, rid: ObjectId, download = false, rev?: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
-        // Self-test records use the pretest sentinel, not this contest id.
-        // The shell polls this same route, and the result needs compiler text
-        // and per-case output, which the formal exam payload strips.
-        if (this.contestPretestRecordAccess) {
-            const pretestTid = this.tdoc?.docId;
-            if (!pretestTid) throw new NotFoundError(localizedErrorText`Record`);
-            const pretestAccess = await ensureExamModeAccess(this, authoritativeDomainId, pretestTid, this.tdoc);
-            if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD);
-            await super.get(authoritativeDomainId, rid, download, rev);
-            if (download || this.response.redirect) return;
-            await decorateExamMode(this, this.tdoc, 'problems', 'record_detail.html', pretestAccess.previewMode, pretestAccess.teamContext);
-            return;
-        }
-        // RecordDetailHandler.prepare clears tdoc for the student's own
-        // non-team record. The route contest is still args.tid.
         const routeTidArg = this.args?.tid;
         const routeTid = routeTidArg instanceof ObjectId
             ? routeTidArg
             : typeof routeTidArg === 'string' && ObjectId.isValid(routeTidArg)
                 ? new ObjectId(routeTidArg)
                 : null;
+        // Self-test records use the pretest sentinel, not this contest id.
+        // The shell polls this same route, and the result needs compiler text
+        // and per-case output, which the formal exam payload strips.
+        if (this.contestPretestRecordAccess) {
+            const pretestTid = this.tdoc?.docId;
+            if (!routeTid || !pretestTid?.equals?.(routeTid)) throw new NotFoundError(localizedErrorText`Record`);
+            const pretestAccess = await ensureExamModeAccess(this, authoritativeDomainId, pretestTid, this.tdoc);
+            if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD);
+            await super.get(authoritativeDomainId, rid, download, rev);
+            if (download || this.response.redirect || this.request.json) return;
+            await decorateExamMode(this, this.tdoc, 'problems', 'record_detail.html', pretestAccess.previewMode, pretestAccess.teamContext);
+            return;
+        }
+        // RecordDetailHandler.prepare clears tdoc for the student's own
+        // non-team record. The route contest is still args.tid.
         const recordContest = this.rdoc?.contest instanceof ObjectId ? this.rdoc.contest : null;
         if (!routeTid || !recordContest?.equals(routeTid)) throw new NotFoundError(localizedErrorText`Record`);
         if (!this.tdoc?.docId?.equals?.(routeTid)) {
@@ -2422,11 +2431,12 @@ class ExamModeRecordDetailHandler extends RecordDetailHandler {
         if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD);
         if (download && teamContext && !teamContext.canEditCode) throw new PermissionError(PERM.PERM_READ_RECORD_CODE);
         await super.get(authoritativeDomainId, rid, download, rev);
-        if (download) return;
+        if (download || this.response.redirect) return;
         this.response.body = buildExamModeRecordCodePayload({
             ...this.response.body,
             ...(teamContext && !teamContext.canEditCode ? { examRecordDownloadAvailable: false } : {}),
         });
+        if (this.request.json) return;
         await decorateExamMode(this, this.tdoc, 'problems', 'record_detail.html', previewMode, teamContext);
     }
 }

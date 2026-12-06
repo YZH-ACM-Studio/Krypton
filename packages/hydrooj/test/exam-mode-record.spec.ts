@@ -97,7 +97,7 @@ describe('Exam Mode record code payload', () => {
         expect(JSON.stringify(payload)).not.to.include('compilerTexts');
     });
 
-    it('omits the verdict when the exam hides right and wrong', () => {
+    it('omits the verdict when the exam hides right and wrong on objective or unspecified problems', () => {
         const payload = buildExamModeRecordCodePayload({
             tdoc: { rule: 'exam', examShowVerdict: false },
             rdoc: {
@@ -117,6 +117,86 @@ describe('Exam Mode record code payload', () => {
         expect(payload.examRecordStatusVisible).to.equal(false);
         expect(payload.rdoc).to.not.have.keys('status', 'score', 'time', 'memory', 'progress');
         expect(JSON.stringify(payload)).to.not.include('secret case');
+
+        const objectiveHidden = buildExamModeRecordCodePayload({
+            tdoc: { rule: 'exam', examShowVerdict: false },
+            rdoc: { _id: 'obj-hidden', uid: 1, pid: 3, lang: '_', code: 'q1: A', status: 1, score: 5 },
+            pdoc: {
+                docId: 3,
+                title: 'Single Choice',
+                problemKind: 'single',
+                config: { type: 'objective', answers: { q1: ['A', 5, { prompt: 'Pick one', choices: ['Alpha', 'Beta'] }] } },
+            },
+            udoc: { _id: 1, uname: 'student' },
+            langs: {},
+        });
+        expect(objectiveHidden.examRecordStatusVisible).to.equal(false);
+        expect(objectiveHidden.rdoc).to.not.have.keys('status', 'score', 'time', 'memory', 'progress');
+        expect(objectiveHidden.pdoc).to.deep.equal({
+            docId: 3,
+            title: 'Single Choice',
+            problemKind: 'single',
+            config: {
+                type: 'objective',
+                questions: [{ key: 'q1', kind: 'single', score: 5, prompt: 'Pick one', choices: ['Alpha', 'Beta'] }],
+                options: { q1: ['Alpha', 'Beta'] },
+            },
+        });
+        expect(JSON.stringify(objectiveHidden)).not.to.include('"answers"');
+    });
+
+    it('keeps live verdicts on programming and function records during legacy hidden-verdict exams while hiding OI', () => {
+        const programming = buildExamModeRecordCodePayload({
+            tdoc: { rule: 'exam', examShowVerdict: false },
+            rdoc: { _id: 'prog-1', uid: 1, pid: 10, lang: 'cc.cc17', code: 'int main() {}', status: 1, score: 100, time: 5, memory: 256 },
+            pdoc: { docId: 10, title: 'Code Problem', problemKind: 'programming' },
+            udoc: { _id: 1, uname: 'student' },
+            langs: { 'cc.cc17': { display: 'C++ 17' } },
+        });
+        expect(programming.examRecordStatusVisible).to.equal(true);
+        expect(programming.rdoc.status).to.equal(1);
+        expect(programming.rdoc.score).to.equal(100);
+
+        const oiProjected = buildExamModeRecordCodePayload({
+            tdoc: { rule: 'oi' },
+            rdoc: { _id: 'oi-1', uid: 1, pid: 10, lang: 'cc.cc17', code: 'int main() {}' },
+            pdoc: { docId: 10, title: 'OI Problem', problemKind: 'programming' },
+            udoc: { _id: 1, uname: 'student' },
+            langs: { 'cc.cc17': { display: 'C++ 17' } },
+        });
+        expect(oiProjected.examRecordStatusVisible).to.equal(false);
+        expect(oiProjected.rdoc).to.not.have.keys('status', 'score', 'time', 'memory', 'progress');
+    });
+
+    it('preserves already-sanitized objective config without dropping questions or leaking extra fields', () => {
+        const payload = buildExamModeRecordCodePayload({
+            tdoc: { rule: 'exam', examShowVerdict: true },
+            rdoc: { _id: 'obj-sanitized', uid: 1, pid: 4, lang: '_', code: 'q1: B', status: 1, score: 10 },
+            pdoc: {
+                docId: 4,
+                title: 'Sanitized Objective',
+                problemKind: 'single',
+                config: {
+                    type: 'objective',
+                    questions: [{ key: 'q1', kind: 'single', score: 10, prompt: 'Q1', choices: ['A1', 'B1'], secret: 'strip-me' }],
+                    options: { q1: ['A1', 'B1'] },
+                    extraSecret: 'strip-me-too',
+                },
+            },
+            udoc: { _id: 1, uname: 'student' },
+            langs: {},
+        });
+        expect(payload.pdoc).to.deep.equal({
+            docId: 4,
+            title: 'Sanitized Objective',
+            problemKind: 'single',
+            config: {
+                type: 'objective',
+                questions: [{ key: 'q1', kind: 'single', score: 10, prompt: 'Q1', choices: ['A1', 'B1'] }],
+                options: { q1: ['A1', 'B1'] },
+            },
+        });
+        expect(JSON.stringify(payload)).not.to.include('strip-me');
     });
 
     it('supports inline-only and uploaded-file submissions without exposing the storage key', () => {
@@ -178,6 +258,10 @@ describe('Exam Mode record code payload', () => {
         expect(decorateAt).to.be.greaterThan(sanitizeAt);
         expect(paperSource).to.include('if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD)');
         expect(paperSource).to.include('if (this.contestPretestRecordAccess)');
+        expect(paperSource).to.include('if (!routeTid || !pretestTid?.equals?.(routeTid))');
+        expect(paperSource).to.include('if (!boundClient && redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;');
+        expect(paperSource).to.include('if (this.response.redirect || this.request.json) return;');
+        expect(paperSource).to.include('if (this.tdoc?.setConfig || this.tdoc?.rule === \'exam\')');
         expect(paperSource).to.include('String(this.user._id)');
         expect(paperSource).to.include('teamContext && !teamContext.canEditCode ? { examRecordDownloadAvailable: false } : {}');
 
@@ -188,5 +272,7 @@ describe('Exam Mode record code payload', () => {
         expect(recordSource).to.include('shouldUseLiveClientRecordCodeOnly({');
         expect(recordSource).to.include('teamMemberCannotDownload');
         expect(recordSource).to.include('buildExamModeRecordCodePayload({');
+        expect(recordSource).to.include('!this.contestPretestRecordAccess && !isNonContestSentinel(rdoc.contest)');
+        expect(recordSource).to.include('(await currentSetProblemPids(this.tdoc, this.user._id, canManageContest))');
     });
 });

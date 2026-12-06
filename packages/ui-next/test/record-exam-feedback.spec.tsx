@@ -125,4 +125,55 @@ describe('exam record feedback projection', () => {
     await act(() => vi.advanceTimersByTimeAsync(6000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('renders objective exam records with workspace back links and hides student identity in exam-code mode', () => {
+    const bootstrap: KryptonBootstrap = {
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh-CN',
+      theme: 'light',
+      generatedAt: '2026-11-10T00:00:00.000Z',
+      user: { id: 7, name: 'student', signedIn: true } as KryptonBootstrap['user'],
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: { records: '/record', recordDetail: '/record/{RID}', problemDetail: '/p/{PID}' } as KryptonBootstrap['urls'],
+      udict: {},
+      page: {
+        templateName: 'record_detail.html',
+        data: {
+          examMode: {
+            urls: {
+              record: '/exam-mode/set-1/record/__RID__',
+              problem: '/exam-mode/set-1/problem/__PID__',
+              records: '/exam-mode/set-1/record',
+              workspaceProblem: '/paper/set-1?section=problems&q=__PID__',
+              workspaceRecords: '/paper/set-1?section=records',
+            },
+          },
+          examRecordCodeOnly: true,
+          examRecordStatusVisible: false,
+          examRecordDownloadAvailable: false,
+          recordStudent: { studentId: '240001', realName: '张三' },
+          pdoc: {
+            docId: 1001,
+            title: '选择题一',
+            problemKind: 'single',
+            config: {
+              type: 'objective',
+              questions: [{ key: 'q1', kind: 'single', score: 5, prompt: '1+1=?', choices: ['1', '2'] }],
+              options: { q1: ['1', '2'] },
+            },
+          },
+          rdoc: { _id: RID, pid: 1001, uid: 7, lang: '_', code: 'q1: B' },
+          udoc: { _id: 7, uname: 'student' },
+        },
+      },
+    };
+    render(<BootstrapProvider bootstrap={bootstrap}><RecordDetailPage /></BootstrapProvider>);
+    expect(screen.getByText('作答明细')).toBeVisible();
+    expect(screen.getByText('B. 2')).toBeVisible();
+    expect(screen.getByRole('link', { name: '记录' })).toHaveAttribute('href', '/paper/set-1?section=records');
+    expect(screen.getByRole('link', { name: '选择题一' })).toHaveAttribute('href', '/paper/set-1?section=problems&q=1001');
+    expect(screen.queryByText('240001')).not.toBeInTheDocument();
+    expect(screen.queryByText('张三')).not.toBeInTheDocument();
+  });
 });

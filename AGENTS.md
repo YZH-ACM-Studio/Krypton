@@ -535,3 +535,13 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 - 管理端人数统计以完整当前应签名单为准，不随搜索或筛选变化；已签且允许重签仍计已签，待归档计未签，未签中的未绑定人数读取当前账号绑定关系。筛选结果 ZIP 只包含匹配名单及其当前签署 PDF；两种全量 ZIP 保留离组归档，不能被页面筛选条件缩小范围。
 - 签署管理的用户组筛选只列活动所选组，按当前花名册组归属与搜索、签署状态、绑定状态取交集，未绑定学生同样参与，多组成员仍只占一行。管理响应只下发学生在本活动范围内的组 ID；协作者只获得活动所选组的名称，不获得其它组目录。
 - 登录、注册、找回密码与 OAuth 的 `collectSign` 仅允许同域签署路径，各请求或令牌独立携带；绑定只接受目标名单的准确花名册匹配，不排申请队列，不改变普通绑定行为。
+
+## 课程学情画像协议
+
+- `course.portraits` 按 `(domainId, courseId)` 唯一保存最新画像配置与计算结果，不维护历史快照集合；写入经进程内单课串行边界与 `config.revision` CAS 完成，并发冲突返回 409。复制课程不复制画像，删除课程同步删除对应画像文档。
+- 数据源默认汇总本课章节题目集引用、`courseExam` 及关联作业/考试，教师可额外勾选本域已发布且本人具备管理或统计查看权的题目集，越权、跨域或草稿源保存时 fail closed。正式代码 `record`、`contest.answers`、已结算轮次与 `setPractice`/赛后补题统一归并，不持久化源码或答案正文。
+- 统计严格区分已截止（`now >= endAt`）与进行中题集：`deadlineRush` 与必做参与率分母（`closedRequiredCount`）仅计已截止项，进行中题集不计缺交或压哨。全零或已截止源 ≥ 2 但参与 < 2 的样本隔离为 `warming_up`；其余有效样本经 Z-Score（常数维防 `NaN`）、SHA-256 确定性种子 K-Means++ 多重启与轮廓系数择优（8–19 人降阶、1–7 人 `individual_only`）、Jacobi 2D PCA 投影及 8 个善意原型的全局唯一最优匹配生成画像。
+- 「光速通关特别奖」（`speed_burst`）仅统计 `lang !== '_'` 且代码长度 ≥ 120 字符的纯编程题在 180 秒滑窗内 ≥ 3 道不同题一发 AC，排除客观题与文本填空批量保存；展示受 `showSpeedBurstAward` 控制，学生端文案仅陈述客观事实且严禁出现定性词汇。
+- `CoursePortraitNarrator` 仅接收脱敏聚合特征与匿名 `anonId`，严禁传入 `uid`、姓名、学号或用户名；超时、异常或输出不合法时自动回退 `LocalDeterministicNarrator` 并记录日志。文案优先级固定为教师按 `archetypeId` 的覆写 > 外部 Narrator > 本地确定性模板。
+- 写配置、手动刷新与 CSV 导出（带 UTF-8 BOM 并中和公式）仅限 `canManageCourse(user, course, PERM_EDIT_COURSE)`；首次未落库打开仅返回只读预览不写库，已落库画像距上次计算超过 10 分钟时由教师打开自动刷新，界面不使用「快照」术语。「课堂投屏模式」严禁渲染任何学生姓名、学号、用户名、明细表、光速奖计数或编辑控件。
+- 学生接口 `GET /course/:tid/portrait` 校验课程未隐藏、`courseAccessibleTo` 且已落库 `config.published === true`（否则 404），全程只读不触发重算，经 `serializeStudentPortrait` 白名单投影本人卡片与打乱顺序的匿名散点，严禁下发其他学生 `uid`、姓名、学号或明细行；课程管理者可通过 `?perspective=student` 预览。

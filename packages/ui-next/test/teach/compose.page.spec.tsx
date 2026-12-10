@@ -682,7 +682,7 @@ afterEach(async () => {
 });
 
 describe('teach compose page', () => {
-  it('drags and removes a chapter reference without touching the same problem in another chapter', async () => {
+  it('moves and removes a chapter reference without touching the same problem in another chapter', async () => {
     const base = container({ type: 'homework', id: HOMEWORK_ID, rule: 'homework', title: '跨章练习', status: 'upcoming' });
     const shared = paperProblem(2854, 'P2854', '跨章题目', 'programming', null);
     const data = {
@@ -696,26 +696,29 @@ describe('teach compose page', () => {
         examPaperQuotas: null,
       },
     };
-    await renderCompose(data);
-    function chapter(label: string): HTMLElement {
-      const panel = screen.getByText(label).parentElement?.parentElement;
-      if (!(panel instanceof HTMLElement)) throw new Error('chapter panel missing');
-      return panel;
-    }
-    expect(screen.getAllByText('跨章题目')).toHaveLength(2);
-    let handles = dragHandles();
-    placeDragLayout(handles.map(rowOfHandle));
-    dragElement(requireHandle(handles, 1), { clientX: 420, clientY: 212 }, { clientX: 580, clientY: 292 }, FIRST_PID);
-    await waitFor(() => expect(within(chapter('阶段 1 · 2022秋')).queryByText(FIRST_TITLE)).toBeNull());
-    expect(within(chapter('阶段 2 · 2021秋')).getByText(FIRST_TITLE)).toBeTruthy();
-    expect(screen.getAllByText('跨章题目')).toHaveLength(2);
+    const { user } = await renderCompose(data);
+    const editor = screen.getByRole('region', { name: '当前阶段编辑区' });
+    expect(within(editor).getByText('跨章题目')).toBeInTheDocument();
+    expect(within(editor).getByText(FIRST_TITLE)).toBeInTheDocument();
+
+    // Move FIRST_TITLE from stage 1 to stage 2 via its row menu
+    await user.click(within(editor).getByRole('button', { name: `${FIRST_PID} 更多操作` }));
+    await user.click(await screen.findByRole('menuitem', { name: '移到：阶段 2 · 2021秋' }));
+    await waitFor(() => expect(within(editor).queryByText(FIRST_TITLE)).toBeNull());
     expect(unsavedNotice()).toHaveTextContent(ONE_CHANGE);
-    handles = dragHandles();
-    placeDragLayout(handles.map(rowOfHandle));
-    dragElement(requireHandle(handles, 2), { clientX: 420, clientY: 292 }, { clientX: 200, clientY: 400 }, 'P2854');
-    await waitFor(() => expect(screen.getAllByText('跨章题目')).toHaveLength(1));
-    expect(within(chapter('阶段 1 · 2022秋')).getByText('跨章题目')).toBeTruthy();
-    expect(within(chapter('阶段 2 · 2021秋')).queryByText('跨章题目')).toBeNull();
+
+    // Switch to stage 2 and remove only the duplicate P2854 in stage 2
+    const outline = screen.getByRole('complementary', { name: '阶段大纲' });
+    await user.click(within(outline).getByRole('button', { name: /2021秋/ }));
+    expect(within(editor).getByText(FIRST_TITLE)).toBeInTheDocument();
+    expect(within(editor).getByText('跨章题目')).toBeInTheDocument();
+
+    await user.click(within(editor).getByRole('button', { name: '移出 P2854' }));
+    expect(within(editor).queryByText('跨章题目')).toBeNull();
+
+    // Stage 1 still keeps its P2854 reference
+    await user.click(within(outline).getByRole('button', { name: /2022秋/ }));
+    expect(within(editor).getByText('跨章题目')).toBeInTheDocument();
   });
 
   it('shows a read-only banner for a running homework and hides it after confirming edits', async () => {

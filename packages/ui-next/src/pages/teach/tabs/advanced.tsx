@@ -5,7 +5,6 @@ import {
   BadgeCheck,
   ExternalLink,
   Folder,
-  GitBranch,
   KeyRound,
   MessageSquare,
   Settings2,
@@ -25,7 +24,6 @@ import {
   VerifierSection,
   VigilEntrySection,
 } from '../advanced/contest-sections';
-import { StageEditorSection } from '../advanced/stage-editor';
 import { legacyEditPath } from '../legacy-forms';
 import type { TeachLinks, TeachWorkbenchPayload } from '../model';
 import { useLegacySnapshot } from '../settings-kit';
@@ -242,12 +240,6 @@ function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
   if (type === 'homework') return [];
   if (type === 'practice') {
     return [
-      {
-        title: '阶段与先修',
-        description: '把题目分成几个阶段，学生做完前一阶段才能进入下一阶段。',
-        icon: GitBranch,
-        body: <StageEditorSection payload={payload} />,
-      },
       {
         title: '真实性训练策略',
         description: '禁外部代码注入、移除独立提交表单、防 AI 复制注入。发布后不可改。',

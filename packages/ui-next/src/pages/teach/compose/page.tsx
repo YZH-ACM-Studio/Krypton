@@ -39,7 +39,7 @@ import {
   TEACH_TYPE_NOUN,
   parseTeachComposePayload,
 } from '@/pages/teach/model';
-import type { TeachBankItem } from '@/pages/teach/model';
+import type { TeachBankItem, TeachComposePayload } from '@/pages/teach/model';
 import {
   defaultScoreFor,
   paperChangeCount,
@@ -55,6 +55,7 @@ import { composeReducer, initialComposeState, landedKindsOutsideActive } from '.
 import type { ComposeAction, ComposeState } from './draft';
 import { ObjectiveSheet } from './objective-sheet';
 import { PaperPane } from './paper-pane';
+import { PracticeComposeWorkspace } from './practice-workspace';
 import { saveComposition } from './save';
 
 const EMPTY_TARGET: PaperTarget = { beforeDocId: null, stageId: null };
@@ -311,6 +312,13 @@ function DragPreview({ pid, title }: DragCard) {
 export function TeachComposePage(): JSX.Element {
   const bootstrap = useBootstrap();
   const payload = useMemo(() => parseTeachComposePayload(bootstrap.page.data), [bootstrap.page.data]);
+  if (payload.container.type === 'practice') {
+    return <PracticeComposeWorkspace payload={payload} />;
+  }
+  return <LegacyComposeWorkspace payload={payload} />;
+}
+
+function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): JSX.Element {
   const { container } = payload;
   const purposeLabel = container.setPurpose === 'contest' ? '比赛' : container.setPurpose === 'homework' ? '作业' : container.setPurpose === 'exam' ? '考试' : TEACH_TYPE_LABEL[container.type];
   const [state, dispatch] = useReducer(

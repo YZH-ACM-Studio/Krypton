@@ -1,5 +1,5 @@
-import type { ProblemKind, TeachTab, TeachType } from '@hydrooj/common';
-import { parseTeachType, teachComposePath } from '@hydrooj/common';
+import type { ProblemKind, TeachTab } from '@hydrooj/common';
+import { teachComposePath } from '@hydrooj/common';
 import { FileDown, PenLine } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -7,33 +7,29 @@ import { Button } from '@/components/ui/button';
 import { Menu } from '@/components/ui/menu';
 import type { MenuItem } from '@/components/ui/menu';
 import { Toolbar } from '@/components/ui/page';
-import { buildDocx } from '@/lib/docx';
-import { downloadBlob } from '@/lib/download-zip';
 import type { TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperSummary } from '../paper';
-import { paperDocxBlocks, parseTeachPaperExport } from '../paper-export-model';
+import {
+  exportPaperWord,
+  openPaperPrint,
+  paperExportErrorMessage,
+} from '../paper-export-actions';
 import { PaperView } from '../paper-view';
-import { getJson } from '../api';
+import { PracticeProblemsView } from '../practice-problems-view';
 
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
 }
 
-const EXPORT_FAILED = '导出试卷失败。';
-
-function exportFailure(error: unknown): string {
-  if (error instanceof Error && error.message.trim() !== '') return error.message;
-  return EXPORT_FAILED;
-}
-
-function paperExportPath(type: TeachType, id: string, answers: boolean): string {
-  const path = `/teach/${parseTeachType(type)}/${id}/paper`;
-  if (!answers) return path;
-  return `${path}?answers=1`;
-}
-
 export function ProblemsTab({ payload }: TeachTabProps) {
+  if (payload.container.type === 'practice') {
+    return <PracticeProblemsView payload={payload} />;
+  }
+  return <StandardProblemsTab payload={payload} />;
+}
+
+function StandardProblemsTab({ payload }: { payload: TeachWorkbenchPayload }) {
   const paper = paperFromPayload(payload.paper, payload.container);
   const [activeKind, setActiveKind] = useState<ProblemKind | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -42,7 +38,7 @@ export function ProblemsTab({ payload }: TeachTabProps) {
   const { type, id } = payload.container;
 
   const openPrint = (answers: boolean) => {
-    window.open(paperExportPath(type, id, answers), '_blank');
+    openPaperPrint(type, id, answers);
   };
 
   const exportWord = (answers: boolean) => {
@@ -52,15 +48,10 @@ export function ProblemsTab({ payload }: TeachTabProps) {
     setExportError(null);
     void (async () => {
       try {
-        const raw = await getJson(paperExportPath(type, id, answers), EXPORT_FAILED);
-        const exported = parseTeachPaperExport(raw);
-        const blocks = await paperDocxBlocks(exported, new Map());
-        const blob = await buildDocx(blocks);
-        const suffix = answers ? '答案卷' : '空白卷';
-        downloadBlob(`${exported.title}-${suffix}.docx`, blob);
+        await exportPaperWord(type, id, answers);
       } catch (error: unknown) {
         console.error('teach paper export failed', { type, id, error });
-        setExportError(exportFailure(error));
+        setExportError(paperExportErrorMessage(error));
       } finally {
         exportingRef.current = false;
         setExporting(false);

@@ -424,14 +424,11 @@ describe('advanced settings categories', () => {
     expect(screen.getByRole('link', { name: /附件文件/ })).toBeVisible();
     expect(screen.queryByRole('link', { name: /打印服务|主观题阅卷|导出代码/ })).toBeNull();
   });
-  it('switches between practice stages, integrity and tools', async () => {
+  it('omits stage editor on practice advanced tab and switches between integrity and tools', async () => {
     const value = workbench({ type: 'practice', id: PRACTICE_ID, rule: 'problem_set', links: { redemption: '/manage/redemption-codes' } });
     const calls = renderTab(await loadAdvancedTab(), value);
-    await select('阶段与先修');
-    expect(await screen.findByPlaceholderText('阶段名称')).toBeVisible();
-    await select('真实性训练策略');
+    expect(screen.queryByRole('tab', { name: '阶段与先修' })).toBeNull();
     expect(await screen.findByText('禁止粘贴或拖入外部代码')).toBeVisible();
-    expect(screen.queryByPlaceholderText('阶段名称')).not.toBeVisible();
     await waitFor(() => expect(calls.some((call) => call.pathname === `/practice-integrity/problemSet/${PRACTICE_ID}`)).toBe(true));
     await select('管理工具');
     expect(screen.getByRole('link', { name: /兑换码/ })).toHaveAttribute('href', '/manage/redemption-codes');

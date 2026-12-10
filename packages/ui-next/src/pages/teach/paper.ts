@@ -17,6 +17,7 @@ export interface PaperItem {
   currentRawMax?: number;
   syncRawMax?: boolean;
   hidden: boolean;
+  difficulty?: number | null;
   stageId: number | null;
 }
 
@@ -78,6 +79,7 @@ function copyItem(item: PaperItem): PaperItem {
     ...(item.currentRawMax === undefined ? {} : { currentRawMax: item.currentRawMax }),
     ...(item.syncRawMax ? { syncRawMax: true } : {}),
     hidden: item.hidden,
+    ...(item.difficulty === undefined ? {} : { difficulty: item.difficulty }),
     stageId: item.stageId,
   };
 }
@@ -320,6 +322,7 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
     ...(problem.currentRawMax === undefined ? {} : { currentRawMax: problem.currentRawMax }),
     ...(problem.excluded ? { excluded: true } : {}),
     hidden: problem.hidden,
+    ...(problem.difficulty === undefined ? {} : { difficulty: problem.difficulty }),
     stageId,
   });
   let items: PaperItem[];
@@ -595,6 +598,39 @@ export function paperIssues(state: PaperState): PaperIssue[] {
   return issues;
 }
 
+function sameRequireIds(left: readonly number[], right: readonly number[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((id, index) => id === right[index]);
+}
+
+function stageChangeCount(baseStages: readonly PaperStage[] | null, nextStages: readonly PaperStage[] | null): number {
+  if (!baseStages && !nextStages) return 0;
+  const base = baseStages ?? [];
+  const next = nextStages ?? [];
+  const baseById = new Map(base.map((stage) => [stage.id, stage]));
+  const nextById = new Map(next.map((stage) => [stage.id, stage]));
+  let changes = 0;
+  for (const stage of next) {
+    const previous = baseById.get(stage.id);
+    if (!previous) {
+      changes += 1;
+      continue;
+    }
+    if (previous.title !== stage.title || !sameRequireIds(previous.requireIds, stage.requireIds)) {
+      changes += 1;
+    }
+  }
+  for (const stage of base) {
+    if (!nextById.has(stage.id)) changes += 1;
+  }
+  const baseOrder = base.map((stage) => stage.id).filter((id) => nextById.has(id));
+  const nextOrder = next.map((stage) => stage.id).filter((id) => baseById.has(id));
+  if (baseOrder.length !== nextOrder.length || baseOrder.some((id, index) => id !== nextOrder[index])) {
+    changes += 1;
+  }
+  return changes;
+}
+
 export function paperChangeCount(base: PaperState, next: PaperState): number {
   const baseIds = new Set(base.items.map(paperItemKey));
   const nextIds = new Set(next.items.map(paperItemKey));
@@ -627,5 +663,5 @@ export function paperChangeCount(base: PaperState, next: PaperState): number {
   const drawChanged = base.draw === next.draw ? 0 : 1;
   // Order and stage membership share one structural bit, so one move counts as 1.
   const structureChanged = orderChanged || moves > 0 ? 1 : 0;
-  return added + removed + scoreChanges + structureChanged + quotaChangedCount(base.quotas, next.quotas) + drawChanged;
+  return added + removed + scoreChanges + structureChanged + quotaChangedCount(base.quotas, next.quotas) + drawChanged + stageChangeCount(base.stages, next.stages);
 }

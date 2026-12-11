@@ -1,10 +1,10 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ComponentType } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import {
@@ -264,39 +264,12 @@ function createdStamp(): string {
   return formatDate(EVENT.createdAt);
 }
 
-function commandOutput(result: ReturnType<typeof spawnSync>): string {
-  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
-  return `${stdout}\n${stderr}`;
-}
-
 function expectDesignGateClean(): void {
-  const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', BASICS_STEP_SOURCE], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  expect(result.status, commandOutput(result)).toBe(0);
+  expectGateClean([BASICS_STEP_SOURCE]);
 }
 
 function expectExplicitVariants(): void {
-  const script = [
-    "import { readFileSync } from 'node:fs';",
-    "import { scanOpenTags } from './scripts/design-gate.mjs';",
-    'const source = readFileSync(process.argv[1], "utf8");',
-    'const lines = [];',
-    "for (const tag of scanOpenTags(source, 'Button')) {",
-    "  if (!tag.text.includes('variant=')) lines.push(String(tag.line));",
-    '}',
-    'if (lines.length > 0) {',
-    "  console.log(lines.map((line) => process.argv[1] + ':' + line + ' 缺少 variant=').join('\\n'));",
-    '  process.exit(1);',
-    '}',
-  ].join('\n');
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, BASICS_STEP_SOURCE], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  expect(result.status, commandOutput(result)).toBe(0);
+  expectExplicitButtonVariants([BASICS_STEP_SOURCE]);
 }
 
 afterEach(() => {

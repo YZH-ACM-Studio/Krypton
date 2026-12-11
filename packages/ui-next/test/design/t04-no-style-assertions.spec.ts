@@ -21,12 +21,17 @@ const INTENT_FILE = 'test/design/legacy-intents-T04.md';
 const BASELINE = '78ff8de96';
 const packageRoot = resolve(import.meta.dirname, '../..');
 const repoRoot = resolve(packageRoot, '..');
+const baselineCache = new Map<string, string>();
 
 function baselineSource(testFile: string): string {
-  return execFileSync('git', ['show', `${BASELINE}:packages/ui-next/${testFile}`], {
+  const cached = baselineCache.get(testFile);
+  if (cached !== undefined) return cached;
+  const source = execFileSync('git', ['show', `${BASELINE}:packages/ui-next/${testFile}`], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
+  baselineCache.set(testFile, source);
+  return source;
 }
 
 function baselineItNames(testFile: string): string[] {

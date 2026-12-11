@@ -1,15 +1,13 @@
 // @vitest-environment jsdom
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../../src/lib/bootstrap.tsx';
 import { TrainingDetailPage, TrainingPage } from '../../../src/pages/training.tsx';
+import { expectGateClean } from '../helpers.ts';
 
 const PAGE = 'src/pages/training.tsx';
-const packageRoot = resolve(import.meta.dirname, '../../..');
 const SET_TITLE = '题集长标题甲';
 const STAGE_SELECTED = '已选阶段长标题';
 const STAGE_IDLE = '未选阶段长标题';
@@ -300,10 +298,6 @@ describe('p06 problem set stage selection and long titles', () => {
   });
 
   it('门禁零违规', () => {
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', PAGE], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expectGateClean([PAGE]);
   });
 });

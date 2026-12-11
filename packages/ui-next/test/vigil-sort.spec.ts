@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { parseVigilSortKey, VIGIL_SORT_KEYS } from '../src/pages/vigil/sort.ts';
 

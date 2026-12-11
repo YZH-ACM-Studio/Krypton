@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ComponentType } from 'react';
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 
 // A static import fails collection while user-label.tsx is absent.
 const userLabelLoaders = import.meta.glob('../../src/components/admin/user-label.tsx');
@@ -838,13 +838,6 @@ describe('user-label 门禁', () => {
     const packageRoot = resolve(import.meta.dirname, '../..');
     const absolute = resolve(packageRoot, SOURCE);
     expect(existsSync(absolute), SOURCE).toBe(true);
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', SOURCE], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-      throw new TypeError('design-gate did not return a status and string output');
-    }
-    expect(result.status, `${result.stdout}${result.stderr}`.trim()).toBe(0);
+    expectGateClean([SOURCE]);
   });
 });

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
 import { describe, expect, it } from 'vitest';
 import {

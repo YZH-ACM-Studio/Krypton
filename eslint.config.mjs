@@ -21,7 +21,11 @@ const config = react(
             'install/helm-single/templates',
             '.plans/**',
             '.pnpm-store/**',
+            '.claude/**',
+            'tmp/**',
+            'output/**',
         ],
+        vue: false,
         stylistic: {
             indent: 4,
         },

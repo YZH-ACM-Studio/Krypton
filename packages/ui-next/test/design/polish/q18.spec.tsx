@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ProblemTestdataFileDialog } from '../../../src/components/problem-testdata-file-dialog';
+import { expectGateClean } from '../helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../../..');
 
@@ -18,14 +18,7 @@ function readSource(file: string): string {
 }
 
 function expectFilesGateClean(files: readonly string[]): void {
-  for (const file of files) {
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', file], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    expect(result.error ?? null, file).toBeNull();
-    expect(result.status, `${file}\n${result.stdout}\n${result.stderr}`).toBe(0);
-  }
+  expectGateClean([...files]);
 }
 
 /** 超过预览上限，避免打开对话框时发请求；高度类不依赖文件大小。 */

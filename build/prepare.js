@@ -78,10 +78,12 @@ for (const name of ['plugins', 'modules']) {
     );
 }
 
-const modules = [
-    'packages/hydrooj',
-    ...['packages', 'framework'].flatMap((i) => fs.readdirSync(path.resolve(process.cwd(), i)).map((j) => `${i}/${j}`)),
-]
+const modules = Array.from(
+    new Set([
+        'packages/hydrooj',
+        ...['packages', 'framework'].flatMap((i) => fs.readdirSync(path.resolve(process.cwd(), i)).map((j) => `${i}/${j}`)),
+    ]),
+)
     .filter((i) => !['/.', 'ui-default', 'ui-next'].some((t) => i.includes(t)))
     .filter((i) => fs.statSync(path.resolve(process.cwd(), i)).isDirectory());
 
@@ -133,10 +135,11 @@ const UIConfig = {
 
 const UINextConfig = {
     exclude: ['**/node_modules', 'packages/ui-next/public'],
-    include: ['ts', 'tsx', 'vue', 'json'].flatMap((ext) => [
+    include: ['ts', 'tsx'].flatMap((ext) => [
         `packages/ui-next/src/**/*.${ext}`,
         `packages/ui-next/test/**/*.${ext}`,
         `packages/ui-next/vite.config.${ext}`,
+        `packages/ui-next/vitest.config.${ext}`,
         `packages/ui-next/announcement-capabilities.${ext}`,
         `packages/ui-next/collect-capabilities.${ext}`,
         `packages/ui-next/domain-permission-capabilities.${ext}`,

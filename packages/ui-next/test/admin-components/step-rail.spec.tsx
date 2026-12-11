@@ -1,15 +1,13 @@
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { type ReactNode } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 
 // A static import fails collection while step-rail.tsx is absent.
 const stepRailLoaders = import.meta.glob('../../src/components/admin/step-rail.tsx');
 
 const STEP_RAIL_FILE = 'src/components/admin/step-rail.tsx';
-const packageRoot = resolve(import.meta.dirname, '../..');
 const RAIL_LABEL = '考试活动步骤';
 
 type StepId = 'basics' | 'policy' | 'targets' | 'run';
@@ -330,36 +328,6 @@ function expectRelativeContext(line: Element, item: Element): void {
   expect(classTokens(item), 'relative').toContain('relative');
 }
 
-// Vitest rewrites design-gate.mjs so import.meta.url is not a file URL.
-// Run expectGateClean in a plain Node process, where that URL stays intact.
-function runExpectGateClean(files: readonly string[]): { status: number | null; stdout: string; stderr: string } {
-  const script = [
-    "import { expectGateClean } from './test/design/helpers.ts';",
-    'const files = JSON.parse(process.env.STEP_RAIL_GATE_FILES ?? "[]");',
-    'if (!Array.isArray(files) || files.some((file) => typeof file !== "string")) {',
-    '  throw new TypeError("gate files must be a string array");',
-    '}',
-    'expectGateClean(files);',
-  ].join('\n');
-  const result = spawnSync(
-    process.execPath,
-    ['--experimental-strip-types', '--input-type=module', '--eval', script],
-    {
-      cwd: packageRoot,
-      encoding: 'utf8',
-      env: { ...process.env, STEP_RAIL_GATE_FILES: JSON.stringify(files) },
-    },
-  );
-  if (result.error) {
-    throw new TypeError(`expectGateClean failed to start: ${result.error.message}`);
-  }
-  return {
-    status: result.status,
-    stdout: result.stdout,
-    stderr: result.stderr,
-  };
-}
-
 async function renderRail(overrides: Partial<Omit<StepRailProps, 'onValueChange'>> = {}): Promise<ReturnType<typeof vi.fn>> {
   const StepRail = await loadStepRail();
   const onValueChange = vi.fn();
@@ -541,7 +509,6 @@ describe('step rail', () => {
   });
 
   it('passes design-gate for step-rail.tsx', () => {
-    const result = runExpectGateClean([STEP_RAIL_FILE]);
-    expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0);
+    expectGateClean([STEP_RAIL_FILE]);
   });
 });

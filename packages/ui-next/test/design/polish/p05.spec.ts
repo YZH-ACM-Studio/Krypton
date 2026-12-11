@@ -1,12 +1,9 @@
-import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../../src/lib/bootstrap';
 import { VirtualContestScoreboardPage } from '../../../src/pages/virtual-contest';
-
-const packageRoot = resolve(import.meta.dirname, '../../..');
+import { expectGateClean } from '../helpers.ts';
 
 // ACM scoreboardHeader puts a newline in the solved column. An unsubmitted
 // record cell is value:'' (no rid). An accepted cell is "+n\nminutes".
@@ -103,19 +100,6 @@ describe('p05 virtual scoreboard empty cells, header breaks, time size', () => {
   });
 
   it('门禁零违规', () => {
-    let status = 0;
-    try {
-      execFileSync(process.execPath, ['scripts/design-gate.mjs', '--file', 'src/pages/virtual-contest.tsx'], {
-        cwd: packageRoot,
-        stdio: 'pipe',
-      });
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number') {
-        status = error.status;
-      } else {
-        throw error;
-      }
-    }
-    expect(status).toBe(0);
+    expectGateClean(['src/pages/virtual-contest.tsx']);
   });
 });

@@ -1,12 +1,10 @@
-import '@testing-library/jest-dom/vitest';
+import type {} from '@testing-library/jest-dom/vitest';
 import * as jestDomMatchers from '@testing-library/jest-dom/matchers';
-import { cleanup } from '@testing-library/react';
-import { afterEach, expect, vi } from 'vitest';
+import { afterEach, beforeAll, expect, vi } from 'vitest';
 
-// The `/vitest` entry supplies the types but extends the `vitest` instance it
-// resolves itself. In a git worktree whose node_modules is linked from the
-// main checkout, that is not the instance running the tests, so extend the
-// running one as well.
+// The `/vitest` entry supplies only types (skipping duplicate vitest instance resolution);
+// extend unconditionally so `@vitest-environment node` suites that spin up manual JSDOM
+// instances still get all `jest-dom` matchers while skipping `@testing-library/react`.
 expect.extend(jestDomMatchers);
 
 /**
@@ -19,11 +17,19 @@ expect.extend(jestDomMatchers);
 
 const hasDom = typeof window !== 'undefined';
 
-afterEach(() => {
-  if (hasDom) cleanup();
-});
-
 if (hasDom) {
+  let runCleanup: (() => void) | undefined;
+  let rtlReady: Promise<void> | undefined;
+  beforeAll(() => {
+    rtlReady ??= import('@testing-library/react').then(({ cleanup }) => {
+      runCleanup = cleanup;
+    });
+    return rtlReady;
+  });
+  afterEach(() => {
+    runCleanup?.();
+  });
+
   // jsdom implements neither of these, and Radix / shadcn primitives call them
   // during mount. Without the stubs, any component test that renders a Dialog,
   // Select or ScrollArea throws before its first assertion.

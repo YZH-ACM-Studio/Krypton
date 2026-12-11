@@ -1,10 +1,82 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import react from '@vitejs/plugin-react-swc';
+import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 const resolveFromRoot = (relativePath: string) => path.resolve(rootDir, relativePath);
+
+function buildLucideIconMap(): ReadonlyMap<string, string> {
+  const entryPath = resolveFromRoot('./node_modules/lucide-react/dist/esm/lucide-react.js');
+  const map = new Map<string, string>();
+  if (!fs.existsSync(entryPath)) return map;
+  const content = fs.readFileSync(entryPath, 'utf8');
+  const exportPattern = /^export\s*\{([^}]+)\}\s*from\s*'(\.[^']+)';/gm;
+  for (const match of content.matchAll(exportPattern)) {
+    const specifiers = match[1];
+    const relPath = match[2];
+    if (!specifiers || !relPath) continue;
+    const target = `lucide-react/dist/esm/${relPath.replace(/^\.\//, '')}`;
+    for (const part of specifiers.split(',')) {
+      const asMatch = /default\s+as\s+([A-Za-z_$][\w$]*)/.exec(part.trim());
+      if (asMatch?.[1]) {
+        map.set(asMatch[1], target);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Rewrites named icon imports from `lucide-react` to their direct ESM icon modules during Vitest
+ * transforms so SSR/jsdom tests do not evaluate all ~1,600 re-exports from `lucide-react.js`.
+ */
+function lucideDirectImports(): Plugin {
+  const iconMap = buildLucideIconMap();
+  const importPattern = /import\s*\{([^}]+)\}\s*from\s*(['"])lucide-react\2\s*;?/g;
+  return {
+    name: 'vitest-lucide-direct-imports',
+    transform(code, id) {
+      if (iconMap.size === 0 || id.includes('node_modules') || (!code.includes("'lucide-react'") && !code.includes('"lucide-react"'))) {
+        return null;
+      }
+      let changed = false;
+      const rewritten = code.replace(importPattern, (full, specifierBody: string, quote: string) => {
+        const directLines: string[] = [];
+        const remaining: string[] = [];
+        for (const rawItem of specifierBody.split(',')) {
+          const item = rawItem.trim();
+          if (!item) continue;
+          if (/^type\s+/.test(item)) {
+            remaining.push(item);
+            continue;
+          }
+          const parts = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(item);
+          if (!parts) {
+            remaining.push(item);
+            continue;
+          }
+          const exported = parts[1];
+          const local = parts[2] ?? exported;
+          const target = iconMap.get(exported);
+          if (target) {
+            directLines.push(`import ${local} from ${quote}${target}${quote};`);
+          } else {
+            remaining.push(item);
+          }
+        }
+        if (directLines.length === 0) return full;
+        changed = true;
+        if (remaining.length > 0) {
+          directLines.push(`import { ${remaining.join(', ')} } from ${quote}lucide-react${quote};`);
+        }
+        return directLines.join('\n');
+      });
+      return changed ? { code: rewritten, map: null } : null;
+    },
+  };
+}
 
 /**
  * Vitest is configured standalone rather than merged into `vite.config.ts` so the
@@ -16,11 +88,15 @@ const resolveFromRoot = (relativePath: string) => path.resolve(rootDir, relative
  *   // @vitest-environment node
  */
 export default defineConfig({
-  plugins: [react()],
+  plugins: [lucideDirectImports()],
   resolve: {
-    alias: {
-      '@': resolveFromRoot('./src'),
-    },
+    alias: [
+      { find: '@', replacement: resolveFromRoot('./src') },
+      { find: '@hydrooj/common/activity-ranking', replacement: resolveFromRoot('../common/activity-ranking.ts') },
+      { find: /^@hydrooj\/common$/, replacement: resolveFromRoot('../common/index.ts') },
+      { find: '@hydrooj/utils/lib/common', replacement: resolveFromRoot('../../framework/utils/lib/common.ts') },
+      { find: /^@hydrooj\/utils$/, replacement: resolveFromRoot('../../framework/utils/lib/utils.ts') },
+    ],
   },
   test: {
     // Explicit `import { describe, it, expect } from 'vitest'` is preferred over

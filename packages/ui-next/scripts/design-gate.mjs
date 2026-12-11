@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const packageRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const scriptDir = import.meta.dirname ?? dirname(fileURLToPath(import.meta.url));
+const packageRoot = resolve(scriptDir, '..');
 const baselinePath = join(packageRoot, 'design-gate.baseline.json');
 
 const NATIVE_TAGS = ['button', 'select', 'textarea', 'table', 'input'];
@@ -571,11 +572,12 @@ function main(argv) {
 
 function isDirectExecution() {
   const entry = process.argv[1];
-  if (!entry) {
+  const modulePath = import.meta.filename ?? (import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : null);
+  if (!entry || !modulePath) {
     return false;
   }
   const entryUrl = pathToFileURL(realpathSync(entry)).href;
-  const moduleUrl = pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href;
+  const moduleUrl = pathToFileURL(realpathSync(modulePath)).href;
   return entryUrl === moduleUrl;
 }
 

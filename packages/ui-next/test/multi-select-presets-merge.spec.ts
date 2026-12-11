@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { mergeFetchedProblemTitles, type ProblemOption } from '../src/lib/multi-select-presets';
 

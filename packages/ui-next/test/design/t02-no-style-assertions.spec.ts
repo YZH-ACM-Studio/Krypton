@@ -22,13 +22,18 @@ function formatStyleHits(hits: readonly StyleHit[]): string {
   return hits.map((hit) => `${hit.line}: ${hit.text}`).join('\n');
 }
 
+const baselineCache = new Map<string, string>();
+
 function baselineSource(testFile: string): string {
+  const cached = baselineCache.get(testFile);
+  if (cached !== undefined) return cached;
   const source = execFileSync('git', ['show', `78ff8de96:packages/ui-next/${testFile}`], {
     encoding: 'utf8',
   });
   if (typeof source !== 'string') {
     throw new TypeError('git show did not return text');
   }
+  baselineCache.set(testFile, source);
   return source;
 }
 

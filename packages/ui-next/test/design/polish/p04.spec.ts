@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from '../helpers.ts';
 import { scoreTone } from '../../../src/components/ui/verdict';
 import { BootstrapProvider, type KryptonBootstrap } from '../../../src/lib/bootstrap';
 import { ContestScoreboardPage } from '../../../src/pages/contests';
@@ -635,19 +635,6 @@ describe('p04 contest scoreboard freeze, sticky row, contest count', () => {
   });
 
   it('设计门禁对本 lane 文件为零违规', () => {
-    let status = 0;
-    try {
-      execFileSync(process.execPath, ['scripts/design-gate.mjs', '--file', FILE], {
-        cwd: packageRoot,
-        stdio: 'pipe',
-      });
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number') {
-        status = error.status;
-      } else {
-        throw error;
-      }
-    }
-    expect(status).toBe(0);
+    expectGateClean([FILE]);
   });
 });

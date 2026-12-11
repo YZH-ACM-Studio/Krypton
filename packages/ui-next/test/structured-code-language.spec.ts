@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { LanguageSupport } from '@codemirror/language';
 import { describe, expect, it } from 'vitest';
 import { structuredCodeLanguageExtension } from '../src/lib/structured-code-language';

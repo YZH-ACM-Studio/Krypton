@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
-import { execFileSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../../src/lib/bootstrap';
 import { MessagesPanel } from '../../../src/pages/user-account';
+import { expectGateClean } from '../helpers.ts';
 
 const LANE_FILES = [
   'src/pages/messages/thread.tsx',
@@ -126,14 +124,6 @@ function setScrollBox(element: HTMLElement, scrollHeight: number, clientHeight: 
   Object.defineProperty(element, 'clientHeight', { configurable: true, value: clientHeight });
 }
 
-function uiNextRoot(): string {
-  const url = import.meta.url;
-  if (url.startsWith('file:')) {
-    return resolve(dirname(fileURLToPath(url)), '../../..');
-  }
-  return process.cwd();
-}
-
 beforeEach(() => {
   resetClientState();
   vi.stubGlobal(
@@ -184,9 +174,6 @@ describe('p10 messages thread layout', () => {
   });
 
   it('thread、panel、composer 设计门禁为零违规', () => {
-    const root = uiNextRoot();
-    for (const file of LANE_FILES) {
-      execFileSync('node', ['scripts/design-gate.mjs', '--file', file], { cwd: root, stdio: 'pipe' });
-    }
+    expectGateClean([...LANE_FILES]);
   });
 });

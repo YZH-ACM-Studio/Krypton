@@ -1,8 +1,7 @@
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { type ComponentType, type ReactNode } from 'react';
 import { render, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 
 // A static import fails collection while fact-grid.tsx is absent.
 const factGridLoaders = import.meta.glob('../../src/components/admin/fact-grid.tsx');
@@ -330,21 +329,8 @@ describe('tech details', () => {
   });
 });
 
-function expectDesignGateClean(file: string): void {
-  // helpers.ts loads design-gate.mjs through the jsdom transform, where import.meta.url is not a file URL.
-  // This is the same gate: node scripts/design-gate.mjs --file <path>, exit 0.
-  const packageRoot = resolve(import.meta.dirname, '../..');
-  const script = resolve(packageRoot, 'scripts/design-gate.mjs');
-  const result = spawnSync(process.execPath, [script, '--file', file], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
-  expect(result.status, output).toBe(0);
-}
-
 describe('fact-grid 门禁', () => {
   it('门禁零违规', () => {
-    expectDesignGateClean(FACT_GRID_SOURCE);
+    expectGateClean([FACT_GRID_SOURCE]);
   });
 });

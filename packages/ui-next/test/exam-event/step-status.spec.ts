@@ -1,7 +1,8 @@
-import { spawnSync } from 'node:child_process';
+// @vitest-environment node
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 import {
   EVENT_PANELS,
   parseAssignment,
@@ -290,12 +291,6 @@ function expectStep(items: StepItem[], id: EventPanel, state: StepState, summary
   expect(found?.summary).toBe(summary);
 }
 
-function commandOutput(result: ReturnType<typeof spawnSync>): string {
-  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
-  return `${stdout}\n${stderr}`;
-}
-
 const ACTIVE_ITEMS: Array<Record<string, unknown>> = [
   projectionItem('endpoint-001', 'applied'),
   projectionItem('endpoint-002', 'applied'),
@@ -569,10 +564,6 @@ describe('exam event step status', () => {
   it('passes design-gate for step-status.ts', () => {
     const file = resolve(packageRoot, STEP_STATUS_SOURCE);
     expect(existsSync(file), STEP_STATUS_SOURCE).toBe(true);
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', STEP_STATUS_SOURCE], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    expect(result.status, commandOutput(result)).toBe(0);
+    expectGateClean([STEP_STATUS_SOURCE]);
   });
 });

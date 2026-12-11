@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from './design/helpers.ts';
 import {
   canSubmitProblemMode,
   examContestId,
@@ -238,8 +237,6 @@ describe('prioritizeCurrentScoreboardRows', () => {
   });
 });
 
-const packageRoot = resolve(import.meta.dirname, '..');
-
 const SCORE_SOLID = {
   danger: 'oklch(0.53 0.19 25)',
   warning: 'oklch(0.78 0.14 95)',
@@ -258,20 +255,8 @@ function clearScoreSolids(): void {
   document.documentElement.style.removeProperty('--success-solid');
 }
 
-function designGateReport(relativePath: string): { status: number; output: string } {
-  const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', relativePath], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-    throw new TypeError('design-gate did not return a status and string output');
-  }
-  return { status: result.status, output: `${result.stdout}${result.stderr}`.trim() };
-}
-
 function expectDesignGateClean(relativePath: string): void {
-  const report = designGateReport(relativePath);
-  expect(`${relativePath}\nstatus=${report.status}\n${report.output}`).to.equal(`${relativePath}\nstatus=0\n`);
+  expectGateClean([relativePath]);
 }
 
 describe('scoreboardScoreColor', () => {

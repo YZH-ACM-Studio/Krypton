@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ComponentType, type ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 
 // A static import fails collection while revision-history.tsx is absent.
 const revisionHistoryLoaders = import.meta.glob('../../src/components/admin/revision-history.tsx');
@@ -207,16 +207,8 @@ describe('revision history', () => {
   });
 
   it('门禁零违规', () => {
-    // helpers.ts imports design-gate.mjs, whose import.meta.url is not a file URL under the jsdom transform.
     const packageRoot = resolve(import.meta.dirname, '../..');
     expect(existsSync(resolve(packageRoot, SOURCE)), SOURCE).toBe(true);
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', SOURCE], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-      throw new TypeError('design-gate did not return a status and string output');
-    }
-    expect(result.status, `${result.stdout}${result.stderr}`.trim()).toBe(0);
+    expectGateClean([SOURCE]);
   });
 });

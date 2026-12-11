@@ -2,7 +2,6 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react-swc';
 import { defineConfig } from 'vite';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
@@ -20,7 +19,6 @@ export default defineConfig({
   base: releaseCommit ? `/next/releases/${releaseCommit}/` : '/next/',
   publicDir: false,
   plugins: [
-    react(),
     tailwindcss(),
     {
       name: 'pdf-reader-assets',
@@ -33,9 +31,13 @@ export default defineConfig({
     },
   ],
   resolve: {
-    alias: {
-      '@': path.resolve(rootDir, './src'),
-    },
+    alias: [
+      { find: '@', replacement: path.resolve(rootDir, './src') },
+      { find: '@hydrooj/common/activity-ranking', replacement: path.resolve(rootDir, '../common/activity-ranking.ts') },
+      { find: /^@hydrooj\/common$/, replacement: path.resolve(rootDir, '../common/index.ts') },
+      { find: '@hydrooj/utils/lib/common', replacement: path.resolve(rootDir, '../../framework/utils/lib/common.ts') },
+      { find: /^@hydrooj\/utils$/, replacement: path.resolve(rootDir, '../../framework/utils/lib/utils.ts') },
+    ],
   },
   build: {
     manifest: 'manifest.json',

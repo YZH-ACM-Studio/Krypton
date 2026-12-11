@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ReactNode } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { scanSource } from '../../scripts/design-gate.mjs';
 import { AdminPage } from '../../src/components/admin/admin-page';
 import { ModuleWorkspace } from '../../src/components/management/module-workspace';
 import '../../src/lib/admin-nav-builtins';
@@ -162,20 +162,6 @@ function iconUses(link: Element, tone: string): boolean {
   const sized = tokens.includes('[&_svg]:size-5') || svgTokens.includes('size-5');
   const colored = tokens.includes(`[&_svg]:${tone}`) || svgTokens.includes(tone);
   return sized && colored;
-}
-
-function designGateStdout(file: string): string {
-  const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', file], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0 && result.status !== 1) {
-    throw new TypeError(`design-gate ${file} exited ${String(result.status)}: ${result.stderr}`);
-  }
-  return result.stdout;
 }
 
 describe('admin page', () => {
@@ -689,12 +675,9 @@ describe('admin shell design gate', () => {
   it('reports no DS001, DS002, DS003, or DS015 for the shell files', () => {
     const hits: string[] = [];
     for (const file of LANE_FILES) {
-      const output = designGateStdout(file);
-      for (const line of output.split('\n')) {
-        const match = /^\d+ (DS\d{3}) /.exec(line);
-        const rule = match?.[1];
-        if (rule && (BANNED_GATE_RULES as readonly string[]).includes(rule)) {
-          hits.push(`${file}:${line}`);
+      for (const item of scanSource(readSource(file), file)) {
+        if ((BANNED_GATE_RULES as readonly string[]).includes(item.rule)) {
+          hits.push(`${file}:${item.line} ${item.rule} ${item.snippet.replaceAll(/\s+/g, ' ')}`);
         }
       }
     }

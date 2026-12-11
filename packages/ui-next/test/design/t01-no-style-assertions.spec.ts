@@ -17,6 +17,17 @@ const LANE_FILES: readonly string[] = [
 ];
 
 const INTENTS_FILE = 'test/design/legacy-intents-T01.md';
+const baselineCache = new Map<string, string>();
+
+function baselineSource(testFile: string): string {
+  const cached = baselineCache.get(testFile);
+  if (cached !== undefined) return cached;
+  const source = execFileSync('git', ['show', `78ff8de96:packages/ui-next/${testFile}`], {
+    encoding: 'utf8',
+  });
+  baselineCache.set(testFile, source);
+  return source;
+}
 
 describe('t01 style assertions are removed', () => {
   for (const file of LANE_FILES) {
@@ -35,9 +46,7 @@ describe('t01 legacy intents', () => {
     for (const intent of intents) {
       expect(LANE_FILES.includes(intent.testFile), intent.testFile).toBe(true);
       // itName is matched against the baseline source, so template literals stay unexpanded.
-      const baseline = execFileSync('git', ['show', `78ff8de96:packages/ui-next/${intent.testFile}`], {
-        encoding: 'utf8',
-      });
+      const baseline = baselineSource(intent.testFile);
       expect(baseline.includes(intent.itName), `${intent.testFile} :: ${intent.itName}`).toBe(true);
     }
   });

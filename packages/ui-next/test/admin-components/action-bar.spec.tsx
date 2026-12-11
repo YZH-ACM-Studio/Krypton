@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ComponentType, type ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 
@@ -230,14 +230,7 @@ describe('action bar', () => {
   it('passes design-gate with zero violations', () => {
     const file = resolve(packageRoot, ACTION_BAR_SOURCE);
     expect(existsSync(file), ACTION_BAR_SOURCE).toBe(true);
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', ACTION_BAR_SOURCE], {
-      cwd: packageRoot,
-      encoding: 'utf8',
-    });
-    if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-      throw new TypeError('design-gate did not return a status and string output');
-    }
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expectGateClean([ACTION_BAR_SOURCE]);
   });
 
   it('still renders the root and spacer when every prop is empty', async () => {

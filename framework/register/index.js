@@ -1,5 +1,4 @@
 /* eslint-disable node/no-deprecated-api */
-const zlib = require('zlib');
 const sourceMapArg = process.env.LOADER_SOURCEMAP_ONLY || process.argv.find((i) => i.startsWith('--sourcemap-only=')) || '';
 const sourceMapOnly = sourceMapArg
     ? sourceMapArg
@@ -9,15 +8,14 @@ const sourceMapOnly = sourceMapArg
     : false;
 const map = new Proxy(Object.create(null), {
     get(target, key) {
-        if (!target[key]) return null;
-        return zlib.inflateSync(target[key]).toString();
+        return target[key] ?? null;
     },
     set(target, key, value) {
         if (typeof value !== 'string') return false;
         if (sourceMapOnly && key.includes('node_modules') && !sourceMapOnly.some((entry) => key.includes(entry))) {
             return true;
         }
-        target[key] = zlib.deflateSync(value, { level: 9 });
+        target[key] = value;
         return true;
     },
 });

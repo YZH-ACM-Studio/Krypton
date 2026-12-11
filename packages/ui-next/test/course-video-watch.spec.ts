@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { clampPlaybackRate, coveragePercent, heartbeatCovered, shouldBlockForwardSeek } from '../src/lib/course-video-watch';
 

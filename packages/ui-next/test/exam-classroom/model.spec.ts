@@ -1,6 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { expectGateClean } from '../design/helpers.ts';
 import {
   STATUS_DOT,
   STATUS_LABELS,
@@ -410,11 +409,6 @@ describe('exam classroom model', () => {
   });
 
   it('keeps the classroom model inside the design gate', () => {
-    // Vitest rewrites design-gate.mjs under jsdom, so run the gate in a plain Node process.
-    const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', 'src/pages/exam-classroom/model.ts'], {
-      cwd: resolve(import.meta.dirname, '../..'),
-      encoding: 'utf8',
-    });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expectGateClean(['src/pages/exam-classroom/model.ts']);
   });
 });

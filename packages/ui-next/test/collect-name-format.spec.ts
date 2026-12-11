@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
   COLLECT_DEFAULT_FILE_NAME_TEMPLATE,

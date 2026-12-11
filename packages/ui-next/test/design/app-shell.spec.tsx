@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { RouterProvider } from '@tanstack/react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { expectGateClean } from './helpers.ts';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap';
 import { router } from '../../src/router';
 
@@ -146,17 +146,6 @@ function visibleHomeLabels(): HTMLElement[] {
   });
 }
 
-function gateResult(file: string): { status: number; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', file], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-    throw new TypeError(`design-gate did not return a status for ${file}`);
-  }
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
-}
-
 beforeEach(() => {
   localStorage.removeItem(THEME_KEY);
   localStorage.removeItem(SIDEBAR_KEY);
@@ -195,10 +184,7 @@ describe('app shell source', () => {
   });
 
   it('is clean under design-gate --file', () => {
-    for (const file of SHELL_FILES) {
-      const result = gateResult(file);
-      expect(result.status, `${file}\n${result.stdout}\n${result.stderr}`).toBe(0);
-    }
+    expectGateClean([...SHELL_FILES]);
   });
 });
 

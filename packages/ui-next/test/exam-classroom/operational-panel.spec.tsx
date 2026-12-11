@@ -1,10 +1,10 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ComponentType } from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import {
   formatDate,
   type SeatDisabledReason,
@@ -144,39 +144,12 @@ function versionLine(): HTMLElement {
   });
 }
 
-function commandOutput(result: ReturnType<typeof spawnSync>): string {
-  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
-  return `${stdout}\n${stderr}`;
-}
-
 function expectDesignGateClean(): void {
-  const result = spawnSync(process.execPath, ['scripts/design-gate.mjs', '--file', SOURCE], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  expect(result.status, commandOutput(result)).toBe(0);
+  expectGateClean([SOURCE]);
 }
 
 function expectExplicitVariants(): void {
-  const script = [
-    "import { readFileSync } from 'node:fs';",
-    "import { scanOpenTags } from './scripts/design-gate.mjs';",
-    'const source = readFileSync(process.argv[1], "utf8");',
-    'const lines = [];',
-    "for (const tag of scanOpenTags(source, 'Button')) {",
-    "  if (!tag.text.includes('variant=')) lines.push(String(tag.line));",
-    '}',
-    'if (lines.length > 0) {',
-    "  console.log(lines.map((line) => process.argv[1] + ':' + line + ' 缺少 variant=').join('\\n'));",
-    '  process.exit(1);',
-    '}',
-  ].join('\n');
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, SOURCE], {
-    cwd: packageRoot,
-    encoding: 'utf8',
-  });
-  expect(result.status, commandOutput(result)).toBe(0);
+  expectExplicitButtonVariants([SOURCE]);
 }
 
 describe('exam classroom operational panel', () => {

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import Uppy from '@uppy/core';
 import XHRUpload from '@uppy/xhr-upload';
 import { describe, expect, it } from 'vitest';

@@ -48,6 +48,15 @@ if git -C "$work/source" show "$commit:packages/ui-next/vite.config.ts" 2>/dev/n
     if [[ -d "$seed/framework/utils/node_modules" ]]; then
         link_seed_modules "$seed/framework/utils/node_modules" framework/utils/node_modules
     fi
+    cat > packages/ui-next/tsconfig.json <<'EOF'
+{"compilerOptions":{"target":"es2022","lib":["esnext","DOM","DOM.Iterable"],"module":"ESNext","esModuleInterop":true,"moduleResolution":"bundler","jsx":"react-jsx","useDefineForClassFields":true,"experimentalDecorators":true,"baseUrl":".","paths":{"@/*":["./src/*"]}}}
+EOF
+    cat > packages/common/tsconfig.json <<'EOF'
+{"compilerOptions":{"target":"es2022","lib":["esnext"],"module":"preserve","esModuleInterop":true,"moduleResolution":"bundler","jsx":"react-jsx","experimentalDecorators":true}}
+EOF
+    cat > framework/utils/tsconfig.json <<'EOF'
+{"compilerOptions":{"target":"es2022","lib":["esnext"],"module":"preserve","esModuleInterop":true,"moduleResolution":"bundler","jsx":"react-jsx","experimentalDecorators":true}}
+EOF
 else
     git -C "$work/source" checkout --quiet --detach "$commit"
     cd "$work/source"

@@ -59,13 +59,51 @@ const mailTemplates: Record<string, MailTemplateConfig> = {
   },
 };
 
-function escapeForScript(data: unknown, handler?: any) {
-  return JSON.stringify(data, serializer(false, handler))
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
+const scriptEscapeMap: Record<string, string> = {
+  '<': '\\u003c',
+  '>': '\\u003e',
+  '&': '\\u0026',
+  '\u2028': '\\u2028',
+  '\u2029': '\\u2029',
+};
+
+export function escapeForScript(data: unknown, handler?: any) {
+  return JSON.stringify(data, serializer(false, handler)).replace(
+    /[<>&\u2028\u2029]/g,
+    (ch) => scriptEscapeMap[ch],
+  );
+}
+
+interface StatFingerprint {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface RenderedManifestAssets {
+  script: string;
+  styles: string[];
+  preloads: string[];
+  head: string;
+  entry: string;
+}
+
+const MAX_RELEASE_ASSET_CACHE_ENTRIES = 64;
+
+let cachedTemplate: { stat: StatFingerprint; html: string } | null = null;
+let cachedLegacyManifest: { stat: StatFingerprint; assets: RenderedManifestAssets | null } | null = null;
+const releaseAssetsCache = new Map<string, RenderedManifestAssets>();
+
+function sameStatFingerprint(a: StatFingerprint, b: StatFingerprint): boolean {
+  return (
+    a.dev === b.dev
+    && a.ino === b.ino
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs
+  );
 }
 
 function applyReplacements(
@@ -86,7 +124,18 @@ function applyReplacements(
 }
 
 function readTemplate() {
-  return fs.readFileSync(templatePath, 'utf-8');
+  try {
+    const stat = fs.statSync(templatePath, { bigint: true });
+    if (cachedTemplate && sameStatFingerprint(cachedTemplate.stat, stat)) {
+      return cachedTemplate.html;
+    }
+    const html = fs.readFileSync(templatePath, 'utf-8');
+    cachedTemplate = { stat, html };
+    return html;
+  } catch (error) {
+    cachedTemplate = null;
+    throw error;
+  }
 }
 
 function toUiTheme(theme: unknown) {
@@ -476,10 +525,7 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
   };
 }
 
-function resolveManifestAssets(version?: { base: string; manifest: Record<string, ManifestChunk> }) {
-  if (!version && !fs.existsSync(manifestPath)) return null;
-  const manifest = version?.manifest ?? JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as Record<string, ManifestChunk>;
-  const base = version?.base ?? '/next/';
+function buildManifestAssets(base: string, manifest: Record<string, ManifestChunk>): RenderedManifestAssets | null {
   const assetPath = (file: string) => `${base}${file}`;
   const entryKey = manifest['index.html'] ? 'index.html' : Object.keys(manifest).find((key) => manifest[key].isEntry);
   if (!entryKey) return null;
@@ -502,11 +548,60 @@ function resolveManifestAssets(version?: { base: string; manifest: Record<string
   };
 
   visit(entryKey);
+  const script = assetPath(manifest[entryKey].file);
+  const styles = Array.from(css);
+  const preloadList = Array.from(preloads);
+  const head = [
+    ...preloadList.map((href) => `<link rel="modulepreload" href="${href}" crossorigin>`),
+    ...styles.map((href) => `<link rel="stylesheet" href="${href}" crossorigin>`),
+  ].join('\n');
+  const entry = `<script type="module" crossorigin src="${script}"></script>`;
   return {
-    script: assetPath(manifest[entryKey].file),
-    styles: Array.from(css),
-    preloads: Array.from(preloads),
+    script,
+    styles,
+    preloads: preloadList,
+    head,
+    entry,
   };
+}
+
+function resolveManifestAssets(
+  version?: { base: string; commit: string; artifactSha256: string; manifest: Record<string, ManifestChunk> },
+): RenderedManifestAssets | null {
+  if (version) {
+    const cacheKey = `${version.commit}:${version.artifactSha256}`;
+    const cached = releaseAssetsCache.get(cacheKey);
+    if (cached) return cached;
+    const assets = buildManifestAssets(version.base, version.manifest);
+    if (!assets) return null;
+    if (releaseAssetsCache.size >= MAX_RELEASE_ASSET_CACHE_ENTRIES) {
+      const oldest = releaseAssetsCache.keys().next().value;
+      if (oldest !== undefined) releaseAssetsCache.delete(oldest);
+    }
+    releaseAssetsCache.set(cacheKey, assets);
+    return assets;
+  }
+
+  let stat: StatFingerprint;
+  try {
+    stat = fs.statSync(manifestPath, { bigint: true });
+  } catch (error: any) {
+    cachedLegacyManifest = null;
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+    throw error;
+  }
+  if (cachedLegacyManifest && sameStatFingerprint(cachedLegacyManifest.stat, stat)) {
+    return cachedLegacyManifest.assets;
+  }
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as Record<string, ManifestChunk>;
+    const assets = buildManifestAssets('/next/', manifest);
+    cachedLegacyManifest = { stat, assets };
+    return assets;
+  } catch (error) {
+    cachedLegacyManifest = null;
+    throw error;
+  }
 }
 
 function renderMissingBuild(bootstrap: ReturnType<typeof buildBootstrap>) {
@@ -579,16 +674,10 @@ async function renderApp(
     context.handler?.response?.addHeader?.(release.artifactHeader, version.artifactSha256);
   }
 
-  const head = [
-    ...assets.preloads.map((href) => `<link rel="modulepreload" href="${href}" crossorigin>`),
-    ...assets.styles.map((href) => `<link rel="stylesheet" href="${href}" crossorigin>`),
-  ].join('\n');
-  const entry = `<script type="module" crossorigin src="${assets.script}"></script>`;
-
   return applyReplacements(readTemplate(), {
     bootstrap: serializedBootstrap,
-    head,
-    entry,
+    head: assets.head,
+    entry: assets.entry,
   });
 }
 

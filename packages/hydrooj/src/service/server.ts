@@ -127,7 +127,7 @@ export async function apply(ctx: Context) {
             server.addServerLayer(
                 `${addon}_public`,
                 cache(dir, {
-                    maxAge: argv.options.public ? 0 : 24 * 3600 * 1000,
+                    maxAge: argv.options.public ? 0 : 24 * 3600,
                 }),
             );
         }

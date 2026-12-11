@@ -32,6 +32,7 @@ export async function ensureIndexes(): Promise<void> {
             // Mongo partial indexes cannot use $exists:false / $ne / $not / $or.
             historyColl.createIndex({ uid: 1, site: 1, contestId: 1 }, { unique: true }),
             historyColl.createIndex({ uid: 1, site: 1, ratedAt: 1 }),
+            historyColl.createIndex({ uid: 1, ratedAt: 1 }),
         ]);
         indexesEnsured = true;
     } catch (error) {

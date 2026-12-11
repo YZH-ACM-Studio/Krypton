@@ -235,6 +235,10 @@ describe('mindmap indexes for the merged knowledge graph', () => {
         expect(rootIndex?.options.unique).to.equal(true);
         const partial = rootIndex?.options.partialFilterExpression as { parentId?: unknown } | undefined;
         expect(partial?.parentId).to.equal(null);
+        const legacyPinsIndex = indexCalls.find((call) => recordedName(call) === 'mindmap_legacy_course_pins');
+        expect(legacyPinsIndex?.collection).to.equal('mindmap.nodes');
+        expect(hasKeys(legacyPinsIndex!, { coursePins: 1 })).to.equal(true);
+        expect(legacyPinsIndex?.options.partialFilterExpression).to.deep.equal({ coursePins: { $exists: true } });
         expect(indexCalls.some((call) => call.collection === 'mindmap.maps' && hasKeys(call, { visibility: 1, title: 1, _id: 1 }))).to.equal(true);
     });
 });

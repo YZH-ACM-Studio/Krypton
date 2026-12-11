@@ -7,7 +7,9 @@ import { parseArgs } from 'node:util';
 import release from '../packages/ui-next/release.cjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
-const { artifactHeader, prefix, requireCommit, releaseDirectory, readRelease, verifyArtifact, readState, releaseHeader } = release;
+const {
+    artifactHeader, precompressArtifact, prefix, requireCommit, releaseDirectory, readRelease, verifyArtifact, readState, releaseHeader,
+} = release;
 const usage = `Usage: node ops/krypton-ops.mjs <command> [options]
   build --base <backend-commit> --out <artifact-dir>
   stage --root <release-dir> --artifact <artifact-dir>
@@ -57,6 +59,7 @@ function build(values) {
             env: { ...process.env, KRYPTON_UI_BUILD_COMMIT: commit, KRYPTON_UI_BUILD_OUTPUT: dir },
             stdio: ['ignore', 2, 2],
         });
+        precompressArtifact(dir);
         const meta = { schema: 1, commit, backendCommit: base };
         const { artifactSha256 } = verifyArtifact(dir, meta);
         const artifact = { ...meta, artifactSha256 };

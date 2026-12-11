@@ -476,9 +476,29 @@ export async function apply(ctx: Context) {
         coll,
         { key: { domainId: 1, docType: 1, docId: 1 }, name: 'basic', unique: true },
         { key: { domainId: 1, docType: 1, owner: 1, docId: -1 }, name: 'owner' },
+        {
+            key: { domainId: 1, docType: 1, 'aclMutationLocks.uid': 1 },
+            name: 'problemAclMutationLockUid',
+            partialFilterExpression: { docType: TYPE_PROBLEM, 'aclMutationLocks.uid': { $exists: true } },
+        },
+        {
+            key: { domainId: 1, docType: 1, maintainer: 1 },
+            name: 'maintainer',
+            // Partial filter MUST stay on top-level docType (NOT maintainer.$exists) so MongoDB
+            // uses OR(IXSCAN(owner), IXSCAN(maintainer)) for `$or: [{ owner }, { maintainer }]`.
+            partialFilterExpression: { docType: { $in: [TYPE_PROBLEM, TYPE_CONTEST, TYPE_TRAINING] } },
+        },
         // For problem
         { key: { domainId: 1, docType: 1, search: 'text', title: 'text' }, name: 'search', sparse: true },
         { key: { domainId: 1, docType: 1, sort: 1, docId: 1 }, name: 'sort' },
+        { key: { domainId: 1, docType: 1, tag: 1, docId: 1 }, name: 'problemTag', ...onlyFor(TYPE_PROBLEM) },
+        { key: { domainId: 1, docType: 1, pidNamespaceId: 1, docId: 1 }, name: 'problemPidNamespace', ...onlyFor(TYPE_PROBLEM) },
+        { key: { docType: 1, knowledgeNodeIds: 1, domainId: 1 }, name: 'problemKnowledgeNode', ...onlyFor(TYPE_PROBLEM) },
+        {
+            key: { docType: 1, 'managedAuthoring.selectedMindmapNodeIds': 1, domainId: 1 },
+            name: 'problemSelectedMindmapNode',
+            ...onlyFor(TYPE_PROBLEM),
+        },
         // For problem solution
         { key: { domainId: 1, docType: 1, parentType: 1, parentId: 1, vote: -1, docId: -1 }, name: 'solution', sparse: true },
         // For discussion
@@ -489,8 +509,22 @@ export async function apply(ctx: Context) {
         // For contest
         { key: { domainId: 1, docType: 1, pids: 1 }, name: 'contest', sparse: true },
         { key: { domainId: 1, docType: 1, rule: 1, docId: -1 }, name: 'contestRule', sparse: true },
+        {
+            key: { domainId: 1, docType: 1, entryMode: 1, endAt: 1, beginAt: 1 },
+            name: 'contestClientRequired',
+            partialFilterExpression: { docType: TYPE_CONTEST, entryMode: 'client_required' },
+        },
+        {
+            key: { domainId: 1, docType: 1, vigilEnabled: 1, endAt: 1, beginAt: 1 },
+            name: 'contestVigilEnabled',
+            partialFilterExpression: { docType: TYPE_CONTEST, vigilEnabled: true },
+        },
+        { key: { domainId: 1, docType: 1, beginAt: -1, docId: -1 }, name: 'contestBeginAt', ...onlyFor(TYPE_CONTEST) },
+        { key: { domainId: 1, docType: 1, endAt: -1, docId: -1 }, name: 'contestEndAt', ...onlyFor(TYPE_CONTEST) },
         // For training
         { key: { domainId: 1, docType: 1, 'dag.pids': 1 }, name: 'training', sparse: true },
+        { key: { domainId: 1, docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },
+        { key: { domainId: 1, docType: 1, 'dag.problemSetId': 1 }, name: 'trainingProblemSetRef', ...onlyFor(TYPE_TRAINING) },
         {
             key: { domainId: 1, 'courseExam.contestId': 1 },
             name: 'courseExamContest',
@@ -505,6 +539,8 @@ export async function apply(ctx: Context) {
         { key: { domainId: 1, docType: 1, docId: 1, score: -1 }, name: 'contestRuleOI', sparse: true },
         { key: { domainId: 1, docType: 1, docId: 1, accept: -1, time: 1 }, name: 'contestRuleACM', sparse: true },
         { key: { domainId: 1, docType: 1, uid: 1, enroll: 1, docId: 1 }, name: 'training', sparse: true },
+        { key: { domainId: 1, docType: 1, uid: 1, status: 1, docId: 1 }, name: 'userProblemStatus', ...onlyFor(TYPE_PROBLEM) },
+        { key: { domainId: 1, docType: 1, uid: 1, attend: 1, docId: 1 }, name: 'userContestAttend', ...onlyFor(TYPE_CONTEST) },
     );
 }
 

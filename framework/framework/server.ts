@@ -493,10 +493,19 @@ function executeMiddlewareStack(context: any, middlewares: { name: string; func:
     return dispatch(0);
 }
 
+export function resolveHttpCompressionEnabled(
+    config: { compress?: boolean; proxy?: boolean },
+    env: Record<string, string | undefined> = process.env,
+): boolean {
+    if (typeof config.compress === 'boolean') return config.compress;
+    return env.KRYPTON_NODE_COMPRESS === '1' || !config.proxy;
+}
+
 export class WebService extends Service<never> {
     static Config = Schema.object({
         keys: Schema.array(Schema.string()),
         proxy: Schema.boolean(),
+        compress: Schema.boolean(),
         cors: Schema.string(),
         upload: Schema.string(),
         port: Schema.number(),
@@ -537,7 +546,10 @@ export class WebService extends Service<never> {
         this.server.proxy = this.config.proxy;
         const corsAllowHeaders = 'x-requested-with, accept, origin, content-type, upgrade-insecure-requests';
         this.server.use(createEarlyErrorBoundary(logger, (error, surface) => this.earlyErrorTransportResolver(error, surface)));
-        this.server.use(Compress());
+        if (resolveHttpCompressionEnabled(this.config)) {
+            // Avoid on-the-fly Brotli-4 inside Node's 4-thread libuv pool even in standalone mode.
+            this.server.use(Compress({ br: false }));
+        }
         this.server.use(async (c, next) => {
             if ((c.request.headers.origin || c.request.headers.referer) && this.config.cors) {
                 try {

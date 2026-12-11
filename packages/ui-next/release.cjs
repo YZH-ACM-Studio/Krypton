@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 const prefix = '/next/releases/';
 const assetDirectories = new Set(['assets', 'cmaps', 'standard_fonts', 'wasm']);
@@ -10,6 +11,36 @@ const answerTemplates = new Set([
 ]);
 const releaseHeader = 'X-Krypton-UI-Release';
 const artifactHeader = 'X-Krypton-UI-Artifact';
+const compressibleTextExtensions = new Set(['.js', '.mjs', '.css', '.svg', '.json', '.txt', '.xml']);
+const compressibleBinaryExtensions = new Set(['.wasm', '.bcmap', '.ttf', '.pfb']);
+const precompressMinBytes = 1024;
+const sidecarSuffixRe = /\.(br|gz)$/;
+const maxMetadataCacheEntries = 64;
+const maxServeStatCacheEntries = 2048;
+
+const stateCache = new Map();
+const bundleCache = new Map();
+
+function setBounded(map, key, value, maxEntries) {
+    if (!map.has(key) && map.size >= maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+}
+
+function sameStat(a, b) {
+    return a.dev === b.dev
+        && a.ino === b.ino
+        && a.size === b.size
+        && a.mtimeNs === b.mtimeNs
+        && a.ctimeNs === b.ctimeNs;
+}
+
+function clearCaches() {
+    stateCache.clear();
+    bundleCache.clear();
+}
 
 function isCommit(value) {
     return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
@@ -36,14 +67,25 @@ function releaseDirectory(root, commit) {
 }
 
 function readState(root) {
-    const state = readJson(path.join(root, 'active.json'));
-    if (state?.schema !== 1 || !isCommit(state.current) || !isCommit(state.backendCommit)
-        || (state.previous !== null && !isCommit(state.previous))
-        || !Number.isFinite(Date.parse(state.switchedAt))
-        || (state.verifiedAt !== null && !Number.isFinite(Date.parse(state.verifiedAt)))) {
-        throw new Error('Invalid UINext release state');
+    const file = path.resolve(root, 'active.json');
+    try {
+        const stat = fs.statSync(file, { bigint: true });
+        const cached = stateCache.get(file);
+        if (cached && sameStat(cached.stat, stat)) return cached.state;
+        const state = readJson(file);
+        if (state?.schema !== 1 || !isCommit(state.current) || !isCommit(state.backendCommit)
+            || (state.previous !== null && !isCommit(state.previous))
+            || !Number.isFinite(Date.parse(state.switchedAt))
+            || (state.verifiedAt !== null && !Number.isFinite(Date.parse(state.verifiedAt)))) {
+            throw new Error('Invalid UINext release state');
+        }
+        const frozen = Object.freeze(state);
+        setBounded(stateCache, file, { stat, state: frozen }, maxMetadataCacheEntries);
+        return frozen;
+    } catch (error) {
+        stateCache.delete(file);
+        throw error;
     }
-    return state;
 }
 
 function readRelease(directory) {
@@ -64,6 +106,65 @@ function manifestEntry(manifest) {
         throw new Error('UINext manifest has no valid index entry');
     }
     return entry.file;
+}
+
+function readReleaseBundle(directory) {
+    const resolved = path.resolve(directory);
+    const cached = bundleCache.get(resolved);
+    if (cached) return cached;
+    const meta = Object.freeze(readRelease(resolved));
+    const manifest = Object.freeze(readJson(path.join(resolved, 'manifest.json')));
+    manifestEntry(manifest);
+    const bundle = Object.freeze({ meta, manifest });
+    setBounded(bundleCache, resolved, bundle, maxMetadataCacheEntries);
+    return bundle;
+}
+
+function precompressArtifact(directory) {
+    const stats = { compressedFiles: 0, brFiles: 0, gzFiles: 0, rawBytes: 0, brBytes: 0, gzBytes: 0 };
+    function walk(relative) {
+        const folder = path.join(directory, relative);
+        if (!fs.existsSync(folder)) return;
+        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+            const rel = relative ? `${relative}/${entry.name}` : entry.name;
+            const fullPath = path.join(directory, rel);
+            if (entry.isDirectory()) {
+                walk(rel);
+                continue;
+            }
+            if (!entry.isFile() || sidecarSuffixRe.test(entry.name)) continue;
+            const ext = path.extname(entry.name).toLowerCase();
+            const isText = compressibleTextExtensions.has(ext);
+            const isBinary = compressibleBinaryExtensions.has(ext);
+            if (!isText && !isBinary) continue;
+            const raw = fs.readFileSync(fullPath);
+            if (raw.length < precompressMinBytes) continue;
+            stats.compressedFiles++;
+            stats.rawBytes += raw.length;
+            const gz = zlib.gzipSync(raw, { level: 9 });
+            if (gz.length < raw.length) {
+                fs.writeFileSync(`${fullPath}.gz`, gz, { flag: 'wx' });
+                stats.gzFiles++;
+                stats.gzBytes += gz.length;
+            }
+            const br = zlib.brotliCompressSync(raw, {
+                params: {
+                    [zlib.constants.BROTLI_PARAM_QUALITY]: 6,
+                    [zlib.constants.BROTLI_PARAM_MODE]: isText ? zlib.constants.BROTLI_MODE_TEXT : zlib.constants.BROTLI_MODE_GENERIC,
+                    [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+                },
+            });
+            if (br.length < raw.length) {
+                fs.writeFileSync(`${fullPath}.br`, br, { flag: 'wx' });
+                stats.brFiles++;
+                stats.brBytes += br.length;
+            }
+        }
+    }
+    for (const rootDir of assetDirectories) {
+        walk(rootDir);
+    }
+    return stats;
 }
 
 // Only build output is public, including the un-hashed PDF support files.
@@ -89,6 +190,11 @@ function fileHashes(directory) {
 
 function verifyArtifact(directory, meta) {
     const files = fileHashes(directory);
+    for (const file of files.keys()) {
+        if (sidecarSuffixRe.test(file) && !files.has(file.replace(sidecarSuffixRe, ''))) {
+            throw new Error(`Orphan compressed UINext asset: ${file}`);
+        }
+    }
     const manifest = readJson(path.join(directory, 'manifest.json'));
     const entry = manifestEntry(manifest);
     for (const chunk of Object.values(manifest)) {
@@ -149,19 +255,51 @@ function selectRelease(root, template, args, handler) {
     const defaultCommit = scope && !state.verifiedAt && state.previous ? state.previous : state.current;
     const commit = requireCommit(pin ?? defaultCommit);
     const directory = releaseDirectory(root, commit);
-    const meta = readRelease(directory);
+    const { meta, manifest } = readReleaseBundle(directory);
     if (meta.commit !== commit || meta.backendCommit !== state.backendCommit) {
         throw new Error(`Incompatible UINext release: ${commit}`);
     }
-    const manifest = readJson(path.join(directory, 'manifest.json'));
-    manifestEntry(manifest);
     if (!pin && scope?.expires) {
         cookies.set(scope.name, commit, { signed: true, httpOnly: true, sameSite: 'lax', path: '/', expires: scope.expires });
     }
     return { base: `${prefix}${commit}/`, commit, manifest, artifactSha256: meta.artifactSha256 };
 }
 
+function encodingQuality(header, target) {
+    if (typeof header !== 'string' || !header.trim()) return 0;
+    let exactQ = null;
+    let wildcardQ = null;
+    for (const part of header.split(',')) {
+        const [rawName, ...params] = part.trim().split(';');
+        const name = rawName.trim().toLowerCase();
+        if (!name || (name !== target && name !== '*')) continue;
+        let q = 1;
+        for (const param of params) {
+            const [k, v] = param.trim().split('=');
+            if (k && k.trim().toLowerCase() === 'q' && v !== undefined) {
+                const parsed = Number.parseFloat(v.trim());
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) q = parsed;
+            }
+        }
+        if (name === target) exactQ = exactQ === null ? q : Math.max(exactQ, q);
+        else wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
+    }
+    if (exactQ !== null) return exactQ;
+    return wildcardQ ?? 0;
+}
+
+async function statSidecar(sidecarPath) {
+    try {
+        const info = await fs.promises.lstat(sidecarPath);
+        return info.isFile() ? { location: sidecarPath, size: info.size } : null;
+    } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+        throw error;
+    }
+}
+
 function serveRelease(root) {
+    const statCache = new Map();
     return async (context) => {
         if (context.method !== 'GET' && context.method !== 'HEAD') {
             context.set('Allow', 'GET, HEAD');
@@ -174,30 +312,63 @@ function serveRelease(root) {
             context.status = 404;
             return;
         }
-        const location = path.join(releaseDirectory(root, commit), file);
-        let info;
-        try {
-            info = await fs.promises.lstat(location);
-        } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
-            context.status = 404;
-            return;
+        const cacheKey = `${commit}/${file}`;
+        let entry = statCache.get(cacheKey);
+        if (!entry) {
+            const location = path.join(releaseDirectory(root, commit), file);
+            let info;
+            try {
+                info = await fs.promises.lstat(location);
+            } catch (error) {
+                if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+                context.status = 404;
+                return;
+            }
+            if (!info.isFile()) {
+                context.status = 404;
+                return;
+            }
+            const [br, gz] = sidecarSuffixRe.test(file)
+                ? [null, null]
+                : await Promise.all([statSidecar(`${location}.br`), statSidecar(`${location}.gz`)]);
+            entry = { location, size: info.size, br, gz };
+            setBounded(statCache, cacheKey, entry, maxServeStatCacheEntries);
         }
-        if (!info.isFile()) {
-            context.status = 404;
-            return;
+
+        const acceptEncoding = context.request?.headers?.['accept-encoding'] ?? context.get?.('Accept-Encoding') ?? '';
+        const brQ = entry.br ? encodingQuality(acceptEncoding, 'br') : 0;
+        const gzQ = entry.gz ? encodingQuality(acceptEncoding, 'gzip') : 0;
+        let chosenEncoding = 'identity';
+        let chosenLocation = entry.location;
+        let chosenSize = entry.size;
+        if (brQ > 0 && brQ >= gzQ) {
+            chosenEncoding = 'br';
+            chosenLocation = entry.br.location;
+            chosenSize = entry.br.size;
+        } else if (gzQ > 0) {
+            chosenEncoding = 'gzip';
+            chosenLocation = entry.gz.location;
+            chosenSize = entry.gz.size;
         }
-        context.type = path.extname(file);
-        if (!context.type) context.type = 'application/octet-stream';
+
+        context.status = 200;
+        context.type = path.extname(file) || 'application/octet-stream';
         context.set('Cache-Control', 'public, max-age=31536000, immutable');
         context.set(releaseHeader, commit);
-        context.length = info.size;
-        if (context.method === 'GET') context.body = fs.createReadStream(location);
-        context.status = 200;
+        context.set('Vary', 'Accept-Encoding');
+        context.set('ETag', `"${commit.slice(0, 12)}-${chosenEncoding}-${chosenSize}"`);
+        context.compress = false;
+        if (context.fresh) {
+            context.status = 304;
+            return;
+        }
+        if (chosenEncoding !== 'identity') context.set('Content-Encoding', chosenEncoding);
+        context.length = chosenSize;
+        if (context.method === 'GET') context.body = fs.createReadStream(chosenLocation);
     };
 }
 
 module.exports = {
-    artifactHeader, manifestEntry, prefix, readRelease, readState, releaseDirectory, releaseHeader,
+    artifactHeader, clearCaches, manifestEntry, precompressArtifact, prefix, readRelease, readState, releaseDirectory, releaseHeader,
     requireCommit, selectRelease, serveRelease, verifyArtifact,
 };

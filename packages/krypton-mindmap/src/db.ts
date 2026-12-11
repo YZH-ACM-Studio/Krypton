@@ -22,6 +22,10 @@ export async function ensureIndexes(): Promise<void> {
             { mapId: 1, parentId: 1 },
             { unique: true, partialFilterExpression: { parentId: null }, name: 'mindmap_one_root_per_map' },
         ),
+        nodesColl.createIndex(
+            { coursePins: 1 },
+            { partialFilterExpression: { coursePins: { $exists: true } }, name: 'mindmap_legacy_course_pins' },
+        ),
         mapsColl.createIndex({ visibility: 1, title: 1, _id: 1 }),
     ]);
 }

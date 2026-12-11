@@ -16,6 +16,8 @@ export async function ensureIndexes(): Promise<void> {
         awardTypesColl.createIndex({ order: 1, hidden: 1 }),
         peopleColl.createIndex({ studentDocId: 1 }, { unique: true }),
         peopleColl.createIndex({ updatedAt: -1 }),
+        peopleColl.createIndex({ 'awards.type': 1 }),
+        peopleColl.createIndex({ 'awards.importBatchId': 1 }, { partialFilterExpression: { 'awards.importBatchId': { $exists: true } } }),
         configColl.createIndex({ _id: 1 }),
         // 未回滚批次的 contentHash 唯一——把 check-then-insert 的并发竞态
         // 关死（第二个同内容 insert 直接 E11000）；已回滚批次不占位。

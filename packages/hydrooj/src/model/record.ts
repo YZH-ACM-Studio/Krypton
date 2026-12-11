@@ -827,6 +827,9 @@ export async function apply(ctx: Context) {
             { key: { domainId: 1, contest: 1, pid: 1, _id: -1 }, name: 'withProblem' },
             { key: { domainId: 1, contest: 1, pid: 1, uid: 1, _id: -1 }, name: 'withUserAndProblem' },
             { key: { domainId: 1, contest: 1, status: 1, _id: -1 }, name: 'withStatus' },
+            { key: { domainId: 1, uid: 1, _id: -1 }, name: 'userRecent' },
+            { key: { domainId: 1, _id: -1 }, name: 'domainRecent' },
+            { key: { uid: 1, _id: -1 }, name: 'uidRecent' },
             { key: { domainId: 1, status: 1, uid: 1, pid: 1 }, name: 'activityAccepted', partialFilterExpression: { status: STATUS.STATUS_ACCEPTED } },
             {
                 key: { domainId: 1, setRoundId: 1 },

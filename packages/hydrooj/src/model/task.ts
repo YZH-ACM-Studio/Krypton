@@ -187,7 +187,11 @@ export async function apply(ctx: Context) {
         }
     });
     await db.ensureIndexes(collEvent, { name: 'expire', key: { expire: 1 }, expireAfterSeconds: 0 });
-    await db.ensureIndexes(coll, { name: 'task', key: { type: 1, subType: 1, priority: -1 } });
+    await db.ensureIndexes(
+        coll,
+        { name: 'task', key: { type: 1, subType: 1, priority: -1 } },
+        { name: 'taskTypePriority', key: { type: 1, priority: -1 } },
+    );
 }
 
 export default TaskModel;

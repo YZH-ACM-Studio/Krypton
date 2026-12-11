@@ -21,7 +21,7 @@ sudo krypton-ops rollback
 
 1. 在获准且无人作答的维护窗口部署带版本化路由的后端。使用团队维护账号和既有锁文件，在 OJ 的独立构建 checkout 安装依赖并执行构建。Bun 使用仓库声明的版本，发布命令使用 Node.js 22 或更新版本。
 2. 用计划部署的完整后端提交作为 `backend_sha`。在该提交的 checkout 运行 `build`，然后在目标主机运行 `stage` 和 `init --release "$backend_sha"`。`ui_root` 是独立于源码的绝对路径，Hydro 账号有读权限，发布账号有写权限。`ui_artifact` 是位于 checkout 外的新目录。
-3. 为 Hydro 设置 `KRYPTON_UI_RELEASE_DIR`，值与 `ui_root` 相同。保留原有 `/next/` 文件并按既有后端部署流程重启一次。Hydro 接管 `/next/releases/` 资源路由。用站点根地址 `ui_origin` 执行 `verify` 和 `status`，确认首页和入口脚本均返回这次部署的 SHA。
+3. 为 Hydro 设置 `KRYPTON_UI_RELEASE_DIR`，值与 `ui_root` 相同。若需 Caddy 预压缩直出 `/next/releases/` 静态资产，同时将 `/data/krypton-ui/current` 符号链接指向当前 `ui_root`（`ln -sfn "$ui_root" /data/krypton-ui/current`）；`build` 会为可压缩资源生成 `.br`/`.gz` 并纳入 `release.json` 校验，后续纯前端 `publish`/`rollback` 无需重载 Caddy。保留原有 `/next/` 文件并按既有后端部署流程重启一次。Hydro 接管 `/next/releases/` 兜底路由。用站点根地址 `ui_origin` 执行 `verify` 和 `status`，确认首页和入口脚本均返回这次部署的 SHA。
 
 后续组合发布在维护窗口为新后端 SHA 准备独立的 `ui_root`，按相同步骤初始化并随服务切换。组合回滚同时恢复后端及原 `ui_root`。
 

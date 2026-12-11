@@ -284,6 +284,10 @@ export class PracticeIntegrityService {
                     { domainId: 1, containerKind: 1, containerId: 1, state: 1, revision: -1 },
                     { name: 'practiceIntegrityPublishedLookup' },
                 ),
+                this.revisions.createIndex(
+                    { domainId: 1, state: 1, revision: -1 },
+                    { name: 'practiceIntegrityDomainPublished', partialFilterExpression: { state: 'published' } },
+                ),
                 this.contexts.createIndex({ expiresAt: 1 }, { name: 'practiceContextExpiry', expireAfterSeconds: 0 }),
                 this.contexts.createIndex(
                     { domainId: 1, uid: 1, containerKind: 1, containerId: 1, pid: 1, expiresAt: -1 },

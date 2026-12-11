@@ -57,6 +57,45 @@
         }
     }
 
+    # ── Krypton Windows Client package for offline lab hosts ────────────
+    handle_path /krypton-download/* {
+        root * /data/krypton-download
+        header Cache-Control "no-store"
+        file_server
+    }
+
+    # ── Krypton UINext immutable release assets (precompressed direct serve) ──
+    # Serves only public build assets under /next/releases/<40-hex>/{assets,cmaps,standard_fonts,wasm}/...
+    # directly from /data/krypton-ui/current (symlink to the active KRYPTON_UI_RELEASE_DIR).
+    # Metadata files (active.json, release.json, manifest.json, index.html) and path traversals
+    # never match and fall through to HydroOJ (404). If the symlink is absent or during a
+    # backend root switch, missing files also fall through to HydroOJ without false 404s.
+    @ui_release_path {
+        method GET HEAD
+        path_regexp ui_rel ^/next/releases/([0-9a-f]{40})/((?:assets|cmaps|standard_fonts|wasm)/(?:[a-zA-Z0-9_@+-][a-zA-Z0-9._@+-]*/)*[a-zA-Z0-9_@+-][a-zA-Z0-9._@+-]*)$
+    }
+    handle @ui_release_path {
+        @ui_release_exists file {
+            root /data/krypton-ui/current
+            try_files /releases/{re.ui_rel.1}/{re.ui_rel.2}
+        }
+        handle @ui_release_exists {
+            root * /data/krypton-ui/current
+            rewrite * /releases/{re.ui_rel.1}/{re.ui_rel.2}
+            header Cache-Control "public, max-age=31536000, immutable"
+            header X-Krypton-UI-Release "{re.ui_rel.1}"
+            file_server {
+                precompressed br gzip
+            }
+        }
+        handle {
+            reverse_proxy http://127.0.0.1:8888 {
+                header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+                header_up X-Real-IP {http.request.header.X-Forwarded-For}
+            }
+        }
+    }
+
     # ── Everything else → hydrooj ───────────────────────────────────────
     handle {
         reverse_proxy http://127.0.0.1:8888 {

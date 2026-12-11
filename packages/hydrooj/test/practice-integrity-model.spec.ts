@@ -187,6 +187,10 @@ describe('practice integrity canonical model', () => {
                 key: { domainId: 1, containerKind: 1, containerId: 1, state: 1, revision: -1 },
                 options: { name: 'practiceIntegrityPublishedLookup' },
             },
+            {
+                key: { domainId: 1, state: 1, revision: -1 },
+                options: { name: 'practiceIntegrityDomainPublished', partialFilterExpression: { state: 'published' } },
+            },
         ]);
         expect(contexts.indexes).to.deep.equal([
             { key: { expiresAt: 1 }, options: { name: 'practiceContextExpiry', expireAfterSeconds: 0 } },

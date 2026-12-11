@@ -2,11 +2,13 @@
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { expect, it, vi } from 'vitest';
 import release from '../release.cjs';
 
@@ -140,3 +142,153 @@ it('switches and rolls back one running renderer while preserving both answering
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }, 30000);
+
+function rawGet(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+  });
+}
+
+it('precompresses release assets, rejects orphan/tampered sidecars, and negotiates br/gzip/etag', async () => {
+  release.clearCaches();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krypton-precompress-test-'));
+  const bigJs = Array.from({ length: 120 }, (_, i) => `export const value_${i} = "repeating compressible payload ${i}";`).join('\n');
+  const root = path.join(tmp, 'runtime');
+  const dir = release.releaseDirectory(root, first);
+  let server;
+  try {
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'cmaps'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'standard_fonts'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'wasm'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'assets/index.js'), bigJs);
+    fs.writeFileSync(path.join(dir, 'assets/tiny.js'), 'export default 1;');
+    fs.writeFileSync(path.join(dir, 'assets/font.woff2'), 'wOF2'.padEnd(2048, 'A'));
+    fs.writeFileSync(path.join(dir, 'cmaps/map.bcmap'), 'cmap '.repeat(400));
+    fs.writeFileSync(path.join(dir, 'standard_fonts/font.pfb'), 'font '.repeat(400));
+    fs.writeFileSync(path.join(dir, 'wasm/decoder.wasm'), 'wasm '.repeat(400));
+    fs.writeFileSync(path.join(dir, 'index.html'), `<script type="module" src="${release.prefix}${first}/assets/index.js"></script>`);
+    fs.writeFileSync(
+      path.join(dir, 'manifest.json'),
+      JSON.stringify({
+        'index.html': { file: 'assets/index.js', isEntry: true, dynamicImports: ['tiny'] },
+        tiny: { file: 'assets/tiny.js', isDynamicEntry: true },
+      }),
+    );
+
+    const summary = release.precompressArtifact(dir);
+    expect(summary.brFiles).toBeGreaterThanOrEqual(4);
+    expect(summary.gzFiles).toBeGreaterThanOrEqual(4);
+    expect(fs.existsSync(path.join(dir, 'assets/index.js.br'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'assets/index.js.gz'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'assets/tiny.js.br'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'assets/font.woff2.br'))).toBe(false);
+
+    const meta = { schema: 1, commit: first, backendCommit: first };
+    const { artifactSha256 } = release.verifyArtifact(dir, meta);
+    fs.writeFileSync(path.join(dir, 'release.json'), JSON.stringify({ ...meta, artifactSha256 }));
+
+    // Tampered .br sidecar fails checksum verification
+    const brPath = path.join(dir, 'assets/index.js.br');
+    const savedBr = fs.readFileSync(brPath);
+    fs.writeFileSync(brPath, Buffer.concat([savedBr, Buffer.from('tamper')]));
+    expect(() => release.verifyArtifact(dir, { ...meta, artifactSha256 })).toThrow('checksum mismatch');
+    fs.writeFileSync(brPath, savedBr);
+
+    // Orphan compressed sidecar is rejected
+    const orphanGz = path.join(dir, 'assets/orphan.js.gz');
+    fs.writeFileSync(orphanGz, zlib.gzipSync('orphan'));
+    expect(() => release.verifyArtifact(dir, meta)).toThrow('Orphan compressed UINext asset');
+    fs.unlinkSync(orphanGz);
+
+    // Serve with encoding negotiation + ETag 304
+    const app = new Koa();
+    app.use(release.serveRelease(root));
+    server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const url = `${origin}${release.prefix}${first}/assets/index.js`;
+
+    const brRes = await rawGet(url, { 'Accept-Encoding': 'gzip, br' });
+    expect(brRes.status).toBe(200);
+    expect(brRes.headers['content-encoding']).toBe('br');
+    expect(brRes.headers['content-type']).toMatch(/javascript/);
+    expect(brRes.headers.vary).toBe('Accept-Encoding');
+    expect(brRes.headers[release.releaseHeader.toLowerCase()]).toBe(first);
+    expect(zlib.brotliDecompressSync(brRes.body).toString('utf8')).toBe(bigJs);
+
+    const etag = brRes.headers.etag;
+    expect(etag).toBeTruthy();
+    const notModified = await rawGet(url, { 'Accept-Encoding': 'gzip, br', 'If-None-Match': etag });
+    expect(notModified.status).toBe(304);
+
+    const gzRes = await rawGet(url, { 'Accept-Encoding': 'gzip' });
+    expect(gzRes.status).toBe(200);
+    expect(gzRes.headers['content-encoding']).toBe('gzip');
+    expect(zlib.gunzipSync(gzRes.body).toString('utf8')).toBe(bigJs);
+
+    const idRes = await rawGet(url, { 'Accept-Encoding': 'br;q=0, gzip;q=0' });
+    expect(idRes.status).toBe(200);
+    expect(idRes.headers['content-encoding']).toBeUndefined();
+    expect(idRes.body.toString('utf8')).toBe(bigJs);
+
+    expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${origin}${release.prefix}${first}/manifest.json`)).status).toBe(404);
+  } finally {
+    release.clearCaches();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+it('invalidates cached state immediately on rewrite, atomic rename, or deletion, and escapes scripts identically', async () => {
+  release.clearCaches();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krypton-state-cache-'));
+  try {
+    const active = path.join(tmp, 'active.json');
+    const makeState = (current, verifiedAt) => ({
+      schema: 1,
+      backendCommit: first,
+      current,
+      previous: null,
+      switchedAt: '2026-12-11T00:00:00.000Z',
+      verifiedAt,
+    });
+    fs.writeFileSync(active, JSON.stringify(makeState(first, null)));
+    expect(release.readState(tmp).current).toBe(first);
+    expect(release.readState(tmp).verifiedAt).toBeNull();
+
+    // Atomic replacement (temp + rename, different inode)
+    const staging = path.join(tmp, 'active.next.json');
+    fs.writeFileSync(staging, JSON.stringify(makeState(second, '2026-12-11T00:01:00.000Z')));
+    fs.renameSync(staging, active);
+    expect(release.readState(tmp).current).toBe(second);
+    expect(release.readState(tmp).verifiedAt).toBe('2026-12-11T00:01:00.000Z');
+
+    // In-place overwrite with different size/mtime
+    fs.writeFileSync(active, JSON.stringify(makeState(first, null), null, 2));
+    expect(release.readState(tmp).current).toBe(first);
+
+    // Deletion fails closed instead of returning stale cache
+    fs.unlinkSync(active);
+    expect(() => release.readState(tmp)).toThrow();
+
+    const { escapeForScript } = await import('../index');
+    const sample = { html: '</script><tag attr="a&b">', line: 'x\u2028y\u2029z' };
+    const legacy = JSON.stringify(sample)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    expect(escapeForScript(sample)).toBe(legacy);
+  } finally {
+    release.clearCaches();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -437,6 +437,9 @@ export async function apply(ctx: Context) {
             collUser,
             { key: { domainId: 1, uid: 1 }, name: 'uid', unique: true },
             { key: { domainId: 1, rp: -1, uid: 1 }, name: 'rp', sparse: true },
+            { key: { uid: 1, join: 1 }, name: 'uidJoin' },
+            { key: { domainId: 1, join: 1, uid: 1 }, name: 'domainJoinUid' },
+            { key: { domainId: 1, role: 1, join: 1 }, name: 'domainRoleJoin' },
         ),
     ]);
 }

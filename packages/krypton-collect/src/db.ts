@@ -22,17 +22,20 @@ export async function ensureIndexes(): Promise<void> {
             requestsColl.createIndex({ domainId: 1, schoolId: 1 }),
             requestsColl.createIndex({ domainId: 1, groupIds: 1 }),
             requestsColl.createIndex({ domainId: 1, 'courseRef.courseId': 1 }),
+            requestsColl.createIndex({ domainId: 1, collaboratorUids: 1 }),
 
             // One row per user per request covers both draft and submitted, so
             // uniqueness is a full unique — not a partial. Mongo partial indexes
             // cannot use $exists:false / $ne / $not / $or.
             submissionsColl.createIndex({ domainId: 1, requestId: 1, uid: 1 }, { unique: true }),
+            submissionsColl.createIndex({ domainId: 1, uid: 1, requestId: 1 }),
             submissionsColl.createIndex(
                 { domainId: 1, requestId: 1, studentRecordId: 1 },
                 { unique: true, partialFilterExpression: { kind: 'signing' } },
             ),
 
             filesColl.createIndex({ domainId: 1, requestId: 1, uid: 1, createdAt: -1 }),
+            filesColl.createIndex({ domainId: 1, submissionId: 1, version: -1 }),
             filesColl.createIndex({ domainId: 1, fileId: 1 }, { unique: true }),
             filesColl.createIndex({ storagePath: 1 }, { unique: true }),
             filesColl.createIndex(

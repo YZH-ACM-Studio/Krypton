@@ -24,7 +24,7 @@ describe('problem-set roster page contracts', () => {
   const handler = source('packages/hydrooj/src/handler/training.ts');
 
   it('registers problem_set_roster.html on ProblemSetRosterPage', () => {
-    expect(resolver).to.include("from '@/pages/problem-set-roster'");
+    expect(resolver).to.include("import('@/pages/problem-set-roster')");
     const pageMap = sliceBetween(resolver, 'const PAGE_MAP', 'export function PageResolver');
     expect(pageMap).to.include("'problem_set_roster.html': ProblemSetRosterPage");
   });

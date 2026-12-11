@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, CheckCircle2, CircleDashed, Eye, FileText, Plus, Trash2 } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
+import { memo, type ReactNode, useMemo, useState } from 'react';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { SampleCopyButton } from '@/components/sample-blocks';
 import { Badge } from '@/components/ui/badge';
@@ -77,7 +77,7 @@ function Section({ title, children, icon = <FileText className="size-4" /> }: { 
   );
 }
 
-export function ProgrammingStatementView({
+function ProgrammingStatementViewImpl({
   statement,
   preferredLang,
   limits,
@@ -196,6 +196,8 @@ export function ProgrammingStatementView({
     </div>
   );
 }
+
+export const ProgrammingStatementView = memo(ProgrammingStatementViewImpl);
 
 type TextSectionKey = 'background' | 'input' | 'output' | 'hints';
 

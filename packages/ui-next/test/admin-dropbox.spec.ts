@@ -23,7 +23,7 @@ describe('admin dropbox PAGE_MAP contracts', () => {
   const pageMap = sliceBetween(resolver, 'const PAGE_MAP', 'export function PageResolver');
 
   it('registers admin_dropbox.html in PAGE_MAP without exam-mode or collect templates', () => {
-    expect(resolver).to.include("from '@/pages/admin-dropbox'");
+    expect(resolver).to.include("import('@/pages/admin-dropbox')");
     expect(pageMap).to.include("'admin_dropbox.html': AdminDropboxPage");
     expect(page).to.include("templateNames: ['admin_dropbox.html']");
     expect(handler).to.include("this.response.template = 'admin_dropbox.html'");

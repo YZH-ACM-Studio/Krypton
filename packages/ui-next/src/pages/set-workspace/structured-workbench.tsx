@@ -4,7 +4,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { bracketMatching } from '@codemirror/language';
 import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view';
-import hljs from 'highlight.js/lib/common';
+import { highlightCore as hljs } from '@/lib/hljs-languages';
 import { ChevronDown, ChevronRight, History, Play } from 'lucide-react';
 import { useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { IdePretestPanel, useIdePretest, type IdePretestHandle } from '@/components/ide-pretest-panel';

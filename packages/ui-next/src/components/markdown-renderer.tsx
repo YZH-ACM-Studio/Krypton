@@ -10,7 +10,7 @@
  *  - View mode (read-only) and Edit mode (side-by-side live preview)
  */
 
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import ReactMarkdown, { type Options as ReactMarkdownOptions } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -19,6 +19,7 @@ import rehypeHighlight from 'rehype-highlight';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { cn } from '@/lib/cn';
+import { HIGHLIGHT_LANGUAGES } from '@/lib/hljs-languages';
 import {
   antiAiCopyPreview,
   createAntiAiMarker,
@@ -101,9 +102,14 @@ const sanitizeSchema = {
   },
 };
 
-const rehypePlugins = [rehypeRaw, [rehypeSanitize, sanitizeSchema], rehypeKatex, rehypeHighlight] as NonNullable<
-  ReactMarkdownOptions['rehypePlugins']
->;
+const EMPTY_MARKERS: readonly AntiAiMarkerClientMarker[] = [];
+
+const rehypePlugins = [
+  rehypeRaw,
+  [rehypeSanitize, sanitizeSchema],
+  rehypeKatex,
+  [rehypeHighlight, { languages: HIGHLIGHT_LANGUAGES }],
+] as NonNullable<ReactMarkdownOptions['rehypePlugins']>;
 
 /* ------------------------------------------------------------------ */
 /*  Content can be a plain string or a Record<lang, string>            */
@@ -209,10 +215,10 @@ function normalizePreviewSource(source: string, resolveFileUrl?: FileUrlResolver
   });
 }
 
-function MarkdownContent({
+function MarkdownContentImpl({
   source,
   resolveFileUrl,
-  antiAiMarkers = [],
+  antiAiMarkers = EMPTY_MARKERS,
 }: {
   source: string;
   resolveFileUrl?: FileUrlResolver;
@@ -227,7 +233,7 @@ function MarkdownContent({
       [rehypeSanitize, sanitizeSchema],
       markerPlugins.beforeKatex,
       rehypeKatex,
-      rehypeHighlight,
+      [rehypeHighlight, { languages: HIGHLIGHT_LANGUAGES }],
       markerPlugins.afterTransforms,
     ] as NonNullable<ReactMarkdownOptions['rehypePlugins']>;
   }, [antiAiMarkers, renderedSource]);
@@ -239,6 +245,8 @@ function MarkdownContent({
     </div>
   );
 }
+
+const MarkdownContent = memo(MarkdownContentImpl);
 
 /**
  * Editor preview: detect ```inputN/```outputN sample blocks and render
@@ -317,7 +325,7 @@ function assignAntiAiMarkersToChunks(chunks: readonly PositionedMarkdownChunk[],
   return assignments;
 }
 
-export function MarkdownView({ content, className, preferredLang, antiAiPath, antiAiMarkers = [] }: MarkdownViewProps) {
+function MarkdownViewImpl({ content, className, preferredLang, antiAiPath, antiAiMarkers = EMPTY_MARKERS }: MarkdownViewProps) {
   const parsed = useMemo(() => parseContentWithMetadata(content), [content]);
   const langs = parsed.langs;
   const keys = Object.keys(langs);
@@ -325,7 +333,11 @@ export function MarkdownView({ content, className, preferredLang, antiAiPath, an
   const md = langs[activeLang] || langs[keys[0]] || '';
   const chunks = useMemo(() => splitMarkdownBySamplesPositioned(md), [md]);
   const activePath = antiAiPath ? (parsed.localized ? `${antiAiPath}.${activeLang}` : antiAiPath) : undefined;
-  const activeMarkers = activePath ? antiAiMarkers.filter((marker) => marker.path === activePath) : [];
+  const activeMarkers = useMemo(() => {
+    if (!activePath || antiAiMarkers.length === 0) return EMPTY_MARKERS;
+    const matched = antiAiMarkers.filter((marker) => marker.path === activePath);
+    return matched.length > 0 ? matched : EMPTY_MARKERS;
+  }, [activePath, antiAiMarkers]);
   const chunkMarkers = useMemo(() => assignAntiAiMarkersToChunks(chunks, activeMarkers), [activeMarkers, chunks]);
 
   return (
@@ -345,6 +357,8 @@ export function MarkdownView({ content, className, preferredLang, antiAiPath, an
     </div>
   );
 }
+
+export const MarkdownView = memo(MarkdownViewImpl);
 
 /* ------------------------------------------------------------------ */
 /*  Editable renderer — left edit, right live preview                   */

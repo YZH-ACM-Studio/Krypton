@@ -225,7 +225,6 @@
     font-feature-settings: 'cv11', 'ss03';
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
   }
 
   /* The root keeps the browser's 16px so rem spacing stays on the 4px grid; text size lives on body. */

@@ -17,7 +17,7 @@
  *   │  · 11:18  🟡 ...                    │
  *   └─────────────────────────────────────┘
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, ChevronRight, Download, FileText, Film, Lock, MessageSquare, Monitor, type LucideIcon } from 'lucide-react';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Alert } from '@/components/ui/alert';
@@ -45,10 +45,13 @@ import { useProctorCommands } from '@/hooks/use-proctor-commands';
 import { StatusPill, statusLabel } from '@/pages/vigil/student-card';
 import { ConfirmActionDialog } from '@/pages/vigil/confirm-action-dialog';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
-import { LivePlayerDialog } from '@/pages/vigil/live-player-dialog';
 import { RecordingPlaybackDialog } from '@/pages/vigil/recording-playback-dialog';
 import { EventDetailDialog } from '@/pages/vigil/event-detail-dialog';
 import { cn } from '@/lib/cn';
+
+const LivePlayerDialog = lazy(() =>
+  import('@/pages/vigil/live-player-dialog').then((m) => ({ default: m.LivePlayerDialog })),
+);
 
 interface StudentDetailSheetProps {
   open: boolean;
@@ -384,16 +387,20 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
 
       <SendMessageDialog open={messageOpen} onOpenChange={setMessageOpen} student={student} sendCommand={sendCommand} />
 
-      <LivePlayerDialog
-        open={liveOpen}
-        onOpenChange={setLiveOpen}
-        contestId={contestId}
-        student={student}
-        recordEnabled={recordEnabled}
-        onCaptureScreenshot={handleScreenshot}
-        onLockScreen={() => setConfirmLock(true)}
-        onSendMessage={() => setMessageOpen(true)}
-      />
+      {liveOpen ? (
+        <Suspense fallback={null}>
+          <LivePlayerDialog
+            open={liveOpen}
+            onOpenChange={setLiveOpen}
+            contestId={contestId}
+            student={student}
+            recordEnabled={recordEnabled}
+            onCaptureScreenshot={handleScreenshot}
+            onLockScreen={() => setConfirmLock(true)}
+            onSendMessage={() => setMessageOpen(true)}
+          />
+        </Suspense>
+      ) : null}
 
       <RecordingPlaybackDialog open={recordingOpen} onOpenChange={setRecordingOpen} contestId={contestId} student={student} />
 

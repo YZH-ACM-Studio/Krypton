@@ -15,7 +15,7 @@
  * Defensive design: when Vigil server is unreachable the pages render a
  * banner + skeleton instead of throwing.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Activity,
@@ -82,7 +82,6 @@ import { useVigilSocket, type ContestSubscription, type VigilEventMessage } from
 import { useProctorCommands, notifyCommandResult } from '@/hooks/use-proctor-commands';
 import { StudentCard } from '@/pages/vigil/student-card';
 import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
-import { LivePlayerDialog } from '@/pages/vigil/live-player-dialog';
 import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
 import { VigilDateTime, parseVigilTimestamp } from '@/pages/vigil/timestamp';
@@ -90,6 +89,10 @@ import { hasRecordingTiming } from '@/pages/vigil/recording-timeline';
 import { cn } from '@/lib/cn';
 import { parseVigilSortKey, type VigilSortKey as SortKey } from '@/pages/vigil/sort';
 import { RecordingDeleteDialog } from '@/pages/vigil/recording-delete-dialog';
+
+const LivePlayerDialog = lazy(() =>
+  import('@/pages/vigil/live-player-dialog').then((m) => ({ default: m.LivePlayerDialog })),
+);
 
 /* ─── Defensive UI primitives ─────────────────────────────────────────── */
 
@@ -1490,15 +1493,17 @@ export function AdminVigilExamDetailPage() {
       />
 
       {/* Double-click direct live view (no drawer) */}
-      {selectedStudent && (
-        <LivePlayerDialog
-          open={doubleClickLiveOpen}
-          onOpenChange={setDoubleClickLiveOpen}
-          contestId={examId}
-          student={selectedStudent}
-          recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
-        />
-      )}
+      {selectedStudent && doubleClickLiveOpen ? (
+        <Suspense fallback={null}>
+          <LivePlayerDialog
+            open={doubleClickLiveOpen}
+            onOpenChange={setDoubleClickLiveOpen}
+            contestId={examId}
+            student={selectedStudent}
+            recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
+          />
+        </Suspense>
+      ) : null}
 
       {recordingDeleteScope ? (
         <RecordingDeleteDialog

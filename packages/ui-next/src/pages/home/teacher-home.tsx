@@ -262,7 +262,8 @@ function SetLink({ item, now }: { item: HomeSetRow; now: number }) {
   );
 }
 
-function SetsPanel({ running, upcoming, now }: { running: Load<HomeSetList>; upcoming: Load<HomeSetList>; now: number }) {
+function SetsPanel({ running, upcoming, generatedAt }: { running: Load<HomeSetList>; upcoming: Load<HomeSetList>; generatedAt: string }) {
+  const now = useExamNow(generatedAt);
   const messages = [running, upcoming].flatMap((state) => (state.status === 'error' ? [state.message] : []));
   const rows = listedSets(running, upcoming);
   const loading = (running.status === 'loading' || upcoming.status === 'loading') && rows.length === 0 && messages.length === 0;
@@ -371,7 +372,6 @@ function CoursesPanel({ courses }: { courses: Load<TeachCourseListPayload> }) {
 
 export function TeacherHomePage() {
   const bs = useBootstrap();
-  const now = useExamNow(bs.generatedAt);
   const running = useSetList('running');
   const upcoming = useSetList('upcoming');
   const courses = useTeacherJson(COURSES_PATH, COURSES_FAILED, parseTeachCourseListPayload);
@@ -400,7 +400,7 @@ export function TeacherHomePage() {
       </Panel>
       {showSearch ? <ProblemSearch problemsUrl={bs.urls.problems} /> : null}
       <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        <SetsPanel running={running} upcoming={upcoming} now={now} />
+        <SetsPanel running={running} upcoming={upcoming} generatedAt={bs.generatedAt} />
         <CoursesPanel courses={courses} />
       </div>
     </Page>

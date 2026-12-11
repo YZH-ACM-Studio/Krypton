@@ -1,8 +1,13 @@
 import type { Edge, Node as RFNode } from '@xyflow/react';
-import ELK from 'elkjs/lib/elk.bundled.js';
 import type { MindmapConfig, MindmapNode } from './types';
 
-const elk = new ELK();
+type ElkInstance = InstanceType<(typeof import('elkjs/lib/elk.bundled.js'))['default']>;
+let elkPromise: Promise<ElkInstance> | null = null;
+
+function getElk(): Promise<ElkInstance> {
+  elkPromise ??= import('elkjs/lib/elk.bundled.js').then(({ default: ELK }) => new ELK());
+  return elkPromise;
+}
 
 export const NODE_WIDTH = 160;
 export const NODE_HEIGHT = 44;
@@ -79,6 +84,7 @@ const SHARED_LAYOUT_OPTIONS = {
 async function layoutHalf(rootId: string, ids: Set<string>, visible: MindmapNode[], direction: 'LEFT' | 'RIGHT') {
   const nodes = sortMindmapNodes(visible.filter((node) => ids.has(node._id)));
   if (nodes.length <= 1) return null;
+  const elk = await getElk();
   return await elk.layout({
     id: 'root',
     layoutOptions: {
@@ -96,6 +102,7 @@ async function layoutHalf(rootId: string, ids: Set<string>, visible: MindmapNode
 
 async function layoutDown(visible: MindmapNode[]) {
   const nodes = sortMindmapNodes(visible);
+  const elk = await getElk();
   return await elk.layout({
     id: 'root',
     layoutOptions: {

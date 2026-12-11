@@ -1,142 +1,236 @@
+import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from 'react';
 import { useBootstrap } from '@/lib/bootstrap';
-import { AdminAccountDetailPage, AdminAccountsPage } from '@/pages/admin-accounts';
-import { AdminTeachersPage } from '@/pages/admin-teachers';
-import { DomainDashboardPage, ManageDashboardPage, StatusPage } from '@/pages/admin';
-import { AdminCollectEditPage, AdminCollectListPage, AdminCollectStatsPage } from '@/pages/admin-collect';
-import { AdminDropboxPage } from '@/pages/admin-dropbox';
-import {
-  AdminTasksAssignPage,
-  AdminTasksCandidatesPage,
-  AdminTasksEditPage,
-  AdminTasksListPage,
-  AdminTasksScoresPage,
-  AdminTasksSettingsPage,
-  AdminTasksStatsPage,
-} from '@/pages/admin-tasks';
-import {
-  AdminAnnounceCategoriesPage,
-  AdminAnnounceEditorPage,
-  AdminAnnounceListPage,
-  AnnounceDetailPage,
-  AnnounceListPage,
-} from '@/pages/announcement';
-import {
-  ChangeMailSentPage,
-  LoginPage,
-  LogoutPage,
-  LostPasswordMailSentPage,
-  LostPasswordPage,
-  LostPasswordWithCodePage,
-  RegisterMailSentPage,
-  RegisterPage,
-  UserDeletePendingPage,
-} from '@/pages/auth';
-import { AdminAuthTokenPage } from '@/pages/authtoken';
-import { BlankProblemEditorPage, MultiProblemEditorPage, SingleProblemEditorPage, TrueFalseProblemEditorPage } from '@/pages/basic-objective-editors';
-import { BlogDetailPage, BlogEditPage, BlogMainPage } from '@/pages/blog';
-import { ClientRequiredNoticePage } from '@/pages/client-required-notice';
-import {
-  ContestBalloonPage,
-  ContestClarificationPage,
-  ContestManagePage,
-  ContestPrintPage,
-  ContestProblemListPage,
-  ContestUserPage,
-} from '@/pages/contest-manage';
-import { ContestTeamsPage } from '@/pages/contest-teams';
-import { TeamBatchStudentPage } from '@/pages/team-batch/student';
-import { TeamBatchesPage } from '@/pages/team-batches';
-import { ContestDetailPage, ContestScoreboardPage, ContestsPage } from '@/pages/contests';
-import { VirtualContestPage, VirtualContestScoreboardPage } from '@/pages/virtual-contest';
-import { CollectDetailPage, CollectListPage } from '@/pages/collect';
-import { AdminCollectSigningPage, CollectSigningPage } from '@/pages/collect/signing';
-import { CourseDetailPage, CourseEditPage, CoursePage, CourseVideoStatsPage } from '@/pages/course';
-import { CourseNodeMindmapEditPage } from '@/pages/course/mindmap-editor';
-import { DiscussionCreatePage, DiscussionEditPage } from '@/pages/discussion-manage';
-import { DiscussionDetailPage, DiscussionsPage } from '@/pages/discussions';
-import { DomainEditPage, DomainGroupPage, DomainUserPage } from '@/pages/domain-manage';
-import { DomainPermissionPage, DomainRolePage } from '@/pages/domain-permission-workspace';
-import { ContestModePage, DomainCreatePage, DomainJoinApplicationsPage, DomainJoinPage } from '@/pages/domain-misc';
-import { BsodPage, ErrorPage } from '@/pages/error';
-import { ExamContestPage } from '@/pages/exam-mode/contest';
-import { ExamModeHomePage } from '@/pages/exam-mode/index';
-import { ContestWorkspacePage } from '@/pages/exam-mode/workspace';
-import { ExamClassroomPage } from '@/pages/exam-classroom';
-import { ExamEventPage, ExamInfrastructurePage } from '@/pages/exam-infrastructure';
-import { ExamSeatPlanPage } from '@/pages/exam-seat-plan';
-import { GenericPage } from '@/pages/generic';
-import { KryptonHomePage } from '@/pages/home';
-import { HomeworkDetailPage, HomeworkPage } from '@/pages/homework';
-import { HomeworkFilesPage } from '@/pages/homework-manage';
-import { ManualGradingPage } from '@/pages/manual-grading';
-import { MindmapPage } from '@/pages/mindmap';
-import { AdminMindmapPage } from '@/pages/mindmap/admin';
-import { DomainsPage } from '@/pages/misc';
-import { MyVerifyInboxPage } from '@/pages/permits/inbox';
-import { FpsImportPage, TelegramLoginPage, XcpcioBoardPage } from '@/pages/plugin-pages';
-import { ProblemDetailPage } from '@/pages/problem-detail';
-import { ProblemCreateHubPage } from '@/pages/problem-create-hub';
-import { ProblemEditPage } from '@/pages/problem-edit';
-import { ProblemHackPage } from '@/pages/problem-hack';
-import { ProblemConfigPage, ProblemFilesPage, ProblemImportPage, ProblemSolutionPage, ProblemStatisticsPage } from '@/pages/problem-manage';
-import { AdminStatsPage } from '@/pages/admin-stats';
-import { ProblemMinePage } from '@/pages/problem-mine';
-import { ProblemPidNamespacesPage } from '@/pages/problem-pid-namespaces';
-import { ProblemSourceTemplatesPage } from '@/pages/problem-source-templates';
-import { ProblemReviewPage } from '@/pages/problem-review';
-import { ProblemSubmitPage } from '@/pages/problem-submit';
-import { ProblemsPage } from '@/pages/problems';
-import { PublicBoardPage } from '@/pages/public-board';
-import { RankBoardDetailPage, RankBoardMainPage } from '@/pages/rankboard';
-import { AdminAwardTypesPage, AdminRankBoardListPage, AdminRankBoardPersonPage } from '@/pages/rankboard/admin';
-import { RankBoardGalleryPage } from '@/pages/rankboard/gallery';
-import { RankingPage } from '@/pages/ranking';
-import { RedeemPage } from '@/pages/redeem';
-import { RedemptionCodeManagePage } from '@/pages/redemption-manage';
-import { RealPassManagePage } from '@/pages/realpass-manage';
-import { RecordDetailPage, RecordsPage } from '@/pages/records';
-import { SpikeWebViewProbePage } from '@/pages/spike-webview';
-import { FunctionProblemEditorPage, ProgramFillProblemEditorPage } from '@/pages/structured-code-editors';
-import { SubjectiveProblemEditorPage } from '@/pages/subjective-editor';
-import { SudoPage, SudoRedirectPage } from '@/pages/sudo';
-import { ManageConfigPage, ManageScriptPage, ManageSettingPage } from '@/pages/system-manage';
-import { TaskCenterPage, TaskDetailPage, TaskMyPage } from '@/pages/tasks';
-import { ProblemSetDetailPage, ProblemSetPage } from '@/pages/training';
-import { ProblemSetFilesPage } from '@/pages/training-manage';
-import { TeachComposePage } from '@/pages/teach/compose/page';
-import { TeachCourseListPage } from '@/pages/teach/courses';
-import { LegacyEditRedirectPage } from '@/pages/teach/legacy-redirect';
-import { TeachListPage } from '@/pages/teach/list';
-import { TeachNewPage } from '@/pages/teach/new';
-import { TeachPaperPrintPage } from '@/pages/teach/paper-print';
-import { TeachWorkbenchPage } from '@/pages/teach/workbench';
-import { ProblemSetRosterPage } from '@/pages/problem-set-roster';
-import { StudentSetsPage } from '@/pages/problem-sets/list';
-import { SetWorkspacePage } from '@/pages/set-workspace/page';
-import { UserDetailPage } from '@/pages/user';
-import { UserSolutionsPage } from '@/pages/user-solutions';
-import { UserAccountPage } from '@/pages/user-account';
-import {
-  AdminUserbindGroupDetailPage,
-  AdminUserbindGroupsPage,
-  AdminUserbindOverviewPage,
-  AdminUserbindRequestsPage,
-  AdminUserbindSchoolDetailPage,
-  AdminUserbindSchoolsPage,
-  AdminUserbindStudentsImportPage,
-  AdminUserbindStudentsPage,
-  AdminUserbindTokensPage,
-  UserBindApplicationsPage,
-  UserBindClaimPage,
-  UserBindLandingPage,
-  UserBindPage,
-  UserBindSuccessPage,
-} from '@/pages/userbind';
-import { TeacherUserGroupDetailPage, TeacherUserGroupsPage } from '@/pages/userbind/teacher-groups';
-import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil';
-import { AboutPage, WikiHelpPage } from '@/pages/wiki';
 
-type PageComponent = React.ComponentType;
+type PageComponent = ComponentType;
+type LazyPageComponent = LazyExoticComponent<PageComponent>;
+
+const PRELOAD_BY_COMPONENT = new WeakMap<PageComponent, () => Promise<unknown>>();
+
+function lazyPage<M extends object, K extends keyof M>(
+  load: () => Promise<M>,
+  exportName: K,
+): LazyPageComponent {
+  const Component = lazy(async () => {
+    const mod = await load();
+    return { default: mod[exportName] as PageComponent };
+  });
+  PRELOAD_BY_COMPONENT.set(Component, load);
+  return Component;
+}
+
+const loadAdmin = () => import('@/pages/admin');
+const loadAdminAccounts = () => import('@/pages/admin-accounts');
+const loadAdminCollect = () => import('@/pages/admin-collect');
+const loadAdminTasks = () => import('@/pages/admin-tasks');
+const loadAnnouncement = () => import('@/pages/announcement');
+const loadAuth = () => import('@/pages/auth');
+const loadBasicObjectiveEditors = () => import('@/pages/basic-objective-editors');
+const loadBlog = () => import('@/pages/blog');
+const loadCollect = () => import('@/pages/collect');
+const loadCollectSigning = () => import('@/pages/collect/signing');
+const loadContestManage = () => import('@/pages/contest-manage');
+const loadContests = () => import('@/pages/contests');
+const loadCourse = () => import('@/pages/course');
+const loadDiscussions = () => import('@/pages/discussions');
+const loadDiscussionManage = () => import('@/pages/discussion-manage');
+const loadDomainManage = () => import('@/pages/domain-manage');
+const loadDomainMisc = () => import('@/pages/domain-misc');
+const loadDomainPermission = () => import('@/pages/domain-permission-workspace');
+const loadError = () => import('@/pages/error');
+const loadExamInfra = () => import('@/pages/exam-infrastructure');
+const loadHomework = () => import('@/pages/homework');
+const loadPluginPages = () => import('@/pages/plugin-pages');
+const loadProblemManage = () => import('@/pages/problem-manage');
+const loadRankboard = () => import('@/pages/rankboard');
+const loadRankboardAdmin = () => import('@/pages/rankboard/admin');
+const loadRecords = () => import('@/pages/records');
+const loadStructuredCodeEditors = () => import('@/pages/structured-code-editors');
+const loadSudo = () => import('@/pages/sudo');
+const loadSystemManage = () => import('@/pages/system-manage');
+const loadTasks = () => import('@/pages/tasks');
+const loadLegacyRedirect = () => import('@/pages/teach/legacy-redirect');
+const loadTraining = () => import('@/pages/training');
+const loadUserbind = () => import('@/pages/userbind');
+const loadTeacherGroups = () => import('@/pages/userbind/teacher-groups');
+const loadVigil = () => import('@/pages/vigil');
+const loadVirtualContest = () => import('@/pages/virtual-contest');
+const loadWiki = () => import('@/pages/wiki');
+
+const AdminAccountDetailPage = lazyPage(loadAdminAccounts, 'AdminAccountDetailPage');
+const AdminAccountsPage = lazyPage(loadAdminAccounts, 'AdminAccountsPage');
+const AdminTeachersPage = lazyPage(() => import('@/pages/admin-teachers'), 'AdminTeachersPage');
+const DomainDashboardPage = lazyPage(loadAdmin, 'DomainDashboardPage');
+const ManageDashboardPage = lazyPage(loadAdmin, 'ManageDashboardPage');
+const StatusPage = lazyPage(loadAdmin, 'StatusPage');
+const AdminCollectEditPage = lazyPage(loadAdminCollect, 'AdminCollectEditPage');
+const AdminCollectListPage = lazyPage(loadAdminCollect, 'AdminCollectListPage');
+const AdminCollectStatsPage = lazyPage(loadAdminCollect, 'AdminCollectStatsPage');
+const AdminDropboxPage = lazyPage(() => import('@/pages/admin-dropbox'), 'AdminDropboxPage');
+const AdminTasksAssignPage = lazyPage(loadAdminTasks, 'AdminTasksAssignPage');
+const AdminTasksCandidatesPage = lazyPage(loadAdminTasks, 'AdminTasksCandidatesPage');
+const AdminTasksEditPage = lazyPage(loadAdminTasks, 'AdminTasksEditPage');
+const AdminTasksListPage = lazyPage(loadAdminTasks, 'AdminTasksListPage');
+const AdminTasksScoresPage = lazyPage(loadAdminTasks, 'AdminTasksScoresPage');
+const AdminTasksSettingsPage = lazyPage(loadAdminTasks, 'AdminTasksSettingsPage');
+const AdminTasksStatsPage = lazyPage(loadAdminTasks, 'AdminTasksStatsPage');
+const AdminAnnounceCategoriesPage = lazyPage(loadAnnouncement, 'AdminAnnounceCategoriesPage');
+const AdminAnnounceEditorPage = lazyPage(loadAnnouncement, 'AdminAnnounceEditorPage');
+const AdminAnnounceListPage = lazyPage(loadAnnouncement, 'AdminAnnounceListPage');
+const AnnounceDetailPage = lazyPage(loadAnnouncement, 'AnnounceDetailPage');
+const AnnounceListPage = lazyPage(loadAnnouncement, 'AnnounceListPage');
+const ChangeMailSentPage = lazyPage(loadAuth, 'ChangeMailSentPage');
+const LoginPage = lazyPage(loadAuth, 'LoginPage');
+const LogoutPage = lazyPage(loadAuth, 'LogoutPage');
+const LostPasswordMailSentPage = lazyPage(loadAuth, 'LostPasswordMailSentPage');
+const LostPasswordPage = lazyPage(loadAuth, 'LostPasswordPage');
+const LostPasswordWithCodePage = lazyPage(loadAuth, 'LostPasswordWithCodePage');
+const RegisterMailSentPage = lazyPage(loadAuth, 'RegisterMailSentPage');
+const RegisterPage = lazyPage(loadAuth, 'RegisterPage');
+const UserDeletePendingPage = lazyPage(loadAuth, 'UserDeletePendingPage');
+const AdminAuthTokenPage = lazyPage(() => import('@/pages/authtoken'), 'AdminAuthTokenPage');
+const BlankProblemEditorPage = lazyPage(loadBasicObjectiveEditors, 'BlankProblemEditorPage');
+const MultiProblemEditorPage = lazyPage(loadBasicObjectiveEditors, 'MultiProblemEditorPage');
+const SingleProblemEditorPage = lazyPage(loadBasicObjectiveEditors, 'SingleProblemEditorPage');
+const TrueFalseProblemEditorPage = lazyPage(loadBasicObjectiveEditors, 'TrueFalseProblemEditorPage');
+const BlogDetailPage = lazyPage(loadBlog, 'BlogDetailPage');
+const BlogEditPage = lazyPage(loadBlog, 'BlogEditPage');
+const BlogMainPage = lazyPage(loadBlog, 'BlogMainPage');
+const ClientRequiredNoticePage = lazyPage(() => import('@/pages/client-required-notice'), 'ClientRequiredNoticePage');
+const ContestBalloonPage = lazyPage(loadContestManage, 'ContestBalloonPage');
+const ContestClarificationPage = lazyPage(loadContestManage, 'ContestClarificationPage');
+const ContestManagePage = lazyPage(loadContestManage, 'ContestManagePage');
+const ContestPrintPage = lazyPage(loadContestManage, 'ContestPrintPage');
+const ContestProblemListPage = lazyPage(loadContestManage, 'ContestProblemListPage');
+const ContestUserPage = lazyPage(loadContestManage, 'ContestUserPage');
+const ContestTeamsPage = lazyPage(() => import('@/pages/contest-teams'), 'ContestTeamsPage');
+const TeamBatchStudentPage = lazyPage(() => import('@/pages/team-batch/student'), 'TeamBatchStudentPage');
+const TeamBatchesPage = lazyPage(() => import('@/pages/team-batches'), 'TeamBatchesPage');
+const ContestDetailPage = lazyPage(loadContests, 'ContestDetailPage');
+const ContestScoreboardPage = lazyPage(loadContests, 'ContestScoreboardPage');
+const ContestsPage = lazyPage(loadContests, 'ContestsPage');
+const VirtualContestPage = lazyPage(loadVirtualContest, 'VirtualContestPage');
+const VirtualContestScoreboardPage = lazyPage(loadVirtualContest, 'VirtualContestScoreboardPage');
+const CollectDetailPage = lazyPage(loadCollect, 'CollectDetailPage');
+const CollectListPage = lazyPage(loadCollect, 'CollectListPage');
+const AdminCollectSigningPage = lazyPage(loadCollectSigning, 'AdminCollectSigningPage');
+const CollectSigningPage = lazyPage(loadCollectSigning, 'CollectSigningPage');
+const CourseDetailPage = lazyPage(loadCourse, 'CourseDetailPage');
+const CourseEditPage = lazyPage(loadCourse, 'CourseEditPage');
+const CoursePage = lazyPage(loadCourse, 'CoursePage');
+const CourseVideoStatsPage = lazyPage(loadCourse, 'CourseVideoStatsPage');
+const CourseNodeMindmapEditPage = lazyPage(() => import('@/pages/course/mindmap-editor'), 'CourseNodeMindmapEditPage');
+const DiscussionCreatePage = lazyPage(loadDiscussionManage, 'DiscussionCreatePage');
+const DiscussionEditPage = lazyPage(loadDiscussionManage, 'DiscussionEditPage');
+const DiscussionDetailPage = lazyPage(loadDiscussions, 'DiscussionDetailPage');
+const DiscussionsPage = lazyPage(loadDiscussions, 'DiscussionsPage');
+const DomainEditPage = lazyPage(loadDomainManage, 'DomainEditPage');
+const DomainGroupPage = lazyPage(loadDomainManage, 'DomainGroupPage');
+const DomainUserPage = lazyPage(loadDomainManage, 'DomainUserPage');
+const DomainPermissionPage = lazyPage(loadDomainPermission, 'DomainPermissionPage');
+const DomainRolePage = lazyPage(loadDomainPermission, 'DomainRolePage');
+const ContestModePage = lazyPage(loadDomainMisc, 'ContestModePage');
+const DomainCreatePage = lazyPage(loadDomainMisc, 'DomainCreatePage');
+const DomainJoinApplicationsPage = lazyPage(loadDomainMisc, 'DomainJoinApplicationsPage');
+const DomainJoinPage = lazyPage(loadDomainMisc, 'DomainJoinPage');
+const BsodPage = lazyPage(loadError, 'BsodPage');
+const ErrorPage = lazyPage(loadError, 'ErrorPage');
+const ExamContestPage = lazyPage(() => import('@/pages/exam-mode/contest'), 'ExamContestPage');
+const ExamModeHomePage = lazyPage(() => import('@/pages/exam-mode/index'), 'ExamModeHomePage');
+const ContestWorkspacePage = lazyPage(() => import('@/pages/exam-mode/workspace'), 'ContestWorkspacePage');
+const ExamClassroomPage = lazyPage(() => import('@/pages/exam-classroom'), 'ExamClassroomPage');
+const ExamEventPage = lazyPage(loadExamInfra, 'ExamEventPage');
+const ExamInfrastructurePage = lazyPage(loadExamInfra, 'ExamInfrastructurePage');
+const ExamSeatPlanPage = lazyPage(() => import('@/pages/exam-seat-plan'), 'ExamSeatPlanPage');
+const GenericPage = lazyPage(() => import('@/pages/generic'), 'GenericPage');
+const KryptonHomePage = lazyPage(() => import('@/pages/home'), 'KryptonHomePage');
+const HomeworkDetailPage = lazyPage(loadHomework, 'HomeworkDetailPage');
+const HomeworkPage = lazyPage(loadHomework, 'HomeworkPage');
+const HomeworkFilesPage = lazyPage(() => import('@/pages/homework-manage'), 'HomeworkFilesPage');
+const ManualGradingPage = lazyPage(() => import('@/pages/manual-grading'), 'ManualGradingPage');
+const MindmapPage = lazyPage(() => import('@/pages/mindmap'), 'MindmapPage');
+const AdminMindmapPage = lazyPage(() => import('@/pages/mindmap/admin'), 'AdminMindmapPage');
+const DomainsPage = lazyPage(() => import('@/pages/misc'), 'DomainsPage');
+const MyVerifyInboxPage = lazyPage(() => import('@/pages/permits/inbox'), 'MyVerifyInboxPage');
+const FpsImportPage = lazyPage(loadPluginPages, 'FpsImportPage');
+const TelegramLoginPage = lazyPage(loadPluginPages, 'TelegramLoginPage');
+const XcpcioBoardPage = lazyPage(loadPluginPages, 'XcpcioBoardPage');
+const ProblemDetailPage = lazyPage(() => import('@/pages/problem-detail'), 'ProblemDetailPage');
+const ProblemCreateHubPage = lazyPage(() => import('@/pages/problem-create-hub'), 'ProblemCreateHubPage');
+const ProblemEditPage = lazyPage(() => import('@/pages/problem-edit'), 'ProblemEditPage');
+const ProblemHackPage = lazyPage(() => import('@/pages/problem-hack'), 'ProblemHackPage');
+const ProblemConfigPage = lazyPage(loadProblemManage, 'ProblemConfigPage');
+const ProblemFilesPage = lazyPage(loadProblemManage, 'ProblemFilesPage');
+const ProblemImportPage = lazyPage(loadProblemManage, 'ProblemImportPage');
+const ProblemSolutionPage = lazyPage(loadProblemManage, 'ProblemSolutionPage');
+const ProblemStatisticsPage = lazyPage(loadProblemManage, 'ProblemStatisticsPage');
+const AdminStatsPage = lazyPage(() => import('@/pages/admin-stats'), 'AdminStatsPage');
+const ProblemMinePage = lazyPage(() => import('@/pages/problem-mine'), 'ProblemMinePage');
+const ProblemPidNamespacesPage = lazyPage(() => import('@/pages/problem-pid-namespaces'), 'ProblemPidNamespacesPage');
+const ProblemSourceTemplatesPage = lazyPage(() => import('@/pages/problem-source-templates'), 'ProblemSourceTemplatesPage');
+const ProblemReviewPage = lazyPage(() => import('@/pages/problem-review'), 'ProblemReviewPage');
+const ProblemSubmitPage = lazyPage(() => import('@/pages/problem-submit'), 'ProblemSubmitPage');
+const ProblemsPage = lazyPage(() => import('@/pages/problems'), 'ProblemsPage');
+const PublicBoardPage = lazyPage(() => import('@/pages/public-board'), 'PublicBoardPage');
+const RankBoardDetailPage = lazyPage(loadRankboard, 'RankBoardDetailPage');
+const RankBoardMainPage = lazyPage(loadRankboard, 'RankBoardMainPage');
+const AdminAwardTypesPage = lazyPage(loadRankboardAdmin, 'AdminAwardTypesPage');
+const AdminRankBoardListPage = lazyPage(loadRankboardAdmin, 'AdminRankBoardListPage');
+const AdminRankBoardPersonPage = lazyPage(loadRankboardAdmin, 'AdminRankBoardPersonPage');
+const RankBoardGalleryPage = lazyPage(() => import('@/pages/rankboard/gallery'), 'RankBoardGalleryPage');
+const RankingPage = lazyPage(() => import('@/pages/ranking'), 'RankingPage');
+const RedeemPage = lazyPage(() => import('@/pages/redeem'), 'RedeemPage');
+const RedemptionCodeManagePage = lazyPage(() => import('@/pages/redemption-manage'), 'RedemptionCodeManagePage');
+const RealPassManagePage = lazyPage(() => import('@/pages/realpass-manage'), 'RealPassManagePage');
+const RecordDetailPage = lazyPage(loadRecords, 'RecordDetailPage');
+const RecordsPage = lazyPage(loadRecords, 'RecordsPage');
+const SpikeWebViewProbePage = lazyPage(() => import('@/pages/spike-webview'), 'SpikeWebViewProbePage');
+const FunctionProblemEditorPage = lazyPage(loadStructuredCodeEditors, 'FunctionProblemEditorPage');
+const ProgramFillProblemEditorPage = lazyPage(loadStructuredCodeEditors, 'ProgramFillProblemEditorPage');
+const SubjectiveProblemEditorPage = lazyPage(() => import('@/pages/subjective-editor'), 'SubjectiveProblemEditorPage');
+const SudoPage = lazyPage(loadSudo, 'SudoPage');
+const SudoRedirectPage = lazyPage(loadSudo, 'SudoRedirectPage');
+const ManageConfigPage = lazyPage(loadSystemManage, 'ManageConfigPage');
+const ManageScriptPage = lazyPage(loadSystemManage, 'ManageScriptPage');
+const ManageSettingPage = lazyPage(loadSystemManage, 'ManageSettingPage');
+const TaskCenterPage = lazyPage(loadTasks, 'TaskCenterPage');
+const TaskDetailPage = lazyPage(loadTasks, 'TaskDetailPage');
+const TaskMyPage = lazyPage(loadTasks, 'TaskMyPage');
+const ProblemSetDetailPage = lazyPage(loadTraining, 'ProblemSetDetailPage');
+const ProblemSetPage = lazyPage(loadTraining, 'ProblemSetPage');
+const ProblemSetFilesPage = lazyPage(() => import('@/pages/training-manage'), 'ProblemSetFilesPage');
+const TeachComposePage = lazyPage(() => import('@/pages/teach/compose/page'), 'TeachComposePage');
+const TeachCourseListPage = lazyPage(() => import('@/pages/teach/courses'), 'TeachCourseListPage');
+const LegacyEditRedirectPage = lazyPage(loadLegacyRedirect, 'LegacyEditRedirectPage');
+const TeachListPage = lazyPage(() => import('@/pages/teach/list'), 'TeachListPage');
+const TeachNewPage = lazyPage(() => import('@/pages/teach/new'), 'TeachNewPage');
+const TeachPaperPrintPage = lazyPage(() => import('@/pages/teach/paper-print'), 'TeachPaperPrintPage');
+const TeachWorkbenchPage = lazyPage(() => import('@/pages/teach/workbench'), 'TeachWorkbenchPage');
+const ProblemSetRosterPage = lazyPage(() => import('@/pages/problem-set-roster'), 'ProblemSetRosterPage');
+const StudentSetsPage = lazyPage(() => import('@/pages/problem-sets/list'), 'StudentSetsPage');
+const SetWorkspacePage = lazyPage(() => import('@/pages/set-workspace/page'), 'SetWorkspacePage');
+const UserDetailPage = lazyPage(() => import('@/pages/user'), 'UserDetailPage');
+const UserSolutionsPage = lazyPage(() => import('@/pages/user-solutions'), 'UserSolutionsPage');
+const UserAccountPage = lazyPage(() => import('@/pages/user-account'), 'UserAccountPage');
+const AdminUserbindGroupDetailPage = lazyPage(loadUserbind, 'AdminUserbindGroupDetailPage');
+const AdminUserbindGroupsPage = lazyPage(loadUserbind, 'AdminUserbindGroupsPage');
+const AdminUserbindOverviewPage = lazyPage(loadUserbind, 'AdminUserbindOverviewPage');
+const AdminUserbindRequestsPage = lazyPage(loadUserbind, 'AdminUserbindRequestsPage');
+const AdminUserbindSchoolDetailPage = lazyPage(loadUserbind, 'AdminUserbindSchoolDetailPage');
+const AdminUserbindSchoolsPage = lazyPage(loadUserbind, 'AdminUserbindSchoolsPage');
+const AdminUserbindStudentsImportPage = lazyPage(loadUserbind, 'AdminUserbindStudentsImportPage');
+const AdminUserbindStudentsPage = lazyPage(loadUserbind, 'AdminUserbindStudentsPage');
+const AdminUserbindTokensPage = lazyPage(loadUserbind, 'AdminUserbindTokensPage');
+const UserBindApplicationsPage = lazyPage(loadUserbind, 'UserBindApplicationsPage');
+const UserBindClaimPage = lazyPage(loadUserbind, 'UserBindClaimPage');
+const UserBindLandingPage = lazyPage(loadUserbind, 'UserBindLandingPage');
+const UserBindPage = lazyPage(loadUserbind, 'UserBindPage');
+const UserBindSuccessPage = lazyPage(loadUserbind, 'UserBindSuccessPage');
+const TeacherUserGroupDetailPage = lazyPage(loadTeacherGroups, 'TeacherUserGroupDetailPage');
+const TeacherUserGroupsPage = lazyPage(loadTeacherGroups, 'TeacherUserGroupsPage');
+const AdminVigilExamDetailPage = lazyPage(loadVigil, 'AdminVigilExamDetailPage');
+const AdminVigilOverviewPage = lazyPage(loadVigil, 'AdminVigilOverviewPage');
+const AboutPage = lazyPage(loadWiki, 'AboutPage');
+const WikiHelpPage = lazyPage(loadWiki, 'WikiHelpPage');
 
 const PAGE_MAP: Record<string, PageComponent> = {
   // Home
@@ -388,8 +482,17 @@ const PAGE_MAP: Record<string, PageComponent> = {
   'admin_authtoken.html': AdminAuthTokenPage,
 };
 
+export function preloadTemplate(templateName: string): void {
+  const component = PAGE_MAP[templateName] || GenericPage;
+  void PRELOAD_BY_COMPONENT.get(component)?.();
+}
+
 export function PageResolver() {
   const bs = useBootstrap();
   const Component = PAGE_MAP[bs.page.templateName] || GenericPage;
-  return <Component />;
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-bg" aria-busy="true" />}>
+      <Component />
+    </Suspense>
+  );
 }

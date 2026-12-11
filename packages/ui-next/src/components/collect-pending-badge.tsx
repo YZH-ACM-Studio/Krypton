@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import { FolderInput } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { coalesceCollectPending } from '@/lib/collect-pending';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -23,8 +24,7 @@ export function CollectPendingBadge() {
 
   useEffect(() => {
     let cancelled = false;
-    fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } })
-      .then((r) => r.json())
+    coalesceCollectPending(() => fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } }))
       .then((body: unknown) => {
         if (cancelled) return;
         setCount(parsePendingCount(body));

@@ -1,7 +1,7 @@
 import { Difficulty } from '@/components/ui/verdict';
 import { homeworkKindRevealsVerdict, type ProblemKind } from '@hydrooj/common';
 import { Flag, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import type { ObjectiveClientQuestion } from '@/components/objective-answer-panel';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -410,7 +410,14 @@ function verdictBadge(item: WsItem, verdictVisible: boolean): ReactElement | nul
   return null;
 }
 
-function ProblemBlock({
+const EMPTY_ANSWERS: AnswerMap = {};
+
+function ObjectiveReadOnlyNote({ ws, generatedAt }: { ws: SetWorkspace; generatedAt: string }): ReactElement {
+  const now = useExamNow(generatedAt);
+  return <>{readOnlyNote(ws, now)}</>;
+}
+
+function ProblemBlockImpl({
   ws,
   item,
   problem,
@@ -442,11 +449,19 @@ function ProblemBlock({
   author: string | null;
   savedAnswers: AnswerMap;
   savedVersion?: number;
-  onChange: (key: string, value: string | string[]) => void;
-  onToggleFlag: () => void;
+  onChange: (pid: number, key: string, value: string | string[]) => void;
+  onToggleFlag: (pid: number) => void;
 }) {
   const questions = problem.questions;
   if (!questions) throw new TypeError(`workspace problem ${item.pid} has no objective questions`);
+  const handleQuestionChange = useCallback(
+    (key: string, value: string | string[]) => onChange(item.pid, key, value),
+    [item.pid, onChange],
+  );
+  const handleToggleFlag = useCallback(
+    () => onToggleFlag(item.pid),
+    [item.pid, onToggleFlag],
+  );
   const edited = !verifyMode && hideVerdict && item.submits > 0;
   const concealed = !verifyMode && (item.feedback ? !item.feedback.verdict : !ws.objectiveVerdictVisible && !homeworkKindRevealsVerdict(item.kind));
   const answered = Object.values(answers).some((value) => Array.isArray(value) ? value.length > 0 : value !== '');
@@ -462,7 +477,7 @@ function ProblemBlock({
         {!hideVerdict && !verifyMode && item.lastScore !== null ? <Badge variant="outline" size="sm">得分 {item.lastScore}</Badge> : null}
         {saving ? <Spinner className="size-3.5 text-fg-muted" aria-label="正在保存答案" /> : null}
         <div className="ml-auto flex items-center gap-2">
-          <Button type="button" variant="ghost" size="sm" onClick={onToggleFlag}>
+          <Button type="button" variant="ghost" size="sm" onClick={handleToggleFlag}>
             <Flag aria-hidden="true" />
             {flagged ? '已标记' : '标记'}
           </Button>
@@ -483,7 +498,7 @@ function ProblemBlock({
             verifyMode={verifyMode}
             savedAnswers={savedAnswers}
             savedVersion={savedVersion}
-            onChange={onChange}
+            onChange={handleQuestionChange}
           />
         ))}
       </div>
@@ -496,7 +511,9 @@ function ProblemBlock({
   );
 }
 
-export function ObjectiveKindPage({
+const ProblemBlock = memo(ProblemBlockImpl);
+
+function ObjectiveKindPageImpl({
   ws,
   group,
   problems,
@@ -514,7 +531,6 @@ export function ObjectiveKindPage({
   registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
 }): ReactElement {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
   const verifyUrl = verifyObjectiveUrl(ws);
   const readOnly = pageReadOnly(ws);
   const lockedKind = kindLocked(ws, group.kind);
@@ -690,15 +706,39 @@ export function ObjectiveKindPage({
   };
 
   const hasUnsaved = () => verifyUrl === null && (savingRef.current || pendingSaveRef.current !== null || unsavedItems().length > 0);
-  useEffect(() => registerObjectiveAnswers?.({ hasUnsaved, save: saveAnswers, discard: discardAnswers }));
-  useEffect(() => registerFlush?.(async () => !hasUnsaved()));
+  const actionsRef = useRef({
+    hasUnsaved,
+    save: saveAnswers,
+    discard: discardAnswers,
+  });
+  actionsRef.current = {
+    hasUnsaved,
+    save: saveAnswers,
+    discard: discardAnswers,
+  };
+  useEffect(
+    () => registerObjectiveAnswers?.({
+      hasUnsaved: () => actionsRef.current.hasUnsaved(),
+      save: () => actionsRef.current.save(),
+      discard: () => actionsRef.current.discard(),
+    }),
+    [registerObjectiveAnswers],
+  );
+  useEffect(
+    () => registerFlush?.(async () => !actionsRef.current.hasUnsaved()),
+    [registerFlush],
+  );
 
   const onSave = () => {
     void saveAnswers().catch((error: unknown) => toast.error(errorText(error)));
   };
 
-  const updateAnswer = (pid: number, key: string, value: string | string[]) => {
-    if (inputsDisabled || (submitting && !savingRef.current)) return;
+  const inputsDisabledRef = useRef(inputsDisabled);
+  inputsDisabledRef.current = inputsDisabled;
+  const submittingStateRef = useRef(submitting);
+  submittingStateRef.current = submitting;
+  const updateAnswer = useCallback((pid: number, key: string, value: string | string[]) => {
+    if (inputsDisabledRef.current || (submittingStateRef.current && !savingRef.current)) return;
     const current = copyAnswers(answersRef.current.get(pid) ?? {});
     current[key] = value;
     const next = new Map(answersRef.current);
@@ -718,7 +758,7 @@ export function ObjectiveKindPage({
       });
       setError(pid, null);
     }
-  };
+  }, []);
 
   const gradeAnswered = () => {
     const url = verifyObjectiveUrl(wsRef.current);
@@ -765,8 +805,8 @@ export function ObjectiveKindPage({
     });
   };
 
-  const toggleFlag = (pid: number) => {
-    const key = flagKey(ws.tid, pid);
+  const toggleFlag = useCallback((pid: number) => {
+    const key = flagKey(wsRef.current.tid, pid);
     const nextFlagged = window.localStorage.getItem(key) === null;
     writeStorage(key, nextFlagged ? FLAG_MARK : null);
     setFlaggedPids((prev) => {
@@ -775,7 +815,12 @@ export function ObjectiveKindPage({
       else next.delete(pid);
       return next;
     });
-  };
+  }, []);
+
+  const officialItems = useMemo(
+    () => new Map(group.items.map((item) => [item.pid, officialItem(item, drafts.get(item.pid))] as const)),
+    [group.items, drafts],
+  );
 
   const toggleColumn = () => {
     const key = columnKey(ws.tid);
@@ -820,25 +865,27 @@ export function ObjectiveKindPage({
         </div>
         {group.items.map((item) => {
           const problem = requireProblem(problems, item.pid);
+          const itemAnswers = answers.get(item.pid) ?? EMPTY_ANSWERS;
+          const savedItemAnswers = savedAnswersRef.current.get(item.pid) ?? drafts.get(item.pid)?.answers ?? EMPTY_ANSWERS;
           return (
             <ProblemBlock
               key={item.pid}
               ws={ws}
-              item={officialItem(item, drafts.get(item.pid))}
+              item={officialItems.get(item.pid) ?? item}
               problem={problem}
-              answers={answers.get(item.pid) ?? {}}
+              answers={itemAnswers}
               disabled={item.excluded === true || inputsDisabled || (submitting && !savingRef.current)}
               saving={savingPids.has(item.pid)}
               error={errors.get(item.pid) ?? null}
               flagged={flaggedPids.has(item.pid)}
-              hideVerdict={!sameAnswers(answers.get(item.pid) ?? {}, savedAnswer(item.pid))}
+              hideVerdict={!sameAnswers(itemAnswers, savedItemAnswers)}
               verifyMode={verifyUrl !== null}
               questionGrades={questionGrades.get(item.pid)}
               author={ownerName(problem.raw, bootstrap.udict)}
-              savedAnswers={savedAnswer(item.pid)}
+              savedAnswers={savedItemAnswers}
               savedVersion={versionsRef.current.get(item.pid)}
-              onChange={(key, value) => updateAnswer(item.pid, key, value)}
-              onToggleFlag={() => toggleFlag(item.pid)}
+              onChange={updateAnswer}
+              onToggleFlag={toggleFlag}
             />
           );
         })}
@@ -858,7 +905,7 @@ export function ObjectiveKindPage({
         </div>
       ) : readOnly ? (
         <div className="flex shrink-0 items-center justify-center border-t border-line bg-surface px-4 py-2 text-sm text-fg-subtle">
-          {readOnlyNote(ws, now)}
+          <ObjectiveReadOnlyNote ws={ws} generatedAt={bootstrap.generatedAt} />
         </div>
       ) : ws.kind === 'homework' ? (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2 text-sm">
@@ -925,4 +972,10 @@ export function ObjectiveKindPage({
       </Dialog>
     </div>
   );
+}
+
+const ObjectiveKindPageMemo = memo(ObjectiveKindPageImpl);
+
+export function ObjectiveKindPage(props: Parameters<typeof ObjectiveKindPageImpl>[0]): ReactElement {
+  return <ObjectiveKindPageMemo {...props} />;
 }

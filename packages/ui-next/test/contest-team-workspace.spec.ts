@@ -24,7 +24,7 @@ describe('p1.12 team assembly workspace contracts', () => {
   it('registers a refresh-safe route and a dedicated page instead of GenericPage', () => {
     expect(handler).to.include("ctx.Route('contest_teams', '/contest/:tid/teams'");
     expect(handler).to.include("this.response.template = 'contest_teams.html'");
-    expect(resolver).to.include("import { ContestTeamsPage } from '@/pages/contest-teams'");
+    expect(resolver).to.include("import('@/pages/contest-teams')");
     expect(resolver).to.include("'contest_teams.html': ContestTeamsPage");
     expect(sidebar).to.include("'contest_teams.html'");
     expect(contests).to.include('teamWorkspaceUrl');

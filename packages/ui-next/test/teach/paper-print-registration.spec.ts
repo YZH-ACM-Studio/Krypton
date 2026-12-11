@@ -128,8 +128,8 @@ describe('teach paper print registration', () => {
     expect(pageMap).to.match(/'teach_paper_print\.html':\s*TeachPaperPrintPage\b/);
     expect(
       resolver,
-      'resolver must import TeachPaperPrintPage from @/pages/teach/paper-print',
-    ).to.match(/import\s*\{[^}]*\bTeachPaperPrintPage\b[^}]*\}\s*from\s*['"]@\/pages\/teach\/paper-print['"]/);
+      'resolver must load TeachPaperPrintPage from @/pages/teach/paper-print',
+    ).to.match(/TeachPaperPrintPage\s*=\s*lazyPage\(\(\)\s*=>\s*import\(['"]@\/pages\/teach\/paper-print['"]\),\s*'TeachPaperPrintPage'\)/);
   });
 
   it('includes teach_paper_print.html in STANDALONE_TEMPLATES with the existing shells', () => {

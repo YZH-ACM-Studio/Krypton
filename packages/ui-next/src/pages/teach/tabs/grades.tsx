@@ -91,10 +91,14 @@ function PinFirstColumn({ header = false, children }: { header?: boolean; childr
   useLayoutEffect(() => {
     const cell = ref.current?.closest('th, td');
     if (!(cell instanceof HTMLElement)) return;
-    cell.classList.add('sticky', 'left-0', header ? 'bg-surface-sunken' : 'bg-surface', header ? 'z-30' : 'z-10');
-    if (!header) cell.classList.add('group-hover:bg-surface-hover');
+    cell.classList.add('sticky', 'left-0');
+    cell.classList.toggle('bg-surface-sunken', header);
+    cell.classList.toggle('bg-surface', !header);
+    cell.classList.toggle('z-30', header);
+    cell.classList.toggle('z-10', !header);
+    cell.classList.toggle('group-hover:bg-surface-hover', !header);
     cell.style.zIndex = header ? '30' : '10';
-  });
+  }, [header]);
   return <span ref={ref} className="sticky left-0">{children}</span>;
 }
 

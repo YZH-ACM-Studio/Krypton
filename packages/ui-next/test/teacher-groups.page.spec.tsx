@@ -399,13 +399,13 @@ describe('teacher user group entry points', () => {
     expect(link.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('maps the two teacher group templates onto the teacher pages', () => {
+  it('maps the two teacher group templates onto the teacher pages', async () => {
     const view = render(
       <BootstrapProvider bootstrap={pageBootstrap('teacher_user_groups.html', listPayload(null))}>
         <PageResolver />
       </BootstrapProvider>,
     );
-    expect(screen.getByRole('link', { name: '计网1班' })).toHaveAttribute('href', '/user-groups/group-1');
+    expect(await screen.findByRole('link', { name: '计网1班' })).toHaveAttribute('href', '/user-groups/group-1');
     expect(screen.queryByRole('button', { name: '删除用户组' })).not.toBeInTheDocument();
 
     view.rerender(
@@ -413,7 +413,7 @@ describe('teacher user group entry points', () => {
         <PageResolver />
       </BootstrapProvider>,
     );
-    expect(screen.getByRole('button', { name: '删除用户组' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '删除用户组' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '创建用户组' })).not.toBeInTheDocument();
   });
 });

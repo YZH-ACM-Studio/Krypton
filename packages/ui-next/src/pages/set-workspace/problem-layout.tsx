@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { MarkdownView, type ContentValue } from '@/components/markdown-renderer';
 import { ProgrammingStatementView, type ProgrammingStatementViewData } from '@/components/programming-statement';
 import { ResizableSplit } from '@/components/resizable-split';
@@ -60,7 +60,7 @@ function LimitsLine({ time, memory }: LimitPair) {
   return <p className="font-mono text-sm tabular text-fg">{parts.join(' · ')}</p>;
 }
 
-export function WorkspaceStatement({
+function WorkspaceStatementImpl({
   content,
   statement,
   preferred,
@@ -89,6 +89,8 @@ export function WorkspaceStatement({
     </>
   );
 }
+
+export const WorkspaceStatement = memo(WorkspaceStatementImpl);
 
 interface WorkspaceProblemLayoutProps {
   label: string;

@@ -15,7 +15,7 @@ import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { examServerClock, useExamNow } from '@/lib/exam-server-clock';
 import { AdvancedTab } from './tabs/advanced';
 import { ManagementTab } from './tabs/management';
 import { GradesTab } from './tabs/grades';
@@ -62,7 +62,8 @@ function draftNotice(beginAt: string | null, now: number): string {
   return '已保存为草稿，尚未发布。学生还不能进入。';
 }
 
-function DraftPublishAlert({ payload, now }: { payload: TeachWorkbenchPayload; now: number }) {
+function DraftPublishAlert({ payload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
+  const now = useExamNow(generatedAt);
   const container = payload.container;
   const [confirmAudience, setConfirmAudience] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -170,6 +171,29 @@ function tabFromLocation(type: TeachType): TeachTab {
   return parseTeachTab(new URLSearchParams(window.location.search).get('tab'), type);
 }
 
+function WorkbenchWindowLabel({
+  type,
+  beginAt,
+  endAt,
+  durationMinutes,
+  generatedAt,
+}: {
+  type: TeachType;
+  beginAt: string | null;
+  endAt: string | null;
+  durationMinutes: number | null;
+  generatedAt: string;
+}) {
+  const now = useExamNow(generatedAt);
+  const windowLabel = formatTeachWindow({
+    type,
+    beginAt,
+    endAt,
+    durationMinutes,
+  }, new Date(now));
+  return <span className="tabular">{windowLabel}</span>;
+}
+
 function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
   const [payload, setPayload] = useState(initialPayload);
   const legacy = useLegacySnapshot();
@@ -177,13 +201,13 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   const [navigationError, setNavigationError] = useState('');
   const onSettingsSaved = (result: SettingsResponse) => {
     legacyStale.current = true;
+    const now = examServerClock(generatedAt).now();
     setPayload((current) => ({ ...current, container: { ...current.container,
       ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
       durationMinutes: result.settings.personalLimit.hours === null ? null : result.settings.personalLimit.hours * 60,
       setSummary: summarizeSetSettings(result.settings), lockAt: result.lockAt,
     } }));
   };
-  const now = useExamNow(generatedAt);
   const { dirtyTabs } = useWorkbenchDirty();
   const container = payload.container;
   const [tab, setTab] = useState<TeachTab>(() => tabFromLocation(container.type));
@@ -227,12 +251,6 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     setTab(next);
   }
 
-  const windowLabel = formatTeachWindow({
-    type: container.type,
-    beginAt: container.beginAt,
-    endAt: container.endAt,
-    durationMinutes: container.durationMinutes,
-  }, new Date(now));
   const menuItems: MenuItem[] = [
     { label: '复制为新题目集', href: `/teach/new?copy=${container.type}:${container.id}` },
   ];
@@ -258,7 +276,13 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
           <>
             <Badge variant="outline">{teachSetTypeLabel(container.type, container.rule, container.setPurpose)}</Badge>
             <StatusMark status={container.status} />
-            <span className="tabular">{windowLabel}</span>
+            <WorkbenchWindowLabel
+              type={container.type}
+              beginAt={container.beginAt}
+              endAt={container.endAt}
+              durationMinutes={container.durationMinutes}
+              generatedAt={generatedAt}
+            />
             <span className="max-w-full min-w-0">{`· ${audienceSummary(container.audience)}`}</span>
           </>
         )}
@@ -301,7 +325,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
           />
         )}
       />
-      {container.setPublication === 'draft' ? <DraftPublishAlert payload={payload} now={now} /> : null}
+      {container.setPublication === 'draft' ? <DraftPublishAlert payload={payload} generatedAt={generatedAt} /> : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
       <WorkbenchTab tab={tab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} />
     </Page>

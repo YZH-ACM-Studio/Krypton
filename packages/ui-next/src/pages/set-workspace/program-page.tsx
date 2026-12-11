@@ -7,7 +7,7 @@ import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
 import { History, Send, X } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { KryptonIDE, getLangEntry, getStatus } from '@/components/krypton-ide';
 import type { IdePretestHandle } from '@/components/ide-pretest-panel';
 import {
@@ -875,7 +875,7 @@ function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: stri
   throw new TypeError('提交响应缺少记录编号');
 }
 
-export function ProgramProblemPage({
+function ProgramProblemPageImpl({
   ws,
   item,
   problems,
@@ -927,7 +927,7 @@ export function ProgramProblemPage({
     : options.length > 0);
   const canEdit = !item.excluded && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
     (memoryGrade || verifyUrl !== null || (ws.action.canSubmit && ws.locked === null && !kindLocked && ws.mode !== 'preview'));
-  const limits = resolvedLimits(config, problem?.raw.programmingStatementView);
+  const limits = useMemo(() => resolvedLimits(config, problem?.raw.programmingStatementView), [config, problem?.raw.programmingStatementView]);
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const countedRid = useRef<string | null>(null);
@@ -974,6 +974,34 @@ export function ProgramProblemPage({
     ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, regionValues[id] || ''])))
     : code;
   const submitLang = structured ? structuredLanguage(item.kind, config, options) : lang;
+  const interactionRef = useRef({
+    canEdit,
+    formalText,
+    contestPostPractice,
+    practiceKey,
+    ephemeralCode,
+    ws,
+    pid: item.pid,
+    submitLang,
+    options,
+    answerCode,
+    memoryGrade,
+    draftKey,
+  });
+  interactionRef.current = {
+    canEdit,
+    formalText,
+    contestPostPractice,
+    practiceKey,
+    ephemeralCode,
+    ws,
+    pid: item.pid,
+    submitLang,
+    options,
+    answerCode,
+    memoryGrade,
+    draftKey,
+  };
 
   if (!practiceKey && item.kind === 'programming' && lang) {
     try {
@@ -1051,14 +1079,15 @@ export function ProgramProblemPage({
     };
   }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
 
-  function writeCode(next: string) {
+  const writeCode = useCallback((next: string) => {
+    const current = interactionRef.current;
     try {
-      localStorage.setItem(draftKey, next);
+      localStorage.setItem(current.draftKey, next);
     } catch (cause) {
-      console.error('Failed to store code draft', { tid: ws.tid, pid: item.pid, cause });
+      console.error('Failed to store code draft', { tid: current.ws.tid, pid: current.pid, cause });
       setError('代码草稿无法保存在本机。');
     }
-  }
+  }, []);
 
   function stillUnacked(pending: PendingCodeDraft): boolean {
     return unackedRef.current?.generation === pending.generation;
@@ -1162,22 +1191,23 @@ export function ProgramProblemPage({
   }
   flushRef.current = flushCodeDraft;
 
-  function updateCode(next: string) {
-    if (!canEdit || (!formalText && submittingRef.current) || next === codeRef.current) return;
+  const updateCode = useCallback((next: string) => {
+    const current = interactionRef.current;
+    if (!current.canEdit || (!current.formalText && submittingRef.current) || next === codeRef.current) return;
     codeRef.current = next;
     setCode(next);
-    if (practiceKey || ephemeralCode) return;
+    if (current.practiceKey || current.ephemeralCode) return;
     writeCode(next);
-    if (!formalText && !contestPostPractice) {
+    if (!current.formalText && !current.contestPostPractice) {
       try {
-        rememberEndCode(ws, item.pid, next, submitLang);
+        rememberEndCode(current.ws, current.pid, next, current.submitLang);
       } catch (cause) {
-        console.error('End save draft failed', { tid: ws.tid, pid: item.pid, cause });
+        console.error('End save draft failed', { tid: current.ws.tid, pid: current.pid, cause });
         setError('结束前代码草稿未保存到本机，请手动提交。');
       }
     }
-    schedulePaperDraft(next, submitLang);
-  }
+    schedulePaperDraft(next, current.submitLang);
+  }, [writeCode]);
 
   function updateRegion(id: string, value: string) {
     if (!regionIds.includes(id)) throw new Error(`structured region ${id} is not part of the current problem`);
@@ -1203,25 +1233,26 @@ export function ProgramProblemPage({
     }
   }
 
-  function chooseLang(next: string) {
-    if (!options.some((option) => option.value === next)) return;
+  const chooseLang = useCallback((next: string) => {
+    const current = interactionRef.current;
+    if (!current.options.some((option) => option.value === next)) return;
     setLang(next);
     try {
-      localStorage.setItem(langStorageKey(ws.tid, item.pid), next);
-      if (!formalText && !contestPostPractice) rememberEndCode(ws, item.pid, answerCode, next);
+      localStorage.setItem(langStorageKey(current.ws.tid, current.pid), next);
+      if (!current.formalText && !current.contestPostPractice) rememberEndCode(current.ws, current.pid, current.answerCode, next);
     } catch (cause) {
-      console.error('Failed to store language', { tid: ws.tid, pid: item.pid, cause });
+      console.error('Failed to store language', { tid: current.ws.tid, pid: current.pid, cause });
       setError('语言选择无法保存在本机。');
     }
-    if (!memoryGrade) schedulePaperDraft(answerCode, next);
-  }
+    if (!current.memoryGrade) schedulePaperDraft(current.answerCode, next);
+  }, []);
 
-  function toggleColumn() {
-    const key = columnStorageKey(ws.tid);
+  const toggleColumn = useCallback(() => {
+    const key = columnStorageKey(interactionRef.current.ws.tid);
     const nextCollapsed = localStorage.getItem(key) !== COLUMN_COLLAPSED;
     writeStorage(key, nextCollapsed ? COLUMN_COLLAPSED : null);
     setColumnCollapsed(nextCollapsed);
-  }
+  }, []);
 
   const textRequest = useRef<{ operationId: string; roundId: string; kind: 'program_fill'; items: Array<{ pid: number; body: Record<string, string>; baseVersion: number }> } | null>(null);
   const acceptedText = savedTextRef.current ?? drafts?.get(item.pid);
@@ -1455,6 +1486,23 @@ export function ProgramProblemPage({
     if (!mounted.current) return;
     setVerifyAttempts((current) => current.map((row) => (row.rid === target ? { ...row, ...patch } : row)));
   }, []);
+  const handleSubmitRef = useRef(handleSubmit);
+  handleSubmitRef.current = handleSubmit;
+  const handleIdeSubmit = useCallback(
+    (nextLang: string, source: string) => handleSubmitRef.current(source, nextLang),
+    [],
+  );
+  const handleToggleRecords = useCallback(() => setRecordsVisible((visible) => !visible), []);
+  const handleCloseRecords = useCallback(() => setRecordsVisible(false), []);
+  const handleOpenSample = useMemo(
+    () => (canPretest
+      ? (sampleId: number) => {
+          if (!pretestApiRef.current) throw new Error('自测面板尚未就绪');
+          pretestApiRef.current.openSampleTab(sampleId);
+        }
+      : undefined),
+    [canPretest],
+  );
   const historyPanel = hasHistory && recordsVisible ? (
     <SubmissionHistory
       url={historyRecordsUrl}
@@ -1464,7 +1512,7 @@ export function ProgramProblemPage({
       allHref={sectionHref(ws, 'records')}
       refreshKey={rid && result && !result.judging ? `${rid}:done` : rid}
       onCountChange={setRecordsCount}
-      onClose={() => setRecordsVisible(false)}
+      onClose={handleCloseRecords}
     />
   ) : null;
   const statusSummary = <>
@@ -1528,10 +1576,7 @@ export function ProgramProblemPage({
                   statement={face.statement}
                   preferred={preferredMarkdown}
                   limits={limits}
-                  onOpenSample={canPretest ? (sampleId) => {
-                    if (!pretestApiRef.current) throw new Error('自测面板尚未就绪');
-                    pretestApiRef.current.openSampleTab(sampleId);
-                  } : undefined} /> : null}
+                  onOpenSample={handleOpenSample} /> : null}
                 <WorkspaceAttachments files={problem?.attachments} />
               </div>
             )}
@@ -1597,12 +1642,12 @@ export function ProgramProblemPage({
                 pretestUrl={pretestUrl ?? undefined}
                 pretestRecordUrlTemplate={recordDetailTemplate}
                 pretestApiRef={pretestApiRef}
-                onSubmit={canEdit ? (nextLang, source) => handleSubmit(source, nextLang) : undefined}
+                onSubmit={canEdit ? handleIdeSubmit : undefined}
                 submitLabel={verifyUrl ? '提交验题' : (ws.practice || contestPostPractice) ? '提交补题' : '提交'}
                 showRecordsButton={hasHistory}
                 recordsVisible={recordsVisible}
                 recordsCount={recordsCount}
-                onToggleRecords={() => setRecordsVisible((visible) => !visible)}
+                onToggleRecords={handleToggleRecords}
                 statusExtra={<>{result?.status != null && !deferred && reveal ? <Verdict status={result.status} /> : null}{statusSummary}</>}
                 minHeight={0}
               />
@@ -1653,4 +1698,10 @@ export function ProgramProblemPage({
       />
     </>
   );
+}
+
+const ProgramProblemPageMemo = memo(ProgramProblemPageImpl);
+
+export function ProgramProblemPage(props: Parameters<typeof ProgramProblemPageImpl>[0]): ReactNode {
+  return <ProgramProblemPageMemo {...props} />;
 }

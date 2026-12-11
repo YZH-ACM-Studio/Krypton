@@ -421,24 +421,24 @@ describe('teach sidebar', () => {
 });
 
 describe('teach page registration', () => {
-  it('renders the list, new, workbench, and compose pages from their templates', () => {
+  it('renders the list, new, workbench, and compose pages from their templates', async () => {
     renderResolved('teach_main.html', listData(), '/teach');
-    expect(screen.getByRole('heading', { level: 1, name: '题目集' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: '题目集' }, { timeout: 5000 })).toBeInTheDocument();
 
     cleanup();
     renderResolved('teach_new.html', newData(), '/teach/new');
-    expect(screen.getByRole('heading', { level: 1, name: '新建题目集' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: '新建题目集' }, { timeout: 5000 })).toBeInTheDocument();
 
     cleanup();
     renderResolved('teach_workbench.html', workbenchData(), `/teach/exam/${EXAM_ID}?tab=grades`);
-    expect(screen.getByRole('tab', { name: '成绩' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('tab', { name: '成绩' }, { timeout: 5000 })).toHaveAttribute('aria-selected', 'true');
 
     cleanup();
     renderResolved('teach_compose.html', composeData(), `/teach/exam/${EXAM_ID}/compose`);
-    expect(screen.getByRole('button', { name: '返回工作台' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '返回工作台' }, { timeout: 5000 })).toBeInTheDocument();
   });
 
-  it('renders the legacy redirect for contest, homework, and problem set edit templates', () => {
+  it('renders the legacy redirect for contest, homework, and problem set edit templates', async () => {
     const pages = [
       { templateName: 'contest_edit.html', pageName: 'contest_edit', href: `/contest/${CONTEST_ID}/edit` },
       { templateName: 'homework_edit.html', pageName: 'homework_edit', href: `/homework/${HOMEWORK_ID}/edit` },
@@ -466,7 +466,7 @@ describe('teach page registration', () => {
           <PageResolver />
         </BootstrapProvider>,
       );
-      expect(screen.getByText(OPENING)).toBeInTheDocument();
+      expect(await screen.findByText(OPENING)).toBeInTheDocument();
       expect(document.querySelector('[data-slot="page"]')).toHaveAttribute('data-width', 'form');
     }
   });

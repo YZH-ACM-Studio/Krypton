@@ -153,7 +153,7 @@ describe('course list registration and sidebar', () => {
     }
   });
 
-  it('renders the teacher course list for teach_courses.html', () => {
+  it('renders the teacher course list for teach_courses.html', async () => {
     window.history.replaceState(null, '', '/teach/courses');
     render(
       <BootstrapProvider bootstrap={bootstrap('teach_courses.html', courseListData(), true)}>
@@ -161,7 +161,7 @@ describe('course list registration and sidebar', () => {
       </BootstrapProvider>,
     );
 
-    expect(screen.getByRole('heading', { level: 1, name: '课程' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: '课程' })).toBeInTheDocument();
     expect(screen.getByText(COURSE_LIST_DESCRIPTION)).toBeInTheDocument();
   });
 });

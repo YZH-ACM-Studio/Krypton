@@ -2,7 +2,7 @@ import { endSaveDue, saveEndCodeDrafts } from './end-save';
 import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
 import { isOnePerPageKind } from '@hydrooj/common';
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -393,7 +393,7 @@ function sectionBody(ws: SetWorkspace, section: SectionQuery['section']): ReactE
   }
 }
 
-function ProblemBody({
+function ProblemBodyImpl({
   ws,
   focus,
   problems,
@@ -437,16 +437,25 @@ function ProblemBody({
   );
 }
 
+const ProblemBody = memo(ProblemBodyImpl);
+
 export function SetWorkspacePage(): ReactElement {
   const bootstrap = useBootstrap();
   const now = useExamNow(bootstrap.generatedAt);
-  const data = pageRecord(bootstrap.page.data);
-  const ws = parseSetWorkspace(field(data, 'workspace'));
-  const problems = parseWorkspaceProblems(field(data, 'workspaceProblems'));
-  const langRange = parseLangRange(field(data, 'langRange'));
-  const searchParams = new URLSearchParams(window.location.search);
-  if (ws.practice && !searchParams.has('section')) searchParams.set('section', 'problems');
-  const query = readSection(ws.practice ? `?${searchParams.toString()}` : window.location.search);
+  const { ws, problems, langRange } = useMemo(() => {
+    const data = pageRecord(bootstrap.page.data);
+    return {
+      ws: parseSetWorkspace(field(data, 'workspace')),
+      problems: parseWorkspaceProblems(field(data, 'workspaceProblems')),
+      langRange: parseLangRange(field(data, 'langRange')),
+    };
+  }, [bootstrap.page.data]);
+  const locationSearch = window.location.search;
+  const query = useMemo(() => {
+    const searchParams = new URLSearchParams(locationSearch);
+    if (ws.practice && !searchParams.has('section')) searchParams.set('section', 'problems');
+    return readSection(ws.practice ? `?${searchParams.toString()}` : locationSearch);
+  }, [ws.practice, locationSearch]);
   const collapsed = useColumnCollapsed(ws.tid);
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drafts, setDrafts] = useState<Map<number, WsDraft>>(() => new Map());
@@ -533,9 +542,9 @@ export function SetWorkspacePage(): ReactElement {
     };
   }, [draftUrl]);
 
-  const onDraftsChange = (next: DraftMap) => {
+  const onDraftsChange = useCallback((next: DraftMap) => {
     setDrafts(new Map(next));
-  };
+  }, []);
 
   const confirmStart = () => {
     if (startLock.current) return;
@@ -589,14 +598,14 @@ export function SetWorkspacePage(): ReactElement {
     })();
   };
 
-  const navigateProblem = (href: string) => {
+  const navigateProblem = useCallback((href: string) => {
     if (!objectiveAnswers.current?.hasUnsaved()) {
       window.location.assign(href);
       return;
     }
     setSwitchError(null);
     setSwitchHref(href);
-  };
+  }, []);
 
   const confirmSwitch = (save: boolean) => {
     if (switchLock.current || !switchHref) return;
@@ -643,8 +652,8 @@ export function SetWorkspacePage(): ReactElement {
     })();
   };
 
-  const other = sectionBody(ws, query.section);
-  const focus = other === null && ws.locked === null ? resolveFocus(ws, query) : null;
+  const other = useMemo(() => sectionBody(ws, query.section), [ws, query.section]);
+  const focus = useMemo(() => (other === null && ws.locked === null ? resolveFocus(ws, query) : null), [other, ws, query]);
   const practicePid = focus?.mode === 'program' && !focus.item.excluded ? focus.item.pid : undefined;
   const columnProps = focus
     ? {

@@ -142,8 +142,8 @@ describe('collect page wiring contracts', () => {
   });
 
   it('registers collect PAGE_MAP keys without exam-mode templates', () => {
-    expect(resolver).to.include("from '@/pages/collect'");
-    expect(resolver).to.include("from '@/pages/admin-collect'");
+    expect(resolver).to.include("import('@/pages/collect')");
+    expect(resolver).to.include("import('@/pages/admin-collect')");
     expect(resolver).to.include("'collect_main.html': CollectListPage");
     expect(resolver).to.include("'collect_detail.html': CollectDetailPage");
     expect(resolver).to.include("'admin_collect.html': AdminCollectListPage");

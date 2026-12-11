@@ -612,6 +612,27 @@ export interface KryptonIDEProps {
   onValueChange?: (value: string) => void;
 }
 
+function IdeCursorStatus({
+  initialPos,
+  listenerRef,
+}: {
+  initialPos: { line: number; col: number };
+  listenerRef: React.RefObject<((pos: { line: number; col: number }) => void) | null>;
+}) {
+  const [cursorPos, setCursorPos] = useState(initialPos);
+  useEffect(() => {
+    listenerRef.current = setCursorPos;
+    return () => {
+      if (listenerRef.current === setCursorPos) listenerRef.current = null;
+    };
+  }, [listenerRef]);
+  return (
+    <span className="shrink-0 tabular">
+      Ln {cursorPos.line}, Col {cursorPos.col}
+    </span>
+  );
+}
+
 export function KryptonIDE({
   langs,
   defaultLang,
@@ -685,7 +706,11 @@ export function KryptonIDE({
   const [submitError, setSubmitError] = useState('');
   const [pasteError, setPasteError] = useState('');
   const [config, setConfig] = useState<IdeConfig>(loadConfig);
-  const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
+  const cursorPosRef = useRef({ line: 1, col: 1 });
+  const cursorListenerRef = useRef<((pos: { line: number; col: number }) => void) | null>(null);
+  const onValueChangeRef = useRef(onValueChange);
+  onValueChangeRef.current = onValueChange;
+  const hasValueChange = !isReadOnly && Boolean(onValueChange);
   const [submitCooldown, setSubmitCooldown] = useState(0);
   const [records, setRecords] = useState<RecordEntry[]>([]);
   const [showRecords, setShowRecords] = useState(false);
@@ -865,16 +890,18 @@ export function KryptonIDE({
         if (update.selectionSet || update.docChanged) {
           const pos = update.state.selection.main.head;
           const line = update.state.doc.lineAt(pos);
-          setCursorPos({ line: line.number, col: pos - line.from + 1 });
+          const nextPos = { line: line.number, col: pos - line.from + 1 };
+          cursorPosRef.current = nextPos;
+          cursorListenerRef.current?.(nextPos);
         }
       }),
       /* Read-only flag for `mode='readonly'` */
       ...(isReadOnly ? READ_ONLY_CODE_EXTENSIONS : []),
       /* Controlled value: emit onValueChange on each keystroke */
-      ...(!isReadOnly && onValueChange
+      ...(hasValueChange
         ? [
             EditorView.updateListener.of((update) => {
-              if (update.docChanged) onValueChange(update.state.doc.toString());
+              if (update.docChanged) onValueChangeRef.current?.(update.state.doc.toString());
             }),
           ]
         : []),
@@ -886,7 +913,7 @@ export function KryptonIDE({
     codeCacheKey,
     draftStorage,
     isReadOnly,
-    onValueChange,
+    hasValueChange,
     prohibitExternalCodeInjection,
     rejectExternalCodeInjection,
     isolateDraftByLanguage,
@@ -1440,9 +1467,7 @@ export function KryptonIDE({
 
       {/* ── Status bar ── */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 border-t border-line bg-surface-sunken px-3 py-0.5 text-2xs text-fg-subtle">
-        <span className="shrink-0 tabular">
-          Ln {cursorPos.line}, Col {cursorPos.col}
-        </span>
+        <IdeCursorStatus initialPos={cursorPosRef.current} listenerRef={cursorListenerRef} />
         {statusExtra}
         <div className="flex-1" />
         <span className="min-w-0 truncate">{langLabel}</span>

@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react';
 import { DateTime } from '@/components/ui/datetime';
 import { Panel } from '@/components/ui/panel';
+import { coalesceCollectPending } from '@/lib/collect-pending';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 
 interface PendingCollectDoc {
@@ -53,8 +54,7 @@ export function CollectHomeBlock() {
 
   useEffect(() => {
     let cancelled = false;
-    fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } })
-      .then((r) => r.json())
+    coalesceCollectPending(() => fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } }))
       .then((body: unknown) => {
         if (cancelled) return;
         const payload = parsePendingPayload(body);

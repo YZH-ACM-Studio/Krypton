@@ -17,10 +17,10 @@ describe('admin teachers registration', () => {
     const resolver = readFileSync(resolverPath, 'utf8');
     const pageMap = sliceBetween(resolver, 'const PAGE_MAP', 'export function PageResolver');
     const mapped = /'admin_teachers\.html':\s*([A-Za-z0-9_]+)/.exec(pageMap);
-    const importsPage = /import\s*\{[^}]*\bAdminTeachersPage\b[^}]*\}\s*from\s*'@\/pages\/admin-teachers'/.test(resolver);
+    const importsPage = /import\s*\{[^}]*\bAdminTeachersPage\b[^}]*\}\s*from\s*'@\/pages\/admin-teachers'|AdminTeachersPage\s*=\s*lazyPage\(\(\)\s*=>\s*import\('@\/pages\/admin-teachers'\),\s*'AdminTeachersPage'\)/.test(resolver);
 
     expect(pageMap.length, 'PAGE_MAP block').to.be.greaterThan(0);
     expect(mapped?.[1], 'admin_teachers.html must map to AdminTeachersPage').to.equal('AdminTeachersPage');
-    expect(importsPage, 'resolver must import AdminTeachersPage from @/pages/admin-teachers').to.equal(true);
+    expect(importsPage, 'resolver must load AdminTeachersPage from @/pages/admin-teachers').to.equal(true);
   });
 });

@@ -12,7 +12,7 @@
  *   - vigil-bridge.verifyAccessTokenWithVigil (outbound)
  */
 import { randomBytes } from 'node:crypto';
-import { escapeRegExp } from 'lodash';
+import { escape, escapeRegExp } from 'lodash';
 import { ObjectId } from 'mongodb';
 import {
     LocalizedErrorText,
@@ -26,6 +26,7 @@ import {
     requireServiceToken,
     type Tdoc,
     Types,
+    UserFacingError,
     UserModel,
     ValidationError,
 } from 'hydrooj';
@@ -36,9 +37,12 @@ import { buildVigilContestRoleResolution, type VigilContestRoleResolution } from
 import system from '../model/system';
 import db from '../service/db';
 import {
+    classifyVigilBridgeFailure,
     executeRecordingDelete,
     parseVigilExamNetworkProjection,
     previewRecordingDelete,
+    type VerifiedVigilSession,
+    verifyAccessTokenWithVigil,
     vigilProtocolLocalizedMessage,
 } from '../service/vigil-bridge';
 import { studentDirectory } from '../service/student-directory';
@@ -69,68 +73,35 @@ function vigilMediaFields(tdoc: any) {
     };
 }
 
-function clientSessionKeyFromHydroSession(session: any): string {
-    return session?.sessionId || session?._id || session?.sid || '';
-}
-
-async function persistVigilClientSession(handler: Handler, result: any, vigilSessionId: string, role: VigilContestRoleResolution) {
-    const sidValue = clientSessionKeyFromHydroSession((handler as any).session);
-    if (!sidValue || !result?.ojContestId) return;
+async function persistVigilClientSession(sid: string, result: VerifiedVigilSession, vigilSessionId: string, role: VigilContestRoleResolution) {
     const clientSessionsColl = (db as any).collection('vigil.client_sessions');
     const now = new Date();
-    const contestId = new ObjectId(result.ojContestId);
+    const binding = {
+        sid,
+        machineId: result.machineId,
+        clientProtocolVersion: result.clientProtocolVersion,
+        clientVersion: result.clientVersion,
+        updatedAt: now,
+        expiresAt: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+    };
+    const identity = {
+        vigilSessionId,
+        domainId: result.ojDomainId,
+        contestId: new ObjectId(result.ojContestId),
+        uid: result.ojUserId,
+        active: true,
+        participationMode: role.participationMode,
+    };
     if (role.participationMode === 'team') {
-        const attached = await clientSessionsColl.updateOne(
-            {
-                vigilSessionId,
-                domainId: result.ojDomainId || 'system',
-                contestId,
-                uid: result.ojUserId,
-                active: true,
-                participationMode: 'team',
-            },
-            {
-                $set: {
-                    sid: sidValue,
-                    machineId: result.machineId || '',
-                    clientProtocolVersion: result.clientProtocolVersion || 0,
-                    clientVersion: result.clientVersion || '',
-                    updatedAt: now,
-                    expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
-                },
-            },
-        );
-        if (attached.matchedCount !== 1) {
-            throw new Error(`Vigil team session was not activated before token exchange: ${vigilSessionId}`);
-        }
+        const attached = await clientSessionsColl.updateOne(identity, { $set: binding });
+        if (attached.matchedCount !== 1) throw new Error(`Vigil team session was not activated before token exchange: ${vigilSessionId}`);
         return;
     }
-    await clientSessionsColl.deleteMany({ sid: sidValue, vigilSessionId: { $ne: vigilSessionId } });
     await clientSessionsColl.updateOne(
         { vigilSessionId },
         {
-            $set: {
-                sid: sidValue,
-                vigilSessionId,
-                domainId: result.ojDomainId || 'system',
-                contestId,
-                uid: result.ojUserId,
-                machineId: result.machineId || '',
-                isTemporary: !!result.isTemporary,
-                scopeOverride: !!result.scopeOverride,
-                active: true,
-                participationMode: 'individual',
-                clientProtocolVersion: result.clientProtocolVersion || 0,
-                clientVersion: result.clientVersion || '',
-                updatedAt: now,
-                // Expire 12h from now — generous upper bound for multi-day
-                // events; Vigil close hooks and the TTL sweep handle earlier
-                // teardown.
-                expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
-            },
-            $setOnInsert: {
-                createdAt: now,
-            },
+            $set: { ...identity, ...binding, isTemporary: result.isTemporary, scopeOverride: result.scopeOverride },
+            $setOnInsert: { createdAt: now },
         },
         { upsert: true },
     );
@@ -138,9 +109,11 @@ async function persistVigilClientSession(handler: Handler, result: any, vigilSes
 
 export async function resolveVigilContestRole(domainId: string, contestId: string, uid: number): Promise<VigilContestRoleResolution> {
     if (!ObjectId.isValid(contestId) || !Number.isSafeInteger(uid) || uid <= 0) throw new ValidationError('contestId');
-    const tid = new ObjectId(contestId);
-    const tdoc = await contestModel.get(domainId, tid);
-    if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`);
+    const tdoc = await contestModel.get(domainId, new ObjectId(contestId));
+    return resolveRoleForContest(domainId, tdoc, uid);
+}
+
+async function resolveRoleForContest(domainId: string, tdoc: Tdoc, uid: number): Promise<VigilContestRoleResolution> {
     if (contestModel.getParticipationMode(tdoc) !== 'team') {
         return buildVigilContestRoleResolution(tdoc, null, uid);
     }
@@ -152,10 +125,11 @@ export async function resolveVigilContestRole(domainId: string, contestId: strin
     }
     try {
         await contestTeam.assertContestTeamEligibility(domainId, tdoc, uid);
-    } catch (error: any) {
-        return buildVigilContestRoleResolution(tdoc, null, uid, error?.message || 'ineligible');
+    } catch (error) {
+        if (!(error instanceof UserFacingError) || error.code >= 500) throw error;
+        return buildVigilContestRoleResolution(tdoc, null, uid, error.message || 'ineligible');
     }
-    const team = await contestTeam.getTeamByMember(domainId, tid, uid);
+    const team = await contestTeam.getTeamByMember(domainId, tdoc.docId, uid);
     return buildVigilContestRoleResolution(tdoc, team, uid);
 }
 
@@ -224,61 +198,10 @@ function roleAccessError(role: VigilContestRoleResolution, clientProtocolVersion
     return null;
 }
 
-async function resolveVerifiedTokenRole(result: any): Promise<VigilContestRoleResolution> {
-    if (!result?.ojContestId || !result?.ojUserId) throw new ValidationError('ojContestId');
-    return await resolveVigilContestRole(result.ojDomainId || 'system', result.ojContestId, result.ojUserId);
-}
-
 async function deleteLocalClientSession(vigilSessionId: string) {
     if (!vigilSessionId) return 0;
     const res = await (db as any).collection('vigil.client_sessions').deleteOne({ vigilSessionId });
     return res.deletedCount || 0;
-}
-
-async function verifyVigilParticipantScope(
-    domainId: string,
-    contestId: string | undefined,
-    uid: number,
-    scopeOverride = false,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (!contestId) return { ok: true };
-    if (!ObjectId.isValid(contestId)) {
-        return { ok: false, message: 'Vigil 返回的比赛 ID 无效，请联系考务重新发起登录。' };
-    }
-    let tdoc: any = null;
-    try {
-        tdoc = await contestModel.get(domainId, new ObjectId(contestId));
-    } catch {
-        return { ok: false, message: '该比赛不存在或已被删除，请联系考务确认考试设置。' };
-    }
-    const vg = (global as any).Hydro?.model?.vigilguard;
-    if (vg?.hitsParticipantScope) {
-        const scopeOk = await vg.hitsParticipantScope(domainId, tdoc, uid);
-        if (!scopeOk && !scopeOverride) {
-            return { ok: false, message: '你不在当前比赛允许的学校或用户组范围内。' };
-        }
-    }
-    return { ok: true };
-}
-
-async function checkVigilStudentFinished(
-    domainId: string,
-    contestId: string | undefined,
-    uid: number,
-): Promise<{ finished: false } | { finished: true; message: string }> {
-    if (!contestId || !ObjectId.isValid(contestId) || !uid) return { finished: false };
-    const tid = new ObjectId(contestId);
-    const [tdoc, tsdoc] = await Promise.all([
-        contestModel.get(domainId, tid).catch(() => null),
-        contestModel.getStatus(domainId, tid, uid).catch(() => null),
-    ]);
-    if (!tdoc || !contestModel.isClientRequired(tdoc) || !contestModel.isClientFinished(tsdoc)) {
-        return { finished: false };
-    }
-    return {
-        finished: true,
-        message: '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。',
-    };
 }
 
 async function verifyStudentFinishIdentity(
@@ -647,125 +570,97 @@ class VigilResetStudentFinishHandler extends VigilApiHandler {
 
 // ─── POST /api/vigil/exchange-access-token ────────────────────────────────
 
-/**
- * Webview-side endpoint: page opens with `?session=...&token=...`, then JS
- * POSTs here to convert the opaque token into a real OJ session cookie.
- *
- * Validation: we forward to Vigil server which is the issuer of the token.
- * If Vigil confirms validity, we set a cookie session for the OJ user the
- * token was issued for.
- */
+function entryFailure(status: number, error: string | { error: string; status?: number }, title: string, message: string) {
+    const body = typeof error === 'string' ? { error, message } : error;
+    return { ok: false as const, status, title, message, body };
+}
+
+async function enterVigilSession(handler: Handler, sessionId: string, accessToken: string) {
+    let stage = 'verify';
+    let verified: VerifiedVigilSession | undefined;
+    try {
+        const result = await verifyAccessTokenWithVigil(sessionId, accessToken);
+        if (!result.valid) {
+            return entryFailure(401, { error: 'invalid token' }, '会话已过期或无效', '此考试启动链接已失效。请联系考务重新发起登录。');
+        }
+        verified = result;
+        const { ojDomainId: domainId, ojContestId: contestId, ojUserId: uid } = result;
+        stage = 'role';
+        const tid = new ObjectId(contestId);
+        const tdoc = await contestModel.get(domainId, tid);
+        const role = await resolveRoleForContest(domainId, tdoc, uid);
+        const denied = roleAccessError(role, result.clientProtocolVersion);
+        if (denied) {
+            const title = denied.status === 426 ? '客户端版本过低' : '无权进入团队比赛';
+            return entryFailure(denied.status, denied, title, denied.error);
+        }
+
+        stage = 'scope';
+        const guard = (global as any).Hydro?.model?.vigilguard;
+        if (!guard?.hitsParticipantScope && contestModel.hasParticipantScope(tdoc)) {
+            throw new Error('Vigil participant scope service is unavailable');
+        }
+        if (guard?.hitsParticipantScope && !(await guard.hitsParticipantScope(domainId, tdoc, uid)) && !result.scopeOverride) {
+            const message = '你不在当前比赛允许的学校或用户组范围内。';
+            await OplogModel.log(handler, 'vigilguard.scope_miss', { sessionId, ojContestId: contestId, uid, message });
+            return entryFailure(403, 'scope_miss', '无权进入比赛', message);
+        }
+
+        stage = 'status';
+        if (contestModel.isClientRequired(tdoc) && contestModel.isClientFinished(await contestModel.getStatus(domainId, tid, uid))) {
+            return entryFailure(403, 'student_finished', '已主动结束', '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。');
+        }
+        stage = 'attend';
+        await ensureVigilContestParticipation(handler, domainId, contestId, uid);
+
+        stage = 'bind';
+        const sid = randomBytes(16).toString('hex');
+        await persistVigilClientSession(sid, result, sessionId, role);
+        handler.session.sessionId = sid;
+        handler.session.examSessionId = sessionId;
+        handler.session.examContestId = contestId;
+        handler.session.uid = uid;
+        return { ok: true as const, redirect: `/exam-mode/${contestId}`, role };
+    } catch (error) {
+        if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {
+            return entryFailure(403, 'role_resolution_failed', '无法确认比赛角色', '请联系考务确认比赛设置和参赛资格。');
+        }
+        const event = stage === 'attend' ? 'vigilguard.attend_fail' : stage === 'bind' ? 'vigilguard.write_fail' : 'vigilguard.entry_fail';
+        await OplogModel.log(handler, event, {
+            sessionId,
+            stage,
+            ojContestId: verified?.ojContestId,
+            uid: verified?.ojUserId,
+            ...(stage === 'verify' ? classifyVigilBridgeFailure(error) : { error: error instanceof Error ? error.message : String(error) }),
+        });
+        if (stage === 'attend') {
+            return entryFailure(500, 'contest_attend_failed', '无法参加比赛', '客户端认证已通过，但 OJ 自动参加比赛失败，请联系考务。');
+        }
+        if (stage === 'bind') {
+            return entryFailure(503, 'client_session_bind_failed', '无法绑定客户端会话', 'OJ 无法绑定当前 Vigil 会话，请重新登录。');
+        }
+        return entryFailure(503, 'client_entry_unavailable', '无法确认考试会话', '暂时无法核对考试会话或参赛状态，请联系考务重新发起登录。');
+    }
+}
+
 class VigilExchangeAccessTokenHandler extends Handler {
     noCheckPermView = true;
 
     @param('sessionId', Types.String)
     @param('accessToken', Types.String)
     async post(_args: any, sessionId: string, accessToken: string) {
-        const { verifyAccessTokenWithVigil } = require('../service/vigil-bridge');
-        const result = await verifyAccessTokenWithVigil(sessionId, accessToken);
-        if (!result.valid || !result.ojUserId) {
-            this.response.status = 401;
-            this.response.body = { error: 'invalid token' };
+        const result = await enterVigilSession(this, sessionId, accessToken);
+        if (result.ok === false) {
+            this.response.status = result.status;
+            this.response.body = result.body;
             return;
         }
-        let role: VigilContestRoleResolution;
-        try {
-            role = await resolveVerifiedTokenRole(result);
-        } catch (error: any) {
-            this.response.status = 403;
-            this.response.body = { error: 'role_resolution_failed', message: error?.message || String(error) };
-            return;
-        }
-        const roleDenied = roleAccessError(role, result.clientProtocolVersion || 0);
-        if (roleDenied) {
-            this.response.status = roleDenied.status;
-            this.response.body = roleDenied;
-            return;
-        }
-        const scopeCheck = await verifyVigilParticipantScope(
-            result.ojDomainId || 'system',
-            result.ojContestId,
-            result.ojUserId,
-            !!result.scopeOverride,
-        );
-        if (!scopeCheck.ok) {
-            const message = (scopeCheck as { ok: false; message: string }).message;
-            this.response.status = 403;
-            this.response.body = { error: 'scope_miss', message };
-            await OplogModel.log(this as any, 'vigilguard.scope_miss', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                uid: result.ojUserId,
-                message,
-            });
-            return;
-        }
-        const finishedCheck = await checkVigilStudentFinished(result.ojDomainId || 'system', result.ojContestId, result.ojUserId);
-        if (finishedCheck.finished) {
-            this.response.status = 403;
-            this.response.body = { error: 'student_finished', message: finishedCheck.message };
-            return;
-        }
-        try {
-            await ensureVigilContestParticipation(this, result.ojDomainId || 'system', result.ojContestId, result.ojUserId);
-        } catch (e: any) {
-            this.response.status = 500;
-            this.response.body = {
-                error: 'contest_attend_failed',
-                message: '客户端认证已通过，但 OJ 自动参加比赛失败，请联系考务。',
-            };
-            await OplogModel.log(this as any, 'vigilguard.attend_fail', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                uid: result.ojUserId,
-                error: e?.message || String(e),
-            });
-            return;
-        }
-        // Bind the Hydro session only after the OJ-side Vigil session row is
-        // verified. A failed write must not leave an authenticated cookie.
-        this.session.sessionId = randomBytes(16).toString('hex');
-        this.session.examSessionId = sessionId;
-        this.session.examContestId = result.ojContestId;
-        try {
-            await persistVigilClientSession(this, result, sessionId, role);
-        } catch (e: any) {
-            await OplogModel.log(this as any, 'vigilguard.write_fail', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                error: e?.message || String(e),
-            });
-            this.response.status = 503;
-            this.response.body = { error: 'client_session_bind_failed', message: 'OJ 无法绑定当前 Vigil 会话，请重新登录。' };
-            return;
-        }
-        this.session.uid = result.ojUserId;
-        this.response.body = {
-            ok: true,
-            redirect: result.ojContestId ? `/exam-mode/${result.ojContestId}` : '/exam-mode',
-            role,
-        };
+        this.response.body = result;
     }
 }
 
 // ─── GET /vigil-launch ────────────────────────────────────────────────────
 
-/**
- * Public landing page for the Qt Client's webview after Vigil approval.
- * The client navigates to `/vigil-launch?session=...&token=...` with
- * the credentials the Vigil server issued at approval time. We verify the
- * token with Vigil, mint an OJ session cookie, then 302 to the real
- * `/exam-mode/{tid}` page.
- *
- * This route is intentionally public (no `PRIV_USER_PROFILE` gate) — the
- * whole point is to bootstrap an authenticated session for a Qt Client
- * that has no prior OJ cookie. The opaque vigil-issued token is the auth.
- *
- * On any failure (token expired, sessionId unknown, Vigil unreachable) we
- * render a minimal HTML error page rather than Hydro's full-chrome error
- * template — exam clients are running under stress and a clean
- * standalone page is friendlier than a busy nav-bar layout.
- */
 class VigilExamModeLaunchHandler extends Handler {
     noCheckPermView = true;
 
@@ -777,7 +672,7 @@ class VigilExamModeLaunchHandler extends Handler {
             this.response.body = `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} — Krypton</title>
+<title>${escape(title)} — Krypton</title>
 <style>
   * { box-sizing: border-box; }
   html, body { height: 100%; overflow: hidden; }
@@ -788,7 +683,7 @@ class VigilExamModeLaunchHandler extends Handler {
   h1 { font-size:1.5rem; margin:0 0 1rem; color:#f87171; }
   p { line-height:1.6; color:#cbd5e1; }
 </style></head>
-<body><main><h1>${title}</h1><p>${message}</p></main></body></html>`;
+<body><main><h1>${escape(title)}</h1><p>${escape(message)}</p></main></body></html>`;
             this.response.type = 'text/html';
         };
 
@@ -796,91 +691,12 @@ class VigilExamModeLaunchHandler extends Handler {
             renderError('链接无效', '该启动链接缺少 session 或 token 参数。请联系考务。');
             return;
         }
-        let result: any;
-        try {
-            const { verifyAccessTokenWithVigil } = require('../service/vigil-bridge');
-            result = await verifyAccessTokenWithVigil(sessionId, accessToken);
-        } catch (e: any) {
-            renderError('无法验证会话', `Vigil 服务无法连接：${e?.message || e}。请联系考务。`);
+        const result = await enterVigilSession(this, sessionId, accessToken);
+        if (result.ok === false) {
+            renderError(result.title, result.message, result.status);
             return;
         }
-        if (!result?.valid || !result.ojUserId) {
-            renderError('会话已过期或无效', '此考试启动链接已失效。请联系考务重新发起登录。');
-            return;
-        }
-        let role: VigilContestRoleResolution;
-        try {
-            role = await resolveVerifiedTokenRole(result);
-        } catch (error: any) {
-            renderError('无法确认比赛角色', error?.message || String(error), 403);
-            return;
-        }
-        const roleDenied = roleAccessError(role, result.clientProtocolVersion || 0);
-        if (roleDenied) {
-            renderError(roleDenied.status === 426 ? '客户端版本过低' : '无权进入团队比赛', roleDenied.error, roleDenied.status);
-            return;
-        }
-        const scopeCheck = await verifyVigilParticipantScope(
-            result.ojDomainId || 'system',
-            result.ojContestId,
-            result.ojUserId,
-            !!result.scopeOverride,
-        );
-        if (!scopeCheck.ok) {
-            const message = (scopeCheck as { ok: false; message: string }).message;
-            await OplogModel.log(this as any, 'vigilguard.scope_miss', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                uid: result.ojUserId,
-                message,
-            });
-            renderError('无权进入比赛', message, 403);
-            return;
-        }
-        const finishedCheck = await checkVigilStudentFinished(result.ojDomainId || 'system', result.ojContestId, result.ojUserId);
-        if (finishedCheck.finished) {
-            renderError('已主动结束', finishedCheck.message, 403);
-            return;
-        }
-
-        try {
-            await ensureVigilContestParticipation(this, result.ojDomainId || 'system', result.ojContestId, result.ojUserId);
-        } catch (e: any) {
-            await OplogModel.log(this as any, 'vigilguard.attend_fail', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                uid: result.ojUserId,
-                error: e?.message || String(e),
-            });
-            renderError('无法参加比赛', '客户端认证已通过，但 OJ 自动参加比赛失败。请联系考务。', 500);
-            return;
-        }
-
-        // Bootstrap an OJ session only after its Vigil binding succeeds.
-        this.session.sessionId = randomBytes(16).toString('hex');
-        this.session.examSessionId = sessionId;
-        this.session.examContestId = result.ojContestId;
-
-        // Persist the Vigil↔OJ binding to `vigil.client_sessions`. This is
-        // what the request-layer lockout middleware and the contest-detail
-        // access gate read to decide "does this sid have a client session
-        // for this contest?". Single-contest binding per DESIGN §8.1.
-        //
-        try {
-            await persistVigilClientSession(this, result, sessionId, role);
-        } catch (e: any) {
-            await OplogModel.log(this as any, 'vigilguard.write_fail', {
-                sessionId,
-                ojContestId: result.ojContestId,
-                error: e?.message || String(e),
-            });
-            renderError('无法绑定客户端会话', 'OJ 无法绑定当前 Vigil 会话，请重新登录。', 503);
-            return;
-        }
-        this.session.uid = result.ojUserId;
-
-        // 302 to the real exam-mode page. Falling back to /exam-mode (the
-        this.response.redirect = `/exam-mode/${result.ojContestId}`;
+        this.response.redirect = result.redirect;
     }
 }
 

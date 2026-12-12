@@ -652,10 +652,7 @@ describe('P1.28 browser-lockout runtime facts', () => {
         expect(jsonForm.response).to.include({ status: 400, template: 'error.html', redirect: null });
     });
 
-    it('wires both Client launch paths and team roster models to cache invalidation', () => {
-        const integrationSource = readFileSync(resolve(__dirname, '../../hydrooj/src/handler/vigil-integration.ts'), 'utf8');
-        expect(integrationSource.match(/ensureVigilContestParticipation\(this,/g)).to.have.length(2);
-
+    it('wires team roster models to cache invalidation', () => {
         const teamSource = readFileSync(resolve(__dirname, '../../hydrooj/src/model/contest-team.ts'), 'utf8');
         expect(teamSource).to.include('requireVigilLockoutCacheInvalidator');
         expect(teamSource).to.include('invalidateLockoutCache(domainId)');

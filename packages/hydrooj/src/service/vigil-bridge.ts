@@ -901,44 +901,42 @@ export async function executeRecordingDelete(
     return await response.json();
 }
 
-export interface VigilAccessVerification {
-    valid: boolean;
-    ojUserId?: number;
-    /** Owning OJ domain (Vigil knows which OJ instance issued the token). */
-    ojDomainId?: string;
-    /** Contest id this Vigil session is bound to (single-contest binding). */
-    ojContestId?: string;
-    /** Machine fingerprint Vigil recorded at session-open time. */
-    machineId?: string;
-    /** Versioned Client↔Server team-policy protocol snapshot. */
-    clientProtocolVersion?: number;
-    clientVersion?: string;
-    /**
-     * True when this session is for a Vigil-created temporary user
-     * (proctor approval path, see DESIGN §9). The OJ-side checks combine
-     * this with `scopeOverride` to allow temp accounts past scope gates.
-     */
-    isTemporary?: boolean;
-    /**
-     * True iff the human approver explicitly granted scope override
-     * (e.g., student couldn't be matched against StudentRecord but the
-     * proctor approved them anyway). Defaults to `false`.
-     */
-    scopeOverride?: boolean;
+export interface VerifiedVigilSession {
+    valid: true;
+    ojUserId: number;
+    ojDomainId: string;
+    ojContestId: string;
+    machineId: string;
+    clientProtocolVersion: number;
+    clientVersion: string;
+    isTemporary: boolean;
+    scopeOverride: boolean;
 }
 
+export type VigilAccessVerification = { valid: false } | VerifiedVigilSession;
+
 export async function verifyAccessTokenWithVigil(sessionId: string, accessToken: string): Promise<VigilAccessVerification> {
-    try {
-        const res = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
-            method: 'POST',
-            body: { sessionId, accessToken },
-        });
-        const data: any = await res.json();
-        return data;
-    } catch (e: any) {
-        logger.error('failed to verify access token: %s', e.message);
-        return { valid: false };
-    }
+    // Verification consumes the token. Retrying after a lost response would report it as expired.
+    const res = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
+        method: 'POST',
+        body: { sessionId, accessToken },
+        retries: 1,
+    });
+    const malformed = 'Vigil token verification response was malformed.';
+    const {
+        valid, ojUserId, ojContestId, ojDomainId = 'system', machineId = '', clientProtocolVersion = 0,
+        clientVersion = '', isTemporary = false, scopeOverride = false,
+    } = bridgeRecord(await readVigilJson(res), malformed);
+    if (valid === false) return { valid: false };
+    if (
+        valid !== true || typeof ojUserId !== 'number' || !Number.isSafeInteger(ojUserId) || ojUserId <= 0
+        || typeof ojContestId !== 'string' || !/^[a-f0-9]{24}$/i.test(ojContestId)
+        || typeof ojDomainId !== 'string' || !ojDomainId
+        || typeof clientProtocolVersion !== 'number' || !Number.isSafeInteger(clientProtocolVersion) || clientProtocolVersion < 0
+        || typeof machineId !== 'string' || typeof clientVersion !== 'string'
+        || typeof isTemporary !== 'boolean' || typeof scopeOverride !== 'boolean'
+    ) throw new VigilProtocolError(malformed);
+    return { valid, ojUserId, ojDomainId, ojContestId, machineId, clientProtocolVersion, clientVersion, isTemporary, scopeOverride };
 }
 
 /** Generate a one-shot opaque token for the temporary-user flow. */

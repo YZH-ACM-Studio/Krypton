@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { notifyCommandResult, useProctorCommands } from '../src/hooks/use-proctor-commands.ts';
 import { useVigilSocket, type SnapshotMsg, type VigilEventMessage } from '../src/hooks/use-vigil-socket.ts';
 import { invalidateVigilTokenCache } from '../src/lib/vigil-api.ts';
+import { toast } from '../src/components/ui/toast.tsx';
 
 const TOKEN_ENDPOINT = '/api/admin/vigil/dashboard-token';
 
@@ -76,8 +77,8 @@ describe('useVigilSocket', () => {
     }));
   });
 
-  async function renderConnectedSocket(onMessage?: (msg: VigilEventMessage) => void) {
-    const rendered = renderHook(() => useVigilSocket(onMessage ? { onMessage } : {}));
+  async function renderConnectedSocket(onMessage?: (msg: VigilEventMessage) => void, onReconnect?: () => void) {
+    const rendered = renderHook(() => useVigilSocket({ onMessage, onReconnect }));
     await act(async () => {
       await flushAsync();
     });
@@ -127,13 +128,38 @@ describe('useVigilSocket', () => {
     });
   });
 
+  it('resubscribes to the latest page after the server closes a slow connection', async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn();
+      const { result, ws } = await renderConnectedSocket(undefined, refresh);
+      act(() => ws.open());
+      expect(refresh).not.toHaveBeenCalled();
+      act(() => result.current.subscribeContest({ contestId: 'c1', page: 1, machineIds: ['m1'] }));
+      act(() => {
+        ws.close();
+        ws.onclose?.();
+        result.current.subscribeContest({ contestId: 'c2', page: 2, machineIds: [] });
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      const next = MockWebSocket.instances[1];
+      act(() => next.open());
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(next.sent.map((data) => JSON.parse(data))).toEqual([
+        { subscribe: { contestId: 'c2', page: 2, pageSize: 30, machineIds: [] } },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stores snapshots, forwards every parsed message, and ignores malformed frames', async () => {
     const seen: VigilEventMessage[] = [];
     const { result, ws } = await renderConnectedSocket((msg) => seen.push(msg));
     act(() => ws.open());
 
     const snapshot: SnapshotMsg = {
-      type: 'snapshot',
+      type: 'dashboard.snapshot',
       sent_at: 'now',
       clients: [],
       recent_events: [],
@@ -144,9 +170,12 @@ describe('useVigilSocket', () => {
     expect(result.current.lastSnapshot).to.deep.equal(snapshot);
 
     act(() => ws.onmessage?.({ data: JSON.stringify({ type: 'approval_resolved', approvalId: 'a1', status: 'approved', sessionId: null }) }));
-    expect(seen.map((m) => m.type)).to.deep.equal(['snapshot', 'approval_resolved']);
+    expect(seen.map((m) => m.type)).to.deep.equal(['dashboard.snapshot', 'approval_resolved']);
 
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     act(() => ws.onmessage?.({ data: 'not-json{' }));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('无法解析'));
+    log.mockRestore();
     expect(seen.length).to.equal(2);
   });
 
@@ -173,37 +202,97 @@ function stubCommandFetch(response: () => Response) {
 }
 
 describe('useProctorCommands', () => {
+  const receipt = { type: 'command_result', contestId: 'c1', commandId: 'cmd-1', machineId: 'm1', result: 'ok' } as const;
+  const response = { command_ids: ['cmd-1'], targets: ['m1'], pushed: ['m1'] };
+
   beforeEach(() => {
     invalidateVigilTokenCache();
     vi.useFakeTimers();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
   it('ignores command results for unknown command ids', () => {
-    expect(() => notifyCommandResult({ type: 'command_result', commandId: 'nope', machineId: 'm1', result: 'ok' })).to.not.throw();
+    expect(() => notifyCommandResult({ ...receipt, commandId: 'nope' })).to.not.throw();
   });
 
   it('resolves a single-target command once the matching ws result arrives', async () => {
-    stubCommandFetch(() => jsonResponse({ commandId: 'cmd-1', accepted: 1 }));
+    const fetchSpy = stubCommandFetch(() => jsonResponse(response));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
-    const pendingSend = result.current.sendCommand({ targetMachineId: 'm1', command: 'lock_screen' });
+    const success = vi.spyOn(toast, 'success');
+    const pendingSend = result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'lock_screen' });
     await flushAsync();
-
-    notifyCommandResult({ type: 'command_result', commandId: 'cmd-1', machineId: 'm1', result: 'ok' });
+    notifyCommandResult({ ...receipt, contestId: 'c2', result: 'error' });
+    notifyCommandResult({ ...receipt, machineId: 'm2', result: 'error' });
+    notifyCommandResult({ ...receipt, commandId: 'late', result: 'error' });
+    await flushAsync();
+    expect(success).not.toHaveBeenCalled();
+    notifyCommandResult(receipt);
     const outcome = await pendingSend;
-    expect(outcome.accepted).to.equal(1);
-    expect(outcome.result?.result).to.equal('ok');
+    expect(outcome).toEqual({ pushed: 1, result: receipt });
+    const call = fetchSpy.mock.calls.find(([url]) => String(url) === COMMANDS_URL)!;
+    expect(JSON.parse(String(call[1]?.body))).toEqual({
+      contestId: 'c1', targetMachineId: 'm1', expectedSessionId: 's1', command: 'lock_screen',
+    });
+    expect(success).toHaveBeenCalledWith('锁屏已完成', expect.anything());
+  });
+
+  it('keeps a matching client failure that arrives before the HTTP response', async () => {
+    const error = vi.spyOn(toast, 'error');
+    const failure = { ...receipt, result: 'error', errorMessage: '命令未执行' } as const;
+    stubCommandFetch(() => {
+      notifyCommandResult(failure);
+      notifyCommandResult({ ...receipt, commandId: 'other' });
+      return jsonResponse(response);
+    });
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
+    expect(outcome).toEqual({ pushed: 1, result: failure });
+    expect(error).toHaveBeenCalledWith('发送消息失败', expect.objectContaining({ description: '命令未执行' }));
+  });
+
+  it('matches concurrent sends to the same machine even when receipts arrive in reverse order', async () => {
+    let seq = 0;
+    stubCommandFetch(() => jsonResponse({ ...response, command_ids: [`cmd-${++seq}`] }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const first = result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
+    const second = result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'capture_screenshot' });
+    notifyCommandResult({ ...receipt, commandId: 'cmd-2', result: 'error' });
+    notifyCommandResult(receipt);
+    expect((await first).result?.result).toBe('ok');
+    expect((await second).result?.result).toBe('error');
+  });
+
+  it('reports an offline target immediately without waiting for a WS result', async () => {
+    const error = vi.spyOn(toast, 'error');
+    stubCommandFetch(() => jsonResponse({ ...response, pushed: [] }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
+    expect(outcome.pushed).toBe(0);
+    expect(outcome.result?.result).toBe('client_offline');
+    expect(error).toHaveBeenCalledWith('发送消息失败', expect.objectContaining({ description: '学生客户端离线' }));
+  });
+
+  it.each([
+    { commandId: 'cmd-1', accepted: 1 },
+    { ...response, command_ids: [] },
+    { ...response, pushed: ['m2'] },
+    { ...response, targets: ['m2'], pushed: ['m2'] },
+  ])('rejects an invalid dispatch response %j', async (body) => {
+    stubCommandFetch(() => jsonResponse(body));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    await expect(result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' })).rejects.toThrow('监考命令响应');
   });
 
   it('falls back to a timeout result when no ws reply arrives in 5s', async () => {
-    stubCommandFetch(() => jsonResponse({ commandId: 'cmd-2', accepted: 1 }));
+    stubCommandFetch(() => jsonResponse(response));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
-    const pendingSend = result.current.sendCommand({ targetMachineId: 'm1', command: 'capture_screenshot' });
+    const pendingSend = result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'capture_screenshot' });
     await flushAsync();
     await vi.advanceTimersByTimeAsync(5_000);
 
@@ -213,12 +302,16 @@ describe('useProctorCommands', () => {
     expect(outcome.result?.errorMessage).to.equal('客户端在 5 秒内未回执');
   });
 
-  it('resolves group sends immediately from the accepted/rejected breakdown', async () => {
-    const fn = stubCommandFetch(() => jsonResponse({ commandId: '', accepted: 2, rejected: [{ machineId: 'm3', reason: 'offline' }] }));
+  it('reports partial delivery using the pushed subset of the actual targets', async () => {
+    const info = vi.spyOn(toast, 'info');
+    const fn = stubCommandFetch(() => jsonResponse({
+      command_ids: ['cmd-1', 'cmd-2', 'cmd-3'], targets: ['m1', 'm2', 'm3'], pushed: ['m2'],
+    }));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
     const outcome = await result.current.sendCommand({ audienceFilter: 'all', command: 'show_message', payload: { body: 'hi' } });
-    expect(outcome).to.deep.equal({ accepted: 2, result: null, rejected: [{ machineId: 'm3', reason: 'offline' }] });
+    expect(outcome).toEqual({ pushed: 1, result: null });
+    expect(info).toHaveBeenCalledWith('发送消息部分推送', expect.objectContaining({ description: '已推送 1 人，未推送 2 人' }));
 
     const commandCall = fn.mock.calls.find(([url]) => String(url) === COMMANDS_URL)!;
     expect(JSON.parse(String(commandCall[1]?.body))).to.deep.equal({
@@ -229,16 +322,45 @@ describe('useProctorCommands', () => {
     });
   });
 
+  it.each([
+    { pushed: ['m1'], targets: ['m1'], level: 'success', title: '发送消息已推送' },
+    { pushed: [], targets: ['m1'], level: 'error', title: '发送消息未推送' },
+    { pushed: [], targets: [], level: 'error', title: '发送消息未推送' },
+  ] as const)('reports group dispatch outcomes without claiming client execution %j', async ({ pushed, targets, level, title }) => {
+    const notify = vi.spyOn(toast, level);
+    stubCommandFetch(() => jsonResponse({ command_ids: targets.map(() => 'cmd-1'), targets, pushed }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ audienceFilter: 'online', command: 'show_message' });
+    expect(outcome).toEqual({ pushed: pushed.length, result: null });
+    expect(notify).toHaveBeenCalledWith(title, expect.anything());
+  });
+
   it('rethrows http failures from the command endpoint', async () => {
     stubCommandFetch(() => jsonResponse({ detail: 'forbidden' }, 403));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
     let thrown: unknown;
     try {
-      await result.current.sendCommand({ targetMachineId: 'm1', command: 'flush_logs' });
+      await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'flush_logs' });
     } catch (e) {
       thrown = e;
     }
     expect((thrown as Error).message).to.contain('403 forbidden');
+  });
+
+  it('refuses an individual send when the selected card has no session identity', async () => {
+    const fetchSpy = stubCommandFetch(() => jsonResponse(response));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    await expect(result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: '', command: 'show_message' }))
+      .rejects.toThrow('缺少学生考试会话');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not retry against the current occupant on a session conflict', async () => {
+    const fetchSpy = stubCommandFetch(() => jsonResponse({ detail: '此终端的考试会话已变更，请刷新学生列表后重新选择。' }, 409));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    await expect(result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' }))
+      .rejects.toThrow('此终端的考试会话已变更');
+    expect(fetchSpy.mock.calls.filter(([url]) => url === COMMANDS_URL)).toHaveLength(1);
   });
 });

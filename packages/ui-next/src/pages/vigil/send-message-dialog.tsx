@@ -1,21 +1,3 @@
-/**
- * SendMessageDialog — single-target or group send for the proctor messaging
- * commands (CLIENT_PROCTOR_MONITORING_DESIGN §8.7).
- *
- * UX flow:
- *   - When opened from a student card → audience defaults to "single" and
- *     `student.name` is shown in the recipient row (cannot be changed).
- *   - When opened from the top "📢 群发" button → audience radio is enabled,
- *     defaulting to "all" with helper counts.
- *
- * Severity maps to client-side UI:
- *   - info     → toast (InfoBar, non-blocking)
- *   - warning  → modal dialog (ContentDialog, must dismiss to resume)
- *   - critical → full-screen lock overlay + modal (cannot ignore)
- *
- * A reason is optional but encouraged — it lands in vigil.command_audit so a
- * playback of "why did the proctor lock #15" survives the contest.
- */
 import { useEffect, useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
@@ -26,84 +8,58 @@ import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import type { VigilStudentCard } from '@/lib/vigil-api';
+import { proctorTarget, type VigilStudentCard, type VigilStudentListResponse } from '@/lib/vigil-api';
 import type { useProctorCommands as UseProctorCommandsT } from '@/hooks/use-proctor-commands';
 
 type Severity = 'info' | 'warning' | 'critical';
-type Audience = 'single' | 'all' | 'online' | 'anomaly';
+type Audience = keyof VigilStudentListResponse['audienceCounts'];
+const AUDIENCES: Record<Audience, string> = { all: '全员', online: '仅在线', anomaly: '仅异常' };
 
 interface SendMessageDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** When set, audience is fixed to "single" and the radios are hidden. */
   student?: VigilStudentCard | null;
-  /** For the group-send entry point — used to label "全员 N 人 / 在线 M 人 / 异常 K 人". */
-  counters?: {
-    total?: number;
-    online?: number;
-    anomaly?: number;
-  };
-  /** sendCommand from useProctorCommands(). Required so we don't redo the WS wiring. */
+  audienceCounts?: VigilStudentListResponse['audienceCounts'];
   sendCommand: ReturnType<typeof UseProctorCommandsT>['sendCommand'];
 }
 
-export function SendMessageDialog({ open, onOpenChange, student, counters, sendCommand }: SendMessageDialogProps) {
+export function SendMessageDialog({ open, onOpenChange, student, audienceCounts, sendCommand }: SendMessageDialogProps) {
   const [severity, setSeverity] = useState<Severity>('info');
-  const [audience, setAudience] = useState<Audience>(student ? 'single' : 'all');
+  const [audience, setAudience] = useState<Audience>('all');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmCritical, setConfirmCritical] = useState(false);
 
-  // Reset form whenever the dialog reopens — feels right and prevents stale
-  // "全员消息" toasts after closing/opening with a different student.
   useEffect(() => {
     if (!open) return;
     setSeverity('info');
-    setAudience(student ? 'single' : 'all');
+    setAudience('all');
     setTitle('');
     setBody('');
     setReason('');
     setBusy(false);
     setConfirmCritical(false);
-  }, [open, student]);
+  }, [open, student?.examSessionId]);
 
-  const audienceLabel = (a: Audience): string => {
-    if (a === 'single' && student) return `${student.name} ${student.studentId || ''}`.trim();
-    if (a === 'all') return `全员${counters?.total != null ? ` ${counters.total} 人` : ''}`;
-    if (a === 'online') return `仅在线${counters?.online != null ? ` ${counters.online} 人` : ''}`;
-    if (a === 'anomaly') return `仅异常${counters?.anomaly != null ? ` ${counters.anomaly} 人` : ''}`;
-    return a;
-  };
-
-  const isCriticalGroup = severity === 'critical' && audience !== 'single';
+  const audienceLabel = (key: Audience) => audienceCounts ? `${AUDIENCES[key]} ${audienceCounts[key]} 人` : AUDIENCES[key];
+  const isCriticalGroup = severity === 'critical' && !student;
+  const hasRecipients = student ? student.status !== 'ended' : audienceCounts != null && audienceCounts[audience] > 0;
+  const canSend = !busy && body.trim().length > 0 && hasRecipients && (!isCriticalGroup || confirmCritical);
 
   const submit = async () => {
-    if (!body.trim()) return;
-    // Critical group send requires explicit confirmation toggle — extra
-    // friction so the proctor doesn't accidentally lock 300 screens at once.
-    if (isCriticalGroup && !confirmCritical) return;
-
+    if (!canSend) return;
     setBusy(true);
     try {
-      const payload = { severity, title: title.trim(), body: body.trim() };
-      if (audience === 'single' && student) {
-        await sendCommand({
-          targetMachineId: student.machineId,
-          command: 'show_message',
-          payload,
-          reason: reason.trim() || undefined,
-        });
-      } else {
-        await sendCommand({
-          audienceFilter: audience as 'all' | 'online' | 'anomaly',
-          command: 'show_message',
-          payload,
-          reason: reason.trim() || undefined,
-        });
-      }
-      onOpenChange(false);
+      const target = student ? proctorTarget(student) : { audienceFilter: audience };
+      const { pushed, result } = await sendCommand({
+        ...target,
+        command: 'show_message',
+        payload: { severity, title: title.trim(), body: body.trim() },
+        reason: reason.trim() || undefined,
+      });
+      if (pushed && (!result || result.result === 'ok')) onOpenChange(false);
     } catch {
       // useProctorCommands already showed an error toast.
     } finally {
@@ -162,33 +118,26 @@ export function SendMessageDialog({ open, onOpenChange, student, counters, sendC
             {student ? (
               <div className="rounded-lg border border-line bg-surface-sunken p-3 text-sm">
                 <p className="text-2xs text-fg-subtle">收件人</p>
-                <p className="mt-1 min-w-0 break-words text-fg">{audienceLabel('single')}</p>
+                <p className="mt-1 min-w-0 break-words text-fg">{student.name} {student.studentId}</p>
               </div>
             ) : (
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-fg-subtle">收件人</p>
+                <p className="text-xs text-fg-subtle">群发面向本场未结束的学生，不受列表筛选和分页影响。发送时按最新名单统计。</p>
                 <RadioGroup orientation="horizontal">
-                  <RadioGroupItem
-                    name="audience"
-                    value="all"
-                    checked={audience === 'all'}
-                    onChange={() => setAudience('all')}
-                    label={audienceLabel('all')}
-                  />
-                  <RadioGroupItem
-                    name="audience"
-                    value="online"
-                    checked={audience === 'online'}
-                    onChange={() => setAudience('online')}
-                    label={audienceLabel('online')}
-                  />
-                  <RadioGroupItem
-                    name="audience"
-                    value="anomaly"
-                    checked={audience === 'anomaly'}
-                    onChange={() => setAudience('anomaly')}
-                    label={audienceLabel('anomaly')}
-                  />
+                  {(['all', 'online', 'anomaly'] as const).map((key) => (
+                    <RadioGroupItem
+                      key={key}
+                      name="audience"
+                      value={key}
+                      checked={audience === key}
+                      onChange={() => {
+                        setAudience(key);
+                        setConfirmCritical(false);
+                      }}
+                      label={audienceLabel(key)}
+                    />
+                  ))}
                 </RadioGroup>
               </div>
             )}
@@ -223,8 +172,8 @@ export function SendMessageDialog({ open, onOpenChange, student, counters, sendC
             <Button type="button" variant="secondary" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>
-            <Button type="submit" variant="primary" disabled={busy || !body.trim() || (isCriticalGroup && !confirmCritical)}>
-              {audience === 'single' ? '发送' : `发送给${audienceLabel(audience).replace('仅', '')}`}
+            <Button type="submit" variant="primary" disabled={!canSend}>
+              {student ? '发送' : `发送给${audienceLabel(audience).replace('仅', '')}`}
             </Button>
           </DialogFooter>
         </form>

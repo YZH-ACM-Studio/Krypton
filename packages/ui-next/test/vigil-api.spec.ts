@@ -228,13 +228,15 @@ describe('payload shaping', () => {
   });
 
   it('builds the student-list query from the provided params only', async () => {
-    const fn = stubVigilFetch(() => mockResponse({ json: { items: [], page: 1, pageSize: 30, total: 0, counters: {} } }));
-    await listContestStudents('c/1', { page: 2, pageSize: 30, status: 'anomaly,offline', q: '张三', sort: 'name' });
+    const audienceCounts = { all: 37, online: 31, anomaly: 2 };
+    const fn = stubVigilFetch(() => mockResponse({ json: { items: [], page: 2, pageSize: 45, total: 0, counters: {}, audienceCounts } }));
+    const list = await listContestStudents('c/1', { page: 2, pageSize: 45, status: 'anomaly,offline', q: '张三', sort: 'name' });
+    expect(list.audienceCounts).toEqual(audienceCounts);
     const url = new URL(String(fn.mock.calls[1][0]));
     expect(url.pathname).to.equal('/api/admin/vigil/proctor/contests/c%2F1/students');
     expect(Object.fromEntries(url.searchParams)).to.deep.equal({
       page: '2',
-      pageSize: '30',
+      page_size: '45',
       status: 'anomaly,offline',
       q: '张三',
       sort: 'name',
@@ -242,9 +244,16 @@ describe('payload shaping', () => {
   });
 
   it('omits the query string entirely when no list params are set', async () => {
-    const fn = stubVigilFetch(() => mockResponse({ json: { items: [], page: 1, pageSize: 30, total: 0, counters: {} } }));
+    const fn = stubVigilFetch(() => mockResponse({
+      json: { items: [], page: 1, pageSize: 30, total: 0, counters: {}, audienceCounts: { all: 0, online: 0, anomaly: 0 } },
+    }));
     await listContestStudents('c1');
     expect(String(fn.mock.calls[1][0])).to.equal(`${BASE_URL}/api/admin/vigil/proctor/contests/c1/students`);
+  });
+
+  it.each([undefined, { all: 5, online: 6, anomaly: 1 }])('does not use filtered counters as the whole audience %j', async (audienceCounts) => {
+    stubVigilFetch(() => mockResponse({ json: { counters: { total: 20, online: 16, anomaly: 2 }, audienceCounts } }));
+    await expect(listContestStudents('c1')).rejects.toThrow('本场群发人数无效');
   });
 
   it('serialises audit filters including the numeric actor', async () => {

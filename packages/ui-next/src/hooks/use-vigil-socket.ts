@@ -3,7 +3,7 @@
  * dispatches the typed message stream defined by the server.
  *
  * Message types (server → client):
- *   - { type: 'snapshot', clients, recent_events, recent_commands, recent_screenshots }
+ *   - { type: 'dashboard.snapshot', clients, recent_events, recent_commands, recent_screenshots }
  *   - { type: 'approval_request', approval: {...} }
  *   - { type: 'approval_resolved', approvalId, status, sessionId }
  *   - { type: 'session_opened' | 'session_closed' | 'session_transferred', sessionId, payload }
@@ -13,7 +13,7 @@
  *   - { type: 'student_status_update', contestId, machineId, status, ... }
  *   - { type: 'screenshot_added', contestId, machineId, screenshotId, eventId?, ts, thumbUrl }
  *   - { type: 'event_added', contestId, machineId, eventId, severity, type, summary, ts }
- *   - { type: 'command_result', commandId, machineId, result, errorMessage?, data? }
+ *   - { type: 'command_result', contestId, commandId, machineId, result, errorMessage? }
  *   - { type: 'stream_status_change', contestId, machineId, streamType, status }
  *
  * Contest subscription:
@@ -34,7 +34,7 @@ import type { VigilEventSeverity, VigilStudentStatus } from '@/lib/vigil-api';
 /* ─── Message types ────────────────────────────────────────────────────── */
 
 export interface SnapshotMsg {
-  type: 'snapshot';
+  type: 'dashboard.snapshot';
   sent_at: string;
   clients: unknown[];
   recent_events: unknown[];
@@ -57,10 +57,7 @@ interface ApprovalResolvedMsg {
 interface SessionLifecycleMsg {
   type: 'session_opened' | 'session_closed' | 'session_transferred';
   sessionId: string;
-  /** Server-defined session dict; only `oj_contest_id` is read by the UI. */
-  payload: { oj_contest_id?: string; [k: string]: unknown };
-  /** Not sent by the current server — defensive fallback read by the exam page. */
-  contestId?: string;
+  payload: { oj_contest_id?: string; machine_id?: string; [k: string]: unknown };
 }
 
 interface ClientEventMsg {
@@ -105,10 +102,11 @@ export interface EventAddedMsg {
 
 export interface CommandResultMsg {
   type: 'command_result';
+  contestId: string;
   commandId: string;
   machineId: string;
   result: 'ok' | 'client_offline' | 'timeout' | 'error';
-  errorMessage?: string;
+  errorMessage?: string | null;
   data?: unknown;
 }
 
@@ -130,6 +128,7 @@ export type VigilEventMessage =
   | ScreenshotAddedMsg
   | EventAddedMsg
   | CommandResultMsg
+  | (ContestSubscription & { type: 'subscription_ack' })
   | StreamStatusChangeMsg;
 
 /* ─── Hook API ─────────────────────────────────────────────────────────── */
@@ -143,6 +142,7 @@ export interface ContestSubscription {
 
 interface UseVigilSocketOptions {
   onMessage?: (msg: VigilEventMessage) => void;
+  onReconnect?: () => void;
   /** Pass false to disable connecting (e.g. on demand). Default true. */
   enabled?: boolean;
 }
@@ -160,7 +160,7 @@ export interface UseVigilSocket {
 }
 
 export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket {
-  const { onMessage, enabled = true } = opts;
+  const { enabled = true } = opts;
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [lastSnapshot, setLastSnapshot] = useState<SnapshotMsg | null>(null);
@@ -172,10 +172,10 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
 
   // Keep `onMessage` callable from inside the WS callbacks without re-running
   // the connect effect every render (callers often pass an inline lambda).
-  const onMessageRef = useRef<UseVigilSocketOptions['onMessage']>(undefined);
+  const handlers = useRef(opts);
   useEffect(() => {
-    onMessageRef.current = onMessage;
-  }, [onMessage]);
+    handlers.current = opts;
+  }, [opts]);
 
   const sendSubscription = useCallback((sub: ContestSubscription | null) => {
     const ws = wsRef.current;
@@ -207,6 +207,13 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
+    let opened = false;
+
+    function retry() {
+      const backoff = Math.min(1000 * 2 ** reconnectAttempt.current, 30_000);
+      reconnectAttempt.current += 1;
+      reconnectTimer.current = setTimeout(connect, backoff);
+    }
 
     async function connect() {
       try {
@@ -217,37 +224,34 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
         const ws = new WebSocket(url);
         wsRef.current = ws;
         ws.onopen = () => {
+          if (cancelled) return;
           setConnected(true);
           reconnectAttempt.current = 0;
-          // Re-send the active subscription, if any, so the server resumes
-          // pushing scoped deltas without the page having to re-call
-          // subscribeContest.
           if (subscriptionRef.current) sendSubscription(subscriptionRef.current);
+          if (opened) handlers.current.onReconnect?.();
+          opened = true;
         };
         ws.onclose = () => {
-          setConnected(false);
           if (cancelled) return;
-          const backoff = Math.min(1000 * 2 ** reconnectAttempt.current, 30_000);
-          reconnectAttempt.current += 1;
-          reconnectTimer.current = setTimeout(connect, backoff);
-        };
-        ws.onerror = () => {
-          /* close handler covers reconnect */
+          setConnected(false);
+          retry();
         };
         ws.onmessage = (ev) => {
+          if (cancelled) return;
+          let msg: VigilEventMessage;
           try {
-            const msg = JSON.parse(ev.data) as VigilEventMessage;
-            if (msg.type === 'snapshot') setLastSnapshot(msg);
-            onMessageRef.current?.(msg);
+            msg = JSON.parse(ev.data) as VigilEventMessage;
           } catch {
-            /* ignore malformed */
+            console.error('[vigil] 监考连接收到无法解析的消息');
+            return;
           }
+          if (msg.type === 'dashboard.snapshot') setLastSnapshot(msg);
+          handlers.current.onMessage?.(msg);
         };
-      } catch {
+      } catch (error) {
         if (cancelled) return;
-        const backoff = Math.min(1000 * 2 ** reconnectAttempt.current, 30_000);
-        reconnectAttempt.current += 1;
-        reconnectTimer.current = setTimeout(connect, backoff);
+        console.error('[vigil] 监考连接建立失败，将重试', { attempt: reconnectAttempt.current + 1, reason: error instanceof Error ? error.name : 'unknown' });
+        retry();
       }
     }
     connect();

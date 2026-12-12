@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { SendCommandInput, SendCommandOutcome } from '../src/hooks/use-proctor-commands.ts';
 import type { VigilStudentCard, VigilStudentEvent, VigilStudentStatus } from '../src/lib/vigil-api.ts';
@@ -45,7 +46,7 @@ function makeEvent(overrides: Partial<VigilStudentEvent> = {}): VigilStudentEven
 
 type SendCommandFn = (input: SendCommandInput) => Promise<SendCommandOutcome>;
 
-function makeSendCommand(outcome: SendCommandOutcome = { accepted: 1, result: null }) {
+function makeSendCommand(outcome: SendCommandOutcome = { pushed: 1, result: null }) {
   return vi.fn<SendCommandFn>().mockResolvedValue(outcome);
 }
 
@@ -444,6 +445,7 @@ describe('the SendMessageDialog', () => {
     });
     expect(sendCommand.mock.calls[0][0]).to.deep.equal({
       targetMachineId: 'a1b2c3d4e5f6',
+      expectedSessionId: 'sess-1',
       command: 'show_message',
       payload: { severity: 'info', title: '', body: '请注意屏幕' },
       reason: undefined,
@@ -469,6 +471,7 @@ describe('the SendMessageDialog', () => {
     });
     expect(sendCommand.mock.calls[0][0]).to.deep.equal({
       targetMachineId: 'a1b2c3d4e5f6',
+      expectedSessionId: 'sess-1',
       command: 'show_message',
       payload: { severity: 'warning', title: '监考通知', body: '距离结束还有 10 分钟' },
       reason: '例行提醒',
@@ -487,13 +490,13 @@ describe('the SendMessageDialog', () => {
 
   it('labels group audiences with counters and sends an audience filter', async () => {
     const user = userEvent.setup();
-    const sendCommand = makeSendCommand({ accepted: 2, result: null });
+    const sendCommand = makeSendCommand({ pushed: 2, result: null });
     const onOpenChange = vi.fn();
     render(
       <SendMessageDialog
         open
         onOpenChange={onOpenChange}
-        counters={{ total: 30, online: 25, anomaly: 2 }}
+        audienceCounts={{ all: 30, online: 25, anomaly: 2 }}
         sendCommand={sendCommand}
       />,
     );
@@ -523,8 +526,8 @@ describe('the SendMessageDialog', () => {
 
   it('requires the explicit acknowledgement before a critical group send', async () => {
     const user = userEvent.setup();
-    const sendCommand = makeSendCommand({ accepted: 30, result: null });
-    render(<SendMessageDialog open onOpenChange={vi.fn()} counters={{ total: 30 }} sendCommand={sendCommand} />);
+    const sendCommand = makeSendCommand({ pushed: 30, result: null });
+    render(<SendMessageDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 30, online: 25, anomaly: 2 }} sendCommand={sendCommand} />);
 
     await user.click(screen.getByRole('radio', { name: /强制/ }));
     await user.type(bodyBox(), '全体注意：立即停止作答');
@@ -576,19 +579,47 @@ describe('the SendMessageDialog', () => {
     expect(screen.getByText('向 张三 发送消息')).to.not.equal(null);
   });
 
+  it('preserves the message when no clients were reached and disables an empty audience', async () => {
+    const onOpenChange = vi.fn();
+    const user = userEvent.setup();
+    const sendCommand = makeSendCommand({ pushed: 0, result: null });
+    render(
+      <SendMessageDialog
+        open
+        onOpenChange={onOpenChange}
+        sendCommand={sendCommand}
+        audienceCounts={{ all: 3, online: 0, anomaly: 0 }}
+      />,
+    );
+    await user.type(bodyBox(), '注意时间');
+    await user.click(screen.getByRole('radio', { name: '仅在线 0 人' }));
+    expect(screen.getByRole('button', { name: '发送给在线 0 人' })).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: '全员 3 人' }));
+    await user.click(screen.getByRole('button', { name: '发送给全员 3 人' }));
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(bodyBox()).toHaveValue('注意时间');
+  });
+
   it('resets the form each time the dialog reopens', async () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand();
-    const onOpenChange = vi.fn();
-    const { rerender } = render(
-      <SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />,
-    );
+    function MessageForm() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>重新打开</button>
+          <SendMessageDialog open={open} onOpenChange={setOpen} student={makeStudent()} sendCommand={sendCommand} />
+        </>
+      );
+    }
+    render(<MessageForm />);
 
     await user.click(screen.getByRole('radio', { name: /强制/ }));
     await user.type(bodyBox(), '第一条消息');
 
-    rerender(<SendMessageDialog open={false} onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
-    rerender(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.click(await screen.findByRole('button', { name: '重新打开' }));
 
     expect(bodyBox().value).to.equal('');
     expect((screen.getByRole('radio', { name: /提醒/ }) as HTMLInputElement).checked).to.equal(true);

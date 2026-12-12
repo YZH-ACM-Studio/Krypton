@@ -77,7 +77,7 @@ import {
   type VigilStudentStatus,
   isVigilAnomalySeverity,
 } from '@/lib/vigil-api';
-import { useVigilSocket, type ContestSubscription, type VigilEventMessage } from '@/hooks/use-vigil-socket';
+import { useVigilSocket, type VigilEventMessage } from '@/hooks/use-vigil-socket';
 import { useProctorCommands, notifyCommandResult } from '@/hooks/use-proctor-commands';
 import { StudentCard } from '@/pages/vigil/student-card';
 import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
@@ -855,6 +855,34 @@ const ALL_STATUSES: VigilStudentStatus[] = ['online', 'anomaly', 'offline', 'dis
 const PAGE_SIZE = 30;
 const CARD_WALL_GRID_CLASS = 'grid w-full min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 3xl:grid-cols-6';
 
+function updateStudentCard(
+  current: VigilStudentListResponse | null,
+  machineId: string,
+  update: (card: VigilStudentCardData) => VigilStudentCardData,
+): VigilStudentListResponse | null {
+  if (!current) return null;
+  const index = current.items.findIndex((item) => item.machineId === machineId);
+  if (index < 0) return current;
+  const items = [...current.items];
+  const before = items[index];
+  const after = update(before);
+  items[index] = after;
+  if (before.status === after.status && before.eventCount === after.eventCount) return { ...current, items };
+
+  // Anomalies are independent of online/locked status. Only active sessions can receive a message.
+  const counters = { ...current.counters };
+  if (before.status !== after.status) {
+    counters[before.status]--;
+    counters[after.status]++;
+  }
+  counters.anomaly += Number(after.eventCount > 0) - Number(before.eventCount > 0);
+  const audienceCounts = { ...current.audienceCounts };
+  audienceCounts.all += Number(after.status !== 'ended') - Number(before.status !== 'ended');
+  audienceCounts.online += Number(after.status === 'online') - Number(before.status === 'online');
+  audienceCounts.anomaly += Number(after.status !== 'ended' && after.eventCount > 0) - Number(before.status !== 'ended' && before.eventCount > 0);
+  return { ...current, items, counters, audienceCounts };
+}
+
 export function AdminVigilExamDetailPage() {
   const bs = useBootstrap();
   const examId = String((bs.page.data as { examId?: unknown }).examId || '');
@@ -885,6 +913,7 @@ export function AdminVigilExamDetailPage() {
   const [sortKey, setSortKey] = useState<SortKey>(() => parseVigilSortKey(initialUrl.searchParams.get('sort')));
   const [secondary, setSecondary] = useState<SecondaryView | null>(null);
   const [groupMessageOpen, setGroupMessageOpen] = useState(false);
+  const { sendCommand } = useProctorCommands({ contestId: examId });
   const [recordingDeleteScope, setRecordingDeleteScope] = useState<RecordingDeleteScope | null>(null);
 
   // Debounce search input — typing 张三 shouldn't fire 2 requests.
@@ -909,6 +938,7 @@ export function AdminVigilExamDetailPage() {
 
   // ─── Student list (server-side paged) ───
   const [studentResp, setStudentResp] = useState<VigilStudentListResponse | null>(null);
+  const [selection, setSelection] = useState<{ sessionId: string; view: 'detail' | 'live' } | null>(null);
   const [studentsLoading, setStudentsLoading] = useState(true);
   const [studentErr, setStudentErr] = useState<string | null>(null);
   const [offlineErr, setOfflineErr] = useState<VigilOfflineError | null>(null);
@@ -929,6 +959,7 @@ export function AdminVigilExamDetailPage() {
       .then((resp) => {
         if (cancelled) return;
         setStudentResp(resp);
+        setSelection((current) => current && resp.items.some((s) => s.examSessionId === current.sessionId) ? current : null);
         setStudentsLoading(false);
       })
       .catch((e: unknown) => {
@@ -942,12 +973,7 @@ export function AdminVigilExamDetailPage() {
     };
   }, [examId, page, queryDebounced, statusFilter, sortKey, reloadVer]);
 
-  // Safety-net: periodically re-pull the full card-wall so a *missed* WS
-  // status-recovery broadcast (e.g. dropped during a dashboard WS reconnect)
-  // self-corrects instead of leaving a card stuck on a stale online/offline
-  // state. WS deltas keep it fresh in real time; this only backstops gaps.
-  // No flicker: the spinner only shows on first load (`!studentResp`), so a
-  // background reload swaps data in place.
+  // Refresh the rolling anomaly window even when no new events arrive.
   useEffect(() => {
     const id = setInterval(() => setReloadVer((v) => v + 1), 30000);
     return () => clearInterval(id);
@@ -959,183 +985,103 @@ export function AdminVigilExamDetailPage() {
   const recordEnabled = typeof pageRecordEnabled === 'boolean' ? pageRecordEnabled : students.some((s) => s.recordEnabled === true);
 
   // ─── Selected student (drawer / quick live-player from double-click) ──
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [selectedStudent, setSelectedStudent] = useState<VigilStudentCardData | null>(null);
-  const [doubleClickLiveOpen, setDoubleClickLiveOpen] = useState(false);
+  const selectedStudent = selection && students.find((s) => s.examSessionId === selection.sessionId);
   // newEventVersion bumps every time a WS event_added matches the open drawer
   // — the drawer keys its event-list reload off this.
   const [newEventVersion, setNewEventVersion] = useState(0);
 
-  const openStudent = useCallback((s: VigilStudentCardData) => {
-    setSelectedStudent(s);
-    setDrawerOpen(true);
-  }, []);
-
-  const liveLaunch = useCallback((s: VigilStudentCardData) => {
-    setSelectedStudent(s);
-    setDoubleClickLiveOpen(true);
+  const closeStudent = useCallback((open: boolean) => {
+    if (!open) setSelection(null);
   }, []);
 
   // ─── WS subscription: stream status / screenshot / event / command_result ──
-  const subscriptionRef = useRef<ContestSubscription | null>(null);
+  const approvalsQ = useVigilData(fetchApprovals);
   // Build the current subscription target list — what's on screen *now*.
   // Memo'd on the *joined* string so per-message WS deltas that rewrite
   // studentResp.items in-place don't thrash the subscription effect.
   const machineIdsKey = students.map((s) => s.machineId).join(',');
   const machineIdsOnPage = useMemo(() => (machineIdsKey ? machineIdsKey.split(',') : []), [machineIdsKey]);
 
-  // Throttle reloads triggered by WS pushes so that a flurry of
-  // status_update / session_opened messages doesn't fire `listContestStudents`
-  // dozens of times back-to-back.
+  // Coalesce a burst into one trailing refresh so its last event is included.
   const lastReloadAtRef = useRef(0);
-  const queueStudentsReload = useCallback(() => {
-    const now = Date.now();
-    if (now - lastReloadAtRef.current < 1500) return;
-    lastReloadAtRef.current = now;
-    setReloadVer((v) => v + 1);
+  const reloadTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current);
   }, []);
+  function queueStudentsReload() {
+    if (reloadTimer.current !== null) return;
+    const wait = Math.max(0, 1500 - (Date.now() - lastReloadAtRef.current));
+    reloadTimer.current = window.setTimeout(() => {
+      reloadTimer.current = null;
+      lastReloadAtRef.current = Date.now();
+      setReloadVer((v) => v + 1);
+    }, wait);
+  }
 
-  const handleWsMessage = useCallback(
-    (msg: VigilEventMessage) => {
-      // Forward command results to useProctorCommands' pending bus.
-      if (msg.type === 'command_result') {
-        notifyCommandResult(msg);
-        return;
-      }
-      // New ExamSession created (proctor just approved an ApprovalRequest,
-      // or a student auto-approved). The students list is stale because
-      // the card-wall fetched before this session existed — reload to
-      // pick up the new machineId. Approval table also wants a refresh
-      // because the just-approved row should flip to "approved".
-      if (msg.type === 'session_opened' || msg.type === 'session_closed' || msg.type === 'session_transferred') {
-        const contestId = msg.payload?.oj_contest_id || msg.contestId;
-        if (contestId === examId) queueStudentsReload();
-        return;
-      }
-      if (msg.type === 'approval_resolved') {
-        // The dashboard's secondary "审批表" subscribes via its own handler,
-        // but the card-wall needs to refresh too: an approved request means
-        // a new ExamSession just landed.
-        queueStudentsReload();
-        return;
-      }
-      if (msg.type === 'student_status_update' && msg.contestId === examId) {
-        // Patch the matching card in-place; falls through to a list reload if
-        // we don't have the student on the current page (its state still
-        // affects banner counters).
-        setStudentResp((prev) => {
-          if (!prev) return prev;
-          const idx = prev.items.findIndex((s) => s.machineId === msg.machineId);
-          const nextCounters = { ...prev.counters };
-          if (idx >= 0) {
-            const oldStatus = prev.items[idx].status;
-            if (oldStatus !== msg.status) {
-              nextCounters[oldStatus] = Math.max(0, (nextCounters[oldStatus] || 0) - 1);
-              nextCounters[msg.status] = (nextCounters[msg.status] || 0) + 1;
-            }
-            const items = [...prev.items];
-            items[idx] = {
-              ...items[idx],
-              status: msg.status,
-              lastHeartbeat: msg.lastHeartbeat ?? items[idx].lastHeartbeat,
-              eventCount: msg.eventCount ?? items[idx].eventCount,
-              lockedAt: msg.lockedAt ?? items[idx].lockedAt,
-              lockedBy: msg.lockedBy ?? items[idx].lockedBy,
-            };
-            return { ...prev, items, counters: nextCounters };
-          }
-          // Unknown machineId: either off-page (counters only) or a brand-new
-          // ExamSession that arrived after our last fetch. session_opened is
-          // the primary trigger; this is a belt-and-suspenders fallback in
-          // case that message races / is dropped during a WS reconnect.
-          queueStudentsReload();
-          return { ...prev, counters: nextCounters };
-        });
-        return;
-      }
-      if (msg.type === 'screenshot_added' && msg.contestId === examId) {
-        // Update the recent thumb on whichever card matches; ignore otherwise.
-        setStudentResp((prev) => {
-          if (!prev) return prev;
-          const idx = prev.items.findIndex((s) => s.machineId === msg.machineId);
-          if (idx < 0) return prev;
-          const items = [...prev.items];
-          items[idx] = {
-            ...items[idx],
-            recentScreenshotUrl: msg.thumbUrl || items[idx].recentScreenshotUrl,
-            recentScreenshotAt: msg.ts,
-          };
-          return { ...prev, items };
-        });
-        return;
-      }
-      if (msg.type === 'event_added' && msg.contestId === examId) {
-        // Bump the open drawer's event list reload.
-        if (selectedStudent && selectedStudent.machineId === msg.machineId) {
-          setNewEventVersion((v) => v + 1);
-        }
-        // Severity >= warning → bump the student's local eventCount badge.
-        if (isVigilAnomalySeverity(msg.severity)) {
-          setStudentResp((prev) => {
-            if (!prev) return prev;
-            const idx = prev.items.findIndex((s) => s.machineId === msg.machineId);
-            if (idx < 0) return prev;
-            const items = [...prev.items];
-            items[idx] = { ...items[idx], eventCount: (items[idx].eventCount || 0) + 1 };
-            return { ...prev, items };
-          });
-        }
-        return;
-      }
-      if (msg.type === 'stream_status_change' && msg.contestId === examId) {
-        setStudentResp((prev) => {
-          if (!prev) return prev;
-          const idx = prev.items.findIndex((s) => s.machineId === msg.machineId);
-          if (idx < 0) return prev;
-          const items = [...prev.items];
-          items[idx] = {
-            ...items[idx],
-            streamState: {
-              ...(items[idx].streamState || {}),
-              [msg.streamType]: msg.status,
-            },
-          };
-          return { ...prev, items };
-        });
-      }
-    },
-    [examId, selectedStudent, queueStudentsReload],
-  );
-
-  const { subscribeContest } = useVigilSocket({ onMessage: handleWsMessage });
-
-  // Re-subscribe whenever page / filter / machineIds list changes.
-  useEffect(() => {
-    if (!examId || !machineIdsOnPage.length) {
-      subscribeContest(null);
-      subscriptionRef.current = null;
+  function handleWsMessage(msg: VigilEventMessage) {
+    if (msg.type === 'command_result') {
+      notifyCommandResult(msg);
       return;
     }
-    const sub: ContestSubscription = {
-      contestId: examId,
-      page,
-      pageSize: PAGE_SIZE,
-      machineIds: machineIdsOnPage,
-    };
-    subscriptionRef.current = sub;
-    subscribeContest(sub);
-    return () => {
-      // Don't tear down on every re-render — only when component unmounts.
-    };
-  }, [examId, page, machineIdsOnPage, subscribeContest]);
+    if (msg.type === 'approval_request' || msg.type === 'approval_resolved') {
+      approvalsQ.retry();
+      if (msg.type === 'approval_resolved') queueStudentsReload();
+      return;
+    }
+    if (msg.type === 'session_opened' || msg.type === 'session_closed' || msg.type === 'session_transferred') {
+      if (msg.payload.oj_contest_id !== examId) return;
+      if (msg.type === 'session_opened' && selectedStudent?.machineId === msg.payload.machine_id && selection?.sessionId !== msg.sessionId) {
+        setSelection(null);
+      }
+      queueStudentsReload();
+      return;
+    }
+    if (!('contestId' in msg) || msg.contestId !== examId) return;
 
-  // Cleanup on unmount.
-  useEffect(() => () => subscribeContest(null), [subscribeContest]);
+    if (msg.type === 'student_status_update') {
+      if (!machineIdsOnPage.includes(msg.machineId) || statusFilter.size || sortKey === 'status_priority') queueStudentsReload();
+      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+        ...card,
+        status: msg.status,
+        lastHeartbeat: msg.lastHeartbeat ?? card.lastHeartbeat,
+        eventCount: msg.eventCount ?? card.eventCount,
+        lockedAt: msg.status === 'locked' ? msg.lockedAt ?? card.lockedAt : null,
+        lockedBy: msg.status === 'locked' ? msg.lockedBy ?? card.lockedBy : null,
+      })));
+    } else if (msg.type === 'screenshot_added') {
+      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+        ...card,
+        recentScreenshotUrl: msg.thumbUrl || card.recentScreenshotUrl,
+        recentScreenshotAt: msg.ts,
+      })));
+    } else if (msg.type === 'event_added') {
+      if (selectedStudent?.machineId === msg.machineId) setNewEventVersion((v) => v + 1);
+      // One stored event can produce several notifications.
+      if (isVigilAnomalySeverity(msg.severity)) queueStudentsReload();
+    } else if (msg.type === 'stream_status_change') {
+      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+        ...card,
+        streamState: { ...card.streamState, [msg.streamType]: msg.status },
+      })));
+    }
+  }
+
+  const { subscribeContest } = useVigilSocket({
+    onMessage: handleWsMessage,
+    onReconnect: () => {
+      setReloadVer((v) => v + 1);
+      approvalsQ.retry();
+    },
+  });
+
+  // The currently rendered cards can still belong to the previous page during a fetch.
+  const displayedPage = studentResp?.page ?? page;
+  useEffect(() => {
+    subscribeContest({ contestId: examId, page: displayedPage, pageSize: PAGE_SIZE, machineIds: machineIdsOnPage });
+  }, [examId, displayedPage, machineIdsOnPage, subscribeContest]);
 
   const offline = offlineErr;
 
-  // Approvals also feed the pending count above the student cards.
-  const approvalsQ = useVigilData(fetchApprovals);
   const examApprovals = useMemo(() => (approvalsQ.data || []).filter((a) => a.oj_contest_id === examId), [approvalsQ.data, examId]);
   const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
   const loadExamSessions = async () => (await fetchExamSessions()).filter((session) => session.oj_contest_id === examId);
@@ -1261,7 +1207,13 @@ export function AdminVigilExamDetailPage() {
           ]}
         />
 
-        <Button size="sm" variant="primary" className="ml-auto" onClick={() => setGroupMessageOpen(true)}>
+        <Button
+          size="sm"
+          variant="primary"
+          className="ml-auto"
+          disabled={!studentResp?.audienceCounts || Boolean(offline || studentErr)}
+          onClick={() => setGroupMessageOpen(true)}
+        >
           <Megaphone />
           全员消息
         </Button>
@@ -1295,7 +1247,13 @@ export function AdminVigilExamDetailPage() {
         <div className={CARD_WALL_GRID_CLASS}>
           {students.map((s) => (
             <div key={s.machineId} className="w-full min-w-0 [&>button]:w-full [&>button]:min-w-0">
-              <StudentCard student={s} onClick={() => openStudent(s)} onDoubleClick={() => liveLaunch(s)} />
+              <StudentCard
+                student={s}
+                onClick={() => setSelection({ sessionId: s.examSessionId, view: 'detail' })}
+                onDoubleClick={() => {
+                  if (s.status !== 'ended') setSelection({ sessionId: s.examSessionId, view: 'live' });
+                }}
+              />
             </div>
           ))}
         </div>
@@ -1464,21 +1422,24 @@ export function AdminVigilExamDetailPage() {
       )}
 
       {/* Right-side detail sheet */}
-      <StudentDetailSheet
-        open={drawerOpen}
-        onOpenChange={setDrawerOpen}
-        contestId={examId}
-        student={selectedStudent}
-        recordEnabled={selectedStudent?.recordEnabled ?? recordEnabled}
-        newEventVersion={newEventVersion}
-      />
+      {selectedStudent && selection?.view === 'detail' ? (
+        <StudentDetailSheet
+          key={selectedStudent.examSessionId}
+          open
+          onOpenChange={closeStudent}
+          contestId={examId}
+          student={selectedStudent}
+          recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
+          newEventVersion={newEventVersion}
+        />
+      ) : null}
 
       {/* Double-click direct live view (no drawer) */}
-      {selectedStudent && doubleClickLiveOpen ? (
+      {selectedStudent && selectedStudent.status !== 'ended' && selection?.view === 'live' ? (
         <Suspense fallback={null}>
           <LivePlayerDialog
-            open={doubleClickLiveOpen}
-            onOpenChange={setDoubleClickLiveOpen}
+            open
+            onOpenChange={closeStudent}
             contestId={examId}
             student={selectedStudent}
             recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
@@ -1498,7 +1459,12 @@ export function AdminVigilExamDetailPage() {
       ) : null}
 
       {/* Top-bar group message */}
-      <GroupMessageInvoker open={groupMessageOpen} onOpenChange={setGroupMessageOpen} contestId={examId} counters={counters} />
+      <SendMessageDialog
+        open={groupMessageOpen}
+        onOpenChange={setGroupMessageOpen}
+        sendCommand={sendCommand}
+        audienceCounts={offline || studentErr ? undefined : studentResp?.audienceCounts}
+      />
     </AdminPage>
   );
 }
@@ -1537,35 +1503,6 @@ function statusBadgeLabel(s: VigilStudentStatus): string {
     case 'ended':
       return '已结束';
   }
-}
-
-/** Thin wrapper so the group-message dialog can own its own useProctorCommands hook. */
-function GroupMessageInvoker({
-  open,
-  onOpenChange,
-  contestId,
-  counters,
-}: {
-  open: boolean;
-  onOpenChange: (o: boolean) => void;
-  contestId: string;
-  counters?: VigilStudentListResponse['counters'];
-}) {
-  const { sendCommand } = useProctorCommands({ contestId });
-  return (
-    <SendMessageDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      sendCommand={sendCommand}
-      counters={
-        counters && {
-          total: counters.total,
-          online: counters.online,
-          anomaly: counters.anomaly,
-        }
-      }
-    />
-  );
 }
 
 /* ─── Shared tables ─────────────────────────────────────────────────── */
@@ -1800,13 +1737,6 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
   const [rejectReasonError, setRejectReasonError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
-
-  // Live updates via WS.
-  useVigilSocket({
-    onMessage: (msg) => {
-      if (msg.type === 'approval_request' || msg.type === 'approval_resolved') onChanged();
-    },
-  });
 
   const approve = async (a: VigilApproval, asTemp: boolean) => {
     setBusy(true);

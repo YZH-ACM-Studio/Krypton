@@ -33,6 +33,7 @@ import { translateEventType } from '@/pages/vigil/i18n';
 import {
   listStudentEvents,
   prepareBrowserDownload,
+  proctorTarget,
   requestRecordingDownload,
   setManualRecording,
   startBrowserDownload,
@@ -90,13 +91,14 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
 
   // Reload events whenever the sheet opens for a new student or when a WS
   // `event_added` matching this machineId arrives (newEventVersion bump).
+  const eventMachineId = student?.machineId;
   useEffect(() => {
-    if (!open || !student) return undefined;
+    if (!open || !eventMachineId) return undefined;
     let cancelled = false;
     setEventsLoading(true);
     setEventsErr(null);
     setDownloadError(null);
-    listStudentEvents(contestId, student.machineId, { limit: 100 })
+    listStudentEvents(contestId, eventMachineId, { limit: 100 })
       .then((rows) => {
         if (cancelled) return;
         setEvents(rows);
@@ -114,23 +116,27 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
     return () => {
       cancelled = true;
     };
-  }, [open, student, contestId, newEventVersion]);
+  }, [open, eventMachineId, student?.examSessionId, contestId, newEventVersion]);
 
   // Local handlers; all UI confirmations wrap sendCommand.
-  const handleScreenshot = useCallback(() => {
-    if (!student) return;
+  const handleImmediate = useCallback((command: 'capture_screenshot' | 'unlock_screen') => {
+    if (!student || student.status === 'ended') return;
     void sendCommand({
-      targetMachineId: student.machineId,
-      command: 'capture_screenshot',
-      payload: { reason_tag: 'command' },
+      ...proctorTarget(student),
+      command,
+      payload: command === 'capture_screenshot' ? { reason_tag: 'command' } : undefined,
+    }).catch((error: unknown) => {
+      console.error('[vigil] 学生端命令发送失败', {
+        contestId, command, sessionId: student.examSessionId, reason: error instanceof Error ? error.name : 'unknown',
+      });
     });
-  }, [sendCommand, student]);
+  }, [contestId, sendCommand, student]);
 
   const handleFlush = useCallback(
     async (reason: string) => {
-      if (!student) return;
+      if (!student || student.status === 'ended') return;
       await sendCommand({
-        targetMachineId: student.machineId,
+        ...proctorTarget(student),
         command: 'flush_logs',
         reason: reason || undefined,
       });
@@ -140,9 +146,9 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
 
   const handleLock = useCallback(
     async (reason: string) => {
-      if (!student) return;
+      if (!student || student.status === 'ended') return;
       await sendCommand({
-        targetMachineId: student.machineId,
+        ...proctorTarget(student),
         command: 'lock_screen',
         payload: { message: '请等待监考老师指示' },
         reason: reason || undefined,
@@ -223,6 +229,7 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
     );
   }
 
+  const ended = student.status === 'ended';
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -266,31 +273,30 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
 
               {/* Quick actions grid */}
               <div className="grid grid-cols-2 gap-2">
-                <ActionButton icon={Camera} label="实时截屏" onClick={handleScreenshot} />
+                <ActionButton icon={Camera} label="实时截屏" disabled={ended} onClick={() => handleImmediate('capture_screenshot')} />
                 {/* Opening this dialog is what asks the client to publish. Do not
                     wait for streamState.screen === 'started' or the button never unlocks. */}
                 <ActionButton
                   icon={Monitor}
                   label="查看实时画面"
+                  disabled={ended}
                   onClick={() => setLiveOpen(true)}
                 />
-                <ActionButton icon={MessageSquare} label="发消息" onClick={() => setMessageOpen(true)} />
+                <ActionButton icon={MessageSquare} label="发消息" disabled={ended} onClick={() => setMessageOpen(true)} />
                 <ActionButton
                   icon={Lock}
+                  disabled={ended}
                   label={student.status === 'locked' ? '解锁屏幕' : '锁屏'}
                   variant={student.status === 'locked' ? 'primary' : 'danger-soft'}
                   onClick={() => {
                     if (student.status === 'locked') {
-                      void sendCommand({
-                        targetMachineId: student.machineId,
-                        command: 'unlock_screen',
-                      });
+                      handleImmediate('unlock_screen');
                     } else {
                       setConfirmLock(true);
                     }
                   }}
                 />
-                <ActionButton icon={FileText} label="导出日志" onClick={() => setConfirmFlush(true)} />
+                <ActionButton icon={FileText} label="导出日志" disabled={ended} onClick={() => setConfirmFlush(true)} />
                 <ActionButton icon={Film} label="录屏回放" onClick={() => setRecordingOpen(true)} />
                 <ActionButton
                   icon={Download}
@@ -360,7 +366,7 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
       </Sheet>
 
       <ConfirmActionDialog
-        open={confirmLock}
+        open={!ended && confirmLock}
         onOpenChange={setConfirmLock}
         title="锁定学生屏幕"
         description={
@@ -376,7 +382,7 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
       />
 
       <ConfirmActionDialog
-        open={confirmFlush}
+        open={!ended && confirmFlush}
         onOpenChange={setConfirmFlush}
         title="导出客户端日志"
         description="客户端会立即上报缓冲中的事件日志。可能耗时几秒。"
@@ -385,9 +391,9 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
         onConfirm={handleFlush}
       />
 
-      <SendMessageDialog open={messageOpen} onOpenChange={setMessageOpen} student={student} sendCommand={sendCommand} />
+      <SendMessageDialog open={!ended && messageOpen} onOpenChange={setMessageOpen} student={student} sendCommand={sendCommand} />
 
-      {liveOpen ? (
+      {!ended && liveOpen ? (
         <Suspense fallback={null}>
           <LivePlayerDialog
             open={liveOpen}
@@ -395,7 +401,7 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
             contestId={contestId}
             student={student}
             recordEnabled={recordEnabled}
-            onCaptureScreenshot={handleScreenshot}
+            onCaptureScreenshot={() => handleImmediate('capture_screenshot')}
             onLockScreen={() => setConfirmLock(true)}
             onSendMessage={() => setMessageOpen(true)}
           />

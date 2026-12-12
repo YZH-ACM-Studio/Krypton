@@ -13,6 +13,7 @@
  *   - Other Error: real business error (4xx with parseable JSON body).
  */
 
+import { isRecord } from '@hydrooj/common';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 export class VigilOfflineError extends Error {
@@ -224,8 +225,7 @@ export async function sendProctorCommand(machineId: string, command: string, pay
  *   /api/admin/vigil/proctor/*
  * and authenticated with the same dashboard token used by getToken().
  * They are referenced from the new "卡片墙 + 抽屉 + 直播" monitoring UI
- * (pages/vigil/*). The server-side implementation lands separately —
- * for now, these calls will surface VigilOfflineError until those routes ship.
+ * (pages/vigil/*).
  */
 
 /** UI-friendly status enum surfaced to the card wall. */
@@ -273,7 +273,7 @@ export interface VigilStudentCard {
   recentScreenshotUrl?: string | null;
   /** ISO timestamp of the most recent screenshot. */
   recentScreenshotAt?: string | null;
-  /** Cumulative number of (severity >= warning) events for this session. */
+  /** Recent anomalies for this session and its pre-login monitoring events. */
   eventCount: number;
   /** Wall-clock seconds since the student entered the exam. */
   examSeconds?: number;
@@ -298,7 +298,9 @@ export interface VigilStudentListResponse {
   page: number;
   pageSize: number;
   total: number;
-  /** Bucketed counters for the top stat banner. */
+  /** Recipients across the entire contest, independent of filters and pagination. */
+  audienceCounts: Record<NonNullable<ProctorCommandRequest['audienceFilter']>, number>;
+  /** Counts for the filtered card list. */
   counters: {
     online: number;
     anomaly: number;
@@ -471,37 +473,51 @@ export interface VigilAuditEntry {
   resultedAt?: string;
 }
 
-export interface ProctorCommandRequest {
-  contestId: string;
-  /** Single-target shortcut; mutually exclusive with `targetMachineIds`. */
-  targetMachineId?: string;
-  /** Group send. When set, server picks `targetMachineId` per recipient. */
-  targetMachineIds?: string[];
-  /** When sending a group message: filter on the *server* side instead. */
-  audienceFilter?: 'all' | 'online' | 'anomaly';
+export function proctorTarget(student: VigilStudentCard) {
+  return { targetMachineId: student.machineId, expectedSessionId: student.examSessionId };
+}
+
+export type ProctorCommand = {
   command: string;
   payload?: Record<string, unknown>;
   reason?: string;
-  /**
-   * Actor metadata is filled in server-side from the token, but we accept
-   *  an explicit override for tests.
-   */
   actor?: { uid?: number; displayName?: string };
-}
+} & (
+  | { targetMachineId: string; expectedSessionId: string; audienceFilter?: never }
+  | { audienceFilter: 'all' | 'online' | 'anomaly'; targetMachineId?: never }
+  | { targetMachineIds: string[]; targetMachineId?: never; audienceFilter?: never }
+);
+
+export type ProctorCommandRequest = ProctorCommand & { contestId: string };
 
 export interface ProctorCommandResponse {
-  /** Per-target command id. For group sends this is a list, keyed by machineId. */
-  commandId: string;
-  /** Result is delivered async via WS `command_result`; HTTP just acknowledges. */
-  accepted: number;
-  rejected?: { machineId: string; reason: string }[];
+  /** Command IDs correspond positionally to targets. */
+  command_ids: string[];
+  targets: string[];
+  /** Machine IDs reached by the server. Execution results arrive over WebSocket. */
+  pushed: string[];
+}
+
+function isIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((id) => typeof id === 'string' && id.length > 0) && new Set(value).size === value.length;
 }
 
 export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise<ProctorCommandResponse> {
-  return await vigilFetch<ProctorCommandResponse>('/api/admin/vigil/proctor/commands', {
+  if (body.targetMachineId && !body.expectedSessionId) throw new TypeError('缺少学生考试会话，请刷新后重新选择学生');
+  const response = await vigilFetch('/api/admin/vigil/proctor/commands', {
     method: 'POST',
     body: JSON.stringify(body),
   });
+  if (!isRecord(response)) throw new TypeError('监考命令响应格式错误');
+  const { command_ids: ids, targets, pushed } = response;
+  if (!isIdList(ids) || !isIdList(targets) || !isIdList(pushed) || ids.length !== targets.length) {
+    throw new TypeError('监考命令响应中的命令编号与目标列表无效');
+  }
+  const targetIds = new Set(targets);
+  if ((body.targetMachineId && (targets.length !== 1 || targets[0] !== body.targetMachineId)) || pushed.some((id) => !targetIds.has(id))) {
+    throw new TypeError('监考命令响应中的推送对象与目标不一致');
+  }
+  return { command_ids: ids, targets, pushed };
 }
 
 export interface ListStudentsParams {
@@ -518,12 +534,17 @@ export interface ListStudentsParams {
 export async function listContestStudents(contestId: string, params: ListStudentsParams = {}): Promise<VigilStudentListResponse> {
   const qs = new URLSearchParams();
   if (params.page) qs.set('page', String(params.page));
-  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+  if (params.pageSize) qs.set('page_size', String(params.pageSize));
   if (params.status) qs.set('status', params.status);
   if (params.q) qs.set('q', params.q);
   if (params.sort) qs.set('sort', params.sort);
   const suffix = qs.toString() ? `?${qs}` : '';
-  return await vigilFetch<VigilStudentListResponse>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students${suffix}`);
+  const response = await vigilFetch<VigilStudentListResponse>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students${suffix}`);
+  const counts = response.audienceCounts;
+  if (!counts || ![counts.all, counts.online, counts.anomaly].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= counts.all)) {
+    throw new TypeError('监考服务返回的本场群发人数无效');
+  }
+  return response;
 }
 
 export interface ListStudentEventsParams {

@@ -637,11 +637,11 @@ function canonicalJson(value: unknown): string {
   return json;
 }
 
-function answersNonEmpty(answers: WsDraft['answers']): boolean {
+export function answersNonEmpty(answers: WsDraft['answers']): boolean {
   return answers !== null && Object.keys(answers).length > 0;
 }
 
-function draftPending(draft: WsDraft | undefined): boolean {
+export function draftPending(draft: WsDraft | undefined): boolean {
   if (!draft || !answersNonEmpty(draft.answers)) return false;
   return canonicalJson(draft.answers) !== canonicalJson(draft.submittedAnswers ?? null);
 }

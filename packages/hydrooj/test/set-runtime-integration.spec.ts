@@ -74,10 +74,15 @@ function collection(name: string) {
 
 const problemModel = {
     PROJECTION_CONTEST_DETAIL: ['docId', 'title', 'config'],
+    assertProblemReadyForUse() {},
     get: async (_domain: string, pid: number) => problems.get(pid) ?? null,
     getMulti: (_domain: string, query: { docId: { $in: number[] } }) => ({ toArray: async () => [...problems.values()].filter((doc) => matches(doc, query)) }),
     getList: async (_domain: string, pids: number[]) => Object.fromEntries([...problems].filter(([pid]) => pids.includes(pid))),
     claimStructureLockForSubmission: async (_domain: string, pid: number) => problems.get(pid),
+};
+const taskModel = {
+    async deleteMany() { return { deletedCount: 0 }; },
+    async addMany(tasks: RecordDoc[]) { return { 0: tasks[0]._id }; },
 };
 const docModel = {
     TYPE_CONTEST: 30,
@@ -114,7 +119,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 coll: collection('record'), get: async (_domain: string, rid: ObjectId) => collection('record').findOne({ _id: rid }),
             } };
         }
-        if (['./message', './oplog', './domain', './system', './task'].includes(request)) return { __esModule: true, default: {} };
+        if (request === './domain') return { __esModule: true, default: { get: async () => ({ isTrusted: true }) } };
+        if (request === './task') return { __esModule: true, default: taskModel };
+        if (['./message', './oplog', './system'].includes(request)) return { __esModule: true, default: {} };
         if (request === './contest-team-status') {
             return { coll: collection('contest.teamStatuses'),
                 getMulti: (domainId: string, contestId: ObjectId) => collection('contest.teamStatuses').find({ domainId, contestId }) };
@@ -479,6 +486,46 @@ describe('configured sets runtime integrations', () => {
             expect(stored.setAutoSaveHash).to.equal(autoSave.hash);
             expect(stored.setAcceptedAt.getTime()).to.be.at.least(before).and.at.most(Date.now());
             expect(data.get('contest.rounds')![0].scoreDirty).to.equal(true);
+        } finally {
+            global.bus = previousBus;
+        }
+    });
+
+    it('looks up priority before inserting a retry key and surfaces enqueue failures', async (t) => {
+        addRound(1);
+        const previousBus = global.bus;
+        global.bus = { broadcast() {} } as unknown as typeof global.bus;
+        t.after(() => { global.bus = previousBus; });
+        const operation = { id: '46562ee0-5cea-48d1-851d-271d4778ab91', hash: 'content-hash' };
+        const submit = () => record.add('test', 1, 7, 'cpp', 'int main() {}', true,
+            { type: 'judge', contest: storedContest.docId, setCodeOperation: operation });
+        const priority = t.mock.method(record, 'submissionPriority');
+        priority.mock.mockImplementationOnce(async () => { throw new Error('priority unavailable'); });
+        await rejects(submit(), /priority unavailable/);
+        expect(data.has('record')).to.equal(false);
+        const add = t.mock.method(taskModel, 'addMany');
+        add.mock.mockImplementationOnce(async () => { throw new Error('queue unavailable'); });
+        await rejects(submit(), /queue unavailable/);
+        expect(data.get('record')).to.have.length(1);
+        expect(data.get('record')![0].status).to.equal(STATUS.STATUS_WAITING);
+        expect(add.mock.calls[0].arguments[0][0]).to.include({ priority: 50 - 1001 });
+    });
+
+    it('keeps a manual retry receipt private without marking it as a deadline save', async () => {
+        const round = addRound(1);
+        const previousBus = global.bus;
+        global.bus = { broadcast() {} } as unknown as typeof global.bus;
+        try {
+            const operation = { id: '46562ee0-5cea-48d1-851d-271d4778ab91', hash: 'content-hash' };
+            const rid = await record.add('test', 1, 7, 'cpp', 'int main() {}', false,
+                { type: 'judge', contest: storedContest.docId, setCodeOperation: operation });
+            const stored = data.get('record')![0];
+            expect(stored._id.equals(rid)).to.equal(true);
+            expect(stored.setRoundId.equals(round._id)).to.equal(true);
+            expect(stored.setCodeOperation).to.deep.equal(operation);
+            expect(stored).not.to.have.property('setAutoSaveId');
+            expect(await contest.applyProjection(storedContest, stored, student as never)).not.to.have.property('setCodeOperation');
+            expect(stored.setCodeOperation).to.deep.equal(operation);
         } finally {
             global.bus = previousBus;
         }

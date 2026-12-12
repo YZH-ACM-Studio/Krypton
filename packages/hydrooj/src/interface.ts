@@ -338,6 +338,8 @@ export type RecordDoc = {
     /** Exact official subjective-answer revision represented by this manual record. */
     setAnswerVersion?: number;
     setAnswerOperationId?: string;
+    /** Receipt for a manual code submission. Only deadline saves carry setAutoSaveId. */
+    setCodeOperation?: { id: string; hash: string };
     /** Idempotency receipt for the optional end-of-round code save. */
     setAutoSaveId?: string;
     setAutoSaveHash?: string;

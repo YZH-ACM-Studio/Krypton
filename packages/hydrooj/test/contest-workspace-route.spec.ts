@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it, type TestContext } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, SET_EXPERIENCE_DEFAULTS, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
+import { createDraftConfig, parseLang, SET_EXPERIENCE_DEFAULTS, STATUS, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
 import { requirePublishedForStudent, storedSetConfigOrNull } from '../src/lib/set-publication';
 import type { RoundDoc } from '../src/model/set-round';
 
@@ -155,7 +155,7 @@ interface PaperHandler {
     url: UrlFn;
     _prepare: (domainId: string, tid: ObjectId) => Promise<void>;
     get: (args: { domainId: string }) => Promise<void>;
-    post: (args: { domainId: string }, pid: number) => Promise<void>;
+    post: (args: { domainId: string }, pid?: number) => Promise<void>;
 }
 
 interface ExamModeHandler {
@@ -213,7 +213,8 @@ const draftOwners = new Set<number>();
 let storedRounds: RoundDoc[] = [];
 let storedAnswers: OfficialAnswer[] = [];
 let storedRecords: Array<{ pid: number; status: number }> = [];
-let savedCode: { _id: ObjectId; setAutoSaveHash: string } | null = null;
+interface CodeReceipt { id: string; hash: string }
+let savedCode: { _id: ObjectId; status: STATUS; setAutoSaveId?: string; setAutoSaveHash?: string; setCodeOperation?: CodeReceipt } | null = null;
 let codeInserts = 0;
 
 const contestPath = requireFromTest.resolve('../src/handler/contest.ts');
@@ -542,13 +543,31 @@ const roundStub = {
     },
 };
 
-const recordStub = {
-    getMulti() {
-        return emptyCursor(savedCode ? [savedCode] : []);
+const taskStub = {
+    coll: {
+        async findOne(query: { domainId: string; rid: ObjectId }) {
+            return query.domainId === DOMAIN && savedCode?._id.equals(query.rid) ? { _id: savedCode._id } : null;
+        },
     },
-    async add() {
+};
+
+const recordStub = {
+    getMulti(domainId: string, query: { contest: ObjectId; uid: number; setRoundId: ObjectId; $or: Record<string, string>[] }) {
+        if (!savedCode) return emptyCursor();
+        expect(domainId).to.equal(DOMAIN);
+        expect(query.contest).to.deep.equal(currentDoc?.docId);
+        expect(query.uid).to.equal(CLIENT_UID);
+        if (storedRounds.length) expect(query.setRoundId).to.deep.equal(storedRounds[0]._id);
+        const match = query.$or.some((condition) => savedCode?.setCodeOperation
+            ? condition['setCodeOperation.id'] === savedCode.setCodeOperation.id
+            : condition.setAutoSaveId === savedCode?.setAutoSaveId);
+        return emptyCursor(match ? [savedCode] : []);
+    },
+    async add(_domainId: string, _pid: number, _uid: number, _lang: string, _code: string, _task: boolean,
+        { setCodeOperation, setAutoSave }: { setCodeOperation?: CodeReceipt; setAutoSave?: CodeReceipt }) {
         codeInserts++;
-        return new ObjectId();
+        savedCode = { _id: new ObjectId(), status: STATUS.STATUS_WAITING, setCodeOperation, setAutoSaveId: setAutoSave?.id, setAutoSaveHash: setAutoSave?.hash };
+        return savedCode._id;
     },
     coll: {
         find(query: { setRoundId?: ObjectId }) {
@@ -613,6 +632,11 @@ const documentStub = {
     __esModule: true as const,
     TYPE_PROBLEM: 10,
     TYPE_CONTEST: 30,
+    collStatus: {
+        async findOneAndUpdate(_filter: unknown, update: { $set: StatusDoc }) {
+            return update.$set;
+        },
+    },
     async set() {
         return undefined;
     },
@@ -714,6 +738,9 @@ const paperHydroojStub = {
         },
     },
     PaperDraftModel: {
+        async clearDrafts() {
+            return undefined;
+        },
         async getDraftsForUser(_domainId: string, _tid: ObjectId, uid: number) {
             draftOwners.add(uid);
             return paperDrafts;
@@ -816,6 +843,7 @@ function paperLoadStub(request: string): unknown {
     if (request === '../model/document') return documentStub;
     if (request === '../model/manual-grade') return { async markManualPending() { return undefined; } };
     if (request === '../model/record') return recordStub;
+    if (request === '../model/task') return taskStub;
     if (request === '../service/server') return paperServerStub;
     if (request === '../service/vigil-bridge') return { async closeSessionOnVigil() { return undefined; } };
     if (request === '../service/student-directory') return { studentDirectory };
@@ -1015,6 +1043,23 @@ function attendedStatus(): StatusDoc {
     return { attend: 1, startAt: at(-30 * 60 * 1000) };
 }
 
+function bindRetake(t: TestContext, liveLimit: number) {
+    const exam = {
+        ...makeContest({ docId: new ObjectId(), rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID] }),
+        examPaperQuotas: { programming: 1 }, examPassScore: 60, examAttemptLimit: 2,
+    };
+    const failed = {
+        ...attendedStatus(), paperFinalizedAt: at(-1000), examPaperPids: [PROBLEM_PID], examAttemptsUsed: 1, score: 40,
+    };
+    const handler = bindPaperRoute('paper_start', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), exam, failed);
+    t.mock.method(contestStub, 'get', async () => ({ ...exam, examAttemptLimit: liveLimit }))
+        .mock.mockImplementationOnce(async () => exam);
+    const write = t.mock.method(documentStub.collStatus, 'findOneAndUpdate');
+    const clear = t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts');
+    const log = t.mock.method(paperHydroojStub.OplogModel, 'log');
+    return { handler, failed, write, clear, log };
+}
+
 async function checkConfiguredClientPaper(entryMode: string, ended: boolean) {
     const tid = new ObjectId();
     const doc = makeContest({ docId: tid, rule: 'exam', ...runningWindow(), entryMode,
@@ -1114,7 +1159,8 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         config.settings.experience = { ...SET_EXPERIENCE_DEFAULTS, autoSaveBeforeEnd: true };
         const doc = makeContest({ docId: tid, rule: 'exam', beginAt: at(-HOUR), endAt: at(HOUR), pids: [PROBLEM_PID], setConfig: config });
         const body = { roundId: new ObjectId().toHexString(), code: 'int main() {}', lang: 'cpp', autoSaveId: '81cb59d2-b927-4ea9-8512-c707a266f71c' };
-        savedCode = { _id: new ObjectId(), setAutoSaveHash: createHash('sha256').update(JSON.stringify([body.roundId, PROBLEM_PID, body.lang, body.code])).digest('hex') };
+        savedCode = { _id: new ObjectId(), status: STATUS.STATUS_ACCEPTED, setAutoSaveId: body.autoSaveId,
+            setAutoSaveHash: createHash('sha256').update(JSON.stringify([body.roundId, PROBLEM_PID, body.lang, body.code])).digest('hex') };
         const handler = bindPaperRoute('paper_submit_code', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, { attend: 1 });
         handler.request = { ...handler.request, method: 'post', params: { pid: String(PROBLEM_PID) }, body };
         await handler.post({ domainId: DOMAIN }, PROBLEM_PID);
@@ -1123,6 +1169,55 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         handler.request.body = { ...body, code: 'changed' };
         expect(await settle(handler.post({ domainId: DOMAIN }, PROBLEM_PID))).to.be.instanceOf(Error);
         expect(codeInserts).to.equal(0);
+    });
+    ['manual', 'manual-first', 'deadline-first'].forEach((mode) => {
+        it(`creates one code record across concurrent requests and retries (${mode})`, async (t) => {
+            Object.assign(setting.langs, parseLang('testcpp: { display: C++ }'));
+            t.after(() => { delete setting.langs.testcpp; });
+            const tid = new ObjectId();
+            const config: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };
+            if (mode !== 'manual') config.settings.experience = { ...SET_EXPERIENCE_DEFAULTS, autoSaveBeforeEnd: true };
+            const doc = makeContest({ docId: tid, rule: 'exam', beginAt: at(-HOUR), endAt: at(HOUR), pids: [PROBLEM_PID], setConfig: config });
+            const roundId = new ObjectId();
+            storedRounds = [{ _id: roundId, domainId: DOMAIN, tid, participantKey: `u:${CLIENT_UID}`, roundNo: 1,
+                state: 'open', startedAt: at(-HOUR / 2), closedAt: null, paperPids: [PROBLEM_PID], total: 0, passed: false,
+                detail: {}, scoreRevision: config.revision }];
+            const submit = async (request: Record<string, unknown>) => {
+                const handler = bindPaperRoute('paper_submit_code', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, { attend: 1 });
+                const body = { roundId: roundId.toHexString(), code: 'int main() {}', lang: 'testcpp', ...request };
+                handler.request = { ...handler.request, method: 'post', params: { pid: String(PROBLEM_PID) }, body };
+                await handler.post({ domainId: DOMAIN }, PROBLEM_PID);
+                return handler.response.body.rid;
+            };
+            const operationId = '81cb59d2-b927-4ea9-8512-c707a266f71c';
+            const manual = { operationId };
+            const deadline = { autoSaveId: operationId };
+            const [first, second] = await Promise.all([
+                submit(mode === 'deadline-first' ? deadline : manual),
+                submit(mode === 'manual-first' ? deadline : manual),
+            ]);
+            expect(second).to.deep.equal(first);
+            expect(await submit(manual)).to.deep.equal(first);
+            expect(savedCode?.setAutoSaveId).to.equal(mode === 'deadline-first' ? operationId : undefined);
+            expect(savedCode?.setCodeOperation?.id).to.equal(mode === 'deadline-first' ? undefined : operationId);
+            const task = t.mock.method(taskStub.coll, 'findOne', async () => null);
+            const retry = mode === 'manual' ? manual : deadline;
+            const unconfirmed = await submit(retry).then(() => null, (error: unknown) => error);
+            expect(unconfirmed).to.be.instanceOf(StubValidationError).and.have.property('message').that.includes('评测队列');
+            expect(codeInserts).to.equal(1);
+            savedCode!.status = STATUS.STATUS_FETCHED;
+            expect(await submit(retry)).to.deep.equal(first);
+            expect(task.mock.callCount()).to.equal(1);
+            const invalid: Record<string, unknown>[] = [{ ...manual, code: 'changed' }, { ...manual, lang: 'other' }, { ...manual, ...deadline }, { operationId: 'bad' }];
+            if (mode === 'manual') invalid.push(deadline);
+            for (const request of invalid) {
+                const result = await submit(request).then(() => null, (error: unknown) => error);
+                expect(result).to.be.instanceOf(StubValidationError);
+            }
+            expect(codeInserts).to.equal(1);
+            expect(await submit({ operationId: '667e6b9c-1111-4dfa-9557-aa477c71e8d8' })).not.to.deep.equal(first);
+            expect(codeInserts).to.equal(2);
+        });
     });
     it('replaces configured contest legacy payloads before returning unreleased results', async () => {
         const tid = new ObjectId();
@@ -1143,6 +1238,29 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(readWorkspace(handler.response.body)?.totals?.score).to.equal(null);
         expect(JSON.stringify(handler.response.body)).not.to.include('legacy-result');
         expect(JSON.stringify(handler.response.body)).not.to.include(SECRET_ANSWER);
+    });
+
+    it('rejects a retake before drawing or writing when the teacher lowers the limit', async (t) => {
+        const { handler, failed, write, clear, log } = bindRetake(t, 1);
+        const error = await settle(handler.post({ domainId: DOMAIN }));
+        expect(error).to.be.instanceOf(StubValidationError).with.property('message', '补考次数已用完');
+        expect(handler.tsdoc).to.equal(failed);
+        expect(problemGets, 'draw pool reads').to.equal(0);
+        expect(write.mock.callCount(), 'paper status writes').to.equal(0);
+        expect(clear.mock.callCount(), 'draft clears').to.equal(0);
+        expect(log.mock.callCount(), 'paper start log entries').to.equal(0);
+    });
+
+    it('draws a retake when the second attempt remains available', async (t) => {
+        const { handler, failed, write, clear, log } = bindRetake(t, 2);
+        await handler.post({ domainId: DOMAIN });
+        expect(handler.response.body.started).to.equal(true);
+        expect(handler.tsdoc?.examPaperPids).to.deep.equal([PROBLEM_PID]);
+        expect(handler.tsdoc).to.have.property('examAttemptsUsed', failed.examAttemptsUsed);
+        expect(problemGets).to.equal(1);
+        expect(write.mock.callCount()).to.equal(1);
+        expect(clear.mock.callCount()).to.equal(1);
+        expect(log.mock.callCount()).to.equal(1);
     });
 
     it('rejects the registered legacy draft GET before reading any configured paper drafts', async () => {

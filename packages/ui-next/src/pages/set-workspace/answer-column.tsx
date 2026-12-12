@@ -1,4 +1,4 @@
-import { isRecord, isOnePerPageKind } from '@hydrooj/common';
+import { isOnePerPageKind } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
 import {
   Braces,
@@ -16,13 +16,14 @@ import { useEffect, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import {
+  answersNonEmpty,
   cellClass,
+  draftPending,
   objectiveVerdictPending,
   sectionHref,
   type CellState,
   type DraftMap,
   type SetWorkspace,
-  type WsDraft,
   type WsFlavor,
   type WsGroup,
   type WsItem,
@@ -93,38 +94,6 @@ function countsTowardProgress(flavor: WsFlavor, state: CellState): boolean {
       throw new TypeError(`unknown flavor ${String(unexpected)}`);
     }
   }
-}
-
-function compareCanonical(left: unknown, right: unknown): number {
-  const a = JSON.stringify(left);
-  const b = JSON.stringify(right);
-  if (a === b) return 0;
-  if (a === undefined) return -1;
-  if (b === undefined) return 1;
-  return a < b ? -1 : 1;
-}
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => canonicalize(item)).sort(compareCanonical);
-  if (!isRecord(value)) return value;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(value).sort()) sorted[key] = canonicalize(value[key]);
-  return sorted;
-}
-
-function canonicalJson(value: unknown): string {
-  const json = JSON.stringify(canonicalize(value));
-  if (typeof json !== 'string') throw new TypeError('canonical JSON is undefined');
-  return json;
-}
-
-function answersNonEmpty(answers: WsDraft['answers']): boolean {
-  return answers !== null && Object.keys(answers).length > 0;
-}
-
-function draftPending(draft: WsDraft | undefined): boolean {
-  if (!draft || !answersNonEmpty(draft.answers)) return false;
-  return canonicalJson(draft.answers) !== canonicalJson(draft.submittedAnswers ?? null);
 }
 
 function overlaysDraft(ws: SetWorkspace): boolean {

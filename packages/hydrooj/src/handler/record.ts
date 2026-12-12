@@ -74,6 +74,7 @@ import {
 import { assertHomeworkAccessOrHide, ContestDetailBaseHandler, hideAssignRestrictedContest } from './contest';
 
 const logger = new Logger('record-handler');
+const INTERNAL_RECORD_FIELDS = ['scoreCancellation', 'setCodeOperation', 'setAutoSaveId', 'setAutoSaveHash'] as const;
 const NON_CONTEST_RECORD_SENTINELS = [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY];
 
 function canSearchRecordStudents(actor: Parameters<typeof canManageTeachContainer>[0], tdoc?: Tdoc) {
@@ -472,7 +473,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                   ),
               )
             : {};
-        rdocs = rdocs.map((rdoc) => omit(rdoc, ['scoreCancellation'])) as RecordDoc[];
+        rdocs = rdocs.map((rdoc) => omit(rdoc, INTERNAL_RECORD_FIELDS)) as RecordDoc[];
         if (tdoc && concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))) {
             const kinds = await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids || []);
             rdocs = rdocs.map((rdoc) => {
@@ -906,7 +907,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         if (this.tdoc && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind);
         }
-        const responseRdoc = formatRecordJudgeMessages(omit(rdoc, ['scoreCancellation']), this.translate.bind(this));
+        const responseRdoc = formatRecordJudgeMessages(omit(rdoc, INTERNAL_RECORD_FIELDS), this.translate.bind(this));
         const recordScoreAction = this.user.hasPerm(PERM.PERM_REJUDGE) ? await getRecordScoreAction(rdoc, true) : null;
         const virtualRecords = !!rdoc.virtualAttemptId;
         const responseBody = {
@@ -1030,7 +1031,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         if (this.request.json) {
             this.response.body = {
                 ...result,
-                rdoc: omit(result.rdoc, ['scoreCancellation']),
+                rdoc: omit(result.rdoc, INTERNAL_RECORD_FIELDS),
             };
             return;
         }
@@ -1546,7 +1547,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             && !homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc))) {
             rdoc = concealObjectiveRecord(rdoc);
         }
-        rdoc = omit(rdoc, ['scoreCancellation']) as RecordDoc;
+        rdoc = omit(rdoc, INTERNAL_RECORD_FIELDS) as RecordDoc;
         rdoc = formatRecordJudgeMessages(rdoc, this.translate.bind(this));
         if (this.liveClientRecordCodeOnly) {
             const codeVisibleRecord = this.canViewCode

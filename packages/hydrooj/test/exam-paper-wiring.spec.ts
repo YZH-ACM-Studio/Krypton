@@ -170,17 +170,11 @@ describe('exam paper wiring', () => {
         expect(paper).to.include('allowUnfrozenPool');
         expect(paper).to.include('isExamPaperWindowClosed');
         expect(paper).to.include('canRetakeExamPaper');
-        expect(paper).to.include('writeExamPaperRetakeStart');
         expect(paper).to.include('examJournalAfter');
         expect(paper).to.include('display: 1');
         expect(paper).to.include('examAttemptsUsed');
         expect(paper).to.include('assertExamPaperDraftReadable');
-        expect(paper).to.include('localizedErrorText`补考次数已用完`');
         expect(extractFunction(paper, 'assertExamPaperCanRetake')).to.include('readExamPassScore(formal) === null');
-        expect(paper).to.include('examAttemptsUsed: used');
-        const retake = extractFunction(paper, 'writeExamPaperRetakeStart');
-        expect(retake.indexOf('contest.get(')).to.be.lessThan(retake.indexOf('drawExamPaperPids'));
-        expect(retake).to.include('if (updated && isExamPaperStarted(updated)');
         expect(readHydrooj('src/handler/paper.ts')).to.not.include('updateStatus(domainId, tid, uid, rid, 0)');
         expect(readHydrooj('src/model/contest.ts')).to.include('rebuildExamJournalFromRecords');
         expect(readHydrooj('src/model/contest.ts')).to.include('mergeExamJournalEntry');

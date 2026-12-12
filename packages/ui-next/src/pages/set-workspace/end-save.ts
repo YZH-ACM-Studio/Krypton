@@ -22,8 +22,12 @@ function key(ws: SetWorkspace, owner: DraftOwner): string {
   return `set-end-save:${codeDraftScope(ws, owner)}`;
 }
 
-export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner): EndCodeDraft[] {
-  const raw = sessionStorage.getItem(key(ws, owner));
+// Keep failed writes visible to manual retries and the deadline timer in this tab.
+const unsynced = new Map<string, { rows: EndCodeDraft[]; readError?: unknown }>();
+type CacheWarning = (cause: unknown) => void;
+
+function storedDrafts(scope: string): EndCodeDraft[] {
+  const raw = sessionStorage.getItem(scope);
   if (raw === null) return [];
   const value: unknown = JSON.parse(raw);
   if (!Array.isArray(value)) throw new Error('结束前代码草稿格式无效。');
@@ -45,20 +49,64 @@ export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner): EndCodeD
   });
 }
 
-export function rememberEndCode(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string): string | undefined {
-  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
-  const rows = readEndCodeDrafts(ws, owner);
-  const prior = rows.find((row) => row.pid === pid);
-  if (prior?.code === code && prior.lang === lang) return prior.autoSaveId;
-  const autoSaveId = createRequestId();
-  sessionStorage.setItem(key(ws, owner), JSON.stringify([...rows.filter((row) => row.pid !== pid), { pid, code, lang, autoSaveId }]));
-  return autoSaveId;
+export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, warn?: CacheWarning): EndCodeDraft[] {
+  const scope = key(ws, owner);
+  const local = unsynced.get(scope);
+  if (local) {
+    if ('readError' in local) warn?.(local.readError);
+    return local.rows;
+  }
+  try {
+    return storedDrafts(scope);
+  } catch (cause) {
+    if (!warn) throw cause;
+    warn(cause);
+    // Leave unreadable drafts untouched. Keep new operations in this tab until reload.
+    const rows: EndCodeDraft[] = [];
+    unsynced.set(scope, { rows, readError: cause });
+    return rows;
+  }
 }
 
-export function acknowledgeEndCode(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string) {
-  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound) return;
-  const rows = readEndCodeDrafts(ws, owner);
-  sessionStorage.setItem(key(ws, owner), JSON.stringify(rows.filter((row) => row.pid !== pid || row.code !== code || row.lang !== lang)));
+function writeDrafts(scope: string, rows: EndCodeDraft[], warn?: CacheWarning) {
+  const local = unsynced.get(scope);
+  if (local && 'readError' in local) {
+    local.rows = rows;
+    if (!warn) throw local.readError;
+    return;
+  }
+  try {
+    if (rows.length) sessionStorage.setItem(scope, JSON.stringify(rows));
+    else sessionStorage.removeItem(scope);
+    unsynced.delete(scope);
+  } catch (cause) {
+    unsynced.set(scope, { rows });
+    if (!warn) throw cause;
+    warn(cause);
+  }
+}
+
+export function rememberEndCode(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string): string | undefined {
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
+  return rememberCodeSubmission(ws, owner, pid, code, lang);
+}
+
+// A manual retry and the optional deadline save share one request until its record is acknowledged.
+export function rememberCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string, warn?: CacheWarning): string {
+  const rows = readEndCodeDrafts(ws, owner, warn);
+  const prior = rows.find((row) => row.pid === pid);
+  const scope = key(ws, owner);
+  const draft = prior?.code === code && prior.lang === lang ? prior : { pid, code, lang, autoSaveId: createRequestId() };
+  if (draft !== prior || unsynced.has(scope)) writeDrafts(scope, [...rows.filter((row) => row.pid !== pid), draft], warn);
+  return draft.autoSaveId;
+}
+
+export function acknowledgeCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid: number, operationId: string, warn: CacheWarning = (cause) => {
+  console.error('Failed to clear submitted code from session storage', { tid: ws.tid, pid, cause });
+}) {
+  const rows = readEndCodeDrafts(ws, owner, warn);
+  if (!rows.some((row) => row.pid === pid && row.autoSaveId === operationId)) return;
+  writeDrafts(key(ws, owner), rows.filter((row) => row.pid !== pid), warn);
 }
 
 export function endSaveDue(ws: SetWorkspace, now: number): boolean {
@@ -68,7 +116,7 @@ export function endSaveDue(ws: SetWorkspace, now: number): boolean {
 }
 
 export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, post: (url: string, body: Record<string, unknown>, message: string) => Promise<unknown>) {
-  if (!ws.officialRound || !ws.urls.submitCode) return;
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.urls.submitCode) return;
   const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
   for (const row of readEndCodeDrafts(ws, owner)) {
     const item = visible.get(row.pid);
@@ -80,7 +128,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
       filled = Object.values(regions).some((value: string) => value.trim().length > 0);
     }
     if (!filled) {
-      acknowledgeEndCode(ws, owner, row.pid, row.code, row.lang);
+      acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
       continue;
     }
     const result = await post(
@@ -88,7 +136,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
       { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
       '结束前保存代码失败。',
     );
-    if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string') throw new Error('保存代码响应缺少提交记录。');
-    acknowledgeEndCode(ws, owner, row.pid, row.code, row.lang);
+    if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
+    acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
   }
 }

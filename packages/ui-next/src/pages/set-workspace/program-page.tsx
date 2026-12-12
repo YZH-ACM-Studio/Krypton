@@ -1,5 +1,5 @@
 import { isRecord, paperAward } from '@hydrooj/common';
-import { rememberEndCode, acknowledgeEndCode, codeDraftScope } from './end-save';
+import { rememberEndCode, rememberCodeSubmission, acknowledgeCodeSubmission, codeDraftScope } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
 import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, validateSaveItems } from './answers';
@@ -875,6 +875,7 @@ function ProgramProblemPageImpl({
   const [result, setResult] = useState<WorkspaceJudgeResult | null>(null);
   const [deferred, setDeferred] = useState(false);
   const [error, setError] = useState('');
+  const [cacheWarning, setCacheWarning] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [verifyAttempts, setVerifyAttempts] = useState<VerifyAttempt[]>([]);
   const [regionGrades, setRegionGrades] = useState<Record<string, RegionGrade>>({});
@@ -931,6 +932,7 @@ function ProgramProblemPageImpl({
     setResult(null);
     setDeferred(false);
     setError('');
+    setCacheWarning('');
     setVerifyAttempts([]);
     setRegionGrades({});
     regionStamp.current = {};
@@ -1118,6 +1120,7 @@ function ProgramProblemPageImpl({
     submittingRef.current = true;
     setSubmitting(true);
     setError('');
+    setCacheWarning('');
     setDeferred(false);
     setResult(null);
     try {
@@ -1182,8 +1185,18 @@ function ProgramProblemPageImpl({
         posted = await submitProgram(source, nextLang);
       } else if (ws.officialRound !== undefined) {
         if (!ws.officialRound || !ws.urls.submitCode) throw new Error('当前没有可提交的作答轮次，请刷新页面。');
-        const autoSaveId = rememberEndCode(ws, bs, item.pid, source, nextLang);
-        posted = await postJson(fillToken(ws.urls.submitCode, '__PID__', String(item.pid)), { code: source, lang: nextLang, roundId: ws.officialRound.id, ...(autoSaveId ? { autoSaveId } : {}) }, SUBMIT_FAILURE);
+        const operationId = rememberCodeSubmission(ws, bs, item.pid, source, nextLang, (cause) => {
+          console.error('Failed to cache code submission', { tid: ws.tid, pid: item.pid, cause });
+          setCacheWarning('本机无法保存提交编号，如需重试请保持当前页面打开。');
+        });
+        posted = await postJson(fillToken(ws.urls.submitCode, '__PID__', String(item.pid)), {
+          code: source, lang: nextLang, roundId: ws.officialRound.id, operationId,
+        }, SUBMIT_FAILURE);
+        if (typeof posted.rid !== 'string' || !posted.rid.trim()) throw new TypeError('提交响应缺少记录编号');
+        acknowledgeCodeSubmission(ws, bs, item.pid, operationId, (cause) => {
+          console.error('Failed to clear code submission cache', { tid: ws.tid, pid: item.pid, rid: posted.rid, cause });
+          setCacheWarning('代码已提交，本机未能清除提交缓存。');
+        });
       } else if (ws.kind === 'paper') {
         if (!ws.urls.draftUpsert || !ws.urls.submitCode) throw new TypeError('试卷提交地址缺失。');
         await postForm(
@@ -1201,7 +1214,6 @@ function ProgramProblemPageImpl({
         posted = await submitProgram(source, nextLang);
       }
       const outcome = classifySubmit(posted);
-      if (!ws.practice && !contestPostPractice) acknowledgeEndCode(ws, bs, item.pid, source, nextLang);
       if (!mounted.current) return;
       const immediateResult = ws.practice && isRecord(posted.result) && posted.result.done === true && typeof posted.result.status === 'number'
         ? parseRecord(posted.result)
@@ -1476,6 +1488,7 @@ function ProgramProblemPageImpl({
                 {acceptedText?.score != null ? <Badge variant="outline">得分 {acceptedText.score}</Badge> : null}
               </div>
             ) : null}
+            {cacheWarning ? <div className="shrink-0 px-3 py-2"><Alert tone="warning">{cacheWarning}</Alert></div> : null}
             {error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{error}</Alert></div> : null}
             {practice ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{practice}</p> : null}
             {paperHint ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{paperHint}</p> : null}

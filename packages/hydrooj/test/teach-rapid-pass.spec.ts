@@ -87,6 +87,12 @@ describe('rapid pass queries on isolated MongoDB', () => {
             ...record, setRoundId: endSave, uid: 9, pid, setAutoSaveId: 'end', setAcceptedAt: clock(3000),
         })));
         deepEqual(await loadRapidPassEvidence(db, 'd', tid, rule), {});
+        const manual = await addRound('u:10', 1);
+        await db.collection('record').insertMany([1, 2, 3, 4].map((pid) => ({
+            ...record, setRoundId: manual, uid: 10, pid, setCodeOperation: { id: `manual-${pid}`, hash: `hash-${pid}` },
+            setAcceptedAt: clock(1800 + 20 * pid),
+        })));
+        deepEqual(await loadRapidPassEvidence(db, 'd', tid, rule), { 10: { ...all, seconds: 60, fromStart: false } });
     });
 
     it('uses the retained legacy attempt and never treats a common homework opening time as personal', async () => {

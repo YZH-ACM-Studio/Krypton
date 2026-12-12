@@ -19,7 +19,7 @@ import { useExamNow } from '@/lib/exam-server-clock';
 import { createRequestId } from '@/lib/request-id';
 import { formatMoment } from '@/pages/problem-sets/model';
 import { parseDraftList, SAVE_HAS_NEW_EDITS, saveRejection, validateSaveItems } from '@/pages/set-workspace/answers';
-import { isContestPostPractice, type DraftMap, type SetWorkspace, type WorkspaceProblem, type WsDraft, type WsGroup, type WsItem } from '@/pages/set-workspace/model';
+import { draftPending, isContestPostPractice, pendingCount, type DraftMap, type SetWorkspace, type WorkspaceProblem, type WsDraft, type WsGroup, type WsItem } from '@/pages/set-workspace/model';
 import { postForm, postJson } from '@/pages/teach/api';
 import { WorkspaceAttachments } from './problem-layout';
 import { WorkspaceSubjectiveEditor } from './subjective-editor';
@@ -27,6 +27,7 @@ import { WorkspaceSubjectiveEditor } from './subjective-editor';
 const SAVE_FALLBACK = '保存答案失败。';
 const SAVE_SHAPE = '保存返回的数据格式不对。';
 const SAVE_PENDING = '正在保存答案，请稍后再操作。';
+const LEGACY_DRAFT_CONCURRENCY = 4;
 
 export interface ObjectiveAnswerActions {
   hasUnsaved: () => boolean;
@@ -102,6 +103,20 @@ function sameAnswers(left: AnswerMap, right: AnswerMap): boolean {
     } else if (a !== b) return false;
   }
   return true;
+}
+
+async function saveLegacyDraft(ws: SetWorkspace, pid: number, answers: AnswerMap) {
+  const template = ws.urls.draftUpsert;
+  if (!template?.includes('__PID__')) throw new Error('缺少草稿保存地址，请刷新页面。');
+  const url = template.replace('__PID__', String(pid));
+  const response = await postForm(url, new URLSearchParams({ answers: JSON.stringify(answers) }), SAVE_FALLBACK);
+  if (ws.kind === 'homework') {
+    if (response.ok !== true) throw new TypeError(SAVE_SHAPE);
+  } else {
+    if (!isRecord(response.draft) || response.draft.pid !== pid) throw new TypeError(SAVE_SHAPE);
+    const saved = parseDraftList({ drafts: [response.draft] }).get(pid)?.answers;
+    if (!saved || !sameAnswers(saved, answers)) throw new Error('保存的答案与本次修改不一致，请刷新核对。');
+  }
 }
 
 function answerFilled(value: string | string[] | undefined): boolean {
@@ -391,7 +406,8 @@ function ObjectiveQuestion({
   );
 }
 
-function officialItem(item: WsItem, draft: WsDraft | undefined): WsItem {
+function officialItem(item: WsItem, draft: WsDraft | undefined, legacyHomework: boolean): WsItem {
+  if (legacyHomework && draftPending(draft)) return { ...item, state: 'draft', lastScore: null };
   if (draft?.version === undefined) return item;
   const results = Object.values(draft.judgeResult ?? {});
   const state = results.length > 0
@@ -557,13 +573,16 @@ function ObjectiveKindPageImpl({
   const touchedKeysRef = useRef(new Map<number, Set<string>>());
   const versionsRef = useRef(new Map([...drafts].map(([pid, draft]) => [pid, draft.version ?? 0])));
   const pendingSaveRef = useRef<{ operationId: string; roundId: string; kind: ProblemKind; items: Array<{ pid: number; body: AnswerMap; baseVersion: number }> } | null>(null);
+  const unconfirmedDrafts = useRef(new Set<number>());
   const savedAnswersRef = useRef(new Map<number, AnswerMap>());
   const savingRef = useRef(false);
   const aliveRef = useRef(true);
   const gradeGenRef = useRef(new Map<number, number>());
   const gradingRef = useRef(false);
   const savedAnswer = (pid: number): AnswerMap => savedAnswersRef.current.get(pid) ?? storedAnswers(draftsRef.current, pid);
-  const unsavedItems = () => group.items.filter((item) => !item.excluded && !sameAnswers(answersRef.current.get(item.pid) ?? {}, savedAnswer(item.pid)));
+  const unsavedItems = () => group.items.filter(({ pid, excluded }) => !excluded && (
+    unconfirmedDrafts.current.has(pid) || !sameAnswers(answersRef.current.get(pid) ?? {}, savedAnswer(pid))
+  ));
   const groupKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}:${group.items.map((item) => item.pid).join(',')}`;
   const seededKey = useRef(groupKey);
   if (seededKey.current !== groupKey) {
@@ -624,16 +643,49 @@ function ObjectiveKindPageImpl({
     });
   };
 
+  const saveLegacyAnswers = async (): Promise<boolean> => {
+    const items = unsavedItems().map(({ pid }) => ({ pid, body: copyAnswers(answersRef.current.get(pid) ?? {}) }));
+    const nextDrafts = new Map(draftsRef.current);
+    for (let i = 0; i < items.length; i += LEGACY_DRAFT_CONCURRENCY) {
+      const batch = items.slice(i, i + LEGACY_DRAFT_CONCURRENCY);
+      setSavingPids(new Set(batch.map(({ pid }) => pid)));
+      const results = await Promise.allSettled(batch.map(({ pid, body }) => saveLegacyDraft(ws, pid, body)));
+      if (!aliveRef.current) return false;
+      for (const [index, result] of results.entries()) {
+        const { pid, body } = batch[index];
+        if (result.status === 'rejected') {
+          // A lost response can leave the server ahead of the last acknowledged answer.
+          unconfirmedDrafts.current.add(pid);
+          setError(pid, errorText(result.reason));
+          continue;
+        }
+        unconfirmedDrafts.current.delete(pid);
+        savedAnswersRef.current.set(pid, body);
+        if (sameAnswers(answersRef.current.get(pid) ?? {}, body)) touchedKeysRef.current.delete(pid);
+        nextDrafts.set(pid, { answers: body, submittedAnswers: nextDrafts.get(pid)?.submittedAnswers ?? null });
+        setError(pid, null);
+      }
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed || i + batch.length === items.length) {
+        draftsRef.current = nextDrafts;
+        onDraftsChangeRef.current(nextDrafts);
+        if (failed) throw failed.reason;
+      }
+    }
+    return unsavedItems().length === 0;
+  };
+
   const saveAnswers = async (): Promise<boolean> => {
     if (savingRef.current) throw new Error(SAVE_PENDING);
     if (verifyUrl || inputsDisabled) throw new Error('当前不能保存答案。');
     if (!pendingSaveRef.current && unsavedItems().length === 0) return true;
-    const url = ws.urls.saveAnswers;
-    const roundId = ws.officialRound?.id;
-    if (!url || !roundId) throw new Error('当前没有可保存的作答轮次，请刷新页面。');
     savingRef.current = true;
     setSubmitting(true);
     try {
+      if (ws.officialRound === undefined) return await saveLegacyAnswers();
+      const url = ws.urls.saveAnswers;
+      const roundId = ws.officialRound?.id;
+      if (!url || !roundId) throw new Error('当前没有可保存的作答轮次，请刷新页面。');
       if (!pendingSaveRef.current) {
         const items = unsavedItems().map(({ pid }) => ({
           pid,
@@ -694,6 +746,7 @@ function ObjectiveKindPageImpl({
   const discardAnswers = () => {
     if (pendingSaveRef.current) throw new Error('上次保存结果尚未确认，请先重试保存。');
     if (savingRef.current) throw new Error(SAVE_PENDING);
+    unconfirmedDrafts.current.clear();
     touchedKeysRef.current.clear();
     const restored = new Map(group.items.map((item) => [item.pid, copyAnswers(savedAnswer(item.pid))]));
     answersRef.current = restored;
@@ -813,9 +866,10 @@ function ObjectiveKindPageImpl({
     });
   }, []);
 
+  const legacyHomework = ws.kind === 'homework' && ws.officialRound === undefined;
   const officialItems = useMemo(
-    () => new Map(group.items.map((item) => [item.pid, officialItem(item, drafts.get(item.pid))] as const)),
-    [group.items, drafts],
+    () => new Map(group.items.map((item) => [item.pid, officialItem(item, drafts.get(item.pid), legacyHomework)] as const)),
+    [group.items, drafts, legacyHomework],
   );
 
   const toggleColumn = () => {
@@ -827,6 +881,8 @@ function ObjectiveKindPageImpl({
 
   const pending = Math.max(unsavedItems().length, pendingSaveRef.current?.items.length ?? 0);
   const answered = group.items.filter((item) => problemAnswered(answers.get(item.pid))).length;
+  const homeworkSubmit = legacyHomework ? ws.urls.submitKind : null;
+  const unsubmitted = homeworkSubmit ? pendingCount(group, drafts) : 0;
   const lockKind = paperLockKind(group.kind);
   const canLock = ws.kind === 'paper' && ws.paper?.submitByKind === true && lockKind !== null && !lockedKind;
 
@@ -837,10 +893,13 @@ function ObjectiveKindPageImpl({
         return;
       }
       setSubmitting(true);
-      if (!lockKind) throw new TypeError(`kind ${group.kind} cannot be locked`);
-      const url = ws.urls.lockKind;
-      if (!url) throw new TypeError('lockKind is missing');
-      await postForm(url, new URLSearchParams({ kind: lockKind }), '提交本题型失败。');
+      if (homeworkSubmit) {
+        const result = await postForm(homeworkSubmit, new URLSearchParams({ kind: group.kind }), '提交本题型失败。');
+        if (!Array.isArray(result.rids) || result.count !== result.rids.length) throw new TypeError('提交返回的数据格式不对。');
+      } else {
+        if (!lockKind || !ws.urls.lockKind) throw new TypeError('缺少题型锁定信息，请刷新页面。');
+        await postForm(ws.urls.lockKind, new URLSearchParams({ kind: lockKind }), '提交本题型失败。');
+      }
       window.location.reload();
     } catch (error) {
       toast.error(errorText(error));
@@ -874,7 +933,7 @@ function ObjectiveKindPageImpl({
               saving={savingPids.has(item.pid)}
               error={errors.get(item.pid) ?? null}
               flagged={flaggedPids.has(item.pid)}
-              hideVerdict={!sameAnswers(itemAnswers, savedItemAnswers)}
+              hideVerdict={unconfirmedDrafts.current.has(item.pid) || !sameAnswers(itemAnswers, savedItemAnswers)}
               verifyMode={verifyUrl !== null}
               questionGrades={questionGrades.get(item.pid)}
               author={ownerName(problem.raw, bootstrap.udict)}
@@ -903,39 +962,32 @@ function ObjectiveKindPageImpl({
         <div className="flex shrink-0 items-center justify-center border-t border-line bg-surface px-4 py-2 text-sm text-fg-subtle">
           <ObjectiveReadOnlyNote ws={ws} generatedAt={bootstrap.generatedAt} />
         </div>
-      ) : ws.kind === 'homework' ? (
+      ) : (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2 text-sm">
           <p className="min-w-0 text-fg-muted">
-            {`已作答 ${answered} / ${group.items.length}${pending > 0 ? ` · 还有 ${pending} 道题的修改未保存` : ''}`}
+            {ws.kind === 'homework' ? `已作答 ${answered} / ${group.items.length}` : `已作答 ${ws.totals.answered} / ${ws.totals.problemCount}`}
+            {pending > 0 ? ` · 还有 ${pending} 道题的修改未保存` : null}
+            {unsubmitted > 0 ? ` · ${unsubmitted} 道题已保存未提交` : null}
           </p>
           <Button
             type="button"
-            variant="primary"
+            variant={homeworkSubmit ? 'secondary' : 'primary'}
             size="sm"
             disabled={pending === 0 || submitting || inputsDisabled}
             onClick={onSave}
           >
             {pending > 0 ? `保存本题型答案（${pending} 道）` : '保存本题型答案'}
           </Button>
-        </div>
-      ) : (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2 text-sm">
-          <p className="min-w-0 text-fg-muted">{`已作答 ${ws.totals.answered} / ${ws.totals.problemCount}${pending > 0 ? ` · 还有 ${pending} 道题的修改未保存` : ''}`}</p>
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            disabled={pending === 0 || submitting || inputsDisabled}
-            onClick={onSave}
-          >
-            {pending > 0 ? `保存本题型答案（${pending} 道）` : '保存本题型答案'}
-          </Button>
-          {canLock ? (
+          {homeworkSubmit ? (
+            <Button type="button" variant="primary" size="sm" disabled={submitting || (pending === 0 && unsubmitted === 0)} onClick={() => void runConfirmed()}>
+              {`提交${group.name}`}
+            </Button>
+          ) : canLock ? (
             <Button type="button" variant="secondary" size="sm" disabled={submitting} onClick={() => setLockOpen(true)}>
               {`提交${group.name}`}
             </Button>
           ) : (
-            ws.action.canFinalize ? <span className="text-fg-subtle">{CORNER_NOTE}</span> : null
+            ws.kind !== 'homework' && ws.action.canFinalize ? <span className="text-fg-subtle">{CORNER_NOTE}</span> : null
           )}
         </div>
       )}

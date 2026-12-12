@@ -2307,6 +2307,7 @@ export async function applyProjection(tdoc: Tdoc, rdoc: RecordDoc, udoc: User): 
     if (udoc.own(tdoc) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST)) return rdoc;
     const output = { ...rdoc };
     delete output.scoreCancellation;
+    delete output.setCodeOperation;
     delete output.setAutoSaveId;
     delete output.setAutoSaveHash;
     // Problem-status entries contain a rid, while record lists include the round binding directly.

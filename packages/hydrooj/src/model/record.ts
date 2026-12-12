@@ -70,12 +70,12 @@ export default class RecordModel {
     static RECORD_GENERATE = new ObjectId('000000000000000000000001');
     static RECORD_VERIFY = new ObjectId('000000000000000000000002');
 
-    static async submissionPriority(uid: number, base: number = 0) {
+    static async submissionPriority(uid: number, base: number = 0, additionalPending = 0) {
         const timeRecent = await RecordModel.coll
             .find({ _id: { $gte: Time.getObjectID(moment().add(-30, 'minutes')) }, uid, rejudged: { $ne: true } })
             .project({ time: 1, status: 1, manualPending: 1 })
             .toArray();
-        const pending = timeRecent.filter(
+        const pending = additionalPending + timeRecent.filter(
             (i) =>
                 [STATUS.STATUS_WAITING, STATUS.STATUS_FETCHED, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING].includes(i.status) && !i.manualPending,
         ).length;
@@ -269,6 +269,7 @@ export default class RecordModel {
             practiceContext?: TrustedPracticeContextReference;
             virtualAttemptId?: ObjectId;
             sourceContestId?: ObjectId;
+            setCodeOperation?: RecordDoc['setCodeOperation'];
             setAutoSave?: { id: string; hash: string };
             setPractice?: RecordDoc['setPractice'];
             setPracticePretest?: RecordDoc['setPracticePretest'];
@@ -310,6 +311,7 @@ export default class RecordModel {
         if (args.files) data.files = args.files;
         if (args.hackTarget) data.hackTarget = args.hackTarget;
         if (args.notify) data.notify = true;
+        if (args.setCodeOperation) data.setCodeOperation = args.setCodeOperation;
         if (args.setAutoSave) {
             data.setAutoSaveId = args.setAutoSave.id;
             data.setAutoSaveHash = args.setAutoSave.hash;
@@ -409,6 +411,10 @@ export default class RecordModel {
                 data.contestTeamId = capability.teamId;
             }
         }
+        // Count the pending request before persisting its retry key, so a failed lookup leaves no orphaned receipt.
+        const basePriority = args.type === 'pretest' ? -20 : isContest ? 50 : 0;
+        const preparedPriority = addTask && (args.setCodeOperation || args.setAutoSave)
+            ? await RecordModel.submissionPriority(uid, basePriority, 1) : undefined;
         let res;
         try {
             if (isContest && args.contest && !args.virtualAttemptId && !args.practiceContext && args.type !== 'verify') {
@@ -449,11 +455,17 @@ export default class RecordModel {
         }
         bus.broadcast('record/change', data);
         if (addTask) {
-            const priority = await RecordModel.submissionPriority(uid, args.type === 'pretest' ? -20 : isContest ? 50 : 0);
-            await RecordModel.judge(domainId, data, priority, isContest ? { detail: false } : {}, {
-                type: args.type,
-                rejudge: data.rejudged,
-            });
+            const priority = preparedPriority ?? await RecordModel.submissionPriority(uid, basePriority);
+            try {
+                const queued = await RecordModel.judge(domainId, data, priority, isContest ? { detail: false } : {}, {
+                    type: args.type,
+                    rejudge: data.rejudged,
+                });
+                if (preparedPriority !== undefined && !queued?.[0]) throw new Error('Judge task receipt missing');
+            } catch (error) {
+                logger.error('Judge enqueue failed domain=%s pid=%d uid=%d rid=%s error=%o', domainId, pid, uid, data._id, error);
+                throw error;
+            }
         }
         return res.insertedId;
     }

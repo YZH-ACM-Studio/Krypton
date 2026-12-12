@@ -563,7 +563,7 @@ export function SetWorkspacePage(): ReactElement {
   };
 
   const confirmFinalize = (discard = false) => {
-    if (finalizeLock.current) return;
+    if (waitingForDrafts || finalizeLock.current) return;
     finalizeLock.current = true;
     setFinalizePending(true);
     setFinalizeError(null);
@@ -708,7 +708,7 @@ export function SetWorkspacePage(): ReactElement {
       practicePid={practicePid}
       onNavigate={navigateProblem}
       column={columnProps && !collapsed ? <AnswerColumn {...columnProps} /> : null}
-      onFinalize={ws.paper && waitingForDrafts ? undefined : () => {
+      onFinalize={waitingForDrafts ? undefined : () => {
         const unsaved = objectiveAnswers.current?.hasUnsaved() ?? false;
         setFinalizeUnsaved(unsaved);
         setFinalizeError(unsaved ? UNSAVED_NOTE : null);

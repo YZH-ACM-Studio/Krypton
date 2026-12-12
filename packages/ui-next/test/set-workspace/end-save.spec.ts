@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  acknowledgeEndCode,
+  acknowledgeCodeSubmission,
   endSaveDue,
   readEndCodeDrafts,
+  rememberCodeSubmission,
   rememberEndCode,
   saveEndCodeDrafts,
 } from '../../src/pages/set-workspace/end-save';
@@ -105,15 +106,47 @@ describe('optional end-of-round code saving', () => {
     expect(readEndCodeDrafts(ws, owner)).toEqual([]);
   });
 
+  it('renews a pending manual operation on code or language changes without enabling deadline saves', async () => {
+    const ws = workspace();
+    ws.rules!.autoSaveBeforeEnd = false;
+    const first = rememberCodeSubmission(ws, owner, 1, 'first', 'cc');
+    const changed = rememberCodeSubmission(ws, owner, 1, 'second', 'cc');
+    const switched = rememberCodeSubmission(ws, owner, 1, 'second', 'py');
+    expect(new Set([first, changed, switched]).size).toBe(3);
+    acknowledgeCodeSubmission(ws, owner, 1, changed);
+    expect(rememberCodeSubmission(ws, owner, 1, 'second', 'py')).toBe(switched);
+    const post = vi.fn();
+    await saveEndCodeDrafts(ws, owner, post);
+    expect(post).not.toHaveBeenCalled();
+    acknowledgeCodeSubmission(ws, owner, 1, switched);
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
+  });
+
+  it('keeps page-local retries separate from unreadable session data', () => {
+    const ws = workspace();
+    ws.officialRound!.id = 'unreadable-round';
+    const key = 'set-end-save:["system",7,"set-1","unreadable-round",false]';
+    sessionStorage.setItem(key, 'corrupt');
+    const warn = vi.fn();
+    const first = rememberCodeSubmission(ws, owner, 1, 'answer', 'cc', warn);
+    expect(warn).toHaveBeenCalledWith(expect.any(SyntaxError));
+    expect(rememberCodeSubmission(ws, owner, 1, 'answer', 'cc', warn)).toBe(first);
+    acknowledgeCodeSubmission(ws, owner, 1, first, warn);
+    expect(rememberCodeSubmission(ws, owner, 1, 'answer', 'cc', warn)).not.toBe(first);
+    expect(() => rememberEndCode(ws, owner, 1, 'edited', 'cc')).toThrow(SyntaxError);
+    expect(readEndCodeDrafts(ws, owner)[0].code).toBe('edited');
+    expect(sessionStorage.getItem(key)).toBe('corrupt');
+  });
+
   it('does not erase edits made in flight or submit an already acknowledged draft', async () => {
     const ws = workspace();
     rememberEndCode(ws, owner, 1, 'first', 'cc');
     const first = readEndCodeDrafts(ws, owner)[0];
     rememberEndCode(ws, owner, 1, 'second', 'cc');
-    acknowledgeEndCode(ws, owner, 1, 'first', 'cc');
+    acknowledgeCodeSubmission(ws, owner, 1, first.autoSaveId);
     expect(readEndCodeDrafts(ws, owner)[0]).toMatchObject({ code: 'second' });
     expect(readEndCodeDrafts(ws, owner)[0].autoSaveId).not.toBe(first.autoSaveId);
-    acknowledgeEndCode(ws, owner, 1, 'second', 'cc');
+    acknowledgeCodeSubmission(ws, owner, 1, readEndCodeDrafts(ws, owner)[0].autoSaveId);
     const post = vi.fn();
     await saveEndCodeDrafts(ws, owner, post);
     expect(post).not.toHaveBeenCalled();

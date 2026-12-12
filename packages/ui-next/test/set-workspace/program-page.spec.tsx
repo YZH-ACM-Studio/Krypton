@@ -441,8 +441,103 @@ describe('program problem page', () => {
     mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
     await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
-    expect(transport.postJson.mock.calls[0]?.slice(0, 2)).toEqual([`/paper/${TID}/submit-code/1001`, { code: CODE, lang: 'cc.cc17', roundId: 'round-2' }]);
+    expect(transport.postJson.mock.calls[0]?.slice(0, 2)).toEqual([`/paper/${TID}/submit-code/1001`, { code: CODE, lang: 'cc.cc17', roundId: 'round-2', operationId: expect.any(String) }]);
     expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('reuses manual code requests after a lost receipt and creates a new operation only after acknowledgement', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001);
+    const ws = workspace({
+      kind: 'paper',
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    const open = () => mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    seedCode(ws, 1001);
+    transport.postJson.mockRejectedValueOnce(new Error('连接中断')).mockResolvedValueOnce({ url: '/login' });
+    const view = open();
+    clickSubmit();
+    await screen.findByText('连接中断');
+    const first = jsonCalls()[0].body;
+    expect(first.operationId).toEqual(expect.any(String));
+    expect(first).not.toHaveProperty('autoSaveId');
+    await saveEndCodeDrafts(ws, bootstrap(), transport.postJson);
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    view.unmount();
+    open();
+    clickSubmit();
+    await screen.findByText('提交响应缺少记录编号');
+    expect(jsonCalls()[1].body).toEqual(first);
+    await act(async () => clickSubmit());
+    expect(jsonCalls()[2].body).toEqual(first);
+    await act(async () => clickSubmit());
+    expect(jsonCalls()[3].body.operationId).not.toBe(first.operationId);
+  });
+
+  it('submits and retries in this tab even if the browser cannot store or clear its operation ID', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001);
+    const ws = workspace({
+      kind: 'paper',
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    seedCode(ws, 1001);
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    const fail = () => { throw new DOMException('full', 'QuotaExceededError'); };
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(fail);
+    const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(fail);
+    try {
+      transport.postJson.mockRejectedValueOnce(new Error('连接中断'));
+      clickSubmit();
+      await screen.findByText('连接中断');
+      expect(screen.getByText(/本机无法保存提交编号/)).toBeInTheDocument();
+      const first = jsonCalls()[0].body;
+      expect(first.operationId).toEqual(expect.any(String));
+      await act(async () => clickSubmit());
+      expect(jsonCalls()[1].body).toEqual(first);
+      expect(screen.getByText(/代码已提交，本机未能清除提交缓存/)).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).toBeNull();
+      await act(async () => clickSubmit());
+      expect(jsonCalls()[2].body.operationId).not.toBe(first.operationId);
+      expect(screen.queryByText(/提交缓存/)).toBeNull();
+    } finally {
+      write.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  it('shares the operation ID with a concurrent deadline save while preserving manual submission semantics', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001);
+    const ws = workspace({
+      kind: 'paper',
+      rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    act(() => replaceEditor(CODE));
+    const delayed = Promise.withResolvers<{ rid: string }>();
+    const post = vi.fn(() => delayed.promise);
+    const automatic = saveEndCodeDrafts(ws, bootstrap(), post);
+    await act(async () => clickSubmit());
+    const manual = jsonCalls()[0].body;
+    expect(manual.operationId).toEqual(expect.any(String));
+    expect(post).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ autoSaveId: manual.operationId }), expect.any(String));
+    transport.postJson.mockRejectedValueOnce(new Error('连接中断'));
+    clickSubmit();
+    await screen.findByText('连接中断');
+    const next = jsonCalls()[1].body;
+    expect(next.operationId).not.toBe(manual.operationId);
+    delayed.resolve({ rid: RID });
+    await automatic;
+    await act(async () => clickSubmit());
+    expect(jsonCalls()[2].body).toEqual(next);
   });
 
   it('restores code only in its own domain, account, set, round and problem', async () => {

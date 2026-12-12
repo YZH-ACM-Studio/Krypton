@@ -1,4 +1,4 @@
-import { formalSetEnd, readStoredSetConfig } from '@hydrooj/common';
+import { formalSetEnd, readStoredSetConfig, STATUS } from '@hydrooj/common';
 import { createHash } from 'node:crypto';
 /**
  * Paper-mode HTTP routes — answer-sheet save/lock/submit/finalize for
@@ -97,6 +97,7 @@ import { markManualPending } from '../model/manual-grade';
 import record from '../model/record';
 import * as setting from '../model/setting';
 import system from '../model/system';
+import task from '../model/task';
 import { ConnectionHandler, subscribe } from '../service/server';
 import { closeSessionOnVigil } from '../service/vigil-bridge';
 import { studentDirectory } from '../service/student-directory';
@@ -1256,29 +1257,49 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
         const body: unknown = this.request.body;
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ValidationError('body');
         const values = body as Record<string, unknown>;
-        if (Object.keys(values).some((key) => !['roundId', 'code', 'lang', 'autoSaveId'].includes(key))
+        if (Object.keys(values).some((key) => !['roundId', 'code', 'lang', 'autoSaveId', 'operationId'].includes(key))
             || typeof values.roundId !== 'string' || !/^[0-9a-f]{24}$/i.test(values.roundId)
             || typeof values.code !== 'string' || typeof values.lang !== 'string'
             || values.code.length > (system.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
         const roundId = new ObjectId(values.roundId);
         const submittedCode = values.code;
         const submittedLang = values.lang;
-        if (values.autoSaveId !== undefined && (typeof values.autoSaveId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(values.autoSaveId))) throw new ValidationError('autoSaveId');
-        const autoSave = typeof values.autoSaveId === 'string' ? { id: values.autoSaveId,
+        const automatic = values.autoSaveId !== undefined;
+        if (automatic && values.operationId !== undefined) throw new ValidationError('operationId');
+        const idField = automatic ? 'autoSaveId' : 'operationId';
+        const id = values[idField];
+        if (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) {
+            throw new ValidationError(idField);
+        }
+        const operation = typeof id === 'string' ? { id,
             hash: createHash('sha256').update(JSON.stringify([values.roundId, pid, submittedLang, submittedCode])).digest('hex') } : null;
         return withContestTeamBoundary(domainId, this.tid, async () => {
             const live = await contest.get(domainId, this.tid);
             const access = await assertSetParticipation(this, live, true);
-            if (autoSave && !readStoredSetConfig(live).settings.experience?.autoSaveBeforeEnd) throw new ValidationError('autoSaveId');
+            if (automatic && !readStoredSetConfig(live).settings.experience?.autoSaveBeforeEnd) throw new ValidationError('autoSaveId');
             const team = contest.getParticipationMode(live) === 'team'
                 ? await contestTeam.getTeamByMember(domainId, this.tid, this.user._id) : null;
             if (contest.getParticipationMode(live) === 'team' && !team) throw new ValidationError('team');
             return withSetParticipantBoundary(domainId, this.tid, participantKey(this.user._id, team?.teamId), async () => {
-                if (autoSave) {
-                    const prior = await record.getMulti(domainId, { contest: this.tid, uid: this.user._id, setRoundId: roundId, setAutoSaveId: autoSave.id }).limit(1).toArray();
-                    if (prior.length) {
-                        if (prior[0].setAutoSaveHash !== autoSave.hash) throw new ValidationError('autoSaveId', null, localizedErrorText`自动保存请求内容已变化。`);
-                        this.response.body = { rid: prior[0]._id };
+                if (operation) {
+                    const [prior] = await record.getMulti(domainId, {
+                        contest: this.tid, uid: this.user._id, setRoundId: roundId,
+                        $or: [{ 'setCodeOperation.id': operation.id }, { setAutoSaveId: operation.id }],
+                    }, { projection: { _id: 1, status: 1, setCodeOperation: 1, setAutoSaveHash: 1 } }).limit(1).toArray();
+                    if (prior) {
+                        if ((prior.setCodeOperation?.hash ?? prior.setAutoSaveHash) !== operation.hash) {
+                            throw new ValidationError(idField, null, localizedErrorText`该请求编号已用于不同内容，请使用新的请求编号。`);
+                        }
+                        // A worker removes the task before reporting progress. Never enqueue a second copy during that gap.
+                        const started = prior.status > STATUS.STATUS_WAITING;
+                        if (!started && !await task.coll.findOne({ domainId, rid: prior._id }, { projection: { _id: 1 } })) {
+                            logger.error('Code submission queue unconfirmed domain=%s tid=%s round=%s uid=%d pid=%d rid=%s',
+                                domainId, this.tid, roundId, this.user._id, pid, prior._id);
+                            throw new ValidationError(idField, null, localizedErrorText`暂时无法确认代码是否进入评测队列，请稍后重试或联系管理员。`);
+                        }
+                        logger.info('Code submission reused domain=%s tid=%s round=%s uid=%d pid=%d rid=%s',
+                            domainId, this.tid, roundId, this.user._id, pid, prior._id);
+                        this.response.body = { rid: prior._id };
                         return;
                     }
                 }
@@ -1301,10 +1322,11 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
                     || (this.domain.langs && !allows(this.domain.langs.split(',').map((name) => name.trim()).filter(Boolean)))) {
                     throw new ValidationError('lang');
                 }
+                const receipt = operation && (automatic ? { setAutoSave: operation } : { setCodeOperation: operation });
                 const rid = await record.add(domainId, pid, this.user._id, lang, validated?.code ?? submittedCode, true,
-                    { contest: this.tid, type: 'judge', vigilSessionKey: access.sessionKey, ...(autoSave ? { setAutoSave: autoSave } : {}) });
+                    { contest: this.tid, type: 'judge', vigilSessionKey: access.sessionKey, ...receipt });
                 this.response.body = { rid };
-                await OplogModel.log(this, 'paper.submit_code', { tid: this.tid, pid, rid, roundId });
+                await OplogModel.log(this, 'paper.submit_code', { tid: this.tid, pid, rid, roundId, automatic });
             });
         });
     }

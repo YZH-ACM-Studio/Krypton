@@ -544,6 +544,21 @@ describe('configured record socket permissions', () => {
         assert.deepEqual(calls.viewableProblems, []);
     });
 
+    it('excludes internal code receipts from record detail and live updates', async () => {
+        configureRecord();
+        currentRecord.setCodeOperation = { id: 'manual-id', hash: 'manual-hash' };
+        const page = makeHandler(recordHandlerModule.RecordDetailHandler);
+        await page.prepare('d', rid);
+        await page.get('d', rid);
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.tdoc = tdoc;
+        socket.noTemplate = true;
+        await socket.sendUpdate(currentRecord);
+        assert.equal(page.response.body.rdoc.setCodeOperation, undefined);
+        assert.equal(calls.sent[0].rdoc.setCodeOperation, undefined);
+        assert.equal(currentRecord.setCodeOperation.id, 'manual-id');
+    });
+
     it('stops queued record updates after audience removal', async () => {
         configureRecord();
         const handler = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);

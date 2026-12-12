@@ -35,6 +35,8 @@ const TITLE = '期中机考工作台';
 const COLUMN_KEY = `ws-col:${TID}`;
 const ATTEND_FALLBACK = '开始做作业失败。';
 const HOMEWORK_DRAFT = `/homework/${TID}/draft`;
+const HOMEWORK_UPSERT = `${HOMEWORK_DRAFT}/__PID__`;
+const HOMEWORK_SUBMIT = `/homework/${TID}/submit-kind`;
 const PAPER_DRAFT = `/paper/${TID}/draft`;
 const PAPER_START = `/paper/${TID}/start`;
 const HOMEWORK_ATTEND = `/homework/${TID}`;
@@ -668,6 +670,7 @@ describe('set workspace page', () => {
       expect(radio.checked).toBe(true);
     });
     expect(screen.getByRole('button', { name: '保存本题型答案' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '提交单选题' })).toBeEnabled();
     expect(transport.postForm).not.toHaveBeenCalled();
     expect(transport.getJson.mock.calls.some((call) => call[0] === HOMEWORK_DRAFT)).toBe(true);
   });
@@ -710,6 +713,42 @@ describe('set workspace page', () => {
     fireEvent.click(within(alert).getByRole('button', { name: '刷新重试' }));
     expect(window.location.reload).toHaveBeenCalledOnce();
     expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it.each(['loaded', 'failed'] as const)('blocks configured hand-in until round answers are restored (%s)', async (result) => {
+    const roundId = 'round-1';
+    const handIn = `/paper/${TID}/round/hand-in`;
+    const request = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', request);
+    let finish!: (value: unknown) => void;
+    transport.getJson.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await openAt('?section=problems&kind=single', {
+      kind: 'paper', startAt: STARTED_AT, paper: null, codePolicy: 'highest', canFinalize: true, finalize: handIn,
+      officialRound: { id: roundId, roundNo: 1, startedAt: STARTED_AT, closedAt: null },
+      draftList: `/paper/${TID}/round/answers`,
+    });
+    const submit = screen.getByRole('button', { name: '交卷' });
+    expect(submit).toBeDisabled();
+    fireEvent.click(submit);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await act(async () => {
+      finish({ roundId: result === 'loaded' ? roundId : 'old-round', drafts: [{ pid: SINGLE_PID, answers: { main: 'B' }, version: 1 }] });
+    });
+    if (result === 'failed') {
+      expect(screen.getByRole('alert')).toHaveTextContent('作答轮次已变化');
+      expect(submit).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '刷新重试' }));
+      expect(window.location.reload).toHaveBeenCalledOnce();
+      expect(request).not.toHaveBeenCalled();
+      return;
+    }
+    expect(choiceInput('B')).toBeChecked();
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '交卷' }));
+    await drain();
+    expect(request).toHaveBeenCalledWith(handIn, expect.objectContaining({ method: 'POST', body: JSON.stringify({ roundId }) }));
+    expect(request).toHaveBeenCalledOnce();
   });
 
   it('enables hand-in once the legacy paper has restored its saved answers', async () => {
@@ -1048,6 +1087,147 @@ describe('set workspace page', () => {
       expect(transport.getJson.mock.calls.some((call) => call[0] === HOMEWORK_DRAFT)).toBe(true);
     });
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('saves changed legacy homework drafts and retries only failed answers before submitting', async () => {
+    const group = singleGroup();
+    const second = SINGLE_PID + 2;
+    group.items.push({ ...singleItem(), pid: second, label: '2-2' });
+    transport.postForm.mockResolvedValueOnce({ ok: true, updatedAt: NOW_ISO })
+      .mockRejectedValueOnce(new Error('第二题保存失败'))
+      .mockResolvedValueOnce({ ok: true, updatedAt: NOW_ISO })
+      .mockResolvedValueOnce({ rids: ['a', 'b'], count: 2 });
+    await openAt('?section=problems&kind=single', {
+      groups: [group], draftList: HOMEWORK_DRAFT, draftUpsert: HOMEWORK_UPSERT,
+    });
+    await waitFor(() => expect(document.getElementById('q-2-2')).toBeInTheDocument());
+    for (const input of screen.getAllByDisplayValue('B')) fireEvent.click(input);
+    expect(transport.postForm).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '保存本题型答案（2 道）' }));
+    await drain();
+    expect(formPaths()).toEqual([`${HOMEWORK_DRAFT}/${SINGLE_PID}`, `${HOMEWORK_DRAFT}/${second}`]);
+    expect(formCall().body.get('answers')).toBe(JSON.stringify({ main: 'B' }));
+    expect(document.getElementById('q-2-2')).toHaveTextContent('第二题保存失败');
+    expect(screen.getByRole('button', { name: '保存本题型答案（1 道）' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '提交单选题' }));
+    await drain();
+    expect(formPaths().slice(2)).toEqual([`${HOMEWORK_DRAFT}/${second}`, HOMEWORK_SUBMIT]);
+    expect(transport.postForm.mock.calls[3]?.[1].get('kind')).toBe('single');
+    expect(window.location.reload).toHaveBeenCalledOnce();
+  });
+
+  it('keeps edits made during a legacy homework save and stops submission until explicitly retried', async () => {
+    const finish = holdForm();
+    await openAt('?section=problems&kind=single', { draftUpsert: HOMEWORK_UPSERT });
+    fireEvent.click(choiceInput('B'));
+    fireEvent.click(screen.getByRole('button', { name: '提交单选题' }));
+    fireEvent.click(choiceInput('A'));
+    finish({ ok: true, updatedAt: NOW_ISO });
+    await drain();
+    expect(formPaths()).toEqual([`${HOMEWORK_DRAFT}/${SINGLE_PID}`]);
+    expect(formCall().body.get('answers')).toBe(JSON.stringify({ main: 'B' }));
+    expect(choiceInput('A')).toBeChecked();
+    expect(screen.getByRole('button', { name: '保存本题型答案（1 道）' })).toBeEnabled();
+    expect(window.location.reload).not.toHaveBeenCalled();
+  });
+
+  it('lets a legacy homework student submit a saved draft after a failed kind submission without writing it again', async () => {
+    const group = singleGroup('correct');
+    group.items[0].submits = 1;
+    group.items[0].lastScore = 5;
+    transport.getJson.mockResolvedValueOnce({ drafts: [{ pid: SINGLE_PID, answers: { main: 'B' }, submittedAnswers: { main: 'B' } }] });
+    transport.postForm.mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error('提交失败'))
+      .mockResolvedValueOnce({ count: 1, rids: ['rid'] });
+    await openAt('?section=problems&kind=single', { groups: [group], draftList: HOMEWORK_DRAFT, draftUpsert: HOMEWORK_UPSERT });
+    expect(await screen.findByText('得分 5')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提交单选题' })).toBeDisabled();
+    fireEvent.click(choiceInput('A'));
+    fireEvent.click(screen.getByRole('button', { name: '保存本题型答案（1 道）' }));
+    await drain();
+    expect(formPaths()).toEqual([`${HOMEWORK_DRAFT}/${SINGLE_PID}`]);
+    expect(screen.getByRole('button', { name: '保存本题型答案' })).toBeDisabled();
+    expect(screen.queryByText('得分 5')).toBeNull();
+    expect(await findCopy('1 道题已保存未提交')).toBeInTheDocument();
+    const submit = screen.getByRole('button', { name: '提交单选题' });
+    fireEvent.click(submit);
+    await drain();
+    expect(window.location.reload).not.toHaveBeenCalled();
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    await drain();
+    expect(formPaths()).toEqual([`${HOMEWORK_DRAFT}/${SINGLE_PID}`, HOMEWORK_SUBMIT, HOMEWORK_SUBMIT]);
+    expect(window.location.reload).toHaveBeenCalledOnce();
+  });
+
+  it('saves a legacy paper draft before switching sections and keeps the page on an invalid response', async () => {
+    transport.postForm.mockResolvedValueOnce({ url: '/login' })
+      .mockResolvedValueOnce({ draft: { pid: SINGLE_PID, answers: { main: 'A' } }, fingerprintChanged: false });
+    await openAt('?section=problems&kind=single', { kind: 'paper', startAt: STARTED_AT, draftUpsert: PAPER_UPSERT });
+    fireEvent.click(choiceInput('A'));
+    fireEvent.click(screen.getByRole('link', { name: /^编程题/ }));
+    const save = screen.getByRole('button', { name: '保存并切换' });
+    fireEvent.click(save);
+    await drain();
+    expect(locationAssign()).not.toHaveBeenCalled();
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('保存返回的数据格式不对');
+    fireEvent.click(save);
+    await drain();
+    expect(formPaths()).toEqual([`${PAPER_DRAFT}/${SINGLE_PID}`, `${PAPER_DRAFT}/${SINGLE_PID}`]);
+    expect(locationAssign()).toHaveBeenCalledWith(expect.stringContaining(`q=${PROGRAM_PID}`));
+  });
+
+  it.each(['retry', 'discard'])('keeps an unconfirmed legacy save pending after restoring the old choice (%s)', async (action) => {
+    const draft = `${PAPER_DRAFT}/${SINGLE_PID}`;
+    transport.getJson.mockResolvedValueOnce({ drafts: [{ pid: SINGLE_PID, answers: { main: 'A' } }] });
+    transport.postForm.mockRejectedValueOnce(new Error('保存回执丢失'));
+    await openAt('?section=problems&kind=single', {
+      kind: 'paper', startAt: STARTED_AT, draftList: PAPER_DRAFT, draftUpsert: PAPER_UPSERT,
+      canFinalize: true, finalize: PAPER_FINALIZE,
+    });
+    expect(await screen.findByDisplayValue('A')).toBeChecked();
+    fireEvent.click(choiceInput('B'));
+    const save = screen.getByRole('button', { name: '保存本题型答案（1 道）' });
+    fireEvent.click(save);
+    await drain();
+    expect(formCall().body.get('answers')).toBe(JSON.stringify({ main: 'B' }));
+    fireEvent.click(choiceInput('A'));
+    expect(screen.getByRole('button', { name: '保存本题型答案（1 道）' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '交卷' }));
+    await drain();
+    expect(formPaths()).toEqual([draft]);
+    if (action === 'discard') {
+      fireEvent.click(dialog.getByRole('button', { name: '放弃并交卷' }));
+      await drain();
+      expect(formPaths()).toEqual([draft, PAPER_FINALIZE]);
+      return;
+    }
+    fireEvent.click(dialog.getByRole('button', { name: '取消' }));
+    transport.postForm.mockResolvedValueOnce({ draft: { pid: SINGLE_PID, answers: { main: 'A' } } });
+    fireEvent.click(save);
+    await drain();
+    expect(formPaths()).toEqual([draft, draft]);
+    expect(transport.postForm.mock.calls[1]?.[1].get('answers')).toBe(JSON.stringify({ main: 'A' }));
+    expect(screen.getByRole('button', { name: '保存本题型答案' })).toBeDisabled();
+  });
+
+  it('saves a legacy paper answer before locking that kind', async () => {
+    const lock = `/paper/${TID}/lock-kind`;
+    transport.postForm.mockResolvedValueOnce({ draft: { pid: SINGLE_PID, answers: { main: 'B' } }, fingerprintChanged: false })
+      .mockResolvedValueOnce({ kind: 'single', locked: true, judgeResults: {} });
+    await openAt('?section=problems&kind=single', {
+      kind: 'paper', startAt: STARTED_AT, draftUpsert: PAPER_UPSERT,
+      paper: { ...paperFacts(), submitByKind: true }, urls: { lockKind: lock },
+    });
+    fireEvent.click(choiceInput('B'));
+    fireEvent.click(screen.getByRole('button', { name: '提交单选题' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '提交' }));
+    await drain();
+    expect(formPaths()).toEqual([`${PAPER_DRAFT}/${SINGLE_PID}`, lock]);
+    expect(transport.postForm.mock.calls[1]?.[1].get('kind')).toBe('single');
+    expect(window.location.reload).toHaveBeenCalledOnce();
   });
 
   it('does not save the single-choice answer on hand-in while a debounce would have been pending', async () => {

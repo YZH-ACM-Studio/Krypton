@@ -24,6 +24,7 @@ import {
     param,
     PRIV,
     requireServiceToken,
+    type Tdoc,
     Types,
     UserModel,
     ValidationError,
@@ -1184,33 +1185,21 @@ class VigilAdminExamDetailHandler extends Handler {
     }
 
     async get({ domainId, examId }: { domainId: string; examId: string }) {
-        let examTitle: string | null = null;
-        let liveEnabled = true;
-        let recordEnabled = false;
-        let cameraEnabled = true;
+        let contest: Pick<Tdoc, 'title' | 'liveEnabled' | 'recordEnabled' | 'cameraEnabled'> | null = null;
         if (ObjectId.isValid(examId)) {
-            try {
-                const tid = new ObjectId(examId);
-                const tdoc =
-                    (await contestModel.get(domainId || 'system', tid).catch(() => null)) ||
-                    (await document.coll.findOne({ docType: document.TYPE_CONTEST, docId: tid }));
-                if (tdoc?.title) examTitle = tdoc.title;
-                if (tdoc) {
-                    liveEnabled = tdoc.liveEnabled !== false;
-                    recordEnabled = !!tdoc.recordEnabled;
-                    cameraEnabled = tdoc.cameraEnabled !== false;
-                }
-            } catch {
-                /* not found → leave null, React falls back to id */
-            }
+            // The site-wide dashboard links to exams in other domains. Prefer a
+            // local match and only search other domains if the contest is absent.
+            const filter = { docType: document.TYPE_CONTEST, docId: new ObjectId(examId) };
+            const options = { projection: { title: 1, liveEnabled: 1, recordEnabled: 1, cameraEnabled: 1 } };
+            contest = (await document.coll.findOne({ ...filter, domainId }, options)) ?? (await document.coll.findOne(filter, options));
         }
         this.response.template = 'admin_vigil_exam_detail.html';
         this.response.body = {
             examId,
-            examTitle,
-            liveEnabled,
-            recordEnabled,
-            cameraEnabled,
+            examTitle: contest?.title || null,
+            liveEnabled: contest?.liveEnabled !== false,
+            recordEnabled: !!contest?.recordEnabled,
+            cameraEnabled: contest?.cameraEnabled !== false,
         };
     }
 }

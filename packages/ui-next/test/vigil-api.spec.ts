@@ -344,16 +344,16 @@ describe('stream and screenshot url builders', () => {
 });
 
 describe('recordingBelongsToStudent', () => {
-  const recording = { uid: 5, examSessionId: 'sess-1' } as VigilRecording;
+  const recording = { uid: 5, machineId: 'shared', examSessionId: 'sess-1' } as VigilRecording;
 
   it('matches on uid whenever the card has one', () => {
-    const student = { uid: 5, examSessionId: 'other' } as VigilStudentCard;
+    const student = { uid: 5, machineId: 'other', examSessionId: 'other' } as VigilStudentCard;
     expect(recordingBelongsToStudent(recording, student)).to.equal(true);
-    expect(recordingBelongsToStudent(recording, { uid: 6, examSessionId: 'sess-1' } as VigilStudentCard)).to.equal(false);
+    expect(recordingBelongsToStudent(recording, { uid: 6, machineId: 'shared', examSessionId: 'sess-1' } as VigilStudentCard)).to.equal(false);
   });
 
   it('falls back to the exam session for unknown students', () => {
-    const student = { examSessionId: 'sess-1' } as VigilStudentCard;
+    const student = { machineId: 'shared', examSessionId: 'sess-1' } as VigilStudentCard;
     expect(recordingBelongsToStudent(recording, student)).to.equal(true);
     expect(recordingBelongsToStudent({ ...recording, examSessionId: 'sess-2' } as VigilRecording, student)).to.equal(false);
   });

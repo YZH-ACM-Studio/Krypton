@@ -1,6 +1,8 @@
 import { createRequire } from 'node:module';
 import { expect } from 'chai';
-import { beforeEach, describe, it } from 'node:test';
+import { strict as assert } from 'node:assert';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import type { Award } from '../src/types';
 
 const framework = require('../../../framework/framework');
 const Module = require('module');
@@ -42,8 +44,12 @@ const peopleColl = {
 };
 
 const dbStub = {
-    awardTypesColl: {},
-    importBatchesColl: {},
+    awardTypesColl: { find: () => ({ sort: () => ({ toArray: async () => [{ key: 'ladder_gold' }] }) }) },
+    importBatchesColl: {
+        findOne: async () => null,
+        insertOne: async () => undefined,
+        deleteOne: async () => ({ deletedCount: 1 }),
+    },
     peopleColl,
     async seedAwardTypesIfEmpty() {
         return undefined;
@@ -84,8 +90,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let createPerson: (input: { studentDocId: any; createdBy: number }) => Promise<any>;
+let applyGpltStoreScores: typeof import('../src/model').applyGpltStoreScores;
+let importAwardsBatch: typeof import('../src/model').importAwardsBatch;
 try {
-    ({ createPerson } = require(modelPath));
+    ({ createPerson, applyGpltStoreScores, importAwardsBatch } = require(modelPath));
 } finally {
     Module._load = originalLoad;
     if (previousDbCache) require.cache[dbPath] = previousDbCache;
@@ -106,6 +114,72 @@ async function captureFailure(studentDocId: any) {
         return error as any;
     }
 }
+
+describe('GPLT display scores', () => {
+    const original = global.Hydro;
+    const person = (studentDocId: typeof systemStudentId, ...awards: Award[]) => ({
+        _id: new ObjectId(), studentDocId, awards, createdBy: 2, createdAt: new Date(), updatedAt: new Date(),
+    });
+
+    afterEach(() => {
+        global.Hydro = original;
+    });
+
+    it('only requests students with missing scores and matches every eligible award by year', async (t) => {
+        const listGpltScores = t.mock.fn(async () => [
+            { studentDocId: systemStudentId, year: 2024, score: 90 },
+            { studentDocId: systemStudentId, year: 2025, score: 0 },
+        ]);
+        Object.assign(global, { Hydro: { model: { tasks: { listGpltScores } } } });
+        const fixed = person(missingStudentId, { type: 'ladder_gold', gpltYear: 2024, score: 0 }, { type: 'pat' }, { type: 'ladder_team' });
+        const target = person(systemStudentId,
+            { type: 'ladder_gold', contest: '第9届' },
+            { type: 'ladder_team', contest: '2024年天梯赛' },
+            { type: 'ladder_gold', gpltYear: 2025, contest: '第9届' },
+            { type: 'ladder_gold', gpltYear: 2024, score: 88 },
+        );
+        await applyGpltStoreScores([fixed, target]);
+        expect(listGpltScores.mock.calls.map((call) => call.arguments)).to.deep.equal([
+            ['system', { studentDocIds: [systemStudentId], level: 'national' }],
+        ]);
+        expect(target.awards.map((a) => a.score)).to.deep.equal([90, 90, 0, 88]);
+        expect(fixed.awards.map((a) => a.score)).to.deep.equal([0, undefined, undefined]);
+        await applyGpltStoreScores([fixed, target]);
+        expect(listGpltScores.mock.callCount()).to.equal(1);
+    });
+
+    it('allows a missing tasks plugin but propagates a score store failure', async () => {
+        const people = [person(systemStudentId, { type: 'ladder_gold', gpltYear: 2024 })];
+        const failure = new Error('score store failed');
+        Object.assign(global, { Hydro: { model: {} } });
+        await applyGpltStoreScores(people);
+        Object.assign(global.Hydro.model, { tasks: { listGpltScores: async () => { throw failure; } } });
+        await assert.rejects(applyGpltStoreScores(people), failure);
+    });
+});
+
+describe('rankboard batch reservations', () => {
+    const rows = [{ studentId: '20230001', type: 'ladder_gold' }];
+    it('does not reserve the TSV hash when the award catalogue is unavailable', async (t) => {
+        const failure = new Error('award types missing');
+        t.mock.method(dbStub, 'seedAwardTypesIfEmpty', async () => { throw failure; });
+        const insert = t.mock.method(dbStub.importBatchesColl, 'insertOne');
+        await assert.rejects(importAwardsBatch(rows, 42), failure);
+        expect(insert.mock.callCount()).to.equal(0);
+    });
+
+    it('reports both the failed import and a failed release of its empty batch', async (t) => {
+        const read = new Error('student read failed');
+        const cleanup = new Error('release failed');
+        t.mock.method(studentsColl, 'findOne', async () => { throw read; });
+        t.mock.method(dbStub.importBatchesColl, 'deleteOne', async () => { throw cleanup; });
+        await assert.rejects(importAwardsBatch(rows, 42), (error) => {
+            expect(error).to.be.instanceOf(AggregateError);
+            expect((error as AggregateError).errors).to.deep.equal([read, cleanup]);
+            return true;
+        });
+    });
+});
 
 describe('rankboard person system-domain invariant', () => {
     it('rejects outer-domain and missing student ids identically before touching people', async () => {

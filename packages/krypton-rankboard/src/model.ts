@@ -260,6 +260,9 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         });
         return report;
     }
+    const types = await listAwardTypes({ includeHidden: true });
+    const typeKeys = new Set(types.map((t) => t.key));
+
     const batchDoc: ImportBatch = {
         _id: batchId,
         actor,
@@ -281,9 +284,6 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         }
         throw e;
     }
-
-    const types = await listAwardTypes({ includeHidden: true });
-    const typeKeys = new Set(types.map((t) => t.key));
 
     try {
         // createMissing 预处理：把查不到档案且带姓名的行先批量建档，复用
@@ -340,17 +340,16 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
             await addAward(personId, award);
             report.ok++;
         }
-    } catch (e) {
-        // importStudents 抛异常（如学校不存在）或中途 mongo 故障：若没落任何
-        // 数据就删掉占位批次（否则 contentHash 被永久占用、同 TSV 无法重导），
-        // 然后把异常抛给上层（对抗性审查 G3/焦点 B）。已落部分奖项则保留批次
-        // 供回滚。
+    } catch (error) {
+        // Keep partially written batches available for rollback.
         if (report.ok === 0 && report.createdStudents === 0) {
-            await importBatchesColl.deleteOne({ _id: batchId }).catch(() => {
-                /* best-effort */
-            });
+            try {
+                await importBatchesColl.deleteOne({ _id: batchId });
+            } catch (cleanupError) {
+                throw new AggregateError([error, cleanupError], `Failed to import and release empty rankboard batch ${batchId}`);
+            }
         }
-        throw e;
+        throw error;
     }
 
     if (report.ok === 0 && report.createdStudents === 0) {
@@ -445,36 +444,28 @@ export function gpltYearFromContest(contest?: string): number | null {
     return null;
 }
 
-/**
- * Overlay the 天梯赛 numeric score from tasks.score_gplt (national level)
- * onto each `ladder_*` award that does not already have an embedded score.
- * Honor-board edits persist; the store only fills empty display scores.
- * Mutates in place; does NOT affect ranking (computeAwardScore ignores
- * award.score). If the tasks plugin / helper is absent, embedded scores are
- * kept. See docs/PLAN-2026-06-07.
- */
+/** Fill missing display scores only. A board editor's score takes priority, including zero. */
 export async function applyGpltStoreScores(people: PersonRecord[]): Promise<void> {
     const tasksModel = (global as any).Hydro?.model?.tasks;
     if (!tasksModel?.listGpltScores) return;
-    const studentDocIds = people.map((p) => p.studentDocId);
-    if (!studentDocIds.length) return;
-    let docs: Array<{ studentDocId: ObjectId; year: number; score: number }> = [];
-    try {
-        docs = await tasksModel.listGpltScores('system', { studentDocIds, level: 'national' });
-    } catch {
-        return;
-    }
-    const scoreMap = new Map<string, number>();
-    for (const d of docs) scoreMap.set(`${String(d.studentDocId)}:${d.year}`, d.score);
-    for (const p of people) {
-        for (const award of p.awards || []) {
-            if (!String(award.type).startsWith('ladder_')) continue;
-            if (award.score != null) continue;
-            const year = (award as any).gpltYear ?? gpltYearFromContest(award.contest);
+    const students = new Map<string, ObjectId>();
+    const pending = new Map<string, Award[]>();
+    for (const { studentDocId, awards } of people) {
+        for (const award of awards) {
+            if (award.score != null || !award.type.startsWith('ladder_')) continue;
+            const year = award.gpltYear ?? gpltYearFromContest(award.contest);
             if (year == null) continue;
-            const s = scoreMap.get(`${String(p.studentDocId)}:${year}`);
-            if (s != null) award.score = s;
+            students.set(String(studentDocId), studentDocId);
+            const key = `${studentDocId}:${year}`;
+            const matches = pending.get(key);
+            if (matches) matches.push(award);
+            else pending.set(key, [award]);
         }
+    }
+    if (!students.size) return;
+    const scores = await tasksModel.listGpltScores(RANKBOARD_DOMAIN, { studentDocIds: [...students.values()], level: 'national' });
+    for (const { studentDocId, year, score } of scores) {
+        for (const award of pending.get(`${studentDocId}:${year}`) || []) award.score = score;
     }
 }
 

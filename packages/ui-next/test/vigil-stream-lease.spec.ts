@@ -19,6 +19,7 @@ const api = vi.hoisted(() => {
     setManualRecording: vi.fn(),
     getMediaNodes: vi.fn(),
     VigilLeaseLostError,
+    VigilSessionChangedError: class extends Error {},
   };
 });
 
@@ -28,6 +29,7 @@ interface LeaseArgs {
   open: boolean;
   contestId: string;
   machineId: string;
+  expectedSessionId: string;
   actor: VigilActor;
 }
 
@@ -95,6 +97,7 @@ async function mountOpen(overrides: Partial<LeaseArgs> = {}) {
     open: true,
     contestId: 'c1',
     machineId: 'm1',
+    expectedSessionId: 'sess-1',
     ...overrides,
     actor,
   };
@@ -114,7 +117,7 @@ describe('useStreamLease', () => {
     api.watchStudentStream.mockResolvedValue(watchState());
     api.renewStudentStream.mockResolvedValue(watchState({ status: 'live', renewAfterMs: 15_000 }));
     api.releaseStudentStream.mockResolvedValue(undefined);
-    api.setManualRecording.mockResolvedValue({ ok: true, recording: true });
+    api.setManualRecording.mockResolvedValue({ ok: true, requested: true });
   });
 
   afterEach(() => {
@@ -126,7 +129,7 @@ describe('useStreamLease', () => {
     const { result } = await mountOpen({ actor });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
     expect(result.current.recordingBusy).toBe(false);
@@ -134,7 +137,7 @@ describe('useStreamLease', () => {
 
   it('watches when open flips from false to true and not before', async () => {
     const actor = actorOf();
-    const props: LeaseArgs = { open: false, contestId: 'c1', machineId: 'm1', actor };
+    const props: LeaseArgs = { open: false, contestId: 'c1', machineId: 'm1', expectedSessionId: 'sess-1', actor };
     const { result, rerender } = renderLease(props);
     await settle();
     await advance(60_000);
@@ -146,7 +149,7 @@ describe('useStreamLease', () => {
     await settle();
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
   });
@@ -199,7 +202,7 @@ describe('useStreamLease', () => {
     expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
     expect(api.renewStudentStream).toHaveBeenCalledWith('lease_1');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
     expect(result.current.state?.leaseId).toBe('lease_2');
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
@@ -209,6 +212,21 @@ describe('useStreamLease', () => {
     await advance(1);
     expect(api.renewStudentStream).toHaveBeenCalledTimes(2);
     expect(api.renewStudentStream).toHaveBeenLastCalledWith('lease_2');
+  });
+
+  it('does not follow the next student when recovering a lost lease', async () => {
+    api.watchStudentStream
+      .mockResolvedValueOnce(watchState({ status: 'live' }))
+      .mockResolvedValueOnce(watchState({ leaseId: '', status: 'failed', reason: 'session_changed' }));
+    api.renewStudentStream.mockRejectedValueOnce(new api.VigilLeaseLostError());
+    const { actor, result } = await mountOpen();
+
+    await advance(2000);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(result.current.state?.reason).toBe('session_changed');
+    await advance(60_000);
+    expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
+    expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the old state and retries renew 3000ms after a plain error', async () => {
@@ -243,7 +261,7 @@ describe('useStreamLease', () => {
     const { result } = await mountOpen({ actor });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
     expect(result.current.state).toBe(null);
     expect(result.current.networkError).toBe(NETWORK_ERROR);
 
@@ -252,7 +270,7 @@ describe('useStreamLease', () => {
 
     await advance(1);
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
     expect(result.current.networkError).toBe(null);
     expect(result.current.state).toEqual(recovered);
 
@@ -430,7 +448,7 @@ describe('useStreamLease', () => {
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_1');
     expect(result.current.state).toBe(null);
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
 
     await advance(60_000);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
@@ -465,7 +483,7 @@ describe('useStreamLease', () => {
   });
 
   it('setRecording reports busy, then renews immediately and drops the old timer', async () => {
-    const pending = deferred<{ ok: boolean; recording: boolean }>();
+    const pending = deferred<{ ok: boolean; requested: boolean }>();
     api.setManualRecording.mockImplementation(() => pending.promise);
     api.renewStudentStream.mockResolvedValue(watchState({
       leaseId: 'lease_1',
@@ -482,12 +500,12 @@ describe('useStreamLease', () => {
     });
 
     expect(api.setManualRecording).toHaveBeenCalledTimes(1);
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', true, actor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, actor);
     expect(result.current.recordingBusy).toBe(true);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
 
     await act(async () => {
-      pending.resolve({ ok: true, recording: true });
+      pending.resolve({ ok: true, requested: true });
       await done;
     });
 
@@ -512,14 +530,14 @@ describe('useStreamLease', () => {
     await advance(2000);
     expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
 
-    const recording = deferred<{ ok: boolean; recording: boolean }>();
+    const recording = deferred<{ ok: boolean; requested: boolean }>();
     api.setManualRecording.mockImplementation(() => recording.promise);
     let done!: Promise<void>;
     act(() => {
       done = result.current.setRecording(true);
     });
     await act(async () => {
-      recording.resolve({ ok: true, recording: true });
+      recording.resolve({ ok: true, requested: true });
       await flushAsync();
     });
     expect(api.renewStudentStream).toHaveBeenCalledTimes(2);
@@ -622,7 +640,7 @@ describe('useStreamLease', () => {
   });
 
   it('rethrows setRecording failures, clears busy, and does not renew', async () => {
-    const pending = deferred<{ ok: boolean; recording: boolean }>();
+    const pending = deferred<{ ok: boolean; requested: boolean }>();
     api.setManualRecording.mockImplementation(() => pending.promise);
     const { result } = await mountOpen();
     let captured: unknown;
@@ -652,6 +670,26 @@ describe('useStreamLease', () => {
     expect(result.current.state?.leaseId).toBe('lease_1');
   });
 
+  it('immediately drops playback and the lease when a stop detects a new session', async () => {
+    api.watchStudentStream.mockResolvedValueOnce(watchState({
+      status: 'live', mode: 'manual', recording: true, streams: { screen: '/screen', camera: null },
+    }));
+    api.setManualRecording.mockRejectedValueOnce(new api.VigilSessionChangedError());
+    const { result, actor } = await mountOpen();
+    await act(async () => {
+      await result.current.setRecording(false);
+    });
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', false, actor);
+    expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_1');
+    expect(result.current.state).toMatchObject({
+      leaseId: '', status: 'failed', reason: 'session_changed', recording: false,
+      streams: { screen: null, camera: null },
+    });
+    expect(result.current.recordingBusy).toBe(false);
+    await advance(60_000);
+    expect(api.renewStudentStream).not.toHaveBeenCalled();
+  });
+
   it('does not renew after setRecording succeeds without a lease', async () => {
     api.watchStudentStream.mockResolvedValue(watchState({
       leaseId: '',
@@ -665,7 +703,7 @@ describe('useStreamLease', () => {
       await result.current.setRecording(true);
     });
 
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', true, actor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, actor);
     expect(result.current.recordingBusy).toBe(false);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
   });
@@ -680,14 +718,14 @@ describe('useStreamLease', () => {
     await advance(60_000);
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
 
     await act(async () => {
       await result.current.setRecording(true);
     });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', true, nextActor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, nextActor);
   });
 
   it('re-watches and releases the previous lease when contestId or machineId changes', async () => {
@@ -698,19 +736,45 @@ describe('useStreamLease', () => {
       .mockResolvedValueOnce(watchState({ leaseId: 'lease_c' }));
     const view = await mountOpen({ actor });
 
-    view.rerender({ open: true, contestId: 'c2', machineId: 'm1', actor });
+    view.rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', actor });
     await settle();
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_a');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm1', 'sess-1', actor);
     expect(view.result.current.state?.leaseId).toBe('lease_b');
 
-    view.rerender({ open: true, contestId: 'c2', machineId: 'm2', actor });
+    view.rerender({ open: true, contestId: 'c2', machineId: 'm2', expectedSessionId: 'sess-2', actor });
     await settle();
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_b');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(3);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm2', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm2', 'sess-2', actor);
     expect(view.result.current.state?.leaseId).toBe('lease_c');
+  });
+
+  it('switches leases on the same machine and ignores the previous session’s pending stop', async () => {
+    api.watchStudentStream
+      .mockResolvedValueOnce(watchState({ leaseId: 'first', mode: 'manual' }))
+      .mockResolvedValueOnce(watchState({ leaseId: 'second' }));
+    const pending = deferred<{ ok: boolean; requested: boolean }>();
+    api.setManualRecording.mockReturnValueOnce(pending.promise);
+    const { result, rerender, initialProps, actor } = await mountOpen();
+    act(() => { void result.current.setRecording(false); });
+    expect(result.current.recordingBusy).toBe(true);
+
+    rerender({ ...initialProps, expectedSessionId: 'sess-2' });
+    await settle();
+    expect(api.releaseStudentStream).toHaveBeenCalledWith('first');
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-2', actor);
+    expect(result.current.recordingBusy).toBe(false);
+    await act(async () => {
+      pending.resolve({ ok: true, requested: false });
+      await flushAsync();
+    });
+    expect(result.current.state?.leaseId).toBe('second');
+    expect(api.renewStudentStream).not.toHaveBeenCalled();
+    await act(async () => { await result.current.setRecording(true); });
+    expect(api.setManualRecording).toHaveBeenLastCalledWith('c1', 'm1', 'sess-2', true, actor);
+    expect(api.renewStudentStream).toHaveBeenCalledWith('second');
   });
 
   it('clears the previous student stream while the new student watch is pending', async () => {
@@ -769,10 +833,10 @@ describe('useStreamLease', () => {
     const actor = actorOf();
     const { result, rerender } = await mountOpen({ actor });
 
-    rerender({ open: true, contestId: 'c2', machineId: 'm1', actor });
+    rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', actor });
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', actor);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(2, 'c2', 'm1', actor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(2, 'c2', 'm1', 'sess-1', actor);
 
     await act(async () => {
       first.resolve(watchState({ leaseId: 'lease_old', renewAfterMs: 2000, status: 'starting' }));
@@ -808,8 +872,8 @@ describe('useStreamLease', () => {
     await settle();
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', actor);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', nextActor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', nextActor);
   });
 
   it('does not set networkError or retry watch when watch rejects after close', async () => {

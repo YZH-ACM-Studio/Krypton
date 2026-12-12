@@ -16,6 +16,7 @@ interface LeaseArgs {
   open: boolean;
   contestId: string;
   machineId: string;
+  expectedSessionId: string;
   actor: { uid: number; displayName: string };
 }
 
@@ -34,6 +35,7 @@ vi.mock('@/pages/vigil/use-stream-lease', () => ({
       open: args.open,
       contestId: args.contestId,
       machineId: args.machineId,
+      expectedSessionId: args.expectedSessionId,
       actor: { uid: args.actor.uid, displayName: args.actor.displayName },
     });
     return {
@@ -318,6 +320,7 @@ describe('live player dialog on stream leases', () => {
       open: true,
       contestId: CONTEST_ID,
       machineId: MACHINE_ID,
+      expectedSessionId: 'sess-1',
       actor: { uid: 7, displayName: 'T' },
     });
   });
@@ -337,6 +340,7 @@ describe('live player dialog on stream leases', () => {
       open: false,
       contestId: CONTEST_ID,
       machineId: MACHINE_ID,
+      expectedSessionId: 'sess-1',
       actor: { uid: 7, displayName: 'T' },
     });
   });
@@ -355,7 +359,7 @@ describe('live player dialog on stream leases', () => {
     for (const view of views) view.unmount();
   });
 
-  it('shows 正在连接考生画面… while a watch or manual lease is starting', () => {
+  it('distinguishes watch from recording while starting', () => {
     lease.state = watchState({ status: 'starting', mode: 'watch' });
     const watch = renderPlayer();
     expect(screen.getByText('正在连接考生画面…')).toBeInTheDocument();
@@ -365,7 +369,7 @@ describe('live player dialog on stream leases', () => {
 
     lease.state = watchState({ status: 'starting', mode: 'manual' });
     const manual = renderPlayer();
-    expect(screen.getByText('正在连接考生画面…')).toBeInTheDocument();
+    expect(screen.getByText('正在启动录制…')).toBeInTheDocument();
     manual.unmount();
   });
 
@@ -382,16 +386,47 @@ describe('live player dialog on stream leases', () => {
     expect(playedUrls()).toEqual([]);
   });
 
-  it('shows 正在加载直播… while record or legacy playback is starting', () => {
-    for (const mode of ['record', 'legacy'] as const satisfies readonly VigilStreamMode[]) {
-      lease.state = watchState({ status: 'starting', mode });
+  it('shows 正在加载直播… while legacy playback is starting', () => {
+    lease.state = watchState({ status: 'starting', mode: 'legacy' });
+    renderPlayer();
+    expect(screen.getByText('正在加载直播…')).toBeInTheDocument();
+    expect(playedUrls()).toEqual([]);
+  });
+
+  it.each(['record', 'manual'] as const satisfies readonly VigilStreamMode[])(
+    'shows %s recording only while live and confirmed, including after a media node failure',
+    (mode) => {
+      const badge = mode === 'record' ? '全程录制中' : '录制中';
+      lease.state = watchState({ mode, status: 'starting', recording: true });
       const view = renderPlayer();
-      expect(screen.getByText('正在加载直播…')).toBeInTheDocument();
-      expect(screen.queryByText('正在连接考生画面…')).toBeNull();
-      expect(playedUrls()).toEqual([]);
-      view.unmount();
-      mpegts.createPlayer.mockClear();
-    }
+      expect(screen.getByText('正在启动录制…')).toBeInTheDocument();
+      expect(screen.queryByText(badge)).toBeNull();
+      lease.state = watchState({ mode, status: 'live', recording: false });
+      view.rerender(playerElement());
+      expect(screen.getByText('录制状态待确认')).toBeInTheDocument();
+      expect(screen.queryByText(badge)).toBeNull();
+      lease.state = watchState({ mode, status: 'live', recording: true });
+      view.rerender(playerElement());
+      expect(screen.getByText(badge)).toBeInTheDocument();
+      lease.networkError = NETWORK_ERROR;
+      view.rerender(playerElement());
+      expect(screen.getByText('录制状态待确认')).toBeInTheDocument();
+      expect(screen.queryByText(badge)).toBeNull();
+      lease.networkError = null;
+      lease.state = watchState({ mode, status: 'failed', reason: 'no_media_node', recording: true });
+      view.rerender(playerElement());
+      expect(screen.getByText(/无可用媒体节点/)).toBeInTheDocument();
+      expect(screen.queryByText(badge)).toBeNull();
+    },
+  );
+
+  it('asks for a fresh selection after a session change and hides recording actions', () => {
+    lease.state = watchState({ leaseId: '', status: 'failed', mode: 'manual', reason: 'session_changed' });
+    renderPlayer();
+    expect(screen.getByText(/重新选择考生/)).toBeInTheDocument();
+    expect(queryButtonNamed('重试')).toBeNull();
+    expectNoRecordingControls();
+    expect(playedUrls()).toEqual([]);
   });
 
   it.each(FAILURES)('explains $reason ($detail) and retries from the canvas', ({ reason, detail, text }) => {
@@ -648,7 +683,7 @@ describe('live player dialog on stream leases', () => {
       fireEvent.click(buttonNamed('停止录制'));
     });
     expect(screen.getByRole('alert')).toHaveTextContent(RECORD_ERROR);
-    expect(screen.getByText('正在连接考生画面…')).toBeInTheDocument();
+    expect(screen.getByText('正在启动录制…')).toBeInTheDocument();
     expect(screen.queryByText('正在停止录制…')).toBeNull();
   });
 
@@ -908,7 +943,6 @@ describe('live player dialog on stream leases', () => {
       fireEvent.click(buttonNamed('录制'));
     });
     view.rerender(playerElement({
-      machineId: 'm2',
       examSessionId: 'sess-2',
       uid: 43,
       name: '李四',
@@ -956,7 +990,7 @@ describe('live player dialog on stream leases', () => {
     stopView.rerender(playerElement());
     lease.state = watchState({ status: 'starting', mode: 'manual' });
     stopView.rerender(playerElement());
-    expect(screen.getByText('正在连接考生画面…')).toBeInTheDocument();
+    expect(screen.getByText('正在启动录制…')).toBeInTheDocument();
     expect(screen.queryByText('正在停止录制…')).toBeNull();
   });
 

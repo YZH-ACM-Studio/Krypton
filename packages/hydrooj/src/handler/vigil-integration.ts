@@ -11,13 +11,14 @@
  *   - UserModel.create (temporary user creation)
  *   - vigil-bridge.verifyAccessTokenWithVigil (outbound)
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { escape, escapeRegExp } from 'lodash';
 import { ObjectId } from 'mongodb';
 import {
     LocalizedErrorText,
     localizedErrorText,
     Context,
+    DomainModel,
     Handler,
     NotFoundError,
     OplogModel,
@@ -704,7 +705,7 @@ class VigilExamModeLaunchHandler extends Handler {
 
 /**
  * Create an `isTemporary` OJ user for a proctor-approved unknown student.
- * No password; returns a one-shot access token for immediate webview launch.
+ * A Vigil approval identifies one temporary account across retries.
  *
  * The temporary user persists post-exam (records preserved for audit) but is
  * disabled (priv=0) after the contest ends. PRD §3.6 covers claim/recovery.
@@ -715,36 +716,59 @@ class VigilTemporaryUserHandler extends VigilApiHandler {
     @param('machineId', Types.String)
     @param('tid', Types.String)
     @param('approvedByOjUserId', Types.Int)
-    async post(_args: any, studentIdInput: string, realNameInput: string, machineId: string, tid: string, approvedByOjUserId: number) {
-        const tempSuffix = randomBytes(3).toString('hex');
-        const username = `temp_${tid.slice(-8)}_${tempSuffix}`;
+    @param('approvalId', Types.String, true)
+    async post(_args: unknown, studentIdInput: string, realNameInput: string, machineId: string, tid: string, approvedByOjUserId: number, approvalId?: string) {
+        if (approvalId !== undefined && !/^app_[a-f0-9]{24}$/.test(approvalId)) throw new ValidationError('approvalId');
+        const suffix = approvalId
+            ? createHash('sha256').update(approvalId).digest('hex').slice(0, 24)
+            : `${tid.slice(-8)}_${randomBytes(3).toString('hex')}`;
+        const username = `temp_${suffix}`;
         const email = `${username}@temp.krypton.local`;
+        const binding = {
+            tempStudentIdInput: studentIdInput,
+            tempRealNameInput: realNameInput,
+            tempMachineId: machineId,
+            tempContestId: tid,
+            ...(approvalId ? { tempApprovalId: approvalId } : {}),
+        };
+        if (approvalId) {
+            // User creation already enforces unique mail and username. Only reuse the exact original binding.
+            const existing = await UserModel.coll.findOne({ mailLower: email });
+            if (existing) {
+                if (existing.isTemporary !== true || existing.priv !== PRIV.PRIV_USER_PROFILE
+                    || Object.entries(binding).some(([key, value]) => existing[key] !== value)) {
+                    throw new ValidationError('approvalId');
+                }
+                // Complete an interrupted first insert without rejoining a removed member.
+                const member = await DomainModel.collUser.findOneAndUpdate(
+                    { uid: existing._id, domainId: 'system' }, { $setOnInsert: { join: true } }, { upsert: true, returnDocument: 'after' },
+                );
+                if (member?.join !== true) throw new ValidationError('approvalId');
+                UserModel._deleteUserCache(existing);
+                await OplogModel.log(this, 'vigil.temporary_user_reused', { tempUid: existing._id, approvalId, tid, approvedByOjUserId });
+                this.response.body = { tempUserId: existing._id };
+                return;
+            }
+        }
         const password = randomBytes(32).toString('hex'); // unguessable; user can't log in via password anyway
-        const ip = (this.request as any).ip || '0.0.0.0';
+        const ip = this.request.ip || '0.0.0.0';
 
-        const uid = await UserModel.create(email, username, password, undefined, ip, PRIV.PRIV_USER_PROFILE);
-        // Mark as temporary; record the studentId/realName for audit and later claim.
-        await UserModel.coll.updateOne(
-            { _id: uid },
-            {
-                $set: {
-                    isTemporary: true,
-                    tempStudentIdInput: studentIdInput,
-                    tempRealNameInput: realNameInput,
-                    tempMachineId: machineId,
-                    tempContestId: tid,
-                    tempApprovedBy: approvedByOjUserId,
-                    displayName: `[临时] ${realNameInput}`,
-                } as any,
-            },
-        );
-        await OplogModel.log(this as any, 'vigil.temporary_user_created', {
+        const uid = await UserModel.create(email, username, password, undefined, ip, PRIV.PRIV_USER_PROFILE, {
+            ...binding, tempApprovedBy: approvedByOjUserId, displayName: `[临时] ${realNameInput}`,
+        });
+        await OplogModel.log(this, 'vigil.temporary_user_created', {
             tempUid: uid,
+            approvalId,
             studentIdInput,
             realNameInput,
             tid,
             approvedByOjUserId,
         });
+
+        if (approvalId) {
+            this.response.body = { tempUserId: uid };
+            return;
+        }
 
         const oneTimeToken = `t_oneshot_${randomBytes(24).toString('hex')}`;
         // Store the one-time token in system settings keyed by token id — it's a

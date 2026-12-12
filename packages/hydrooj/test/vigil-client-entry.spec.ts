@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
+import { rejects } from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import * as framework from '@hydrooj/framework';
 import { ContestNotFoundError } from '../src/error';
@@ -9,6 +10,28 @@ const verified = { valid: true, ojUserId: 42, ojDomainId: 'course', ojContestId:
 const contest = { docId: tid, domainId: 'course', entryMode: 'client_required', rule: 'acm', vigilEnabled: true };
 const calls: string[] = [];
 const audit: string[] = [];
+const temporaryUsers = new Map<string, Record<string, unknown>>();
+const memberships = new Map<number, boolean>();
+const users = {
+    find: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [{ _id: 99 + temporaryUsers.size }] }) }) }),
+    findOne: async ({ mailLower }: { mailLower: string }) => temporaryUsers.get(mailLower),
+    async insertOne(doc: { mailLower: string }) {
+        if (temporaryUsers.has(doc.mailLower)) throw new Error('duplicate temporary account');
+        temporaryUsers.set(doc.mailLower, doc);
+    },
+};
+const domainUsers = {
+    async updateOne({ uid, domainId }: { uid: number; domainId: string }, { $set }: { $set: { join: boolean } }) {
+        expect(domainId).to.equal('system');
+        memberships.set(uid, $set.join);
+    },
+    async findOneAndUpdate({ uid, domainId }: { uid: number; domainId: string }, { $setOnInsert }: { $setOnInsert: { join: boolean } }) {
+        expect(domainId).to.equal('system');
+        if (!memberships.has(uid)) memberships.set(uid, $setOnInsert.join);
+        return { join: memberships.get(uid) };
+    },
+};
+const userReads = { getById: async (domainId: string, uid: number) => ({ domainId, uid }) };
 const model = {
     async get() {
         calls.push('contest');
@@ -43,8 +66,9 @@ const attendance = {
 class Handler {
     response: { status?: number; body?: unknown; redirect?: string } = {};
     session: Record<string, unknown> = {};
+    request = { ip: '127.0.0.1' };
 }
-type EntryHandler = Handler & Record<'get' | 'post', (args: object, sessionId: string, token: string) => Promise<void>>;
+type EntryHandler = Handler & Record<'get' | 'post', (...args: unknown[]) => Promise<void>>;
 const routes = new Map<string, new () => EntryHandler>();
 const originalHydro = (global as any).Hydro;
 const originalFetch = global.fetch;
@@ -53,16 +77,30 @@ before(async () => {
     (global as any).Hydro = { model: { vigilguard: guard }, module: {} };
     const Module = require('module');
     const handler = require.resolve('../src/handler/vigil-integration.ts');
+    const userModel = require.resolve('../src/model/user.ts');
     const bridge = require.resolve('../src/service/vigil-bridge.ts');
     const original = Module._load;
     Module._load = function load(request: string, parent: NodeModule, main: boolean) {
+        if (parent?.filename === userModel) {
+            if (request === '../service/db') return { collection: () => users };
+            if (request === '../service/bus') return { on() {}, broadcast() {} };
+            if (request === '../lib/hash.hydro') return async () => 'hash';
+            if (request === '../utils') return { ArgMethod() {}, randomstring: () => 'salt' };
+            if (request === './domain') return { collUser: domainUsers };
+            if (['./setting', './system', './token', '../lib/avatar'].includes(request)) return {};
+        }
         if (parent?.filename === bridge && request === '../model/system') {
             return { __esModule: true, default: { get: (key: string) => key === 'vigil.baseUrl' ? 'https://vigil.test' : 'test-key' } };
         }
         if (parent?.filename === handler) {
             if (request === 'hydrooj') {
                 const OplogModel = { log: async (_handler: Handler, key: string) => audit.push(key) };
-                return { ...framework, Handler, OplogModel, PRIV: { PRIV_EDIT_SYSTEM: 42 } };
+                const UserModel = require(userModel).default;
+                UserModel.getById = (domainId: string, uid: number) => userReads.getById(domainId, uid);
+                return {
+                    ...framework, Handler, OplogModel, UserModel, DomainModel: { collUser: domainUsers },
+                    PRIV: { PRIV_EDIT_SYSTEM: 42, PRIV_USER_PROFILE: 1 },
+                };
             }
             if (request === '../model/contest') return model;
             if (request === '../model/contest-team') return teams;
@@ -80,11 +118,66 @@ before(async () => {
         });
     } finally {
         Module._load = original;
+        delete require.cache[userModel];
     }
 });
 after(() => {
     (global as any).Hydro = originalHydro;
     global.fetch = originalFetch;
+});
+
+describe('Vigil temporary users', () => {
+    beforeEach(() => {
+        audit.length = 0;
+        temporaryUsers.clear();
+        memberships.clear();
+    });
+
+    async function approve(key: string, machine = 'm1', contestId = String(tid)) {
+        const handler = new (routes.get('vigil_temporary_user')!)();
+        await handler.post({}, '001', '测试学生', machine, contestId, 2, key);
+        return handler.response.body;
+    }
+
+    it('reuses only the enabled temporary account bound to the identical request', async () => {
+        const key = `app_${new ObjectId()}`;
+        expect(await approve(key)).to.deep.equal({ tempUserId: 100 });
+        expect(await approve(key)).to.deep.equal({ tempUserId: 100 });
+        expect(audit).to.deep.equal(['vigil.temporary_user_created', 'vigil.temporary_user_reused']);
+        await rejects(approve(key, 'm2'), framework.ValidationError);
+        await rejects(approve(key, 'm1', String(new ObjectId())), framework.ValidationError);
+        const original = [...temporaryUsers.values()][0];
+        original.priv = 0;
+        await rejects(approve(key), framework.ValidationError);
+        original.priv = 1;
+        original.isTemporary = false;
+        await rejects(approve(key), framework.ValidationError);
+        expect(await approve(`app_${new ObjectId()}`)).to.deep.equal({ tempUserId: 101 });
+        expect(temporaryUsers.size).to.equal(2);
+    });
+
+    for (const stage of ['domain', 'cache']) {
+        it(`retries an interrupted ${stage} step without creating another account`, async (t) => {
+            const key = `app_${new ObjectId()}`;
+            const fail = async (): Promise<never> => { throw new Error(`interrupted ${stage}`); };
+            if (stage === 'domain') t.mock.method(domainUsers, 'updateOne', fail, { times: 1 });
+            else t.mock.method(userReads, 'getById', fail, { times: 1 });
+            await rejects(approve(key), new RegExp(`interrupted ${stage}`));
+            expect([...temporaryUsers.values()][0]).to.include({
+                _id: 100, isTemporary: true, tempApprovalId: key, tempContestId: String(tid), tempMachineId: 'm1',
+                tempApprovedBy: 2, tempRealNameInput: '测试学生', tempStudentIdInput: '001', displayName: '[临时] 测试学生',
+            });
+            await rejects(approve(key, 'm2'), framework.ValidationError);
+            expect(memberships.has(100)).to.equal(stage === 'cache');
+            expect(await approve(key)).to.deep.equal({ tempUserId: 100 });
+            expect(memberships.get(100)).to.equal(true);
+            expect(temporaryUsers.size).to.equal(1);
+            expect(audit).to.deep.equal(['vigil.temporary_user_reused']);
+            memberships.set(100, false);
+            await rejects(approve(key), framework.ValidationError);
+            expect(memberships.get(100)).to.equal(false);
+        });
+    }
 });
 
 for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_token', 'post']] as const) {

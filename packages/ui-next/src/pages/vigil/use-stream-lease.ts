@@ -15,6 +15,7 @@ import {
   renewStudentStream,
   setManualRecording,
   VigilLeaseLostError,
+  VigilSessionChangedError,
   watchStudentStream,
   type VigilActor,
   type VigilWatchState,
@@ -35,16 +36,15 @@ export function useStreamLease(args: {
   open: boolean;
   contestId: string;
   machineId: string;
+  expectedSessionId: string;
   actor: VigilActor;
 }): StreamLease {
-  const { open, contestId, machineId, actor } = args;
+  const { open, contestId, machineId, expectedSessionId, actor } = args;
   const [state, setState] = useState<VigilWatchState | null>(null);
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [recordingBusy, setRecordingBusy] = useState(false);
 
   const actorRef = useRef(actor);
-  const contestIdRef = useRef(contestId);
-  const machineIdRef = useRef(machineId);
   const openRef = useRef(open);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
@@ -53,8 +53,6 @@ export function useStreamLease(args: {
   const requestRef = useRef(0);
 
   actorRef.current = actor;
-  contestIdRef.current = contestId;
-  machineIdRef.current = machineId;
   openRef.current = open;
 
   function clearTimer() {
@@ -112,11 +110,7 @@ export function useStreamLease(args: {
   async function runWatch(generation: number) {
     if (!isActive(generation)) return;
     try {
-      const next = await watchStudentStream(
-        contestIdRef.current,
-        machineIdRef.current,
-        actorRef.current,
-      );
+      const next = await watchStudentStream(contestId, machineId, expectedSessionId, actorRef.current);
       adopt(next, generation);
     } catch {
       if (!isActive(generation)) return;
@@ -141,6 +135,7 @@ export function useStreamLease(args: {
       if (!isCurrent(generation, request)) return;
       if (error instanceof VigilLeaseLostError) {
         leaseIdRef.current = '';
+        setState(null);
         void runWatch(generation);
         return;
       }
@@ -161,6 +156,7 @@ export function useStreamLease(args: {
 
   function retry() {
     releaseCurrentLease();
+    setRecordingBusy(false);
     setState(null);
     setNetworkError(null);
     if (!mountedRef.current || !openRef.current) return;
@@ -169,24 +165,31 @@ export function useStreamLease(args: {
   }
 
   async function setRecording(enabled: boolean): Promise<void> {
+    const generation = generationRef.current;
     setRecordingBusy(true);
     try {
-      await setManualRecording(
-        contestIdRef.current,
-        machineIdRef.current,
-        enabled,
-        actorRef.current,
-      );
+      await setManualRecording(contestId, machineId, expectedSessionId, enabled, actorRef.current);
     } catch (error) {
-      if (mountedRef.current) setRecordingBusy(false);
-      throw error;
+      if (!isActive(generation)) return;
+      setRecordingBusy(false);
+      if (!(error instanceof VigilSessionChangedError)) throw error;
+      releaseCurrentLease();
+      setNetworkError(null);
+      setState(state && {
+        ...state,
+        leaseId: '',
+        status: 'failed',
+        reason: 'session_changed',
+        recording: false,
+        detail: '',
+        streams: { screen: null, camera: null },
+      });
+      return;
     }
-    if (!mountedRef.current) return;
+    if (!isActive(generation)) return;
     setRecordingBusy(false);
-    if (!openRef.current) return;
     const leaseId = leaseIdRef.current;
     if (leaseId === '') return;
-    const generation = generationRef.current;
     clearTimer();
     await runRenew(leaseId, generation);
   }
@@ -195,6 +198,7 @@ export function useStreamLease(args: {
     mountedRef.current = true;
     setState(null);
     setNetworkError(null);
+    setRecordingBusy(false);
     if (!open) {
       return () => {
         mountedRef.current = false;
@@ -206,7 +210,7 @@ export function useStreamLease(args: {
       mountedRef.current = false;
       releaseCurrentLease();
     };
-  }, [open, contestId, machineId]);
+  }, [open, contestId, machineId, expectedSessionId]);
 
   useEffect(() => {
     const onPageHide = () => {

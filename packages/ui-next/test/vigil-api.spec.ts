@@ -6,6 +6,7 @@ import {
   buildRecordingUrl,
   ensureVigilToken,
   executeRecordingDelete,
+  fetchApprovals,
   fetchClients,
   getCachedVigilBaseUrl,
   invalidateExamSession,
@@ -17,6 +18,7 @@ import {
   previewRecordingDelete,
   recordingBelongsToStudent,
   recordingPlaybackUrl,
+  rejectRequest,
   requestRecordingDownload,
   startBrowserDownload,
   VigilOfflineError,
@@ -210,6 +212,42 @@ describe('vigilFetch request/response handling', () => {
 });
 
 describe('payload shaping', () => {
+  it('loads all pending approvals for the selected contest before recent decisions', async () => {
+    const first = Array.from({ length: 200 }, (_, i) => ({ id: `request-${i}`, status: 'pending' }));
+    const fn = stubVigilFetch((url) => {
+      const query = new URL(url).searchParams;
+      expect(query.get('contestId')).toBe('a/b');
+      if (query.get('status') === 'resolved') return mockResponse({ json: [{ id: 'request-0', status: 'approved' }] });
+      expect(query.get('status')).toBe('pending');
+      const cursor = query.get('beforeId');
+      if (cursor === null) return mockResponse({ json: first });
+      expect(cursor).toBe('request-199');
+      return mockResponse({ json: [{ id: 'oldest', status: 'pending' }] });
+    });
+    const approvals = await fetchApprovals('a/b');
+    expect(fn).toHaveBeenCalledTimes(4);
+    expect(approvals).toHaveLength(201);
+    expect(approvals.at(-2)?.id).toBe('oldest');
+    expect(approvals.at(-1)).toEqual({ id: 'request-0', status: 'approved' });
+  });
+
+  it('keeps the counter on the pending queue and fails on a repeated page', async () => {
+    const fn = stubVigilFetch(() => mockResponse({ json: [] }));
+    await fetchApprovals('a', false);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(fn.mock.calls[1][0]).toBe(`${BASE_URL}/api/approvals?status=pending&contestId=a`);
+    stubVigilFetch(() => mockResponse({ json: Array.from({ length: 200 }, (_, i) => ({ id: String(i) })) }));
+    await expect(fetchApprovals('a', false)).rejects.toThrow('审批列表分页未推进');
+  });
+
+  it('records the reviewer for both decisions', async () => {
+    const fn = stubVigilFetch(() => mockResponse({ json: { ok: true } }));
+    await approveRequest('known', false, 12);
+    await rejectRequest('wrong', '核对失败', 13);
+    expect(JSON.parse(String(fn.mock.calls[1][1]?.body))).toEqual({ asTemporary: false, reviewerOjUserId: 12 });
+    expect(JSON.parse(String(fn.mock.calls[2][1]?.body))).toEqual({ reason: '核对失败', reviewerOjUserId: 13 });
+  });
+
   it('posts the approval decision as a json body', async () => {
     const fn = stubVigilFetch(() => mockResponse({ json: { ok: true } }));
     await approveRequest('a1', true);

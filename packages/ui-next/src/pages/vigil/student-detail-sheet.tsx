@@ -80,14 +80,12 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
   const [selectedEvent, setSelectedEvent] = useState<VigilStudentEvent | null>(null);
   const [downloadBusy, setDownloadBusy] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  // Each machine keeps its own in-flight count. Finishing one student must not
-  // re-enable another, and only that machine's latest attempt may write or clear
-  // its failure. An event reload must not wipe the failure either.
+  // A late stop request belongs to the original exam session, even on a shared machine.
   const stopAttemptRef = useRef<Record<string, number>>({});
   const [stopInflight, setStopInflight] = useState<Readonly<Record<string, number>>>({});
   const [stopRecordingErrors, setStopRecordingErrors] = useState<Readonly<Record<string, string>>>({});
-  const stopRecordingBusy = student != null && (stopInflight[student.machineId] ?? 0) > 0;
-  const stopRecordingError = student == null ? null : stopRecordingErrors[student.machineId] ?? null;
+  const stopRecordingBusy = student != null && (stopInflight[student.examSessionId] ?? 0) > 0;
+  const stopRecordingError = student == null ? null : stopRecordingErrors[student.examSessionId] ?? null;
 
   // Reload events whenever the sheet opens for a new student or when a WS
   // `event_added` matching this machineId arrives (newEventVersion bump).
@@ -159,35 +157,35 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
 
   const handleStopRecording = useCallback(async () => {
     if (!student) return;
-    const machineId = student.machineId;
-    const attempt = (stopAttemptRef.current[machineId] ?? 0) + 1;
-    stopAttemptRef.current[machineId] = attempt;
+    const sessionId = student.examSessionId;
+    const attempt = (stopAttemptRef.current[sessionId] ?? 0) + 1;
+    stopAttemptRef.current[sessionId] = attempt;
     setStopInflight((current) => ({
       ...current,
-      [machineId]: (current[machineId] ?? 0) + 1,
+      [sessionId]: (current[sessionId] ?? 0) + 1,
     }));
-    setStopRecordingErrors((current) => omitStopError(current, machineId));
-    const latest = () => stopAttemptRef.current[machineId] === attempt;
+    setStopRecordingErrors((current) => omitStopError(current, sessionId));
+    const latest = () => stopAttemptRef.current[sessionId] === attempt;
     try {
-      await setManualRecording(contestId, machineId, false, {
+      await setManualRecording(contestId, student.machineId, sessionId, false, {
         uid: bs.user.id,
         displayName: bs.user.name,
       });
       if (!latest()) return;
-      setStopRecordingErrors((current) => omitStopError(current, machineId));
+      setStopRecordingErrors((current) => omitStopError(current, sessionId));
     } catch (reason) {
       if (!latest()) return;
       const message = reason instanceof Error ? reason.message : '未知错误';
-      setStopRecordingErrors((current) => ({ ...current, [machineId]: `停止录制失败：${message}` }));
+      setStopRecordingErrors((current) => ({ ...current, [sessionId]: `停止录制失败：${message}` }));
     } finally {
       setStopInflight((current) => {
-        const left = (current[machineId] ?? 1) - 1;
+        const left = (current[sessionId] ?? 1) - 1;
         if (left <= 0) {
           const next = { ...current };
-          delete next[machineId];
+          delete next[sessionId];
           return next;
         }
-        return { ...current, [machineId]: left };
+        return { ...current, [sessionId]: left };
       });
     }
   }, [bs.user.id, bs.user.name, contestId, student]);
@@ -257,9 +255,9 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
                 <div className="grid grid-cols-3 gap-2 text-2xs">
                   <StreamLabel name="屏幕" status={student.streamState?.screen} />
                   <StreamLabel name="摄像头" status={student.streamState?.camera} />
-                  <StreamLabel name="录屏" status={recordEnabled || student.manualRecording ? 'started' : 'stopped'} />
+                  <StreamLabel name="录屏开关" status={recordEnabled || student.manualRecording ? 'started' : 'stopped'} />
                 </div>
-                {student.manualRecording === true ? (
+                {!ended && !recordEnabled && student.manualRecording === true ? (
                   <Button type="button" variant="secondary" size="sm" disabled={stopRecordingBusy} onClick={() => void handleStopRecording()}>
                     停止录制
                   </Button>
@@ -476,10 +474,10 @@ function SeverityDot({ severity }: { severity: string }) {
   return <span className={cn('mt-1.5 size-2 shrink-0 rounded-full', colors[severity] || 'bg-fg-subtle')} />;
 }
 
-function omitStopError(current: Readonly<Record<string, string>>, machineId: string): Readonly<Record<string, string>> {
-  if (!Object.hasOwn(current, machineId)) return current;
+function omitStopError(current: Readonly<Record<string, string>>, sessionId: string): Readonly<Record<string, string>> {
+  if (!Object.hasOwn(current, sessionId)) return current;
   const next = { ...current };
-  delete next[machineId];
+  delete next[sessionId];
   return next;
 }
 

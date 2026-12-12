@@ -3,8 +3,8 @@
  *
  * Opening the dialog takes a watch lease and closing, hiding, or unmounting
  * releases it. Playback is HTTP-FLV only; the lease supplies the stream URLs.
- * Watch mode offers 录制, manual mode offers 停止录制, record mode shows
- * 全程录制中, and legacy mode shows no recording control.
+ * The lease mode controls which actions are available. A recording badge
+ * requires confirmation that the recording stream is live.
  * At most four dialogs may watch at once.
  *
  * Screenshot, lock, and message stay in the header so the proctor can act
@@ -17,7 +17,7 @@ import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@/
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useBootstrap } from '@/lib/bootstrap';
-import type { VigilStreamMode, VigilStudentCard, VigilWatchFailure, VigilWatchState } from '@/lib/vigil-api';
+import type { VigilStudentCard, VigilWatchFailure, VigilWatchState } from '@/lib/vigil-api';
 import { useStreamLease } from '@/pages/vigil/use-stream-lease';
 import { cn } from '@/lib/cn';
 
@@ -59,6 +59,8 @@ function failureCopy(reason: VigilWatchFailure | null, detail: string): string {
       return '15 秒内未收到画面，可能是考生网络或客户端异常';
     case 'session_not_active':
       return '该考生当前没有进行中的考试';
+    case 'session_changed':
+      return '考试会话已变更，请关闭窗口后重新选择考生。';
     case null:
       return '直播失败';
     default: {
@@ -71,9 +73,8 @@ function failureCopy(reason: VigilWatchFailure | null, detail: string): string {
 function startingCopy(state: VigilWatchState | null, recordingSwitch: RecordingSwitch): string {
   if (state?.status === 'starting' && recordingSwitch === 'start') return '正在切换到录制…';
   if (state?.status === 'starting' && recordingSwitch === 'stop') return '正在停止录制…';
-  if (state?.status === 'starting' && (state.mode === 'watch' || state.mode === 'manual')) {
-    return '正在连接考生画面…';
-  }
+  if (state?.mode === 'record' || state?.mode === 'manual') return '正在启动录制…';
+  if (state?.mode === 'watch') return '正在连接考生画面…';
   return '正在加载直播…';
 }
 
@@ -109,6 +110,7 @@ export function LivePlayerDialog({
     open: open && !limit,
     contestId,
     machineId: student.machineId,
+    expectedSessionId: student.examSessionId,
     actor: { uid: bs.user.id, displayName: bs.user.name },
   });
   const [recordingSwitch, setRecordingSwitch] = useState<RecordingSwitch>(null);
@@ -116,10 +118,8 @@ export function LivePlayerDialog({
   const switchStatus = useRef<VigilWatchState['status'] | null>(null);
   const switchMoved = useRef(false);
   const attemptRef = useRef(0);
-  const machineIdRef = useRef(student.machineId);
   const statusRef = useRef<VigilWatchState['status'] | null>(null);
   const { state, networkError, retry, setRecording, recordingBusy } = lease;
-  machineIdRef.current = student.machineId;
   statusRef.current = state?.status ?? null;
 
   useEffect(() => {
@@ -146,21 +146,12 @@ export function LivePlayerDialog({
   }, [recordingSwitch, state?.status]);
 
   useEffect(() => {
-    if (open) return;
-    // The dialog stays mounted across close. A new open is a new watch, not
-    // the recording switch that was in progress when the proctor closed it.
     attemptRef.current += 1;
     switchStatus.current = null;
     switchMoved.current = false;
     setRecordingSwitch(null);
-  }, [open]);
-
-  useEffect(() => {
-    switchStatus.current = null;
-    switchMoved.current = false;
-    setRecordingSwitch(null);
     setRecordError(null);
-  }, [contestId, student.machineId]);
+  }, [open, contestId, student.machineId, student.examSessionId]);
 
   useEffect(() => {
     if (recordError === null) return undefined;
@@ -173,16 +164,12 @@ export function LivePlayerDialog({
   }, [recordError]);
 
   const requestRecording = (enabled: boolean) => {
-    const machineId = student.machineId;
-    const attempt = attemptRef.current;
+    const attempt = ++attemptRef.current;
     switchMoved.current = false;
     switchStatus.current = state?.status ?? null;
     setRecordingSwitch(enabled ? 'start' : 'stop');
-    const stillThisRequest = () => (
-      attemptRef.current === attempt && machineIdRef.current === machineId
-    );
     void setRecording(enabled).then(() => {
-      if (!stillThisRequest()) return;
+      if (attemptRef.current !== attempt) return;
       setRecordError(null);
       // A renew that stays live or failed never entered the switch's starting
       // phase. Drop the label so a later reconnect is not called a recording change.
@@ -192,7 +179,7 @@ export function LivePlayerDialog({
         setRecordingSwitch(null);
       }
     }, (reason: unknown) => {
-      if (!stillThisRequest()) return;
+      if (attemptRef.current !== attempt) return;
       switchMoved.current = false;
       switchStatus.current = null;
       setRecordingSwitch(null);
@@ -213,7 +200,12 @@ export function LivePlayerDialog({
           </div>
           <div className="flex min-w-0 max-w-full flex-col items-end gap-1">
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <RecordingControl mode={state?.mode} recordingBusy={recordingBusy} onSetRecording={requestRecording} />
+              <RecordingControl
+                state={state}
+                connected={networkError === null}
+                recordingBusy={recordingBusy}
+                onSetRecording={requestRecording}
+              />
               <Button type="button" size="sm" variant="ghost" onClick={onCaptureScreenshot}>
                 <Camera />
                 截屏
@@ -263,35 +255,36 @@ export function LivePlayerDialog({
 }
 
 function RecordingControl({
-  mode,
+  state,
+  connected,
   recordingBusy,
   onSetRecording,
 }: {
-  mode: VigilStreamMode | undefined;
+  state: VigilWatchState | null;
+  connected: boolean;
   recordingBusy: boolean;
   onSetRecording: (enabled: boolean) => void;
 }) {
-  if (mode === 'record') {
-    return <Badge tone="danger" dot>全程录制中</Badge>;
-  }
-  if (mode === 'watch') {
+  if (!state?.leaseId || state.mode === 'legacy') return null;
+  if (state.mode === 'watch') {
     return (
       <Button type="button" variant="ghost" size="sm" disabled={recordingBusy} onClick={() => onSetRecording(true)}>
         录制
       </Button>
     );
   }
-  if (mode === 'manual') {
-    return (
-      <>
+  return (
+    <>
+      {state.mode === 'manual' && (
         <Button type="button" variant="ghost" size="sm" disabled={recordingBusy} onClick={() => onSetRecording(false)}>
           停止录制
         </Button>
-        <Badge tone="danger" dot>录制中</Badge>
-      </>
-    );
-  }
-  return null;
+      )}
+      {state.status === 'live' && (connected && state.recording
+        ? <Badge tone="danger" dot>{state.mode === 'record' ? '全程录制中' : '录制中'}</Badge>
+        : <Badge>录制状态待确认</Badge>)}
+    </>
+  );
 }
 
 /* ─── Internal video canvas ────────────────────────────────────────────── */
@@ -371,7 +364,9 @@ function LiveVideoCanvas({
     body = (
       <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
         <p className="max-w-md text-sm text-white">{failureCopy(state.reason, state.detail)}</p>
-        <Button type="button" variant="secondary" size="sm" onClick={onRetry}>重试</Button>
+        {state.reason !== 'session_changed' && (
+          <Button type="button" variant="secondary" size="sm" onClick={onRetry}>重试</Button>
+        )}
       </div>
     );
   } else if (screenUrl !== null) {

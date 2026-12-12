@@ -362,6 +362,15 @@ class UserModel {
         uid?: number,
         regip: string = '127.0.0.1',
         priv: number = system.get('default.priv'),
+        temporary?: {
+            tempStudentIdInput: string;
+            tempRealNameInput: string;
+            tempMachineId: string;
+            tempContestId: string;
+            tempApprovalId?: string;
+            tempApprovedBy: number;
+            displayName: string;
+        },
     ) {
         let autoAlloc = false;
         if (typeof uid !== 'number') {
@@ -388,6 +397,14 @@ class UserModel {
                     loginip: regip,
                     priv,
                     avatar: `gravatar:${mail}`,
+                    // Keep the approval binding if joining the domain or loading the user fails.
+                    ...(temporary && {
+                        isTemporary: true,
+                        ...pick(temporary, [
+                            'tempStudentIdInput', 'tempRealNameInput', 'tempMachineId', 'tempContestId',
+                            'tempApprovalId', 'tempApprovedBy', 'displayName',
+                        ]),
+                    }),
                 });
 
                 await domain.collUser.updateOne({ uid, domainId: 'system' }, { $set: { join: true } }, { upsert: true });

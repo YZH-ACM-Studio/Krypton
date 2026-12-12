@@ -16,9 +16,10 @@ const { setManualRecording, listStudentEvents, bootstrapUser } = vi.hoisted(() =
     (
       contestId: string,
       machineId: string,
+      expectedSessionId: string,
       enabled: boolean,
       actor: { uid: number; displayName: string },
-    ) => Promise<{ ok: boolean; recording: boolean }>
+    ) => Promise<{ ok: boolean; requested: boolean }>
   >(),
   listStudentEvents: vi.fn<(...args: unknown[]) => Promise<readonly never[]>>(),
   bootstrapUser: { id: 7, name: 'T' },
@@ -74,37 +75,38 @@ function renderSheet(student: VigilStudentCard, recordEnabled = false, newEventV
 }
 
 function screenLabelText(): string {
-  const label = screen.getByText('录屏');
+  const label = screen.getByText('录屏开关');
   return label.parentElement?.textContent ?? '';
 }
 
 describe('student card manual recording indicator', () => {
-  it('shows 录制中 when manualRecording is true', () => {
+  it('shows 已请求录制 when manualRecording is true', () => {
     renderCard(makeStudent({ manualRecording: true }));
-    const badge = screen.getByText('录制中');
+    expect(screen.queryByText('录制中')).toBeNull();
+    const badge = screen.getByText('已请求录制');
     expect(badge.getAttribute('data-slot')).toBe('badge');
-    expect(badge.getAttribute('data-tone')).toBe('danger');
+    expect(badge.getAttribute('data-tone')).toBe('info');
   });
 
-  it('does not show 录制中 when manualRecording is false', () => {
+  it('does not show 已请求录制 when manualRecording is false', () => {
     renderCard(makeStudent({ manualRecording: false }));
-    expect(screen.queryByText('录制中')).toBeNull();
+    expect(screen.queryByText('已请求录制')).toBeNull();
   });
 
-  it('does not show 录制中 when manualRecording is omitted', () => {
+  it('does not show 已请求录制 when manualRecording is omitted', () => {
     renderCard(makeStudent());
-    expect(screen.queryByText('录制中')).toBeNull();
+    expect(screen.queryByText('已请求录制')).toBeNull();
   });
 
-  it('shows 录制中 for a locked student who is manually recording', () => {
+  it('shows 已请求录制 for a locked student who is manually recording', () => {
     renderCard(makeStudent({ manualRecording: true, status: 'locked' }));
-    const badge = screen.getByText('录制中');
-    expect(badge.getAttribute('data-tone')).toBe('danger');
+    const badge = screen.getByText('已请求录制');
+    expect(badge.getAttribute('data-tone')).toBe('info');
   });
 
-  it('renders a status dot on the 录制中 badge', () => {
+  it('renders a status dot on the 已请求录制 badge', () => {
     renderCard(makeStudent({ manualRecording: true }));
-    const badge = screen.getByText('录制中');
+    const badge = screen.getByText('已请求录制');
     expect(badge.querySelector('span')).not.toBeNull();
   });
 });
@@ -114,7 +116,7 @@ describe('student detail sheet manual recording', () => {
     bootstrapUser.id = 7;
     bootstrapUser.name = 'T';
     setManualRecording.mockReset();
-    setManualRecording.mockResolvedValue({ ok: true, recording: false });
+    setManualRecording.mockResolvedValue({ ok: true, requested: false });
     listStudentEvents.mockReset();
     listStudentEvents.mockResolvedValue([]);
   });
@@ -132,20 +134,20 @@ describe('student detail sheet manual recording', () => {
 
   it('marks 录屏 started when the contest records or this session is manually recording', () => {
     const contestRecording = renderSheet(makeStudent({ manualRecording: false }), true);
-    expect(screenLabelText()).toBe('录屏ON');
+    expect(screenLabelText()).toBe('录屏开关ON');
     contestRecording.unmount();
 
     renderSheet(makeStudent({ manualRecording: true }), false);
-    expect(screenLabelText()).toBe('录屏ON');
+    expect(screenLabelText()).toBe('录屏开关ON');
   });
 
   it('marks 录屏 stopped when neither contest recording nor manual recording is on', () => {
     const stopped = renderSheet(makeStudent({ manualRecording: false }), false);
-    expect(screenLabelText()).toBe('录屏OFF');
+    expect(screenLabelText()).toBe('录屏开关OFF');
     stopped.unmount();
 
     renderSheet(makeStudent(), false);
-    expect(screenLabelText()).toBe('录屏OFF');
+    expect(screenLabelText()).toBe('录屏开关OFF');
   });
 
   it('stops manual recording with the signed-in actor', async () => {
@@ -153,7 +155,7 @@ describe('student detail sheet manual recording', () => {
     renderSheet(makeStudent({ manualRecording: true }), false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, false, ACTOR);
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, ACTOR);
     });
     expect(setManualRecording).toHaveBeenCalledTimes(1);
   });
@@ -174,7 +176,7 @@ describe('student detail sheet manual recording', () => {
   });
 
   it('disables 停止录制 while the request is in flight', async () => {
-    let resolveRecording: (value: { ok: boolean; recording: boolean }) => void = () => {};
+    let resolveRecording: (value: { ok: boolean; requested: boolean }) => void = () => {};
     setManualRecording.mockImplementation(
       () =>
         new Promise((fulfill) => {
@@ -189,7 +191,7 @@ describe('student detail sheet manual recording', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '停止录制' }).hasAttribute('disabled')).toBe(true);
     });
-    resolveRecording({ ok: true, recording: false });
+    resolveRecording({ ok: true, requested: false });
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '停止录制' }).hasAttribute('disabled')).toBe(false);
     });
@@ -217,7 +219,7 @@ describe('student detail sheet manual recording', () => {
   });
 
   it('does not disable the next student while the previous stop is still in flight', async () => {
-    let fulfillStop: (value: { ok: boolean; recording: boolean }) => void = () => {};
+    let fulfillStop: (value: { ok: boolean; requested: boolean }) => void = () => {};
     setManualRecording.mockImplementation(
       () =>
         new Promise((fulfill) => {
@@ -242,11 +244,11 @@ describe('student detail sheet manual recording', () => {
     view.rerender(sheetElement(second, false));
     expect(screen.getByRole('heading', { name: '李四' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '停止录制' }).hasAttribute('disabled')).toBe(false);
-    fulfillStop({ ok: true, recording: false });
+    fulfillStop({ ok: true, requested: false });
   });
 
   it('keeps the first student disabled after another student stop finishes', async () => {
-    const pending: Array<(value: { ok: boolean; recording: boolean }) => void> = [];
+    const pending: Array<(value: { ok: boolean; requested: boolean }) => void> = [];
     setManualRecording.mockImplementation(
       () =>
         new Promise((fulfill) => {
@@ -274,7 +276,7 @@ describe('student detail sheet manual recording', () => {
       expect(pending).toHaveLength(2);
     });
     await act(async () => {
-      pending[1]?.({ ok: true, recording: false });
+      pending[1]?.({ ok: true, requested: false });
       await Promise.resolve();
     });
     view.rerender(sheetElement(first, false));
@@ -283,7 +285,7 @@ describe('student detail sheet manual recording', () => {
       expect(screen.getByRole('button', { name: '停止录制' }).hasAttribute('disabled')).toBe(true);
     });
     await act(async () => {
-      pending[0]?.({ ok: true, recording: false });
+      pending[0]?.({ ok: true, requested: false });
       await Promise.resolve();
     });
     await waitFor(() => {
@@ -294,7 +296,7 @@ describe('student detail sheet manual recording', () => {
 
   it('ignores a late stop result after a newer attempt for the same student', async () => {
     const pending: Array<{
-      fulfill: (value: { ok: boolean; recording: boolean }) => void;
+      fulfill: (value: { ok: boolean; requested: boolean }) => void;
       reject: (reason?: unknown) => void;
     }> = [];
     setManualRecording.mockImplementation(
@@ -320,7 +322,7 @@ describe('student detail sheet manual recording', () => {
     });
     expect(await screen.findByText('停止录制失败：网络中断')).toBeTruthy();
     await act(async () => {
-      pending[0]?.fulfill({ ok: true, recording: false });
+      pending[0]?.fulfill({ ok: true, requested: false });
       await Promise.resolve();
     });
     expect(screen.getByText('停止录制失败：网络中断')).toBeTruthy();
@@ -334,7 +336,7 @@ describe('student detail sheet manual recording', () => {
       expect(pending).toHaveLength(2);
     });
     await act(async () => {
-      pending[1]?.fulfill({ ok: true, recording: false });
+      pending[1]?.fulfill({ ok: true, requested: false });
       await Promise.resolve();
     });
     expect(screen.queryByText('停止录制失败：网络中断')).toBeNull();
@@ -348,7 +350,7 @@ describe('student detail sheet manual recording', () => {
     });
   });
 
-  it('does not paint a failed stop onto the student shown after the request was sent', async () => {
+  it('keeps stop progress and errors with the original session when the machine changes hands', async () => {
     let rejectStop: (reason?: unknown) => void = () => {};
     setManualRecording.mockImplementation(
       () =>
@@ -360,7 +362,6 @@ describe('student detail sheet manual recording', () => {
     const first = makeStudent({ manualRecording: true });
     const second = makeStudent({
       manualRecording: true,
-      machineId: 'm2',
       examSessionId: 'sess-2',
       uid: 43,
       name: '李四',
@@ -369,9 +370,10 @@ describe('student detail sheet manual recording', () => {
     const view = renderSheet(first, false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, false, ACTOR);
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, ACTOR);
     });
     view.rerender(sheetElement(second, false));
+    expect(screen.getByRole('button', { name: '停止录制' })).toBeEnabled();
     expect(screen.getByRole('heading', { name: '李四' })).toBeTruthy();
     await act(async () => {
       rejectStop(new Error('网络中断'));
@@ -402,7 +404,7 @@ describe('student detail sheet manual recording', () => {
     renderSheet(makeStudent({ manualRecording: true }), false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, false, {
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, {
         uid: 11,
         displayName: '李老师',
       });

@@ -995,7 +995,8 @@ export function AdminVigilExamDetailPage() {
   }, []);
 
   // ─── WS subscription: stream status / screenshot / event / command_result ──
-  const approvalsQ = useVigilData(fetchApprovals);
+  const showApprovals = secondary === 'approvals';
+  const approvalsQ = useVigilData(() => fetchApprovals(examId, showApprovals), [examId, showApprovals]);
   // Build the current subscription target list — what's on screen *now*.
   // Memo'd on the *joined* string so per-message WS deltas that rewrite
   // studentResp.items in-place don't thrash the subscription effect.
@@ -1194,7 +1195,6 @@ export function AdminVigilExamDetailPage() {
           value={secondary ?? undefined}
           onValueChange={(v) => {
             setSecondary(v ? (v as SecondaryView) : null);
-            if (v === 'approvals') approvalsQ.retry();
           }}
           placeholder="更多视图"
           ariaLabel="更多视图"
@@ -1731,6 +1731,7 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
 }
 
 function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; onChanged: () => void }) {
+  const reviewer = useBootstrap().user.id;
   const [approveTarget, setApproveTarget] = useState<VigilApproval | null>(null);
   const [rejectTarget, setRejectTarget] = useState<VigilApproval | null>(null);
   const [rejectReason, setRejectReason] = useState('');
@@ -1738,10 +1739,10 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const approve = async (a: VigilApproval, asTemp: boolean) => {
+  const approve = async (a: VigilApproval) => {
     setBusy(true);
     try {
-      await approveRequest(a.id, asTemp);
+      await approveRequest(a.id, a.is_unknown, reviewer);
       setApproveTarget(null);
       onChanged();
     } catch (e) {
@@ -1756,7 +1757,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
       setApproveTarget(a);
       return;
     }
-    await approve(a, false);
+    await approve(a);
   };
   const onReject = async (a: VigilApproval) => {
     setRejectTarget(a);
@@ -1773,7 +1774,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
     if (!rejectTarget) return;
     setBusy(true);
     try {
-      await rejectRequest(rejectTarget.id, reason);
+      await rejectRequest(rejectTarget.id, reason, reviewer);
       setRejectTarget(null);
       onChanged();
     } catch (e) {
@@ -1863,7 +1864,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
                   </span>
                 </div>
               </div>
-              <p className="text-sm text-fg-muted">可以直接批准本次登录，也可以批准并创建临时账号，便于后续追踪这名考生的会话。</p>
+              <p className="text-sm text-fg-muted">请核对考生身份。批准后将创建临时账号，用于本场考试。</p>
               </DialogBody>
           ) : null}
           {approveTarget ? (
@@ -1871,10 +1872,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
                 <Button type="button" variant="ghost" onClick={() => setApproveTarget(null)} disabled={busy}>
                   取消
                 </Button>
-                <Button type="button" variant="secondary" onClick={() => approve(approveTarget, false)} disabled={busy}>
-                  直接批准
-                </Button>
-                <Button type="button" variant="primary" onClick={() => approve(approveTarget, true)} disabled={busy}>
+                <Button type="button" variant="primary" onClick={() => approve(approveTarget)} disabled={busy}>
                   创建临时账号并批准
                 </Button>
               </DialogFooter>

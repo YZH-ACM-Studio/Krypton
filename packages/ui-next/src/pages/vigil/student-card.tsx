@@ -112,8 +112,8 @@ export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProp
           </div>
         )}
         <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
-          {student.manualRecording === true ? (
-            <Badge tone="danger" dot size="sm">录制中</Badge>
+          {student.status !== 'ended' && student.manualRecording === true ? (
+            <Badge tone="info" dot size="sm">已请求录制</Badge>
           ) : null}
           <StatusPill status={student.status} />
         </div>

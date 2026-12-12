@@ -7,6 +7,7 @@ import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil'
 import type { VigilEventMessage } from '@/hooks/use-vigil-socket';
 
 const api = vi.hoisted(() => ({
+  approveRequest: vi.fn(),
   fetchApprovals: vi.fn(),
   fetchEvents: vi.fn(),
   fetchExamSessions: vi.fn(),
@@ -23,10 +24,11 @@ vi.mock('@/lib/bootstrap', () => ({
   useBootstrap: () => ({ page: { data: { examId: 'current' } }, user: { id: 2 } }),
 }));
 vi.mock('@/components/admin/admin-page', () => ({ AdminPage: ({ children }: { children: ReactNode }) => children }));
-const socket = vi.hoisted(() => ({ subscribeContest: vi.fn(), emit: (_msg: VigilEventMessage) => {} }));
+const socket = vi.hoisted(() => ({ subscribeContest: vi.fn(), emit: (_msg: VigilEventMessage) => {}, reconnect: () => {} }));
 vi.mock('@/hooks/use-vigil-socket', () => ({
-  useVigilSocket: ({ onMessage }: { onMessage: (msg: VigilEventMessage) => void }) => {
+  useVigilSocket: ({ onMessage, onReconnect }: { onMessage: (msg: VigilEventMessage) => void; onReconnect: () => void }) => {
     socket.emit = onMessage;
+    socket.reconnect = onReconnect;
     return socket;
   },
 }));
@@ -215,11 +217,45 @@ describe('contest views in Vigil', () => {
 
   it('updates the pending approvals from the card wall socket while the approvals table is closed', async () => {
     await openDetail();
-    expect(api.fetchApprovals).toHaveBeenCalledTimes(1);
+    expect(api.fetchApprovals).toHaveBeenCalledExactlyOnceWith('current', false);
     await act(async () => socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'current' } }));
     expect(api.fetchApprovals).toHaveBeenCalledTimes(2);
     await act(async () => socket.emit({ type: 'approval_resolved', approvalId: 'req1', status: 'approved', sessionId: 's1' }));
     expect(api.fetchApprovals).toHaveBeenCalledTimes(3);
+    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', false);
+  });
+
+  it('refreshes this contest’s open approvals table after reconnecting', async () => {
+    const show = await openDetail();
+    await show('审批表');
+    await screen.findByText('此考试暂无审批请求。');
+    api.fetchApprovals.mockResolvedValueOnce([{
+      id: 'req', oj_contest_id: 'current', machine_id: 'machine', status: 'pending',
+      real_name_input: '重连后可见', student_id_input: '001', created_at: '2026-05-01T00:00:00Z',
+      is_unknown: false, matched_oj_user_id: 17,
+    }]);
+    await act(async () => socket.reconnect());
+    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true);
+    expect(await screen.findByText('重连后可见')).toBeInTheDocument();
+  });
+
+  it.each([true, false])('approves a student through the matching account path (unknown = %s)', async (unknown) => {
+    api.fetchApprovals.mockResolvedValue([{
+      id: 'req', oj_contest_id: 'current', machine_id: 'machine', status: 'pending',
+      real_name_input: '学生', student_id_input: '001', created_at: '2026-05-01T00:00:00Z',
+      is_unknown: unknown, matched_oj_user_id: unknown ? null : 17,
+    }]);
+    const show = await openDetail();
+    await show('审批表');
+    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true);
+    await userEvent.click(await screen.findByRole('button', { name: '批准' }));
+    if (unknown) {
+      await screen.findByText('未知考生审批');
+      expect(screen.queryByRole('button', { name: '直接批准' })).toBeNull();
+      expect(api.approveRequest).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole('button', { name: '创建临时账号并批准' }));
+    }
+    expect(api.approveRequest).toHaveBeenCalledExactlyOnceWith('req', unknown, 2);
   });
 
   it('requests only the visible lists while keeping the approval counter live', async () => {

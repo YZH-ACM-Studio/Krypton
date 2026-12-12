@@ -81,6 +81,12 @@ function stripHtml(s: string): string {
     .slice(0, 200);
 }
 
+class VigilHttpError extends Error {
+  constructor(method: string, path: string, readonly status: number, readonly detail: string) {
+    super(`Vigil ${method} ${path}: ${status} ${detail.slice(0, 200)}`);
+  }
+}
+
 async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
   const tk = await getToken();
   const url = `${tk.vigilBaseUrl}${path}`;
@@ -111,17 +117,22 @@ async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Pr
     let body = '';
     try {
       body = await res.text();
-    } catch {}
+    } catch (error) {
+      body = errorDetail(error) ?? '无法读取错误响应';
+    }
     throw new VigilOfflineError('server_5xx', stripHtml(body));
   }
 
   if (!res.ok) {
     let bodyMsg = '';
     try {
-      const j = await res.json() as { detail?: string; message?: string } | null;
-      bodyMsg = j?.detail || j?.message || JSON.stringify(j);
-    } catch {}
-    throw new Error(`Vigil ${init.method || 'GET'} ${path}: ${res.status} ${bodyMsg.slice(0, 200)}`);
+      const body: unknown = await res.json();
+      const detail = isRecord(body) ? body.detail ?? body.message : undefined;
+      bodyMsg = typeof detail === 'string' ? detail : JSON.stringify(body);
+    } catch (error) {
+      bodyMsg = errorDetail(error) ?? '无法解析错误响应';
+    }
+    throw new VigilHttpError(init.method || 'GET', path, res.status, bodyMsg);
   }
 
   return await res.json();
@@ -158,7 +169,7 @@ export interface VigilApproval {
   real_name_input: string;
   matched_oj_user_id: number | null;
   is_unknown: boolean;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'timed_out';
   created_at: string;
 }
 
@@ -182,19 +193,38 @@ export async function fetchEvents(params: Record<string, string> = {}): Promise<
   const qs = new URLSearchParams(params).toString();
   return await vigilFetch<VigilEvent[]>(`/api/events${qs ? `?${qs}` : ''}`);
 }
-export async function fetchApprovals(): Promise<VigilApproval[]> {
-  return await vigilFetch<VigilApproval[]>('/api/approvals');
+export async function fetchApprovals(contestId?: string, includeResolved = true): Promise<VigilApproval[]> {
+  const page = (status: 'pending' | 'resolved', beforeId?: string) => {
+    const query = new URLSearchParams({ status });
+    if (contestId !== undefined) query.set('contestId', contestId);
+    if (beforeId) query.set('beforeId', beforeId);
+    return vigilFetch<VigilApproval[]>(`/api/approvals?${query}`);
+  };
+  const pending: VigilApproval[] = [];
+  let before: string | undefined;
+  for (;;) {
+    const rows = await page('pending', before);
+    pending.push(...rows);
+    if (rows.length < 200) break;
+    const next = rows.at(-1)?.id;
+    if (!next || next === before) throw new Error('审批列表分页未推进');
+    before = next;
+  }
+  if (!includeResolved) return pending;
+  const recent = await page('resolved');
+  const resolvedIds = new Set(recent.map((row) => row.id));
+  return [...pending.filter((row) => !resolvedIds.has(row.id)), ...recent];
 }
-export async function approveRequest(id: string, asTemporary: boolean): Promise<unknown> {
-  return await vigilFetch(`/api/approvals/${id}/approve`, {
+export async function approveRequest(id: string, asTemporary: boolean, reviewerOjUserId?: number): Promise<unknown> {
+  return await vigilFetch(`/api/approvals/${encodeURIComponent(id)}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ asTemporary }),
+    body: JSON.stringify({ asTemporary, reviewerOjUserId }),
   });
 }
-export async function rejectRequest(id: string, reason: string): Promise<unknown> {
-  return await vigilFetch(`/api/approvals/${id}/reject`, {
+export async function rejectRequest(id: string, reason: string, reviewerOjUserId?: number): Promise<unknown> {
+  return await vigilFetch(`/api/approvals/${encodeURIComponent(id)}/reject`, {
     method: 'POST',
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, reviewerOjUserId }),
   });
 }
 export async function fetchExamSessions(): Promise<VigilExamSession[]> {
@@ -286,7 +316,7 @@ export interface VigilStudentCard {
   };
   /** Whether DVR recording is enabled for this contest (mirrors contest field). */
   recordEnabled?: boolean;
-  /** 未开录屏的比赛中，老师手动开启了录制。 */
+  /** 手动录制开关。实际推流状态由监看租约返回。 */
   manualRecording?: boolean;
   /** Locked metadata, when status = "locked". */
   lockedAt?: string | null;
@@ -706,6 +736,7 @@ export type VigilWatchFailure =
   | 'no_media_node'
   | 'publish_failed'
   | 'no_video_timeout'
+  | 'session_changed'
   | 'session_not_active';
 
 export interface VigilWatchState {
@@ -747,6 +778,13 @@ export interface VigilActor {
   displayName: string;
 }
 
+export class VigilSessionChangedError extends Error {
+  constructor() {
+    super('考试会话已变更，请关闭窗口后重新选择考生。');
+    this.name = 'VigilSessionChangedError';
+  }
+}
+
 /** Renew returned 404: the lease is gone and the caller must watch again. */
 export class VigilLeaseLostError extends Error {
   constructor(message?: string) {
@@ -755,20 +793,15 @@ export class VigilLeaseLostError extends Error {
   }
 }
 
-function isPlainLeaseNotFound(error: unknown): boolean {
-  return error instanceof Error
-    && !(error instanceof VigilOfflineError)
-    && /: 404 /.test(error.message);
-}
-
 export async function watchStudentStream(
   contestId: string,
   machineId: string,
+  expectedSessionId: string,
   actor: VigilActor,
 ): Promise<VigilWatchState> {
   return await vigilFetch<VigilWatchState>('/api/admin/vigil/proctor/streams/watch', {
     method: 'POST',
-    body: JSON.stringify({ contestId, machineId, actor }),
+    body: JSON.stringify({ contestId, machineId, expectedSessionId, actor }),
   });
 }
 
@@ -779,7 +812,7 @@ export async function renewStudentStream(leaseId: string): Promise<VigilWatchSta
       { method: 'POST' },
     );
   } catch (error) {
-    if (isPlainLeaseNotFound(error)) throw new VigilLeaseLostError('lease_not_found');
+    if (error instanceof VigilHttpError && error.status === 404) throw new VigilLeaseLostError('lease_not_found');
     throw error;
   }
 }
@@ -791,21 +824,34 @@ export async function releaseStudentStream(leaseId: string): Promise<void> {
       `/api/admin/vigil/proctor/streams/watch/${encodeURIComponent(leaseId)}`,
       { method: 'DELETE', keepalive: true },
     );
-  } catch {
-    // Drop every failure, including 404 and 5xx. Callers must not observe them.
+  } catch (error) {
+    if (error instanceof VigilHttpError && error.status === 404) return;
+    console.warn('[vigil.live] lease release failed', {
+      reason: error instanceof VigilOfflineError ? error.reason
+        : error instanceof VigilHttpError ? error.status : errorDetail(error),
+    });
   }
 }
 
 export async function setManualRecording(
   contestId: string,
   machineId: string,
+  expectedSessionId: string,
   enabled: boolean,
   actor: VigilActor,
-): Promise<{ ok: boolean; recording: boolean }> {
-  return await vigilFetch<{ ok: boolean; recording: boolean }>('/api/admin/vigil/proctor/streams/record', {
-    method: 'POST',
-    body: JSON.stringify({ contestId, machineId, enabled, actor }),
-  });
+): Promise<{ ok: boolean; requested: boolean }> {
+  try {
+    return await vigilFetch<{ ok: boolean; requested: boolean }>('/api/admin/vigil/proctor/streams/record', {
+      method: 'POST',
+      body: JSON.stringify({ contestId, machineId, expectedSessionId, enabled, actor }),
+    });
+  } catch (error) {
+    if (error instanceof VigilHttpError && (
+      (error.status === 409 && error.detail === 'session_changed')
+      || (error.status === 404 && error.detail === 'session_not_found')
+    )) throw new VigilSessionChangedError();
+    throw error;
+  }
 }
 
 export async function getMediaNodes(): Promise<VigilMediaNodes> {

@@ -4,6 +4,7 @@
  * document (`externalRating`). Unbound students have no write entry (G2).
  */
 import {
+    AccountStateConflictError,
     CreateError as Err,
     ForbiddenError,
     PERM,
@@ -14,7 +15,10 @@ import {
     ValidationError,
     localizedErrorText,
 } from 'hydrooj';
+import { fetchBoth, type FetchedHistory } from './fetch';
+import { upsertPoints } from './history';
 import {
+    EXTERNAL_RATING_ACCOUNT_KEYS,
     EXTERNAL_RATING_SITES,
     USER_EXTERNAL_RATING_KEY,
     isExternalRatingSiteId,
@@ -138,13 +142,6 @@ async function assertCanWrite(actor: ExternalRatingActor, domainId: string, targ
     await assertBoundStudent(domain, uid);
 }
 
-function cloneState(state: UserExternalRatingState): UserExternalRatingState {
-    return {
-        codeforces: { ...state.codeforces },
-        nowcoder: { ...state.nowcoder },
-    };
-}
-
 function assertOnlySiteKeys(record: Record<string, unknown>, field: string): void {
     for (const key of Object.keys(record)) {
         if (!isExternalRatingSiteId(key)) {
@@ -157,18 +154,41 @@ function normalizeSiteHandle(site: ExternalRatingSiteId, raw: unknown): string {
     return site === 'codeforces' ? normalizeCfHandle(raw) : normalizeNowcoderName(raw);
 }
 
-async function readUserDoc(uid: number): Promise<Record<string, unknown>> {
+async function readRating(uid: number): Promise<unknown> {
     const id = assertUid(uid, 'uid');
-    const udoc = await UserModel.coll.findOne({ _id: id });
+    const udoc = await UserModel.coll.findOne({ _id: id }, { projection: { [USER_EXTERNAL_RATING_KEY]: 1 } });
     if (!udoc) throw new UserNotFoundError(id);
-    return udoc as unknown as Record<string, unknown>;
+    return udoc[USER_EXTERNAL_RATING_KEY];
 }
 
-async function persistState(uid: number, state: UserExternalRatingState): Promise<UserExternalRatingState> {
-    const canonical = parseUserExternalRatingState(state);
-    const res = await UserModel.setById(uid, { [USER_EXTERNAL_RATING_KEY]: canonical });
-    if (!res) throw new UserNotFoundError(uid);
-    return canonical;
+// One Hydro process. Keep account changes and the two collection writes in
+// order for this user, without waiting for other users or external requests.
+const ratingWrites = new Map<number, Promise<void>>();
+
+async function withRatingWrite<T>(uid: number, work: () => Promise<T>): Promise<T> {
+    const previous = ratingWrites.get(uid);
+    const { promise: current, resolve: release } = Promise.withResolvers<void>();
+    ratingWrites.set(uid, current);
+    await previous;
+    try {
+        return await work();
+    } finally {
+        release();
+        if (ratingWrites.get(uid) === current) ratingWrites.delete(uid);
+    }
+}
+
+async function writeRating(
+    uid: number, match: Record<string, unknown>, fields: Record<string, unknown>,
+): Promise<UserExternalRatingState | null> {
+    const updated = await UserModel.coll.findOneAndUpdate(
+        { _id: uid, ...match },
+        { $set: fields },
+        { returnDocument: 'after', projection: { [USER_EXTERNAL_RATING_KEY]: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1 } },
+    );
+    if (!updated) return null;
+    UserModel._deleteUserCache(updated);
+    return parseUserExternalRatingState(updated[USER_EXTERNAL_RATING_KEY]);
 }
 
 function applyHandleWrites(current: UserExternalRatingState, handles: unknown): UserExternalRatingState {
@@ -222,9 +242,7 @@ function applyFlagWrites(current: UserExternalRatingState, flags: unknown): User
 
 /** Missing `externalRating` is all-hidden defaults. Corrupt stored data fails closed. */
 export async function loadState(uid: number): Promise<UserExternalRatingState> {
-    const udoc = await readUserDoc(uid);
-    const raw = udoc[USER_EXTERNAL_RATING_KEY];
-    return parseUserExternalRatingState(raw ?? null);
+    return parseUserExternalRatingState(await readRating(uid));
 }
 
 /**
@@ -238,40 +256,102 @@ export async function saveHandlesAndFlags(input: SaveExternalRatingHandlesAndFla
     const targetUid = assertUid(input.targetUid, 'targetUid');
     await assertCanWrite(input.actor, input.domainId, targetUid);
     assertClientMayNotSetSnapshotFields({ handles: input.handles, flags: input.flags });
-    const current = cloneState(await loadState(targetUid));
+    const raw = await readRating(targetUid);
+    const current = parseUserExternalRatingState(raw);
     const next = applyFlagWrites(applyHandleWrites(current, input.handles), input.flags);
-    const saved = await persistState(targetUid, next);
+    const match: Record<string, unknown> = {};
+    const fields: Record<string, unknown> = {};
+    if (raw == null) {
+        match[USER_EXTERNAL_RATING_KEY] = null;
+        fields[USER_EXTERNAL_RATING_KEY] = next;
+    }
+    // Keep the account form and the canonical settings in the same update.
+    for (const site of EXTERNAL_RATING_SITES) {
+        const handle = next[site].handle;
+        const writeHandle = raw == null || input.handles?.[site] !== undefined;
+        const writeFlag = (writeHandle && isHandleUnset(handle)) || Object.hasOwn(input.flags?.[site] ?? {}, 'publicShow');
+        if (writeHandle) fields[EXTERNAL_RATING_ACCOUNT_KEYS[site].handle] = handle;
+        if (writeFlag || raw == null) fields[EXTERNAL_RATING_ACCOUNT_KEYS[site].publicShow] = next[site].publicShow;
+        if (raw == null || (!writeHandle && !writeFlag)) continue;
+        const key = `${USER_EXTERNAL_RATING_KEY}.${site}`;
+        match[`${key}.handle`] = current[site].handle;
+        if (writeHandle) fields[`${key}.handle`] = handle;
+        if (writeFlag) fields[`${key}.publicShow`] = next[site].publicShow;
+        if (!sameExternalRatingHandle(site, current[site].handle, handle)) {
+            fields[`${key}.rating`] = null;
+            fields[`${key}.fetchedAt`] = null;
+            fields[`${key}.lastError`] = null;
+        }
+    }
+    if (!Object.keys(fields).length) return current;
+    const saved = await withRatingWrite(targetUid, () => writeRating(targetUid, match, fields));
+    if (!saved) {
+        logStage('settings_conflict', `uid=${targetUid} actor=${input.actor._id}`);
+        throw new AccountStateConflictError(localizedErrorText`基本资料已被其他操作修改`);
+    }
     logStage('save_handles', `uid=${targetUid} actor=${input.actor._id}`);
     return saved;
 }
 
 /**
- * Persist a post-fetch snapshot. Caller is the fetch module, not a client.
- * Handles and publicShow must still match the stored identity; this path
- * cannot change them or invent a rating for a different handle.
+ * A failure belongs to the successful snapshot it started from. A success
+ * replaces only an older score for the same account. Visibility is user-owned.
  */
-export async function saveSnapshot(uid: number, state: UserExternalRatingState): Promise<UserExternalRatingState> {
+export async function saveSnapshot(
+    uid: number, state: UserExternalRatingState, sites: readonly ExternalRatingSiteId[] = EXTERNAL_RATING_SITES,
+    history: FetchedHistory = {},
+): Promise<UserExternalRatingState> {
     const id = assertUid(uid, 'uid');
-    const current = await loadState(id);
+    let current = await loadState(id);
     const incoming = parseUserExternalRatingState(state);
-    let next = cloneState(current);
-    for (const site of EXTERNAL_RATING_SITES) {
-        const stored = current[site];
+    for (const site of sites) {
         const snapshot = incoming[site];
+        if (isHandleUnset(snapshot.handle)) continue;
+        const stored = current[site];
         if (!sameExternalRatingHandle(site, stored.handle, snapshot.handle)) {
-            throw new ValidationError(`${site}.handle`, null, localizedErrorText`快照 handle 与已保存账号不一致`);
+            logStage('snapshot_superseded', `uid=${id} site=${site} reason=handle_changed`);
+            continue;
         }
-        if (snapshot.publicShow !== stored.publicShow) {
-            throw new ValidationError(`${site}.publicShow`, null, localizedErrorText`快照不能修改公开开关`);
+        const key = `${USER_EXTERNAL_RATING_KEY}.${site}`;
+        const match: Record<string, unknown> = { [`${key}.handle`]: stored.handle };
+        const fields: Record<string, unknown> = { [`${key}.lastError`]: snapshot.lastError };
+        if (snapshot.lastError) {
+            match[`${key}.fetchedAt`] = snapshot.fetchedAt;
+        } else {
+            if (!snapshot.fetchedAt) continue;
+            match.$or = [{ [`${key}.fetchedAt`]: null }, { [`${key}.fetchedAt`]: { $lt: snapshot.fetchedAt } }];
+            fields[`${key}.rating`] = snapshot.rating;
+            fields[`${key}.fetchedAt`] = snapshot.fetchedAt;
         }
-        next = withSiteSnapshot(next, site, {
-            ...stored,
-            rating: snapshot.rating,
-            fetchedAt: snapshot.fetchedAt,
-            lastError: snapshot.lastError,
+        const saved = await withRatingWrite(id, async () => {
+            const accepted = await writeRating(id, match, fields);
+            const points = history[site];
+            if (accepted && !snapshot.lastError && points?.length) {
+                try {
+                    await upsertPoints(id, site, accepted[site].handle, points);
+                } catch (error) {
+                    console.error(`krypton-external-rating.model stage=history_fail uid=${id} site=${site}`, error);
+                }
+            }
+            return accepted;
         });
+        if (!saved) {
+            logStage('snapshot_superseded', `uid=${id} site=${site} reason=handle_or_time_changed`);
+            current = await loadState(id);
+            continue;
+        }
+        current = saved;
+        logStage('save_snapshot', `uid=${id} site=${site}`);
     }
-    const saved = await persistState(id, next);
-    logStage('save_snapshot', `uid=${id}`);
-    return saved;
+    return current;
+}
+
+export async function refreshRatings(
+    uid: number, state: UserExternalRatingState, now: Date, sites: readonly ExternalRatingSiteId[] = EXTERNAL_RATING_SITES,
+): Promise<UserExternalRatingState> {
+    if (!sites.length) return state;
+    const history: FetchedHistory = {};
+    const handles = Object.fromEntries(sites.map((site) => [site, state[site].handle]));
+    const next = await fetchBoth(state, now, handles, history);
+    return saveSnapshot(uid, next, sites, history);
 }

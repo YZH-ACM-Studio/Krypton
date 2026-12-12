@@ -19,8 +19,7 @@ export interface ScheduledExternalRatingResult {
 }
 
 export interface ScheduledExternalRatingDeps {
-    fetch(state: UserExternalRatingState, now: Date, uid: number): Promise<UserExternalRatingState>;
-    save(uid: number, state: UserExternalRatingState): Promise<void>;
+    refresh(uid: number, state: UserExternalRatingState, now: Date): Promise<UserExternalRatingState>;
     gapMs?: number;
     sleep?: (ms: number) => Promise<void>;
 }
@@ -61,8 +60,7 @@ export async function refreshExternalRatingBatch(
             logStage('user_fail', `index=${index} reason=bad_uid`);
         } else {
             try {
-                const next = await deps.fetch(target.state, now, target.uid);
-                await deps.save(target.uid, next);
+                await deps.refresh(target.uid, target.state, now);
                 saved += 1;
                 logStage('user_ok', `uid=${target.uid}`);
             } catch (error: unknown) {

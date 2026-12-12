@@ -3,8 +3,7 @@
  * Lists saved handles, then reuses the save/refresh fetch path.
  */
 import { db } from 'hydrooj';
-import { fetchBoth } from './fetch';
-import { loadState, saveSnapshot } from './model';
+import { loadState, refreshRatings } from './model';
 import { refreshExternalRatingBatch, SCHEDULED_EXTERNAL_RATING_GAP_MS } from './schedule';
 import { isHandleUnset, parseUserExternalRatingState } from './types';
 
@@ -66,10 +65,7 @@ export async function runScheduledExternalRatingRefresh(now = new Date()) {
     }
     const result = await refreshExternalRatingBatch(targets, now, {
         gapMs: SCHEDULED_EXTERNAL_RATING_GAP_MS,
-        fetch: (state, at, uid) => fetchBoth(state, at, undefined, { uid }),
-        save: async (uid, state) => {
-            await saveSnapshot(uid, state);
-        },
+        refresh: refreshRatings,
     });
     return {
         users: uids.length + listed.rejected,

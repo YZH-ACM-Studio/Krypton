@@ -1,91 +1,27 @@
 import { expect } from 'chai';
 import { after, beforeEach, describe, it } from 'node:test';
+import { fetchBoth, type FetchedHistory } from '../src/fetch';
+import {
+    emptyExternalRatingSiteSnapshot as emptySite, type ExternalRatingSiteSnapshot as SiteSnapshot, type UserExternalRatingState as RatingState,
+} from '../src/types';
 
-const Module = require('module');
+let history: FetchedHistory;
 
 type FetchInit = RequestInit | undefined;
 type FetchStub = (url: string, init: FetchInit) => Promise<Response>;
-
-interface SiteSnapshot {
-    handle: string;
-    rating: number | null;
-    fetchedAt: Date | null;
-    lastError: string | null;
-    publicShow: boolean;
-}
-
-interface RatingState {
-    codeforces: SiteSnapshot;
-    nowcoder: SiteSnapshot;
-}
-
-interface FetchApi {
-    fetchBoth(
-        state: RatingState,
-        now: Date | number,
-        newHandles?: Partial<Record<'codeforces' | 'nowcoder', string>>,
-        options?: { uid?: number },
-    ): Promise<RatingState>;
-}
-
-interface HistoryCall {
-    method: string;
-}
-
-interface HistoryHarness {
-    calls: HistoryCall[];
-}
-
-function historyHarness(): HistoryHarness {
-    const g = globalThis as typeof globalThis & { __kryptonExternalRatingHistory?: HistoryHarness };
-    if (!g.__kryptonExternalRatingHistory) g.__kryptonExternalRatingHistory = { calls: [] };
-    return g.__kryptonExternalRatingHistory;
-}
 
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
     throw new Error(`unexpected live network call: ${String(input)}`);
 };
 
-const fetchPath = require.resolve('../src/fetch.ts');
-const originalLoad = Module._load;
-const historyMockInstalled = globalThis as typeof globalThis & { __kryptonExternalRatingHistoryMocked?: boolean };
-if (!historyMockInstalled.__kryptonExternalRatingHistoryMocked) {
-    historyMockInstalled.__kryptonExternalRatingHistoryMocked = true;
-    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-        if (parent?.filename === fetchPath && /(?:^|\/)history(?:\.ts)?$/.test(request)) {
-            return {
-                async upsertPoints() {
-                    historyHarness().calls.push({ method: 'upsertPoints' });
-                },
-                async deletePoints() {
-                    historyHarness().calls.push({ method: 'deletePoints' });
-                    throw new Error('history delete must not be called');
-                },
-            };
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-}
-
-const { fetchBoth } = require('../src/fetch') as FetchApi;
-
 const NOW = new Date('2026-09-13T08:00:00.000Z');
 const PREV_FETCHED_AT = new Date('2026-01-01T00:00:00.000Z');
-const TARGET_UID = 42;
 const CF_HANDLE = 'tourist';
 const NC_HANDLE = 'jiangly';
 const NC_UID = '123456';
 const CF_NEW_RATING = 3302;
 const NC_NEW_RATING = 2918;
-
-const emptySite = (): SiteSnapshot => ({
-    handle: '',
-    rating: null,
-    fetchedAt: null,
-    lastError: null,
-    publicShow: false,
-});
 
 function state(overrides: Partial<RatingState> = {}): RatingState {
     return {
@@ -217,7 +153,7 @@ function stubDualSuccess(): void {
 beforeEach(() => {
     stub = null;
     fetchCalls.length = 0;
-    historyHarness().calls.length = 0;
+    history = {};
     globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
         fetchCalls.push(url);
@@ -245,7 +181,7 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
             nowcoder: nowcoderSite({ publicShow: true }),
         });
 
-        const next = await fetchBoth(previous, NOW, undefined, { uid: TARGET_UID });
+        const next = await fetchBoth(previous, NOW, undefined, history);
 
         expect(next.codeforces.handle).to.equal(CF_HANDLE);
         expect(next.codeforces.rating).to.equal(3301);
@@ -264,7 +200,7 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
         expect(fetchCalls.some((url) => isCodeforcesUserRatingUrl(url))).to.equal(false);
         expect(fetchCalls.some((url) => isNowcoderRatingHistoryUrl(url) && url.includes(`uid=${NC_UID}`))).to.equal(true);
         expect(fetchCalls).to.have.lengthOf(3);
-        expect(historyHarness().calls.map((call) => call.method)).to.not.include('deletePoints');
+        expect(history).to.deep.equal({});
     });
 
     it('does not skip Nowcoder success when Codeforces fetch throws during save-time dual fetch', async () => {
@@ -277,7 +213,7 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
         const next = await fetchBoth(previous, NOW, {
             codeforces: CF_HANDLE,
             nowcoder: NC_HANDLE,
-        }, { uid: TARGET_UID });
+        }, history);
 
         expect(next.codeforces.handle).to.equal(CF_HANDLE);
         expect(next.codeforces.rating).to.equal(3301);
@@ -295,7 +231,7 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
         expect(fetchCalls.some((url) => isCodeforcesUserRatingUrl(url))).to.equal(false);
         expect(fetchCalls.some((url) => isNowcoderRatingHistoryUrl(url) && url.includes(`uid=${NC_UID}`))).to.equal(true);
         expect(fetchCalls).to.have.lengthOf(3);
-        expect(historyHarness().calls.map((call) => call.method)).to.not.include('deletePoints');
+        expect(history).to.deep.equal({});
     });
 
     it('fetches CF user.info + user.rating and Nowcoder rating-index + rating-history on dual success', async () => {
@@ -305,7 +241,7 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
             nowcoder: nowcoderSite(),
         });
 
-        const next = await fetchBoth(previous, NOW, undefined, { uid: TARGET_UID });
+        const next = await fetchBoth(previous, NOW, undefined, history);
 
         expect(next.codeforces.handle).to.equal(CF_HANDLE);
         expect(next.codeforces.rating).to.equal(CF_NEW_RATING);
@@ -321,6 +257,6 @@ describe('krypton-external-rating fetchBoth', { concurrency: false }, () => {
         expect(fetchCalls.some((url) => isCodeforcesUserRatingUrl(url))).to.equal(true);
         expect(fetchCalls.some((url) => isNowcoderRatingHistoryUrl(url) && url.includes(`uid=${NC_UID}`))).to.equal(true);
         expect(fetchCalls).to.have.lengthOf(4);
-        expect(historyHarness().calls.map((call) => call.method)).to.not.include('deletePoints');
+        expect(history).to.deep.equal({});
     });
 });

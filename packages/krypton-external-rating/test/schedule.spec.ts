@@ -22,13 +22,11 @@ describe('scheduled external rating refresh', () => {
             sleep: async (ms) => {
                 slept.push(ms);
             },
-            async fetch(state, at, uid) {
+            async refresh(uid, state, at) {
                 expect(at).to.equal(now);
                 if (uid === 7) throw new Error('codeforces down');
-                return { ...state, codeforces: { ...state.codeforces, rating: 1800, fetchedAt: at, lastError: null } };
-            },
-            async save(uid) {
                 saved.push(uid);
+                return { ...state, codeforces: { ...state.codeforces, rating: 1800, fetchedAt: at, lastError: null } };
             },
         });
         expect(result).to.deep.equal({ users: 2, saved: 1, failed: 1 });
@@ -42,11 +40,8 @@ describe('scheduled external rating refresh', () => {
             sleep: async () => {
                 slept += 1;
             },
-            async fetch() {
-                throw new Error('fetch should not run');
-            },
-            async save() {
-                throw new Error('save should not run');
+            async refresh() {
+                throw new Error('refresh should not run');
             },
         });
         expect(result).to.deep.equal({ users: 0, saved: 0, failed: 0 });
@@ -57,12 +52,9 @@ describe('scheduled external rating refresh', () => {
         let called = 0;
         try {
             await refreshExternalRatingBatch([], new Date('not-a-date'), {
-                async fetch() {
+                async refresh() {
                     called += 1;
                     return emptyUserExternalRatingState();
-                },
-                async save() {
-                    called += 1;
                 },
             });
             expect.fail('invalid timestamp should throw');

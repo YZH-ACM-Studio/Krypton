@@ -1,17 +1,16 @@
 /**
  * Save/refresh orchestration for CF / Nowcoder snapshots (P2.2 G8).
  *
- * Called only from save and manual refresh — never from profile GET.
+ * Called from save, manual refresh and the daily task.
  * Same-handle fetch failures keep the last successful rating+fetchedAt and
  * record lastError. A handle change clears that site's rating first so a
  * failed new account cannot show the previous account's score.
  *
- * After a successful current-rating fetch, optional `uid` also pulls contest
- * history and upserts points. History failures do not change the snapshot or
- * lastError, and never delete existing history (including on handle change).
+ * Keep contest history in this fetch's batch until the user snapshot is
+ * accepted. A history failure leaves the current rating and lastError intact.
  */
 import { CodeforcesFetchError, fetchCodeforcesRating, fetchCodeforcesRatingHistory } from './cf';
-import { upsertPoints } from './history';
+import type { ExternalRatingHistoryPoint } from './history';
 import { fetchNowcoderRating, fetchNowcoderRatingHistory, NowcoderFetchError } from './nowcoder';
 import {
     emptyExternalRatingSiteSnapshot,
@@ -31,9 +30,7 @@ import {
 } from './types';
 import { normalizeCfHandle, normalizeNowcoderName } from './validate';
 
-export interface ExternalRatingFetchOptions {
-    uid?: number;
-}
+export type FetchedHistory = Partial<Record<ExternalRatingSiteId, ExternalRatingHistoryPoint[]>>;
 
 interface SiteRatingFetch {
     rating: number | null;
@@ -73,15 +70,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function optionalPersistUid(options?: ExternalRatingFetchOptions): number | undefined {
-    if (options == null || options.uid == null) return undefined;
-    const uid = options.uid;
-    if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0) {
-        throw new TypeError('uid must be a positive integer');
-    }
-    return uid;
-}
-
 function readNowcoderUid(result: { rating: number; uid?: string }): string | undefined {
     if (typeof result.uid !== 'string') return undefined;
     const uid = result.uid.trim();
@@ -100,15 +88,7 @@ function readHistoryInteger(value: unknown, index: number, field: string): numbe
     throw new TypeError(`contest history row ${index} ${field} is malformed`);
 }
 
-function mapHistoryPoints(handle: string, rows: unknown): Array<{
-    handle: string;
-    contestId: string;
-    contestName: string | null;
-    ratedAt: Date;
-    rating: number;
-    oldRating: number | null;
-    rank: number | null;
-}> {
+function mapHistoryPoints(handle: string, rows: unknown): ExternalRatingHistoryPoint[] {
     if (!Array.isArray(rows)) throw new TypeError('contest history must be an array');
     return rows.map((row, index) => {
         if (!isRecord(row)) throw new TypeError(`contest history row ${index} is malformed`);
@@ -152,8 +132,8 @@ async function fetchHistoryRows(
     throw new ExternalRatingUnknownSiteError(site);
 }
 
-async function persistHistoryAfterFetch(
-    uid: number,
+async function collectHistory(
+    history: FetchedHistory,
     site: ExternalRatingSiteId,
     handle: string,
     nowcoderUid: string | undefined,
@@ -165,8 +145,7 @@ async function persistHistoryAfterFetch(
             logStage('history_skip', site, handle, 'points=0');
             return;
         }
-        await upsertPoints(uid, site, points);
-        logStage('history_ok', site, handle, `count=${points.length}`);
+        history[site] = points;
     } catch (error: unknown) {
         logStage('history_fail', site, handle, errorMessage(error));
     }
@@ -281,12 +260,11 @@ export async function applyFetch(
     site: ExternalRatingSiteId,
     newHandle: string,
     now: Date | number,
-    options?: ExternalRatingFetchOptions,
+    history?: FetchedHistory,
 ): Promise<UserExternalRatingState> {
     if (!isExternalRatingSiteId(site)) {
         throw new ExternalRatingUnknownSiteError(String(site));
     }
-    const persistUid = optionalPersistUid(options);
     const fetchedAt = toDate(now);
     const previous = siteSnapshot(state, site);
     const normalizedNew = normalizeHandleForSite(site, newHandle);
@@ -306,25 +284,17 @@ export async function applyFetch(
 
     logStage(handleChanged ? 'fetch_new' : 'fetch_same', site, normalizedNew);
     let fetched: SiteRatingFetch | undefined;
-    let ratingOk = false;
     try {
         const ratingFetch = await fetchSiteRating(site, normalizedNew);
         working = snapshotAfterFetchSuccess(working, ratingFetch.rating, fetchedAt);
         logStage('fetch_ok', site, normalizedNew, ratingFetch.rating === null ? 'rating=null' : `rating=${ratingFetch.rating}`);
         fetched = ratingFetch;
-        ratingOk = true;
     } catch (error: unknown) {
         const lastError = classifyFetchError(error);
         logStage('fetch_fail', site, normalizedNew, lastError);
         working = snapshotAfterFetchFailure(working, lastError);
     }
-    if (persistUid !== undefined && ratingOk && fetched) {
-        try {
-            await persistHistoryAfterFetch(persistUid, site, normalizedNew, fetched.nowcoderUid);
-        } catch (error: unknown) {
-            logStage('history_fail', site, normalizedNew, errorMessage(error));
-        }
-    }
+    if (history && fetched) await collectHistory(history, site, normalizedNew, fetched.nowcoderUid);
     return withSiteSnapshot(cloneState(state), site, working);
 }
 
@@ -332,25 +302,25 @@ export async function applyFetch(
  * Save-time dual fetch: independently fetch each site whose handle is
  * non-empty. One site's failure does not skip the other.
  *
- * When `newHandles` is passed, empty strings clear that site (G8). Omitted
- * sites keep their current snapshot and are fetched only if already set.
+ * With `newHandles`, empty strings clear that site and omitted sites keep
+ * their snapshot. Without it, refresh all configured accounts.
  */
 export async function fetchBoth(
     state: UserExternalRatingState,
     now: Date | number,
     newHandles?: Partial<Record<ExternalRatingSiteId, string>>,
-    options?: ExternalRatingFetchOptions,
+    history?: FetchedHistory,
 ): Promise<UserExternalRatingState> {
     const updates = await Promise.all(EXTERNAL_RATING_SITES.map(async (site) => {
         if (newHandles && Object.hasOwn(newHandles, site)) {
-            const next = await applyFetch(state, site, newHandles[site] ?? '', now, options);
+            const next = await applyFetch(state, site, newHandles[site] ?? '', now, history);
             return { site, snapshot: next[site] };
         }
         const current = state[site]?.handle ?? '';
         if (isHandleUnset(current) || newHandles) {
             return { site, snapshot: siteSnapshot(state, site) };
         }
-        const next = await applyFetch(state, site, current, now, options);
+        const next = await applyFetch(state, site, current, now, history);
         return { site, snapshot: next[site] };
     }));
     let result = cloneState(state);
@@ -365,19 +335,19 @@ export async function refreshSite(
     site: ExternalRatingSiteId,
     now: Date | number,
     lastAttemptAt: Date | number | null | undefined,
-    options?: ExternalRatingFetchOptions,
+    history?: FetchedHistory,
 ): Promise<UserExternalRatingState> {
     assertManualRefreshAllowed(lastAttemptAt, now);
     const handle = state[site]?.handle ?? '';
-    return applyFetch(state, site, handle, now, options);
+    return applyFetch(state, site, handle, now, history);
 }
 
 export async function refreshBoth(
     state: UserExternalRatingState,
     now: Date | number,
     lastAttemptAt: Date | number | null | undefined,
-    options?: ExternalRatingFetchOptions,
+    history?: FetchedHistory,
 ): Promise<UserExternalRatingState> {
     assertManualRefreshAllowed(lastAttemptAt, now);
-    return fetchBoth(state, now, undefined, options);
+    return fetchBoth(state, now, undefined, history);
 }

@@ -72,7 +72,20 @@ const storedHistoryDocs = {
         {
             uid: PROFILE_UID,
             site: 'codeforces' as const,
-            handle: 'tourist',
+            handle: 'private_old',
+            contestId: '2043',
+            contestName: 'Private Contest',
+            ratedAt: CF_RATED_AT,
+            rating: 1414,
+            oldRating: 1300,
+            rank: 13,
+            ingestedAt: new Date('2026-01-02T00:00:00.000Z'),
+            lastError: 'timeout',
+        },
+        {
+            uid: PROFILE_UID,
+            site: 'codeforces' as const,
+            handle: 'Tourist',
             contestId: '2044',
             contestName: 'CF Round 1000',
             ratedAt: CF_RATED_AT,
@@ -402,6 +415,7 @@ describe('krypton-external-rating GET inject never fetches', { concurrency: fals
         expect(json).to.not.include('ingestedAt');
         expect(json).to.not.include('handle');
         expect(json).to.not.include('Nowcoder Round Secret');
+        expect(json).to.not.include('Private Contest');
     });
 
     it('does not attach history on ranking or account GET and does not fetch', async () => {

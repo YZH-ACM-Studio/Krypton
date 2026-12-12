@@ -58,6 +58,11 @@ export const EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY = {
     nowcoder: 'nowcoderPublicShow',
 } as const;
 
+export const EXTERNAL_RATING_ACCOUNT_KEYS = {
+    codeforces: { handle: 'codeforcesHandle', publicShow: 'codeforcesRatingPublic' },
+    nowcoder: { handle: 'nowcoderName', publicShow: 'nowcoderRatingPublic' },
+} as const;
+
 export const EXTERNAL_RATING_ERROR_CODES = [
     'not_found',
     'timeout',

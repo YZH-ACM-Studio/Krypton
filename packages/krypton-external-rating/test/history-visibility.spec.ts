@@ -51,6 +51,7 @@ const bothPublic = state(
 const history = {
     codeforces: [
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-02T00:00:00.000Z'),
             rating: 3400,
             contestName: 'CF Round 1000',
@@ -58,36 +59,41 @@ const history = {
             oldRating: 3301,
             rank: 12,
             ingestedAt: new Date('2026-01-03T00:00:00.000Z'),
-            handle: 'tourist',
             lastError: LAST_ERROR,
             publicShow: false,
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-01T00:00:00.000Z'),
             rating: 3301,
             contestName: null,
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-04T00:00:00.000Z'),
             rating: 3500,
             contestName: '',
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-05T00:00:00.000Z'),
             rating: Number.NaN,
             contestName: 'invalid rating skipped',
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-06T00:00:00.000Z'),
             rating: 1.5,
             contestName: 'non-integer skipped',
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-07T00:00:00.000Z'),
             rating: -1,
             contestName: 'negative skipped',
         },
         {
+            handle: 'tourist',
             ratedAt: new Date('2026-01-08T00:00:00.000Z'),
             rating: 100000,
             contestName: 'out of range skipped',
@@ -95,6 +101,7 @@ const history = {
     ],
     nowcoder: [
         {
+            handle: 'nc_user',
             ratedAt: new Date('2026-02-02T00:00:00.000Z'),
             rating: 9999,
             contestName: 'Nowcoder Round Secret',
@@ -102,11 +109,11 @@ const history = {
             oldRating: 8888,
             rank: 3,
             ingestedAt: new Date('2026-02-03T00:00:00.000Z'),
-            handle: 'nc_user',
             lastError: NOWCODER_LAST_ERROR,
             publicShow: false,
         },
         {
+            handle: 'nc_user',
             ratedAt: new Date('2026-02-01T00:00:00.000Z'),
             rating: 8888,
         },
@@ -165,6 +172,19 @@ describe('krypton-external-rating serializeHistoryForViewer', () => {
         expect(hiddenJson).to.not.include('nc_user');
         expect(hiddenJson).to.not.include('CF Round 1000');
         expect(hiddenJson).to.not.include('Nowcoder Round Secret');
+    });
+
+    it('projects only the current account, respecting each site’s case rules', () => {
+        const switched = state(
+            site({ handle: 'Tourist', rating: 3301, publicShow: true }),
+            site({ handle: 'NC_User', rating: 1200, publicShow: true }),
+        );
+        for (const viewer of [STRANGER, SELF, TEACHER]) {
+            expect(serializeHistoryForViewer(history, switched, viewer)).to.deep.equal({
+                codeforces: expectedCodeforcesHistory,
+                nowcoder: [],
+            });
+        }
     });
 
     it('lets the owner see history when publicShow is false', () => {

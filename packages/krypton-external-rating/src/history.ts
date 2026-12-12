@@ -11,6 +11,7 @@ import {
     EXTERNAL_RATING_SITES,
     ExternalRatingTypeError,
     isExternalRatingSiteId,
+    sameExternalRatingHandle,
     type ExternalRatingSiteId,
 } from './types';
 
@@ -133,7 +134,7 @@ function parsePoint(value: unknown, index: number): CanonicalHistoryPoint {
     };
 }
 
-function parsePoints(points: unknown): CanonicalHistoryPoint[] {
+function parsePoints(site: ExternalRatingSiteId, handle: string, points: unknown): CanonicalHistoryPoint[] {
     if (!Array.isArray(points)) fail('points', 'points must be an array');
     if (points.length > EXTERNAL_RATING_HISTORY_MAX_POINTS) {
         fail('points', `history points exceed ${EXTERNAL_RATING_HISTORY_MAX_POINTS}`);
@@ -142,6 +143,9 @@ function parsePoints(points: unknown): CanonicalHistoryPoint[] {
     const seen = new Set<string>();
     for (let i = 0; i < points.length; i++) {
         const point = parsePoint(points[i], i);
+        if (!sameExternalRatingHandle(site, handle, point.handle)) {
+            fail(`points[${i}].handle`, 'history handle does not match the accepted snapshot');
+        }
         if (seen.has(point.contestId)) {
             fail(`points[${i}].contestId`, 'duplicate contestId in points');
         }
@@ -170,17 +174,18 @@ async function findSorted(uid: number, site?: ExternalRatingSiteId): Promise<Ext
 }
 
 /**
- * Idempotent replace of each `{uid, site, contestId}`. Empty `points` is a
- * no-op and never deletes existing rows.
+ * Called inside the user write boundary after accepting the snapshot.
+ * Reuse the existing unique key. Empty batches leave stored rows intact.
  */
 export async function upsertPoints(
     uid: number,
     site: ExternalRatingSiteId,
+    handle: string,
     points: readonly ExternalRatingHistoryPoint[],
 ): Promise<void> {
     const id = assertUid(uid);
     const siteId = assertSite(site);
-    const parsed = parsePoints(points);
+    const parsed = parsePoints(siteId, handle, points);
     if (parsed.length === 0) {
         logStage('upsert', id, siteId, 0);
         return;

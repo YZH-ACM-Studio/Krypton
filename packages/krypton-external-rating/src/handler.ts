@@ -24,19 +24,17 @@ import {
     localizedErrorText,
 } from 'hydrooj';
 import {
-    applyFetch,
     assertManualRefreshAllowed,
     ExternalRatingRefreshRateLimitError,
     MANUAL_REFRESH_MIN_INTERVAL_MS,
-    refreshBoth,
 } from './fetch';
-import { listHistory, type ExternalRatingHistoryBySite } from './history';
+import { listHistory } from './history';
 import {
     ExternalRatingUnboundError,
     canEditOthersExternalRating,
     loadState,
+    refreshRatings,
     saveHandlesAndFlags,
-    saveSnapshot,
     type ExternalRatingActor,
     type ExternalRatingFlagInput,
     type ExternalRatingHandleInput,
@@ -49,15 +47,14 @@ import {
     serializeRanking,
     type ExternalRatingViewer,
 } from './serialize';
-import { EXTERNAL_RATING_ACCOUNT_KEYS } from './settings';
 import {
+    EXTERNAL_RATING_ACCOUNT_KEYS,
     EXTERNAL_RATING_CLIENT_HANDLE_KEY,
     EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY,
     EXTERNAL_RATING_SITES,
     ExternalRatingTypeError,
     USER_EXTERNAL_RATING_KEY,
     emptyUserExternalRatingState,
-    isExternalRatingSiteId,
     parseUserExternalRatingState,
     type ExternalRatingSiteId,
     type UserExternalRatingState,
@@ -79,13 +76,13 @@ export {
 export const EXTERNAL_RATING_LAST_ATTEMPT_KEY = 'externalRatingLastAttemptAt' as const;
 
 const HANDLE_FIELD_ALIASES: Record<ExternalRatingSiteId, readonly string[]> = {
-    codeforces: [EXTERNAL_RATING_CLIENT_HANDLE_KEY.codeforces, EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesHandle],
-    nowcoder: [EXTERNAL_RATING_CLIENT_HANDLE_KEY.nowcoder, EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderName],
+    codeforces: [EXTERNAL_RATING_CLIENT_HANDLE_KEY.codeforces, EXTERNAL_RATING_ACCOUNT_KEYS.codeforces.handle],
+    nowcoder: [EXTERNAL_RATING_CLIENT_HANDLE_KEY.nowcoder, EXTERNAL_RATING_ACCOUNT_KEYS.nowcoder.handle],
 };
 
 const PUBLIC_FIELD_ALIASES: Record<ExternalRatingSiteId, readonly string[]> = {
-    codeforces: [EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY.codeforces, EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesRatingPublic],
-    nowcoder: [EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY.nowcoder, EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderRatingPublic],
+    codeforces: [EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY.codeforces, EXTERNAL_RATING_ACCOUNT_KEYS.codeforces.publicShow],
+    nowcoder: [EXTERNAL_RATING_CLIENT_PUBLIC_SHOW_KEY.nowcoder, EXTERNAL_RATING_ACCOUNT_KEYS.nowcoder.publicShow],
 };
 
 const CLIENT_LEAK_KEYS = [
@@ -334,28 +331,6 @@ function redactLeakedRatingFields(payload: unknown): void {
     }
 }
 
-function mapHistoryPoint(doc: { ratedAt: Date; rating: number; contestName?: string | null }): {
-    ratedAt: Date;
-    rating: number;
-    contestName: string | null;
-} {
-    return {
-        ratedAt: doc.ratedAt,
-        rating: doc.rating,
-        contestName: doc.contestName ?? null,
-    };
-}
-
-function mapHistoryDocs(stored: ExternalRatingHistoryBySite): {
-    codeforces: ReturnType<typeof mapHistoryPoint>[];
-    nowcoder: ReturnType<typeof mapHistoryPoint>[];
-} {
-    return {
-        codeforces: stored.codeforces.map(mapHistoryPoint),
-        nowcoder: stored.nowcoder.map(mapHistoryPoint),
-    };
-}
-
 function projectRankingExternalRating(
     row: unknown,
     byUid: Record<string, ReturnType<typeof serializeRanking>>,
@@ -383,16 +358,6 @@ function replaceUserPayload(udoc: unknown, handler: Handler): Record<string, unk
     return base;
 }
 
-async function syncAccountSettingFields(uid: number, state: UserExternalRatingState): Promise<void> {
-    const res = await UserModel.setById(uid, {
-        [EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesHandle]: state.codeforces.handle,
-        [EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderName]: state.nowcoder.handle,
-        [EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesRatingPublic]: state.codeforces.publicShow === true,
-        [EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderRatingPublic]: state.nowcoder.publicShow === true,
-    });
-    if (!res) throw new ValidationError('uid', null, localizedErrorText`无效用户`);
-}
-
 function readLastAttemptAt(user: { _udoc?: Record<string, unknown> } | null | undefined): Date | null {
     const raw = user?._udoc?.[EXTERNAL_RATING_LAST_ATTEMPT_KEY] ?? (user as { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]?: unknown } | undefined)?.[EXTERNAL_RATING_LAST_ATTEMPT_KEY];
     if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
@@ -402,24 +367,6 @@ function readLastAttemptAt(user: { _udoc?: Record<string, unknown> } | null | un
 async function markRefreshAttempt(uid: number, at: Date): Promise<void> {
     const res = await UserModel.setById(uid, { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: at });
     if (!res) throw new ValidationError('uid', null, localizedErrorText`无效用户`);
-}
-
-async function fetchSavedSites(
-    uid: number,
-    state: UserExternalRatingState,
-    sites: ExternalRatingSiteId[],
-    now: Date,
-): Promise<UserExternalRatingState> {
-    if (!sites.length) return state;
-    let next = state;
-    for (const site of sites) {
-        if (!isExternalRatingSiteId(site)) {
-            throw new ValidationError('site', null, localizedErrorText`未知外站`);
-        }
-        next = await applyFetch(next, site, next[site].handle, now, { uid });
-        logStage('fetch', `uid=${uid} site=${site}`);
-    }
-    return saveSnapshot(uid, next);
 }
 
 async function writeHandlesThenFetch(
@@ -449,8 +396,7 @@ async function writeHandlesThenFetch(
         flags: input.flags,
     });
     const now = new Date();
-    const fetched = await fetchSavedSites(targetUid, saved, input.fetchSites, now);
-    await syncAccountSettingFields(targetUid, fetched);
+    const fetched = await refreshRatings(targetUid, saved, now, input.fetchSites);
     const site = input.fetchSites.length === 1 ? input.fetchSites[0] : 'both';
     const stage = mode === 'override' ? 'override' : 'save';
     await OplogModel.log(handler, `external_rating.${stage}`, {
@@ -508,14 +454,7 @@ async function refreshSelf(handler: Handler): Promise<UserExternalRatingState> {
     }
     await handler.limitRate('external_rating_refresh', Math.ceil(MANUAL_REFRESH_MIN_INTERVAL_MS / 1000), 1, '{{user}}');
     await markRefreshAttempt(uid, now);
-    let fetched: UserExternalRatingState;
-    try {
-        fetched = await refreshBoth(state, now, lastAttemptAt, { uid });
-    } catch (error) {
-        wrapClientError(error);
-    }
-    const saved = await saveSnapshot(uid, fetched);
-    await syncAccountSettingFields(uid, saved);
+    const saved = await refreshRatings(uid, state, now);
     await OplogModel.log(handler, 'external_rating.refresh', {
         actor: actor._id,
         uid,
@@ -546,9 +485,10 @@ export async function injectUserProfileExternalRating(handler: Handler): Promise
     const uid = typeof uidRaw === 'number' ? uidRaw : Number(uidRaw);
     if (!Number.isSafeInteger(uid) || uid <= 0) return;
     const domainId = String(handler.domain?._id || (handler.args as { domainId?: unknown })?.domainId || '');
-    const state = await loadState(uid);
     const viewer = viewerFor(handler.user, uid);
     const bound = domainId ? await isBoundStudent(domainId, uid) : false;
+    const storedHistory = await listHistory(uid);
+    const state = await loadState(uid);
     if (isRecord(udoc)) body.udoc = replaceUserPayload(udoc, handler);
     body.externalRating = serializeForViewer(state, viewer);
     body.externalRatingBound = bound;
@@ -558,8 +498,7 @@ export async function injectUserProfileExternalRating(handler: Handler): Promise
     body.viewerIsSelf = viewer.isSelf === true;
     body.viewerIsTeacher = viewer.isTeacherOrAdmin === true;
     body.isTeacherOrAdmin = viewer.isTeacherOrAdmin === true;
-    const storedHistory = await listHistory(uid);
-    body.externalRatingHistory = serializeHistoryForViewer(mapHistoryDocs(storedHistory), state, viewer);
+    body.externalRatingHistory = serializeHistoryForViewer(storedHistory, state, viewer);
 }
 
 export async function injectRankingExternalRating(handler: Handler): Promise<void> {

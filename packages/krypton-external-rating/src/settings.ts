@@ -1,4 +1,5 @@
 import { SettingModel } from 'hydrooj';
+import { EXTERNAL_RATING_ACCOUNT_KEYS } from './types';
 
 const Setting = SettingModel.Setting;
 
@@ -12,17 +13,10 @@ const Setting = SettingModel.Setting;
  * PERM_VIEW_USER_PRIVATE_INFO; FLAG_HIDDEN hides the account form;
  * FLAG_PUBLIC is forbidden. Missing public switches stay false.
  */
-export const EXTERNAL_RATING_ACCOUNT_KEYS = {
-    codeforcesHandle: 'codeforcesHandle',
-    nowcoderName: 'nowcoderName',
-    codeforcesRatingPublic: 'codeforcesRatingPublic',
-    nowcoderRatingPublic: 'nowcoderRatingPublic',
-} as const;
-
 export const EXTERNAL_RATING_ACCOUNT_SETTINGS = [
     Setting(
         'setting_info',
-        EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesHandle,
+        EXTERNAL_RATING_ACCOUNT_KEYS.codeforces.handle,
         '',
         'text',
         'Codeforces Handle',
@@ -31,7 +25,7 @@ export const EXTERNAL_RATING_ACCOUNT_SETTINGS = [
     ),
     Setting(
         'setting_info',
-        EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderName,
+        EXTERNAL_RATING_ACCOUNT_KEYS.nowcoder.handle,
         '',
         'text',
         'Nowcoder Username',
@@ -40,7 +34,7 @@ export const EXTERNAL_RATING_ACCOUNT_SETTINGS = [
     ),
     Setting(
         'setting_info',
-        EXTERNAL_RATING_ACCOUNT_KEYS.codeforcesRatingPublic,
+        EXTERNAL_RATING_ACCOUNT_KEYS.codeforces.publicShow,
         false,
         'boolean',
         'Public Codeforces Rating',
@@ -49,7 +43,7 @@ export const EXTERNAL_RATING_ACCOUNT_SETTINGS = [
     ),
     Setting(
         'setting_info',
-        EXTERNAL_RATING_ACCOUNT_KEYS.nowcoderRatingPublic,
+        EXTERNAL_RATING_ACCOUNT_KEYS.nowcoder.publicShow,
         false,
         'boolean',
         'Public Nowcoder Rating',

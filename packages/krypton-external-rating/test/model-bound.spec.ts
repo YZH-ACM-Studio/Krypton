@@ -34,7 +34,7 @@ const students = new Map<number, StudentRow | null>();
 const users = new Map<number, UserDoc>();
 const findStudentCalls: Array<{ domainId: string; userId: number }> = [];
 const findOneCalls: Array<{ _id?: number }> = [];
-const setByIdCalls: Array<{ uid: number; $set?: Record<string, unknown> }> = [];
+const writeCalls: Array<{ uid: number; $set: Record<string, unknown> }> = [];
 
 async function findStudentByUserId(domainId: string, userId: number): Promise<StudentRow | null> {
     findStudentCalls.push({ domainId, userId });
@@ -51,18 +51,22 @@ const UserModel = {
             const doc = users.get(uid);
             return doc ? { ...doc } : null;
         },
+        async findOneAndUpdate({ _id }: { _id: number }, { $set }: { $set: Record<string, unknown> }) {
+            writeCalls.push({ uid: _id, $set: structuredClone($set) });
+            const existing = users.get(_id);
+            if (!existing) return null;
+            const next = { ...existing, ...$set };
+            users.set(_id, next);
+            return { ...next };
+        },
     },
-    async setById(uid: number, $set?: Record<string, unknown>) {
-        setByIdCalls.push({ uid, $set: $set ? structuredClone($set) : undefined });
-        const existing = users.get(uid);
-        if (!existing) return null;
-        const next = { ...existing, ...($set || {}) } as UserDoc;
-        users.set(uid, next);
-        return { ...next };
-    },
+    _deleteUserCache() {},
 };
 
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (request === './history' && parent?.filename === modelPath) {
+        return { upsertPoints: () => { throw new Error('settings must not write contest history'); } };
+    }
     if (request === 'hydrooj' && parent?.filename === modelPath) {
         return {
             CreateError,
@@ -186,7 +190,7 @@ beforeEach(() => {
     users.clear();
     findStudentCalls.length = 0;
     findOneCalls.length = 0;
-    setByIdCalls.length = 0;
+    writeCalls.length = 0;
     hydroGlobal.Hydro = {
         model: {
             userbind: {
@@ -220,7 +224,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
             students.clear();
             findStudentCalls.length = 0;
             findOneCalls.length = 0;
-            setByIdCalls.length = 0;
+            writeCalls.length = 0;
             if (testCase.student !== undefined) bind(TARGET_UID, testCase.student);
 
             const error = await expectNamed(
@@ -235,7 +239,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
             expect(error, testCase.label).to.be.instanceOf(ExternalRatingUnboundError);
             expect(findStudentCalls).to.deep.equal([{ domainId: DOMAIN, userId: TARGET_UID }]);
             expect(findOneCalls).to.deep.equal([]);
-            expect(setByIdCalls).to.deep.equal([]);
+            expect(writeCalls).to.deep.equal([]);
         }
     });
 
@@ -263,9 +267,13 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
             publicShow: true,
         });
         expect(saved.nowcoder).to.deep.equal(emptySite());
-        expect(setByIdCalls).to.have.lengthOf(1);
-        expect(setByIdCalls[0].uid).to.equal(TARGET_UID);
-        expect(setByIdCalls[0].$set).to.deep.equal({
+        expect(writeCalls).to.have.lengthOf(1);
+        expect(writeCalls[0].uid).to.equal(TARGET_UID);
+        expect(writeCalls[0].$set).to.deep.equal({
+            codeforcesHandle: 'tourist',
+            codeforcesRatingPublic: true,
+            nowcoderName: '',
+            nowcoderRatingPublic: false,
             [USER_EXTERNAL_RATING_KEY]: {
                 codeforces: saved.codeforces,
                 nowcoder: saved.nowcoder,
@@ -274,7 +282,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
         expect(users.get(TARGET_UID)?.[USER_EXTERNAL_RATING_KEY]).to.deep.equal(saved);
 
         const stranger = actor(TEACHER_UID);
-        setByIdCalls.length = 0;
+        writeCalls.length = 0;
         findOneCalls.length = 0;
         const denied = await expectNamed(
             () => saveHandlesAndFlags({
@@ -286,7 +294,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
             'PermissionError',
         );
         expect(denied).to.be.instanceOf(PermissionError);
-        expect(setByIdCalls).to.deep.equal([]);
+        expect(writeCalls).to.deep.equal([]);
         expect(findOneCalls).to.deep.equal([]);
     });
 
@@ -312,7 +320,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
         for (const payload of payloads) {
             findStudentCalls.length = 0;
             findOneCalls.length = 0;
-            setByIdCalls.length = 0;
+            writeCalls.length = 0;
             const error = await expectNamed(
                 () => saveHandlesAndFlags({
                     actor: self,
@@ -326,7 +334,7 @@ describe('krypton-external-rating saveHandlesAndFlags bound gate', { concurrency
             expect((error as Error & { field?: string }).field).to.equal(payload.field);
             expect(findStudentCalls).to.deep.equal([{ domainId: DOMAIN, userId: TARGET_UID }]);
             expect(findOneCalls).to.deep.equal([]);
-            expect(setByIdCalls).to.deep.equal([]);
+            expect(writeCalls).to.deep.equal([]);
         }
     });
 });

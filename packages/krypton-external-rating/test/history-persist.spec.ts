@@ -114,7 +114,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 
 interface HistoryApi {
     EXTERNAL_RATING_HISTORY_MAX_POINTS: number;
-    upsertPoints(uid: number, site: 'codeforces' | 'nowcoder', points: HistoryPoint[]): Promise<void>;
+    upsertPoints(uid: number, site: 'codeforces' | 'nowcoder', handle: string, points: HistoryPoint[]): Promise<void>;
     listHistory(uid: number): Promise<HistoryBySite>;
     listHistory(uid: number, site: 'codeforces' | 'nowcoder'): Promise<HistoryDoc[]>;
 }
@@ -167,8 +167,8 @@ beforeEach(() => {
 
 describe('krypton-external-rating history persist', { concurrency: false }, () => {
     it('upserts the same contestId twice as one row', async () => {
-        await upsertPoints(UID, 'codeforces', [point({ rating: 1500 })]);
-        await upsertPoints(UID, 'codeforces', [point({ rating: 1500, oldRating: 1450 })]);
+        await upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: 1500 })]);
+        await upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: 1500, oldRating: 1450 })]);
         const listed = await listHistory(UID);
         expect(listed.codeforces).to.have.length(1);
         expect(listed.nowcoder).to.have.length(0);
@@ -179,8 +179,8 @@ describe('krypton-external-rating history persist', { concurrency: false }, () =
     });
 
     it('keeps old contest rows when the handle changes', async () => {
-        await upsertPoints(UID, 'codeforces', [point({ handle: 'alice', contestId: '1', rating: 1200 })]);
-        await upsertPoints(UID, 'codeforces', [point({
+        await upsertPoints(UID, 'codeforces', 'alice', [point({ handle: 'alice', contestId: '1', rating: 1200 })]);
+        await upsertPoints(UID, 'codeforces', 'bob', [point({
             handle: 'bob',
             contestId: '2',
             rating: 1600,
@@ -196,8 +196,8 @@ describe('krypton-external-rating history persist', { concurrency: false }, () =
     });
 
     it('does not delete history when points are empty (unset handle is a no-op)', async () => {
-        await upsertPoints(UID, 'nowcoder', [point({ handle: 'jiangly', contestId: 'nk-1', rating: 2000 })]);
-        await upsertPoints(UID, 'nowcoder', []);
+        await upsertPoints(UID, 'nowcoder', 'jiangly', [point({ handle: 'jiangly', contestId: 'nk-1', rating: 2000 })]);
+        await upsertPoints(UID, 'nowcoder', 'jiangly', []);
         expect(bulkWriteCalls).to.have.length(1);
         const listed = await listHistory(UID, 'nowcoder');
         expect(listed).to.have.length(1);
@@ -206,13 +206,20 @@ describe('krypton-external-rating history persist', { concurrency: false }, () =
         expect(deleteCalls).to.have.length(0);
     });
 
+    it('rejects the entire batch when any point belongs to another account', async () => {
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'Tourist', [
+            point(), point({ handle: 'alice', contestId: '2' }),
+        ]), 'points[1].handle');
+        expect(bulkWriteCalls).to.have.length(0);
+    });
+
     it('throws on invalid rating and does not write', async () => {
-        await expectThrown(() => upsertPoints(UID, 'codeforces', [point({ rating: 100000 })]), 'points[0].rating');
-        await expectThrown(() => upsertPoints(UID, 'codeforces', [point({ rating: -1 })]), 'points[0].rating');
-        await expectThrown(() => upsertPoints(UID, 'codeforces', [point({ rating: 1.5 })]), 'points[0].rating');
-        await expectThrown(() => upsertPoints(UID, 'codeforces', [point({ rating: Number.NaN })]), 'points[0].rating');
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: 100000 })]), 'points[0].rating');
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: -1 })]), 'points[0].rating');
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: 1.5 })]), 'points[0].rating');
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'tourist', [point({ rating: Number.NaN })]), 'points[0].rating');
         await expectThrown(
-            () => upsertPoints(UID, 'codeforces', [{ ...point(), rating: null as unknown as number }]),
+            () => upsertPoints(UID, 'codeforces', 'tourist', [{ ...point(), rating: null as unknown as number }]),
             'points[0].rating',
         );
         expect(docs).to.have.length(0);
@@ -220,12 +227,12 @@ describe('krypton-external-rating history persist', { concurrency: false }, () =
     });
 
     it('lists each site sorted by ratedAt ascending', async () => {
-        await upsertPoints(UID, 'codeforces', [
+        await upsertPoints(UID, 'codeforces', 'tourist', [
             point({ contestId: 'late', ratedAt: LATER, rating: 1700 }),
             point({ contestId: 'early', ratedAt: RATED_AT, rating: 1400 }),
         ]);
-        await upsertPoints(UID, 'nowcoder', [point({ handle: 'jiangly', contestId: 'nk-9', rating: 2100 })]);
-        await upsertPoints(OTHER_UID, 'codeforces', [point({ handle: 'other', contestId: 'x', rating: 800 })]);
+        await upsertPoints(UID, 'nowcoder', 'jiangly', [point({ handle: 'jiangly', contestId: 'nk-9', rating: 2100 })]);
+        await upsertPoints(OTHER_UID, 'codeforces', 'other', [point({ handle: 'other', contestId: 'x', rating: 800 })]);
         const listed = await listHistory(UID);
         expect(listed.codeforces.map((row) => row.contestId)).to.deep.equal(['early', 'late']);
         expect(listed.nowcoder).to.have.length(1);
@@ -238,13 +245,13 @@ describe('krypton-external-rating history persist', { concurrency: false }, () =
         const oversized = Array.from({ length: EXTERNAL_RATING_HISTORY_MAX_POINTS + 1 }, (_, i) => (
             point({ contestId: String(i + 1), rating: 1000 })
         ));
-        await expectThrown(() => upsertPoints(UID, 'codeforces', oversized), 'points');
+        await expectThrown(() => upsertPoints(UID, 'codeforces', 'tourist', oversized), 'points');
         expect(docs).to.have.length(0);
         expect(bulkWriteCalls).to.have.length(0);
     });
 
     it('uses bulkWrite upsert on {uid,site,contestId} and accepts null contestName/oldRating/rank', async () => {
-        await upsertPoints(UID, 'codeforces', [point({
+        await upsertPoints(UID, 'codeforces', 'tourist', [point({
             contestName: null,
             oldRating: null,
             rank: null,

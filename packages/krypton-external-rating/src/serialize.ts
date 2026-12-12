@@ -6,7 +6,9 @@ import {
     EXTERNAL_RATING_MAX,
     EXTERNAL_RATING_MIN,
     EXTERNAL_RATING_SITES,
+    isHandleUnset,
     parseUserExternalRatingState,
+    sameExternalRatingHandle,
     type ExternalRatingSitePrivilegedView,
     type ExternalRatingSitePublicView,
     type ExternalRatingSiteSnapshot,
@@ -45,6 +47,7 @@ export type ExternalRatingHistoryView = {
 };
 
 interface ExternalRatingHistoryPointSource {
+    handle: string;
     ratedAt: Date;
     rating: number;
     contestName?: string | null;
@@ -213,7 +216,10 @@ export function serializeHistoryForViewer(
     const view: ExternalRatingHistoryView = {};
     for (const site of EXTERNAL_RATING_SITES) {
         if (!privileged && !isPublicShow(snapshot[site])) continue;
-        view[site] = serializeHistorySite(points[site]);
+        const { handle } = snapshot[site];
+        view[site] = isHandleUnset(handle) ? [] : serializeHistorySite(
+            points[site].filter((point) => sameExternalRatingHandle(site, handle, point.handle)),
+        );
     }
     return view;
 }

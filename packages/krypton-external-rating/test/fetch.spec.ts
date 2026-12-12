@@ -1,147 +1,31 @@
 import { expect } from 'chai';
 import { after, beforeEach, describe, it } from 'node:test';
+import {
+    CODEFORCES_USER_INFO_TIMEOUT_MS, CodeforcesNetworkError, CodeforcesUserNotFoundError, fetchCodeforcesRating,
+} from '../src/cf';
+import {
+    applyFetch, ExternalRatingRefreshRateLimitError, MANUAL_REFRESH_MIN_INTERVAL_MS,
+    refreshBoth, refreshSite, shouldAllowManualRefresh, type FetchedHistory,
+} from '../src/fetch';
+import {
+    fetchNowcoderRating, NOWCODER_RATING_INDEX_TIMEOUT_MS, NowcoderNetworkError, NowcoderUserNotFoundError,
+} from '../src/nowcoder';
+import {
+    emptyExternalRatingSiteSnapshot as emptySite, type ExternalRatingSiteSnapshot as SiteSnapshot, type UserExternalRatingState as RatingState,
+} from '../src/types';
 
-const Module = require('module');
+let history: FetchedHistory;
 
 type FetchInit = RequestInit | undefined;
 type FetchStub = (url: string, init: FetchInit) => Promise<Response>;
-
-interface SiteSnapshot {
-    handle: string;
-    rating: number | null;
-    fetchedAt: Date | null;
-    lastError: string | null;
-    publicShow: boolean;
-}
-
-interface RatingState {
-    codeforces: SiteSnapshot;
-    nowcoder: SiteSnapshot;
-}
-
-interface FetchOptions {
-    uid?: number;
-}
-
-interface FetchApi {
-    MANUAL_REFRESH_MIN_INTERVAL_MS: number;
-    ExternalRatingRefreshRateLimitError: new (message?: string) => Error;
-    applyFetch(
-        state: RatingState,
-        site: 'codeforces' | 'nowcoder',
-        newHandle: string,
-        now: Date | number,
-        options?: FetchOptions,
-    ): Promise<RatingState>;
-    refreshSite(
-        state: RatingState,
-        site: 'codeforces' | 'nowcoder',
-        now: Date | number,
-        lastAttemptAt: Date | number | null | undefined,
-        options?: FetchOptions,
-    ): Promise<RatingState>;
-    refreshBoth(
-        state: RatingState,
-        now: Date | number,
-        lastAttemptAt: Date | number | null | undefined,
-        options?: FetchOptions,
-    ): Promise<RatingState>;
-    shouldAllowManualRefresh(lastAttemptAt: Date | number | null | undefined, now: Date | number): boolean;
-}
-
-interface HistoryCall {
-    method: string;
-    uid?: number;
-    site?: string;
-    points?: unknown;
-}
-
-interface HistoryHarness {
-    calls: HistoryCall[];
-}
-
-function historyHarness(): HistoryHarness {
-    const g = globalThis as typeof globalThis & { __kryptonExternalRatingHistory?: HistoryHarness };
-    if (!g.__kryptonExternalRatingHistory) g.__kryptonExternalRatingHistory = { calls: [] };
-    return g.__kryptonExternalRatingHistory;
-}
-
-interface CfApi {
-    CODEFORCES_USER_INFO_TIMEOUT_MS: number;
-    fetchCodeforcesRating(handle: string): Promise<{ rating: number | null; rank?: string }>;
-    CodeforcesUserNotFoundError: new (handle: string, message?: string) => Error;
-    CodeforcesNetworkError: new (handle: string, message: string) => Error;
-}
-
-interface NowcoderApi {
-    NOWCODER_RATING_INDEX_TIMEOUT_MS: number;
-    fetchNowcoderRating(name: string): Promise<{ rating: number; uid?: string }>;
-    NowcoderUserNotFoundError: new (handle: string, message?: string) => Error;
-    NowcoderNetworkError: new (handle: string, message: string) => Error;
-}
 
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
     throw new Error(`unexpected live network call: ${String(input)}`);
 };
 
-const fetchPath = require.resolve('../src/fetch.ts');
-const originalLoad = Module._load;
-const historyMockInstalled = globalThis as typeof globalThis & { __kryptonExternalRatingHistoryMocked?: boolean };
-if (!historyMockInstalled.__kryptonExternalRatingHistoryMocked) {
-    historyMockInstalled.__kryptonExternalRatingHistoryMocked = true;
-    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-        if (parent?.filename === fetchPath && /(?:^|\/)history(?:\.ts)?$/.test(request)) {
-            return {
-                async upsertPoints(uid: number, site: string, points: unknown) {
-                    historyHarness().calls.push({ method: 'upsertPoints', uid, site, points });
-                },
-                async deletePoints() {
-                    historyHarness().calls.push({ method: 'deletePoints' });
-                    throw new Error('history delete must not be called');
-                },
-            };
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-}
-
-const fetchApi = require('../src/fetch') as FetchApi;
-const cfApi = require('../src/cf') as CfApi;
-const nowcoderApi = require('../src/nowcoder') as NowcoderApi;
-
-const {
-    applyFetch,
-    refreshSite,
-    refreshBoth,
-    shouldAllowManualRefresh,
-    MANUAL_REFRESH_MIN_INTERVAL_MS,
-    ExternalRatingRefreshRateLimitError,
-} = fetchApi;
-const {
-    fetchCodeforcesRating,
-    CodeforcesUserNotFoundError,
-    CodeforcesNetworkError,
-    CODEFORCES_USER_INFO_TIMEOUT_MS,
-} = cfApi;
-const {
-    fetchNowcoderRating,
-    NowcoderUserNotFoundError,
-    NowcoderNetworkError,
-    NOWCODER_RATING_INDEX_TIMEOUT_MS,
-} = nowcoderApi;
-
 const NOW = new Date('2026-09-13T08:00:00.000Z');
 const PREV_FETCHED_AT = new Date('2026-01-01T00:00:00.000Z');
-const TARGET_UID = 42;
-
-const emptySite = (): SiteSnapshot => ({
-    handle: '',
-    rating: null,
-    fetchedAt: null,
-    lastError: null,
-    publicShow: false,
-});
 
 function state(overrides: Partial<RatingState> = {}): RatingState {
     return {
@@ -282,15 +166,14 @@ function expectNowcoderRatingIndexCall(url: string): void {
     expect(url).to.include('searchUserName=');
 }
 
-function expectNoHistoryMutation(): void {
-    expect(historyHarness().calls.map((call) => call.method)).to.not.include('deletePoints');
-    expect(historyHarness().calls).to.deep.equal([]);
+function expectNoHistory(): void {
+    expect(history).to.deep.equal({});
 }
 
 beforeEach(() => {
     stub = null;
     fetchCalls.length = 0;
-    historyHarness().calls.length = 0;
+    history = {};
     globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
         fetchCalls.push(url);
@@ -321,7 +204,7 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
             nowcoder: nowcoderSite(),
         });
 
-        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, history);
 
         expect(next.codeforces.handle).to.equal('tourist');
         expect(next.codeforces.rating).to.equal(3301);
@@ -333,7 +216,7 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
         expect(fetchCalls[0]).to.include('codeforces.com/api/user.info');
         expect(fetchCalls[0]).to.include('handles=tourist');
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
     it('clears the old rating on handle change; a failed fetch leaves rating null', async () => {
@@ -343,7 +226,7 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
             nowcoder: nowcoderSite(),
         });
 
-        const next = await applyFetch(previous, 'codeforces', 'Petr', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'Petr', NOW, history);
 
         expect(next.codeforces.handle).to.equal('Petr');
         expect(next.codeforces.rating).to.equal(null);
@@ -355,7 +238,7 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
         expect(fetchCalls).to.have.lengthOf(1);
         expect(fetchCalls[0]).to.include('handles=Petr');
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
     it('clears the site snapshot when the handle is emptied, without fetching', async () => {
@@ -364,14 +247,14 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
             nowcoder: nowcoderSite(),
         });
 
-        const next = await applyFetch(previous, 'codeforces', '', NOW, { uid: TARGET_UID });
-        const whitespace = await applyFetch(previous, 'codeforces', '   ', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', '', NOW, history);
+        const whitespace = await applyFetch(previous, 'codeforces', '   ', NOW, history);
 
         expect(next.codeforces).to.deep.equal(emptySite());
         expect(whitespace.codeforces).to.deep.equal(emptySite());
         expect(next.nowcoder).to.deep.equal(previous.nowcoder);
         expect(fetchCalls).to.deep.equal([]);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
     it('treats unrated Codeforces (rating undefined) as success with null rating, not an error', async () => {
@@ -398,7 +281,7 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
             nowcoder: nowcoderSite({ publicShow: true }),
         });
 
-        const same = await applyFetch(previous, 'nowcoder', 'jiangly', NOW, { uid: TARGET_UID });
+        const same = await applyFetch(previous, 'nowcoder', 'jiangly', NOW, history);
         expect(same.nowcoder.rating).to.equal(2800);
         expect(same.nowcoder.fetchedAt).to.equal(PREV_FETCHED_AT);
         expect(same.nowcoder.lastError).to.equal('not_found');
@@ -407,9 +290,9 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
         expect(fetchCalls).to.have.lengthOf(1);
         expectNowcoderRatingIndexCall(fetchCalls[0]);
         expect(fetchCalls.some((url) => isNowcoderRatingHistoryUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
 
-        const changed = await applyFetch(previous, 'nowcoder', 'jianglyly', NOW, { uid: TARGET_UID });
+        const changed = await applyFetch(previous, 'nowcoder', 'jianglyly', NOW, history);
         expect(changed.nowcoder.handle).to.equal('jianglyly');
         expect(changed.nowcoder.rating).to.equal(null);
         expect(changed.nowcoder.fetchedAt).to.equal(null);
@@ -418,12 +301,12 @@ describe('krypton-external-rating applyFetch G8', { concurrency: false }, () => 
         expect(fetchCalls).to.have.lengthOf(2);
         expectNowcoderRatingIndexCall(fetchCalls[1]);
         expect(fetchCalls.some((url) => isNowcoderRatingHistoryUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 });
 
-describe('krypton-external-rating history persist after fetch', { concurrency: false }, () => {
-    it('does not fetch history when uid is omitted', async () => {
+describe('krypton-external-rating history collection after fetch', { concurrency: false }, () => {
+    it('skips history when only the snapshot was requested', async () => {
         stubCfOk({ handle: 'tourist', rating: 3302 });
         const previous = state({ codeforces: cfSite() });
 
@@ -434,14 +317,14 @@ describe('krypton-external-rating history persist after fetch', { concurrency: f
         expect(fetchCalls).to.have.lengthOf(1);
         expect(fetchCalls[0]).to.include('codeforces.com/api/user.info');
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
-    it('fetches CF contest history after a successful current-rating fetch when uid is set', async () => {
+    it('collects CF contest history after a successful current-rating fetch', async () => {
         stubCfOk({ handle: 'tourist', rating: 3302 });
         const previous = state({ codeforces: cfSite() });
 
-        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, history);
 
         expect(next.codeforces.rating).to.equal(3302);
         expect(next.codeforces.lastError).to.equal(null);
@@ -449,14 +332,14 @@ describe('krypton-external-rating history persist after fetch', { concurrency: f
         expect(fetchCalls).to.have.lengthOf(2);
         expect(fetchCalls.some((url) => isCfUserInfoUrl(url))).to.equal(true);
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(true);
-        expect(historyHarness().calls.map((call) => call.method)).to.not.include('deletePoints');
+        expect(history).to.deep.equal({});
     });
 
-    it('does not persist history when snapshot success throws after a rating fetch', async () => {
+    it('skips history when snapshot success throws after a rating fetch', async () => {
         stubCfOk({ handle: 'tourist', rating: 100000 });
         const previous = state({ codeforces: cfSite() });
 
-        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, history);
 
         expect(next.codeforces.handle).to.equal('tourist');
         expect(next.codeforces.rating).to.equal(3301);
@@ -465,14 +348,14 @@ describe('krypton-external-rating history persist after fetch', { concurrency: f
         expect(fetchCalls).to.have.lengthOf(1);
         expect(fetchCalls[0]).to.include('codeforces.com/api/user.info');
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(false);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
     it('keeps the snapshot and lastError when history fetch fails after a successful rating', async () => {
         stubCfOkHistoryFail({ handle: 'tourist', rating: 3302 });
         const previous = state({ codeforces: cfSite() });
 
-        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, history);
 
         expect(next.codeforces.handle).to.equal('tourist');
         expect(next.codeforces.rating).to.equal(3302);
@@ -480,25 +363,25 @@ describe('krypton-external-rating history persist after fetch', { concurrency: f
         expect(next.codeforces.lastError).to.equal(null);
         expect(fetchCalls.some((url) => isCfUserInfoUrl(url))).to.equal(true);
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(true);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
-    it('skips history persist for unrated CF when contest history is empty', async () => {
+    it('skips empty history for unrated CF when contest history is empty', async () => {
         stubCfOk({ handle: 'newbie' }, emptyCfHistory());
         const previous = state({
             codeforces: cfSite({ handle: 'newbie', rating: 800, lastError: 'network_error' }),
         });
 
-        const next = await applyFetch(previous, 'codeforces', 'newbie', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'newbie', NOW, history);
 
         expect(next.codeforces.rating).to.equal(null);
         expect(next.codeforces.lastError).to.equal(null);
         expect(next.codeforces.fetchedAt).to.equal(NOW);
         expect(fetchCalls.some((url) => isCfUserRatingUrl(url))).to.equal(true);
-        expectNoHistoryMutation();
+        expectNoHistory();
     });
 
-    it('upserts mapped CF contest points after a successful rating+history fetch', async () => {
+    it('returns mapped CF contest points after a successful rating+history fetch', async () => {
         stubCfOk({ handle: 'tourist', rating: 3301 }, {
             status: 'OK',
             result: [{
@@ -513,15 +396,11 @@ describe('krypton-external-rating history persist after fetch', { concurrency: f
         });
         const previous = state({ codeforces: cfSite() });
 
-        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, { uid: TARGET_UID });
+        const next = await applyFetch(previous, 'codeforces', 'tourist', NOW, history);
 
         expect(next.codeforces.rating).to.equal(3301);
         expect(next.codeforces.lastError).to.equal(null);
-        expect(historyHarness().calls).to.have.lengthOf(1);
-        expect(historyHarness().calls[0].method).to.equal('upsertPoints');
-        expect(historyHarness().calls[0].uid).to.equal(TARGET_UID);
-        expect(historyHarness().calls[0].site).to.equal('codeforces');
-        expect(historyHarness().calls[0].points).to.deep.equal([{
+        expect(history.codeforces).to.deep.equal([{
             handle: 'tourist',
             contestId: '566',
             contestName: 'VK Cup 2015',

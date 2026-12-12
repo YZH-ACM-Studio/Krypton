@@ -262,15 +262,12 @@ Student ffmpeg → RTMP push rtmp://oj-vigil:1935/live-record/{cid}_{mid}_screen
 **命令流（老师 → 学生，事件驱动）**：
 
 ```
-老师点"实时截屏"
-  → 前端 POST /api/admin/vigil/proctor/commands { machineId, command: "take_screenshot" }
-  → vigil-server 写 vigil.command_audit { commandId, actor, ... }
-  → vigil-server lookup client WS connection by machineId
-  → push WS msg { type: "command", commandId, command: "take_screenshot" }
-  → Client CommandDispatcher 执行 → 截屏 → 上传 screenshot
-  → Client reply WS { type: "command_result", commandId, result: "ok" }
-  → vigil-server 转推给所有订阅了 contest 的 dashboard WS
-  → 前端按 commandId 关联 → InfoBar toast "已发送"
+教师点“实时截屏”
+  → UINext 向 /api/admin/vigil/proctor/commands 提交 contestId、targetMachineId、expectedSessionId 和 capture_screenshot
+  → Vigil Server 核对考试会话，先登记命令和审计，再向目标客户端推送绑定该会话的命令
+  → 客户端执行截屏、上传图片，回传 command_id 和布尔值 ok
+  → Vigil Server 记录结果，通过本场订阅发送 command_result
+  → UINext 将 HTTP 返回的命令 ID 与回执配对，提示执行结果
 ```
 
 **事件流（学生 → 老师，连续，按 contest 订阅）**：
@@ -706,7 +703,8 @@ type Command = {
     type: 'command';
     command_id: string; // 由 server 生成，client 在 reply 时带回（注意 snake_case，匹配现有协议）
     command: 'capture_screenshot' | 'lock_screen' | 'unlock_screen' | 'show_message' | 'notify_warning' | 'restart_stream' | 'flush_logs';
-    payload?: {
+    payload: {
+        sessionId: string; // 由服务端按本场目标会话写入
         // show_message / notify_warning
         severity?: 'info' | 'warning' | 'critical';
         title?: string;
@@ -729,13 +727,16 @@ type Command = {
 
 ### 6.3 命令回执
 
+客户端在 `command_result` 中回传 `command_id` 和布尔值 `ok`。服务端将缺失或类型错误的 `ok` 记为失败，记录原因并通知监考页。监考页订阅收到的回执使用以下字段。
+
 ```ts
 type CommandResult = {
     type: 'command_result';
+    contestId: string;
+    machineId: string;
     commandId: string;
-    result: 'ok' | 'client_offline' | 'timeout' | 'error';
-    errorMessage?: string;
-    data?: any; // 例如 take_screenshot 回 screenshotId
+    result: 'ok' | 'client_offline' | 'error';
+    errorMessage?: string | null;
 };
 ```
 
@@ -1030,7 +1031,9 @@ private:
 
 ### 8.7 群发消息弹窗
 
-顶部 "📢 全员消息" 按钮点击：
+群发弹窗读取学生列表的 `audienceCounts`。每台机器只取本场最新会话，排除已结束的会话。人数覆盖全场，独立于卡片搜索、筛选和当前页。仅在线要求状态为 `online`。仅异常要求最近 5 分钟内存在达到警告级别的事件。普通事件归当前考试会话，允许登录前发生的监控事件按本场和机器统计。一条事件重复上报仍只计一条。
+
+发送请求携带 `audienceFilter`，可选 `all`、`online` 或 `anomaly`。服务端发送前重查受众，对每个目标分别登记命令和审计。
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -1052,23 +1055,11 @@ private:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### 8.8 命令回执 toast
+### 8.8 发送结果和执行回执
 
-通过 InfoBar 组件实现：
-
-```tsx
-const { sendCommand } = useProctorCommands(contestId);
-
-async function onScreenshotClick() {
-    const toast = showLoadingToast('正在发送...');
-    try {
-        const result = await sendCommand(machineId, 'take_screenshot');
-        toast.success(`已截屏，等待上传`);
-    } catch (e) {
-        toast.error(e.message); // "学生客户端离线" / "超时" / ...
-    }
-}
-```
+- 单发携带 `targetMachineId` 和所选学生的 `expectedSessionId`。本场最新会话已结束、缺失或与所选会话不符时，服务端返回 409。页面要求重新选择学生。已结束的会话仍可查看录像。
+- `POST /api/admin/vigil/proctor/commands` 返回 `command_ids`、`targets` 和 `pushed`。前两个数组按下标配对，`pushed` 列出实际推送到的机器。群发结果展示已推送与未推送人数。
+- 单发在请求开始时监听本场、本机的回执。收到 HTTP 响应后用命令 ID 配对，包含提前到达的回执。未推送时提示离线，已推送的命令最多再等 5 秒。只有 `ok` 才提示已完成，超时单独提示。锁屏和解锁状态在原会话收到成功回执后更新。
 
 ### 8.9 分页 + 排序 + 筛选
 
@@ -1091,70 +1082,35 @@ URL 状态：`/admin/vigil/exams/:cid?page=2&status=anomaly,offline&sort=status_
 
 ---
 
-## 9. WebSocket 协议扩展
+## 9. WebSocket 协议
 
-### 9.1 现有 dashboard WS（vigil server → OJ 前端）
+### 9.1 连接和审批
 
-通过 `/api/admin/vigil/ws?token={dashboard_token}` 连接，现有消息：
+UINext 从 OJ 的 `/api/admin/vigil/dashboard-token` 取得地址和令牌，在 `/api/ws/dashboard` 建立认证连接。连接时接收 `dashboard.snapshot`，未选择比赛时接收全局动态。选择比赛后仍能接收全局审批事件 `approval_request` 和 `approval_resolved`。客户端与 Vigil Server 仍通过 `/api/ws/clients/{clientId}` 通信。
 
-- `approval_request` / `approval_resolved`
-- `snapshot` (Stats 更新)
+### 9.2 比赛订阅消息
 
-### 9.1.1 现有 client WS（vigil server ↔ student client）
+| 消息 | 范围 | 页面处理 |
+| --- | --- | --- |
+| `student_status_update` | 本场全部机器 | 更新状态和心跳。缺少 `eventCount` 时保留原异常数 |
+| `command_result` | 本场全部机器 | 按比赛、机器和命令 ID 关联回执 |
+| `screenshot_added` | 当前页 | 更新缩略图和时间 |
+| `event_added` | 当前页 | 刷新打开的学生详情。异常事件合并重查名单，按服务端去重结果展示 |
+| `stream_status_change` | 当前页 | 更新对应视频流的状态 |
 
-- **URL**: `{serverBaseUrl}/api/ws/clients/{clientId}` （audit 确认实际路径）
-- **Auth**: HTTP header `X-KVS-Token: {token}`
-- **现有消息**：client→server `heartbeat / device_info / media_devices / login_request / student_finish_request / client_event / command_result`；server→client `command / login_response / student_finish_response / hello / ack`
-- **离线缓冲**：`client_event` 通道在断连时缓冲（max 100，超出丢最早），重连后 drain
-- **新事件类型**：复用 `client_event`，扩展 `type` 字段（不需要新 WS message type）
+### 9.3 订阅和重连
 
-### 9.2 新增消息类型
-
-| Type                    | 触发                       | Payload                                                          |
-| ----------------------- | -------------------------- | ---------------------------------------------------------------- |
-| `student_status_update` | 学生在线/离线/异常状态变化 | `{ contestId, machineId, status, lastHeartbeat, eventCount }`    |
-| `screenshot_added`      | 新截图入库（按页订阅）     | `{ contestId, machineId, screenshotId, eventId?, ts, thumbUrl }` |
-| `event_added`           | 新行为日志（按页订阅）     | `{ contestId, machineId, eventId, severity, type, summary, ts }` |
-| `command_result`        | 命令执行回执               | `{ commandId, machineId, result, errorMessage?, data? }`         |
-| `stream_status_change`  | 直播流上下线               | `{ contestId, machineId, streamType, status }`                   |
-
-### 9.3 订阅模型
-
-连接后客户端 send：
+HTTP 名单请求用 `page` 和 `page_size` 分页。连接建立、翻页或已展示的卡片变化后，监考页向同一条 WebSocket 发送当前页面的订阅。
 
 ```json
-{ "subscribe": { "contestId": "abc123", "page": 1, "pageSize": 30, "machineIds": ["MX9F2", "MX9F3", ...] } }
+{"subscribe":{"contestId":"abc123","page":1,"pageSize":30,"machineIds":["MX9F2","MX9F3"]}}
 ```
 
-服务器订阅记录：
-
-```python
-# vigil-server / app/services/dashboard_pubsub.py
-class DashboardPubsub:
-    # contestId -> { ws_conn -> Subscription }
-    subscribers: Dict[str, Dict[WebSocket, Subscription]]
-
-    @dataclass
-    class Subscription:
-        contestId: str
-        page: int                  # 当前页
-        machineIds: Set[str]       # 仅此页的 machineId
-        receivesStatusAll: bool    # status_update 全收
-        receivesScreenshotPaged: bool  # screenshot/event 按 page filter
-```
+服务端返回 `subscription_ack`。空数组表示当前页无机器，仍接收本场所有状态和命令回执。发送 `{"unsubscribe":true}` 恢复全局动态。单连接队列满时服务端以 1013 关闭连接。页面重连后恢复当前订阅，刷新名单和审批。
 
 ### 9.4 心跳
 
-应用层 30s/60s 双阈值：
-
-- Client → Vigil server：每 30s 发 `{ "type": "ping", "machineId": "MX9F2", "ts": "..." }`
-- Vigil server 更新 `vigil.client_sessions.last_heartbeat`
-- 后台 task 每 10s 扫描，超过 60s 无心跳的 session：
-    - 标记 `status = "offline"`
-    - WS push `student_status_update` 给该 contest 订阅者
-    - 60s 后再次扫描，仍无心跳 → 触发 `client_disconnected` event
-
-OJ 前端心跳（dashboard WS）：客户端每 30s ping，服务器 60s 无 ping 关连接。
+Vigil Server 每 10 秒检查活动会话，超过 60 秒未更新的会话标记离线。新心跳清除离线标记。学生卡片、群发选择和实时通知共用同一个状态判断，已结束优先，仍锁屏的学生在断线和恢复后保持锁屏状态。监考页每 30 秒重查名单，移除已超出统计窗口的异常。
 
 ---
 
@@ -1390,7 +1346,7 @@ screenshotTimer_->setInterval(nextDelay);
 | GET    | `/api/admin/vigil/contests/:cid/recordings`                | 录屏 mp4 索引                           |
 | GET    | `/api/admin/vigil/contests/:cid/audit`                     | 操作审计                                |
 | GET    | `/api/admin/vigil/screenshots/:sid/file`                   | 截图文件（鉴权后 redirect 到本地 path） |
-| WS     | `/api/admin/vigil/ws`                                      | 实时推送（扩展现有）                    |
+| WS     | `/api/ws/dashboard`                                        | 全局审批与比赛分页订阅                  |
 
 ### 13.2 OJ 后端 → Vigil（service-token 鉴权，已有渠道延伸）
 

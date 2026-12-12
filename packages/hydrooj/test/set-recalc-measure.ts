@@ -111,11 +111,12 @@ function loadRoundModel(db: Db, tid: ObjectId) {
     });
     stub('../src/model/contest-participation.ts', { isTeamBatchFinalizationPending: () => false });
     stub('../src/model/problem.ts', { __esModule: true, default: {
-        get: async (domainId: string, pid: number) => {
+        getMulti(domainId: string, { docId }: { docId: { $in: number[] } }) {
             assert.equal(domainId, DOMAIN_ID);
-            assert.ok(PAPER.includes(pid));
-            return pid <= CODE_PROBLEMS ? { problemKind: 'programming', config: { type: 'default' } }
-                : { problemKind: 'single', config: { type: 'objective', answers: { main: ['A', 100] } } };
+            return { toArray: async () => docId.$in.map((pid) => {
+                assert.ok(PAPER.includes(pid));
+                return { docId: pid, problemKind: pid <= CODE_PROBLEMS ? 'programming' : 'single' };
+            }) };
         },
     } });
     stub('../src/model/record.ts', { __esModule: true, default: { coll: db.collection('record') } });

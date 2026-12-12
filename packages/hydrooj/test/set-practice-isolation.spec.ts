@@ -232,6 +232,9 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
                     async get(_d: string, pid: number) {
                         return { docId: pid, problemKind: 'programming', config: { type: 'programming', maxScore: 100 } };
                     },
+                    getMulti(domain: string, { docId }: { docId: { $in: number[] } }) {
+                        return { toArray: () => Promise.all(docId.$in.map((pid) => stub.get(domain, pid))) };
+                    },
                     async getList(_d: string, pids: number[]) {
                         return Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}`, config: { type: 'programming', maxScore: 100 } }]));
                     },

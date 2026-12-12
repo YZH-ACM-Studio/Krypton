@@ -92,6 +92,7 @@ let contestDoc: Document;
 let contestReads = 0;
 const problems = new Map<number, Document>();
 const problemReads: number[] = [];
+const problemBatches: number[][] = [];
 let failManual = false;
 let failStatus = false;
 let claimOverride: Document | undefined;
@@ -129,6 +130,13 @@ stub('../src/model/problem.ts', { __esModule: true, default: {
         assert.equal(actor, 1);
         claimed.push(pid);
         return clone(claimOverride ?? problems.get(pid));
+    },
+    getMulti(domain: string, query: { docId: { $in: number[] } }) {
+        assert.equal(domain, domainId);
+        const pids = query.docId.$in;
+        problemBatches.push(pids);
+        return { toArray: async () => pids.filter((pid) => problems.has(pid)).reverse()
+            .map((pid) => ({ ...clone(problems.get(pid)), docId: pid })) };
     },
     getList: async (domain: string, pids: number[]) => {
         assert.equal(domain, domainId);
@@ -186,6 +194,7 @@ beforeEach(() => {
         pids: [1, 2, 3], setConfig: config, score: { 1: 100, 2: 100, 3: 100 } };
     problems.clear();
     problemReads.length = 0;
+    problemBatches.length = 0;
     problems.set(1, { problemKind: 'single', config: { type: 'objective', answers: { main: ['A', 100, { kind: 'single' }] } } });
     problems.set(2, { problemKind: 'programming', config: {} });
     problems.set(3, { problemKind: 'single', config: { type: 'objective', answers: { main: ['B', 50, { kind: 'single' }] } } });
@@ -536,6 +545,21 @@ it('does not let a hand-in after the frozen cutoff change the selected frozen ro
 function subjectiveProblem() {
     return { problemKind: 'subjective', config: { type: 'objective', answers: { main: ['', 100, { kind: 'subjective' }] } } };
 }
+
+it('loads distinct problem kinds once across changed rounds and rejects missing problems before writing', async () => {
+    const first = round(1, 'closed');
+    const second = round(2, 'closed', [2, 1]);
+    answer(first, 3, 40);
+    answer(second, 1, 50);
+    const state = await model.projectParticipantStatus(domainId, tid, 1);
+    assert.equal(state.score, 50);
+    assert.deepEqual(problemBatches, [[1, 2, 3]]);
+    assert.equal(problemReads.length, 0);
+    problems.delete(3);
+    answer(first, 1, 60);
+    await assert.rejects(model.projectParticipantStatus(domainId, tid, 1), { name: 'ValidationError' });
+    assert.equal(first.total, 40);
+});
 
 it('parses YAML program-fill mode before scoring and keeps a proven locked legacy result', async () => {
     problems.set(2, { problemKind: 'program_fill', config: 'type: fill\nmode: compile\n' });

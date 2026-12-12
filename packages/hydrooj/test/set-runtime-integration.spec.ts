@@ -75,6 +75,7 @@ function collection(name: string) {
 const problemModel = {
     PROJECTION_CONTEST_DETAIL: ['docId', 'title', 'config'],
     get: async (_domain: string, pid: number) => problems.get(pid) ?? null,
+    getMulti: (_domain: string, query: { docId: { $in: number[] } }) => ({ toArray: async () => [...problems.values()].filter((doc) => matches(doc, query)) }),
     getList: async (_domain: string, pids: number[]) => Object.fromEntries([...problems].filter(([pid]) => pids.includes(pid))),
     claimStructureLockForSubmission: async (_domain: string, pid: number) => problems.get(pid),
 };

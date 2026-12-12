@@ -39,6 +39,7 @@ import { contestScoreboardRankValue } from '../lib/contest-unrank';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
+import { judgedProblemIds, loadSetProblemFacts } from '../lib/set-paper-facts';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { getSetResultVisibility } from '../lib/set-result-visibility';
 import { canUseSetCapability, isSetManager } from '../lib/set-permissions';
@@ -1947,17 +1948,7 @@ export async function recalcConfiguredSet(tdoc: Tdoc, changedPids: readonly numb
     const { recalcSetScores } = require('../lib/set-recalc') as typeof import('../lib/set-recalc');
     await recalcSetScores({
         domainId: tdoc.domainId, tid: tdoc.docId, changedPids, score: tdoc.score ?? {}, points: tdoc.setPoints, expectedRevision: config.revision,
-        codePids: async () => {
-            const pids = new Set<number>();
-            for (const chunk of recalcChunks(tdoc.pids)) {
-                await Promise.all(chunk.map(async (pid) => {
-                    const pdoc = await problem.get(tdoc.domainId, pid, ['problemKind', 'config'], true);
-                    if (!pdoc) throw new ValidationError('pid');
-                    if (setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }).judged) pids.add(pid);
-                }));
-            }
-            return pids;
-        },
+        codePids: async () => judgedProblemIds(await loadSetProblemFacts(problem, tdoc.domainId, tdoc.pids)),
         collections: {
             contests: document.coll, statuses: document.collStatus,
             rounds: db.collection('contest.rounds'), answers: db.collection('contest.answers'),
@@ -2072,14 +2063,7 @@ async function setScoreboardReadOptions(tdoc: Tdoc, settings: SetSettings, confi
     const now = new Date();
     const cutoff = isLocked(tdoc, now) && !config.revealLocked ? tdoc.lockAt : undefined;
     if (privileged) return { cutoff };
-    const facts = new Map<number, ReturnType<typeof setProblemFact>>();
-    for (const chunk of recalcChunks(tdoc.pids)) {
-        await Promise.all(chunk.map(async (pid) => {
-            const pdoc = await problem.get(tdoc.domainId, pid, ['problemKind', 'config'], true);
-            if (!pdoc) throw new ValidationError('pid');
-            facts.set(pid, setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }));
-        }));
-    }
+    const facts = await loadSetProblemFacts(problem, tdoc.domainId, tdoc.pids);
     return { cutoff, visibility: (round, pid) => {
         const fact = facts.get(pid);
         if (!fact) throw new ValidationError('pid');

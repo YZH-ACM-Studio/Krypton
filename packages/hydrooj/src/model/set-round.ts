@@ -14,7 +14,7 @@ import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer } from '../lib/set-answer-grading';
 import { judgedSetAttempts, hasPendingSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
-import { loadPaperProblemFacts } from '../lib/set-paper-facts';
+import { judgedProblemIds, loadPaperProblemFacts, loadSetProblemFacts } from '../lib/set-paper-facts';
 import { setProblemFact } from '../lib/set-problem-fact';
 import type { SetResultVisibility } from '../lib/set-result-visibility';
 import { countSetSubmission, includeRoundProblem, type ParticipantProblemCounts } from '../lib/set-scoreboard-stats';
@@ -506,32 +506,12 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
     });
 }
 
-async function isJudgedProblem(domainId: string, pid: number) {
-    const pdoc = await ProblemModel.get(domainId, pid, ['problemKind', 'config'], true);
-    if (!pdoc) throw new ValidationError('pid', null, chinese('题目不存在，不能计算这一轮成绩。'));
-    return setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }).judged;
-}
-
-async function scoreFacts(domainId: string, pids: readonly number[], score?: Record<number, number> | null,
-    judgedByPid = new Map<number, Promise<boolean>>()) {
-    const weights = new Map<number, number>();
-    const codePids = new Set<number>();
-    for (const pid of pids) {
-        const weight = score?.[pid];
-        weights.set(pid, typeof weight === 'number' ? weight : 100);
-        let judged = judgedByPid.get(pid);
-        if (!judged) {
-            judged = isJudgedProblem(domainId, pid);
-            judgedByPid.set(pid, judged);
-        }
-        if (await judged) codePids.add(pid);
-    }
-    return { weights, codePids };
-}
-
 async function refreshScores(domainId: string, score: Record<number, number> | null | undefined,
     config: ReturnType<typeof readStoredSetConfig>, refresh: readonly RoundDoc[], points?: SetPaperPoints) {
-    const facts = await scoreFacts(domainId, [...new Set(refresh.flatMap((round) => round.paperPids))], score);
+    if (!refresh.length) return;
+    const pids = [...new Set(refresh.flatMap((round) => round.paperPids))];
+    const codePids = judgedProblemIds(await loadSetProblemFacts(ProblemModel, domainId, pids));
+    const weights = new Map(pids.map((pid) => [pid, typeof score?.[pid] === 'number' ? score[pid] : 100]));
     for (const round of refresh) {
         const records = await record.coll.find({ domainId, setRoundId: round._id }).toArray();
         const current = await getOfficialAnswers(domainId, round);
@@ -545,7 +525,7 @@ async function refreshScores(domainId: string, score: Record<number, number> | n
             logger.info('problem set manual grade recovered domain=%s tid=%s round=%s pid=%d version=%d',
                 domainId, round.tid.toHexString(), round._id.toHexString(), answer.pid, answer.version);
         }
-        Object.assign(round, await writeRoundScore(round, config.settings, judgedSetAttempts(records), facts.weights, facts.codePids,
+        Object.assign(round, await writeRoundScore(round, config.settings, judgedSetAttempts(records), weights, codePids,
             config.revision, hasPendingSetAttempts(records.filter((r) => !points?.[r.pid]?.excluded), graded), points));
     }
 }
@@ -676,7 +656,7 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
         const metadata = await loadPaperProblemFacts(ProblemModel, domainId, tdoc.pids);
         return {
             metadata,
-            codePids: new Set([...metadata].filter(([, fact]) => fact.judged).map(([pid]) => pid)),
+            codePids: judgedProblemIds(metadata),
             weights: new Map(tdoc.pids.map((pid) => [pid, tdoc.score?.[pid] ?? 100])),
         };
     };

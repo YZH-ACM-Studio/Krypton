@@ -14,28 +14,33 @@
 - 直传、压缩包、改名、配置编辑和实际评测也遵守单配置约束。已有唯一旧文件时原名更新。旧数据存在多份配置时明确报错，由管理者选择保留哪份。导入预检按最终文件名检查冲突，保留显式判题器入口及语言。编辑器只修改用户编辑的字段，自动配对只补未使用的文件。
 - 子任务缺省编号取原始位置（从 1 开始），展开后必须唯一。依赖必须存在且无环。按依赖顺序判定子任务是否有效，编号只影响缺省配分。
 - 上传、批量导入与评测共用 `assignSubtaskScores`，按子任务 ID 顺序分配缺省分数。按 100 分制用整数单位计算余数，最多保留 13 位小数。余数向后分配，最后一个缺省项包含剩余小数。`min` 子任务内显式填写的测试点分值必须等于该子任务分值。
+- 顶层 `cases` 固定求和。子任务用 `assignCaseScores` 计算 `sum` 的合计与 `max` 的最高分。新上传或导入时拒绝与显式非零组分冲突的配置，旧配置以实际点分为准。`max` 组有满分通过时，其余普通失败不改变结果，评测错误仍须报告。评测原始分保留小数，换算卷面分时再按题集规则取舍。
 - 远端评测任务在回写成功或失败后均释放并发名额。按记录和阶段记录失败，只对尚未完成的记录写系统错误。终态已写入后，后续统计失败不得重写终态或重复计分。断线时尚未收到终态的任务回队。内置评测等待写入链结束才释放名额。
 - 打开编辑页只展示当前活动。保存题面改动或转换格式时才按题面编辑权限准备赛中确认。确认绑定会话、账号、域和题目，使用现有 `token` 集合限时保存并原子消费。写入时仍核对权限、活动指纹和版本。只改元数据无需题面确认。
+- 编辑题面和训练归属时先校验章节，合并为同一次版本校验与写入。编辑和赛后自动公开都遵守 `lockHidden`。题库、审核队列和编辑页只在有协作待办时确认，确认使用当次表单中的标题和可见性。
 
 ## 系统消息协议
 
 - 系统消息与私信的已读状态按接收账号持久保存在 `message.readBy`；同一群发消息的接收人互不影响。只在用户打开会话后 POST 确认已展示的消息 ID，GET/轮询不得把其它会话清为已读；浏览器会话存储不得充当已读事实源。消息列表与未读计数使用同一最近 1000 条窗口；页面只读投影实际未读数，不依赖旧 `user.unreadMsg` 计数，不回填历史已读。
 - 私信草稿同时按本人 UID 和对方 UID 隔离。发送成功只清除发出时的那份草稿。发送期间继续输入、切换会话或发送失败都保留当前内容。
+- 讨论草稿按域、账号、帖子和回复楼层隔离。回复须收到对应 `drid`，楼中楼还须收到 `drrid`。私信发送核对 `mdoc` 的消息 ID、收发双方，删除核对 `messageId`。登录跳转和异常响应保留草稿。
 - 公开公告只取全站公告和当前域公告，隐藏状态与发布时间窗同时生效。未读弹窗共用一次已读查询，返回前 20 条和全部未读数。默认分类在插件启动时初始化。请求失败或响应无效时展示可重试的错误。
 
 ## Vigil 监考页
 
 - 名单与群发共用每台机器在本场的最新会话及异常口径。单发携带所选 `expectedSessionId`，换人后要求重新选择。每条命令绑定实际会话。群发按全场受众显示人数，发送时重算，结果区分目标数、推送数和执行回执。
-- 监考页通过 `/api/ws/dashboard` 订阅当前比赛和页面，协议见 [实时监考与回执](CLIENT_PROCTOR_MONITORING_DESIGN.md#9-websocket-协议)。状态消息缺少 `eventCount` 时保留现有异常数。
+- 先按本场、本机选最新会话，再判断状态。监测事件按发生时间归属，首次登录前的本场监测可以计入卡片，换人前的旧记录仅在全场事件表保留。学生主动结束等待 OJ 确认期间及结束后，旧作废、强制结束和转场请求不得覆盖该状态。
+- 监考页通过 `/api/ws/dashboard` 订阅当前比赛和页面，协议见 [实时监考与回执](CLIENT_PROCTOR_MONITORING_DESIGN.md#9-websocket-协议)。状态消息缺少 `eventCount` 时保留现有异常数。状态更新核对 `examSessionId`，缺失时重查名单。群发分开报告已推送、离线、失败、投递未知和跳过。仅对确定未送达的原命令按 `retryCommandIds` 补发，跳过已离场或换人的目标。执行回执与监考审计一起提交。
 - 监看、续租、手动录制和推流状态共用最新会话。监看与录制携带所选 `expectedSessionId`。录制请求返回 `requested`，监看响应的 `recording` 才表示已确认录制。换人后停止旧监看。
 - 审批先按比赛、状态筛选再分页。一个申请只能有一次有效裁决，未知考生只能创建临时账号后批准或驳回。临时账号创建时写入申请绑定，同一申请可安全重试。
 
 ## 路径域和学生数据
 
-- 从 `/d/:domainId/` 打开的教师工作台、考试活动、公告和评测连接保留该域。独立域名沿用根路径，已经带域的地址不重复加前缀。
-- 任务名额以同域同任务的有效认领数为准。启动时用 `unique_active_task_assignment` 约束同一用户只有一份有效认领，存量冲突报告并中止注册，禁止自动合并。任务检查在慢查询后核对当前规则和进度，留校奖励只按最终结果发放。
-- 用户组候选人在分页前排除现有成员。成员档案和账号的组信息按学生串行更新。荣誉榜按学校和学号定位学生，缺少学校时只接受唯一匹配，导入与回滚按批次互斥。外站成绩及历史须匹配当前外站账号，公开范围沿用当前设置。
+- 从 `/d/:domainId/` 打开的教师工作台、考试活动、公告和评测连接保留该域。独立域名沿用根路径，已经带域的地址不重复加前缀。内嵌批改、原赛统计删除与二次身份验证也沿用当前域。
+- 任务名额以同域同任务的有效认领数为准。启动时用 `unique_active_task_assignment` 约束同一用户只有一份有效认领，存量冲突报告并中止注册，禁止自动合并。任务检查在慢查询后核对当前规则和进度，留校奖励只按最终结果发放。配额任务完成确认后才能发奖。花名册绑定保留待完成的临时账号认领。
+- 用户组候选人在分页前排除现有成员。成员档案和账号的组信息按学生串行更新。荣誉榜按学校和学号定位学生，缺少学校时只接受唯一匹配，导入与回滚按批次互斥。外站成绩及历史须匹配当前外站账号，公开范围沿用当前设置。荣誉榜单项分为奖项权重乘基础分。每日外站评分刷新在单个后台批次中按间隔执行，调度循环可继续处理其他任务。
 - 协作分配重试只发未完成的题目和范围。无法确认响应时沿用同一请求 ID。多题剩余范围不同时使用 `scopesByPid`。
+- 再次邀请验题人时先恢复本场未完成的授权，再跳过已生效且内容相同的授权。
 
 ## UINext TypeScript 与测试约束
 
@@ -113,6 +118,7 @@
 ## 团队 ACM 赛前组队协议
 
 - `contest.teamBatches`、`contest.teamBatchTeams`、`contest.teamBatchInvites` 只承载比赛创建前的组队协作；每名用户在同一开放批次最多属于一支 1–3 人 active 队伍，关闭批次后所有阵容写入冻结。
+- 组队能力按实际 ACM 计分规则判断，配置化比赛以 `setConfig` 为准。教师可在未排期的草稿中手动建队，排期后才能预绑定、定版批次和同步 Vigil。未发布时学生不能进入队伍、使用团队代码或提前触发浏览器封锁。
 - 团队比赛可先通过 `plannedTeamBatchId` 预绑定同域开放或已关闭批次；预绑定只用于赛前管理预览，不创建临时 ContestTeam，也不参与任何运行时授权或计分。批次关闭后，管理员必须在比赛开始前、无 Record、无既有 active ContestTeam 时显式定版，整批校验后生成新的 `contest.teams` 快照并写入 finalized `teamBatchId`、清除 planned 引用。任一成员不符合目标比赛的 `assign`、`participantScope` 或账号参赛权限时整批拒绝且清理本次准备态；`_code` 是开赛入口凭据，不在赛前快照时自动代领。
 - 本站单 Hydro 进程通过同一 contest 级轻量边界串行化快照激活、ContestTeam 写入及运行时队伍读取，保证多文档快照不会以半批状态对应用可见；禁止新增绕过该边界的 active team 游标或直接写入口，也不为此引入 Mongo 事务、队列或分布式锁。
 - 计分、提交授权、榜单、Vigil 角色、Record 和虚拟打印只读取比赛内 finalized `ContestTeam`；打星只认该文档的可选 `unrank` 字段，不回查批次，也不从队员 `ContestStatus` 合成。存在 planned 引用但尚未定版的团队赛必须以 `team_batch_not_finalized` fail closed。禁止运行时回查批次、复用批次 teamId、自动同步或把赛内修正反写批次。一个关闭批次可用于多场比赛，但每场必须生成独立 teamId 与 snapshot hash。
@@ -208,7 +214,7 @@
 - P2.9 复用 `/admin/exam-infrastructure/events/:eventId/seats` 与现有 ExamEvent、名单、分配、网络执行、监测预检和预登录 canonical；不得新增第二套 workflow 集合、后台编排器、队列或自动发布。教师按显式步骤生成并发布座位分配、配置目标、启动网络、运行终端预检、确认预登录，只能精确重试当前投影中的失败项。
 - Krypton 预登录 workflow 必须由服务端从已发布 assignment 派生 endpoint，并同时固定 preparation fingerprint、当前 active network execution revision、policy/target 完整引用、硬截止、目标覆盖和 P2.8 hard readiness。预登录 endpoint 必须全部包含在冻结 target 中，网络执行必须在硬截止前对完整目标真实 `applied`；USB/进程/检测器 warning 只展示且不进入 drift fingerprint，离线、版本/能力不兼容、目标缺失或检测不可用属于硬错误。终端预检不得把 Service 处于 Session 0、学生 GUI 未启动时的 `foreground_interactive_session_required`，以及部分系统进程路径读不到（`process_path_partial_*`）当成展示 warning；进程快照失败、USB、禁用进程和其它检测器失败仍展示。
 - confirm 必须在 ExamEvent 轻量边界内重新计算并精确匹配 workflow fingerprint，之后把确认时的 execution/policy/target/window 引用写入既有 `exam.preloginBatches` canonical。已完成的同 requestId POST 只按持久批次身份读回，不因后来事实漂移重复投递或重复记录 mutation；不同 payload 复用 requestId 必须拒绝。批次列表和恢复必须显示当时固定引用，不能拿当前 config 冒充历史确认事实。
-- 页面在发送 confirm 前把 requestId 写入 URL；响应未知先按同 requestId 查询，换页优先恢复 URL 指向批次，否则只读取按 `createdAt` 确定的最新批次。首轮 dispatch complete 不等于完成，仍须轮询到每项 `applied/page_ready` 或明确 `expired/failed/offline/rejected`；成功、失败、在途和未处理必须分开显示。同一发布 assignment 已有批次时不得创建第二个 requestId，只能查看结果或按原 projection revision 与完整失败 ticket 集精确重试。
+- 页面在发送 confirm 前把 requestId 写入 URL；响应未知先按同 requestId 查询，换页优先恢复 URL 指向批次，否则只读取按 `createdAt` 确定的最新批次。首轮 dispatch complete 不等于完成，仍须轮询到每项 `applied/page_ready` 或明确 `expired/failed/offline/rejected`；成功、失败、在途和未处理必须分开显示。同一发布 assignment 已有批次时不得创建第二个 requestId，只能查看结果或按原 projection revision 与完整失败 ticket 集精确重试。明确拒绝且确认未建批次时清除请求 ID，允许重新预检。旧版座位表的批次仅供查阅。
 - 外部考试没有受信 Contest workspace 时明确显示预登录不适用；仍可用教室或指定终端目标执行网络控制，不得创建空 batch、伪造名单/workspace 或把无名单解释成成功。500 人保持一个 canonical batch、一次服务端预检和 O(n) Map join，前端不得私自分块。
 - P2.9 的 `workflow` 字段采用同一制品的兼容 reader 与受控 writer 分阶段启用：新制品先以 `exam.preloginWorkflowWriterEnabled=false` 部署并读取全部旧批次，确认不存在无 workflow 的遗留 `dispatching` 批次后才可显式启用 writer。任一 workflow 批次写入后，允许关闭 writer，但二进制回滚下限永久提升为能严格读取可选 workflow 的兼容 reader；禁止直接回到不认识该字段的 P2.6/P2.7 旧制品。该门禁只解决存储形状兼容，不得绕过运行时 readiness 或作为长期产品开关。
 
@@ -216,7 +222,7 @@
 
 - `exam.events` 是 Krypton Contest 与纯外部考试共用的 OJ 业务根；`type:'krypton'` 可在草稿期不关联 Contest，但进入计划态前必须关联当前域内且操作者可管理的 Contest，`type:'external'` 禁止伪造空 Contest。Contest 不拥有或驱动 ExamEvent 生命周期。
 - ExamEvent 写入态只使用 `draft / scheduled / archived`；`active / ended` 由已计划活动的时间窗确定性派生，不通过后台任务改写。所有 mutation 使用 `revision` CAS，活动开始后 school/type/contest/time window 冻结，title 与 collaborator 仍可维护；归档是当前唯一移除路径，不开放绕过后续引用检查的硬删除。
-- 基础设施管理员是 `PRIV_EDIT_SYSTEM` 或显式 `PERM_MANAGE_EXAM_INFRASTRUCTURE` 持有者。普通教师必须持有 `PERM_CREATE_EXAM_EVENT`，并在每次请求重新满足 userbind canonical 学校范围、owner/collaborator 与关联 Contest 权限；该学校范围与教师用户组同一口径：该教师的父学校、该教师本人学生记录所在学校，以及 `staffUids` 包含该教师的学校，再去掉不存在的学校；URL、前端 capability、schoolId 或 collaborator 列表均不能自证授权。
+- 基础设施管理员是 `PRIV_EDIT_SYSTEM` 或显式 `PERM_MANAGE_EXAM_INFRASTRUCTURE` 持有者。普通教师必须持有 `PERM_CREATE_EXAM_EVENT`，并在每次请求重新满足 userbind canonical 学校范围、owner/collaborator 与关联 Contest 权限；该学校范围与教师用户组同一口径：该教师的父学校、该教师本人学生记录所在学校，以及 `staffUids` 包含该教师的学校，再去掉不存在的学校；URL、前端 capability、schoolId 或 collaborator 列表均不能自证授权。活动列表逐项排除无权管理的活动，其余读取错误照常报告。
 - 每个 revision 保存确定性的 `auditRef=exam-event:<eventId>:<revision>`，并由 OJ oplog 记录 actor、event、revision、变更字段和关联身份。P1.13 不创建网络策略、终端目标、Vigil execution session 或真实考试活动；这些只能由后续任务引用 eventId。
 
 ## 考试名单与候选座位快照协议
@@ -292,7 +298,7 @@
 ## 课程结业考试协议
 
 - 一门 `kind:'course'` 最多绑定一份本域题目集，一份题目集最多被一门课绑定。有 `setConfig` 时作业、考试、比赛预设共用正式轮次能力；没有 `setConfig` 时只接受旧 `rule:'exam'`。绑定唯一写在 `TrainingDoc.courseExam`：`{ contestId, gate:'percent'|'chapter'|'all', percent?, chapterId? }` exact-key。缺字段 = 未绑定。禁止 Vigil ExamEvent、第二套考试集合和解锁令牌。
-- 绑定拒绝 `client_required`、非空 Hydro `assign`、空试卷、零已确认视频、`participantScopeMode:'schools'`、以及 `groups` 范围未覆盖全部 `courseGroupIds`（课程无班级 ⇒ exam 必须 unscoped）。不把课程班级复制进 `assign`。
+- 绑定拒绝 `client_required`、非空 Hydro `assign`、空试卷、零已确认视频、`participantScopeMode:'schools'`、以及 `groups` 范围未覆盖全部 `courseGroupIds`（课程无班级 ⇒ exam 必须 unscoped）。不把课程班级复制进 `assign`。作业必须有实际可参与的用户组并覆盖全部课程班级，无班级课程不能绑定作业。候选列表与实际绑定共用这一判定。结业考试卡按服务端确认的视频进度更新。
 - 门槛只认已确认视频看完（与课程视频完成口径相同），不算题目。`percent` 为 1–100 条数比 `floor`；无已确认视频对学生 fail closed。`chapter` 含该章及小节视频；`all` 为本课全部已确认视频。未知字段、不支持的旧规则、错域、缺赛、章已删、或其它课已占用同一 contestId，保存与进入都 fail closed，禁止读成未绑定。
 - 进入判定唯一函数，必须在 exam-mode auto-attend 之前执行。0 门课绑定则本函数放行；>1 门 fail closed。学生还须能进该课（含未隐藏）、符合该 exam 自身时间窗与参赛范围。未 attend 每次现场算；已 attend 本场不因观看回退。课程管理者或该考试管理者旁路。课程隐藏时学生不能进绑定考试。
 - 比赛列表不因门槛隐藏这场 exam。复制课程不复制绑定。删除课不删除比赛。不把课程班级同步进 assign。不改 Vigil 协议。
@@ -334,6 +340,7 @@
 ## 赛后看题、补题与提交
 
 - `allowPostContestPractice`、`allowPostContestView`、`allowPostContestSubmit` 只在显式 `false` 时关闭。缺字段或 `true` 保持原来的赛后行为。禁止请求路径回填。
+- 旧 OI 和 IOI 榜的补题列批量读取本域赛后个人练习记录，按用户和题目选最近一次通过，否则取最新有效记录。其他比赛的提交不计入补题。补题不改正式名次。
 - 三个开关写在比赛设置。补题只对 `acm` / `oi` / `ioi` / `ledo` / `strictioi`。任一开关为 `false` 时，编程赛补题保持关闭，不得写成正式比赛记录。查看可以单独打开。关掉查看后，补题和提交也不开放。
 - 比赛全局 `endAt` 之后，非管理者（含学校范围只读）不能打开题目列表和带 `tid` 的题面。管理者仍可看。客户端锁定期内不因查看开关提前放出隐藏题。作业和考试按下面的题集设置开放自由补题，正式交卷仍按原时间窗和权限处理。
 - 编程赛拒绝文案使用「比赛结束后不能查看题目。」和「比赛结束后不能提交。」
@@ -416,6 +423,7 @@
 - `collect.requests`、`collect.submissions`、`collect.files` 是唯一 canonical。blob 只走 `StorageModel` 前缀 `collect/`。禁止写入 testdata、Record、Hydro 作业附件或公开用户网盘。
 - 可交受众每次请求按当前 userbind 用户组 live 计算（同校、已绑定）。新进组立即待交；退组从待交消失；已交文件不删，打包仍带。禁止考试式冻结 roster，禁止从作业或任务推断受众。
 - 创建需 `PERM_CREATE_COLLECT`（教师默认位）。协作者必须显式点名且具备该权限，禁止把学生加进去。普通收集与签署先用真实账号校验全部协作者，再随主体一起写入。协作者可看进度、催未交和打包，不能改槽位或授权他人。
+- 上传、替换、删除与确认按收集和学生串行，涉及活动写入时先进入学生边界。文件落盘前校验配额，确认时复核。替换回执不明时核对本次记录和旧文件状态。普通和签署催交共用冷却字段预占，发送失败撤回本次预占。
 - 打包的文件、已交和未交名单共用同一批名单与提交记录。读取时发现已交文件被替换或撤回，返回 409 提示重新打包。
 - `fileNameTemplate` 与 `packLayout`（`nested|flat`）存在 `collect.requests` 上。默认 `{originalName}` 与 `nested`。缺字段按默认读取，禁止请求路径回填。
 - `assignedName` 只在展示、打包、下载时派生，永不持久化；blob 路径保持 `collect/{domain}/{request}/{uid}/{fileId}`。
@@ -451,6 +459,7 @@
 - 作业入口是 `/homework/:tid`，ACM/IOI/OI（含 `strictioi`、`ledo`）浏览器入口是 `/contest/:tid`、客户端入口是 `/exam-mode/:tid`，试卷考试入口是 `/paper/:tid`；`/contest/:tid` 对 `rule:'exam'` 302 到 `/paper/:tid`，`/exam-mode/:tid` 对 `rule:'exam'` 维持现有重定向；分区用查询参数 `?section=overview|problems|records|ranking|notice|clar|print`，缺省 `overview`，题目区再带 `kind=<ProblemKind>`（客观组）或 `q=<pid>`（一题一页）。
 - 题号固定为 1 判断（`true_false`）、2 单选（`single`）、3 多选（`multi`）、4 填空（`blank`）、5 程序填空（`program_fill`）、6 函数（`function`）、7 编程（`programming`）、8 主观（`subjective`），标签为 `{题型号}-{题型内序号}`，题型按题型号顺序、题型内按容器 pids 顺序；ACM/IOI/OI 不分题型，标签为 A、B、C…（与榜单、气球、答疑一致），题目总览只有一行「题目」；老师端作业与考试的试卷预览和组卷台使用同一题型号顺序（`TEACH_KIND_ORDER`）。
 - 有 `setConfig` 时，默认仅在学生点击「保存本题型答案」后，非代码题才成为正式答案，服务端自己计分。不做输入后自动保存，离开页面也不补存。教师可显式开启 `settings.experience.autoSaveBeforeEnd`（默认关闭）：保持作答页打开时，在当前个人或统一截止前 30 秒保存当时未提交的答案；之后修改仍须手动保存，失败明确提示并允许截止前重试。代码草稿和语言按域、账号、题目集、正式轮次及题目隔离，旧缓存缺少归属信息时保留原值但不自动读取。重复保存与并发手动提交使用同一请求 ID 和内容哈希，服务端在既有参与者边界内认领提交记录。未保存修改留在页面。切换题型可选保存并切换、放弃修改并切换或继续作答。交卷可以放弃未保存修改；交卷请求本身不提交浏览器里的未保存编辑。编程题仍单独提交，默认取本轮最高分。开始、保存和交卷走 `/{homework|paper|contest}/:tid/round/start|save|hand-in`。每一轮答案都保留。没有 `setConfig` 时这些 round 路由拒绝进入，旧草稿和交卷入口仍可用。
+- 旧作业和旧试卷也提供手动保存，收到对应确认后才清除未保存状态。正式轮次手动提交代码独立使用 `operationId`，同一份并发提交与截止前保存共用请求标识。回执不明时重试沿用标识，已确认后再次主动提交使用新标识。只有已入队或已开始评测的依据才能确认中断的提交。
 - 开始正式轮次前不下发题目池，开始后题面、附件和预检均受当前轮次试卷限制。配置化工作台固定 PTA 题型分组。工作台 DTO 显式携带 `codePolicy`，概况、题型表、答题反馈和排行榜按它展示计分；ACM 显示通过题数与罚时，不因作业/考试路由改成分数。客观题、文本程序填空、函数题和编程题的分数、判定、测试点和公开提示均按 `setConfig.settings.feedback` 投影，不由旧反馈字段决定。学生详情只下发安全工作台 DTO，不附带旧原始成绩对象；教师可在发布前只读预览。
 - 工作台不显示参考答案（`clientProblemConfig` 不下发 answers）。没有 `setConfig` 的旧作业和旧试卷仍可能按 `homeworkShowObjectiveVerdict` / `examShowVerdict` 显示；那不是新的计分来源。非作业、非考试不得保存这两个旧字段。
 - `client_required` 的比赛或考试在浏览器打开且未结束时，概览行动卡只显示「请在机房客户端进入」与说明「这场考试只能用机房电脑上的 Krypton 客户端参加。在浏览器里只能查看说明和公告。」且没有按钮，题目列表锁住，空状态为「请在机房客户端进入」与「这场考试只能在机房电脑上的 Krypton 客户端里作答」。
@@ -481,11 +490,11 @@
 - 「成绩」页内用 MiniTabs 切换成绩与批改，三种配置化用途共用既有正式轮次、评分版本和改分理由协议；锁定历史保留原分。
 - 比赛与考试工作台的「管理」页用 MiniTabs 整合参赛选手、答疑与公告、指定打星名单、附件和代码导出，以及现有能力允许的队伍、气球、打印；复用原页面内容与原服务端权限，页内提交后重新读取。表单保留点击按钮的操作参数及文件；失败保留输入，操作结果不确定或刷新失败时先重新读取核对，禁止自动重放命令。
 - `setAudienceConfirmed` 只作为草稿首次发布的确认条件；已发布题目集缺少该历史标记时仍可编辑，继续校验时间、题目和计分规则，不在保存时补写标记或改变受众。
-- 其它工作台页签、旧数据设置页与组卷台仍先 GET 旧编辑接口的 JSON 取最新快照，合并修改后 POST 同一接口提交全部字段；禁止只提交改动字段（Hydro 缺省布尔会写成 false）。旧编辑页 GET 保持原样，只在前端跳转到工作台。
+- 配置化比赛和考试在学生页以 `audienceOnly` 保存受众、邀请码与参赛方式。配置化作业未提交截止日期时只更新受众。两者都保留隐藏设置和原始排期，包括未排期草稿。其余使用旧编辑表单的页签先 GET 最新快照，合并修改后 POST 完整表单，避免缺省布尔值被写成 false。
 - 练习题允许被多个章节引用；编辑行、拖拽与移出操作必须按 `(stageId, docId)` 定位单个引用。读取和保存以各章有序 `pids` 为准，保留所有跨章引用、章节顺序和先修关系；不得按题目 ID 全局去重、覆盖或删除引用，也不得因跨章复用阻断工作台。移到已含同题的章节时保持原引用不变。
 - 题型兼容表唯一来源是 `@hydrooj/common` 的 `TEACH_ALLOWED_KINDS`：作业与考试全部题型；练习除主观题；ACM、OI·IOI 只有程序填空、函数、编程。服务端只拦新加入的题，已有引用不动。
 - 有 `setConfig` 时，个人限时和迟交都写在 `setConfig`，可以同时打开，不再互斥。没有 `setConfig` 的旧作业仍用 `tdoc.duration`，旧设置页仍把个人限时和迟交锁成互斥。设了个人限时后，学生必须显式「开始作答」才能看题和提交；`isOngoing` 对未开始的此类作业返回 false。
-- 题目集的复制是快照：时间与给谁做必须重填；协作者、Vigil 与入场方式、座位、队伍、验证人、邀请码不复制；来源只记一次 `copiedFrom`。
+- 题目集的复制是快照：时间与给谁做必须重填；协作者、Vigil 与入场方式、座位、队伍、验证人、邀请码不复制；来源只记一次 `copiedFrom`。配置化题集的复制和共享预览使用 `settings.kind='configured'`，直接读取 `setConfig`，允许未排期草稿。
 
 ## 学校题库协议
 
@@ -501,7 +510,7 @@
 ## 组卷台知识点树协议
 
 - 组卷台左栏「课程 → 知识点 → 题」只通过 `/teach-api/knowledge-tree` 与 `/teach-api/bank` 读取；数据源是导图插件的 `listTeachKnowledgeSources`。数据源是知识图谱的课程节点。
-- 题目归属口径与导图节点面板一致：`knowledgeNodeIds`、`managedAuthoring.selectedMindmapNodeIds` 或节点收录（`problemIds`）；题数包含全部子孙，同一题只计一次，并且只计当前用户能选、当前类型能用的题。
+- 题目归属口径与导图节点面板一致：`knowledgeNodeIds`、`managedAuthoring.selectedMindmapNodeIds` 或节点收录（`problemIds`）；题数包含全部子孙，同一题只计一次，并且只计当前用户能选、当前类型能用的题。包含直接收录在课程节点本身的题。
 
 ## 真实性训练可信完成协议
 
@@ -573,7 +582,7 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 ## 课程学情画像协议
 
 - `course.portraits` 按 `(domainId, courseId)` 唯一保存最新画像配置与计算结果，不维护历史快照集合；写入经进程内单课串行边界与 `config.revision` CAS 完成，并发冲突返回 409。复制课程不复制画像，删除课程同步删除对应画像文档。
-- 数据源默认汇总本课章节题目集引用、`courseExam` 及关联作业/考试，教师可额外勾选本域已发布且本人具备管理或统计查看权的题目集，越权、跨域或草稿源保存时 fail closed。正式代码 `record`、`contest.answers`、已结算轮次与 `setPractice`/赛后补题统一归并，不持久化源码或答案正文。
+- 数据源默认汇总本课章节题目集引用、`courseExam` 及关联作业/考试，教师可额外勾选本域已发布且本人具备管理或统计查看权的题目集，越权、跨域或草稿源保存时 fail closed。正式代码 `record`、`contest.answers`、已结算轮次与 `setPractice`/赛后补题统一归并，不持久化源码或答案正文。最多选 64 个来源。超限时提示教师自行取消部分选择，候选来源批量读取。
 - 统计严格区分已截止（`now >= endAt`）与进行中题集：`deadlineRush` 与必做参与率分母（`closedRequiredCount`）仅计已截止项，进行中题集不计缺交或压哨。全零或已截止源 ≥ 2 但参与 < 2 的样本隔离为 `warming_up`；其余有效样本经 Z-Score（常数维防 `NaN`）、SHA-256 确定性种子 K-Means++ 多重启与轮廓系数择优（8–19 人降阶、1–7 人 `individual_only`）、Jacobi 2D PCA 投影及 8 个善意原型的全局唯一最优匹配生成画像。
 - 「光速通关特别奖」（`speed_burst`）仅统计 `lang !== '_'` 且代码长度 ≥ 120 字符的纯编程题在 180 秒滑窗内 ≥ 3 道不同题一发 AC，排除客观题与文本填空批量保存；展示受 `showSpeedBurstAward` 控制，学生端文案仅陈述客观事实且严禁出现定性词汇。
 - `CoursePortraitNarrator` 仅接收脱敏聚合特征与匿名 `anonId`，严禁传入 `uid`、姓名、学号或用户名；超时、异常或输出不合法时自动回退 `LocalDeterministicNarrator` 并记录日志。文案优先级固定为教师按 `archetypeId` 的覆写 > 外部 Narrator > 本地确定性模板。

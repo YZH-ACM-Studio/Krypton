@@ -5,6 +5,7 @@ import { createDraftConfig, PERM, PRIV } from '@hydrooj/common';
 import { get, param, post, query, route } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import {
     getLocalizedErrorMetadata,
@@ -14,10 +15,8 @@ import {
     type HydroError,
 } from '../src/error';
 import { readCopiedFrom } from '../src/lib/teach-fields';
+import { teachRoutes } from './helpers/teach-routes';
 
-// Handler and copy modules are created by the implementation lane. Load them at
-// runtime so this file still typechecks before those modules exist.
-// This line matches @hydrooj/register's CJS strip so __filename stays defined.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -123,12 +122,6 @@ interface PageHandler {
     checkPerm: (...perm: bigint[]) => void;
 }
 
-interface RouteCall {
-    name: string;
-    path: string;
-    HandlerClass: new () => PageHandler;
-}
-
 interface ModuleLoader {
     _load: (request: string, parent: NodeModule | undefined, isMain: boolean) => unknown;
     _cache: Record<string, NodeModule | undefined>;
@@ -160,8 +153,6 @@ const infoLogs: unknown[][] = [];
 const errorLogs: unknown[][] = [];
 const writes: string[] = [];
 let problemReads = 0;
-let routes: RouteCall[] | undefined;
-let loadError: unknown;
 
 const hydroHost = global as unknown as { Hydro?: { model?: Record<string, unknown> } };
 if (!hydroHost.Hydro) hydroHost.Hydro = { model: {} };
@@ -185,10 +176,6 @@ class CapturingLogger {
 }
 
 const sharedLogger = new CapturingLogger();
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function idText(value: unknown): string {
     if (value instanceof ObjectId) return value.toHexString();
@@ -557,14 +544,6 @@ class TeachHandlerBase {
     checkPerm(...perms: bigint[]): void {
         if (!this.user.hasPerm(...perms)) throw new PermissionError(...perms);
     }
-
-    async get(_args: Record<string, unknown>): Promise<unknown> {
-        throw new TypeError('teach export missing: get');
-    }
-
-    async post(_args: Record<string, unknown>): Promise<unknown> {
-        throw new TypeError('teach export missing: post');
-    }
 }
 
 installStub('../src/model/contest.ts', { __esModule: true, ...contestApi, default: contestApi });
@@ -769,65 +748,10 @@ function putProblem(docId: number, fields: Record<string, unknown>): void {
     problemDocs.set(docId, doc);
 }
 
-function isMissingImplementation(error: unknown): boolean {
-    if (!(error instanceof Error)) return false;
-    const code = 'code' in error ? String(error.code) : '';
-    return code === 'MODULE_NOT_FOUND' || error.message.startsWith('teach export missing:');
-}
-
-function readApply(loaded: Record<string, unknown>): ((ctx: unknown) => unknown) | null {
-    if (typeof loaded.apply === 'function') return loaded.apply as (ctx: unknown) => unknown;
-    if (isRecord(loaded.default) && typeof loaded.default.apply === 'function') return loaded.default.apply as (ctx: unknown) => unknown;
-    return null;
-}
-
-function loadHandlerModule(): Record<string, unknown> {
-    let loaded: unknown;
-    try {
-        loaded = requireFromTest('../src/handler/teach-new.ts');
-    } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new TypeError(`teach export missing: ${detail}`);
-    }
-    if (!isRecord(loaded)) throw new TypeError('teach export missing: apply');
-    return loaded;
-}
-
-async function captureRoutes(loaded: Record<string, unknown>): Promise<RouteCall[]> {
-    const apply = readApply(loaded);
-    if (!apply) throw new TypeError('teach export missing: apply');
-    const found: RouteCall[] = [];
-    await apply({
-        Route(name: unknown, path: unknown, HandlerClass: unknown) {
-            if (typeof name !== 'string' || typeof path !== 'string' || typeof HandlerClass !== 'function') {
-                throw new TypeError(`teach export missing: route ${String(name)}`);
-            }
-            found.push({ name, path, HandlerClass: HandlerClass as new () => PageHandler });
-        },
-    });
-    return found;
-}
-
-async function ensureRoutes(): Promise<RouteCall[]> {
-    if (routes) return routes;
-    if (loadError) throw loadError;
-    try {
-        routes = await captureRoutes(loadHandlerModule());
-        return routes;
-    } catch (error) {
-        loadError = error;
-        throw error;
-    }
-}
-
-async function routeNamed(name: RouteName): Promise<RouteCall> {
-    const found = (await ensureRoutes()).find((item) => item.name === name);
-    if (!found) throw new TypeError(`teach export missing: ${name}`);
-    return found;
-}
+const { routeNamed } = teachRoutes<PageHandler>(requireFromTest('../src/handler/teach-new.ts'));
 
 async function callRoute(name: RouteName, actor: TeachActor, input: CallInput): Promise<PageResponse> {
-    const found = await routeNamed(name);
+    const found = routeNamed(name);
     const handler = new found.HandlerClass();
     const queryValue = input.query ?? {};
     const body = input.body ?? {};
@@ -871,7 +795,6 @@ async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
     try {
         await run();
     } catch (error) {
-        if (isMissingImplementation(error)) throw error;
         return error;
     }
     throw new Error('expected the call to reject');
@@ -985,12 +908,10 @@ describe('teach copy', () => {
         expect(copy.setPurpose).to.equal('contest');
     });
 
-    it('registers the new, copyable, and provenance routes', async () => {
-        const found = await ensureRoutes();
-        const byName = new Map(found.map((item) => [item.name, item.path]));
-        expect(byName.get('teach_new')).to.equal('/teach/new');
-        expect(byName.get('teach_copyable')).to.equal('/teach/:type/:id/copyable');
-        expect(byName.get('teach_provenance')).to.equal('/teach/:type/:id/provenance');
+    it('registers the new, copyable, and provenance routes', () => {
+        expect(routeNamed('teach_new').path).to.equal('/teach/new');
+        expect(routeNamed('teach_copyable').path).to.equal('/teach/:type/:id/copyable');
+        expect(routeNamed('teach_provenance').path).to.equal('/teach/:type/:id/provenance');
     });
 
     it('hides an unshared homework and returns it after sharing without private fields', async () => {

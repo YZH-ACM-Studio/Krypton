@@ -6,6 +6,7 @@ import { gradeProgramFillTextSubmission, parseStructuredRegionSubmission, templa
 import { param, post, query, route } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { PERM } from '@hydrooj/common/permission';
 import {
@@ -17,9 +18,8 @@ import {
     TrainingNotFoundError,
     ValidationError,
 } from '../src/error';
+import { teachRoutes } from './helpers/teach-routes';
 
-// The handler is loaded at runtime. A static import fails this lane's tsc gate
-// while packages/hydrooj/src/handler/teach-verify.ts is still absent.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -80,12 +80,6 @@ interface PageHandler {
     limitRate: (op: string, periodSecs: number, maxOperations: number, defaultKey?: string) => Promise<void>;
 }
 
-interface RouteCall {
-    name: string;
-    path: string;
-    HandlerClass: new (...ctorArgs: unknown[]) => PageHandler;
-}
-
 interface ObjectiveBody {
     results: Record<string, { outcome: string; score: number }>;
     skipped: string[];
@@ -123,8 +117,6 @@ let submissionRateChecks = 0;
 const infoLogs: unknown[][] = [];
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 let statusDoc: Record<string, unknown> | null = null;
-let routes: RouteCall[] | undefined;
-let loadError: unknown;
 const originalLoad = Module._load;
 
 class CapturingLogger {
@@ -137,10 +129,6 @@ class CapturingLogger {
     error() {}
 
     debug() {}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function idText(value: unknown): string {
@@ -521,54 +509,7 @@ function objectiveConfig(answers: Record<string, unknown>): Record<string, unkno
     return { type: 'objective', answers };
 }
 
-function loadHandlerModule(): Record<string, unknown> {
-    try {
-        const loaded: unknown = requireFromTest('../src/handler/teach-verify.ts');
-        if (!isRecord(loaded)) throw new TypeError('teach export missing: handler');
-        return loaded;
-    } catch (error) {
-        if (error instanceof TypeError && error.message.startsWith('teach export missing:')) throw error;
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new TypeError(`teach export missing: ${detail}`);
-    }
-}
-
-async function captureRoutes(loaded: Record<string, unknown>): Promise<RouteCall[]> {
-    const apply = loaded.apply ?? (isRecord(loaded.default) ? loaded.default.apply : undefined);
-    if (typeof apply !== 'function') throw new TypeError('teach export missing: apply');
-    const found: RouteCall[] = [];
-    const ctx = {
-        Route(name: unknown, routePath: unknown, HandlerClass: unknown) {
-            if (typeof name !== 'string' || typeof routePath !== 'string' || typeof HandlerClass !== 'function') {
-                throw new TypeError(`teach export missing: route ${String(name)}`);
-            }
-            found.push({ name, path: routePath, HandlerClass: HandlerClass as new (...ctorArgs: unknown[]) => PageHandler });
-        },
-        inject(_deps: unknown, callback: (context: object) => unknown) {
-            return callback(ctx);
-        },
-    };
-    await (apply as (context: typeof ctx) => unknown)(ctx);
-    return found;
-}
-
-async function ensureRoutes(): Promise<RouteCall[]> {
-    if (routes) return routes;
-    if (loadError) throw loadError;
-    try {
-        routes = await captureRoutes(loadHandlerModule());
-        return routes;
-    } catch (error) {
-        loadError = error;
-        throw error;
-    }
-}
-
-async function routeNamed(name: RouteName): Promise<RouteCall> {
-    const found = (await ensureRoutes()).find((item) => item.name === name);
-    if (!found) throw new TypeError(`teach export missing: ${name}`);
-    return found;
-}
+const { routeNamed } = teachRoutes<PageHandler>(requireFromTest('../src/handler/teach-verify.ts'));
 
 function createHandler(
     HandlerClass: new (...ctorArgs: unknown[]) => PageHandler,
@@ -588,16 +529,7 @@ function createHandler(
             domain: { _id: domainId },
         },
     };
-    let handler: PageHandler;
-    try {
-        handler = new HandlerClass();
-    } catch (error) {
-        const message = error instanceof Error ? error.message : '';
-        if (!message.includes('session') && !message.includes('HydroContext') && !message.includes('context') && !message.includes('undefined')) {
-            throw error;
-        }
-        handler = new HandlerClass(context, {});
-    }
+    const handler = new HandlerClass(context, {});
     handler.user = actor;
     handler.domain = { _id: domainId };
     handler.request = request;
@@ -615,7 +547,7 @@ function createHandler(
 }
 
 async function invoke(actor: TeachActor, name: RouteName, type: string, id: string, fields: Record<string, string | number>): Promise<unknown> {
-    const target = await routeNamed(name);
+    const target = routeNamed(name);
     const args: Record<string, unknown> = { domainId: forgedDomainId, type, id, ...fields };
     const body: Record<string, unknown> = { ...fields };
     const action = name === 'teach_verify_objective' ? 'objective' : 'submit';
@@ -631,16 +563,14 @@ async function invoke(actor: TeachActor, name: RouteName, type: string, id: stri
     };
     const response: PageResponse = {};
     const handler = createHandler(target.HandlerClass, actor, request, response, args);
-    if (typeof handler.post !== 'function') throw new TypeError(`teach export missing: ${name} post`);
-    const returned = await handler.post(args);
-    return response.body !== undefined ? response.body : returned;
+    await handler.post(args);
+    return response.body;
 }
 
 async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
     try {
         await run();
     } catch (error) {
-        if (error instanceof Error && error.message.startsWith('teach export missing:')) throw error;
         return error;
     }
     throw new Error('expected the call to reject');
@@ -754,10 +684,9 @@ beforeEach(() => {
 });
 
 describe('teach verify endpoints', { concurrency: false }, () => {
-    it('registers the objective and submit routes', async () => {
-        const found = await ensureRoutes();
-        expect(found.find((item) => item.name === 'teach_verify_objective')?.path).to.equal('/teach/:type/:id/verify/objective');
-        expect(found.find((item) => item.name === 'teach_verify_submit')?.path).to.equal('/teach/:type/:id/verify/submit');
+    it('registers the objective and submit routes', () => {
+        expect(routeNamed('teach_verify_objective').path).to.equal('/teach/:type/:id/verify/objective');
+        expect(routeNamed('teach_verify_submit').path).to.equal('/teach/:type/:id/verify/submit');
     });
 
     it('grades a single-choice answer as full marks or wrong', async () => {

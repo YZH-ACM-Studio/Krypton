@@ -5,6 +5,7 @@ import { resolveErrorTransport } from '@hydrooj/framework';
 import { get, param, post, route as routeParam } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import {
     ContestNotFoundError,
@@ -15,8 +16,8 @@ import {
     type HydroError,
 } from '../src/error';
 import { readProblemSchoolBank } from '../src/lib/teach-fields';
+import { teachRoutes } from './helpers/teach-routes';
 
-// Share modules are required at runtime so this file typechecks before they exist.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -63,13 +64,6 @@ interface ShareHandler {
     checkPriv: (...privs: number[]) => void;
 }
 
-interface RouteCall {
-    name: string;
-    path: string;
-    Handler: new () => ShareHandler;
-    extras: unknown[];
-}
-
 interface TraceItem {
     kind: 'bank' | 'set' | 'unset' | 'rollback';
     domainId: string;
@@ -108,11 +102,9 @@ const contestDocs = new Map<string, Record<string, unknown>>();
 const trainingDocs = new Map<string, Record<string, unknown>>();
 const problems = new Map<number, Record<string, unknown>>();
 let shareWriteFailure: Error | null = null;
-let routes: RouteCall[] | undefined;
 
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 const originalLoad = Module._load;
-const bodyMissing = Symbol('body-missing');
 
 class CapturingLogger {
     info(...args: unknown[]) {
@@ -126,10 +118,6 @@ class CapturingLogger {
     warn() {}
 
     debug() {}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function idText(value: unknown): string {
@@ -420,7 +408,7 @@ class ShareTestHandler {
 
     domain = { _id: domainId };
 
-    response: { body?: unknown; template: string | null } = { body: bodyMissing, template: null };
+    response: { body?: unknown; template: string | null } = { template: null };
 
     request = {
         json: true,
@@ -563,50 +551,7 @@ function putPractice(dag: Record<string, unknown>[]): ObjectId {
     return docId;
 }
 
-function missingExport(error: unknown): Error {
-    if (error instanceof Error && error.message.startsWith('teach export missing:')) return error;
-    const detail = error instanceof Error ? error.message : String(error);
-    return new TypeError(`teach export missing: ${detail}`);
-}
-
-function readApply(loaded: Record<string, unknown>): ((ctx: unknown) => unknown) | null {
-    if (typeof loaded.apply === 'function') return loaded.apply as (ctx: unknown) => unknown;
-    if (isRecord(loaded.default) && typeof loaded.default.apply === 'function') return loaded.default.apply as (ctx: unknown) => unknown;
-    return null;
-}
-
-async function ensureRoutes(): Promise<RouteCall[]> {
-    if (routes) return routes;
-    let loaded: unknown;
-    try {
-        loaded = requireFromTest('../src/handler/teach-share.ts');
-    } catch (error) {
-        throw missingExport(error);
-    }
-    if (!isRecord(loaded)) throw new TypeError('teach export missing: apply');
-    const apply = readApply(loaded);
-    if (!apply) throw new TypeError('teach export missing: apply');
-    const found: RouteCall[] = [];
-    await apply({
-        Route(name: unknown, path: unknown, Handler: unknown, ...extras: unknown[]) {
-            if (typeof name !== 'string' || typeof path !== 'string' || typeof Handler !== 'function') {
-                throw new TypeError(`teach export missing: route ${String(name)}`);
-            }
-            found.push({ name, path, Handler: Handler as new () => ShareHandler, extras });
-        },
-    });
-    const route = found.find((item) => item.name === 'teach_share') ?? found.find((item) => item.path === '/teach/:type/:id/share');
-    if (!route) throw new TypeError('teach export missing: teach_share');
-    routes = found;
-    return found;
-}
-
-async function shareRoute(): Promise<RouteCall> {
-    const found = await ensureRoutes();
-    const route = found.find((item) => item.name === 'teach_share');
-    if (!route || route.path !== '/teach/:type/:id/share') throw new TypeError('teach export missing: teach_share');
-    return route;
-}
+const { routes, routeNamed } = teachRoutes<ShareHandler>(requireFromTest('../src/handler/teach-share.ts'));
 
 function runChecks(handler: ShareHandler, extras: unknown[]): void {
     for (const item of extras) {
@@ -625,13 +570,13 @@ async function callShare(
     id: ObjectId,
     body?: Record<string, unknown>,
 ): Promise<unknown> {
-    const route = await shareRoute();
-    const handler = new route.Handler();
+    const route = routeNamed('teach_share');
+    const handler = new route.HandlerClass();
     const idHex = id.toHexString();
     const args: Record<string, unknown> = { domainId: forgedDomainId, type, id: idHex, ...(body ?? {}) };
     handler.user = actor;
     handler.domain = { _id: domainId };
-    handler.response = { body: bodyMissing, template: null };
+    handler.response = { template: null };
     handler.request = {
         json: true,
         method: method === 'post' ? 'POST' : 'GET',
@@ -642,15 +587,14 @@ async function callShare(
     };
     handler.args = args;
     runChecks(handler, route.extras);
-    const returned = await handler[method](args);
-    return handler.response.body !== bodyMissing ? handler.response.body : returned;
+    await handler[method](args);
+    return handler.response.body;
 }
 
 async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
     try {
         await run();
     } catch (error) {
-        if (error instanceof Error && error.message.startsWith('teach export missing:')) throw error;
         return error;
     }
     throw new Error('expected the call to reject');
@@ -760,11 +704,9 @@ beforeEach(() => {
 });
 
 describe('school sharing of problem sets', { concurrency: false }, () => {
-    it('registers get and post /teach/:type/:id/share as teach_share', async () => {
-        const found = await ensureRoutes();
-        const route = found.find((item) => item.name === 'teach_share');
-        expect(route?.path).to.equal('/teach/:type/:id/share');
-        expect(found.filter((item) => item.path === '/teach/:type/:id/share').length).to.equal(1);
+    it('registers get and post /teach/:type/:id/share as teach_share', () => {
+        expect(routeNamed('teach_share').path).to.equal('/teach/:type/:id/share');
+        expect(routes.filter((item) => item.path === '/teach/:type/:id/share').length).to.equal(1);
     });
 
     it('lets a maintainer read canShare false and rejects the maintainer post', async () => {

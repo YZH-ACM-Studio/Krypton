@@ -2,13 +2,13 @@ import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'chai';
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, type SetCodePolicy, type TeachType } from '@hydrooj/common';
 import { PERM } from '@hydrooj/common/permission';
 import { ContestNotFoundError, PermissionError, TrainingNotFoundError } from '../src/error';
+import { teachRoutes } from './helpers/teach-routes';
 
-// The handler is loaded at runtime. A static import fails this lane's tsc gate
-// while packages/hydrooj/src/handler/teach-paper.ts is still absent.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -64,12 +64,6 @@ interface PageHandler {
     checkPriv: (...priv: number[]) => void;
 }
 
-interface RouteCall {
-    name: string;
-    path: string;
-    HandlerClass: new (...ctorArgs: unknown[]) => PageHandler;
-}
-
 interface PaperItem {
     label: string;
     pid: number;
@@ -107,13 +101,7 @@ const Module = requireFromTest('module') as ModuleLoader;
 const contestDocs = new Map<string, Record<string, unknown>>();
 const problems = new Map<number, Record<string, unknown>>();
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
-let routes: RouteCall[] | undefined;
-let loadError: unknown;
 const originalLoad = Module._load;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function idText(value: unknown): string {
     if (value instanceof ObjectId) return value.toHexString();
@@ -268,54 +256,7 @@ function objective(main: Record<string, unknown>): Record<string, unknown> {
     return { type: 'objective', main };
 }
 
-function loadHandlerModule(): Record<string, unknown> {
-    try {
-        const loaded: unknown = requireFromTest('../src/handler/teach-paper.ts');
-        if (!isRecord(loaded)) throw new TypeError('teach export missing: handler');
-        return loaded;
-    } catch (error) {
-        if (error instanceof TypeError && error.message.startsWith('teach export missing:')) throw error;
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new TypeError(`teach export missing: ${detail}`);
-    }
-}
-
-async function captureRoutes(loaded: Record<string, unknown>): Promise<RouteCall[]> {
-    const apply = loaded.apply ?? (isRecord(loaded.default) ? loaded.default.apply : undefined);
-    if (typeof apply !== 'function') throw new TypeError('teach export missing: apply');
-    const found: RouteCall[] = [];
-    const ctx = {
-        Route(name: unknown, routePath: unknown, HandlerClass: unknown) {
-            if (typeof name !== 'string' || typeof routePath !== 'string' || typeof HandlerClass !== 'function') {
-                throw new TypeError(`teach export missing: route ${String(name)}`);
-            }
-            found.push({ name, path: routePath, HandlerClass: HandlerClass as new (...ctorArgs: unknown[]) => PageHandler });
-        },
-        inject(_deps: unknown, callback: (context: object) => unknown) {
-            return callback(ctx);
-        },
-    };
-    await (apply as (context: typeof ctx) => unknown)(ctx);
-    return found;
-}
-
-async function ensureRoutes(): Promise<RouteCall[]> {
-    if (routes) return routes;
-    if (loadError) throw loadError;
-    try {
-        routes = await captureRoutes(loadHandlerModule());
-        return routes;
-    } catch (error) {
-        loadError = error;
-        throw error;
-    }
-}
-
-async function paperRoute(): Promise<RouteCall> {
-    const found = (await ensureRoutes()).find((item) => item.name === 'teach_paper');
-    if (!found) throw new TypeError('teach export missing: teach_paper');
-    return found;
-}
+const { routeNamed } = teachRoutes<PageHandler>(requireFromTest('../src/handler/teach-paper.ts'));
 
 function isStringArray(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((item) => typeof item === 'string');
@@ -410,7 +351,6 @@ async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
     try {
         await run();
     } catch (error) {
-        if (error instanceof Error && error.message.startsWith('teach export missing:')) throw error;
         return error;
     }
     throw new Error('expected the call to reject');
@@ -440,7 +380,7 @@ async function openPaper(
         body: {},
         json,
     };
-    const handler = new (await paperRoute()).HandlerClass({
+    const handler = new (routeNamed('teach_paper')).HandlerClass({
         session: {},
         holdFiles: [],
         HydroContext: {
@@ -460,9 +400,8 @@ async function openPaper(
         if (!actor.hasPerm(...perms)) throw new PermissionError(...perms);
     };
     handler.checkPriv = () => undefined;
-    const returned = await handler.get(args);
-    const body = handler.response.body !== undefined ? handler.response.body : returned;
-    return readPaper(body, handler.response.template ?? null);
+    await handler.get(args);
+    return readPaper(handler.response.body, handler.response.template ?? null);
 }
 
 function homeworkOwner(): TeachActor {
@@ -527,8 +466,7 @@ describe('teach paper export', { concurrency: false }, () => {
     });
 
     it('registers the paper route and groups a homework by kind', async () => {
-        const found = await ensureRoutes();
-        expect(found.find((item) => item.name === 'teach_paper')?.path).to.equal('/teach/:type/:id/paper');
+        expect(routeNamed('teach_paper').path).to.equal('/teach/:type/:id/paper');
         const tid = putContest({
             rule: 'homework',
             title: '第一章作业',

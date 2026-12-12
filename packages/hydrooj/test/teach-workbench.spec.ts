@@ -5,11 +5,12 @@ import { createDraftConfig, STATUS } from '@hydrooj/common';
 import { param } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { ContestNotFoundError, getLocalizedErrorMetadata, TrainingNotFoundError, type HydroError } from '../src/error';
 import { registerStudentDirectory, type StudentDirectory, type StudentDirectoryStudent } from '../src/service/student-directory';
+import { teachRoutes } from './helpers/teach-routes';
 
-// Workbench modules are required at runtime so this file typechecks before they exist.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -60,12 +61,6 @@ interface PageHandler {
         headers: Record<string, string>;
     };
     args: Record<string, unknown>;
-}
-
-interface RouteCall {
-    name: string;
-    path: string;
-    HandlerClass: new () => PageHandler;
 }
 
 interface ModelCall {
@@ -137,8 +132,6 @@ const teamDocs: Record<string, unknown>[] = [];
 const recordCounts = new Map<string, number>();
 const teamMemberA = 880011;
 const teamMemberB = 880012;
-let routes: RouteCall[] | undefined;
-let loadError: unknown;
 
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 const originalLoad = Module._load;
@@ -153,10 +146,6 @@ class CapturingLogger {
     warn() {}
 
     debug() {}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function idText(value: unknown): string {
@@ -575,56 +564,12 @@ function putProblem(docId: number, fields: Record<string, unknown> = {}): void {
     });
 }
 
-function loadHandlerModule(): Record<string, unknown> {
-    try {
-        const loaded: unknown = requireFromTest('../src/handler/teach-workbench.ts');
-        if (!isRecord(loaded)) throw new TypeError('teach export missing: handler');
-        return loaded;
-    } catch (error) {
-        if (error instanceof TypeError && error.message.startsWith('teach export missing:')) throw error;
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new TypeError(`teach export missing: ${detail}`);
-    }
-}
-
-async function captureRoutes(loaded: Record<string, unknown>): Promise<RouteCall[]> {
-    const apply = loaded.apply ?? (isRecord(loaded.default) ? loaded.default.apply : undefined);
-    if (typeof apply !== 'function') throw new TypeError('teach export missing: apply');
-    const found: RouteCall[] = [];
-    await (apply as (ctx: { Route: (...args: unknown[]) => void }) => unknown)({
-        Route(name: unknown, path: unknown, HandlerClass: unknown) {
-            if (typeof name !== 'string' || typeof path !== 'string' || typeof HandlerClass !== 'function') {
-                throw new TypeError(`teach export missing: route ${String(name)}`);
-            }
-            found.push({ name, path, HandlerClass: HandlerClass as new () => PageHandler });
-        },
-    });
-    return found;
-}
-
-async function ensureRoutes(): Promise<RouteCall[]> {
-    if (routes) return routes;
-    if (loadError) throw loadError;
-    try {
-        routes = await captureRoutes(loadHandlerModule());
-        return routes;
-    } catch (error) {
-        loadError = error;
-        throw error;
-    }
-}
-
-async function routeNamed(name: RouteName): Promise<RouteCall> {
-    const found = (await ensureRoutes()).find((item) => item.name === name);
-    if (!found) throw new TypeError(`teach export missing: ${name}`);
-    return found;
-}
+const { routeNamed } = teachRoutes<PageHandler>(requireFromTest('../src/handler/teach-workbench.ts'));
 
 async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
     try {
         await run();
     } catch (error) {
-        if (error instanceof Error && error.message.startsWith('teach export missing:')) throw error;
         return error;
     }
     throw new Error('expected the call to reject');
@@ -644,7 +589,7 @@ function errorText(error: unknown): string {
 }
 
 async function readResponse(name: RouteName, actor: TeachActor, type: string, id: string): Promise<PageResponse> {
-    const handler = new (await routeNamed(name)).HandlerClass();
+    const handler = new (routeNamed(name)).HandlerClass();
     const args = { domainId: forgedDomainId, type, id };
     handler.user = actor;
     handler.domain = { _id: domainId };
@@ -774,10 +719,9 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         expect(statsOf(response).problemStats).to.deep.equal([{ docId: 5, accepted: 1, attempted: 1 }, { docId: 6, accepted: 0, attempted: 0 }]);
     });
 
-    it('registers the workbench and compose get routes', async () => {
-        const found = await ensureRoutes();
-        expect(found.find((item) => item.name === 'teach_workbench')?.path).to.equal('/teach/:type/:id');
-        expect(found.find((item) => item.name === 'teach_compose')?.path).to.equal('/teach/:type/:id/compose');
+    it('registers the workbench and compose get routes', () => {
+        expect(routeNamed('teach_workbench').path).to.equal('/teach/:type/:id');
+        expect(routeNamed('teach_compose').path).to.equal('/teach/:type/:id/compose');
     });
 
     it('rejects a teacher who cannot manage the container on both pages', async () => {

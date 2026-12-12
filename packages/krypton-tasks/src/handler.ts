@@ -957,6 +957,26 @@ export class AdminTasksEditHandler extends Handler {
     }
 }
 
+async function runTaskBatch<T extends number | ObjectId>(
+    handler: Handler,
+    event: string,
+    context: Record<string, unknown>,
+    targets: T[],
+    run: (target: T) => Promise<unknown>,
+) {
+    for (const [count, target] of targets.entries()) {
+        try {
+            await run(target);
+        } catch (error) {
+            const failure = { ...context, count, total: targets.length, failedTarget: target };
+            console.error(`[krypton-tasks] ${event} failed`, failure, error);
+            await OplogModel.log(handler, `${event}_failed`, failure);
+            throw error;
+        }
+    }
+    await OplogModel.log(handler, event, { ...context, count: targets.length });
+}
+
 export class AdminTasksAssignHandler extends Handler {
     async prepare() {
         assertCanCreateTasks(this.user);
@@ -996,39 +1016,26 @@ export class AdminTasksAssignHandler extends Handler {
         }
         let uids: number[] = [];
         if (scope === 'uid' && uid) uids = [uid];
-        else if (scope === 'user_group' && targetId) {
-            const gid = requireGroupId('targetId', targetId);
-            await assertGroupsAttachable(domainId, this.user, {
-                field: 'targetId',
-                previous: [],
-                next: [gid],
-                unrestricted: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
-            });
-            const { docs } = await userBindModel.listStudents(domainId, {
-                groupId: gid,
-                boundOnly: true,
-                limit: 5000,
-            });
-            uids = docs.map((s) => s.boundUserId!).filter(Boolean);
-        } else if (scope === 'school' && targetId) {
-            const sid = new ObjectId(targetId);
-            const { docs } = await userBindModel.listStudents(domainId, {
-                schoolId: sid,
-                boundOnly: true,
-                limit: 5000,
-            });
-            uids = docs.map((s) => s.boundUserId!).filter(Boolean);
-        }
-        let assigned = 0;
-        for (const u of uids) {
-            try {
-                await taskModel.assignTask(domainId, tid, u, this.user._id, note || '');
-                assigned++;
-            } catch {
-                /* per-user errors swallowed; counted as skip */
+        else if ((scope === 'user_group' || scope === 'school') && targetId) {
+            const groupId = scope === 'user_group' ? requireGroupId('targetId', targetId) : null;
+            if (groupId) {
+                await assertGroupsAttachable(domainId, this.user, {
+                    field: 'targetId',
+                    previous: [],
+                    next: [groupId],
+                    unrestricted: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+                });
             }
+            const { docs } = await userBindModel.listStudents(domainId, {
+                ...(groupId ? { groupId } : { schoolId: new ObjectId(targetId) }),
+                boundOnly: true,
+                limit: 5000,
+            });
+            uids = docs.map((s) => s.boundUserId!).filter(Boolean);
         }
-        await OplogModel.log(this, 'tasks.assign_batch', { taskId: tid, scope, count: assigned });
+        await runTaskBatch(this, 'tasks.assign_batch', { taskId: tid, scope }, uids, (userId) =>
+            taskModel.assignTask(domainId, tid, userId, this.user._id, note || ''),
+        );
         this.response.redirect = this.url('admin_tasks_assign', { tid });
     }
 
@@ -1165,28 +1172,17 @@ export class AdminTasksStatsHandler extends Handler {
         this.response.redirect = this.url('admin_userbind_group_detail', { groupId: result.group._id });
     }
 
-    // Force-recheck EVERY non-cancelled assignment of this task. Unlike the
-    // on-view recompute (which only touches never-checked assignments), this
-    // re-evaluates already-checked-but-stale ones too — needed after a checker
-    // logic change. Completed assignments short-circuit inside
-    // checkTaskCompletion (terminal); pending ones recompute and may
-    // auto-complete (+ award stay events). Errors are swallowed per-row.
+    // Explicit rechecks include previously checked assignments. Completed results stay frozen.
     @param('tid', Types.ObjectId)
     async postRecheckAll({ domainId }: { domainId: string }, tid: ObjectId) {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) throw taskNotFound();
         const assignments = await taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } });
-        let rechecked = 0;
-        for (const a of assignments) {
-            try {
-                await taskModel.checkTaskCompletion(domainId, a._id, { force: true });
-                rechecked++;
-            } catch {
-                /* per-row */
-            }
-        }
-        await OplogModel.log(this, 'tasks.recheckAll', { tid: tid.toHexString(), count: rechecked });
+        const ids = assignments.map((assignment) => assignment._id);
+        await runTaskBatch(this, 'tasks.recheckAll', { tid: tid.toHexString() }, ids, (id) =>
+            taskModel.checkTaskCompletion(domainId, id, { force: true }),
+        );
         this.response.redirect = this.url('admin_tasks_stats', { tid });
     }
 }

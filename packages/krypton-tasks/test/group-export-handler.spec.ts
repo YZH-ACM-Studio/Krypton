@@ -24,6 +24,7 @@ const calls = {
 };
 
 const taskModel = {
+    assignTask: async (_domain: string, _tid: ObjectId, _uid: number) => new ObjectId(),
     async getUserAssignments() {
         reads++;
         return checks.length ? [previous, completed] : [previous, pending];
@@ -39,11 +40,14 @@ const taskModel = {
     async getTaskAssignments(_domainId: string, _tid: ObjectId, filter: unknown) {
         calls.assignmentFilter = filter;
         if (progressFailure) return [pending];
-        return [{ userId: 42 }, { userId: 7 }, { userId: 42 }];
+        return [{ ...previous, userId: 42 }, pending, { ...completed, _id: new ObjectId(), userId: 42 }];
     },
 };
 
 const userBindModel = {
+    async listStudents() {
+        return { docs: [42, 7, 55].map((boundUserId) => ({ boundUserId })) };
+    },
     async createGroupFromBoundUsers(...args: any[]) {
         calls.groupArgs = args;
         const result = {
@@ -132,10 +136,13 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let AdminTasksStatsHandler: any;
+let AdminTasksAssignHandler: new () => FakeHandler & {
+    postBatch(args: { domainId: string }, tid: ObjectId, scope: string, targetId: string): Promise<void>;
+};
 let MyTasksHandler: new () => FakeHandler & { get(args: { domainId: string }): Promise<void> };
 try {
     delete require.cache[handlerPath];
-    ({ AdminTasksStatsHandler } = require(handlerPath));
+    ({ AdminTasksStatsHandler, AdminTasksAssignHandler } = require(handlerPath));
     require(handlerPath).applyHandlers({
         Route(name: string, path: string, ctor: typeof MyTasksHandler) {
             if (name === 'tasks_my') MyTasksHandler = ctor;
@@ -198,6 +205,50 @@ describe('task progress reads', () => {
             { domainId: 'school', assignmentId: pending._id },
             { domainId: 'school', assignmentId: pending._id },
         ]);
+    });
+});
+
+describe('task batch writes', () => {
+    it('stops on a failed assignment and records how many succeeded', async (t) => {
+        const log = t.mock.method(console, 'error', () => undefined);
+        const error = new Error('assignment failed');
+        const assign = t.mock.method(taskModel, 'assignTask', async (_domain, _tid, uid) => {
+            if (uid === 7) throw error;
+            return new ObjectId();
+        });
+        const instance = new AdminTasksAssignHandler();
+        instance.user = { _id: 2 };
+        const job = instance.postBatch({ domainId: 'school' }, taskId, 'school', schoolId.toHexString());
+        expect(await captureFailure(job)).to.equal(error);
+        expect(assign.mock.calls.map((call) => call.arguments[2])).to.deep.equal([42, 7]);
+        expect(log.mock.calls[0].arguments[2]).to.equal(error);
+        expect(calls.oplog).to.deep.equal({
+            event: 'tasks.assign_batch_failed',
+            payload: { taskId, scope: 'school', count: 1, total: 3, failedTarget: 7 },
+        });
+        expect(instance.response.redirect).to.equal(undefined);
+    });
+
+    it('reports the failed recheck and retains the success audit on retry', async (t) => {
+        const log = t.mock.method(console, 'error', () => undefined);
+        const error = new Error('recheck failed');
+        const check = t.mock.method(taskModel, 'checkTaskCompletion', async (_domain, id) => {
+            if (id === pending._id) throw error;
+        });
+        const instance = handler(true);
+        const run = () => instance.postRecheckAll({ domainId: 'school' }, taskId);
+        expect(await captureFailure(run())).to.equal(error);
+        expect(check.mock.callCount()).to.equal(2);
+        expect(log.mock.calls[0].arguments[2]).to.equal(error);
+        expect(check.mock.calls[0].arguments).to.deep.equal(['school', previous._id, { force: true }]);
+        expect(calls.oplog).to.deep.equal({
+            event: 'tasks.recheckAll_failed',
+            payload: { tid: taskId.toHexString(), count: 1, total: 3, failedTarget: pending._id },
+        });
+        expect(instance.response.redirect).to.equal(undefined);
+        check.mock.restore();
+        await run();
+        expect(calls.oplog).to.deep.equal({ event: 'tasks.recheckAll', payload: { tid: taskId.toHexString(), count: 3 } });
     });
 });
 

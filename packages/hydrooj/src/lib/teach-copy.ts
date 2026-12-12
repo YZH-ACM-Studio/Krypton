@@ -84,7 +84,8 @@ export type TeachCopySettings =
         penaltyRules: Record<string, number>;
         showObjectiveVerdict: boolean;
     }
-    | { kind: 'practice' };
+    | { kind: 'practice' }
+    | { kind: 'configured' };
 
 export interface TeachCopySource {
     setPurpose: SetPurpose | null;
@@ -522,8 +523,10 @@ export async function buildTeachCopySource(domainId: string, actor: TeachActor, 
     const pids = stages ? stages.flatMap((stage) => stage.pids) : readPids(contestDoc.pids);
     const rule = practice ? 'problem_set' : contestDoc.rule;
     if (!practice && (typeof rule !== 'string' || !rule)) invalid('rule', localizedErrorText`题目集的赛制无效。`);
-    const begin = practice ? null : readDate(contestDoc.beginAt, 'beginAt');
-    const end = practice ? null : readDate(contestDoc.endAt, 'endAt');
+    const config = practice ? null : storedSetConfigOrNull(contestDoc);
+    const unscheduled = config?.publication === 'draft' && contestDoc.beginAt == null && contestDoc.endAt == null;
+    const begin = practice || unscheduled ? null : readDate(contestDoc.beginAt, 'beginAt');
+    const end = practice || unscheduled ? null : readDate(contestDoc.endAt, 'endAt');
     if (begin && end && end.getTime() <= begin.getTime()) invalid('endAt', localizedErrorText`结束时间必须晚于开始时间。`);
     const [ownerName, faces, usable] = await Promise.all([
         ownerNameOf(domainId, ownerUid),
@@ -531,13 +534,15 @@ export async function buildTeachCopySource(domainId: string, actor: TeachActor, 
         loadUsableDocIds(domainId, actor, pids),
     ]);
     const problems = pids.map((docId) => problemFace(domainId, type, idText, docId, faces.get(docId)));
-    const settings = practice
-        ? { kind: 'practice' as const }
-        : type === 'homework'
-            ? homeworkSettings(contestDoc, end as Date)
-            : contestSettings(rule as string, contestDoc, end as Date);
+    // Configured drafts are copied from the source document by /teach/draft.
+    // Preview only needs the schedule and draw size, not legacy form fields.
+    let settings: TeachCopySettings;
+    if (practice) settings = { kind: 'practice' };
+    else if (config) settings = { kind: 'configured' };
+    else if (type === 'homework') settings = homeworkSettings(contestDoc, end!);
+    else settings = contestSettings(rule, contestDoc, end!);
     return {
-        setPurpose: practice ? null : storedSetConfigOrNull(contestDoc)?.purpose ?? legacyRuleCreateKind(rule),
+        setPurpose: practice ? null : config?.purpose ?? legacyRuleCreateKind(rule),
         type,
         id: idText,
         title,
@@ -546,14 +551,14 @@ export async function buildTeachCopySource(domainId: string, actor: TeachActor, 
         ownerUid,
         ownerName,
         mine: ownerUid === actor._id,
-        rule: rule as string,
+        rule,
         beginAt: begin ? begin.toISOString() : null,
         endAt: end ? end.toISOString() : null,
-        durationMinutes: practice ? null : readDurationMinutes(contestDoc.duration),
+        durationMinutes: practice ? null : readDurationMinutes(config ? config.settings.personalLimit.hours : contestDoc.duration),
         pids,
         problems,
         scores: practice ? readScores(undefined, pids) : readScores(contestDoc.score, pids),
-        examPaperQuotas: readQuotas(type, contestDoc.examPaperQuotas),
+        examPaperQuotas: config ? config.settings.draw.quotas : readQuotas(type, contestDoc.examPaperQuotas),
         stages,
         settings,
         unusablePids: pids.filter((docId) => !usable.has(docId)),

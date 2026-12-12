@@ -104,7 +104,8 @@ export type TeachCopySettings =
       examAttemptLimit: number | null;
     }
   | { kind: 'homework'; rated: boolean; langs: string[]; extensionDays: number; penaltyRules: Record<string, number>; showObjectiveVerdict: boolean }
-  | { kind: 'practice' };
+  | { kind: 'practice' }
+  | { kind: 'configured' };
 
 export interface TeachWorkbenchPayload {
   container: TeachContainerSummary;
@@ -335,7 +336,7 @@ const AUDIENCE_MODES = ['all', 'groups', 'schools', 'redeem_only'] as const;
 const LIST_ROLES = ['owner', 'maintainer', 'admin'] as const;
 const PARTICIPATION_MODES = ['individual', 'team'] as const;
 const ENTRY_MODES = ['open', 'client_required'] as const;
-const COPY_KINDS = ['contest', 'homework', 'practice'] as const;
+const COPY_KINDS = ['contest', 'homework', 'practice', 'configured'] as const;
 const OBJECTIVE_KINDS = ['single', 'multi', 'true_false', 'blank'] as const;
 const OBJECT_ID = /^[a-fA-F0-9]{24}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -662,7 +663,7 @@ function readCopySettings(record: JsonRecord, key: string, parent: string): Teac
   const path = join(parent, key);
   const source = readRecord(record, key, parent);
   const kind = readUnion(source, 'kind', path, COPY_KINDS);
-  if (kind === 'practice') return { kind };
+  if (kind === 'practice' || kind === 'configured') return { kind };
   if (kind === 'homework') {
     return {
       kind,

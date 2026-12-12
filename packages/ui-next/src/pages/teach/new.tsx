@@ -1,6 +1,5 @@
 import { domainPath } from '@/lib/domain-path';
-import { TEACH_KIND_ORDER, examDefinitePaperMax, teachPath } from '@hydrooj/common';
-import type { ProblemKind, TeachType } from '@hydrooj/common';
+import { teachPath, type TeachType } from '@hydrooj/common';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { flushSync } from 'react-dom';
 import {
@@ -10,14 +9,12 @@ import { AudienceField, audienceErrors, type AudienceValue } from '@/components/
 import {
   TimeWindowField,
   timeWindowErrors,
-  timeWindowFromIso,
   timeWindowHours,
   type TimeWindowValue,
 } from '@/components/teach/time-window-field';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { confirmDialog } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
 import { FormField } from '@/components/ui/form';
@@ -30,12 +27,10 @@ import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
 import { PRIV } from '@/lib/perms';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
 import { getJson, postForm, postJson, teachApi } from './api';
 import { CopyDialog } from './copy-dialog';
 import {
   contestFormBody,
-  DEFAULT_PENALTY_RULES,
   homeworkFormBody,
   legacyEditPath,
   parseContestSnapshot,
@@ -52,8 +47,6 @@ import {
   type PracticeStage,
 } from './legacy-forms';
 import {
-  TEACH_KIND_LABEL,
-  formatTeachWindow,
   parseTeachNewPayload,
   type TeachCopySource,
   type TeachNewPayload,
@@ -71,11 +64,7 @@ const NOT_READY = '创建表单还没加载完。';
 const COURSE_LOCK = '跟随课程班级';
 const PRACTICE_COURSE_BLOCKED = '这一章已经引用了题集，不能再挂。';
 const ATTACH_FAILED = '挂到课程失败';
-const LOCK_PERSONAL_REASON = '原题目集开了封榜，不能同时设个人限时。';
-const SAME_TIME_TITLE = '时间和原题目集一模一样，确定吗？';
-const SAME_TIME_CONFIRM = '确定，用这个时间';
 const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
 const LEDO_RULE_HINT = '原题目集是 Ledo，请重新选择赛制。';
 const NO_CREATE_PERMISSION = '你没有新建题目集的权限。';
 
@@ -401,121 +390,9 @@ function sameTimeValue(left: TimeWindowValue, right: TimeWindowValue): boolean {
     && left.personalMinutes === right.personalMinutes;
 }
 
-function sourceWindow(source: TeachCopySource): { beginAt: string; endAt: string } | null {
-  if (!source.beginAt || !source.endAt) return null;
-  let endAt = source.endAt;
-  if (source.type === 'homework' && source.settings.kind === 'homework' && source.settings.extensionDays > 0) {
-    const end = new Date(source.endAt);
-    if (Number.isNaN(end.getTime())) return null;
-    endAt = new Date(end.getTime() - source.settings.extensionDays * DAY_MS).toISOString();
-  }
-  return { beginAt: source.beginAt, endAt };
-}
-
-function sameClock(value: TimeWindowValue, source: TeachCopySource): boolean {
-  const windowSource = sourceWindow(source);
-  if (!windowSource) return false;
-  const window = timeWindowFromIso(windowSource.beginAt, windowSource.endAt, null);
-  return value.beginDate === window.beginDate
-    && value.beginTime === window.beginTime
-    && value.endDate === window.endDate
-    && value.endTime === window.endTime;
-}
-
-function copyTimeHint(copy: TeachCopySource | null, now: Date): string | null {
-  if (!copy || copy.type === 'practice') return null;
-  const windowSource = sourceWindow(copy);
-  if (!windowSource) return null;
-  const text = formatTeachWindow({
-    type: copy.type,
-    beginAt: windowSource.beginAt,
-    endAt: windowSource.endAt,
-    durationMinutes: copy.durationMinutes,
-  }, now);
-  return `原题目集：${text}。必须重新填。`;
-}
-
 function personalMinutesOf(raw: string): number | null {
   if (raw.trim() === '') return null;
   return Number(raw);
-}
-
-function usableIds(ids: readonly number[], unusable: readonly number[]): number[] {
-  const blocked = new Set(unusable);
-  return ids.filter((id) => !blocked.has(id));
-}
-
-function scoresFor(copy: TeachCopySource, pids: readonly number[]): Record<number, number> | null {
-  const allowed = new Set(pids);
-  const scores: Record<number, number> = {};
-  for (const [key, value] of Object.entries(copy.scores)) {
-    if (!/^[1-9]\d*$/.test(key) || typeof value !== 'number' || !Number.isFinite(value)) continue;
-    const id = Number(key);
-    if (!allowed.has(id)) continue;
-    scores[id] = value;
-  }
-  return Object.keys(scores).length === 0 ? null : scores;
-}
-
-function penaltyFromCopy(rules: Record<string, number>): Array<{ hours: number; coefficient: number }> {
-  const rows: Array<{ hours: number; coefficient: number }> = [];
-  for (const [key, coefficient] of Object.entries(rules)) {
-    if (!/^[0-9]+(?:\.[0-9]+)?$/.test(key) || typeof coefficient !== 'number' || !Number.isFinite(coefficient)) {
-      throw new TypeError('teach_legacy_invalid:penaltyRules');
-    }
-    rows.push({ hours: Number(key), coefficient });
-  }
-  rows.sort((left, right) => left.hours - right.hours);
-  if (rows.length > 0) return rows;
-  // An empty copy table is the legacy create default, not "no rules". homeworkFormBody rejects [].
-  return DEFAULT_PENALTY_RULES.map((row) => ({ hours: row.hours, coefficient: row.coefficient }));
-}
-
-function copiedLockMinutes(copy: TeachCopySource | null): number | null {
-  if (!copy || copy.settings.kind !== 'contest') return null;
-  const minutes = copy.settings.lockMinutes;
-  // 0 does not create lockAt; the server only rejects a positive lock together with a personal limit.
-  if (minutes === null || minutes <= 0) return null;
-  return minutes;
-}
-
-function usableProblems(copy: TeachCopySource, pids: readonly number[]): TeachCopySource['problems'] {
-  const allowed = new Set(pids);
-  return copy.problems.filter((problem) => allowed.has(problem.docId));
-}
-
-function clampExamQuotas(
-  quotas: Partial<Record<ProblemKind, number>> | null,
-  problems: TeachCopySource['problems'],
-): Partial<Record<ProblemKind, number>> | null {
-  if (!quotas) return null;
-  const counts = new Map<ProblemKind, number>();
-  for (const problem of problems) counts.set(problem.kind, (counts.get(problem.kind) ?? 0) + 1);
-  const next: Partial<Record<ProblemKind, number>> = {};
-  for (const [kind, quota] of Object.entries(quotas) as Array<[ProblemKind, number]>) {
-    if (typeof quota !== 'number' || !Number.isInteger(quota) || quota < 1) continue;
-    const remaining = counts.get(kind) ?? 0;
-    if (remaining < 1) continue;
-    next[kind] = Math.min(quota, remaining);
-  }
-  return Object.keys(next).length === 0 ? null : next;
-}
-
-function definiteFullScore(
-  pids: readonly number[],
-  scores: Record<number, number> | null,
-  quotas: Partial<Record<ProblemKind, number>> | null,
-  problems: TeachCopySource['problems'],
-): number | null | undefined {
-  const kinds = new Map<number, ProblemKind>();
-  for (const problem of problems) kinds.set(problem.docId, problem.kind);
-  if (quotas && pids.some((pid) => !kinds.has(pid))) return undefined;
-  return examDefinitePaperMax({ score: scores ?? {}, examPaperQuotas: quotas }, pids, kinds);
-}
-
-function fitExamPassScore(passScore: number | null, full: number | null | undefined): number | null {
-  if (passScore === null || typeof full !== 'number') return passScore;
-  return passScore > full ? null : passScore;
 }
 
 function contestAudience(value: AudienceValue): Pick<ContestFormState, 'participantScopeMode' | 'participantGroupIds' | 'participantSchoolIds'> {
@@ -542,21 +419,11 @@ function applyContest(args: {
   statement: string;
   time: TimeWindowValue;
   audience: AudienceValue;
-  copy: TeachCopySource | null;
 }): ContestFormState {
-  const base = args.snapshot.state;
-  const rule = submittedRule(args.type, args.oiRule);
-  const minutes = copiedLockMinutes(args.copy) === null ? personalMinutesOf(args.time.personalMinutes) : null;
-  let next: ContestFormState = {
-    ...base,
-    pids: [...base.pids],
-    assign: [...base.assign],
-    maintainer: [...base.maintainer],
-    langs: [...base.langs],
-    vigil: { ...base.vigil },
-    scores: base.scores ? { ...base.scores } : null,
-    examPaperQuotas: base.examPaperQuotas ? { ...base.examPaperQuotas } : null,
-    rule,
+  const minutes = personalMinutesOf(args.time.personalMinutes);
+  return {
+    ...args.snapshot.state,
+    rule: submittedRule(args.type, args.oiRule),
     title: args.title,
     content: args.statement,
     beginDate: args.time.beginDate,
@@ -565,38 +432,6 @@ function applyContest(args: {
     personalHours: minutes === null ? null : minutes / 60,
     ...contestAudience(args.audience),
   };
-  const copy = args.copy;
-  if (!copy) return next;
-  if (copy.settings.kind !== 'contest') throw new TypeError('teach_new_copy_kind_mismatch');
-  const settings = copy.settings;
-  const pids = usableIds(copy.pids, copy.unusablePids);
-  const kept = usableProblems(copy, pids);
-  const scores = scoresFor(copy, pids);
-  const quotas = rule === 'exam' ? clampExamQuotas(copy.examPaperQuotas, kept) : null;
-  next = {
-    ...next,
-    rated: settings.rated,
-    autoHide: settings.autoHide,
-    hidden: settings.hidden,
-    lockMinutes: settings.lockMinutes,
-    allowViewCode: settings.allowViewCode,
-    allowPrint: settings.allowPrint,
-    keepScoreboardHidden: settings.keepScoreboardHidden,
-    allowVirtual: settings.allowVirtual,
-    allowPostContestPractice: settings.allowPostContestPractice,
-    allowPostContestView: settings.allowPostContestView,
-    allowPostContestSubmit: settings.allowPostContestSubmit,
-    langs: [...settings.langs],
-    examShowVerdict: rule === 'exam' ? settings.examShowVerdict : null,
-    examPassScore: rule === 'exam' ? fitExamPassScore(settings.examPassScore, definiteFullScore(pids, scores, quotas, kept)) : null,
-    examAttemptLimit: rule === 'exam' && fitExamPassScore(settings.examPassScore, definiteFullScore(pids, scores, quotas, kept)) !== null
-      ? settings.examAttemptLimit
-      : null,
-    pids,
-    scores,
-    examPaperQuotas: quotas,
-  };
-  return next;
 }
 
 function applyHomework(args: {
@@ -605,7 +440,6 @@ function applyHomework(args: {
   statement: string;
   time: TimeWindowValue;
   audience: AudienceValue;
-  copy: TeachCopySource | null;
   fromCourse: TeachNewPayload['fromCourse'];
   courseLocked: boolean;
 }): HomeworkFormState {
@@ -613,12 +447,6 @@ function applyHomework(args: {
   const minutes = personalMinutesOf(args.time.personalMinutes);
   let next: HomeworkFormState = {
     ...base,
-    pids: [...base.pids],
-    maintainer: [...base.maintainer],
-    assign: [...base.assign],
-    langs: [...base.langs],
-    penaltyRules: base.penaltyRules.map((row) => ({ ...row })),
-    participantGroupIds: [...base.participantGroupIds],
     title: args.title,
     content: args.statement,
     beginDate: args.time.beginDate,
@@ -633,22 +461,6 @@ function applyHomework(args: {
       ...next,
       participantScopeMode: args.audience.mode === 'groups' ? 'groups' : 'none',
       participantGroupIds: args.audience.mode === 'groups' ? [...args.audience.groupIds] : [],
-    };
-  }
-  const copy = args.copy;
-  if (copy) {
-    if (copy.settings.kind !== 'homework') throw new TypeError('teach_new_copy_kind_mismatch');
-    const settings = copy.settings;
-    const pids = usableIds(copy.pids, copy.unusablePids);
-    next = {
-      ...next,
-      rated: settings.rated,
-      langs: [...settings.langs],
-      extensionDays: settings.extensionDays,
-      penaltyRules: penaltyFromCopy(settings.penaltyRules),
-      homeworkShowObjectiveVerdict: settings.showObjectiveVerdict,
-      pids,
-      scores: scoresFor(copy, pids),
     };
   }
   if (minutes !== null) next = { ...next, extensionDays: 0 };
@@ -688,30 +500,6 @@ function applyPractice(args: {
     audiencePublic: !groups,
     audienceGroupIds: groups ? [...args.audience.groupIds] : [],
   };
-}
-
-function copyAdjustmentNote(copy: TeachCopySource): string {
-  if (copy.type !== 'exam' || copy.settings.kind !== 'contest') return '';
-  const pids = usableIds(copy.pids, copy.unusablePids);
-  const kept = usableProblems(copy, pids);
-  const scores = scoresFor(copy, pids);
-  const quotas = clampExamQuotas(copy.examPaperQuotas, kept);
-  const parts: string[] = [];
-  for (const kind of TEACH_KIND_ORDER) {
-    const before = copy.examPaperQuotas?.[kind];
-    if (typeof before !== 'number') continue;
-    const after = quotas?.[kind];
-    if (after === before) continue;
-    parts.push(typeof after === 'number'
-      ? `${TEACH_KIND_LABEL[kind]}每人抽题数从 ${before} 改为 ${after}`
-      : `${TEACH_KIND_LABEL[kind]}每人抽题数 ${before} 已去掉`);
-  }
-  const full = definiteFullScore(pids, scores, quotas, kept);
-  const pass = copy.settings.examPassScore;
-  if (pass !== null && typeof full === 'number' && pass > full) {
-    parts.push(`及格线 ${pass} 分高于剩下的满分 ${full} 分，不会带上`);
-  }
-  return parts.length === 0 ? '' : `去掉不能使用的题以后，${parts.join('；')}。`;
 }
 
 function unusableLabels(copy: TeachCopySource): string[] {
@@ -847,8 +635,6 @@ export function TeachNewPage() {
   const pageData = bootstrap.page.data;
   const payload = useMemo(() => parseTeachNewPayload(pageData), [pageData]);
   const practiceAttach = useMemo(() => readPracticeCourseAttach(pageData, payload), [pageData, payload]);
-  const nowMs = useExamNow(bootstrap.generatedAt);
-  const now = useMemo(() => new Date(nowMs), [nowMs]);
   const courseLocked = isCourseQuiz(payload);
   const practicePinned = isCoursePractice(payload) && typeCreatable(payload, 'practice');
   const homeworkLink = courseLocked ? payload.fromCourse : null;
@@ -874,10 +660,9 @@ export function TeachNewPage() {
   const submittingRef = useRef(false);
 
   const type = effectiveType(card);
-  const draftOnly = (card === 'homework' || card === 'exam' || card === 'contest') && copy === null && !courseLocked;
+  const draftOnly = copy ? copy.type !== 'practice' : !courseLocked && (card === 'homework' || card === 'exam' || card === 'contest');
   const loadedOiRule = snapshotOiRule(oiRule);
   const showBack = step === 2 && copy === null && !courseLocked && !practicePinned;
-  const personalLocked = type !== 'homework' && type !== 'practice' && copiedLockMinutes(copy) !== null;
   const schoolsAllowed = allowsSchools(type);
   const { guardDialog } = useUnsavedChangesGuard(dirty);
 
@@ -925,19 +710,13 @@ export function TeachNewPage() {
   function validate(): FieldErrors {
     const errors: FieldErrors = {};
     if (type === 'oi' && !isOiRule(oiRule) && (copy === null || copy.type === 'practice')) errors.rule = '请选择赛制。';
-    if (draftOnly || (copy && copy.type !== 'practice')) {
-      const trimmed = title.trim();
-      if (trimmed === '') errors.title = TITLE_ERROR;
-      else if ([...trimmed].length > TITLE_LIMIT) errors.title = TITLE_LIMIT_ERROR;
-      return errors;
-    }
-    if (load.status !== 'ready' || type === null) return errors;
+    if (!draftOnly && (load.status !== 'ready' || type === null)) return errors;
     const trimmed = title.trim();
     if (trimmed === '') errors.title = TITLE_ERROR;
     else if ([...trimmed].length > TITLE_LIMIT) errors.title = TITLE_LIMIT_ERROR;
+    if (draftOnly || type === null) return errors;
     if (type !== 'practice') {
       const timeErrors = timeWindowErrors(time);
-      if (personalLocked) delete timeErrors.personal;
       if (Object.keys(timeErrors).length > 0) errors.time = timeErrors;
     }
     if (!courseLocked || type !== 'homework') {
@@ -975,47 +754,27 @@ export function TeachNewPage() {
       focusField(earliest, errors.time);
       return;
     }
-    if (load.status === 'error' && (!copy || copy.type === 'practice')) {
+    if (!draftOnly && load.status === 'error') {
       setSubmitError(load.error.trim() !== '' ? load.error : LOAD_FAILED);
       return;
     }
     if (draftOnly) {
-      if (card !== 'homework' && card !== 'exam' && card !== 'contest') return;
-      const trimmed = title.trim();
+      const kind = copy ? copy.setPurpose : card;
+      if (kind !== 'homework' && kind !== 'exam' && kind !== 'contest') throw new TypeError('题目集缺少用途。');
       submittingRef.current = true;
       setSubmitting(true);
       setSubmitError(null);
       try {
-        const created = await postJson('/teach/draft', { kind: card, title: trimmed }, CREATE_FAILED);
-        const id = created.id;
-        if (typeof id !== 'string' || id === '') throw new Error(MISSING_TID);
-        flushSync(() => setDirty(false));
-        const target = card === 'contest' ? teachPath('exam', id, 'overview') : teachPath(card, id, 'problems');
-        window.location.assign(domainPath(target));
-      } catch (error) {
-        console.error('teach draft failed', { card, error });
-        setSubmitError(messageOf(error, CREATE_FAILED));
-        setSubmitting(false);
-        submittingRef.current = false;
-      }
-      return;
-    }
-    if (copy && copy.type !== 'practice') {
-      const trimmed = title.trim();
-      const kind = copy.setPurpose;
-      if (kind === null) throw new TypeError('复制来源缺少用途。');
-      submittingRef.current = true;
-      setSubmitting(true);
-      setSubmitError(null);
-      try {
-        const created = await postJson('/teach/draft', { kind, title: trimmed, sourceId: copy.id, statement: statement.trim() }, CREATE_FAILED);
+        const created = await postJson('/teach/draft', {
+          kind, title: title.trim(), ...(copy ? { sourceId: copy.id, statement: statement.trim() } : {}),
+        }, CREATE_FAILED);
         const id = created.id;
         if (typeof id !== 'string' || id === '') throw new Error(MISSING_TID);
         flushSync(() => setDirty(false));
         const target = kind === 'contest' ? teachPath('exam', id, 'overview') : teachPath(kind, id, 'problems');
         window.location.assign(domainPath(target));
       } catch (error) {
-        console.error('teach draft copy failed', { type: copy.type, error });
+        console.error('teach draft failed', { kind, sourceId: copy?.id, error });
         setSubmitError(messageOf(error, CREATE_FAILED));
         setSubmitting(false);
         submittingRef.current = false;
@@ -1031,24 +790,6 @@ export function TeachNewPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const copiedWindow = copy && type !== 'practice' ? sourceWindow(copy) : null;
-      if (copy && copiedWindow && sameClock(time, copy)) {
-        const when = formatTeachWindow({
-          type: copy.type,
-          beginAt: copiedWindow.beginAt,
-          endAt: copiedWindow.endAt,
-          durationMinutes: copy.durationMinutes,
-        }, now);
-        const confirmed = await confirmDialog(
-          `原题目集是 ${when}。如果是给另一批学生在同一时间考，可以继续。`,
-          { title: SAME_TIME_TITLE, confirmLabel: SAME_TIME_CONFIRM },
-        );
-        if (!confirmed) {
-          submittingRef.current = false;
-          setSubmitting(false);
-          return;
-        }
-      }
       const trimmed = title.trim();
       const body = formBody({
         type,
@@ -1162,7 +903,7 @@ export function TeachNewPage() {
           ) : null}
           {copy && copy.unusablePids.length > 0 ? (
             <Alert tone="warning">
-              {`这个题目集里有 ${copy.unusablePids.length} 道题你不能使用：${unusableLabels(copy).join('、')}。创建时会去掉它们。${copyAdjustmentNote(copy)}`}
+              {`这个题目集里有 ${copy.unusablePids.length} 道题你不能使用：${unusableLabels(copy).join('、')}。创建时会去掉它们。`}
             </Alert>
           ) : null}
           {courseLocked && type === 'homework' && courseContext ? (
@@ -1220,7 +961,7 @@ export function TeachNewPage() {
                       }}
                     />
                   </FormField>
-                  {!draftOnly && copy ? (
+                  {copy ? (
                     <FormField label="说明" htmlFor="teach-new-statement" optional hint="原题目集的说明会带过来，可以不改。">
                       <Textarea
                         id="teach-new-statement"
@@ -1252,14 +993,12 @@ export function TeachNewPage() {
                       </RadioGroup>
                     </FormField>
                   ) : null}
-                  {!draftOnly && type !== null && type !== 'practice' && (!copy || copy.type === 'practice') ? (
+                  {!draftOnly && type !== null && type !== 'practice' ? (
                     <TimeWindowField
                       idPrefix="teach-new-time"
                       mode={timeMode(type)}
                       value={time}
                       endLabel={type === 'homework' ? '截止' : undefined}
-                      sourceHint={copyTimeHint(copy, now)}
-                      personalDisabledReason={personalLocked ? LOCK_PERSONAL_REASON : null}
                       errors={fieldErrors.time}
                       onChange={(next) => {
                         timeTouched.current = true;
@@ -1268,7 +1007,7 @@ export function TeachNewPage() {
                       }}
                     />
                   ) : null}
-                  {draftOnly || type === null || (copy && copy.type !== 'practice') ? null : (
+                  {draftOnly || type === null ? null : (
                     <AudienceField
                       name="teach-new-audience"
                       value={audience}
@@ -1317,7 +1056,6 @@ function formBody(args: {
       statement: args.statement,
       time: args.time,
       audience: args.audience,
-      copy: args.copy,
       fromCourse: args.fromCourse,
       courseLocked: args.courseLocked,
     }));
@@ -1341,6 +1079,5 @@ function formBody(args: {
     statement: args.statement,
     time: args.time,
     audience: args.audience,
-    copy: args.copy,
   }));
 }

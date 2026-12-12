@@ -193,7 +193,11 @@ describe('teach new homework draft', () => {
   });
 });
 
-it('copies a configured competition with its purpose, not the exam route type', async () => {
+it.each([
+  { type: 'exam', kind: 'contest', label: '比赛' },
+  { type: 'exam', kind: 'exam', label: '考试' },
+  { type: 'homework', kind: 'homework', label: '作业' },
+])('copies a configured $kind directly as a draft with its original purpose', async ({ type, kind, label }) => {
   const restore = installLocationAssign();
   try {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ id: DRAFT_ID }), {
@@ -202,33 +206,31 @@ it('copies a configured competition with its purpose, not the exam route type', 
     fetchMock.mockRejectedValueOnce(new Error('复制失败，请重试'));
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
-    await renderNew(PRIV.PRIV_EDIT_SYSTEM, {
+    await renderNew(kind === 'contest' ? PRIV.PRIV_EDIT_SYSTEM : 0, {
       ...newPayload(),
       copy: {
-        type: 'exam', setPurpose: 'contest', rule: 'contest', id: DRAFT_ID,
-        title: '校赛', content: '', description: '', ownerUid: 7, ownerName: '老师', mine: true,
+        type, setPurpose: kind, rule: kind, id: DRAFT_ID,
+        title: '第一周', content: '', description: '', ownerUid: 7, ownerName: '老师', mine: true,
         beginAt: null, endAt: null, durationMinutes: null, pids: [], problems: [], scores: {},
         examPaperQuotas: null, stages: null, unusablePids: [],
-        settings: { kind: 'contest', rated: false, autoHide: false, hidden: false, lockMinutes: null,
-          allowViewCode: false, allowPrint: false, keepScoreboardHidden: false, allowVirtual: null,
-          allowPostContestPractice: null, allowPostContestView: null, allowPostContestSubmit: null,
-          langs: [], examShowVerdict: null, examPassScore: null, examAttemptLimit: null },
+        settings: { kind: 'configured' },
       },
     });
-    expect(screen.getByRole('heading', { name: '新建比赛' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: `新建${label}` })).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
     const title = screen.getByRole('textbox', { name: /^标题/ });
     await user.clear(title);
-    await user.type(title, '第二场校赛');
+    await user.type(title, '第二周');
     await user.type(screen.getByRole('textbox', { name: /^说明/ }), '新说明');
     await user.click(screen.getByRole('button', { name: /创建.*工作台/ }));
     expect(await screen.findByRole('alert')).toBeVisible();
     expect(locationAssign()).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: /创建.*工作台/ }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    await waitFor(() => expect(locationAssign()).toHaveBeenCalled());
     const requests = fetchMock.mock.calls;
-    const request = requests.find(([url]) => requestUrl(url) === '/teach/draft');
-    expect(request).toBeDefined();
+    expect(requests.map(([url]) => requestUrl(url))).toEqual(['/teach/draft', '/teach/draft']);
+    const request = requests[1];
     if (!request) throw new Error('复制请求未发出');
-    expect(jsonBody(...request)).toMatchObject({ kind: 'contest', sourceId: DRAFT_ID, title: '第二场校赛', statement: '新说明' });
+    expect(jsonBody(...request)).toEqual({ kind, sourceId: DRAFT_ID, title: '第二周', statement: '新说明' });
   } finally { restore(); }
 });

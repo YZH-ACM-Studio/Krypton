@@ -901,11 +901,54 @@ async function readCopyable(actor: TeachActor, type: TeachType, id: ObjectId): P
 }
 
 describe('teach copy', () => {
-    it('projects the purpose of a configured competition through the exam route', async () => {
-        const id = putContest({ rule: 'contest', setConfig: createDraftConfig('contest') });
-        const copy = await readCopyable(owner, 'exam', id);
-        expect(copy.type).to.equal('exam');
-        expect(copy.setPurpose).to.equal('contest');
+    for (const purpose of ['homework', 'contest', 'exam'] as const) {
+        it(`previews an unscheduled ${purpose} draft without legacy settings`, async () => {
+            const author = teacher(OWNER, [
+                PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_CREATE_HOMEWORK, PERM.PERM_CREATE_CONTEST,
+            ], [PRIV.PRIV_USER_PROFILE, PRIV.PRIV_EDIT_SYSTEM], true);
+            const id = putContest({ rule: purpose, setConfig: createDraftConfig(purpose), beginAt: undefined, endAt: undefined });
+            const type = purpose === 'homework' ? 'homework' : 'exam';
+            const copy = await readCopyable(author, type, id);
+            expect(copy.type).to.equal(type);
+            expect(copy.setPurpose).to.equal(purpose);
+            expect(copy.settings).to.deep.equal({ kind: 'configured' });
+            expect(copy.beginAt).to.equal(null);
+            expect(copy.endAt).to.equal(null);
+            const page = expectNewPage(await callRoute('teach_new', author, {
+                method: 'get', query: { copy: `${type}:${id.toHexString()}` },
+            }));
+            expect(page.copy).to.deep.equal(copy);
+        });
+    }
+
+    it('previews and copies a shared configured homework without a legacy penalty date', async () => {
+        const config = createDraftConfig('homework');
+        config.settings.personalLimit.hours = 1.5;
+        const id = putContest({
+            rule: 'homework', setConfig: { ...config, publication: 'published' },
+            beginAt: HOMEWORK_BEGIN, endAt: HOMEWORK_END, duration: 2,
+            schoolShared: { sharedBy: OWNER, sharedAt: SHARED_AT },
+        });
+        const copy = await readCopyable(copier, 'homework', id);
+        expect(copy.beginAt).to.equal(HOMEWORK_BEGIN.toISOString());
+        expect(copy.endAt).to.equal(HOMEWORK_END.toISOString());
+        expect(copy.durationMinutes).to.equal(90);
+        expect(copy.settings).to.deep.equal({ kind: 'configured' });
+        const page = expectNewPage(await callRoute('teach_new', copier, {
+            method: 'get', query: { copy: `homework:${id.toHexString()}` },
+        }));
+        expect(page.copy).to.deep.equal(copy);
+    });
+
+    it('rejects incomplete schedules and missing published dates', async () => {
+        for (const publication of ['draft', 'published']) {
+            const id = putContest({
+                rule: 'exam', setConfig: { ...createDraftConfig('exam'), publication },
+                beginAt: publication === 'draft' ? EXAM_BEGIN : undefined, endAt: undefined,
+            });
+            const err = await rejectionOf(() => readCopyable(owner, 'exam', id));
+            expect(errorName(err)).to.equal('ValidationError');
+        }
     });
 
     it('registers the new, copyable, and provenance routes', () => {

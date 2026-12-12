@@ -71,7 +71,6 @@ import {
   listContestStudents,
   listContestRecordings,
   recordingPlaybackUrl,
-  type VigilRecording,
   type RecordingDeleteScope,
   type VigilStudentCard as VigilStudentCardData,
   type VigilStudentListResponse,
@@ -94,7 +93,7 @@ const LivePlayerDialog = lazy(() =>
   import('@/pages/vigil/live-player-dialog').then((m) => ({ default: m.LivePlayerDialog })),
 );
 
-/* ─── Defensive UI primitives ─────────────────────────────────────────── */
+/* ─── Query state ─────────────────────────────────────────────────────── */
 
 function OfflineBanner({ err, onRetry }: { err: VigilOfflineError; onRetry: () => void }) {
   const [showDetail, setShowDetail] = useState(false);
@@ -230,8 +229,6 @@ function useVigilData<T>(
       .then((d) => {
         if (cancelled) return;
         setData(d);
-        setErr(null);
-        setOfflineErr(null);
       })
       .catch((e: unknown) => {
         if (cancelled) return;
@@ -1137,29 +1134,21 @@ export function AdminVigilExamDetailPage() {
 
   const offline = offlineErr;
 
-  // ─── Secondary view (sessions / approvals / events) supporting state ──
-  // These are the *old* tables; we keep them as a fallback view, accessed
-  // via the "更多视图" dropdown next to the toolbar.
-  const sessionsQ = useVigilData<VigilExamSession[]>(() => fetchExamSessions(), [secondary]);
-  const approvalsQ = useVigilData<VigilApproval[]>(() => fetchApprovals(), [secondary]);
-  const eventsQ = useVigilData<VigilEvent[]>(() => fetchEvents({ limit: '500' }), [secondary]);
-  const recordingsQ = useVigilData<VigilRecording[]>(
-    () => listContestRecordings(examId),
-    [examId],
-    secondary === 'recordings',
-  );
-  const examSessions = useMemo(() => (sessionsQ.data || []).filter((s) => s.oj_contest_id === examId), [sessionsQ.data, examId]);
+  // Approvals also feed the pending count above the student cards.
+  const approvalsQ = useVigilData(fetchApprovals);
   const examApprovals = useMemo(() => (approvalsQ.data || []).filter((a) => a.oj_contest_id === examId), [approvalsQ.data, examId]);
-  const examEvents = useMemo(() => {
-    const sessIds = new Set(examSessions.map((s) => s.id));
-    return (eventsQ.data || []).filter((e) => e.exam_session_id && sessIds.has(e.exam_session_id));
-  }, [eventsQ.data, examSessions]);
   const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
-  const retrySecondary = () => {
+  const loadExamSessions = async () => (await fetchExamSessions()).filter((session) => session.oj_contest_id === examId);
+  const sessionsQ = useVigilData(loadExamSessions, [examId], secondary === 'sessions');
+  const eventsQ = useVigilData(async () => {
+    const [sessions, events] = await Promise.all([loadExamSessions(), fetchEvents({ limit: '500' })]);
+    const sessionIds = new Set(sessions.map((session) => session.id));
+    return events.filter((event) => event.exam_session_id && sessionIds.has(event.exam_session_id));
+  }, [examId], secondary === 'events');
+  const recordingsQ = useVigilData(() => listContestRecordings(examId), [examId], secondary === 'recordings');
+  const onSessionChanged = () => {
     sessionsQ.retry();
     approvalsQ.retry();
-    eventsQ.retry();
-    if (secondary === 'recordings') recordingsQ.retry();
   };
   const retryStudents = () => setReloadVer((v) => v + 1);
 
@@ -1257,7 +1246,10 @@ export function AdminVigilExamDetailPage() {
           size="sm"
           className="w-32"
           value={secondary ?? undefined}
-          onValueChange={(v) => setSecondary(v ? (v as SecondaryView) : null)}
+          onValueChange={(v) => {
+            setSecondary(v ? (v as SecondaryView) : null);
+            if (v === 'approvals') approvalsQ.retry();
+          }}
           placeholder="更多视图"
           ariaLabel="更多视图"
           options={[
@@ -1282,8 +1274,8 @@ export function AdminVigilExamDetailPage() {
           action={<Button size="sm" variant="secondary" onClick={retryStudents}>重试</Button>}
         />
       ) : null}
-      {approvalsQ.offlineErr ? <OfflineBanner err={approvalsQ.offlineErr} onRetry={approvalsQ.retry} /> : null}
-      {approvalsQ.err ? (
+      {secondary !== 'approvals' && approvalsQ.offlineErr ? <OfflineBanner err={approvalsQ.offlineErr} onRetry={approvalsQ.retry} /> : null}
+      {secondary !== 'approvals' && approvalsQ.err ? (
         <Alert
           tone="danger"
           title={`审批列表加载失败：${approvalsQ.err}`}
@@ -1382,11 +1374,11 @@ export function AdminVigilExamDetailPage() {
               failureTitle="会话加载失败"
               skeletonRows={5}
               skeletonCols={6}
-              isEmpty={examSessions.length === 0}
+              isEmpty={!sessionsQ.data?.length}
               emptyMessage="此考试暂无会话。"
               emptyIcon={Layers}
             >
-              <SessionsTable sessions={examSessions} proctorOjUserId={bs.user.id} onChanged={retrySecondary} />
+              <SessionsTable sessions={sessionsQ.data ?? []} proctorOjUserId={bs.user.id} onChanged={onSessionChanged} />
             </VigilQueryBody>
           )}
           {secondary === 'approvals' && (
@@ -1399,7 +1391,7 @@ export function AdminVigilExamDetailPage() {
               emptyMessage="此考试暂无审批请求。"
               emptyIcon={Inbox}
             >
-              <ApprovalsTable approvals={examApprovals} onChanged={() => approvalsQ.retry()} />
+              <ApprovalsTable approvals={examApprovals} onChanged={approvalsQ.retry} />
             </VigilQueryBody>
           )}
           {secondary === 'events' && (
@@ -1408,31 +1400,23 @@ export function AdminVigilExamDetailPage() {
               failureTitle="事件加载失败"
               skeletonRows={6}
               skeletonCols={6}
-              isEmpty={examEvents.length === 0}
+              isEmpty={!eventsQ.data?.length}
               emptyMessage="此考试暂无风险事件。"
               emptyIcon={Activity}
             >
-              <EventTable events={examEvents} />
+              <EventTable events={eventsQ.data ?? []} />
             </VigilQueryBody>
           )}
-          {secondary === 'recordings' &&
-            (recordingsQ.loading && !recordingsQ.data ? (
-              <SkeletonTable rows={5} cols={5} />
-            ) : (
-              <>
-              {recordingsQ.offlineErr ? (
-                <div className="p-4"><OfflineBanner err={recordingsQ.offlineErr} onRetry={recordingsQ.retry} /></div>
-              ) : null}
-              {recordingsQ.err ? (
-                <div className="p-4">
-                  <Alert
-                    tone="danger"
-                    title={`录像加载失败：${recordingsQ.err}`}
-                    action={<Button size="sm" variant="secondary" onClick={recordingsQ.retry}>重试</Button>}
-                  />
-                </div>
-              ) : null}
-              {recordingsQ.data && recordingsQ.data.length > 0 ? (
+          {secondary === 'recordings' && (
+            <VigilQueryBody
+              query={recordingsQ}
+              failureTitle="录像加载失败"
+              skeletonRows={5}
+              skeletonCols={5}
+              isEmpty={!recordingsQ.data?.length}
+              emptyMessage="此比赛暂无录像。"
+              emptyIcon={Film}
+            >
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -1444,7 +1428,7 @@ export function AdminVigilExamDetailPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {recordingsQ.data.map((recording) => (
+                  {recordingsQ.data?.map((recording) => (
                     <TableRow key={recording.recordingId}>
                       <TableCell className="font-mono text-xs">{recording.machineId}</TableCell>
                       <TableCell><Badge variant="outline" size="sm">{recording.streamType === 'screen' ? '屏幕' : '摄像头'}</Badge></TableCell>
@@ -1474,11 +1458,8 @@ export function AdminVigilExamDetailPage() {
                   ))}
                 </TableBody>
               </Table>
-              ) : recordingsQ.err || recordingsQ.offlineErr ? null : (
-                <EmptyTable message="此比赛暂无录像。" icon={Film} />
-              )}
-              </>
-            ))}
+            </VigilQueryBody>
+          )}
         </Panel>
       )}
 

@@ -78,18 +78,6 @@ describe('P3.17 code evaluation lifecycle wiring', () => {
         expect(record).to.include("!['generate', 'pretest'].includes(args.type)");
     });
 
-    it('dispatches text program-fill without requiring nonexistent testdata', () => {
-        const task = read('packages/hydrojudge/src/task.ts');
-        const start = task.indexOf('async doSubmission()');
-        const end = task.indexOf('async pushClean(', start);
-        const method = task.slice(start, end);
-
-        expect(method).to.include("const textProgramFill = this.request.config.type === 'program_fill' && this.request.config.mode === 'text'");
-        expect(method.indexOf('if (textProgramFill)')).to.be.lessThan(method.indexOf('this.cacheOpen(this.source, this.data)'));
-        expect(method).to.include('subtasks: []');
-        expect(method).to.include("? ['program_fill', 'function'].includes(this.config.type)");
-    });
-
     it('keeps drafts hidden across hooks and gates publication at both low-level commit primitives', () => {
         const problem = read('packages/hydrooj/src/model/problem.ts');
         const access = read('packages/hydrooj/src/model/problem-access.ts');

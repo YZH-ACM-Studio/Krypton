@@ -31,7 +31,7 @@ delete require.cache[taskPath];
 const { JudgeTask } = require(taskPath) as typeof import('../src/task');
 
 describe('program-fill text task dispatch', () => {
-    it('grades an empty-testdata submission without opening the testdata cache', async () => {
+    async function submitText(contest?: string) {
         const source = ['for (int i = 0; i < n; ) {', 'i++;', '}'].join('\n');
         const regionId = 'r_abcdefghijkl';
         let fetchedFiles = 0;
@@ -53,6 +53,7 @@ describe('program-fill text task dispatch', () => {
             },
         } as any;
         const request = {
+            contest,
             config: {
                 type: 'program_fill',
                 mode: 'text',
@@ -88,7 +89,17 @@ describe('program-fill text task dispatch', () => {
         }
 
         expect(fetchedFiles).to.equal(0);
-        expect(result).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+        return result;
+    }
+
+    it('grades an empty-testdata submission without opening the testdata cache', async () => {
+        expect(await submitText()).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+    });
+
+    it('rejects text pretests before loading a compiler or testdata', async () => {
+        expect(await submitText('000000000000000000000000')).to.deep.include({
+            status: STATUS.STATUS_FORMAT_ERROR, score: 0, message: 'program_fill: text mode does not execute pretests',
+        });
     });
 });
 

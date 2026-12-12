@@ -54,6 +54,7 @@ let permitSourceRows: any[] = [];
 let rosterProvider: () => Promise<any[]> = async () => [];
 let contributionRows: any[] = [];
 let contributionAssignFailures: Array<Error | null> = [];
+const assignedIds = new Set<string>();
 let grantFailures: Array<Error | null> = [];
 let userGetResults: any[] = [];
 
@@ -135,11 +136,13 @@ const permitsModel = {
         calls.permitList.push(args);
         return inboxPermits;
     },
-    async assignContribution(input: any) {
+    async assignContributionWithResult(input: any) {
         calls.contributionAssign.push(input);
         const failure = contributionAssignFailures.shift();
         if (failure) throw failure;
-        return input;
+        const applied = !assignedIds.has(input.requestId);
+        assignedIds.add(input.requestId);
+        return { doc: input, applied };
     },
     async listContributionsForProblem(...args: any[]) {
         calls.contributionList.push(args);
@@ -408,6 +411,7 @@ beforeEach(() => {
     rosterProvider = async () => [];
     contributionRows = [];
     contributionAssignFailures = [];
+    assignedIds.clear();
     grantFailures = [];
     userGetResults = [];
 });
@@ -563,6 +567,67 @@ describe('permit handler authoritative domain boundary', () => {
         expect(calls.contributionAssign).to.have.length(2);
         expect(calls.contributionAssign[0].requestId).to.equal(calls.contributionAssign[1].requestId);
         expect(calls.contributionAssign[0].requestId).to.equal('acl:problem-contribution-assign:system:42:8:data:batch-retry');
+        expect(calls.message).to.have.length(1);
+    });
+
+    it('retries only unfinished scopes in one batch and notifies only newly assigned scopes', async () => {
+        const run = async (scopes?: string, scopesByPid?: string) => {
+            const handler = makeHandler('problem_contribution_bulk');
+            await handler.post({
+                domainId: 'system',
+                pids: '42,43',
+                expectedRevisions: '{"42":2,"43":4}',
+                uid: '8',
+                scopes,
+                scopesByPid,
+                note: 'check both',
+                requestId: 'same-batch',
+            });
+            return handler.response.body;
+        };
+        const a = { ...pdoc, pid: 'P42', structureRevision: 2 };
+        const b = { ...pdoc, docId: 43, pid: 'P43', title: 'P43', structureRevision: 4 };
+        rawProblemResults = [a, b, a, a, b];
+        contributionAssignFailures = [null, new Error('tag failed'), new Error('data failed')];
+        const partial = await run('data,tag');
+        expect(partial.failed.map(({ pid, completedScopes, scope }) => [pid, completedScopes, scope])).to.deep.equal([
+            [42, ['data'], 'tag'],
+            [43, [], 'data'],
+        ]);
+        expect(calls.message).to.have.length(1);
+        expect(calls.message[0][2]).to.include('P42 P42：数据');
+        rawProblemResults = [a, b, a, b, b];
+        const retry = await run(undefined, '{"42":"tag","43":"data,tag"}');
+        expect(retry).to.deep.equal({ success: true, succeededPids: [42, 43], failed: [], requestId: 'same-batch' });
+        expect(calls.contributionAssign.slice(3).map(({ pid, scope }) => [pid, scope])).to.deep.equal([[42, 'tag'], [43, 'data'], [43, 'tag']]);
+        expect(calls.message).to.have.length(2);
+        expect(calls.message[1][2]).to.include('P42 P42：标签').and.include('P43 P43：数据、标签').and.not.include('P42 P42：数据');
+        rawProblemResults = [a, b, a, a, b, b];
+        expect(await run('data,tag')).to.deep.equal(retry);
+        expect(calls.message).to.have.length(2);
+    });
+
+    it('rejects ambiguous or mismatched per-problem scopes before any claim', async () => {
+        for (const [scopes, role, byPid] of [
+            ['data', undefined, '{"42":"tag"}'],
+            [undefined, 'verifier', '{"42":"tag"}'],
+            [undefined, undefined, '{"43":"tag"}'],
+            [undefined, undefined, '{"42":"maintainer"}'],
+            [undefined, undefined, '{"42":"data","43":"tag"}'],
+            [undefined, undefined, '{'],
+        ]) {
+            const handler = makeHandler('problem_contribution_bulk');
+            expect(await capture(() => handler.post({}, [42], '{"42":0}', 8, scopes, '', 'mixed', role, byPid))).to.be.instanceOf(Error);
+        }
+        expect(calls.writeClaim).to.deep.equal([]);
+        expect(calls.message).to.deep.equal([]);
+    });
+
+    it('skips duplicate direct assignment notifications on request replay', async () => {
+        const handler = makeHandler('problem_contribution');
+        await handler.post({ domainId: 'system' }, 42, 8, 'data', '', 'one-assignment');
+        await handler.post({ domainId: 'system' }, 42, 8, 'data', '', 'one-assignment');
+        expect(calls.message).to.have.length(1);
     });
 
     it('preserves exact partial results and adds one canonical error without exposing internal failure messages', async () => {

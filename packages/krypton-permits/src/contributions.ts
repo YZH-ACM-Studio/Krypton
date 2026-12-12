@@ -1,5 +1,5 @@
 import { ObjectId, ProblemContributionConflictError } from 'hydrooj';
-import type { ProblemContributionAction, ProblemContributionDoc, ProblemContributionScope, ProblemContributionStatus } from './types';
+import type { ProblemContributionDoc, ProblemContributionHistoryEntry, ProblemContributionScope, ProblemContributionStatus } from './types';
 import { contributionsColl } from './db';
 import { mongoAclRepository } from './repository';
 
@@ -68,38 +68,44 @@ async function readIdentity(domainId: string, pid: number, uid: number, scope: P
     return contributionsColl.findOne({ domainId, pid, uid, scope });
 }
 
-function isSameActionReplay(current: ProblemContributionDoc, requestId: string, action: ProblemContributionAction): boolean {
+function isSameActionReplay(current: ProblemContributionDoc, { requestId, action, actor, note }: ProblemContributionHistoryEntry): boolean {
     const matching = current.history.filter((entry) => entry.requestId === requestId);
     if (!matching.length) {
         if (current.lastRequestId === requestId) throw new ProblemContributionConflictError(current.pid);
         return false;
     }
-    if (matching.some((entry) => entry.action !== action)) throw new ProblemContributionConflictError(current.pid);
+    if (matching.some((entry) => entry.action !== action || entry.actor !== actor || entry.note !== note)) {
+        throw new ProblemContributionConflictError(current.pid);
+    }
     return true;
+}
+
+interface ContributionWrite {
+    doc: ProblemContributionDoc;
+    applied: boolean;
 }
 
 async function mutateExisting(
     current: ProblemContributionDoc,
-    requestId: string,
     update: Record<string, unknown>,
-    history: ProblemContributionDoc['history'][number],
-): Promise<ProblemContributionDoc> {
-    if (isSameActionReplay(current, requestId, history.action)) return current;
+    history: ProblemContributionHistoryEntry,
+): Promise<ContributionWrite> {
+    if (isSameActionReplay(current, history)) return { doc: current, applied: false };
     const result = await contributionsColl.findOneAndUpdate(
         { _id: current._id, lastRequestId: current.lastRequestId },
         {
-            $set: { ...update, lastRequestId: requestId },
+            $set: { ...update, lastRequestId: history.requestId },
             $push: { history },
         },
         { returnDocument: 'after' },
     );
-    if (result) return result;
+    if (result) return { doc: result, applied: true };
     const latest = await contributionsColl.findOne({ _id: current._id });
-    if (latest && isSameActionReplay(latest, requestId, history.action)) return latest;
+    if (latest && isSameActionReplay(latest, history)) return { doc: latest, applied: false };
     throw new ProblemContributionConflictError(current.pid);
 }
 
-export async function assignContribution(input: {
+interface Assignment {
     domainId: string;
     pid: number;
     uid: number;
@@ -109,7 +115,13 @@ export async function assignContribution(input: {
     requestId: string;
     writeClaimRequestId: string;
     now?: Date;
-}): Promise<ProblemContributionDoc> {
+}
+
+export async function assignContribution(input: Assignment): Promise<ProblemContributionDoc> {
+    return (await assignContributionWithResult(input)).doc;
+}
+
+export async function assignContributionWithResult(input: Assignment): Promise<ContributionWrite> {
     const scope = requireScope(input.scope);
     const actor = requireActor(input.actor, 'actor');
     const uid = requireActor(input.uid, 'uid');
@@ -119,59 +131,34 @@ export async function assignContribution(input: {
     const note = (input.note || '').trim();
     const current = await readIdentity(input.domainId, input.pid, uid, scope);
     const history = { action: 'assigned' as const, result: 'success' as const, actor, at: now, requestId, ...(note ? { note } : {}) };
-    if (current) {
-        return mutateExisting(
-            current,
-            requestId,
-            {
-                active: true,
-                status: 'pending',
-                note,
-                assignedBy: actor,
-                assignedAt: now,
-                updatedBy: actor,
-                updatedAt: now,
-            },
-            history,
-        );
-    }
+    const assignment = {
+        active: true,
+        status: 'pending' as const,
+        note,
+        assignedBy: actor,
+        assignedAt: now,
+        updatedBy: actor,
+        updatedAt: now,
+    };
+    if (current) return mutateExisting(current, assignment, history);
     const created: ProblemContributionDoc = {
         _id: new ObjectId(),
         domainId: input.domainId,
         pid: input.pid,
         uid,
         scope,
-        active: true,
-        status: 'pending',
-        note,
-        assignedBy: actor,
-        assignedAt: now,
-        updatedBy: actor,
-        updatedAt: now,
+        ...assignment,
         lastRequestId: requestId,
         history: [history],
     };
     try {
         await contributionsColl.insertOne(created);
-        return created;
+        return { doc: created, applied: true };
     } catch (error: any) {
         if (error?.code !== 11000) throw error;
         const raced = await readIdentity(input.domainId, input.pid, uid, scope);
         if (!raced) throw error;
-        return mutateExisting(
-            raced,
-            requestId,
-            {
-                active: true,
-                status: 'pending',
-                note,
-                assignedBy: actor,
-                assignedAt: now,
-                updatedBy: actor,
-                updatedAt: now,
-            },
-            history,
-        );
+        return mutateExisting(raced, assignment, history);
     }
 }
 
@@ -193,12 +180,12 @@ export async function revokeContribution(input: {
     const current = await readIdentity(input.domainId, input.pid, uid, scope);
     if (!current) throw new ProblemContributionConflictError(input.pid);
     const now = input.now || new Date();
-    return mutateExisting(
+    const { doc } = await mutateExisting(
         current,
-        requestId,
         { active: false, updatedBy: actor, updatedAt: now },
         { action: 'revoked', result: 'success', actor, at: now, requestId },
     );
+    return doc;
 }
 
 export async function setContributionStatus(input: {
@@ -222,9 +209,8 @@ export async function setContributionStatus(input: {
     if (!current || !current.active) throw new ProblemContributionConflictError(input.pid);
     const now = input.now || new Date();
     const completed = input.status === 'completed';
-    return mutateExisting(
+    const { doc } = await mutateExisting(
         current,
-        requestId,
         {
             status: input.status,
             updatedBy: actor,
@@ -233,6 +219,7 @@ export async function setContributionStatus(input: {
         },
         { action: completed ? 'completed' : 'reopened', result: 'success', actor, at: now, requestId },
     );
+    return doc;
 }
 
 export async function listContributionsForProblem(domainId: string, pid: number): Promise<ProblemContributionDoc[]> {

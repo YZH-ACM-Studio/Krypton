@@ -11,12 +11,15 @@ describe('p2.25 contribution assignment and task UI', () => {
   it('uses HTTP-compatible request IDs inside each mutation cleanup boundary', () => {
     const problems = read('packages/ui-next/src/pages/problems.tsx');
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
+    const contributions = read('packages/ui-next/src/hooks/use-contribution-batch.ts');
     const inbox = read('packages/ui-next/src/pages/permits/inbox.tsx');
     const finallyGuardedSections = [
       problems.slice(problems.indexOf('async function submitContributionBatch'), problems.indexOf('function requestManagedPublish')),
-      edit.slice(edit.indexOf('async function assign'), edit.indexOf('async function mutate')),
       edit.slice(edit.indexOf('async function mutate'), edit.indexOf('\n\n  return (', edit.indexOf('async function mutate'))),
     ];
+    const assign = edit.slice(edit.indexOf('async function assign'), edit.indexOf('async function mutate'));
+    expect(assign).to.match(/try \{[\s\S]*await contributions\.assign\([\s\S]*finally \{/);
+    expect(contributions).to.include('requestId: createRequestId()');
     const reloadGuardedSection = inbox.slice(
       inbox.indexOf('async function complete'),
       inbox.indexOf('\n\n  return (', inbox.indexOf('async function complete')),
@@ -64,7 +67,7 @@ describe('p2.25 contribution assignment and task UI', () => {
     expect(source).to.include('selectedContributionPids');
     expect(source).to.include("form.set('pids', selectedPdocs.map((pdoc) => pdoc.docId).join(','))");
     expect(source).to.include("'expectedRevisions'");
-    expect(source).to.include("fetchHydroResponse('/problem-contributions/bulk'");
+    expect(source).to.include("fetchHydroResponse(domainPath('/problem-contributions/bulk')");
     expect(source).not.to.include('当前筛选结果全部');
   });
 
@@ -79,7 +82,7 @@ describe('p2.25 contribution assignment and task UI', () => {
     expect(source).to.include("['failed', '失败，可重试']");
     expect(source).to.include('setSelectedContributionPids(new Set(result.retryPids))');
     expect(source).to.include('record.requestId !== expectedRequestId');
-    expect(source).to.include("batchVerifierRole && batchVerifierResults?.retryPids.length ? '重试失败项'");
+    expect(source).to.include("(batchVerifierRole && batchVerifierResults?.retryPids.length) ? '重试失败项'");
     expect(source.match(/setBatchVerifierResults\(null\);/g)).to.have.length.greaterThanOrEqual(6);
     expect(source).to.match(/onChange=\{\(next\) => \{\s+setBatchVerifierResults\(null\);\s+setBatchError\(''\);\s+setBatchMessage\(''\);/);
   });
@@ -88,7 +91,7 @@ describe('p2.25 contribution assignment and task UI', () => {
     const source = read('packages/ui-next/src/pages/problem-edit.tsx');
     expect(source).to.include('capabilities.canManageContributions === true');
     expect(source).to.include('<ContributionsPanel');
-    expect(source).to.include('/problem-contributions/bulk');
+    expect(source).to.include('await contributions.assign(');
     expect(source).to.include("operation === 'reopen'");
     expect(source).to.include('/contributions/revoke');
   });

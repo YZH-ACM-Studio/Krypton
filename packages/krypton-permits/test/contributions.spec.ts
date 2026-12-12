@@ -222,7 +222,9 @@ describe('P2.24 problem contribution lifecycle', () => {
     });
 
     it('treats a retried historical request id as a no-op instead of replaying an old action', async () => {
-        await contributions.assignContribution({ ...base, uid: 42, scope: 'tag', requestId: 'assign-once' });
+        const input = { ...base, uid: 42, scope: 'tag' as const, requestId: 'assign-once' };
+        expect((await contributions.assignContributionWithResult(input)).applied).to.equal(true);
+        expect((await contributions.assignContributionWithResult(input)).applied).to.equal(false);
         activeClaim = { requestId: 'complete-claim', actor: 42, operation: 'contribution-status', capability: 'tag', state: 'active' };
         const completed = await contributions.setContributionStatus({
             domainId: 'system',
@@ -235,11 +237,17 @@ describe('P2.24 problem contribution lifecycle', () => {
             writeClaimRequestId: 'complete-claim',
         });
         activeClaim = { requestId: 'claim-1', actor: 2, operation: 'contribution-assign', capability: 'contributions', state: 'active' };
-        const replay = await contributions.assignContribution({ ...base, uid: 42, scope: 'tag', requestId: 'assign-once' });
+        const { doc: replay, applied } = await contributions.assignContributionWithResult(input);
 
+        expect(applied).to.equal(false);
         expect(replay.status).to.equal('completed');
         expect(replay.updatedAt).to.deep.equal(completed.updatedAt);
         expect(replay.history).to.have.length(2);
+        const conflict = await captureFailure(() => contributions.assignContribution({ ...input, note: 'different note' }));
+        expect(conflict).to.be.instanceOf(ProblemContributionConflictError);
+        const next = await contributions.assignContributionWithResult({ ...input, requestId: 'new-assignment' });
+        expect(next.applied).to.equal(true);
+        expect(next.doc.status).to.equal('pending');
     });
 
     it('requires exact management and self-status claims', async () => {

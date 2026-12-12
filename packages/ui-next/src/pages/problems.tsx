@@ -20,7 +20,9 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { Difficulty } from '@/components/ui/verdict';
+import { useContributionBatch } from '@/hooks/use-contribution-batch';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { replaceRouteTokens } from '@/lib/format';
 import { managedSourceFieldViews, type ManagedSourceMetaView, type ManagedSourceTemplateOption } from '@/lib/managed-problem-source';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -562,6 +564,7 @@ export function ProblemsPage() {
   const [batchVerifierRole, setBatchVerifierRole] = useState(false);
   const [batchVerifierResults, setBatchVerifierResults] = useState<BulkVerifierResponse | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const contributions = useContributionBatch();
   const [batchMessage, setBatchMessage] = useState('');
   const [batchError, setBatchError] = useState('');
   const [publishConfirm, setPublishConfirm] = useState<{
@@ -603,8 +606,20 @@ export function ProblemsPage() {
     });
   }
 
+  function closeBatch() {
+    if (batchBusy) return;
+    if (contributions.retry) {
+      contributions.clear();
+      setSelectedContributionPids(new Set());
+      setBatchUser([]);
+      setBatchError('');
+    }
+    setBatchOpen(false);
+  }
+
   async function submitContributionBatch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (batchBusy) return;
     const selectedPdocs = pdocs.filter((pdoc) => selectedContributionPids.has(Number(pdoc.docId)));
     if (!selectedPdocs.length || !batchUser[0] || (!batchVerifierRole && !batchDataScope && !batchTagScope)) {
       setBatchError('请选择题目、目标用户和至少一种协作类型');
@@ -616,31 +631,24 @@ export function ProblemsPage() {
     setBatchVerifierResults(null);
     try {
       const form = new FormData(event.currentTarget);
-      form.set('pids', selectedPdocs.map((pdoc) => pdoc.docId).join(','));
-      form.set(
-        'expectedRevisions',
-        JSON.stringify(Object.fromEntries(selectedPdocs.map((pdoc) => [pdoc.docId, Number(pdoc.structureRevision ?? 0)]))),
-      );
-      form.set('uid', String(batchUser[0]._id));
       if (batchVerifierRole) {
+        form.set('pids', selectedPdocs.map((pdoc) => pdoc.docId).join(','));
+        form.set(
+          'expectedRevisions',
+          JSON.stringify(Object.fromEntries(selectedPdocs.map((pdoc) => [pdoc.docId, Number(pdoc.structureRevision ?? 0)]))),
+        );
+        form.set('uid', String(batchUser[0]._id));
         form.set('role', 'verifier');
         form.delete('scopes');
-      } else {
-        form.delete('role');
-        form.set('scopes', [batchDataScope ? 'data' : '', batchTagScope ? 'tag' : ''].filter(Boolean).join(','));
-      }
-      const requestId = createRequestId();
-      form.set('requestId', requestId);
-      const response = await fetchHydroResponse('/problem-contributions/bulk', {
-        method: 'POST',
-        body: form,
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        throw new Error(await readHydroResponseError(response, '批量分配失败'));
-      }
-      if (batchVerifierRole) {
+        const requestId = createRequestId();
+        form.set('requestId', requestId);
+        const response = await fetchHydroResponse(domainPath('/problem-contributions/bulk'), {
+          method: 'POST',
+          body: form,
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) throw new Error(await readHydroResponseError(response, '批量分配失败'));
         const result = parseBulkVerifierResponse(
           await response.json(),
           selectedPdocs.map((pdoc) => pdoc.docId),
@@ -653,6 +661,20 @@ export function ProblemsPage() {
         setSelectedContributionPids(new Set(result.retryPids));
         setBatchMessage(`只读验题人分配结果：新增 ${applied}，已存在 ${alreadyPresent}，较高角色 ${higherRole}，失败 ${result.retryPids.length}。`);
         if (result.retryPids.length) setBatchError(`有 ${result.retryPids.length} 道题失败，已只保留失败项供重试。请求 ID：${result.requestId}`);
+        return;
+      }
+      const partial = await contributions.assign({
+        problems: selectedPdocs,
+        uid: batchUser[0]._id,
+        data: batchDataScope,
+        tag: batchTagScope,
+        note: String(form.get('note') || ''),
+      });
+      if (partial) {
+        setSelectedContributionPids(new Set(partial.items.map(({ pid }) => pid)));
+        setBatchDataScope(partial.items.some((item) => item.scopes.includes('data')));
+        setBatchTagScope(partial.items.some((item) => item.scopes.includes('tag')));
+        setBatchError(partial.message);
         return;
       }
       setBatchMessage(`已为 ${batchUser[0].uname || `UID ${batchUser[0]._id}`} 分配 ${selectedPdocs.length} 道题。`);
@@ -1019,8 +1041,8 @@ export function ProblemsPage() {
         </Panel>
       </section>
 
-      <Dialog open={batchOpen} onOpenChange={(open) => !batchBusy && setBatchOpen(open)}>
-        <DialogContent size="lg" onClose={() => !batchBusy && setBatchOpen(false)}>
+      <Dialog open={batchOpen} onOpenChange={(open) => !open && closeBatch()}>
+        <DialogContent size="lg" onClose={closeBatch}>
           <DialogHeader>
             <DialogTitle>批量分配题目协作</DialogTitle>
           </DialogHeader>
@@ -1036,6 +1058,7 @@ export function ProblemsPage() {
               <label className="text-xs text-fg-subtle">目标用户</label>
               <MultiSelect<DomainUserOption>
                 value={batchUser}
+                disabled={batchBusy || !!contributions.retry}
                 onChange={(next) => {
                   setBatchVerifierResults(null);
                   setBatchError('');
@@ -1058,7 +1081,7 @@ export function ProblemsPage() {
                 emptyText="没有找到用户"
               />
             </div>
-            <fieldset className="space-y-2">
+            <fieldset className="space-y-2" disabled={batchBusy || !!contributions.retry}>
               <legend className="text-xs text-fg-subtle">协作类型</legend>
               <label className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -1110,7 +1133,7 @@ export function ProblemsPage() {
               <label htmlFor="batch-contribution-note" className="text-xs text-fg-subtle">
                 备注（可选）
               </label>
-              <Input id="batch-contribution-note" name="note" placeholder="会进入任务箱和站内信" />
+              <Input id="batch-contribution-note" name="note" readOnly={batchBusy || !!contributions.retry} placeholder="会进入任务箱和站内信" />
             </div>
             {batchVerifierResults ? (
               <div className="space-y-3 rounded-lg border border-line bg-surface-sunken p-3 text-sm">
@@ -1147,7 +1170,7 @@ export function ProblemsPage() {
             ) : null}
             </DialogBody>
             <DialogFooter>
-              <Button type="button" variant="ghost" disabled={batchBusy} onClick={() => setBatchOpen(false)}>
+              <Button type="button" variant="ghost" disabled={batchBusy} onClick={closeBatch}>
                 取消
               </Button>
               <Button
@@ -1155,7 +1178,7 @@ export function ProblemsPage() {
                 variant="primary"
                 disabled={batchBusy || !selectedContributionPids.size || !batchUser[0] || (!batchVerifierRole && !batchDataScope && !batchTagScope)}
               >
-                {batchBusy ? '分配中…' : batchVerifierRole && batchVerifierResults?.retryPids.length ? '重试失败项' : '确认分配'}
+                {batchBusy ? '分配中…' : contributions.retry || (batchVerifierRole && batchVerifierResults?.retryPids.length) ? '重试失败项' : '确认分配'}
               </Button>
             </DialogFooter>
           </form>

@@ -39,7 +39,9 @@ import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { useContributionBatch } from '@/hooks/use-contribution-batch';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { replaceRouteTokens } from '@/lib/format';
 import { downloadProblemPackage } from '@/lib/problem-package';
@@ -237,7 +239,7 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
     setLoadError('');
     setLoaded(false);
     try {
-      const r = await fetchHydroResponse(`/p/${apiPid}/permits`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits`), { credentials: 'include', headers: { Accept: 'application/json' } });
       if (!r.ok) throw new Error(await readHydroResponseError(r, '权限列表加载失败'));
       const j = await r.json();
       if (!Array.isArray(j?.permits)) throw new Error('权限列表响应格式错误');
@@ -281,7 +283,7 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
     const fd = new FormData();
     fd.set('permitId', revokeTarget._id);
     try {
-      const r = await fetchHydroResponse(`/p/${apiPid}/permits/revoke`, {
+      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits/revoke`), {
         method: 'POST',
         body: fd,
         credentials: 'include',
@@ -311,7 +313,7 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
     try {
       const fd = new FormData(e.currentTarget);
       fd.set('uids', selectedUsers.map((u) => String(u._id)).join(','));
-      const r = await fetchHydroResponse(`/p/${apiPid}/permits`, {
+      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits`), {
         method: 'POST',
         body: fd,
         credentials: 'include',
@@ -338,7 +340,7 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
       actions={(
         <>
           <Button asChild type="button" size="sm" variant="ghost">
-            <a href="/permits/inbox">我的验题任务</a>
+            <a href={domainPath('/permits/inbox')}>我的验题任务</a>
           </Button>
           <Button
             type="button"
@@ -402,7 +404,7 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
           <DialogHeader>
             <DialogTitle>添加题目协作者</DialogTitle>
           </DialogHeader>
-          <form method="post" action={`/p/${apiPid}/permits`} onSubmit={submitInvite}>
+          <form method="post" action={domainPath(`/p/${apiPid}/permits`)} onSubmit={submitInvite}>
             <DialogBody className="space-y-4 p-5">
             <div className="space-y-1.5">
               <label className="text-xs text-fg-subtle">用户 UID</label>
@@ -498,9 +500,9 @@ function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
   );
 }
 
-function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; pdocId?: number; structureRevision?: number }) {
+function ContributionsPanel({ pdocId, structureRevision }: { pdocId: number; structureRevision?: number }) {
   const bs = useBootstrap();
-  const apiPid = String(pdocId || pid);
+  const contributions = useContributionBatch();
   const [rows, setRows] = useState<ContributionRow[]>([]);
   const [udict, setUdict] = useState<Record<string, { _id: number; uname: string }>>({});
   const [loaded, setLoaded] = useState(false);
@@ -516,7 +518,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
     setLoaded(false);
     setError('');
     try {
-      const response = await fetchHydroResponse(`/p/${apiPid}/contributions`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      const response = await fetchHydroResponse(domainPath(`/p/${pdocId}/contributions`), { credentials: 'include', headers: { Accept: 'application/json' } });
       if (!response.ok) throw new Error(await readHydroResponseError(response, '贡献分工加载失败'));
       const body = await response.json();
       if (!Array.isArray(body?.contributions)) throw new Error('贡献分工响应格式错误');
@@ -528,7 +530,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
     } finally {
       setLoaded(true);
     }
-  }, [apiPid]);
+  }, [pdocId]);
 
   useEffect(() => {
     refresh();
@@ -546,8 +548,19 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
     [bs.domain?.id],
   );
 
+  function closeAssignment() {
+    if (busy) return;
+    setAssignOpen(false);
+    if (contributions.retry) {
+      contributions.clear();
+      setSelectedUser([]);
+      void refresh();
+    }
+  }
+
   async function assign(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     if (!selectedUser[0] || (!dataScope && !tagScope)) {
       setError('请选择一个用户和至少一项贡献范围');
       return;
@@ -555,20 +568,18 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
     setBusy(true);
     setError('');
     try {
-      const form = new FormData(event.currentTarget);
-      form.set('pids', String(pdocId));
-      form.set('expectedRevisions', JSON.stringify({ [pdocId as number]: Number(structureRevision ?? 0) }));
-      form.set('uid', String(selectedUser[0]._id));
-      form.set('scopes', [dataScope ? 'data' : '', tagScope ? 'tag' : ''].filter(Boolean).join(','));
-      form.set('requestId', createRequestId());
-      const response = await fetchHydroResponse('/problem-contributions/bulk', {
-        method: 'POST',
-        body: form,
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
+      const partial = await contributions.assign({
+        problems: [{ docId: pdocId, structureRevision }],
+        uid: selectedUser[0]._id,
+        data: dataScope,
+        tag: tagScope,
+        note: String(new FormData(event.currentTarget).get('note') || ''),
       });
-      if (!response.ok) {
-        throw new Error(await readHydroResponseError(response, '分配贡献任务失败'));
+      if (partial) {
+        setDataScope(partial.items[0].scopes.includes('data'));
+        setTagScope(partial.items[0].scopes.includes('tag'));
+        setError(partial.message);
+        return;
       }
       setSelectedUser([]);
       setDataScope(true);
@@ -591,7 +602,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
       form.set('scope', row.scope);
       form.set('requestId', createRequestId());
       if (operation === 'reopen') form.set('status', 'pending');
-      const response = await fetchHydroResponse(operation === 'reopen' ? `/p/${apiPid}/contributions/status` : `/p/${apiPid}/contributions/revoke`, {
+      const response = await fetchHydroResponse(domainPath(operation === 'reopen' ? `/p/${pdocId}/contributions/status` : `/p/${pdocId}/contributions/revoke`), {
         method: 'POST',
         body: form,
         credentials: 'include',
@@ -614,7 +625,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
       actions={(
         <>
           <Button asChild type="button" size="sm" variant="ghost">
-            <a href="/permits/inbox">我的出题协作</a>
+            <a href={domainPath('/permits/inbox')}>我的出题协作</a>
           </Button>
           <Button type="button" size="sm" variant="secondary" onClick={() => setAssignOpen(true)} disabled={!loaded}>
             分配贡献任务
@@ -668,8 +679,8 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
         )}
       </div>
 
-      <Dialog open={assignOpen} onOpenChange={(open) => !busy && setAssignOpen(open)}>
-        <DialogContent size="lg" onClose={() => !busy && setAssignOpen(false)}>
+      <Dialog open={assignOpen} onOpenChange={(open) => !open && closeAssignment()}>
+        <DialogContent size="lg" onClose={closeAssignment}>
           <DialogHeader>
             <DialogTitle>分配数据 / 标签贡献任务</DialogTitle>
           </DialogHeader>
@@ -683,6 +694,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
               <label className="text-xs text-fg-subtle">目标用户</label>
               <MultiSelect<DomainUserOption>
                 value={selectedUser}
+                disabled={busy || !!contributions.retry}
                 onChange={(next) => setSelectedUser(next.length ? [next[next.length - 1]] : [])}
                 loadOptions={searchUsers}
                 getKey={(user) => String(user._id)}
@@ -693,7 +705,7 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
                 emptyText="没有找到用户"
               />
             </div>
-            <fieldset className="space-y-2">
+            <fieldset className="space-y-2" disabled={busy || !!contributions.retry}>
               <legend className="text-xs text-fg-subtle">贡献范围</legend>
               <label className="flex items-center gap-2 text-sm">
                 <Checkbox checked={dataScope} onCheckedChange={setDataScope} />
@@ -708,16 +720,16 @@ function ContributionsPanel({ pid, pdocId, structureRevision }: { pid: string; p
               <label htmlFor="contribution-note" className="text-xs text-fg-subtle">
                 备注（可选，会进入任务箱和站内信）
               </label>
-              <Input id="contribution-note" name="note" placeholder="例：补齐边界数据并跑一遍验证程序" />
+              <Input id="contribution-note" name="note" readOnly={busy || !!contributions.retry} placeholder="例：补齐边界数据并跑一遍验证程序" />
             </div>
             </DialogBody>
             <DialogFooter>
-              <Button type="button" variant="ghost" disabled={busy} onClick={() => setAssignOpen(false)}>
+              <Button type="button" variant="ghost" disabled={busy} onClick={closeAssignment}>
                 取消
               </Button>
               <Button variant="primary" type="submit" disabled={busy || !selectedUser[0] || (!dataScope && !tagScope)}>
                 {busy ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
-                确认分配
+                {contributions.retry ? '重试失败项' : '确认分配'}
               </Button>
             </DialogFooter>
           </form>
@@ -1484,7 +1496,7 @@ export function ProblemEditPage() {
       {showCollaboration ? (
         <div className="space-y-6">
           {canManageCollaborators ? <PermitsPanel pid={String(pid)} pdocId={pdoc.docId} /> : null}
-          {canManageContributions ? <ContributionsPanel pid={String(pid)} pdocId={pdoc.docId} structureRevision={persistedStructureRevision} /> : null}
+          {canManageContributions && pdoc.docId ? <ContributionsPanel pdocId={pdoc.docId} structureRevision={persistedStructureRevision} /> : null}
           {canReviewManaged ? (
             <ManagedReviewPanel
               pdoc={pdoc}

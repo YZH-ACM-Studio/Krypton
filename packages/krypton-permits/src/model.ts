@@ -7,6 +7,7 @@
 import { ObjectId, type ObjectId as ObjectIdType } from 'hydrooj';
 import {
     assignContribution,
+    assignContributionWithResult,
     clearContributionsForProblem,
     listCompletedDataContributorUids,
     listContributionsForProblem,
@@ -702,6 +703,7 @@ export const permitsModel = {
     resumeFence,
     prepareProblemWriteClaim,
     assignContribution,
+    assignContributionWithResult,
     revokeContribution,
     setContributionStatus,
     listContributionsForProblem,

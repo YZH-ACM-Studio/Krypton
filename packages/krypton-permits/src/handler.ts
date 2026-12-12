@@ -460,6 +460,31 @@ function parseContributionScopes(raw: string): ProblemContributionScope[] {
     return scopes as ProblemContributionScope[];
 }
 
+/** A partial batch may have different unfinished scopes on each problem. */
+function contributionScopesByPid(pids: number[], common: string | undefined, byPid: string | undefined) {
+    if (byPid === undefined) {
+        const scopes = parseContributionScopes(common || '');
+        return new Map(pids.map((pid) => [pid, scopes]));
+    }
+    if (common !== undefined) throw new ValidationError('scopesByPid');
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(byPid);
+    } catch {
+        throw new ValidationError('scopesByPid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length !== pids.length) {
+        throw new ValidationError('scopesByPid');
+    }
+    const result = new Map<number, ProblemContributionScope[]>();
+    for (const pid of pids) {
+        const raw = (parsed as Record<string, unknown>)[pid];
+        if (typeof raw !== 'string') throw new ValidationError('scopesByPid');
+        result.set(pid, parseContributionScopes(raw));
+    }
+    return result;
+}
+
 function parseExpectedContributionRevisions(raw: string, pids: number[]): Map<number, number> {
     let parsed: unknown;
     try {
@@ -545,7 +570,7 @@ class ProblemContributionHandler extends Handler {
             throw new PermissionError(localizedErrorText`无权分配此题目的贡献范围`);
         }
         let deniedInsideClaim = false;
-        await ProblemModel.withAuthorizedWriteClaim(
+        const applied = await ProblemModel.withAuthorizedWriteClaim(
             domainId,
             pdoc.docId,
             this.user,
@@ -565,7 +590,7 @@ class ProblemContributionHandler extends Handler {
                     requestId: mutationId,
                     result: 'attempt',
                 });
-                await permitsModel.assignContribution({
+                const result = await permitsModel.assignContributionWithResult({
                     domainId,
                     pid: pdoc.docId,
                     uid,
@@ -576,14 +601,16 @@ class ProblemContributionHandler extends Handler {
                     writeClaimRequestId: claim.requestId,
                 });
                 logger.info(
-                    'Problem contribution changed domain=%s pid=%d actor=%d target=%d scope=%s stage=assign result=success requestId=%s',
+                    'Problem contribution domain=%s pid=%d actor=%d target=%d scope=%s stage=assign result=%s requestId=%s',
                     domainId,
                     pdoc.docId,
                     this.user._id,
                     uid,
                     scope,
+                    result.applied ? 'applied' : 'replay',
                     mutationId,
                 );
+                return result.applied;
             },
             { requestId: mutationId, capability: 'contributions' },
         );
@@ -591,6 +618,8 @@ class ProblemContributionHandler extends Handler {
             await auditContributionDenied(this, pdoc, uid, scope, 'claim-assign', mutationId);
             throw new PermissionError(localizedErrorText`无权分配此题目的贡献范围`);
         }
+        this.response.body = { success: true, requestId: mutationId };
+        if (!applied) return;
         const scopeZh = scope === 'data' ? '数据贡献者' : '标签贡献者';
         try {
             await MessageModel.send(
@@ -610,7 +639,6 @@ class ProblemContributionHandler extends Handler {
                 error,
             );
         }
-        this.response.body = { success: true, requestId: mutationId };
     }
 }
 
@@ -685,6 +713,7 @@ class ProblemContributionBulkHandler extends Handler {
     @param('note', Types.String, true)
     @param('requestId', Types.String)
     @param('role', Types.String, true)
+    @param('scopesByPid', Types.String, true)
     async post(
         args: { domainId?: unknown },
         pids: number[],
@@ -694,6 +723,7 @@ class ProblemContributionBulkHandler extends Handler {
         note: string,
         requestId: string,
         role: string | undefined,
+        scopesByPidRaw?: string,
     ) {
         const domainId = authoritativeDomainId(this, args);
         const batchRequestId = requestId.trim();
@@ -709,18 +739,19 @@ class ProblemContributionBulkHandler extends Handler {
             throw new ValidationError('role', null, localizedErrorText`role 只能是 verifier`);
         }
         const assigningVerifier = requestedRole === 'verifier';
-        if (assigningVerifier && scopesRaw?.trim()) {
+        if (assigningVerifier && (scopesRaw?.trim() || scopesByPidRaw !== undefined)) {
             throw new ValidationError('scopes', null, localizedErrorText`只读验题人分配不能同时携带贡献范围`);
         }
-        const scopes = assigningVerifier ? [] : parseContributionScopes(scopesRaw || '');
+        const scopesByPid = assigningVerifier ? null : contributionScopesByPid(pids, scopesRaw, scopesByPidRaw);
         const expectedRevisions = parseExpectedContributionRevisions(expectedRevisionsRaw, pids);
         const target = await UserModel.getById(domainId, uid);
         if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
         await ProblemModel.refreshProblemAcl(this.user, domainId);
         ProblemModel.assertProblemAclDomain(this.user, domainId);
 
-        const preflight: Array<{ pdoc: any; revision: number }> = [];
+        const preflight: Array<{ pdoc: any; revision: number; scopes: ProblemContributionScope[] }> = [];
         for (const pid of pids) {
+            const scopes = scopesByPid ? scopesByPid.get(pid)! : [];
             const pdoc = await ProblemModel.get(domainId, pid);
             if (!pdoc) throw localizeError(new NotFoundError(`题目 ${pid} 不存在`), '题目 {0} 不存在', pid);
             const revision = Number(pdoc.structureRevision ?? 0);
@@ -736,7 +767,7 @@ class ProblemContributionBulkHandler extends Handler {
                         : localizedErrorText`无权分配题目 ${pdoc.pid || pid} 的贡献范围`,
                 );
             }
-            preflight.push({ pdoc, revision });
+            preflight.push({ pdoc, revision, scopes });
         }
 
         if (assigningVerifier) {
@@ -752,13 +783,14 @@ class ProblemContributionBulkHandler extends Handler {
             scope: ProblemContributionScope;
         }> = [];
         const notified: Array<{ pdoc: any; scopes: ProblemContributionScope[] }> = [];
-        for (const { pdoc, revision } of preflight) {
+        for (const { pdoc, revision, scopes } of preflight) {
             const completedScopes: ProblemContributionScope[] = [];
+            const addedScopes: ProblemContributionScope[] = [];
             for (const scope of scopes) {
                 const mutationId = deriveContributionMutationId(batchRequestId, 'problem-contribution-assign', domainId, pdoc.docId, uid, scope);
                 let rejected: Error | null = null;
                 try {
-                    await ProblemModel.withAuthorizedWriteClaim(
+                    const applied = await ProblemModel.withAuthorizedWriteClaim(
                         domainId,
                         pdoc.docId,
                         this.user,
@@ -787,7 +819,7 @@ class ProblemContributionBulkHandler extends Handler {
                                     batchRequestId,
                                     result: 'attempt',
                                 });
-                                await permitsModel.assignContribution({
+                                const result = await permitsModel.assignContributionWithResult({
                                     domainId,
                                     pid: current.docId,
                                     uid,
@@ -797,6 +829,7 @@ class ProblemContributionBulkHandler extends Handler {
                                     requestId: mutationId,
                                     writeClaimRequestId: claim.requestId,
                                 });
+                                return result.applied;
                             } catch (error) {
                                 rejected = error instanceof Error ? error : new Error(String(error));
                             }
@@ -805,13 +838,15 @@ class ProblemContributionBulkHandler extends Handler {
                     );
                     if (rejected) throw rejected;
                     completedScopes.push(scope);
+                    if (applied) addedScopes.push(scope);
                     logger.info(
-                        'Problem contribution batch changed domain=%s pid=%d actor=%d target=%d scope=%s result=success requestId=%s batchRequestId=%s',
+                        'Problem contribution batch domain=%s pid=%d actor=%d target=%d scope=%s result=%s requestId=%s batchRequestId=%s',
                         domainId,
                         pdoc.docId,
                         this.user._id,
                         uid,
                         scope,
+                        applied ? 'applied' : 'replay',
                         mutationId,
                         batchRequestId,
                     );
@@ -837,7 +872,7 @@ class ProblemContributionBulkHandler extends Handler {
                     break;
                 }
             }
-            if (completedScopes.length) notified.push({ pdoc, scopes: completedScopes });
+            if (addedScopes.length) notified.push({ pdoc, scopes: addedScopes });
             if (completedScopes.length === scopes.length) succeededPids.push(pdoc.docId);
         }
 

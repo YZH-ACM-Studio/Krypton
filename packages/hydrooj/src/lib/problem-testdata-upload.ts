@@ -1,6 +1,7 @@
 import type { Readable } from 'stream';
 import fs from 'fs-extra';
 import yaml from 'js-yaml';
+import { assignSubtaskScores, isRecord } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import { isProblemConfigFilename } from './problem-config';
 
@@ -9,13 +10,6 @@ function isMissingUploadFile(error: unknown): boolean {
     if ((error as { code?: unknown }).code === 'ENOENT') return true;
     const message = (error as { message?: unknown }).message;
     return typeof message === 'string' && message.startsWith('ENOENT:');
-}
-
-function distributeDefaultSubtaskScores(total: number, count: number): number[] {
-    if (count <= 0) return [];
-    const base = Math.floor(total / count);
-    const remainder = total - base * count;
-    return Array.from({ length: count }, (_, idx) => (idx < count - remainder ? base : base + 1));
 }
 
 /**
@@ -29,33 +23,21 @@ export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void
     const subtasks = parsed.subtasks;
     if (!Array.isArray(subtasks) || subtasks.length === 0) return;
 
-    let explicitTotal = 0;
-    let implicitCount = 0;
-    for (const item of subtasks) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const score = (item as { score?: unknown }).score;
-        if (typeof score === 'number' && Number.isFinite(score) && score > 0) {
-            explicitTotal += score;
-        } else {
-            implicitCount++;
+    const inputs = subtasks.map((item: unknown, index) => {
+        if (!isRecord(item)) throw new ValidationError('config', null, localizedErrorText`子任务 #${index + 1} 必须是对象`);
+        const label = String(item.id ?? index + 1);
+        const score = item.score ?? 0;
+        if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) {
+            throw new ValidationError('config', null, localizedErrorText`子任务 ${label} 的分值必须是非负数`);
         }
-    }
-    const implicitScores = distributeDefaultSubtaskScores(Math.max(100 - explicitTotal, 0), implicitCount);
-    let implicitIdx = 0;
+        return { id: Number(item.id), score, label, item };
+    });
 
-    for (let i = 0; i < subtasks.length; i++) {
-        const item = subtasks[i];
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const subtask = item as { id?: unknown; type?: unknown; score?: unknown; cases?: unknown };
-        const effectiveScore =
-            typeof subtask.score === 'number' && Number.isFinite(subtask.score) && subtask.score > 0
-                ? subtask.score
-                : (implicitScores[implicitIdx++] ?? 0);
+    for (const { item: subtask, label: subtaskLabel, score: effectiveScore } of assignSubtaskScores(inputs)) {
         const effectiveType = subtask.type === undefined || subtask.type === null || subtask.type === '' ? 'min' : subtask.type;
         if (effectiveType !== 'min') continue;
         if (!Array.isArray(subtask.cases) || subtask.cases.length === 0) continue;
 
-        const subtaskLabel = typeof subtask.id === 'number' || typeof subtask.id === 'string' ? String(subtask.id) : String(i + 1);
         for (let j = 0; j < subtask.cases.length; j++) {
             const rawCase = subtask.cases[j];
             if (!rawCase || typeof rawCase !== 'object' || Array.isArray(rawCase)) continue;

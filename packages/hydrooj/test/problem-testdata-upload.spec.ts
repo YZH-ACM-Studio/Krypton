@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
+import { normalizeSubtasks } from '@hydrooj/common';
 import { normalizeProblemTestdataUpload } from '../src/lib/problem-testdata-upload';
 
 describe('P3.13 problem testdata config boundary', () => {
@@ -43,6 +44,23 @@ describe('P3.13 problem testdata config boundary', () => {
     it('rejects malformed or non-object config instead of storing latent failures', async () => {
         await assert.rejects(normalizeProblemTestdataUpload('config.yaml', Buffer.from('type: [')), hasDetail('配置 YAML 无法解析'));
         await assert.rejects(normalizeProblemTestdataUpload('config.yaml', Buffer.from('default')), hasDetail('配置 YAML 必须是对象'));
+    });
+
+    it('agrees with judge scoring for out-of-order bundled subtasks, including the remainder', async () => {
+        const input = (scores: number[], fixed?: number) => [3, 1, 2].map((id, index) => ({
+            id, type: 'min' as const, score: id === 1 ? fixed : undefined,
+            cases: [{ input: `${id}.in`, output: `${id}.out`, score: scores[index] }],
+        }));
+        const upload = (subtasks: ReturnType<typeof input>) =>
+            normalizeProblemTestdataUpload('config.yaml', Buffer.from(JSON.stringify({ subtasks })));
+        await assert.rejects(upload(input([33, 33, 34])), hasDetail('子任务 2 .*子任务分值（33）'));
+        await assert.rejects(upload(input([33, 33, 33])), hasDetail('子任务 3 .*子任务分值（34）'));
+        for (const tasks of [input([34, 33, 33]), input([]), input([40, 21, 39], 21)]) {
+            await upload(tasks);
+            const normalized = normalizeSubtasks(tasks, (name) => name);
+            assert.deepEqual(normalized.map((task) => task.id), [1, 2, 3]);
+            assert.equal(normalized.reduce((total, task) => total + Math.min(task.score, task.cases[0].score), 0), 100);
+        }
     });
 
     it('rejects type: min (and default omitted-type) subtasks when any case specifies a score different from subtask.score', async () => {

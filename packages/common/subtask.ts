@@ -164,6 +164,14 @@ export interface NormalizedSubtask extends Required<ParsedSubtask> {
     memory: number;
 }
 
+/** Assign the remainder in judge order without changing the source manifest's case order. */
+export function assignSubtaskScores<T extends { id?: number; score?: number }>(subtasks: readonly T[]) {
+    const ordered = [...subtasks].sort((a, b) => a.id! - b.id!);
+    const total = ordered.reduce((sum, task) => sum + (task.score || 0), 0);
+    const defaults = getScore(Math.max(100 - total, 0), ordered.filter((task) => !task.score).length);
+    return ordered.map((task) => ({ ...task, score: task.score || (defaults.next().value as number) }));
+}
+
 export function normalizeSubtasks(
     subtasks: ParsedSubtask[],
     checkFile: (name: string, errMsg: string) => string,
@@ -173,18 +181,15 @@ export function normalizeSubtasks(
     timeRate = 1,
     memoryRate = 1,
 ): NormalizedSubtask[] {
-    subtasks.sort((a, b) => a.id! - b.id!);
-    const subtaskScore = getScore(Math.max(100 - Math.sum(subtasks.map((i) => i.score || 0)), 0), subtasks.filter((i) => !i.score).length);
-    return subtasks.map((s, id) => {
+    return assignSubtaskScores(subtasks).map((s, id) => {
         s.cases.sort((a, b) => a.id! - b.id!);
-        const score = s.score || (subtaskScore.next().value as number);
+        const { score } = s;
         const caseScore = getScore(Math.max(score - Math.sum(s.cases.map((i) => i.score || 0)), 0), s.cases.filter((i) => !i.score).length);
         return {
             id: id + 1,
             if: [],
             ...s,
             type: Object.hasOwn(s, 'type') ? s.type : 'min',
-            score,
             time: parseTimeMS(s.time || time, !ignoreParseError) * timeRate,
             memory: parseMemoryMB(s.memory || memory, !ignoreParseError) * memoryRate,
             cases: s.cases.map((c, index) => ({

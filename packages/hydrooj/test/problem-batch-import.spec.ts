@@ -351,7 +351,19 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
             await fsp.writeFile(configPath, yaml.dump(cleanMinConfig));
             await validateProblemBatchManifest(filename);
 
+            const shuffled = (scores: number[]) => ({
+                ...config,
+                subtasks: [3, 1, 2].map((id, index) => ({
+                    id, type: 'min',
+                    cases: cases.slice(index * 3, index === 2 ? undefined : (index + 1) * 3)
+                        .map((testcase) => ({ ...testcase, score: scores[index] })),
+                })),
+            });
+            await fsp.writeFile(configPath, yaml.dump(shuffled([34, 33, 33])));
+            await validateProblemBatchManifest(filename);
+
             const invalidConfigs = [
+                shuffled([33, 33, 34]),
                 { ...config, cases },
                 { ...config, subtasks: [{ type: 'sum', cases: [] }] },
                 { ...config, subtasks: [{ type: 'sum', cases: cases.slice(1) }] },

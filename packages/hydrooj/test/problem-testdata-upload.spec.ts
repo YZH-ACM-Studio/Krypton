@@ -55,7 +55,11 @@ describe('P3.13 problem testdata config boundary', () => {
             normalizeProblemTestdataUpload('config.yaml', Buffer.from(JSON.stringify({ subtasks })));
         await assert.rejects(upload(input([33, 33, 34])), hasDetail('子任务 2 .*子任务分值（33）'));
         await assert.rejects(upload(input([33, 33, 33])), hasDetail('子任务 3 .*子任务分值（34）'));
-        for (const tasks of [input([34, 33, 33]), input([]), input([40, 21, 39], 21), input([], 21.5), input([39.5, 21.5, 39], 21.5)]) {
+        await assert.rejects(upload(input([39.899, 21.1, 39], 21.1)), hasDetail('子任务 3 .*子任务分值（39.9）'));
+        for (const tasks of [
+            input([34, 33, 33]), input([]), input([40, 21, 39], 21), input([], 21.5), input([39.5, 21.5, 39], 21.5),
+            input([39.9, 21.1, 39], 21.1), input([39.6, 21.4, 39], 21.4),
+        ]) {
             await upload(tasks);
             const normalized = normalizeSubtasks(tasks, (name) => name);
             assert.deepEqual(normalized.map((task) => task.id), [1, 2, 3]);

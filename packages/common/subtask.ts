@@ -76,14 +76,23 @@ const SubtaskMatcher: MatchRule[] = [
     },
 ];
 
-function* getScore(totalScore: number, count: number) {
-    let remaining = totalScore;
-    for (let left = count; left > 0; left--) {
-        // The last item also receives any fractional remainder from explicit scores.
-        const score = left === 1 ? remaining : Math.floor(remaining / left);
-        remaining -= score;
+function* getScore(total: number, items: readonly { score?: number }[]) {
+    // Use the finest decimal unit that keeps 100 points within Number.MAX_SAFE_INTEGER.
+    // This makes 100 - 21.1 - 39 match an explicit 39.9 exactly.
+    const scale = 1e13;
+    let remaining = Math.round(total * scale);
+    let count = 0;
+    for (const { score } of items) {
+        if (score) remaining -= Math.round(score * scale);
+        else count++;
+    }
+    remaining = Math.max(0, remaining);
+    for (let left = count; left > 1; left--) {
+        const score = Math.floor(remaining / scale / left);
+        remaining -= score * scale;
         yield score;
     }
+    yield remaining / scale;
 }
 
 interface ParsedCase {
@@ -168,8 +177,7 @@ export interface NormalizedSubtask extends Required<ParsedSubtask> {
 /** Assign the remainder in judge order without changing the source manifest's case order. */
 export function assignSubtaskScores<T extends { id?: number; score?: number }>(subtasks: readonly T[]) {
     const ordered = [...subtasks].sort((a, b) => a.id! - b.id!);
-    const total = ordered.reduce((sum, task) => sum + (task.score || 0), 0);
-    const defaults = getScore(Math.max(100 - total, 0), ordered.filter((task) => !task.score).length);
+    const defaults = getScore(100, ordered);
     return ordered.map((task) => ({ ...task, score: task.score || (defaults.next().value as number) }));
 }
 
@@ -185,7 +193,7 @@ export function normalizeSubtasks(
     return assignSubtaskScores(subtasks).map((s, id) => {
         s.cases.sort((a, b) => a.id! - b.id!);
         const { score } = s;
-        const caseScore = getScore(Math.max(score - Math.sum(s.cases.map((i) => i.score || 0)), 0), s.cases.filter((i) => !i.score).length);
+        const caseScore = getScore(score, s.cases);
         return {
             id: id + 1,
             if: [],

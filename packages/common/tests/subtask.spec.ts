@@ -43,6 +43,13 @@ describe('subtask', () => {
         expect(task.cases.map((testcase) => testcase.score)).to.deep.equal([2.5, 3, 4.5]);
     });
 
+    it('assigns decimal remainders at the precision of the configured scores', () => {
+        const [task] = normalizeSubtasks([{ type: 'sum', score: 10.1, cases: [{ score: 2.3 }, {}, {}] }], (name) => name);
+        expect(task.cases.map((testcase) => testcase.score)).to.deep.equal([2.3, 3, 4.8]);
+        const parts = normalizeSubtasks([21.1, undefined, undefined].map((score) => ({ type: 'min', score, cases: [] })), (name) => name);
+        expect(parts.map((part) => part.score)).to.deep.equal([21.1, 39, 39.9]);
+    });
+
     it('1_1.in/1_1.out', () => {
         shouldFindTestcase(['1_1.in', '1_1.out'], { subtask: 1, id: 1 });
     });

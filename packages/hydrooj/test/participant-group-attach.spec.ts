@@ -211,6 +211,7 @@ interface Editor {
     tdoc?: ContestDocument;
     request: { body: Record<string, unknown>; headers: Record<string, string>; method: string; path: string; ip: string };
     response: { body: Record<string, unknown>; template?: string; redirect?: string };
+    checkPerm(perm: bigint): void;
     get(...args: unknown[]): Promise<unknown>;
     postUpdate(...args: unknown[]): Promise<unknown>;
 }
@@ -320,7 +321,7 @@ function restrictedHomeworkUser(id = teacherId) {
 }
 
 function restrictedContestUser(id = teacherId) {
-    return makeUser({ id, perms: [PERM.PERM_CREATE_CONTEST] });
+    return makeUser({ id, perms: [PERM.PERM_CREATE_CONTEST, PERM.PERM_EDIT_CONTEST_SELF] });
 }
 
 function homeworkDocument(groupIds: unknown, extra: Partial<HomeworkDocument> = {}): HomeworkDocument {
@@ -376,6 +377,9 @@ function makeEditor(HandlerClass: new (...args: unknown[]) => Editor, user = res
     };
     const handler = new HandlerClass(context, { parallel: async () => undefined });
     handler.user = user;
+    handler.checkPerm = (perm) => {
+        if (!user.hasPerm(perm)) throw new Error(`Editor lacks permission ${perm}`);
+    };
     handler.domain = { _id: domainId };
     if (tdoc) handler.tdoc = tdoc;
     return handler;
@@ -389,65 +393,25 @@ function homeworkArgs(tid: ObjectId | null, mode: 'none' | 'groups', groups: str
     return ['forged-domain', tid, '2099-01-01', '08:00', '2099-01-08', '23:59', 1, {}, '作业', '', '', false, [], [], [], mode, groups, fromCourse, chapter];
 }
 
-function contestArgs(tid: ObjectId | null, mode: 'none' | 'schools' | 'groups', groups: string[] = [], schools: string[] = []) {
-    return [
-        'forged-domain',
-        tid,
-        '2099-01-01',
-        '08:00',
-        2,
-        'Contest',
-        'Body',
-        'acm',
-        '',
-        false,
-        '',
-        false,
-        [],
-        false,
-        null,
-        null,
-        [],
-        false,
-        false,
-        false,
-        null,
-        [],
-        false,
-        'open',
-        'strict',
-        false,
-        false,
-        'strict',
-        '',
-        '',
-        '',
-        false,
-        null,
-        false,
-        null,
-        null,
-        true,
-        false,
-        true,
-        null,
-        '',
-        mode,
-        schools,
-        groups,
-        null,
-        null,
-        '',
-        null,
-    ];
-}
-
 async function saveHomework(handler: Editor, tid: ObjectId | null, mode: 'none' | 'groups', groups: string[], fromCourse?: ObjectId, chapter = 0) {
     return handler.postUpdate(...homeworkArgs(tid, mode, groups, fromCourse, chapter));
 }
 
 async function saveContest(handler: Editor, tid: ObjectId | null, mode: 'none' | 'schools' | 'groups', groups: string[] = [], schools: string[] = []) {
-    return handler.postUpdate(...contestArgs(tid, mode, groups, schools));
+    return handler.postUpdate({
+        domainId: 'forged-domain',
+        tid: tid?.toHexString(),
+        beginAtDate: '2099-01-01',
+        beginAtTime: '08:00',
+        duration: 2,
+        title: 'Contest',
+        content: 'Body',
+        // Teachers can create exams and edit their existing ACM contests.
+        rule: tid ? 'acm' : 'exam',
+        participantScopeMode: mode,
+        participantSchoolIds: schools,
+        participantGroupIds: groups,
+    });
 }
 
 async function rejection(run: () => Promise<unknown>): Promise<InstanceType<typeof ValidationError>> {
@@ -550,7 +514,7 @@ describe('Participant group attach', { concurrency: false }, () => {
         const error = await rejection(() => using(() => saveContest(handler, null, 'groups', [otherId.toHexString()])));
         expectValidation(error, 'participantGroupIds', cannotUse('other-group'));
         expect(groupWrites).to.deep.equal([]);
-        expect(addCount).to.equal(1);
+        expect(addCount).to.equal(0);
     });
 
     it('keeping an already attached unattachable group is allowed', async () => {
@@ -617,10 +581,11 @@ describe('Participant group attach', { concurrency: false }, () => {
         const blank = await rejection(() => using(() => saveContest(makeEditor(ContestEditHandler, restrictedContestUser()), null, 'groups', [''])));
         expectFieldOnly(blank, 'participantGroupIds');
         expect(groupWrites).to.deep.equal([]);
-        expect(addCount).to.equal(1);
+        expect(addCount).to.equal(0);
 
         const spaces = await rejection(() => using(() => saveContest(makeEditor(ContestEditHandler, restrictedContestUser()), null, 'groups', ['  '])));
         expectFieldOnly(spaces, 'participantGroupIds');
+        expect(addCount).to.equal(0);
     });
 
     it('adding an archived group while keeping a stored group is rejected for a restricted actor', async () => {
@@ -650,6 +615,7 @@ describe('Participant group attach', { concurrency: false }, () => {
         expectValidation(contestError, 'participantGroupIds', invalidMessage);
         expect(contestError.code).to.not.equal(500);
         expect(groupWrites).to.deep.equal([]);
+        expect(addCount).to.equal(0);
     });
 
     it('stored ids that are not ObjectIds are ValidationError on save and edit get', async () => {
@@ -709,7 +675,7 @@ describe('Participant group attach', { concurrency: false }, () => {
         expectGroups('add', [archivedId, otherId]);
 
         groupWrites.length = 0;
-        const contestEditor = makeUser({ perms: [PERM.PERM_EDIT_CONTEST] });
+        const contestEditor = makeUser({ perms: [PERM.PERM_CREATE_CONTEST, PERM.PERM_EDIT_CONTEST] });
         await using(() => saveContest(makeEditor(ContestEditHandler, contestEditor), null, 'groups', [archivedId.toHexString()]));
         expectGroups('edit', [archivedId]);
 
@@ -728,11 +694,11 @@ describe('Participant group attach', { concurrency: false }, () => {
         const coursePermError = await rejection(() => using(() => saveHomework(makeEditor(HomeworkEditHandler, coursePerm), null, 'groups', [archivedId.toHexString()])));
         expectValidation(coursePermError, 'participantGroupIds', cannotUse('archived-group'));
 
-        const contestRoot = makeUser({ role: 'root', perms: [] });
+        const contestRoot = makeUser({ role: 'root', perms: [PERM.PERM_CREATE_CONTEST] });
         const contestRootError = await rejection(() => using(() => saveContest(makeEditor(ContestEditHandler, contestRoot), null, 'groups', [otherId.toHexString()])));
         expectValidation(contestRootError, 'participantGroupIds', cannotUse('other-group'));
 
-        const homeworkPerm = makeUser({ perms: [PERM.PERM_EDIT_HOMEWORK] });
+        const homeworkPerm = makeUser({ perms: [PERM.PERM_CREATE_CONTEST, PERM.PERM_EDIT_HOMEWORK] });
         const homeworkPermError = await rejection(() => using(() => saveContest(makeEditor(ContestEditHandler, homeworkPerm), null, 'groups', [archivedId.toHexString()])));
         expectValidation(homeworkPermError, 'participantGroupIds', cannotUse('archived-group'));
         expect(groupWrites).to.deep.equal([]);

@@ -1,7 +1,11 @@
 import { expect } from 'chai';
 import { readFileSync } from 'fs';
+import { ObjectId } from 'mongodb';
+import { rejects } from 'node:assert/strict';
 import { resolve } from 'path';
 import { describe, it } from 'node:test';
+import type { RecordDoc } from '../src/interface';
+import type { TrustedPracticeContextReference } from '../src/model/practice-integrity';
 
 const root = resolve(__dirname, '..');
 
@@ -22,17 +26,67 @@ describe('practice context submission contract', () => {
         expect(rejectionLog).to.include('canonicalContextId');
         expect(rejectionLog).not.to.include('practiceContextId,');
         expect(submitClass).to.match(/record\.add\([\s\S]*practiceContext,[\s\S]*\)/);
-        const finalContextCheck = submitClass.lastIndexOf('resolvePracticeContext(practiceContextId, tid)');
+        const finalContextCheck = submitClass.indexOf('this.resolvePracticeContext(practiceContextId, tid || this.virtualAttempt?.sourceContestId)');
         expect(finalContextCheck).to.be.greaterThan(submitClass.indexOf('parseStructuredRegionSubmission('));
         expect(finalContextCheck).to.be.greaterThan(submitClass.indexOf('storage.put('));
         expect(finalContextCheck).to.be.lessThan(submitClass.indexOf('record.add('));
-        expect(submitClass.match(/resolvePracticeContext\(practiceContextId, tid\)/g)).to.have.length(1);
+        expect(submitClass.match(/this\.resolvePracticeContext\(/g)).to.have.length(1);
     });
 
-    it('canonicalizes trusted references and rejects contest, pretest, or other non-judge Record callers', () => {
-        const record = readFileSync(resolve(root, 'src/model/record.ts'), 'utf8');
-        expect(record).to.include("if (args.contest || args.contestContext || args.type !== 'judge')");
-        expect(record).to.include('data.practiceContext = assertTrustedPracticeContextBinding(args.practiceContext, { domainId, uid, pid });');
+    it('only stores a canonical practice reference for a matching standalone judge submission', async (t) => {
+        const inserted: RecordDoc[] = [];
+        const collection = {
+            async insertOne(doc: RecordDoc) {
+                inserted.push(doc);
+                return { insertedId: doc._id };
+            },
+        };
+        const dependencies = {
+            'service/db': { collection: () => collection },
+            'model/problem': { claimStructureLockForSubmission: async () => ({ docId: 7, problemKind: 'programming', config: { type: 'default' } }) },
+            'model/domain': {},
+            'model/message': {},
+            'model/system': {},
+            'model/task': {},
+        };
+        const { Hydro, bus } = global;
+        t.after(() => { Object.assign(global, { Hydro, bus }); });
+        Object.assign(global, { Hydro: { model: {}, module: {}, ui: {} }, bus: { broadcast() {} } });
+        for (const [moduleName, stub] of Object.entries(dependencies)) {
+            const path = require.resolve(`../src/${moduleName}.ts`);
+            const original = require.cache[path];
+            t.after(() => {
+                if (original) require.cache[path] = original;
+                else delete require.cache[path];
+            });
+            require.cache[path] = { id: path, filename: path, loaded: true, exports: stub } as NodeModule;
+        }
+        const record = require('../src/model/record').default as typeof import('../src/model/record').default;
+        const scope = { containerKind: 'problemSet', containerId: new ObjectId(), scopeKind: 'stage', scopeId: 1 } as const;
+        const reference: TrustedPracticeContextReference = {
+            ...scope, domainId: 'school', uid: 42, pid: 7, mode: 'student', contextId: new ObjectId(),
+            targets: [{ ...scope, revisionId: new ObjectId(), revision: 2 }],
+        };
+        const submit = (options: Partial<Parameters<typeof record.add>[6]>) =>
+            record.add('school', 7, 42, 'cpp', 'code', false, { type: 'judge', practiceContext: reference, ...options });
+        const contest = new ObjectId();
+        for (const options of [
+            { contest }, { contestContext: contest }, { virtualAttemptId: new ObjectId(), sourceContestId: contest },
+        ]) {
+            await rejects(submit(options), { params: ['practiceContextId'] });
+        }
+        for (const type of ['pretest', 'rejudge', 'generate', 'manual', 'hack', 'verify'] as const) {
+            await rejects(submit({ type }), { params: [type === 'verify' ? 'type' : 'practiceContextId'] });
+        }
+        for (const mismatch of [{ domainId: 'other' }, { uid: 43 }, { pid: 8 }]) {
+            await rejects(submit({ practiceContext: { ...reference, ...mismatch } }), { reason: 'identity_mismatch' });
+        }
+        await rejects(submit({ practiceContext: { ...reference, targets: [] } }), { reason: 'context_integrity_mismatch' });
+        expect(inserted).to.have.length(0);
+        await submit({});
+        expect(inserted).to.have.length(1);
+        expect(inserted[0].practiceContext).to.deep.equal(reference);
+        expect(inserted[0].practiceContext?.targets[0]).not.to.equal(reference.targets[0]);
     });
 
     it('creates completion only from the asynchronous final judge event', () => {

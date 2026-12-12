@@ -14,10 +14,7 @@ class HomeworkGroupDirectory extends InMemoryStudentDirectory {
 }
 registerStudentDirectory(new HomeworkGroupDirectory());
 const homeworkAccessModule = require('../src/model/homework-access.ts');
-const actualBuiltin = require('../src/model/builtin.ts');
-
-const PERM = { PERM_VIEW_PROBLEM: 1n };
-const PRIV = { PRIV_USER_PROFILE: 1 };
+const { PERM, PRIV } = require('../src/model/builtin.ts') as typeof import('../src/model/builtin');
 const calls = {
     getList: [] as any[],
     getListStatus: [] as any[],
@@ -107,14 +104,8 @@ const errors = new Proxy({}, { get: () => GenericError });
 const homePath = require.resolve('../src/handler/home.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-    if (request === 'mongodb') {
-        return {
-            Binary: class Binary {
-                constructor(public buffer: Buffer) {}
-            },
-            ObjectId: class ObjectId {},
-        };
-    }
+    if (request === './contest' && parent.filename === homePath) return contestStub;
+    if (request === '../lib/container-visibility') return originalLoad.call(this, request, parent, isMain);
     if (request === '../error') return errors;
     if (request === '../lib/avatar') {
         return { __esModule: true, default: () => '', validate: () => true };
@@ -268,16 +259,15 @@ describe('P3.7 homepage homework scope', () => {
         const groupId = new MongoObjectId('aaaaaaaaaaaaaaaaaaaaaaaa');
         homeworkGroupIds = [groupId];
         const user = makeUser({
-            hasPerm: (...perms: bigint[]) =>
-                perms.some((perm) => perm === undefined || perm === PERM.PERM_VIEW_PROBLEM || perm === actualBuiltin.PERM.PERM_VIEW_HOMEWORK),
+            hasPerm: (...perms: bigint[]) => perms.includes(PERM.PERM_VIEW_HOMEWORK),
         });
         const handler = makeHandler(user);
 
         await handler.getHomework('system', 5);
 
         const query = calls.homeworkQueries[0].query;
-        const participantClause = query.$or[2].$and[1].$or[2];
-        expect(participantClause.participantScopeMode).to.equal('groups');
-        expect(participantClause.participantGroupIds.$in.map(String)).to.deep.equal([String(groupId)]);
+        expect(query.$or[2].$and).to.deep.include({
+            $or: [{ participantScopeMode: 'groups', participantGroupIds: { $in: [groupId] } }],
+        });
     });
 });

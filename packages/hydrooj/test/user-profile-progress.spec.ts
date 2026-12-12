@@ -56,23 +56,23 @@ describe('user profile completion histograms', () => {
         ).to.equal(1);
     });
 
-    it('counts public knowledge nodes from canonical ids and fails closed on malformed ids', () => {
+    it('counts each public node once per problem, keeps its course link and rejects malformed ids', () => {
         expect(
             knowledgeNodeCompletionCounts({
                 problems: [
-                    { docId: 1, knowledgeNodeIds: ['n-graph', 'n-dp'] },
-                    { docId: 2, knowledgeNodeIds: ['n-graph'] },
+                    { docId: 1, knowledgeNodeIds: ['n-graph', 'n-graph', 'n-process'] },
+                    { docId: 2, knowledgeNodeIds: ['n-graph', 'n-hidden'] },
                     { docId: 3 },
                 ],
                 publicNodes: [
-                    { id: 'n-graph', title: '图论', href: '/mindmap?map=m1', subtitle: '算法知识图谱' },
-                    { id: 'n-hidden', title: '隐藏' },
-                    { id: 'n-dp', title: '动态规划', href: '/mindmap?map=m1' },
+                    { id: 'n-graph', title: '图论', href: '/mindmap?course=algo', subtitle: '算法知识图谱' },
+                    { id: 'n-dp', title: '动态规划', href: '/mindmap?course=algo' },
+                    { id: 'n-process', title: '进程', href: '/mindmap?course=os' },
                 ],
             }),
         ).to.deep.equal([
-            { id: 'n-graph', title: '图论', count: 2, href: '/mindmap?map=m1', subtitle: '算法知识图谱' },
-            { id: 'n-dp', title: '动态规划', count: 1, href: '/mindmap?map=m1' },
+            { id: 'n-graph', title: '图论', count: 2, href: '/mindmap?course=algo', subtitle: '算法知识图谱' },
+            { id: 'n-process', title: '进程', count: 1, href: '/mindmap?course=os' },
         ]);
         expect(() => knowledgeNodeCompletionCounts({ problems: [{ docId: 8, knowledgeNodeIds: 'n-graph' }], publicNodes: [] })).to.throw(
             /invalid knowledgeNodeIds/,
@@ -89,7 +89,9 @@ describe('user profile completion histograms', () => {
         expect(source).to.include("'knowledgeNodeIds'");
         expect(source).to.match(/subtitle:\s*maps\.length > 1/);
         expect(source).not.to.match(/title:\s*maps\.length > 1 && mapTitle \?/);
-        expect(source).to.include('href: `/mindmap?map=$'.concat('{mapId}`'));
+        expect(source).to.include('profileCourseNodeId(node, nodesById, rootId)');
+        expect(source).to.include("if (course.courseVisibility === 'hidden') continue");
+        expect(source).to.match(/href:\s*`\/mindmap\?course=\$\{courseId\}`/);
         expect(source).to.include("'knowledgeMapId'");
         expect(source).to.include('knowledgeMapId: mapId');
     });
@@ -98,7 +100,7 @@ describe('user profile completion histograms', () => {
         expect(
             knowledgeNodeCompletionCounts({
                 problems: [{ docId: 1, knowledgeNodeIds: ['n-graph'], knowledgeMapId: 'map-a' }],
-                publicNodes: [{ id: 'n-graph', title: '图论', knowledgeMapId: 'map-b', href: '/mindmap?map=map-b' }],
+                publicNodes: [{ id: 'n-graph', title: '图论', knowledgeMapId: 'map-b', href: '/mindmap?course=algo' }],
             }),
         ).to.deep.equal([]);
     });

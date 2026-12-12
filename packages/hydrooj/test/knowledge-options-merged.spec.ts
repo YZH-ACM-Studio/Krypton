@@ -1,7 +1,9 @@
+import { PERM, PRIV, STATUS } from '@hydrooj/common';
 import { localizedErrorText } from '@hydrooj/framework';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { beforeEach, describe, it } from 'node:test';
+import { installSourceTemplateFixture } from './helpers/source-template-fixture';
 
 const Module = require('node:module') as {
     _load: (this: unknown, request: string, parent: NodeJS.Module | null, isMain: boolean) => unknown;
@@ -40,18 +42,11 @@ interface CompletionRow {
 }
 
 interface UserDetail {
-    user: { _id: number; hasPerm: (perm: bigint) => boolean };
+    user: { _id: number; hasPerm: (perm: bigint) => boolean; hasPriv: () => boolean };
     response: { body: { knowledgeNodeCompletions?: CompletionRow[] }; template?: string };
     UiContext: { extraTitleContent?: string };
     get(domainId: string, uid: number): Promise<void>;
 }
-
-const PERM = {
-    PERM_VIEW_PROBLEM: 1n,
-    PERM_VIEW_TRAINING: 2n,
-    PERM_VIEW_PROBLEM_SOLUTION: 4n,
-    PERM_VIEW_USER_PRIVATE_INFO: 8n,
-};
 
 const mergedMapId = new ObjectId('64c700000000000000000001');
 const mergedRootId = new ObjectId('64c700000000000000000010');
@@ -232,6 +227,7 @@ require.cache[documentPath] = {
     },
 } as NodeJS.Module;
 delete require.cache[authoringPath];
+installSourceTemplateFixture();
 
 const authoring = require(authoringPath) as typeof import('../src/model/managed-problem-authoring');
 
@@ -303,7 +299,9 @@ let DetailHandler: (new () => UserDetail) | undefined;
 
 Module._load = function load(request, parent, isMain) {
     if (parent?.filename === userPath) {
-        if (request === '../lib/user-profile-progress') return originalLoad.call(this, request, parent, isMain);
+        if (['../lib/user-profile-progress', '../lib/user-record-statistics', '../lib/user-solutions'].includes(request)) {
+            return originalLoad.call(this, request, parent, isMain);
+        }
         if (request === '../service/server') {
             return {
                 Handler: class Handler {},
@@ -313,13 +311,7 @@ Module._load = function load(request, parent, isMain) {
                 Types: new Proxy({}, { get: () => () => ({}) }),
             };
         }
-        if (request === '../model/builtin') {
-            return {
-                PERM,
-                PRIV: { PRIV_USER_PROFILE: 1, PRIV_EDIT_SYSTEM: 2, PRIV_REGISTER_USER: 4 },
-                STATUS: { STATUS_ACCEPTED: 1 },
-            };
-        }
+        if (request === '../model/builtin') return { PERM, PRIV, STATUS };
         if (request === '../model/problem') return problemModel;
         if (request === '../model/user') return userModel;
         if (request === '../model/token') return { async getMostRecentSessionByUid() { return null; } };
@@ -334,7 +326,7 @@ Module._load = function load(request, parent, isMain) {
                 },
             };
         }
-        if (request === '../model/record') return { coll: { aggregate: () => ({ async toArray() { return []; } }) } };
+        if (request === '../model/record') return { coll: { aggregate: () => ({ next: async () => null, toArray: async () => [] }) } };
         if (request.startsWith('.')) return inertModule();
     }
     return originalLoad.call(this, request, parent, isMain);
@@ -486,7 +478,7 @@ describe('profile knowledge progress', () => {
             },
         };
         const handler = new Detail();
-        handler.user = { _id: 7, hasPerm: (perm) => perm === PERM.PERM_VIEW_PROBLEM };
+        handler.user = { _id: 7, hasPerm: (perm) => perm === PERM.PERM_VIEW_PROBLEM, hasPriv: () => false };
         handler.response = { body: {} };
         handler.UiContext = {};
         await handler.get('system', 7);

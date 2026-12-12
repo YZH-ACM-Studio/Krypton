@@ -1,3 +1,4 @@
+import { PORTRAIT_MAX_SOURCES, suggestedPortraitSources } from '@hydrooj/common';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Award,
@@ -206,6 +207,13 @@ export function CoursePortraitTab({
     return list.filter((c) => `${c.title} ${PURPOSE_LABELS[c.purpose]}`.toLowerCase().includes(needle));
   }, [data?.candidateSources, sourceSearch]);
 
+  const pickerSources = useMemo(() => {
+    if (!data) return [];
+    return data.persisted ? data.config.sources : suggestedPortraitSources(data.candidateSources);
+  }, [data]);
+  const needsSelection = pickerSources.length > PORTRAIT_MAX_SOURCES;
+  const excessSources = draftSources.size - PORTRAIT_MAX_SOURCES;
+
   const invalidSourceSet = useMemo(
     () => new Set(data?.result.invalidSourceTids ?? []),
     [data?.result.invalidSourceTids],
@@ -273,18 +281,13 @@ export function CoursePortraitTab({
   };
 
   const openSourcePicker = () => {
-    if (!data) return;
-    const next = new Map<string, boolean>();
-    for (const s of data.config.sources) {
-      next.set(s.tid, s.optional);
-    }
-    setDraftSources(next);
+    setDraftSources(new Map(pickerSources.map((s) => [s.tid, s.optional])));
     setSourceSearch('');
     setSourceDialogOpen(true);
   };
 
   const confirmSourcePicker = async () => {
-    if (!data) return;
+    if (!data || excessSources > 0) return;
     const nextSources: PortraitSourceItem[] = [];
     for (const [tid, optional] of draftSources.entries()) {
       nextSources.push({ tid, optional });
@@ -357,6 +360,14 @@ export function CoursePortraitTab({
       {loading || !data ? (
         <Panel>
           <p className="text-sm text-fg-muted">正在加载课程学情画像…</p>
+        </Panel>
+      ) : needsSelection ? (
+        <Panel>
+          <EmptyState
+            title="请选择纳入画像的题目集"
+            description={`当前有 ${pickerSources.length} 份题目集，画像最多统计 ${PORTRAIT_MAX_SOURCES} 份。请取消勾选不需要的题目集。`}
+            action={<Button type="button" disabled={busy} onClick={openSourcePicker}>选择题目集</Button>}
+          />
         </Panel>
       ) : (
         <>
@@ -821,15 +832,20 @@ export function CoursePortraitTab({
             result={data.result}
             anonymousPoints={projectionAnonymousPoints}
           />
+        </>
+      )}
 
+      {data ? (
+        <>
           {/* 5. Add / Manage Candidate Sources Dialog */}
           <Dialog open={sourceDialogOpen} onOpenChange={setSourceDialogOpen}>
             <DialogContent size="lg">
               <DialogHeader>
                 <DialogTitle>选择纳入画像的题目集</DialogTitle>
                 <DialogDescription>
-                  仅列出本域已发布且您有管理或统计查看权限的作业、考试与比赛。勾选后可单独标记为「选做/拔高题」。
+                  最多选择 {PORTRAIT_MAX_SOURCES} 份已发布的作业、考试或比赛，勾选后可标记为「选做拔高」。
                 </DialogDescription>
+                {excessSources > 0 ? <Alert tone="warning">请至少取消 {excessSources} 份题目集后再确认。</Alert> : null}
               </DialogHeader>
               <DialogBody className="flex flex-col gap-3">
                 <SearchInput
@@ -848,6 +864,7 @@ export function CoursePortraitTab({
                         <div className="min-w-0 flex-1">
                           <Checkbox
                             checked={draftSources.has(tid)}
+                            disabled={!draftSources.has(tid) && excessSources >= 0}
                             onCheckedChange={(nextChecked) => {
                               setDraftSources((prev) => {
                                 const copy = new Map(prev);
@@ -857,7 +874,7 @@ export function CoursePortraitTab({
                               });
                             }}
                             label={`题目集 ${tid.slice(-6)}`}
-                            description={invalidSourceSet.has(tid) ? '已删除、转草稿或无访问权限（取消勾选即可清理）' : '已纳入但不在当前候选前 200 项内'}
+                            description={invalidSourceSet.has(tid) ? '已删除、转草稿或无访问权限（取消勾选即可清理）' : '已纳入但不在近期候选列表内'}
                           />
                         </div>
                         <Badge tone="warning" size="sm">
@@ -873,6 +890,7 @@ export function CoursePortraitTab({
                           <div className="min-w-0 flex-1">
                             <Checkbox
                               checked={checked}
+                              disabled={!checked && excessSources >= 0}
                               onCheckedChange={(nextChecked) => {
                                 setDraftSources((prev) => {
                                   const copy = new Map(prev);
@@ -908,10 +926,15 @@ export function CoursePortraitTab({
                 )}
               </DialogBody>
               <DialogFooter>
+                {needsSelection ? (
+                  <Button type="button" variant="ghost" onClick={() => setDraftSources(new Map())}>
+                    清空选择
+                  </Button>
+                ) : null}
                 <Button type="button" variant="secondary" onClick={() => setSourceDialogOpen(false)}>
                   取消
                 </Button>
-                <Button type="button" variant="primary" disabled={busy} onClick={() => void confirmSourcePicker()}>
+                <Button type="button" variant="primary" disabled={busy || excessSources > 0} onClick={() => void confirmSourcePicker()}>
                   确认并重算（已选 {draftSources.size} 份）
                 </Button>
               </DialogFooter>
@@ -1006,7 +1029,7 @@ export function CoursePortraitTab({
             </DialogContent>
           </Dialog>
         </>
-      )}
+      ) : null}
     </div>
   );
 }

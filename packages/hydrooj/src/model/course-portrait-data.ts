@@ -1,4 +1,4 @@
-import { ObjectId } from 'mongodb';
+import { type Filter, ObjectId } from 'mongodb';
 import {
     paperProblemMaximum,
     readStoredSetConfig,
@@ -10,9 +10,9 @@ import {
     type PortraitSourcePurpose,
     type StoredRound,
 } from '@hydrooj/common';
-import { ContestNotFoundError, localizedErrorText, PermissionError, ValidationError } from '../error';
+import { localizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
-import { loadTeacherContainerScope, teacherSeesContest } from '../lib/container-visibility';
+import { loadTeacherContainerScope, teacherSeesContest, type TeacherContainerScope } from '../lib/container-visibility';
 import type {
     PortraitEngineSourceInput,
     PortraitPracticeSubmission,
@@ -146,15 +146,12 @@ export function collectCourseDagTids(course: TrainingDoc): Set<string> {
     return set;
 }
 
-export async function canActorUsePortraitSource(
-    domainId: string,
+function canUsePublishedSource(
     actor: TeachActor,
-    course: TrainingDoc,
     cdoc: Tdoc,
-    cachedScope?: Awaited<ReturnType<typeof loadTeacherContainerScope>>,
-): Promise<boolean> {
-    if (String(cdoc.domainId) !== domainId) return false;
-    if (!isSourcePublished(cdoc)) return false;
+    dagSet: ReadonlySet<string>,
+    scope: TeacherContainerScope,
+): boolean {
     const teachType = teachTypeForDoc(cdoc);
     if (canManageTeachContainer(actor, teachType, cdoc)) return true;
     if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
@@ -162,48 +159,46 @@ export async function canActorUsePortraitSource(
     if (teachType !== 'homework' && actor.hasPerm(PERM.PERM_VIEW_HIDDEN_CONTEST)) return true;
 
     // Also allow homework/exam referenced in this course or another course managed by actor
-    const dagSet = collectCourseDagTids(course);
     if ((cdoc.rule === 'homework' || cdoc.rule === 'exam') && dagSet.has(cdoc.docId.toHexString())) {
         return true;
     }
-    const scope = cachedScope ?? (await loadTeacherContainerScope(domainId, actor._id));
     return teacherSeesContest(scope, cdoc);
 }
 
-export async function assertAuthorizedPortraitSources(
+async function loadSourceDocs(domainId: string, tids: readonly string[]): Promise<Tdoc[]> {
+    const ids = tids.filter((tid) => ObjectId.isValid(tid)).map((tid) => new ObjectId(tid));
+    if (!ids.length) return [];
+    const docs = await contest.getMulti(domainId, { docId: { $in: ids } }).toArray();
+    return docs.filter((c) => String(c.domainId) === domainId);
+}
+
+export interface PortraitSourceEdit {
+    actor: TeachActor;
+    previousSources: readonly PortraitSourceItem[];
+}
+
+async function assertAuthorizedPortraitSources(
     domainId: string,
     actor: TeachActor,
     course: TrainingDoc,
     sources: readonly PortraitSourceItem[],
-): Promise<Tdoc[]> {
-    if (sources.length === 0) return [];
+    docs: ReadonlyMap<string, Tdoc>,
+): Promise<void> {
+    if (sources.length === 0) return;
     const scope = await loadTeacherContainerScope(domainId, actor._id);
-    const docs: Tdoc[] = [];
+    const dagSet = collectCourseDagTids(course);
     for (const item of sources) {
-        const oid = new ObjectId(item.tid);
-        let cdoc: Tdoc | null = null;
-        try {
-            cdoc = await contest.get(domainId, oid);
-        } catch (error) {
-            if (error instanceof ContestNotFoundError || (error instanceof Error && error.name === 'ContestNotFoundError')) {
-                cdoc = null;
-            } else {
-                throw error;
-            }
-        }
-        if (!cdoc || String(cdoc.domainId) !== domainId) {
+        const cdoc = docs.get(item.tid);
+        if (!cdoc) {
             throw new ValidationError('sources', null, localizedErrorText`所选作业不存在或不属于当前域：${item.tid}`);
         }
         if (!isSourcePublished(cdoc)) {
             throw new ValidationError('sources', null, localizedErrorText`未发布的草稿题目集不能纳入画像：${cdoc.title}`);
         }
-        const allowed = await canActorUsePortraitSource(domainId, actor, course, cdoc, scope);
-        if (!allowed) {
+        if (!canUsePublishedSource(actor, cdoc, dagSet, scope)) {
             throw new PermissionError(PERM.PERM_EDIT_HOMEWORK);
         }
-        docs.push(cdoc);
     }
-    return docs;
 }
 
 async function detectSourcesWithSubmissions(
@@ -274,30 +269,30 @@ export async function listCandidatePortraitSources(
         || actor.hasPerm(PERM.PERM_EDIT_CONTEST)
         || actor.hasPerm(PERM.PERM_VIEW_HIDDEN_CONTEST);
 
-    let rawCandidates: Tdoc[];
-    if (seesAllHomework && seesAllContest) {
-        rawCandidates = await contest.getMulti(domainId, {}).sort({ beginAt: -1 }).limit(200).toArray();
-    } else {
+    const recentLimit = 200;
+    const filter: Filter<Tdoc> = {};
+    if (!seesAllHomework || !seesAllContest) {
         const refOids = [...new Set([...dagSet, ...scope.courseContestIds])]
             .filter((hex) => ObjectId.isValid(hex))
             .map((hex) => new ObjectId(hex));
-        const orClauses: Record<string, unknown>[] = [
+        const orClauses: Filter<Tdoc>[] = [
             { owner: actor._id },
             { maintainer: actor._id },
         ];
         if (seesAllHomework) orClauses.push({ rule: 'homework' });
         if (seesAllContest) orClauses.push({ rule: { $ne: 'homework' } });
         if (refOids.length > 0) orClauses.push({ docId: { $in: refOids } });
-        rawCandidates = await contest.getMulti(domainId, { $or: orClauses }).sort({ beginAt: -1 }).limit(200).toArray();
+        filter.$or = orClauses;
+    }
+    const rawCandidates: Tdoc[] = await contest.getMulti(domainId, filter).sort({ beginAt: -1 }).limit(recentLimit).toArray();
+    if (rawCandidates.length === recentLimit) {
+        const recent = new Set(rawCandidates.map((c) => c.docId.toHexString()));
+        const olderLinks = [...dagSet].filter((tid) => !recent.has(tid));
+        rawCandidates.push(...(await loadSourceDocs(domainId, olderLinks)));
     }
 
-    const authorized: Tdoc[] = [];
-    for (const cdoc of rawCandidates) {
-        if (!isSourcePublished(cdoc)) continue;
-        if (await canActorUsePortraitSource(domainId, actor, course, cdoc, scope)) {
-            authorized.push(cdoc);
-        }
-    }
+    const authorized = rawCandidates.filter((c) =>
+        String(c.domainId) === domainId && isSourcePublished(c) && canUsePublishedSource(actor, c, dagSet, scope));
 
     const hasSubSet = await detectSourcesWithSubmissions(
         domainId,
@@ -345,28 +340,24 @@ export async function collectCoursePortraitData(params: {
     course: TrainingDoc;
     sources: readonly PortraitSourceItem[];
     now: Date;
+    edit?: PortraitSourceEdit;
 }): Promise<CollectedCoursePortraitData> {
-    const { domainId, course, sources, now } = params;
+    const { domainId, course, sources, now, edit } = params;
+    const docs = await loadSourceDocs(domainId, sources.map((s) => s.tid));
+    const byTid = new Map(docs.map((c) => [c.docId.toHexString(), c]));
+
+    // Check additions against the same documents used for scoring. Deleted historical sources remain removable.
+    if (edit) {
+        const previous = new Set(edit.previousSources.map((s) => s.tid));
+        await assertAuthorizedPortraitSources(domainId, edit.actor, course, sources.filter((s) => !previous.has(s.tid)), byTid);
+    }
+
     const validDocs: Array<{ item: PortraitSourceItem; cdoc: Tdoc }> = [];
     const invalidSourceTids: string[] = [];
 
     for (const item of sources) {
-        if (!ObjectId.isValid(item.tid)) {
-            invalidSourceTids.push(item.tid);
-            continue;
-        }
-        const oid = new ObjectId(item.tid);
-        let cdoc: Tdoc | null = null;
-        try {
-            cdoc = await contest.get(domainId, oid);
-        } catch (error) {
-            if (error instanceof ContestNotFoundError || (error instanceof Error && error.name === 'ContestNotFoundError')) {
-                cdoc = null;
-            } else {
-                throw error;
-            }
-        }
-        if (!cdoc || String(cdoc.domainId) !== domainId || !isSourcePublished(cdoc)) {
+        const cdoc = byTid.get(item.tid);
+        if (!cdoc || !isSourcePublished(cdoc)) {
             invalidSourceTids.push(item.tid);
             continue;
         }

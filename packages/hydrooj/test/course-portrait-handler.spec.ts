@@ -1,4 +1,4 @@
-import { presetSettings, SET_CONFIG_SCHEMA_VERSION } from '@hydrooj/common';
+import { PORTRAIT_MAX_SOURCES, presetSettings, SET_CONFIG_SCHEMA_VERSION } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { beforeEach, describe, it } from 'node:test';
@@ -53,6 +53,8 @@ let statusDocs: any[] = [];
 const problemDocs = new Map<number, any>();
 let recordFindCount = 0;
 let recordAggregateCount = 0;
+let individualSourceReads = 0;
+const sourceBatchSizes: number[] = [];
 
 function docKey(domainId: string, id: ObjectId | string): string {
     const hex = id instanceof ObjectId ? id.toHexString() : String(id);
@@ -332,6 +334,7 @@ const trainingStub = {
 
 const contestStub = {
     async get(domainId: string, tid: ObjectId) {
+        individualSourceReads++;
         const found = contestsStore.get(docKey(domainId, tid));
         if (!found) {
             const err = new Error('ContestNotFoundError');
@@ -341,6 +344,7 @@ const contestStub = {
         return found;
     },
     getMulti(domainId: string, filter: Record<string, any> = {}) {
+        if (filter.docId?.$in) sourceBatchSizes.push(filter.docId.$in.length);
         const all = [...contestsStore.values()].filter((c) => c.domainId === domainId && matchesSimpleFilter(c, filter));
         return makeCursor(all);
     },
@@ -882,6 +886,21 @@ function seedFixture() {
     };
 }
 
+function seedPortraitSources(count: number) {
+    const { courseId, hw1Id } = seedFixture();
+    const course = coursesStore.get(docKey(DOMAIN_ID, courseId));
+    const tids: ObjectId[] = course.dag[0].tids;
+    const base = contestsStore.get(docKey(DOMAIN_ID, hw1Id));
+    while (tids.length < count) {
+        const tid = new ObjectId();
+        tids.push(tid);
+        contestsStore.set(docKey(DOMAIN_ID, tid), { ...base, docId: tid, title: `作业 ${tids.length}` });
+        recordDocs.push({ ...recordDocs[0], contest: tid });
+    }
+    const teacher = makeActor(TEACHER_A_UID, [PERM.PERM_CREATE_COURSE, PERM.PERM_CREATE_HOMEWORK, PERM.PERM_EDIT_HOMEWORK_SELF]);
+    return { teacher, courseId, tids };
+}
+
 beforeEach(() => {
     coursesStore.clear();
     contestsStore.clear();
@@ -893,10 +912,88 @@ beforeEach(() => {
     problemDocs.clear();
     recordFindCount = 0;
     recordAggregateCount = 0;
+    sourceBatchSizes.length = 0;
+    individualSourceReads = 0;
     rosterStudents = [];
 });
 
 describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', { concurrency: false }, () => {
+    it('previews 64 sources, then authorizes and computes in one batch inside the revision check', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { teacher, courseId } = seedPortraitSources(PORTRAIT_MAX_SOURCES);
+            const preview = instantiateHandler(CoursePortraitHandler, teacher);
+            await preview.get(DOMAIN_ID, courseId, '');
+            const { config } = preview.response.body;
+            expect(config.sources).to.have.length(PORTRAIT_MAX_SOURCES);
+            expect(portraitStore.size).to.equal(0);
+            const previewReads = individualSourceReads;
+            individualSourceReads = 0;
+            sourceBatchSizes.length = 0;
+            const input = {
+                expectedRevision: 0,
+                sources: [...config.sources].reverse(),
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            };
+            const save = instantiateHandler(CoursePortraitConfigHandler, teacher, input);
+            await save.post(DOMAIN_ID, courseId);
+            expect(save.response.body.config.sources).to.deep.equal(input.sources);
+            expect(save.response.body.result.closedSourceCount + save.response.body.result.ongoingSourceCount).to.equal(PORTRAIT_MAX_SOURCES);
+            const stale = instantiateHandler(CoursePortraitConfigHandler, teacher, input);
+            await expectError(() => stale.post(DOMAIN_ID, courseId), CoursePortraitConflictError);
+            expect(individualSourceReads).to.equal(0);
+            expect(previewReads).to.equal(0);
+            expect(sourceBatchSizes).to.deep.equal([PORTRAIT_MAX_SOURCES]);
+        });
+    });
+
+    it('keeps all 65 candidates available and requires a teacher selection before saving, refreshing or exporting', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { teacher, courseId, tids } = seedPortraitSources(PORTRAIT_MAX_SOURCES + 1);
+            const preview = instantiateHandler(CoursePortraitHandler, teacher);
+            await preview.get(DOMAIN_ID, courseId, '');
+            const { config, candidateSources, result } = preview.response.body;
+            expect(candidateSources.filter((s: { inCourseDag: boolean }) => s.inCourseDag)).to.have.length(tids.length);
+            expect(config.sources).to.deep.equal([]);
+            expect(result.emptyReason).to.equal('no_sources');
+            const save = instantiateHandler(CoursePortraitConfigHandler, teacher, {
+                expectedRevision: 0,
+                sources: tids.map((tid) => ({ tid: tid.toHexString(), optional: false })),
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await expectError(() => save.post(DOMAIN_ID, courseId), ValidationError);
+            const refresh = instantiateHandler(CoursePortraitRefreshHandler, teacher);
+            await expectError(() => refresh.post(DOMAIN_ID, courseId), ValidationError);
+            const csv = instantiateHandler(CoursePortraitCsvHandler, teacher);
+            await expectError(() => csv.get(DOMAIN_ID, courseId), ValidationError);
+            expect(portraitStore.size).to.equal(0);
+            expect(sourceBatchSizes).to.deep.equal([]);
+        });
+    });
+
+    it('includes the entire course when newer unrelated assignments fill the recent list', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { teacher, courseId, tids } = seedPortraitSources(PORTRAIT_MAX_SOURCES + 1);
+            const assignment = contestsStore.get(docKey(DOMAIN_ID, tids[0]));
+            for (let i = 0; i < 200; i++) {
+                const docId = new ObjectId();
+                contestsStore.set(docKey(DOMAIN_ID, docId), { ...assignment, docId, beginAt: new Date() });
+            }
+            const preview = instantiateHandler(CoursePortraitHandler, teacher);
+            await preview.get(DOMAIN_ID, courseId, '');
+            const linked = preview.response.body.candidateSources.filter((s: { inCourseDag: boolean }) => s.inCourseDag);
+            expect(linked).to.have.length(tids.length);
+            expect(preview.response.body.config.sources).to.deep.equal([]);
+            expect(individualSourceReads).to.equal(0);
+            expect(sourceBatchSizes).to.deep.equal([tids.length]);
+        });
+    });
+
     it('enforces write/CSV permission gates: students are rejected with PermissionError on config, refresh, and csv', async () => {
         await withStudentDirectory(directoryAdapter, async () => {
             const { courseId, hw1Id } = seedFixture();

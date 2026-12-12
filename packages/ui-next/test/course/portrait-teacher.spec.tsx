@@ -1,3 +1,4 @@
+import { PORTRAIT_MAX_SOURCES } from '@hydrooj/common';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -423,6 +424,42 @@ describe('course portrait teacher workbench & classroom projection mode', () => 
   afterEach(() => {
     document.documentElement.removeAttribute('style');
     window.history.replaceState(null, '', '/');
+  });
+
+  it('keeps all 65 suggestions in the picker and lets the teacher exclude one before computing', async () => {
+    const base = basePortraitPayload();
+    const candidateSources = Array.from({ length: PORTRAIT_MAX_SOURCES + 1 }, (_, i) => ({
+      ...base.candidateSources[0],
+      tid: (i + 1).toString(16).padStart(24, '0'),
+      title: i === 0 ? '拔高题' : `练习 ${i + 1}`,
+    }));
+    currentServerState = basePortraitPayload({
+      persisted: false,
+      config: { ...base.config, sources: [], revision: 0 },
+      candidateSources,
+      result: { ...base.result, mode: 'empty', emptyReason: 'no_sources' },
+    });
+    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit?tab=portrait`);
+    const user = userEvent.setup();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(makeEditorData())}>
+        <CourseEditPage />
+      </BootstrapProvider>,
+    );
+    await user.click(await screen.findByRole('button', { name: '选择题目集' }));
+    const picker = within(await screen.findByRole('dialog', { name: '选择纳入画像的题目集' }));
+    expect(picker.getByText(/请至少取消 1 份/)).toBeTruthy();
+    const confirm = picker.getByRole('button', { name: /确认并重算/ });
+    expect(confirm.hasAttribute('disabled')).toBe(true);
+    expect(configPosts).toHaveLength(0);
+    const last = picker.getByRole('checkbox', { name: /练习 65/ });
+    await user.click(last);
+    expect(last.hasAttribute('disabled')).toBe(true);
+    expect(confirm.hasAttribute('disabled')).toBe(false);
+    await user.click(confirm);
+    await waitFor(() => expect(configPosts).toHaveLength(1));
+    expect(configPosts[0].sources).toEqual(candidateSources.slice(0, -1).map(({ tid }, i) => ({ tid, optional: i === 0 })));
+    expect(await screen.findByText(/已选 64 份作业/)).toBeTruthy();
   });
 
   it('hot-updates config on publish switch, speed-burst switch, optional toggle, source picker, cluster rename, and refresh without snapshot jargon', async () => {

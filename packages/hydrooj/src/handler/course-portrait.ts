@@ -3,10 +3,11 @@ import { ObjectId } from 'mongodb';
 import {
     parseCoursePortraitConfigInput,
     PORTRAIT_ARCHETYPE_DEFAULTS,
+    PORTRAIT_MAX_SOURCES,
+    suggestedPortraitSources,
     type CoursePortraitConfig,
     type CoursePortraitResult,
     type PortraitCandidateSource,
-    type PortraitSourceItem,
     type StudentPortraitClusterView,
     type StudentPortraitResponse,
     type StudentPortraitScatterPoint,
@@ -35,10 +36,10 @@ import {
     saveCoursePortraitCas,
 } from '../model/course-portrait';
 import {
-    assertAuthorizedPortraitSources,
     collectCoursePortraitData,
     listCandidatePortraitSources,
     loadStudentIdentitiesByUids,
+    type PortraitSourceEdit,
     type StudentIdentityView,
 } from '../model/course-portrait-data';
 import * as oplog from '../model/oplog';
@@ -242,13 +243,27 @@ function serializeTeacherPortrait(params: {
     };
 }
 
-function autoPreselectSources(candidates: readonly PortraitCandidateSource[]): PortraitSourceItem[] {
-    return candidates
-        .filter((c) => c.inCourseDag && c.hasSubmissions)
-        .map((c) => ({
-            tid: c.tid,
-            optional: /拔高|提高|选做/.test(c.title),
-        }));
+function initialPortraitConfig(
+    candidates: readonly PortraitCandidateSource[],
+    actorUid: number,
+    now: Date,
+    mode: 'preview' | 'refresh' | 'export',
+): CoursePortraitConfig {
+    const suggested = suggestedPortraitSources(candidates);
+    const overLimit = suggested.length > PORTRAIT_MAX_SOURCES;
+    if (overLimit && mode !== 'preview') {
+        throw new ValidationError('portrait', null, localizedErrorText`请先选择并保存画像作业配置`);
+    }
+    return {
+        sources: overLimit ? [] : suggested,
+        requestedK: 'auto',
+        published: false,
+        showSpeedBurstAward: true,
+        archetypeOverrides: {},
+        revision: mode === 'refresh' ? 1 : 0,
+        updatedAt: now,
+        updatedBy: actorUid,
+    };
 }
 
 async function computePortraitAndIdentities(
@@ -256,12 +271,14 @@ async function computePortraitAndIdentities(
     course: TrainingDoc,
     config: CoursePortraitConfig,
     now: Date,
+    edit?: PortraitSourceEdit,
 ): Promise<{ result: CoursePortraitResult; identitiesByUid: Map<number, StudentIdentityView> }> {
     const collected = await collectCoursePortraitData({
         domainId,
         course,
         sources: config.sources,
         now,
+        edit,
     });
     const result = await computeCoursePortrait({
         courseId: course.docId.toHexString(),
@@ -318,17 +335,7 @@ class CoursePortraitHandler extends Handler {
 
         if (!doc) {
             // Read-only preview on first open: GET never mutates MongoDB
-            const previewSources = autoPreselectSources(candidates);
-            const previewConfig: CoursePortraitConfig = {
-                sources: previewSources,
-                requestedK: 'auto',
-                published: false,
-                showSpeedBurstAward: true,
-                archetypeOverrides: {},
-                revision: 0,
-                updatedAt: now,
-                updatedBy: this.user._id,
-            };
+            const previewConfig = initialPortraitConfig(candidates, this.user._id, now, 'preview');
             const { result, identitiesByUid } = await computePortraitAndIdentities(domainId, course, previewConfig, now);
             this.response.body = serializeTeacherPortrait({
                 courseId: tid.toHexString(),
@@ -402,13 +409,11 @@ class CoursePortraitConfigHandler extends Handler {
             actorUid: this.user._id,
             now,
             input: parsedInput,
-            validateBeforeWrite: async (existing) => {
-                const persistedTids = new Set((existing?.config.sources ?? []).map((s) => s.tid));
-                const addedSources = parsedInput.sources.filter((s) => !persistedTids.has(s.tid));
-                await assertAuthorizedPortraitSources(domainId, this.user, course, addedSources);
-            },
-            computeForRevision: async (_rev, cfg) => {
-                const computed = await computePortraitAndIdentities(domainId, course, cfg, now);
+            compute: async (cfg, previous) => {
+                const computed = await computePortraitAndIdentities(domainId, course, cfg, now, {
+                    actor: this.user,
+                    previousSources: previous?.sources ?? [],
+                });
                 latestIdentities = computed.identitiesByUid;
                 return computed.result;
             },
@@ -454,16 +459,7 @@ class CoursePortraitRefreshHandler extends Handler {
             courseId: tid,
             actorUid: this.user._id,
             now,
-            defaultInitialConfig: async () => ({
-                sources: autoPreselectSources(candidates),
-                requestedK: 'auto',
-                published: false,
-                showSpeedBurstAward: true,
-                archetypeOverrides: {},
-                revision: 1,
-                updatedAt: now,
-                updatedBy: this.user._id,
-            }),
+            defaultInitialConfig: async () => initialPortraitConfig(candidates, this.user._id, now, 'refresh'),
             compute: async (cfg) => {
                 const computed = await computePortraitAndIdentities(domainId, course, cfg, now);
                 latestIdentities = computed.identitiesByUid;
@@ -513,16 +509,7 @@ class CoursePortraitCsvHandler extends Handler {
             );
         } else {
             const candidates = await listCandidatePortraitSources(domainId, this.user, course, now);
-            config = {
-                sources: autoPreselectSources(candidates),
-                requestedK: 'auto',
-                published: false,
-                showSpeedBurstAward: true,
-                archetypeOverrides: {},
-                revision: 0,
-                updatedAt: now,
-                updatedBy: this.user._id,
-            };
+            config = initialPortraitConfig(candidates, this.user._id, now, 'export');
             const computed = await computePortraitAndIdentities(domainId, course, config, now);
             result = computed.result;
             identitiesByUid = computed.identitiesByUid;

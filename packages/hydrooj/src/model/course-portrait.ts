@@ -79,8 +79,7 @@ export async function saveCoursePortraitCas(params: {
     actorUid: number;
     now: Date;
     input: CoursePortraitConfigInput;
-    validateBeforeWrite?: (existing: CoursePortraitDoc | null) => Promise<void>;
-    computeForRevision: (revision: number, config: CoursePortraitConfig) => Promise<CoursePortraitResult>;
+    compute: (config: CoursePortraitConfig, previous: CoursePortraitConfig | undefined) => Promise<CoursePortraitResult>;
 }): Promise<CoursePortraitDoc> {
     return withCoursePortraitBoundary(params.domainId, params.courseId, async () => {
         const existing = await loadCoursePortraitDoc(params.domainId, params.courseId);
@@ -97,10 +96,6 @@ export async function saveCoursePortraitCas(params: {
             throw casConflictError();
         }
 
-        if (params.validateBeforeWrite) {
-            await params.validateBeforeWrite(existing);
-        }
-
         const nextRevision = currentRevision + 1;
         const nextConfig: CoursePortraitConfig = {
             sources: params.input.sources.map((s) => ({ tid: s.tid, optional: s.optional })),
@@ -113,7 +108,7 @@ export async function saveCoursePortraitCas(params: {
             updatedBy: params.actorUid,
         };
 
-        const nextResult = await params.computeForRevision(nextRevision, nextConfig);
+        const nextResult = await params.compute(nextConfig, existing?.config);
 
         if (!existing) {
             const created: CoursePortraitDoc = {

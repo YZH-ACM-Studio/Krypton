@@ -364,6 +364,12 @@ export const PORTRAIT_MAX_SOURCES = 64;
 export const PORTRAIT_OVERRIDE_NAME_MAX = 24;
 export const PORTRAIT_OVERRIDE_TAGLINE_MAX = 80;
 
+export function suggestedPortraitSources(candidates: readonly PortraitCandidateSource[]): PortraitSourceItem[] {
+    return candidates
+        .filter((c) => c.inCourseDag && c.hasSubmissions)
+        .map((c) => ({ tid: c.tid, optional: /拔高|提高|选做/.test(c.title) }));
+}
+
 const OBJECT_ID_HEX_RE = /^[a-f0-9]{24}$/;
 
 export function isPortraitObjectIdHex(value: unknown): value is string {

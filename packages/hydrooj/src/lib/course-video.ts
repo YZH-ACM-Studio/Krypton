@@ -221,6 +221,7 @@ export function isCourseVideoComplete(ranges: CoverageRange[], durationMs: numbe
     if (!Number.isSafeInteger(durationMs) || durationMs < COURSE_VIDEO_MIN_DURATION_MS) return false;
     const durationSec = durationMs / 1000;
     const covered = coverageSeconds(ranges);
+    if (covered === 0) return false;
     if (covered / durationSec >= COURSE_VIDEO_COMPLETE_RATIO) return true;
     return durationSec - covered <= COURSE_VIDEO_TAIL_SLACK_SEC;
 }
@@ -238,7 +239,7 @@ export function parseHeartbeatCovered(raw: unknown): CoverageRange {
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
         throwValidation('covered', localizedErrorText`本拍覆盖区间无效`);
     }
-    if (end - start > COURSE_VIDEO_MAX_HEARTBEAT_SPAN_SEC) {
+    if (end > start + COURSE_VIDEO_MAX_HEARTBEAT_SPAN_SEC) {
         throwValidation('covered', localizedErrorText`本拍覆盖区间过长`);
     }
     return [start, end];
@@ -292,7 +293,8 @@ export function applyCourseVideoHeartbeat(state: HeartbeatState, input: Heartbea
     }
     const clipped: CoverageRange = [Math.max(0, start), Math.min(durationSec, end)];
     const ranges = mergeCoverageRanges([...state.ranges, clipped]);
-    const lastPosition = Math.min(durationSec, Math.max(state.lastPosition, input.position, clipped[1]));
+    // The player can already be ahead of a delayed or span-limited report.
+    const lastPosition = Math.min(durationSec, Math.max(state.lastPosition, clipped[1]));
     const next: HeartbeatState = { ranges, maxRate, seekForwardAttempts, lastPosition, completedAt: state.completedAt };
     return finishHeartbeat(next, { maxRate, seekForwardAttempts, rejectedReason: null }, durationMs);
 }

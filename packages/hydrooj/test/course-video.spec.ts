@@ -14,6 +14,7 @@ import {
     isCourseVideoComplete,
     mergeCoverageRanges,
     parseCourseVideos,
+    parseHeartbeatCovered,
     parseRequireRewatch,
     reconcileCourseDagVideos,
     rewriteCourseVideosForCopy,
@@ -86,6 +87,38 @@ describe('course video coverage', () => {
         expect(isCourseVideoComplete([[0, 94]], 100_000)).to.equal(false);
         expect(isCourseVideoComplete([[0, 98]], 100_000)).to.equal(true);
         expect(isCourseVideoComplete([[0, 8]], 10_000)).to.equal(true);
+    });
+
+    it('never completes a short clip on a rejected heartbeat with no coverage', () => {
+        const result = applyCourseVideoHeartbeat(
+            { ranges: [], maxRate: 1, seekForwardAttempts: 0, lastPosition: 0 },
+            { covered: null, position: 3, playbackRate: 1, seekForwardAttempts: 1, visible: true },
+            3000,
+        );
+        expect(result.rejectedReason).to.equal('seek');
+        expect(result.complete).to.equal(false);
+        expect(result.completedAt).to.equal(undefined);
+    });
+
+    it('accepts a capped 20-second retry at a fractional start but rejects longer intervals', () => {
+        expect(parseHeartbeatCovered([13.2, 13.2 + 20])).to.deep.equal([13.2, 33.2]);
+        expect(() => parseHeartbeatCovered([13.2, 33.201])).to.throw(/本拍覆盖区间过长/);
+    });
+
+    it('only advances through credited coverage and accepts overlapping retries without double counting', () => {
+        const initial = { ranges: [], maxRate: 1, seekForwardAttempts: 0, lastPosition: 0 };
+        const input = { position: 50, playbackRate: 1, seekForwardAttempts: 0, visible: true };
+        const first = applyCourseVideoHeartbeat(initial, { ...input, covered: [0, 5] }, 120_000);
+        expect(first.lastPosition).to.equal(5);
+        const jump = applyCourseVideoHeartbeat(first, { ...input, covered: [45, 50] }, 120_000);
+        expect(jump.rejectedReason).to.equal('seek');
+        expect(jump.lastPosition).to.equal(5);
+        for (const prior of [initial, first]) {
+            const retry = applyCourseVideoHeartbeat(prior, { ...input, covered: [0, 10], position: 10 }, 120_000);
+            expect(retry.rejectedReason).to.equal(null);
+            expect(retry.coverageSeconds).to.equal(10);
+            expect(retry.lastPosition).to.equal(10);
+        }
     });
 
     it('accepts rewind coverage and rejects forward jumps, hidden, and overspeed', () => {

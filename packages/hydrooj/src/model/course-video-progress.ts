@@ -2,7 +2,7 @@ import { ObjectId } from 'mongodb';
 import { Context } from '../context';
 import { Logger } from '@hydrooj/utils';
 import db from '../service/db';
-import { applyCourseVideoHeartbeat, type CoverageRange, type HeartbeatInput, isCourseVideoComplete } from '../lib/course-video';
+import { applyCourseVideoHeartbeat, type CoverageRange, type HeartbeatInput } from '../lib/course-video';
 
 const logger = new Logger('course-video-progress');
 
@@ -51,7 +51,7 @@ export async function deleteCourseVideoProgress(domainId: string, courseId: Obje
     await courseVideoProgressColl.deleteMany({ domainId, courseId });
 }
 
-export async function applyProgressHeartbeat(input: {
+interface ProgressHeartbeat {
     domainId: string;
     courseId: ObjectId;
     videoId: string;
@@ -59,7 +59,26 @@ export async function applyProgressHeartbeat(input: {
     uid: number;
     durationMs: number;
     heartbeat: HeartbeatInput;
-}): Promise<CourseVideoProgressDoc> {
+}
+
+// The single Hydro process serializes read, merge and replace per unique_watch.
+const watchWrites = new Map<string, Promise<void>>();
+
+export async function applyProgressHeartbeat(input: ProgressHeartbeat): Promise<CourseVideoProgressDoc> {
+    const key = JSON.stringify([input.domainId, input.courseId.toHexString(), input.videoId, input.contentRevision, input.uid]);
+    const previous = watchWrites.get(key);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    watchWrites.set(key, promise);
+    try {
+        if (previous) await previous;
+        return await saveProgressHeartbeat(input);
+    } finally {
+        resolve();
+        if (watchWrites.get(key) === promise) watchWrites.delete(key);
+    }
+}
+
+async function saveProgressHeartbeat(input: ProgressHeartbeat): Promise<CourseVideoProgressDoc> {
     const existing = await loadProgress(input.domainId, input.courseId, input.videoId, input.contentRevision, input.uid);
     const applied = applyCourseVideoHeartbeat(
         {
@@ -73,8 +92,7 @@ export async function applyProgressHeartbeat(input: {
         input.durationMs,
     );
     const coverageMs = Math.round(applied.coverageSeconds * 1000);
-    const complete = applied.complete || isCourseVideoComplete(applied.ranges, input.durationMs);
-    const completedAt = existing?.completedAt || (complete ? applied.completedAt || new Date() : undefined);
+    const { completedAt } = applied;
     const now = new Date();
     const _id = existing?._id || new ObjectId();
     const doc: CourseVideoProgressDoc = {

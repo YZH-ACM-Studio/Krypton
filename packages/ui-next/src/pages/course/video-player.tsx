@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useRef, useState } from 'react';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
@@ -12,6 +13,25 @@ import {
 } from '@/lib/course-video-watch';
 import type { CourseStudentVideo } from './types';
 
+async function saveProgress(url: string, body: URLSearchParams) {
+  const response = await fetchHydroResponse(url, {
+    method: 'POST',
+    body,
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  }, '观看进度保存失败');
+  if (!response.ok) throw new Error(await readHydroResponseError(response, '观看进度保存失败'));
+  const result: unknown = await response.json();
+  if (!isRecord(result)
+    || typeof result.lastPosition !== 'number' || !Number.isFinite(result.lastPosition) || result.lastPosition < 0
+    || typeof result.coverageRatio !== 'number' || result.coverageRatio < 0 || result.coverageRatio > 1
+    || typeof result.completed !== 'boolean') {
+    throw new TypeError('观看进度响应无效');
+  }
+  return { lastPosition: result.lastPosition, coverageRatio: result.coverageRatio, completed: result.completed };
+}
+
 export function CourseVideoPlayer({
   courseId,
   video,
@@ -20,9 +40,6 @@ export function CourseVideoPlayer({
   video: CourseStudentVideo;
 }) {
   const ref = useRef<HTMLVideoElement | null>(null);
-  const lastLegal = useRef(video.lastPosition || 0);
-  const beatFrom = useRef(video.lastPosition || 0);
-  const ignoreSeek = useRef(false);
   const [rate, setRate] = useState(1);
   const [coverage, setCoverage] = useState(coveragePercent(video.coverageRatio));
   const [completed, setCompleted] = useState(video.completed);
@@ -31,83 +48,124 @@ export function CourseVideoPlayer({
   useEffect(() => {
     const node = ref.current;
     if (!node) return undefined;
-    node.currentTime = video.lastPosition || 0;
-    lastLegal.current = video.lastPosition || 0;
-    beatFrom.current = video.lastPosition || 0;
-    const blockSeek = () => {
-      if (ignoreSeek.current) return;
-      if (shouldBlockForwardSeek(node.currentTime, lastLegal.current)) {
-        ignoreSeek.current = true;
-        node.currentTime = lastLegal.current;
-        ignoreSeek.current = false;
-        void sendBeat(node, { seekForwardAttempts: 1, coveredFrom: lastLegal.current });
+    const url = `/course/${courseId}/video/${video.id}/progress`;
+    let lastLegal = video.lastPosition;
+    let visiblePosition = lastLegal;
+    let from = lastLegal;
+    let target = lastLegal;
+    let attempts = 0;
+    let saving = false;
+    let disposed = false;
+    node.currentTime = lastLegal;
+
+    // Coalesce timer ticks and the final frame while one request is pending.
+    const flush = async () => {
+      if (saving) return;
+      saving = true;
+      try {
+        while (!disposed && document.visibilityState === 'visible') {
+          const sampled = target;
+          const covered = heartbeatCovered(from, sampled);
+          if (!covered && !attempts) return;
+          const body = new URLSearchParams({
+            contentRevision: String(video.contentRevision),
+            position: String(covered ? covered[1] : lastLegal),
+            playbackRate: String(clampPlaybackRate(node.playbackRate)),
+            visible: 'true',
+            seekForwardAttempts: String(attempts),
+            ...(covered ? { covered: JSON.stringify(covered) } : {}),
+          });
+          attempts = 0;
+          try {
+            const saved = await saveProgress(url, body);
+            if (disposed) return;
+            setCoverage(coveragePercent(saved.coverageRatio));
+            setCompleted(saved.completed);
+            if (!covered) continue;
+            if (saved.lastPosition < covered[1]) {
+              lastLegal = saved.lastPosition;
+              visiblePosition = lastLegal;
+              from = lastLegal;
+              target = lastLegal;
+              node.pause();
+              node.currentTime = lastLegal;
+              setError(`观看进度未确认，请从第 ${Math.floor(lastLegal)} 秒继续播放。`);
+              return;
+            }
+            // A rewind during the request starts its own interval.
+            if (from === covered[0]) from = covered[1];
+            setError('');
+          } catch (cause) {
+            if (disposed) return;
+            console.error('[course-video] Saving progress failed', { courseId, videoId: video.id, covered, cause });
+            const message = cause instanceof Error && !(cause instanceof SyntaxError) ? cause.message : '观看进度保存失败';
+            setError(`${message}。请从第 ${Math.floor(from)} 秒继续播放。`);
+            if (target === sampled && !attempts) return;
+          }
+        }
+      } finally {
+        saving = false;
       }
     };
-    const onTime = () => {
-      if (!node.paused && document.visibilityState === 'visible') {
-        lastLegal.current = Math.max(lastLegal.current, node.currentTime);
+    const recordFrame = () => {
+      visiblePosition = Math.min(node.currentTime, video.durationMs / 1000);
+      lastLegal = Math.max(lastLegal, visiblePosition);
+    };
+    const sample = () => {
+      if (node.seeking || document.visibilityState !== 'visible') return;
+      recordFrame();
+      target = visiblePosition;
+      void flush();
+    };
+    const blockSeek = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (shouldBlockForwardSeek(node.currentTime, lastLegal)) {
+        node.currentTime = lastLegal;
+        attempts += 1;
+        void flush();
+      } else if (node.currentTime < from) {
+        from = node.currentTime;
+        target = from;
       }
+      visiblePosition = node.currentTime;
+    };
+    const onTime = () => {
+      if (!node.paused && !node.seeking && document.visibilityState === 'visible') recordFrame();
     };
     const onRate = () => {
       const next = clampPlaybackRate(node.playbackRate);
       if (next !== node.playbackRate) node.playbackRate = next;
       setRate(next);
     };
-    const onHidden = () => {
-      if (document.visibilityState === 'hidden') node.pause();
+    const pauseIfHidden = () => {
+      if (document.visibilityState !== 'visible') node.pause();
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return node.pause();
+      // Media keys can resume a hidden player, including during a replay.
+      if (node.currentTime !== visiblePosition) node.currentTime = visiblePosition;
+      void flush();
+    };
+    node.addEventListener('play', pauseIfHidden);
     node.addEventListener('seeking', blockSeek);
     node.addEventListener('timeupdate', onTime);
+    node.addEventListener('ended', sample);
     node.addEventListener('ratechange', onRate);
-    document.addEventListener('visibilitychange', onHidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     const timer = window.setInterval(() => {
-      if (node.paused || document.visibilityState !== 'visible') return;
-      void sendBeat(node, {});
+      if (!node.paused) sample();
     }, COURSE_VIDEO_HEARTBEAT_MS);
     return () => {
+      disposed = true;
+      node.removeEventListener('play', pauseIfHidden);
       node.removeEventListener('seeking', blockSeek);
       node.removeEventListener('timeupdate', onTime);
+      node.removeEventListener('ended', sample);
       node.removeEventListener('ratechange', onRate);
-      document.removeEventListener('visibilitychange', onHidden);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(timer);
     };
-  }, [video.id, video.contentRevision, video.lastPosition]);
-
-  async function sendBeat(
-    node: HTMLVideoElement,
-    extra: { seekForwardAttempts?: number; coveredFrom?: number },
-  ) {
-    const from = extra.coveredFrom ?? beatFrom.current;
-    const to = node.currentTime;
-    const covered = heartbeatCovered(from, to);
-    beatFrom.current = to;
-    if (!covered && !extra.seekForwardAttempts) return;
-    const body = new URLSearchParams({
-      contentRevision: String(video.contentRevision),
-      position: String(node.currentTime),
-      playbackRate: String(clampPlaybackRate(node.playbackRate)),
-      visible: document.visibilityState === 'visible' ? 'true' : 'false',
-      seekForwardAttempts: String(extra.seekForwardAttempts || 0),
-      ...(covered ? { covered: JSON.stringify(covered) } : {}),
-    });
-    try {
-      const response = await fetchHydroResponse(`/course/${courseId}/video/${video.id}/progress`, {
-        method: 'POST',
-        body,
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) throw new Error(await readHydroResponseError(response, '观看进度保存失败'));
-      const payload: unknown = await response.json();
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new TypeError('观看进度响应无效');
-      const rec = payload as Record<string, unknown>;
-      if (typeof rec.coverageRatio === 'number') setCoverage(coveragePercent(rec.coverageRatio));
-      if (rec.completed === true) setCompleted(true);
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '观看进度保存失败');
-    }
-  }
+  }, [courseId, video.id, video.contentRevision, video.lastPosition, video.durationMs]);
 
   return (
     <Panel>

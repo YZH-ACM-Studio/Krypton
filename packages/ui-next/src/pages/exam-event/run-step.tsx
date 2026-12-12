@@ -1,4 +1,4 @@
-import { useState, type JSX, type ReactNode } from 'react';
+import { useState, type JSX } from 'react';
 import { AlertTriangle, CircleDashed, CloudOff, Copy, Play, RefreshCw, ShieldCheck, Square } from 'lucide-react';
 import { ActionBar } from '@/components/admin/action-bar';
 import { FactGrid, TechDetails, type FactItem } from '@/components/admin/fact-grid';
@@ -26,6 +26,7 @@ import {
   postJson,
   preflightCountFact,
   preflightSummaryTone,
+  selectedTargetRevision,
   teacherReasonLabel,
   visibleNetworkUpdatePreview,
   type BoundEndpointOption,
@@ -41,6 +42,7 @@ import {
   type TargetAssignment,
 } from './model';
 import { EndpointStatusBadge, MutationNotice, PreflightReadinessBadge } from './shared';
+import { runDetail } from './step-status';
 
 const PREFLIGHT_UNREADY = 'preflight-unready';
 const PROJECTION_STATUSES = ['applied', 'expired', 'failed', 'offline', 'queued', 'rejected', 'sent'] as const;
@@ -281,10 +283,12 @@ export function RunStep({
   const [error, setError] = useState<string | null>(null);
   const offlineEndpoints = execution?.projection?.items.filter((item) => !item.online) || [];
   const activeOfflineEndpoints = execution?.desiredState === 'active' ? offlineEndpoints : [];
-  const incompleteRelease = execution?.desiredState === 'stopped' && (execution.projection?.items.some((item) => item.status !== 'applied') ?? false);
+  const status = runDetail(execution);
   const call = async (action: 'preflight' | 'refresh' | 'retry' | 'retryFailed' | 'start' | 'stop', rethrow = false, expectedConfigRevision?: number) => {
     setBusy(true);
     setError(null);
+    // The server saves the stop request before dispatch. A timeout may have advanced its revision.
+    let dispatchingStop = action === 'stop' || (action === 'retryFailed' && execution?.operation.kind === 'stop');
     try {
       const body: Record<string, unknown> = { action };
       if (action !== 'preflight') body.expectedRevision = execution?.revision || 0;
@@ -297,19 +301,28 @@ export function RunStep({
         body,
         `${action === 'preflight' ? '预检' : '执行网络操作'}失败`,
       );
+      dispatchingStop = false;
       if (action === 'preflight') setPreflight(parsePreflightResponse(payload));
       await reload();
       if (action === 'start') toast.success(execution?.desiredState === 'active' ? '热更新已下发' : '网络策略已启动');
       else if (action === 'stop') toast.success('停止命令已下发');
       else if (action === 'retryFailed') toast.success('已整批重新下发');
     } catch (cause) {
-      if (!rethrow) setError(cause instanceof Error ? cause.message : '网络操作失败');
-      if (rethrow) throw cause;
+      let message = cause instanceof Error ? cause.message : '网络操作失败';
+      if (dispatchingStop) {
+        try {
+          await reload();
+        } catch (readError) {
+          message += `。重新读取停止结果失败，请刷新页面。${String(readError)}`;
+        }
+      }
+      if (rethrow) throw new Error(message, { cause });
+      setError(message);
     } finally {
       setBusy(false);
     }
   };
-  const publishedTarget = assignment?.revisions.find((revision) => revision.revision === config?.target?.revision) || null;
+  const publishedTarget = selectedTargetRevision(assignment, config?.target);
   const canonicalUpdatePreview = visibleNetworkUpdatePreview(updatePreview, config, execution);
   const failures =
     execution?.projection?.items.filter(
@@ -330,9 +343,8 @@ export function RunStep({
     canonicalUpdatePreview?.policyDiff.effect === 'loosening' || canonicalUpdatePreview?.policyDiff.effect === 'mixed' ? 'destructive' : 'default';
   const showStart = execution?.desiredState !== 'active';
   const showRetryFailed = Boolean(
-    execution?.projection?.dispatchStatus === 'complete' &&
+    execution && !currentRequestUnresolved &&
       retryableFailures.length > 0 &&
-      !hasDeliveryUnknownFailure &&
       offlineEndpoints.length === 0 &&
       event.lifecycle !== 'archived' &&
       (execution.desiredState !== 'active' || !canonicalUpdatePreview),
@@ -430,14 +442,8 @@ export function RunStep({
     </Button>
   ) : null;
   const retryFirst = primaryAction === 'retryFailed';
-  let statusLabel = '已停止';
-  let statusDot: ReactNode = <StatusDot />;
-  if (!execution) {
-    statusLabel = '尚未启动';
-  } else if (execution.desiredState === 'active') {
-    statusLabel = '锁网运行中';
-    statusDot = <StatusDot tone="success" pulse />;
-  }
+  const statusLabel = !execution ? '尚未启动' : status.state === 'active' ? '锁网运行中' : status.summary;
+  const statusTone = status.state === 'active' ? 'success' : status.state === 'attention' ? 'warning' : 'neutral';
   const statusFacts: FactItem[] = execution
     ? [
         { label: '派发', value: dispatchStatusLabel(execution.operation.status) },
@@ -462,7 +468,7 @@ export function RunStep({
         <div className="rounded-md bg-surface-sunken p-4">
           <div className="grid gap-4 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center">
             <p className="flex items-center gap-2 text-lg font-semibold text-fg">
-              {statusDot}
+              <StatusDot tone={statusTone} pulse={status.state === 'active'} />
               {statusLabel}
             </p>
             <FactGrid columns={4} facts={statusFacts} />
@@ -567,7 +573,7 @@ export function RunStep({
                   刷新事实
                 </Button>
               ) : null}
-              {(currentRequestUnresolved || hasDeliveryUnknownFailure) && event.lifecycle !== 'archived' ? (
+              {currentRequestUnresolved && event.lifecycle !== 'archived' ? (
                 <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void call('retry')}>
                   <RefreshCw />
                   重试当前请求
@@ -613,8 +619,8 @@ export function RunStep({
             {`${activeOfflineEndpoints.length} 台终端离线（${activeOfflineEndpoints.map((item) => item.endpointId).join('、')}）。offline 不是已释放。请等这些机器上线后再点停止；已还原或状态不可读的机器先在本机管理员运行 KryptonVigilClient.exe --network-lock-recover。`}
           </Alert>
         ) : null}
-        {incompleteRelease ? (
-          <Alert tone="danger">旧目标尚未完整释放。命令事实为 offline / failed 的终端硬盘里可能还有锁，不能当作已经解锁，也不能换目标后重试启动。</Alert>
+        {status.state === 'attention' ? (
+          <Alert tone="danger">尚未确认全部终端已释放。请刷新事实，收到所有终端的停止回执后再更换目标。</Alert>
         ) : null}
         <TerminalSection execution={execution} visiblePreflight={visiblePreflight} boundEndpoints={boundEndpoints} />
         {execution ? <TechDetails items={executionTechItems(execution)} /> : null}

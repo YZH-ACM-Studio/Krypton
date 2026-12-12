@@ -277,6 +277,7 @@ describe('exam event model', () => {
     const older = {
       revision: 1,
       sources: [{ kind: 'endpoint' as const, ids: ['e1'] }],
+      sourceFingerprint: 'c'.repeat(64),
       targetFingerprint: 'a'.repeat(64),
       endpointIds: ['e1'],
       targetCount: 1,
@@ -285,6 +286,7 @@ describe('exam event model', () => {
     const newer = {
       revision: 2,
       sources: [{ kind: 'classroom' as const, ids: ['c1'] }],
+      sourceFingerprint: 'd'.repeat(64),
       targetFingerprint: 'b'.repeat(64),
       endpointIds: ['e2'],
       targetCount: 1,

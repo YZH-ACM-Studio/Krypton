@@ -86,7 +86,7 @@ function eventRecord(overrides: Record<string, unknown> = {}): Record<string, un
 }
 
 function ref(id: string, revision: number): Record<string, unknown> {
-  return { id, revision, fingerprint: 'a'.repeat(64) };
+  return { id, revision, fingerprint: (id === ASSIGNMENT_ID ? 'b' : 'a').repeat(64) };
 }
 
 function configRecord(
@@ -134,6 +134,7 @@ function targetRevision(revision: number, ids: string[], targetCount: number): R
   return {
     revision,
     sources: [{ kind: 'endpoint', ids }],
+    sourceFingerprint: 'c'.repeat(64),
     targetFingerprint: 'b'.repeat(64),
     endpointIds: ['endpoint-001'],
     targetCount,
@@ -179,6 +180,8 @@ function projectionItem(endpointId: string, status: string): Record<string, unkn
 function executionRecord(
   desiredState: string,
   items: Array<Record<string, unknown>> | null,
+  status = 'received',
+  dispatchStatus = 'complete',
 ): Record<string, unknown> {
   return {
     executionId: '66b800000000000000000610',
@@ -191,7 +194,7 @@ function executionRecord(
     hardEndAt: '2026-08-20T04:00:00.000Z',
     operation: {
       kind: desiredState === 'stopped' ? 'stop' : 'apply',
-      status: 'received',
+      status,
       failureReason: null,
       requestedAt: null,
       receivedAt: null,
@@ -201,7 +204,7 @@ function executionRecord(
       ? null
       : {
         revision: 3,
-        dispatchStatus: 'complete',
+        dispatchStatus,
         summary: { applied: 99 },
         items,
         receivedAt: '2026-08-11T03:00:00.000Z',
@@ -473,18 +476,30 @@ describe('exam event step status', () => {
     expectStep(viewed.items, 'run', 'active', '运行中 · 2/3 已应用');
   });
 
-  it('treats a missing projection as zero and a stopped execution as done', async () => {
+  it('counts a missing active projection as zero', async () => {
     const empty = await inspect({
       event: eventRecord(),
       execution: executionRecord('active', null),
     });
     expectStep(empty.items, 'run', 'active', '运行中 · 0/0 已应用');
+  });
 
-    const stopped = await inspect({
-      event: eventRecord(),
-      execution: executionRecord('stopped', ACTIVE_ITEMS),
-    });
-    expectStep(stopped.items, 'run', 'done', '已停止');
+  it.each([
+    ['unknown', 'complete', null, '停止待确认'],
+    ['failed', 'complete', null, '停止请求失败'],
+    ['dispatching', 'dispatching', ['applied'], '停止待确认'],
+    ['received', 'dispatching', ['applied'], '停止待确认'],
+    ['received', 'complete', [], '停止待确认'],
+    ['received', 'complete', ['applied', 'offline'], '未完全释放'],
+    ['received', 'complete', ['applied', 'failed'], '未完全释放'],
+    ['received', 'complete', ['applied', 'sent'], '未完全释放'],
+    ['received', 'complete', ['applied', 'applied'], '已停止'],
+  ] as const)('derives stop progress from %s, %s, %j', async (status, dispatchStatus, statuses, summary) => {
+    const items = statuses?.map((result, index) => ({
+      ...projectionItem(`endpoint-${index}`, result), command: 'stop_network_policy',
+    })) ?? null;
+    const viewed = await inspect({ execution: executionRecord('stopped', items, status, dispatchStatus) });
+    expectStep(viewed.items, 'run', summary === '已停止' ? 'done' : 'attention', summary);
   });
 
   it('marks policy attention when the assigned revision is newer than the latest published revision', async () => {

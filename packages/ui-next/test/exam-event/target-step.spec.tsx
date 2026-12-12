@@ -33,8 +33,11 @@ const POLICY_ID = '66b800000000000000000611';
 const CLASSROOM_ID = '66b800000000000000000701';
 const TARGET_FINGERPRINT = 'b'.repeat(64);
 const POLICY_FINGERPRINT = 'a'.repeat(64);
+const SOURCE_FINGERPRINT = 'c'.repeat(64);
 
 const PREVIEW_FIELDS: Record<string, unknown> = {
+  sources: [{ kind: 'endpoint', ids: ['e1', 'e2'] }],
+  sourceFingerprint: SOURCE_FINGERPRINT,
   previewFingerprint: 'p',
   endpointIds: ['e1', 'e2'],
   targetCount: 2,
@@ -82,6 +85,7 @@ function publishedRevision(sources: Array<Record<string, unknown>>, endpointIds:
   return {
     revision: 1,
     sources,
+    sourceFingerprint: SOURCE_FINGERPRINT,
     targetFingerprint: TARGET_FINGERPRINT,
     endpointIds: [...endpointIds],
     targetCount: endpointIds.length,
@@ -226,7 +230,7 @@ function installFetch(
     }
     if (record.action === 'preview' && beforePreview) await beforePreview();
     if (mode === 'preview-fails' && record.action === 'preview') return previewFailureResponse();
-    return json({ preview: PREVIEW_FIELDS });
+    return json({ configRevision: 2, preview: PREVIEW_FIELDS });
   }));
   return posted;
 }
@@ -342,6 +346,7 @@ function snapshotRevision(revision: number, endpointIds: readonly string[]): Rec
   return {
     revision,
     sources: [endpointSource(endpointIds)],
+    sourceFingerprint: SOURCE_FINGERPRINT,
     targetFingerprint: TARGET_FINGERPRINT,
     endpointIds: [...endpointIds],
     targetCount: endpointIds.length,
@@ -506,7 +511,7 @@ describe('exam event target step', () => {
   });
 
   it('按本次考试实际选用的清单计算差异，预览失效时停止分配', async () => {
-    const send = vi.fn().mockResolvedValueOnce(json({ preview: { ...PREVIEW_FIELDS, addedEndpointIds: [], removedEndpointIds: [] } }))
+    const send = vi.fn().mockResolvedValueOnce(json({ configRevision: 2, preview: { ...PREVIEW_FIELDS, addedEndpointIds: [], removedEndpointIds: [] } }))
       .mockResolvedValueOnce(conflictResponse());
     vi.stubGlobal('fetch', send);
     const user = userEvent.setup();
@@ -525,6 +530,55 @@ describe('exam event target step', () => {
     expect(send).toHaveBeenCalledTimes(2);
     expect(props.reload).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: '确认使用 2 台终端' })).not.toBeInTheDocument();
+  });
+
+  it('发布回包中的来源指纹和预览不符时不改活动目标', async () => {
+    const ids = ['e1', 'e2'];
+    const published = { ...snapshotRevision(2, ids), sourceFingerprint: '0'.repeat(64) };
+    const send = vi.fn().mockResolvedValueOnce(json({ configRevision: 2, preview: PREVIEW_FIELDS }))
+      .mockResolvedValueOnce(json({ assignment: assignmentPayload([endpointSource(ids)], [published], 2, 2) }));
+    vi.stubGlobal('fetch', send);
+    const user = userEvent.setup();
+    await renderTarget({ assignment: detailFetchAssignment(ids), boundEndpoints: parseBoundEndpointOptions(boundPayload(ids)) });
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    await user.click(await screen.findByRole('button', { name: '确认使用 2 台终端' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('返回的终端清单与预览不一致');
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('预览和本次考试使用的旧快照一致时只允许重新预览，不再发布或分配', async () => {
+    const posted = installFetch('preview');
+    const user = userEvent.setup();
+    const sources = [endpointSource(['e2', 'e1'])];
+    await renderTarget({
+      boundEndpoints: parseBoundEndpointOptions(boundPayload(['e1', 'e2'])),
+      assignment: requireAssignment(assignmentPayload(sources, [
+        snapshotRevision(1, ['e2', 'e1']), snapshotRevision(2, ['e3']),
+      ], 2)),
+    });
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByText('本次考试已使用这 2 台终端')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /确认使用/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重新预览' }));
+    expect(posted.map(({ body }) => body.action)).toEqual(['preview', 'preview']);
+  });
+
+  it.each([
+    ['来源改变', { sources: [{ kind: 'classroom', ids: [CLASSROOM_ID] }] }],
+    ['来源指纹改变', { sourceFingerprint: 'd'.repeat(64) }],
+    ['同数量更换终端', { endpointIds: ['e1', 'e3'] }],
+  ])('预览与当前快照台数相同但%s，仍需确认', async (_change, previous) => {
+    installFetch('preview');
+    const user = userEvent.setup();
+    const ids = ['e1', 'e2'];
+    await renderTarget({
+      boundEndpoints: parseBoundEndpointOptions(boundPayload(ids)),
+      assignment: requireAssignment(assignmentPayload([endpointSource(ids)], [
+        { ...snapshotRevision(1, ids), ...previous },
+      ], 1)),
+    });
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByRole('button', { name: '确认使用 2 台终端' })).toBeEnabled();
   });
 
   it('已发布但尚未分配时，确认后把快照设为本活动目标', async () => {
@@ -610,7 +664,10 @@ describe('exam event target step', () => {
   it('解析新增超过 20 台时只列出前 20 台，并说明其余台数', async () => {
     const added = numberedEndpointIds(21);
     vi.stubGlobal('fetch', vi.fn(async () => json({
+      configRevision: 2,
       preview: {
+        sources: [endpointSource(added)],
+        sourceFingerprint: SOURCE_FINGERPRINT,
         previewFingerprint: 'p',
         endpointIds: added,
         targetCount: added.length,

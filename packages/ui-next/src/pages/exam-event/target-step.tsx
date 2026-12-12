@@ -11,6 +11,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { toast } from '@/components/ui/toast';
 import {
+  asNumber,
   endpointLocation,
   endpointLocations,
   formatDate,
@@ -19,8 +20,9 @@ import {
   parseTargetPreview,
   postJson,
   publishedSeatAssignmentOptions,
-  sameSortedStrings,
   sameSources,
+  sameTargetSnapshot,
+  selectedTargetRevision,
   sourcesAreRequestedSeat,
   SOURCE_LABELS,
   sourceSummary,
@@ -132,7 +134,7 @@ export function TargetStep({
   const [selectedEndpointIds, setSelectedEndpointIds] = useState<string[]>(draftEndpointIds);
   const [classroomId, setClassroomId] = useState(initialClassroomId);
   const [examSeatAssignmentId, setExamSeatAssignmentId] = useState(initialAssignmentId);
-  const [resolved, setPreview] = useState<(TargetPreview & { revision: number }) | null>(null);
+  const [resolved, setPreview] = useState<(TargetPreview & { revision: number; configRevision: number }) | null>(null);
   const [busyAction, setBusyAction] = useState<'save' | 'preview' | 'use' | null>(null);
   const busy = busyAction !== null;
   const [error, setError] = useState<string | null>(null);
@@ -171,10 +173,9 @@ export function TargetStep({
   const targetDirty = !sameSources(nextSources, savedSources);
   const locations = endpointLocations(boundEndpoints);
   const latest = latestTargetRevision(assignment);
-  const usingRevision = (revision: TargetRevision) =>
-    Boolean(assignment && config?.target?.id === assignment.assignmentId && config.target.revision === revision.revision);
-  const currentTarget = assignment?.revisions.find(usingRevision);
-  const preview = !targetDirty && resolved && resolved.revision === assignment?.revision ? resolved : null;
+  const currentTarget = selectedTargetRevision(assignment, config?.target);
+  const configRevision = config?.revision ?? 0;
+  const preview = !targetDirty && resolved && resolved.revision === assignment?.revision && resolved.configRevision === configRevision ? resolved : null;
   const before = new Set(currentTarget?.endpointIds);
   const after = new Set(preview?.endpointIds);
   // Published history can be newer than the selection for this exam.
@@ -203,7 +204,11 @@ export function TargetStep({
       }
       const payload = await postJson(targetPath, { eventId, action: 'preview', expectedRevision }, '预览终端失败');
       if (generation !== previewGeneration.current) return;
-      setPreview({ ...parseTargetPreview(payload.preview), revision: expectedRevision });
+      if (asNumber(payload.configRevision, '网络配置版本') !== configRevision) {
+        await reload();
+        throw new Error('考试网络配置已变更，已刷新当前选择。请核对后重新预览。');
+      }
+      setPreview({ ...parseTargetPreview(payload.preview), revision: expectedRevision, configRevision });
     } catch (cause) {
       if (generation === previewGeneration.current) setError(failureMessage(cause, '预览终端失败'));
     } finally {
@@ -223,7 +228,7 @@ export function TargetStep({
         }, '确认终端范围失败');
         const published = parseAssignment(payload.assignment);
         revision = latestTargetRevision(published);
-        if (published?.assignmentId !== source.assignmentId || !revision || !sameSortedStrings(revision.endpointIds, selection.endpointIds)) {
+        if (published?.assignmentId !== source.assignmentId || !revision || !sameTargetSnapshot(revision, selection)) {
           throw new Error('返回的终端清单与预览不一致，请重新预览。');
         }
         progress = '终端清单已保存，请核对本次考试的选择。';
@@ -231,7 +236,7 @@ export function TargetStep({
         revision = selection;
       }
       await postJson(`/api/admin/exam-events/${eventId}/network-config`, {
-        eventId, action: 'assignTarget', expectedRevision: config?.revision || 0,
+        eventId, action: 'assignTarget', expectedRevision: configRevision,
         assignmentId: source.assignmentId, revision: revision.revision,
       }, '设置考试终端失败');
       progress = `本次考试已选择 ${revision.targetCount} 台终端`;
@@ -295,6 +300,10 @@ export function TargetStep({
   if (!readOnly) {
     if (!nextSources.length) {
       status = '请选择终端、教室或考试座位';
+    } else if (preview && currentTarget && sameTargetSnapshot(currentTarget, preview)) {
+      status = `本次考试已使用这 ${preview.targetCount} 台终端`;
+      statusTone = 'success';
+      end = previewButton('secondary');
     } else if (preview && assignment) {
       status = '请核对终端范围';
       end = (
@@ -310,7 +319,7 @@ export function TargetStep({
       status = targetDirty ? '有未保存修改' : '请预览本次考试的终端范围';
       statusTone = 'warning';
       end = previewButton('primary');
-    } else if (!usingRevision(latest)) {
+    } else if (latest !== currentTarget) {
       status = '已有保存的终端清单';
       end = (
         <>
@@ -330,7 +339,7 @@ export function TargetStep({
     ? [...assignment.revisions]
       .sort((left, right) => right.revision - left.revision)
       .map((revision) => {
-        const current = usingRevision(revision);
+        const current = revision === currentTarget;
         return {
           key: String(revision.revision),
           title: `v${revision.revision} · ${revision.targetCount} 台`,

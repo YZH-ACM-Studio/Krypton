@@ -20,7 +20,6 @@ import {
     ExamTargetAssignmentDoc,
     requireExamNetworkControlPlaneResolver,
     requireExamTargetResolver,
-    TargetPreview,
     templateAuditRef,
 } from '../model/exam-network-config';
 import {
@@ -129,10 +128,6 @@ function serializeConfig(config: ExamEventNetworkConfigDoc | null) {
         createdAt: config.createdAt.toISOString(),
         updatedAt: config.updatedAt.toISOString(),
     };
-}
-
-function serializePreview(preview: TargetPreview) {
-    return preview;
 }
 
 async function loadTargetPickerSources(domainId: string, schoolId: ObjectId) {
@@ -429,14 +424,18 @@ class ExamTargetAssignmentHandler extends ExamNetworkBaseHandler {
         const domainId = event.domainId;
         try {
             if (action === 'preview') {
-                const preview = await examNetworkConfigService.previewTargets({
-                    domainId,
-                    eventId,
-                    schoolId: event.schoolId,
-                    expectedRevision,
-                    resolver: requireExamTargetResolver(),
-                });
-                this.response.body = { preview: serializePreview(preview) };
+                // Selecting a historical snapshot only advances the event configuration.
+                const [preview, config] = await Promise.all([
+                    examNetworkConfigService.previewTargets({
+                        domainId,
+                        eventId,
+                        schoolId: event.schoolId,
+                        expectedRevision,
+                        resolver: requireExamTargetResolver(),
+                    }),
+                    examNetworkConfigService.getEventConfig(domainId, eventId),
+                ]);
+                this.response.body = { preview, configRevision: config?.revision ?? 0 };
                 return;
             }
             const current = await examNetworkConfigService.getAssignment(domainId, eventId);

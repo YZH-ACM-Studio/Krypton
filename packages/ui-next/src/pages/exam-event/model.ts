@@ -85,12 +85,16 @@ export interface SourceGroup {
   ids: string[];
 }
 
-export interface TargetRevision {
-  revision: number;
+interface TargetSnapshot {
   sources: SourceGroup[];
-  targetFingerprint: string;
+  sourceFingerprint: string;
   endpointIds: string[];
   targetCount: number;
+}
+
+export interface TargetRevision extends TargetSnapshot {
+  revision: number;
+  targetFingerprint: string;
   publishedAt: string;
 }
 
@@ -138,12 +142,8 @@ export interface ExamPreparationSummary {
   warning?: string;
 }
 
-export interface TargetPreview {
+export interface TargetPreview extends TargetSnapshot {
   previewFingerprint: string;
-  endpointIds: string[];
-  targetCount: number;
-  addedEndpointIds: string[];
-  removedEndpointIds: string[];
 }
 
 export interface PreflightItem {
@@ -449,6 +449,15 @@ export function parseTemplate(value: unknown): PolicyTemplate {
   };
 }
 
+function parseTargetSnapshot(raw: Record<string, unknown>, label: string): TargetSnapshot {
+  return {
+    sources: parseSources(raw.sources),
+    sourceFingerprint: asString(raw.sourceFingerprint, label),
+    endpointIds: asStringArray(raw.endpointIds, label),
+    targetCount: asNumber(raw.targetCount, label),
+  };
+}
+
 export function parseAssignment(value: unknown): TargetAssignment | null {
   if (value === null) return null;
   const assignment = asRecord(value, '目标分配');
@@ -466,11 +475,9 @@ export function parseAssignment(value: unknown): TargetAssignment | null {
     revisions: assignment.revisions.map((item) => {
       const revision = asRecord(item, '目标版本');
       return {
+        ...parseTargetSnapshot(revision, '目标版本'),
         revision: asNumber(revision.revision, '目标版本'),
-        sources: parseSources(revision.sources),
         targetFingerprint: asString(revision.targetFingerprint, '目标版本'),
-        endpointIds: asStringArray(revision.endpointIds, '目标版本'),
-        targetCount: asNumber(revision.targetCount, '目标版本'),
         publishedAt: asString(revision.publishedAt, '目标版本'),
       };
     }),
@@ -949,11 +956,8 @@ export function parsePreflightResponse(payload: Record<string, unknown>): Prefli
 export function parseTargetPreview(value: unknown): TargetPreview {
   const raw = asRecord(value, '目标预览');
   return {
+    ...parseTargetSnapshot(raw, '目标预览'),
     previewFingerprint: asString(raw.previewFingerprint, '目标预览'),
-    endpointIds: asStringArray(raw.endpointIds, '目标预览'),
-    targetCount: asNumber(raw.targetCount, '目标预览'),
-    addedEndpointIds: asStringArray(raw.addedEndpointIds, '目标预览'),
-    removedEndpointIds: asStringArray(raw.removedEndpointIds, '目标预览'),
   };
 }
 
@@ -1020,6 +1024,18 @@ export function latestPolicyRevision(template: PolicyTemplate): PolicyRevision |
 export function latestTargetRevision(assignment: TargetAssignment | null): TargetRevision | null {
   if (!assignment || assignment.latestPublishedRevision === null) return null;
   return assignment.revisions.find((revision) => revision.revision === assignment.latestPublishedRevision) ?? null;
+}
+
+export function selectedTargetRevision(assignment: TargetAssignment | null, ref: RevisionRef | null | undefined): TargetRevision | null {
+  if (!assignment || !ref || assignment.assignmentId !== ref.id) return null;
+  return assignment.revisions.find((item) => item.revision === ref.revision && item.targetFingerprint === ref.fingerprint) ?? null;
+}
+
+export function sameTargetSnapshot(revision: TargetRevision, preview: TargetPreview): boolean {
+  return revision.sourceFingerprint === preview.sourceFingerprint
+    && sameSources(revision.sources, preview.sources)
+    && revision.targetCount === preview.targetCount
+    && sameSortedStrings(revision.endpointIds, preview.endpointIds);
 }
 
 export type EndpointLocations = ReadonlyMap<string, string>;

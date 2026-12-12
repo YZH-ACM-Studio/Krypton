@@ -585,9 +585,45 @@ describe('exam event run step', () => {
     }
   });
 
-  it('已停止的执行显示已停止', async () => {
+  it('停止请求超时后只允许重试原请求', async () => {
+    const execution = executionFixture([]);
+    execution.desiredState = 'stopped';
+    execution.operation.kind = 'stop';
+    execution.operation.status = 'unknown';
+    execution.projection = null;
+    await renderRun({ execution });
+
+    expect(screen.getByText('停止待确认')).toBeInTheDocument();
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试当前请求' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '启动' })).toBeDisabled();
+  });
+
+  it('部分终端停止失败时显示未完全释放并保留整批重试', async () => {
+    const execution = executionFixture([
+      projectionItem(1, { command: 'stop_network_policy' }),
+      projectionItem(2, { command: 'stop_network_policy', status: 'failed', failureReason: 'stop_failed' }),
+    ]);
+    execution.desiredState = 'stopped';
+    execution.operation.kind = 'stop';
+    await renderRun({ execution });
+
+    expect(screen.getByText('未完全释放')).toBeInTheDocument();
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '整批重试失败项' })).toBeEnabled();
+  });
+
+  it('停止意图不能把旧的应用回执算成已停止', async () => {
     const execution = executionFixture([projectionItem(1)]);
     execution.desiredState = 'stopped';
+    await renderRun({ execution });
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+  });
+
+  it('全部终端确认释放后显示已停止', async () => {
+    const execution = executionFixture([projectionItem(1, { command: 'stop_network_policy' })]);
+    execution.desiredState = 'stopped';
+    execution.operation.kind = 'stop';
     await renderRun({ execution });
 
     expect(screen.getByText('已停止')).toBeInTheDocument();

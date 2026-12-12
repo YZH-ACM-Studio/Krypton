@@ -51,6 +51,12 @@ describe('Exam network control HTTP contracts', () => {
         expect(eventSource).to.include('withExamEventBoundary(domainId, eventId');
     });
 
+    it('pairs the target preview with the independently versioned event selection', () => {
+        const preview = source.slice(source.indexOf("if (action === 'preview')"), source.indexOf('const current = await examNetworkConfigService.getAssignment'));
+        expect(preview).to.include('examNetworkConfigService.getEventConfig(domainId, eventId)');
+        expect(preview).to.include('configRevision: config?.revision ?? 0');
+    });
+
     it('writes one success oplog after mutation and logs immutable identities without endpoint commands', () => {
         expect(source).to.include('...(collaborators !== undefined ? { collaboratorUids: collaborators } : {})');
         expect(source).to.include('runAuditedExamNetworkMutation(');

@@ -155,10 +155,9 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
     const parsedEvent = parseEvent(detail.event);
     const parsedPreparation = parsePreparationSummary(detail.preparation);
     if (!Array.isArray(detail.schools)) throw new Error('学校响应格式不正确');
-    const [policyPayload, targetPayload, configPayload, executionPayload] = await Promise.all([
+    const [policyPayload, targetPayload, executionPayload] = await Promise.all([
       apiObject(`/api/admin/exam-policy-templates?eventId=${encodeURIComponent(eventId)}`, undefined, '加载策略失败'),
       apiObject(`/api/admin/exam-events/${eventId}/target-assignment`, undefined, '加载目标失败'),
-      apiObject(`/api/admin/exam-events/${eventId}/network-config`, undefined, '加载网络配置失败'),
       apiObject(`/api/admin/exam-events/${eventId}/network-execution`, undefined, '加载执行事实失败'),
     ]);
     if (!Array.isArray(policyPayload.templates)) throw new Error('策略响应格式不正确');
@@ -175,13 +174,13 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
     const parsedSuggested = policyPayload.suggestedPolicy == null ? null : parsePolicy(policyPayload.suggestedPolicy);
     setSuggestedPolicy(parsedSuggested);
     const parsedAssignment = parseAssignment(targetPayload.assignment);
+    const parsedConfig = parseConfig(targetPayload.config);
     setAssignment(parsedAssignment);
+    setConfig(parsedConfig);
     const parsedClassrooms = parseClassroomSummaries(targetPayload.classrooms);
     setClassrooms(parsedClassrooms);
     const parsedBound = parseBoundEndpointOptions(targetPayload.boundEndpoints);
     setBoundEndpoints(parsedBound);
-    const parsedConfig = parseConfig(configPayload.config);
-    setConfig(parsedConfig);
     const parsedExecution = parseExecution(executionPayload.execution);
     setExecution(parsedExecution);
     const parsedPreview = parseNetworkUpdatePreview(executionPayload.updatePreview);

@@ -21,7 +21,8 @@ import {
   latestTargetRevision,
   parseAssignment as parseTargetAssignment,
   parseTargetPreview,
-  sameSortedStrings,
+  sameTargetSnapshot,
+  selectedTargetRevision,
   sourcesAreRequestedSeat,
   type TargetAssignment,
 } from './exam-event/model';
@@ -380,10 +381,8 @@ interface PreloginBatch {
 }
 
 function seatTarget(assignment: TargetAssignment | null, ref: RevisionRef | null, seatId?: string) {
-  if (!assignment || !ref || assignment.assignmentId !== ref.id || !seatId) return null;
-  return assignment.revisions.find((entry) =>
-    entry.revision === ref.revision && entry.targetFingerprint === ref.fingerprint && sourcesAreRequestedSeat(entry.sources, seatId),
-  ) || null;
+  const target = selectedTargetRevision(assignment, ref);
+  return target && seatId && sourcesAreRequestedSeat(target.sources, seatId) ? target : null;
 }
 
 function readSeatTarget(value: unknown) {
@@ -2457,17 +2456,16 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
 
   const loadPreloginTargetDraft = useCallback(async () => {
     setPreloginTargetFactsFresh(false);
-    const [payload, configPayload, policyPayload] = await Promise.all([
+    const [payload, policyPayload] = await Promise.all([
       apiObject(`${path}/target-assignment`),
-      apiObject(`${path}/network-config`),
       apiObject(`/api/admin/exam-policy-templates?eventId=${encodeURIComponent(eventId)}`),
     ]);
     let policyRef: RevisionRef | null = null;
     let targetRef: RevisionRef | null = null;
-    if (configPayload.config === null) {
+    if (payload.config === null) {
       setPreloginNetworkConfigRevision(0);
     } else {
-      const config = record(configPayload.config, '预登录网络配置');
+      const config = record(payload.config, '预登录网络配置');
       const nextRevision = nonNegativeInteger(config.revision, '预登录网络配置');
       setPreloginNetworkConfigRevision(nextRevision);
       const parseConfigRef = (value: unknown, label: string): RevisionRef | null => {
@@ -2651,7 +2649,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         target = latestTargetRevision(published);
         if (
           published?.assignmentId !== assignment.assignmentId || !target || !sourcesAreRequestedSeat(target.sources, seatId)
-          || target.targetCount !== preview.targetCount || !sameSortedStrings(target.endpointIds, preview.endpointIds)
+          || !sameTargetSnapshot(target, preview)
         ) {
           throw new Error('保存的终端清单与座位预览不一致。');
         }

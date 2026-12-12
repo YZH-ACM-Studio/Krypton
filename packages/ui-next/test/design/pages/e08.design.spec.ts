@@ -149,6 +149,7 @@ function detailFetch(preflight: () => Response): ReturnType<typeof vi.fn> {
           revisions: [{
             revision: 1,
             sources: [],
+            sourceFingerprint: 'c'.repeat(64),
             targetFingerprint: TARGET.fingerprint,
             endpointIds: [],
             targetCount: 0,
@@ -158,9 +159,9 @@ function detailFetch(preflight: () => Response): ReturnType<typeof vi.fn> {
         },
         classrooms: [],
         boundEndpoints: [],
+        config: { revision: 2, policy: POLICY, target: TARGET },
       });
     }
-    if (url.endsWith('/network-config')) return json({ config: { revision: 2, policy: POLICY, target: TARGET } });
     if (url.endsWith('/network-execution')) return json({ execution: null, updatePreview: null, updatePreviewWarning: null });
     throw new TypeError(`unexpected request: ${url}`);
   });

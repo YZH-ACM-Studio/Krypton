@@ -151,6 +151,11 @@ function detailFetch(
   endpointIds: string[] = [],
   event: ExamEventFixture = EVENT,
   preparation: unknown = PREPARATION_SUMMARY,
+  config = {
+    revision: 2,
+    policy: { id: '66b800000000000000000611', revision: 2, fingerprint: 'a'.repeat(64) },
+    target: { id: '66b800000000000000000612', revision: 1, fingerprint: 'b'.repeat(64) },
+  },
 ) {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -173,6 +178,7 @@ function detailFetch(
     if (url.startsWith('/api/admin/exam-policy-templates')) return json({ templates: [] });
     if (url.endsWith('/target-assignment')) {
       return json({
+        config,
         assignment: {
           assignmentId: '66b800000000000000000612',
           revision: 1,
@@ -181,6 +187,7 @@ function detailFetch(
             {
               revision: 1,
               sources: [],
+              sourceFingerprint: 'c'.repeat(64),
               targetFingerprint: 'b'.repeat(64),
               endpointIds,
               targetCount: endpointIds.length,
@@ -206,18 +213,19 @@ function detailFetch(
         })),
       });
     }
-    if (url.endsWith('/network-config')) {
-      return json({
-        config: {
-          revision: 2,
-          policy: { id: '66b800000000000000000611', revision: 2, fingerprint: 'a'.repeat(64) },
-          target: { id: '66b800000000000000000612', revision: 1, fingerprint: 'b'.repeat(64) },
-        },
-      });
-    }
     if (url.endsWith('/network-execution')) return json({ execution, updatePreview: null, updatePreviewWarning: null });
     throw new Error(`unexpected request: ${url}`);
   });
+}
+
+function hotUpdateFetch(execution: unknown, endpointIds: string[]) {
+  const updatePreview = updatePreviewFixture();
+  const { configRevision: revision, toPolicyRef: policy, toTargetRef: target } = updatePreview;
+  const load = detailFetch(execution, endpointIds, EVENT, PREPARATION_SUMMARY, { revision, policy, target });
+  return async (input: RequestInfo | URL) => {
+    if (String(input).endsWith('/network-execution')) return json({ execution, updatePreview });
+    return load(input);
+  };
 }
 
 function setEventPanel(panel: 'basics' | 'policy' | 'targets' | 'run', extra: Record<string, string> = {}) {
@@ -490,6 +498,7 @@ describe('exam infrastructure workspace', () => {
         const url = String(input);
         if (!init?.method && url.endsWith('/target-assignment')) {
           return json({
+            config: null,
             assignment: {
               assignmentId: '66b800000000000000000612',
               revision: 4,
@@ -504,8 +513,11 @@ describe('exam infrastructure workspace', () => {
           const body = JSON.parse(String(init.body)) as Record<string, unknown>;
           posts.push(body);
           return json({
+            configRevision: 0,
             preview: {
               previewFingerprint: 'c'.repeat(64),
+              sources: mixedSources,
+              sourceFingerprint: 'e'.repeat(64),
               endpointIds: ['endpoint-001', 'endpoint-002'],
               targetCount: 2,
               addedEndpointIds: [],
@@ -551,6 +563,7 @@ describe('exam infrastructure workspace', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         if (String(input).endsWith('/target-assignment')) {
           return json({
+            config: null,
             assignment: {
               assignmentId: '66b800000000000000000612',
               revision: 1,
@@ -581,8 +594,11 @@ describe('exam infrastructure workspace', () => {
       if (url.includes('/api/users')) return json([]);
       if (init?.method === 'POST') {
         return json({
+          configRevision: 0,
           preview: {
             previewFingerprint: 'c'.repeat(64),
+            sources: [{ kind: 'endpoint', ids: ['endpoint-001'] }],
+            sourceFingerprint: 'e'.repeat(64),
             endpointIds: ['endpoint-001'],
             targetCount: 1,
             addedEndpointIds: ['endpoint-001'],
@@ -592,6 +608,7 @@ describe('exam infrastructure workspace', () => {
       }
       if (url.endsWith('/target-assignment')) {
         return json({
+          config: null,
           assignment: {
             assignmentId: '66b800000000000000000612',
             revision: 1,
@@ -635,8 +652,11 @@ describe('exam infrastructure workspace', () => {
         if (String(input).includes('/api/users')) return json([]);
         if (init?.method === 'POST') {
           return json({
+            configRevision: 2,
             preview: {
               previewFingerprint: 'c'.repeat(64),
+              sources: [{ kind: 'endpoint', ids: ['endpoint-001'] }],
+              sourceFingerprint: 'e'.repeat(64),
               endpointIds: ['endpoint-001'],
               targetCount: 1,
               addedEndpointIds: [],
@@ -657,6 +677,60 @@ describe('exam infrastructure workspace', () => {
     const list = screen.getByText('查看全部终端').closest('details');
     await user.click(screen.getByText('查看全部终端'));
     expect(list).toHaveTextContent('endpoint-001');
+  });
+
+  it('另一标签页切回旧快照后，预览重新核对活动选择，不把原选择误报为已使用', async () => {
+    const ids = ['endpoint-001', 'endpoint-002'];
+    const base = detailFetch(null, ids);
+    const snapshot = (revision: number, endpointIds: string[]) => ({
+      revision,
+      sources: [{ kind: 'endpoint', ids: endpointIds }],
+      sourceFingerprint: 'c'.repeat(64),
+      targetFingerprint: String(revision).repeat(64),
+      endpointIds,
+      targetCount: endpointIds.length,
+      publishedAt: '2026-08-11T02:00:00.000Z',
+    });
+    const old = snapshot(1, ids.slice(0, 1));
+    const latest = snapshot(2, ids);
+    const assignment = {
+      assignmentId: '66b800000000000000000612',
+      revision: 4,
+      draft: { version: 1, sources: latest.sources },
+      revisions: [old, latest],
+      latestPublishedRevision: 2,
+    };
+    let selected = latest;
+    let configRevision = 2;
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/target-assignment')) return base(input);
+      if (init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)));
+        return json({ configRevision, preview: { ...latest, previewFingerprint: 'd'.repeat(64) } });
+      }
+      const config = {
+        revision: configRevision,
+        policy: null,
+        target: { id: assignment.assignmentId, revision: selected.revision, fingerprint: selected.targetFingerprint },
+      };
+      return json({ assignment, config, boundEndpoints: ids.map((endpointId) => ({ endpointId, label: endpointId })) });
+    });
+    const user = userEvent.setup();
+    setEventPanel('targets');
+    renderPage({ eventId: EVENT.eventId });
+    expect(await screen.findByText('本次考试已选择 2 台终端')).toBeInTheDocument();
+    selected = old;
+    configRevision += 1;
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('考试网络配置已变更');
+    expect(screen.queryByText('本次考试已使用这 2 台终端')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '使用已保存的 2 台终端' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByText('新增 1 · 移除 0')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认使用 2 台终端' })).toBeEnabled();
+    const preview = { eventId: EVENT.eventId, action: 'preview', expectedRevision: 4 };
+    expect(posts).toEqual([preview, preview]);
   });
 
   it('treats changing finite ports to all ports as a policy expansion', async () => {
@@ -978,7 +1052,6 @@ describe('exam infrastructure workspace', () => {
       }
       if (url.startsWith('/api/admin/exam-policy-templates')) return json({ templates: [] });
       if (url.endsWith('/target-assignment')) return json({ assignment: null, config: null });
-      if (url.endsWith('/network-config')) return json({ config: null });
       if (url.endsWith('/network-execution')) return json({ execution: null, updatePreview: null });
       if (url.includes('/api/users')) return json([]);
       throw new Error(`unexpected request: ${url}`);
@@ -1157,7 +1230,7 @@ describe('exam infrastructure workspace', () => {
           preflight: [{ endpointId: 'endpoint-001', ready: true, reason: 'ready', online: true, compatible: true, serviceVersion: '0.3.0' }],
         });
       }
-      if (!init?.method && url.endsWith('/network-config') && afterPreflight) {
+      if (!init?.method && url.endsWith('/target-assignment') && afterPreflight) {
         return configReload;
       }
       return load(input);
@@ -1169,15 +1242,12 @@ describe('exam infrastructure workspace', () => {
 
     await user.click(await screen.findByRole('button', { name: '终端预检' }));
     expect(screen.queryByText('1/1 就绪')).not.toBeInTheDocument();
-    resolveConfigReload(
-      json({
-        config: {
-          revision: 4,
-          policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
-          target: { id: '66b800000000000000000612', revision: 2, fingerprint: 'd'.repeat(64) },
-        },
-      }),
-    );
+    const reload = detailFetch(null, endpointIds, EVENT, PREPARATION_SUMMARY, {
+      revision: 4,
+      policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
+      target: { id: '66b800000000000000000612', revision: 1, fingerprint: 'b'.repeat(64) },
+    });
+    resolveConfigReload(await reload(`/api/admin/exam-events/${EVENT.eventId}/target-assignment`));
     const revisions = (await screen.findByText('修订号')).closest('details');
     expect(revisions).not.toBeNull();
     fireEvent.click(within(revisions as HTMLElement).getByText('修订号'));
@@ -1252,24 +1322,12 @@ describe('exam infrastructure workspace', () => {
 
   it('previews and explicitly confirms a policy hot update against the current config', async () => {
     const execution = executionFixture([projectionItem(1)]);
-    const base = detailFetch(execution, ['endpoint-001']);
+    const base = hotUpdateFetch(execution, ['endpoint-001']);
     let submitted: Record<string, unknown> | null = null;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (!init?.method && url.endsWith('/network-config')) {
-          return json({
-            config: {
-              revision: 3,
-              policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
-              target: { id: '66b800000000000000000612', revision: 1, fingerprint: 'b'.repeat(64) },
-            },
-          });
-        }
-        if (!init?.method && url.endsWith('/network-execution')) {
-          return json({ execution, updatePreview: updatePreviewFixture() });
-        }
         if (init?.method === 'POST' && url.endsWith('/network-execution')) {
           const body = JSON.parse(String(init.body)) as Record<string, unknown>;
           if (body.action === 'preflight') {
@@ -1322,6 +1380,7 @@ describe('exam infrastructure workspace', () => {
                 {
                   revision: 2,
                   sources: [{ kind: 'endpoint', ids: ['endpoint-002', 'endpoint-003', 'endpoint-004'] }],
+                  sourceFingerprint: 'e'.repeat(64),
                   targetFingerprint: 'd'.repeat(64),
                   endpointIds: ['endpoint-002', 'endpoint-003', 'endpoint-004'],
                   targetCount: 3,
@@ -1330,10 +1389,6 @@ describe('exam infrastructure workspace', () => {
               ],
               latestPublishedRevision: 2,
             },
-          });
-        }
-        if (url.endsWith('/network-config')) {
-          return json({
             config: {
               revision: 3,
               policy: execution.policyRef,
@@ -1395,26 +1450,7 @@ describe('exam infrastructure workspace', () => {
         networkPolicyState: null,
       }),
     ]);
-    const base = detailFetch(execution, ['endpoint-001']);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith('/network-config')) {
-          return json({
-            config: {
-              revision: 3,
-              policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
-              target: execution.targetRef,
-            },
-          });
-        }
-        if (url.endsWith('/network-execution')) {
-          return json({ execution, updatePreview: updatePreviewFixture() });
-        }
-        return base(input);
-      }),
-    );
+    vi.stubGlobal('fetch', hotUpdateFetch(execution, ['endpoint-001']));
     setEventPanel('run');
     renderPage({ eventId: EVENT.eventId });
 
@@ -1428,24 +1464,7 @@ describe('exam infrastructure workspace', () => {
       ...active,
       operation: { ...active.operation, status: 'unknown' as const, failureReason: 'vigil_delivery_unknown' },
     };
-    const base = detailFetch(execution, ['endpoint-001']);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith('/network-config')) {
-          return json({
-            config: {
-              revision: 3,
-              policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
-              target: execution.targetRef,
-            },
-          });
-        }
-        if (url.endsWith('/network-execution')) return json({ execution, updatePreview: updatePreviewFixture() });
-        return base(input);
-      }),
-    );
+    vi.stubGlobal('fetch', hotUpdateFetch(execution, ['endpoint-001']));
     setEventPanel('run');
     renderPage({ eventId: EVENT.eventId });
 
@@ -1469,24 +1488,7 @@ describe('exam infrastructure workspace', () => {
         failureReason: 'transport_send_failed_delivery_unknown',
       }),
     ]);
-    const base = detailFetch(execution, ['endpoint-001', 'endpoint-002']);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith('/network-config')) {
-          return json({
-            config: {
-              revision: 3,
-              policy: { id: '66b800000000000000000611', revision: 3, fingerprint: 'c'.repeat(64) },
-              target: execution.targetRef,
-            },
-          });
-        }
-        if (url.endsWith('/network-execution')) return json({ execution, updatePreview: updatePreviewFixture() });
-        return base(input);
-      }),
-    );
+    vi.stubGlobal('fetch', hotUpdateFetch(execution, ['endpoint-001', 'endpoint-002']));
     setEventPanel('run');
     renderPage({ eventId: EVENT.eventId });
 
@@ -1540,6 +1542,47 @@ describe('exam infrastructure workspace', () => {
     expect(submitted).toBeNull();
   });
 
+  it('reloads the saved stop request after a delivery error and retries that same revision', async () => {
+    const active = executionFixture([projectionItem(1)]);
+    const before = detailFetch(active, ['endpoint-001']);
+    const after = detailFetch({
+      ...active,
+      desiredState: 'stopped',
+      revision: 4,
+      operation: { kind: 'stop', status: 'unknown', failureReason: 'vigil_delivery_unknown' },
+      projection: null,
+    }, ['endpoint-001']);
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/network-execution')) {
+        posts.push(JSON.parse(String(init.body)));
+        if (posts.length === 1) {
+          return new Response(JSON.stringify({
+            error: {
+              name: 'ServiceUnavailableError', errorCode: 'vigil_delivery_unknown', status: 503, code: 503,
+              params: [], message: '停止命令投递超时',
+            },
+          }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+        }
+        return json({});
+      }
+      return posts.length ? after(input) : before(input);
+    });
+    const user = userEvent.setup();
+    setEventPanel('run');
+    renderPage({ eventId: EVENT.eventId });
+
+    await user.click(await screen.findByRole('button', { name: '停止' }));
+    const dialog = screen.getByRole('dialog', { name: '停止网络策略？' });
+    await user.click(within(dialog).getByRole('button', { name: '确认停止' }));
+    expect(await within(dialog).findByText('停止命令投递超时')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(screen.getAllByText('停止待确认')).toHaveLength(2);
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试当前请求' }));
+    expect(posts).toEqual([{ action: 'stop', expectedRevision: 3 }, { action: 'retry', expectedRevision: 4 }]);
+  });
+
   it('keeps the incomplete-release warning when a stopped batch still has an offline endpoint', async () => {
     const execution = {
       ...executionFixture([
@@ -1559,8 +1602,8 @@ describe('exam infrastructure workspace', () => {
     setEventPanel('run');
     renderPage({ eventId: EVENT.eventId });
 
-    expect(await screen.findByText(/旧目标尚未完整释放/)).toBeInTheDocument();
-    expect(screen.getByText(/不能当作已经解锁/)).toBeInTheDocument();
+    expect(await screen.findByText(/尚未确认全部终端已释放/)).toBeInTheDocument();
+    expect(screen.getAllByText('未完全释放')).toHaveLength(2);
     expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
   });
 

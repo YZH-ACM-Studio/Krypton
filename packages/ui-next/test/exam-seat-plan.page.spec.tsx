@@ -327,8 +327,7 @@ async function goToSeatPlanStep(user: ReturnType<typeof userEvent.setup>, label:
 }
 
 function emptyNetworkResponse(url: string) {
-  if (url.endsWith('/target-assignment')) return json({ assignment: null });
-  if (url.endsWith('/network-config')) return json({ config: null });
+  if (url.endsWith('/target-assignment')) return json({ assignment: null, config: null });
   if (url.startsWith('/api/admin/exam-policy-templates?')) return json({ templates: [] });
   return null;
 }
@@ -345,6 +344,7 @@ function assignedNetworkResponse(url: string, assignmentId = PUBLISHED_ASSIGNMEN
           {
             revision: 4,
             sources,
+            sourceFingerprint: '3'.repeat(64),
             targetFingerprint: '2'.repeat(64),
             endpointIds: ['endpoint-01', 'endpoint-02'],
             targetCount: 2,
@@ -353,10 +353,6 @@ function assignedNetworkResponse(url: string, assignmentId = PUBLISHED_ASSIGNMEN
         ],
         latestPublishedRevision: 4,
       },
-    });
-  }
-  if (url.endsWith('/network-config')) {
-    return json({
       config: {
         revision: 5,
         policy: { id: '66b800000000000000000851', revision: 2, fingerprint: '1'.repeat(64) },
@@ -2106,29 +2102,29 @@ describe('p2.5 exam seat assignment workspace', () => {
     'uses the exact seat target selected by the exam with %s',
     async (difference) => {
       const writes: string[] = [];
+      const networkReads: string[] = [];
       vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (init?.method === 'POST') writes.push(url);
         if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
         if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+        networkReads.push(url);
         const otherId = '66b800000000000000000854';
         const response = assignedNetworkResponse(url, difference === 'other seats' ? otherId : PUBLISHED_ASSIGNMENT.assignmentId);
         if (!response) throw new Error(`unexpected request: ${url}`);
-        if (url.endsWith('/network-config')) {
-          const { config } = await response.json();
+        if (url.endsWith('/target-assignment')) {
+          const { config, assignment } = await response.json();
           if (difference === 'other list') config.target.id = otherId;
           if (difference === 'other revision') config.target.revision = 3;
           if (difference === 'other fingerprint') config.target.fingerprint = 'f'.repeat(64);
-          return json({ config });
-        }
-        if (url.endsWith('/target-assignment') && difference === 'newer draft') {
-          const { assignment } = await response.json();
-          const sources = [{ kind: 'examSeat', ids: [otherId] }];
-          assignment.revisions.push({ ...assignment.revisions[0], revision: 5, sources });
-          assignment.latestPublishedRevision = 5;
-          assignment.draft.sources = sources;
-          return json({ assignment });
+          if (difference === 'newer draft') {
+            const sources = [{ kind: 'examSeat', ids: [otherId] }];
+            assignment.revisions.push({ ...assignment.revisions[0], revision: 5, sources });
+            assignment.latestPublishedRevision = 5;
+            assignment.draft.sources = sources;
+          }
+          return json({ assignment, config });
         }
         return response;
       });
@@ -2142,6 +2138,10 @@ describe('p2.5 exam seat assignment workspace', () => {
         expect(screen.getByRole('button', { name: '按已发布座位配置终端' })).toBeEnabled();
       }
       expect(writes).toEqual([]);
+      expect(networkReads).toEqual([
+        `/api/admin/exam-events/${EVENT_ID}/target-assignment`,
+        `/api/admin/exam-policy-templates?eventId=${EVENT_ID}`,
+      ]);
     },
   );
 
@@ -2167,6 +2167,7 @@ describe('p2.5 exam seat assignment workspace', () => {
                       {
                         revision: 1,
                         sources,
+                        sourceFingerprint: '3'.repeat(64),
                         targetFingerprint,
                         endpointIds: ['endpoint-01', outcome === 'different endpoints' ? 'endpoint-03' : 'endpoint-02'],
                         targetCount: 2,
@@ -2191,6 +2192,8 @@ describe('p2.5 exam seat assignment workspace', () => {
           if (url.endsWith('/target-assignment') && body.action === 'preview') {
             return json({
               preview: {
+                sources,
+                sourceFingerprint: '3'.repeat(64),
                 previewFingerprint: targetFingerprint,
                 endpointIds: outcome === 'empty preview' ? [] : ['endpoint-01', 'endpoint-02'],
                 targetCount: outcome === 'empty preview' ? 0 : 2,
@@ -2218,10 +2221,10 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
         if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
-        if (url.endsWith('/target-assignment')) return json(targetPayload());
         if (url.startsWith('/api/admin/exam-policy-templates?')) return json({ templates: [] });
-        if (url.endsWith('/network-config')) {
+        if (url.endsWith('/target-assignment')) {
           return json({
+            ...targetPayload(),
             config: {
               revision: targetState === 'missing' ? 5 : 6,
               policy: { id: '66b800000000000000000851', revision: 2, fingerprint: '1'.repeat(64) },
@@ -2302,6 +2305,7 @@ describe('p2.5 exam seat assignment workspace', () => {
           {
             revision: 1,
             sources,
+            sourceFingerprint: '3'.repeat(64),
             targetFingerprint: '9'.repeat(64),
             endpointIds: ['endpoint-01', 'endpoint-02'],
             targetCount: 2,
@@ -2331,9 +2335,9 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(planResponse());
         if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
-        if (url.endsWith('/target-assignment')) return json(targetPayload);
-        if (url.endsWith('/network-config')) {
+        if (url.endsWith('/target-assignment')) {
           return json({
+            ...targetPayload,
             config: {
               revision: configRevision,
               policy,

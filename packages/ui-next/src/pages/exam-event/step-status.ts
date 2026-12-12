@@ -6,6 +6,7 @@ import {
   latestTargetRevision,
   samePolicy,
   sameSources,
+  selectedTargetRevision,
   type EventPanel,
   type ExamEventView,
   type NetworkConfig,
@@ -54,7 +55,7 @@ function policyHasUnpublishedChange(template: PolicyTemplate, assignedRevision: 
 function targetsDetail(facts: EventStepFacts): StepDetail {
   const assigned = facts.config?.target;
   if (assigned == null) return { state: 'todo', summary: '尚未设置' };
-  const published = facts.assignment?.revisions.find((item) => item.revision === assigned.revision);
+  const published = selectedTargetRevision(facts.assignment, assigned);
   const count = published ? `${published.targetCount} 台` : '数量未知';
   if (facts.assignment != null && targetHasUnpublishedChange(facts.assignment, assigned.revision)) {
     return { state: 'attention', summary: `${count} · 有未采用的改动` };
@@ -69,14 +70,22 @@ function targetHasUnpublishedChange(assignment: TargetAssignment, assignedRevisi
   return latest.revision !== assignedRevision;
 }
 
-function runDetail(execution: NetworkExecution | null): StepDetail {
+export function runDetail(execution: NetworkExecution | null): StepDetail {
   if (execution == null) return { state: 'todo', summary: '未启动' };
   if (execution.desiredState === 'active') {
     const items = execution.projection?.items ?? [];
     const applied = items.filter((item) => item.status === 'applied').length;
     return { state: 'active', summary: `运行中 · ${applied}/${items.length} 已应用` };
   }
-  if (execution.desiredState === 'stopped') return { state: 'done', summary: '已停止' };
+  if (execution.desiredState === 'stopped') {
+    const { operation, projection } = execution;
+    if (operation.status === 'failed') return { state: 'attention', summary: '停止请求失败' };
+    if (operation.kind !== 'stop' || operation.status !== 'received' || projection?.dispatchStatus !== 'complete' || !projection.items.length) {
+      return { state: 'attention', summary: '停止待确认' };
+    }
+    const released = projection.items.every((item) => item.command === 'stop_network_policy' && item.status === 'applied');
+    return released ? { state: 'done', summary: '已停止' } : { state: 'attention', summary: '未完全释放' };
+  }
   const unexpected: never = execution.desiredState;
   throw new Error(`未知的网络执行状态：${String(unexpected)}`);
 }

@@ -20,13 +20,10 @@ const EVENT_PAGE = `/admin/exam-infrastructure/events/${EVENT_ID}`;
 const SEATS_HREF = `${EVENT_PAGE}/seats`;
 const DOT = '\u00B7';
 
-// The legacy "loads the detail in workflow order" test never asserts URLs.
-// These five are the old EventDetailPage.reload order that fixture accepts.
 const WORKFLOW_URLS = [
   EVENT_PATH,
   `/api/admin/exam-policy-templates?eventId=${encodeURIComponent(EVENT_ID)}`,
   `${EVENT_PATH}/target-assignment`,
-  `${EVENT_PATH}/network-config`,
   `${EVENT_PATH}/network-execution`,
 ];
 
@@ -164,6 +161,7 @@ function targetAssignmentPayload(): Record<string, unknown> {
         {
           revision: 1,
           sources: [],
+          sourceFingerprint: 'c'.repeat(64),
           targetFingerprint: 'b'.repeat(64),
           endpointIds: [],
           targetCount: 0,
@@ -174,11 +172,6 @@ function targetAssignmentPayload(): Record<string, unknown> {
     },
     classrooms: [],
     boundEndpoints: [],
-  };
-}
-
-function networkConfigPayload(): Record<string, unknown> {
-  return {
     config: {
       revision: 2,
       policy: { id: '66b800000000000000000611', revision: 2, fingerprint: 'a'.repeat(64) },
@@ -256,7 +249,6 @@ function installDetailFetch(options: DetailOptions = {}): { calls: string[]; pos
     }
     if (url.startsWith('/api/admin/exam-policy-templates')) return json({ templates: [] });
     if (url.endsWith('/target-assignment')) return json(targetAssignmentPayload());
-    if (url.endsWith('/network-config')) return json(networkConfigPayload());
     if (url.endsWith('/network-execution')) {
       return json({
         execution: null,
@@ -500,12 +492,12 @@ describe('exam event detail shell', () => {
     expect(screen.queryByText('其他学院')).not.toBeInTheDocument();
   });
 
-  it('首次加载的前五个请求沿用旧详情顺序', async () => {
+  it('活动详情从终端响应读取网络配置，省去重复查询', async () => {
     openEvent();
     const { calls } = await renderDetail();
     await screen.findByRole('heading', { name: '校赛网络保障' });
 
-    expect(calls.slice(0, 5)).toEqual(WORKFLOW_URLS);
+    expect(calls.filter((url) => url.startsWith('/api/admin/')).sort()).toEqual([...WORKFLOW_URLS].sort());
   });
 
   it('基本信息把已解析的协作者名传给步骤', async () => {
@@ -665,7 +657,6 @@ describe('exam event detail shell', () => {
         });
       }
       if (url.endsWith('/target-assignment')) return json(targetAssignmentPayload());
-      if (url.endsWith('/network-config')) return json(networkConfigPayload());
       if (url.endsWith('/network-execution')) return json({ execution: null, updatePreview: null, updatePreviewWarning: null });
       throw new Error(`unexpected request: ${url}`);
     }));
@@ -713,7 +704,7 @@ describe('exam event detail shell', () => {
 
     await waitFor(() => {
       expect(archivePosts(posts)).toHaveLength(1);
-      expect(calls.filter((url) => url === WORKFLOW_URLS[4]).length).toBeGreaterThanOrEqual(2);
+      expect(calls.filter((url) => url === `${EVENT_PATH}/network-execution`).length).toBeGreaterThanOrEqual(2);
     });
     expect(screen.getByRole('heading', { name: '预检与执行' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '基本信息' })).not.toBeInTheDocument();

@@ -133,6 +133,20 @@ describe('period and growth rankings', () => {
     mine: { uid: 2, rank: 21, activeDays: 1, solves: 1 },
   };
 
+  it.each(['rp', 'solves'])('renders aligned rank numbers and medal colors on the %s board', (board) => {
+    const rows = [1, 2, 3, 4].map((rank) => ({ uid: rank + 10, uname: `选手${rank}`, rank, activeDays: 1, solves: 8 }));
+    renderRanking(board === 'rp'
+      ? { page: 1, upcount: 1, udocs: rows.map((row) => ({ ...row, _id: row.uid, rp: 10 })) }
+      : { activity: { ...activity, rows } });
+
+    for (const [index, color] of ['text-warning-fg', 'text-fg-muted', 'text-orange-fg', 'text-fg-muted'].entries()) {
+      const row = screen.getByRole('row', { name: new RegExp(`选手${index + 1}`) });
+      const cell = within(row).getAllByRole('cell')[0];
+      expect(within(cell).getByText(String(index + 1))).toHaveClass('tabular', 'font-semibold', color);
+      expect(cell.querySelectorAll('svg')).toHaveLength(index < 3 ? 1 : 0);
+    }
+  });
+
   it.each(['solves', 'newcomers', 'consistency'])('shows the RP student column on the administrator %s board', (board) => {
     renderRanking({
       activity: { ...activity, board, rows: [...activity.rows, { uid: 8, uname: '未绑定用户', rank: 2, activeDays: 1, solves: 1 }] },

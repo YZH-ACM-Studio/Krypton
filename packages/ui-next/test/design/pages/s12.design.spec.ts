@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import { MEDAL_TONE } from '../../../src/pages/rankboard/award-display';
 import {
   expectExplicitButtonVariants,
   expectGateClean,
@@ -7,40 +8,18 @@ import {
   readSource,
 } from '../helpers';
 
-const FILES = [
-  'src/pages/ranking.tsx',
-  'src/pages/rankboard/index.tsx',
-  'src/pages/rankboard/gallery.tsx',
-  'src/pages/rankboard/award-display.ts',
-] as const;
-
 const RANKING = 'src/pages/ranking.tsx';
+const ACTIVITY = 'src/pages/ranking-activity.tsx';
 const RANKBOARD = 'src/pages/rankboard/index.tsx';
 const GALLERY = 'src/pages/rankboard/gallery.tsx';
-const AWARD_DISPLAY = 'src/pages/rankboard/award-display.ts';
-
-const RANKING_TABLES = [RANKING, RANKBOARD] as const;
-const RANK_NUMBER_FILES = [RANKING, RANKBOARD, GALLERY] as const;
+const RANKING_TABLES = [RANKING, ACTIVITY, RANKBOARD] as const;
+const FILES = [...RANKING_TABLES, GALLERY, 'src/pages/rankboard/award-display.ts'] as const;
 
 /** 纯名次，以及夹在「现场 / 校内 / 队伍排名」等文字里的名次。不匹配模板字符串里的 ${rank}。 */
 const RANK_NUMBER = /#\{[A-Za-z0-9_.]*[Rr]ank\}|\{(?:r|row)\.rank\}|(?<!\$)\{rank(?:\s*\|\|[^}]*)?\}|\{teamRankLabel\}/g;
 const SCROLL_MOBILE = /mobile=(?:"scroll"|'scroll'|\{["']scroll["']\})/;
 const RAW_MEDAL_SHADE = /(?:text|border|from|via|bg)-(?:amber|yellow|slate|gray|orange)-\d/;
 const AWARD_DISPLAY_IMPORT = /from ['"](?:\.\/rankboard\/award-display|@\/pages\/rankboard\/award-display)['"]/;
-
-const METAL_TONE = {
-  gold: 'warning',
-  silver: 'neutral',
-  bronze: 'orange',
-} as const;
-
-const FOREIGN_TONES = ['brand', 'success', 'warning', 'danger', 'info', 'violet', 'orange', 'neutral'] as const;
-
-interface MetalStrings {
-  gold: string;
-  silver: string;
-  bronze: string;
-}
 
 function functionBody(source: string, name: string): string {
   const marker = `function ${name}`;
@@ -51,46 +30,6 @@ function functionBody(source: string, name: string): string {
   const rest = source.slice(start);
   const next = rest.slice(marker.length).search(/\n(?:export )?function /);
   return next < 0 ? rest : rest.slice(0, marker.length + next);
-}
-
-function readStringProp(block: string, key: string): string | null {
-  const match = new RegExp(`\\b${key}\\s*:\\s*(['"\`])([^'"\`]*)\\1`).exec(block);
-  return match?.[2] ?? null;
-}
-
-function metalStringMaps(source: string): MetalStrings[] {
-  const maps: MetalStrings[] = [];
-  for (const match of source.matchAll(/\{[^{}]*\}/g)) {
-    const block = match[0] ?? '';
-    const gold = readStringProp(block, 'gold');
-    const silver = readStringProp(block, 'silver');
-    const bronze = readStringProp(block, 'bronze');
-    if (gold === null || silver === null || bronze === null) {
-      continue;
-    }
-    maps.push({ gold, silver, bronze });
-  }
-  return maps;
-}
-
-function hasTone(value: string, tone: string): boolean {
-  return new RegExp(`(?:^|[^A-Za-z0-9])${tone}(?:[^A-Za-z0-9]|$)`).test(value);
-}
-
-function usesRawPalette(value: string): boolean {
-  return /(?:amber|yellow|slate|gray|zinc|stone|red|rose|emerald|green|lime|teal|sky|blue|cyan|indigo|violet|purple|pink|orange)-\d/.test(value);
-}
-
-function usesForeignTone(value: string, allowed: string): boolean {
-  return FOREIGN_TONES.some((tone) => tone !== allowed && hasTone(value, tone));
-}
-
-function toneMapOk(map: MetalStrings): boolean {
-  const entries = Object.entries(METAL_TONE) as Array<[keyof MetalStrings, string]>;
-  return entries.every(([metal, tone]) => {
-    const value = map[metal];
-    return hasTone(value, tone) && !usesRawPalette(value) && !usesForeignTone(value, tone);
-  });
 }
 
 function dataTableProblems(source: string): string[] {
@@ -262,9 +201,9 @@ describe('lane S12 ranking and rankboards', () => {
     expect(hidden, RANKING).toEqual([]);
   });
 
-  it('排名数字使用 tabular 与 font-semibold', () => {
+  it('荣誉榜和相册的排名数字使用 tabular 与 font-semibold', () => {
     const problems: string[] = [];
-    for (const file of RANK_NUMBER_FILES) {
+    for (const file of [RANKBOARD, GALLERY]) {
       for (const problem of rankTypographyProblems(readSource(file))) {
         problems.push(`${file}: ${problem}`);
       }
@@ -283,15 +222,9 @@ describe('lane S12 ranking and rankboards', () => {
   });
 
   it('奖牌和名次颜色只使用 award-display 里的 warning、neutral、orange', () => {
-    const maps = metalStringMaps(readSource(AWARD_DISPLAY));
-    expect(maps.length).toBeGreaterThan(0);
-    const matched = maps.find((map) => toneMapOk(map));
-    expect(matched, `金银铜映射应为 warning/neutral/orange，实际 ${JSON.stringify(maps)}`).toBeDefined();
-    const ranking = readSource(RANKING);
-    const rankboard = readSource(RANKBOARD);
-    expect(ranking).toMatch(AWARD_DISPLAY_IMPORT);
-    expect(ranking).not.toMatch(RAW_MEDAL_SHADE);
-    expect(rankboard).toMatch(/from ['"]\.\/award-display['"]/);
-    expect(rankboard).not.toMatch(RAW_MEDAL_SHADE);
+    expect(MEDAL_TONE).toEqual({ gold: 'warning', silver: 'neutral', bronze: 'orange' });
+    expect(readSource(ACTIVITY)).toMatch(AWARD_DISPLAY_IMPORT);
+    expect(readSource(RANKBOARD)).toMatch(/from ['"]\.\/award-display['"]/);
+    for (const file of RANKING_TABLES) expect(readSource(file)).not.toMatch(RAW_MEDAL_SHADE);
   });
 });

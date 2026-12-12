@@ -574,7 +574,7 @@ function admissionTransitionStatuses(operation: TaskAssignmentTransitionOperatio
     return { from: 'admitted' as const, to: 'completed' as const };
 }
 
-function transitionFinalFields(transition: TaskAssignmentTransition): Record<string, unknown> {
+function transitionFinalFields(transition: TaskAssignmentTransition): Partial<TaskAssignmentDoc> {
     if (transition.operation === 'admit') {
         return {
             status: 'admitted',
@@ -591,31 +591,12 @@ function transitionFinalFields(transition: TaskAssignmentTransition): Record<str
         completedAt: transition.startedAt,
         confirmedAt: transition.startedAt,
         confirmedBy: transition.actorUid,
+        ...(transition.countsAsStay ? { pendingStayAward: true } : {}),
     };
-}
-
-async function transitionAlreadyCommitted(
-    domainId: string,
-    taskId: ObjectId,
-    assignmentId: ObjectId,
-    transition: TaskAssignmentTransition,
-): Promise<boolean> {
-    const current = await assignmentsColl.findOne({ _id: assignmentId, domainId, taskId });
-    if (!current) return false;
-    const stored = storedAdmissionTransition(current);
-    return (
-        current.status === admissionTransitionStatuses(transition.operation).to &&
-        stored?.state === 'complete' &&
-        stored.operation === transition.operation &&
-        stored.id.equals(transition.id)
-    );
 }
 
 async function finishAdmissionTransition(assignment: TaskAssignmentDoc, transition: TaskAssignmentTransition): Promise<void> {
     const statuses = admissionTransitionStatuses(transition.operation);
-    if (transition.operation === 'confirm' && transition.countsAsStay) {
-        await awardStayEvent(assignment, transition.startedAt);
-    }
     await writeAudit({
         id: transition.id,
         domainId: assignment.domainId,
@@ -634,32 +615,32 @@ async function finishAdmissionTransition(assignment: TaskAssignmentDoc, transiti
         createdAt: transition.startedAt,
     });
 
-    let result;
+    const claim = {
+        _id: assignment._id,
+        domainId: assignment.domainId,
+        taskId: assignment.taskId,
+        'admissionTransition.id': transition.id,
+        'admissionTransition.operation': transition.operation,
+    };
+    const update: Partial<TaskAssignmentDoc> = {
+        ...transitionFinalFields(transition),
+        admissionTransition: { ...transition, state: 'complete' },
+    };
+    let saved: TaskAssignmentDoc;
     try {
-        result = await assignmentsColl.updateOne(
-            {
-                _id: assignment._id,
-                domainId: assignment.domainId,
-                taskId: assignment.taskId,
-                status: statuses.from,
-                'admissionTransition.id': transition.id,
-                'admissionTransition.operation': transition.operation,
-                'admissionTransition.state': 'pending',
-            },
-            {
-                $set: {
-                    ...transitionFinalFields(transition),
-                    admissionTransition: { ...transition, state: 'complete' },
-                },
-            },
+        const result = await assignmentsColl.updateOne(
+            { ...claim, status: statuses.from, 'admissionTransition.state': 'pending' },
+            { $set: update },
         );
+        if (result.matchedCount !== 1) throw assignmentTransitionError('assignment_state_changed', '候选状态已变化，请刷新候选池后重试');
+        saved = { ...assignment, ...update };
     } catch (error) {
-        if (await transitionAlreadyCommitted(assignment.domainId, assignment.taskId, assignment._id, transition)) return;
-        throw error;
+        // A concurrent retry or a lost acknowledgement can leave this exact transition committed.
+        const current = await assignmentsColl.findOne({ ...claim, status: statuses.to, 'admissionTransition.state': 'complete' });
+        if (!current) throw error;
+        saved = current;
     }
-    if (result.matchedCount === 1) return;
-    if (await transitionAlreadyCommitted(assignment.domainId, assignment.taskId, assignment._id, transition)) return;
-    throw assignmentTransitionError('assignment_state_changed', '候选状态已变化，请刷新候选池后重试');
+    if (saved.pendingStayAward) await finishStayAward(saved);
 }
 
 async function runAdmissionTransition(
@@ -674,11 +655,13 @@ async function runAdmissionTransition(
     if (!assignment) throw assignmentTransitionError('assignment_not_found', '任务分配不存在或不属于当前任务');
     const statuses = admissionTransitionStatuses(operation);
     const existingTransition = storedAdmissionTransition(assignment);
+    const verbs = { admit: '录取', unadmit: '撤销', confirm: '确认' };
 
     if (existingTransition?.state === 'pending') {
-        await finishAdmissionTransition(assignment, existingTransition);
-        if (existingTransition.operation === operation) return;
-        throw assignmentTransitionError('assignment_state_changed', '候选状态已变化，请刷新候选池后重试');
+        if (existingTransition.operation !== operation) {
+            throw assignmentTransitionError('assignment_state_changed', `上次${verbs[existingTransition.operation]}尚未完成，请先重试原操作`);
+        }
+        return finishAdmissionTransition(assignment, existingTransition);
     }
     if (
         operation === 'confirm' &&
@@ -686,6 +669,7 @@ async function runAdmissionTransition(
         existingTransition.operation === operation &&
         assignment.status === statuses.to
     ) {
+        if (assignment.pendingStayAward) await finishStayAward(assignment);
         return;
     }
 
@@ -700,7 +684,6 @@ async function runAdmissionTransition(
         throw assignmentTransitionError('admission_mode_invalid', messages[operation]);
     }
     if (assignment.status !== statuses.from) {
-        const verbs: Record<TaskAssignmentTransitionOperation, string> = { admit: '录取', unadmit: '撤销', confirm: '确认' };
         throw assignmentTransitionError(
             'assignment_state_changed',
             `只能${verbs[operation]}状态为 ${statuses.from} 的分配（当前 ${assignment.status}）`,
@@ -750,7 +733,7 @@ async function unadmitAssignment(domainId: string, taskId: ObjectId, assignmentI
     await runAdmissionTransition(domainId, taskId, assignmentId, 'unadmit', adminUid, reason);
 }
 
-/** Admin confirm (quota mode only). admitted → completed after its idempotent side effects and audit are durable. */
+/** Confirm admission before issuing any stay award. */
 async function confirmAssignment(domainId: string, taskId: ObjectId, assignmentId: ObjectId, adminUid: number, reason = ''): Promise<void> {
     await runAdmissionTransition(domainId, taskId, assignmentId, 'confirm', adminUid, reason);
 }

@@ -177,11 +177,8 @@ export type AssignmentStatus = 'pending' | 'qualified' | 'admitted' | 'completed
 export type TaskAssignmentTransitionOperation = 'admit' | 'unadmit' | 'confirm';
 
 /**
- * Durable admission transition claim. The public assignment status remains at
- * the source state until every side effect and audit row has been persisted.
- * A pending claim lets the next request resume after a crash; a completed
- * terminal confirmation lets an HTTP retry converge without a second request
- * collection or background worker.
+ * Only the same operation can resume a pending transition. The audit precedes
+ * the status update, which records any stay award still to be delivered.
  */
 export interface TaskAssignmentTransition {
     id: ObjectId;
@@ -211,7 +208,7 @@ export interface TaskAssignmentDoc {
     progressUpdatedAt: Date | null;
     /** Each check, override and invalidation supersedes older in-flight checks. */
     progressRevision?: number;
-    /** Set with automatic completion and cleared after the stay event is durable. */
+    /** Set at completion and cleared after the stay event is durable. */
     pendingStayAward?: true;
     /** Admin-set note shown to the user. */
     note: string;

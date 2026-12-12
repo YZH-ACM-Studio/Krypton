@@ -85,15 +85,16 @@ const assignmentsColl = {
         }
         return snapshot;
     },
-    async updateOne(query: Record<string, any>, update: { $set: Record<string, any> }) {
-        const transition = update.$set.admissionTransition as Record<string, any> | undefined;
-        if (blockInitialReads && (transition?.operation === 'unadmit' || update.$set.status === 'cancelled')) await confirmClaim;
+    async updateOne(query: Record<string, any>, update: { $set?: Record<string, any>; $unset?: Record<string, string> }) {
+        const transition = update.$set?.admissionTransition as Record<string, any> | undefined;
+        if (blockInitialReads && (transition?.operation === 'unadmit' || update.$set?.status === 'cancelled')) await confirmClaim;
         if (!matches(assignment, query)) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
         if (query['admissionTransition.state'] === 'pending' && finalizeFailures > 0) {
             finalizeFailures--;
             throw new Error('finalize failed');
         }
         Object.assign(assignment, update.$set);
+        for (const key of Object.keys(update.$unset ?? {})) delete assignment[key];
         if (transition?.operation === 'confirm' && transition.state === 'pending') releaseConfirmClaim?.();
         return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     },
@@ -318,27 +319,26 @@ describe('task admission state-machine CAS', () => {
         expect(audits.map((audit) => audit.eventType)).to.deep.equal(['admit', 'unadmit', 'admit', 'confirm']);
     });
 
-    it('resumes a durable confirmation after the stay event was written but the audit failed', async () => {
+    it('does not award a stay or finish a failed confirmation when an administrator tries to revoke it', async () => {
         taskCountsAsStay = true;
         auditFailures = 1;
 
-        let firstError: unknown;
-        try {
-            await taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认');
-        } catch (error) {
-            firstError = error;
-        }
-        expect((firstError as Error).message).to.equal('audit insert failed');
+        await rejects(taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认'), /audit insert failed/);
+        expect(stayEvents).to.have.lengthOf(0);
+        await rejects(taskModel.unadmitAssignment(domainId, taskId, assignmentId, 3, '撤销'), TaskAssignmentTransitionError);
         expect(assignment.status).to.equal('admitted');
         expect(assignment.admissionTransition.state).to.equal('pending');
-        expect(stayEvents).to.have.lengthOf(1);
+        expect(stayEvents).to.have.lengthOf(0);
         expect(audits).to.have.lengthOf(0);
 
+        taskCountsAsStay = false;
         await taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认');
 
         expect(assignment.status).to.equal('completed');
         expect(assignment.admissionTransition.state).to.equal('complete');
+        expect(assignment.pendingStayAward).to.equal(undefined);
         expect(stayEvents).to.have.lengthOf(1);
+        expect(stayEvents[0].createdAt).to.equal(assignment.completedAt);
         expect(audits.map((audit) => audit.eventType)).to.deep.equal(['confirm']);
     });
 
@@ -346,16 +346,11 @@ describe('task admission state-machine CAS', () => {
         taskCountsAsStay = true;
         finalizeFailures = 1;
 
-        let firstError: unknown;
-        try {
-            await taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认');
-        } catch (error) {
-            firstError = error;
-        }
-        expect((firstError as Error).message).to.equal('finalize failed');
+        await rejects(taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认'), /finalize failed/);
+        await rejects(taskModel.unadmitAssignment(domainId, taskId, assignmentId, 3), TaskAssignmentTransitionError);
         expect(assignment.status).to.equal('admitted');
         expect(assignment.admissionTransition.state).to.equal('pending');
-        expect(stayEvents).to.have.lengthOf(1);
+        expect(stayEvents).to.have.lengthOf(0);
         expect(audits).to.have.lengthOf(1);
 
         await taskModel.confirmAssignment(domainId, taskId, assignmentId, 2, '确认');

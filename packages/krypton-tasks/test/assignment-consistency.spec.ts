@@ -383,3 +383,47 @@ it('keeps the quota path qualified until an administrator confirms and awards on
     assert.equal((await model.getAssignment(domain, aid))?.status, 'completed');
     assert.equal(await model.countStayEvents(domain, 46), 1);
 });
+
+it('retries a pending quota award with the original confirmation and does not recreate a removed award', async (t) => {
+    const id = await task({ admissionMode: 'quota', quota: 1 });
+    const aid = await model.assignTask(domain, id, 47, 0);
+    await model.checkTaskCompletion(domain, aid);
+    await model.admitAssignment(domain, id, aid, 44);
+    const fail = t.mock.method(collections.stayEventsColl, 'updateOne', async () => {
+        throw new Error('award failed');
+    });
+    await assert.rejects(model.confirmAssignment(domain, id, aid, 44), /award failed/);
+    fail.mock.restore();
+    const saved = await model.getAssignment(domain, aid);
+    assert.equal(saved?.status, 'completed');
+    assert.equal(saved.pendingStayAward, true);
+    assert.equal(await model.countStayEvents(domain, 47), 0);
+    await model.confirmAssignment(domain, id, aid, 44);
+    assert.equal((await model.getAssignment(domain, aid))?.pendingStayAward, undefined);
+    const events = await model.listStayEvents(domain, { userId: 47 });
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].createdAt, saved.confirmedAt);
+    assert.equal(await collections.auditColl.countDocuments({ assignmentId: aid, eventType: 'confirm' }), 1);
+    await model.deleteStayEvent(domain, events[0]._id);
+    await model.confirmAssignment(domain, id, aid, 44);
+    assert.equal(await model.countStayEvents(domain, 47), 0);
+});
+
+it('delivers the quota award after a lost confirmation acknowledgement', async (t) => {
+    const id = await task({ admissionMode: 'quota', quota: 1 });
+    const aid = await model.assignTask(domain, id, 48, 0);
+    await model.checkTaskCompletion(domain, aid);
+    await model.admitAssignment(domain, id, aid, 44);
+    const { assignmentsColl } = collections;
+    const updateOne = assignmentsColl.updateOne.bind(assignmentsColl);
+    t.mock.method(assignmentsColl, 'updateOne', async (match, update) => {
+        const result = await updateOne(match, update);
+        if (update.$set?.status === 'completed') throw new Error('confirmation ack failed');
+        return result;
+    });
+    await model.confirmAssignment(domain, id, aid, 44);
+    const saved = await model.getAssignment(domain, aid);
+    assert.equal(saved?.status, 'completed');
+    assert.equal(saved.pendingStayAward, undefined);
+    assert.equal(await model.countStayEvents(domain, 48), 1);
+});

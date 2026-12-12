@@ -22,7 +22,6 @@
 import type { Context } from 'hydrooj';
 import { localizedErrorText, Handler, NotFoundError, ObjectId, param, PERM, PermissionError, PRIV, PrivilegeError, Types, ValidationError } from 'hydrooj';
 import {
-    countUnreadForUser,
     createAnnouncement,
     deleteAnnouncement,
     deleteCategory,
@@ -32,9 +31,9 @@ import {
     listAnnouncements,
     listCategories,
     listForHomepage,
-    listUnreadForUser,
     markRead,
     reorderAnnouncements,
+    unreadSummary,
     updateAnnouncement,
     upsertCategory,
 } from './model';
@@ -70,11 +69,11 @@ class AnnounceListHandler extends Handler {
     @param('category', Types.String, true)
     @param('page', Types.PositiveInt, true)
     @param('sort', Types.String, true)
-    async get({ domainId }: { domainId: string }, category?: string, page = 1, sort?: string) {
+    async get(_args: unknown, category?: string, page = 1, sort?: string) {
         const limit = 20;
         const skip = (page - 1) * limit;
         const sortDir = sort === 'asc' ? 'asc' : 'desc';
-        const { docs, total } = await listAnnouncements(domainId, {
+        const { docs, total } = await listAnnouncements(this.domain._id, {
             forUser: true,
             category,
             skip,
@@ -99,15 +98,12 @@ class AnnounceDetailHandler extends Handler {
     noCheckPermView = true;
 
     @param('aid', Types.ObjectId)
-    async get({ domainId }: { domainId: string }, aid: ObjectId) {
-        const doc = await getAnnouncement(aid);
+    async get(_args: unknown, aid: ObjectId) {
+        const doc = await getAnnouncement(this.domain._id, aid);
         if (!doc) throw new NotFoundError(localizedErrorText`announcement`, String(aid));
         // Non-admins can't see hidden / future / expired announcements.
         const canSeeHidden = this.user.hasPerm(PERM.PERM_EDIT_DOMAIN) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         if (!canSeeHidden && !isEffectivelyVisible(doc)) {
-            throw new NotFoundError(localizedErrorText`announcement`, String(aid));
-        }
-        if (doc.scope === 'domain' && doc.domainId !== domainId && !canSeeHidden) {
             throw new NotFoundError(localizedErrorText`announcement`, String(aid));
         }
         await incrementViews(doc._id);
@@ -128,8 +124,8 @@ class AdminAnnounceListHandler extends Handler {
         }
     }
 
-    async get({ domainId }: { domainId: string }) {
-        const { docs } = await listAnnouncements(domainId, { includeHidden: true, limit: 200 });
+    async get() {
+        const { docs } = await listAnnouncements(this.domain._id, { includeHidden: true, limit: 200 });
         const categories = await listCategories({ includeHidden: true });
         this.response.template = 'admin_announce_list.html';
         this.response.body = {
@@ -148,7 +144,7 @@ class AdminAnnounceListHandler extends Handler {
     @param('publishAt', Types.String, true)
     @param('unpublishAt', Types.String, true)
     async postCreate(
-        { domainId }: { domainId: string },
+        _args: unknown,
         title: string,
         content?: string,
         category?: string,
@@ -165,7 +161,7 @@ class AdminAnnounceListHandler extends Handler {
             content: content || '',
             category: category || 'announcement',
             scope: finalScope,
-            domainId,
+            domainId: this.domain._id,
             owner: this.user._id,
             pin,
             hidden,
@@ -181,7 +177,7 @@ class AdminAnnounceListHandler extends Handler {
             throw new PermissionError(PERM.PERM_EDIT_DOMAIN);
         }
         if (orderedIds && orderedIds.length) {
-            await reorderAnnouncements(orderedIds);
+            await reorderAnnouncements(this.domain._id, this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM), orderedIds);
         }
         this.response.redirect = this.url('admin_announce');
     }
@@ -214,7 +210,7 @@ class AdminAnnounceEditHandler extends Handler {
 
     @param('aid', Types.ObjectId)
     async get(_ctx: any, aid: ObjectId) {
-        const doc = await getAnnouncement(aid);
+        const doc = await getAnnouncement(this.domain._id, aid);
         if (!doc) throw new NotFoundError(localizedErrorText`announcement`, String(aid));
         const categories = await listCategories({ includeHidden: true });
         this.response.template = 'admin_announce_edit.html';
@@ -245,7 +241,7 @@ class AdminAnnounceEditHandler extends Handler {
         aid?: ObjectId,
     ) {
         if (!aid) throw new ValidationError('aid');
-        const doc = await getAnnouncement(aid);
+        const doc = await getAnnouncement(this.domain._id, aid);
         if (!doc) throw new NotFoundError(localizedErrorText`announcement`, String(aid));
         ensureCanEditAnnouncement(this.user, doc);
         const patch: any = {};
@@ -263,7 +259,7 @@ class AdminAnnounceEditHandler extends Handler {
     @param('aid', Types.ObjectId, true)
     async postDelete(_ctx: any, aid?: ObjectId) {
         if (!aid) throw new ValidationError('aid');
-        const doc = await getAnnouncement(aid);
+        const doc = await getAnnouncement(this.domain._id, aid);
         if (!doc) throw new NotFoundError(localizedErrorText`announcement`, String(aid));
         ensureCanEditAnnouncement(this.user, doc);
         await deleteAnnouncement(aid);
@@ -311,13 +307,12 @@ class AdminCategoriesHandler extends Handler {
 class UnreadApiHandler extends Handler {
     noCheckPermView = true;
 
-    async get({ domainId }: { domainId: string }) {
+    async get() {
         if (!this.user._id) {
             this.response.body = { count: 0, docs: [] };
             return;
         }
-        const [docs, count] = await Promise.all([listUnreadForUser(this.user._id, domainId, 20), countUnreadForUser(this.user._id, domainId)]);
-        const categories = await listCategories();
+        const [{ docs, count }, categories] = await Promise.all([unreadSummary(this.user._id, this.domain._id), listCategories()]);
         const catMap = Object.fromEntries(categories.map((c) => [c.key, c]));
         this.response.body = {
             count,
@@ -337,8 +332,8 @@ class UnreadApiHandler extends Handler {
 class HomepageApiHandler extends Handler {
     noCheckPermView = true;
 
-    async get({ domainId }: { domainId: string }) {
-        const docs = await listForHomepage(domainId, 5);
+    async get() {
+        const docs = await listForHomepage(this.domain._id, 5);
         const categories = await listCategories();
         const catMap = Object.fromEntries(categories.map((c) => [c.key, c]));
         this.response.body = {

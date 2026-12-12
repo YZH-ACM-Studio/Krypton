@@ -1,16 +1,16 @@
 import { ObjectId } from 'hydrooj';
 import type { Filter } from 'mongodb';
-import { categoriesColl, docsColl, readStateColl, seedCategoriesIfEmpty } from './db';
+import { categoriesColl, docsColl, readStateColl } from './db';
 import type { AnnouncementCategory, AnnouncementDoc, AnnouncementReadState } from './types';
 import { isEffectivelyVisible } from './types';
 
 /* ---- helpers ---- */
 
-function visibilityClause(now: Date): Filter<AnnouncementDoc> {
+function visibleScope(domainId: string, now = new Date()): Filter<AnnouncementDoc> {
     return {
         hidden: { $ne: true },
         publishAt: { $lte: now },
-        $or: [{ unpublishAt: null }, { unpublishAt: { $exists: false } }, { unpublishAt: { $gt: now } }],
+        $and: [scopeClause(domainId), { $or: [{ unpublishAt: null }, { unpublishAt: { $gt: now } }] }],
     };
 }
 
@@ -42,9 +42,7 @@ export async function listAnnouncements(
         sort?: 'asc' | 'desc';
     } = {},
 ): Promise<{ docs: AnnouncementDoc[]; total: number }> {
-    const now = new Date();
-    const filter: Record<string, unknown> = { ...scopeClause(domainId) };
-    if (opts.forUser !== false && !opts.includeHidden) Object.assign(filter, visibilityClause(now));
+    const filter = opts.forUser === false || opts.includeHidden ? scopeClause(domainId) : visibleScope(domainId);
     if (opts.category) filter.category = opts.category;
     const total = await docsColl.countDocuments(filter);
     const publishDir = opts.sort === 'asc' ? 1 : -1;
@@ -57,9 +55,9 @@ export async function listAnnouncements(
     return { docs, total };
 }
 
-export async function getAnnouncement(aid: ObjectId | string): Promise<AnnouncementDoc | null> {
+export async function getAnnouncement(domainId: string, aid: ObjectId | string): Promise<AnnouncementDoc | null> {
     const _id = typeof aid === 'string' ? new ObjectId(aid) : aid;
-    return await docsColl.findOne({ _id });
+    return docsColl.findOne({ _id, ...scopeClause(domainId) });
 }
 
 export async function createAnnouncement(input: {
@@ -119,10 +117,11 @@ export async function incrementViews(aid: ObjectId): Promise<void> {
  * Reorder a set of announcements by writing each one's sortOrder to the
  * provided index in the input array. Called from the drag-and-drop save.
  */
-export async function reorderAnnouncements(orderedIds: (ObjectId | string)[]): Promise<void> {
+export async function reorderAnnouncements(domainId: string, canEditGlobal: boolean, orderedIds: (ObjectId | string)[]): Promise<void> {
+    const scope = canEditGlobal ? scopeClause(domainId) : { scope: 'domain' as const, domainId };
     const ops = orderedIds.map((raw, idx) => {
         const _id = typeof raw === 'string' ? new ObjectId(raw) : raw;
-        return { updateOne: { filter: { _id }, update: { $set: { sortOrder: idx + 1, updatedAt: new Date() } } } };
+        return { updateOne: { filter: { _id, ...scope }, update: { $set: { sortOrder: idx + 1, updatedAt: new Date() } } } };
     });
     if (ops.length) await docsColl.bulkWrite(ops, { ordered: false });
 }
@@ -130,7 +129,6 @@ export async function reorderAnnouncements(orderedIds: (ObjectId | string)[]): P
 /* ---- categories ---- */
 
 export async function listCategories(opts: { includeHidden?: boolean } = {}): Promise<AnnouncementCategory[]> {
-    await seedCategoriesIfEmpty();
     const filter = opts.includeHidden ? {} : { hidden: { $ne: true } };
     return await categoriesColl.find(filter).sort({ order: 1 }).toArray();
 }
@@ -169,30 +167,35 @@ export async function markRead(uid: number, aid: ObjectId | string): Promise<voi
     await readStateColl.updateOne({ _id }, { $set: { _id, uid, aid: aidObj, readAt: new Date() } }, { upsert: true });
 }
 
+async function unreadFilter(uid: number, domainId: string): Promise<Filter<AnnouncementDoc>> {
+    const reads = await readStateColl.find({ uid }).project<Pick<AnnouncementReadState, 'aid'>>({ aid: 1, _id: 0 }).toArray();
+    const filter = visibleScope(domainId);
+    if (reads.length) filter._id = { $nin: reads.map((r) => r.aid) };
+    return filter;
+}
+
+const unreadSort = { pin: -1, publishAt: -1, _id: -1 } as const;
+
+export async function unreadSummary(uid: number, domainId: string) {
+    type Item = Pick<AnnouncementDoc, '_id' | 'title' | 'category' | 'pin' | 'publishAt'>;
+    const [result] = await docsColl.aggregate<{ docs: Item[]; total: { count: number }[] }>([
+        { $match: await unreadFilter(uid, domainId) },
+        { $facet: {
+            docs: [{ $sort: unreadSort }, { $limit: 20 }, { $project: { title: 1, category: 1, pin: 1, publishAt: 1 } }],
+            total: [{ $count: 'count' }],
+        } },
+    ]).toArray();
+    return { docs: result.docs, count: result.total[0]?.count ?? 0 };
+}
+
 export async function listUnreadForUser(uid: number, domainId: string, limit = 20): Promise<AnnouncementDoc[]> {
     if (!uid) return [];
-    const now = new Date();
-    const reads = await readStateColl.find({ uid }).project<Pick<AnnouncementReadState, 'aid'>>({ aid: 1, _id: 0 }).toArray();
-    const readIds = reads.map((r) => r.aid);
-    const filter: Record<string, unknown> = {
-        ...scopeClause(domainId),
-        ...visibilityClause(now),
-    };
-    if (readIds.length) filter._id = { $nin: readIds };
-    return await docsColl.find(filter).sort({ pin: -1, publishAt: -1 }).limit(limit).toArray();
+    return docsColl.find(await unreadFilter(uid, domainId)).sort(unreadSort).limit(limit).toArray();
 }
 
 export async function countUnreadForUser(uid: number, domainId: string): Promise<number> {
     if (!uid) return 0;
-    const now = new Date();
-    const reads = await readStateColl.find({ uid }).project<Pick<AnnouncementReadState, 'aid'>>({ aid: 1, _id: 0 }).toArray();
-    const readIds = reads.map((r) => r.aid);
-    const filter: Record<string, unknown> = {
-        ...scopeClause(domainId),
-        ...visibilityClause(now),
-    };
-    if (readIds.length) filter._id = { $nin: readIds };
-    return await docsColl.countDocuments(filter);
+    return docsColl.countDocuments(await unreadFilter(uid, domainId));
 }
 
 /* ---- homepage block ---- */
@@ -202,9 +205,8 @@ export async function countUnreadForUser(uid: number, domainId: string): Promise
  * Returns at most `limit` (default 5) effectively-visible announcements.
  */
 export async function listForHomepage(domainId: string, limit = 5): Promise<AnnouncementDoc[]> {
-    const now = new Date();
     return await docsColl
-        .find({ ...scopeClause(domainId), ...visibilityClause(now) })
+        .find(visibleScope(domainId))
         .sort({ pin: -1, publishAt: -1, sortOrder: 1 })
         .limit(limit)
         .toArray();

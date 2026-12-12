@@ -5,12 +5,7 @@ export const docsColl = db.collection<AnnouncementDoc>('announcement.docs');
 export const categoriesColl = db.collection<AnnouncementCategory>('announcement.categories');
 export const readStateColl = db.collection<AnnouncementReadState>('announcement.read');
 
-let indexesEnsured = false;
-
 export async function ensureIndexes(): Promise<void> {
-    if (indexesEnsured) return;
-    indexesEnsured = true;
-
     await Promise.all([
         // Listings: visible to a domain, pinned first then sortOrder asc.
         docsColl.createIndex({ scope: 1, domainId: 1, pin: -1, sortOrder: 1 }),

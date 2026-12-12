@@ -12,15 +12,10 @@ import { migrationScripts } from './src/migration';
 export { countUnreadForUser, listAnnouncements, listCategories, listForHomepage, listUnreadForUser } from './src/model';
 export * from './src/types';
 
-export function apply(ctx: Context) {
+export async function apply(ctx: Context) {
+    await ensureIndexes();
+    await seedCategoriesIfEmpty();
     applyHandlers(ctx);
-
-    ensureIndexes().catch((e) => {
-        console.error('[krypton-announcement] ensureIndexes failed:', e);
-    });
-    seedCategoriesIfEmpty().catch((e) => {
-        console.error('[krypton-announcement] seedCategoriesIfEmpty failed:', e);
-    });
 
     ctx.inject(['migration'], (c) => {
         c.migration.registerChannel('announcement', migrationScripts);

@@ -3,13 +3,13 @@
  * One user's failure is logged and does not skip the rest. A site fetch
  * failure keeps the last successful rating inside fetchBoth.
  */
-import type { UserExternalRatingState } from './types';
+import { isHandleUnset, parseUserExternalRatingState, type UserExternalRatingState } from './types';
 
 export const SCHEDULED_EXTERNAL_RATING_GAP_MS = 1000;
 
-export interface ScheduledExternalRatingTarget {
-    uid: number;
-    state: UserExternalRatingState;
+export interface ScheduledExternalRatingUser {
+    _id: number;
+    externalRating?: unknown;
 }
 
 export interface ScheduledExternalRatingResult {
@@ -22,6 +22,7 @@ export interface ScheduledExternalRatingDeps {
     refresh(uid: number, state: UserExternalRatingState, now: Date): Promise<UserExternalRatingState>;
     gapMs?: number;
     sleep?: (ms: number) => Promise<void>;
+    signal?: AbortSignal;
 }
 
 function logStage(stage: string, detail: string, failed = false): void {
@@ -37,14 +38,13 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 export async function refreshExternalRatingBatch(
-    targets: readonly ScheduledExternalRatingTarget[],
+    users: AsyncIterable<ScheduledExternalRatingUser> | Iterable<ScheduledExternalRatingUser>,
     now: Date,
     deps: ScheduledExternalRatingDeps,
 ): Promise<ScheduledExternalRatingResult> {
     if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
         throw new TypeError('scheduled external rating refresh requires a valid timestamp');
     }
-    if (!Array.isArray(targets)) throw new TypeError('scheduled external rating targets must be an array');
     const gapMs = deps.gapMs ?? SCHEDULED_EXTERNAL_RATING_GAP_MS;
     if (!Number.isSafeInteger(gapMs) || gapMs < 0) {
         throw new TypeError('scheduled external rating gap must be a non-negative integer');
@@ -52,25 +52,32 @@ export async function refreshExternalRatingBatch(
     const sleep = deps.sleep ?? defaultSleep;
     let saved = 0;
     let failed = 0;
-    logStage('start', `users=${targets.length}`);
-    for (let index = 0; index < targets.length; index++) {
-        const target = targets[index];
-        if (!target || !Number.isSafeInteger(target.uid) || target.uid <= 0) {
+    let started = false;
+    logStage('start', `at=${now.toISOString()}`);
+    for await (const { _id: uid, externalRating } of users) {
+        if (deps.signal?.aborted) break;
+        let state: UserExternalRatingState;
+        try {
+            if (!Number.isSafeInteger(uid) || uid <= 0) throw new TypeError('bad_uid');
+            state = parseUserExternalRatingState(externalRating);
+        } catch (error) {
             failed += 1;
-            logStage('user_fail', `index=${index} reason=bad_uid`);
-        } else {
-            try {
-                await deps.refresh(target.uid, target.state, now);
-                saved += 1;
-                logStage('user_ok', `uid=${target.uid}`);
-            } catch (error: unknown) {
-                failed += 1;
-                const message = error instanceof Error ? error.message : 'unknown error';
-                logStage('user_fail', `uid=${target.uid} ${message}`);
-            }
+            logStage('user_fail', `uid=${uid} parse=${error}`);
+            continue;
         }
-        if (gapMs > 0 && index < targets.length - 1) await sleep(gapMs);
+        if (isHandleUnset(state.codeforces.handle) && isHandleUnset(state.nowcoder.handle)) continue;
+        if (started && gapMs > 0) await sleep(gapMs);
+        if (deps.signal?.aborted) break;
+        started = true;
+        try {
+            await deps.refresh(uid, state, now);
+            saved += 1;
+            logStage('user_ok', `uid=${uid}`);
+        } catch (error) {
+            failed += 1;
+            logStage('user_fail', `uid=${uid} refresh=${error}`);
+        }
     }
-    logStage('done', `users=${targets.length} saved=${saved} failed=${failed}`, failed > 0);
-    return { users: targets.length, saved, failed };
+    logStage(deps.signal?.aborted ? 'stopped' : 'done', `users=${saved + failed} saved=${saved} failed=${failed}`, failed > 0);
+    return { users: saved + failed, saved, failed };
 }

@@ -6,7 +6,8 @@
 import type { Context } from 'hydrooj';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
-import { runScheduledExternalRatingRefresh } from './src/schedule-run';
+import { refreshRatings } from './src/model';
+import { applyExternalRatingSchedule } from './src/schedule-run';
 import { EXTERNAL_RATING_ACCOUNT_SETTINGS } from './src/settings';
 
 export { ensureIndexes, type ExternalRatingHistoryDoc, historyColl } from './src/db';
@@ -18,5 +19,5 @@ export async function apply(ctx: Context) {
         c.setting.AccountSetting(...EXTERNAL_RATING_ACCOUNT_SETTINGS);
     });
     applyHandlers(ctx);
-    ctx.on('task/daily', () => runScheduledExternalRatingRefresh());
+    applyExternalRatingSchedule(ctx, refreshRatings);
 }

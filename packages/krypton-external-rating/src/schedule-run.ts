@@ -1,75 +1,37 @@
-/**
- * Production entry for the daily CF / Nowcoder refresh.
- * Lists saved handles, then reuses the save/refresh fetch path.
- */
-import { db } from 'hydrooj';
-import { loadState, refreshRatings } from './model';
-import { refreshExternalRatingBatch, SCHEDULED_EXTERNAL_RATING_GAP_MS } from './schedule';
-import { isHandleUnset, parseUserExternalRatingState } from './types';
+import type { Context } from 'hydrooj';
+import { refreshExternalRatingBatch, type ScheduledExternalRatingDeps, type ScheduledExternalRatingUser } from './schedule';
 
-interface UserHandleRow {
-    _id: number;
-    externalRating?: unknown;
-}
+export function applyExternalRatingSchedule(ctx: Context, refresh: ScheduledExternalRatingDeps['refresh']) {
+    const controller = new AbortController();
+    let running: Promise<void> | undefined;
 
-function logFail(detail: string): void {
-    console.error(`krypton-external-rating.schedule stage=user_fail ${detail}`);
-}
-
-export async function listScheduledExternalRatingUids(): Promise<{ uids: number[]; rejected: number }> {
-    const rows = await db.collection<UserHandleRow>('user').find(
-        {
-            $or: [
-                { 'externalRating.codeforces.handle': { $type: 'string', $gt: '' } },
-                { 'externalRating.nowcoder.handle': { $type: 'string', $gt: '' } },
-            ],
-        },
-        { projection: { _id: 1, externalRating: 1 }, sort: { _id: 1 } },
-    ).toArray();
-    const uids: number[] = [];
-    let rejected = 0;
-    for (const row of rows) {
-        if (!Number.isSafeInteger(row._id) || row._id <= 0) {
-            rejected += 1;
-            logFail('reason=bad_uid');
-            continue;
-        }
-        let state;
-        try {
-            state = parseUserExternalRatingState(row.externalRating ?? null);
-        } catch (error: unknown) {
-            rejected += 1;
-            const message = error instanceof Error ? error.message : 'unknown error';
-            logFail(`uid=${row._id} ${message}`);
-            continue;
-        }
-        if (isHandleUnset(state.codeforces.handle) && isHandleUnset(state.nowcoder.handle)) continue;
-        uids.push(row._id);
+    async function run() {
+        const users = ctx.db.collection<ScheduledExternalRatingUser>('user').find(
+            {
+                $or: [
+                    { 'externalRating.codeforces.handle': { $type: 'string', $gt: '' } },
+                    { 'externalRating.nowcoder.handle': { $type: 'string', $gt: '' } },
+                ],
+            },
+            { projection: { _id: 1, externalRating: 1 }, sort: { _id: 1 }, batchSize: 10 },
+        );
+        await refreshExternalRatingBatch(users, new Date(), { refresh, signal: controller.signal });
     }
-    return { uids, rejected };
-}
 
-export async function runScheduledExternalRatingRefresh(now = new Date()) {
-    const listed = await listScheduledExternalRatingUids();
-    const uids = listed.uids;
-    const targets = [];
-    let preloadFailed = listed.rejected;
-    for (const uid of uids) {
-        try {
-            targets.push({ uid, state: await loadState(uid) });
-        } catch (error: unknown) {
-            preloadFailed += 1;
-            const message = error instanceof Error ? error.message : 'unknown error';
-            logFail(`uid=${uid} ${message}`);
+    // The shared worker awaits every daily listener before it can claim a due contest.
+    ctx.on('task/daily', () => {
+        if (running) {
+            console.info('krypton-external-rating.schedule stage=skip reason=already_running');
+            return;
         }
-    }
-    const result = await refreshExternalRatingBatch(targets, now, {
-        gapMs: SCHEDULED_EXTERNAL_RATING_GAP_MS,
-        refresh: refreshRatings,
+        running = run().catch((error) => {
+            console.error('krypton-external-rating.schedule stage=failed', error);
+        }).finally(() => {
+            running = undefined;
+        });
     });
-    return {
-        users: uids.length + listed.rejected,
-        saved: result.saved,
-        failed: result.failed + preloadFailed,
-    };
+    ctx.effect(() => () => {
+        controller.abort();
+        return running;
+    });
 }

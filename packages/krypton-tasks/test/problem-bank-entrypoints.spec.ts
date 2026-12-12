@@ -19,6 +19,9 @@ let cloneCalls = 0;
 let assertionFailure: Error | null = null;
 let tagValidationFailure: Error | null = null;
 let existingTask: any = null;
+const problemReads: unknown[][] = [];
+let problemFailure: Error | null = null;
+const counts: unknown[] = [];
 
 const ProblemModel = {
     assertProblemAclDomain(user: any, domainId: string) {
@@ -31,10 +34,21 @@ const ProblemModel = {
     },
     buildProblemBankScope: () => ({}),
     canBrowseProblemBank: () => true,
-    getMulti: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [] }) }) }),
+    getMulti(...args: unknown[]) {
+        problemReads.push(args);
+        return {
+            sort: () => ({ limit: () => ({ toArray: async () => [] }) }),
+            async toArray() {
+                if (problemFailure) throw problemFailure;
+                return [7, 42].map((docId) => ({ docId, pid: `P${docId}`, title: String(docId), _id: 'private' }));
+            },
+        };
+    },
 };
 
 const taskModel = {
+    getUserAssignments: async () => [],
+    getTaskAssignments: async () => [],
     async getTask(domainId: string) {
         dbDomains.push(domainId);
         return existingTask;
@@ -58,6 +72,7 @@ const taskModel = {
 };
 
 class FakeHandler {
+    checkPriv() {}
     user: any;
     domain: { _id: string };
     response: Record<string, any> = {};
@@ -100,11 +115,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 ProblemModel,
                 requireAuthToken: async () => ({}),
                 Types,
-                UserModel: {},
+                UserModel: { getById: async () => null },
                 ValidationError: FakeValidationError,
             };
         }
-        if (request === '@hydrooj/krypton-userbind') return { userBindModel: {} };
+        if (request === '@hydrooj/krypton-userbind') return { userBindModel: { findStudentByUserId: async () => null } };
         if (request === './auth') {
             return {
                 canCreateTask: () => true,
@@ -112,7 +127,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 canModifyTask: () => true,
             };
         }
-        if (request === './db') return { cspScoreColl: {}, gpltScoreColl: {}, patScoreColl: {} };
+        if (request === './db') return { assignmentsColl: { countDocuments: async (query: unknown) => counts.push(query) } };
         if (request === './model') return { taskModel };
         if (request === './presets') {
             return {
@@ -145,9 +160,15 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 
 let adminTasksEditHandlerClass: any;
 let adminTasksListHandlerClass: any;
+let DetailHandler: new () => FakeHandler & { get(args: { domainId: string }, tid: FakeObjectId): Promise<void> };
 try {
     delete require.cache[handlerPath];
     ({ AdminTasksEditHandler: adminTasksEditHandlerClass, AdminTasksListHandler: adminTasksListHandlerClass } = require(handlerPath));
+    require(handlerPath).applyHandlers({
+        Route(name: string, path: string, ctor: typeof DetailHandler) {
+            if (name === 'tasks_detail') DetailHandler = ctor;
+        },
+    });
 } finally {
     Module._load = originalLoad;
 }
@@ -256,6 +277,37 @@ beforeEach(() => {
     assertionFailure = null;
     tagValidationFailure = null;
     existingTask = null;
+    problemReads.length = 0;
+    counts.length = 0;
+    problemFailure = null;
+});
+
+describe('task detail reads', () => {
+    async function detail(...pids: number[]) {
+        existingTask = task(graph(...pids));
+        const instance = new DetailHandler();
+        instance.user = { _id: 42 };
+        await instance.get({ domainId: 'school' }, existingTask._id);
+        return instance.response.body;
+    }
+
+    it('loads problem labels once in graph order and counts non-cancelled assignments', async () => {
+        const body = await detail(42, 99, 7, 42);
+        expect(problemReads).to.deep.equal([['school', { docId: { $in: [42, 99, 7] } }, ['docId', 'pid', 'title']]]);
+        expect(body.paramRefs.problems).to.deep.equal([
+            { docId: 42, pid: 'P42', title: '42' },
+            { docId: 7, pid: 'P7', title: '7' },
+        ]);
+        expect(counts).to.deep.equal([{ domainId: 'school', taskId: existingTask._id, status: { $ne: 'cancelled' } }]);
+        expect(body.assignmentCount).to.equal(1);
+    });
+
+    it('distinguishes an empty graph from a failed problem lookup', async () => {
+        problemFailure = new Error('problem lookup failed');
+        expect((await detail()).paramRefs.problems).to.deep.equal([]);
+        expect(problemReads).to.have.length(0);
+        expect(await captureFailure(detail(7))).to.equal(problemFailure);
+    });
 });
 
 describe('task problem-selection write gate', () => {

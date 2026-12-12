@@ -64,11 +64,11 @@ import {
     parseCaccStage,
     parseCaccYear,
 } from './cacc';
-import { caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl } from './db';
+import { assignmentsColl, caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl, tasksColl } from './db';
 import { taskModel, TaskAssignmentTransitionError } from './model';
 import { listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
 import { buildTaskStatsCsv, defaultTaskGroupName } from './stats-export';
-import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, TaskAccess, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
+import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, TaskAccess, TaskAssignmentDoc, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
 import { emptyTaskGraph } from './types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -498,6 +498,7 @@ async function resolveTaskParamRefs(domainId: string, graph: TaskGraph) {
     const contestIds = toObjectIds(refs.contestIds);
     const homeworkIds = toObjectIds(refs.homeworkIds);
     const trainingIds = toObjectIds(refs.trainingIds);
+    const problemIds = [...refs.problemIds];
 
     const [contestDocs, homeworkDocs, trainingDocs, problems, schools, userGroups] = await Promise.all([
         contestIds.length
@@ -518,22 +519,12 @@ async function resolveTaskParamRefs(domainId: string, graph: TaskGraph) {
                   .project({ docId: 1, title: 1 })
                   .toArray()
             : Promise.resolve([]),
-        Promise.all(
-            Array.from(refs.problemIds).map(async (pid) => {
-                const pdoc = await ProblemModel.get(domainId, pid).catch(() => null);
-                return pdoc
-                    ? {
-                          docId: pdoc.docId,
-                          pid: (pdoc as any).pid,
-                          title: pdoc.title,
-                      }
-                    : null;
-            }),
-        ),
+        problemIds.length ? ProblemModel.getMulti(domainId, { docId: { $in: problemIds } }, ['docId', 'pid', 'title']).toArray() : [],
         refs.schoolIds.size || refs.userGroupIds.size ? userBindModel.listSchools(domainId) : Promise.resolve([]),
         refs.userGroupIds.size ? userBindModel.listUserGroups(domainId) : Promise.resolve([]),
     ]);
 
+    const problemsById = new Map(problems.map(({ docId, pid, title }) => [docId, { docId, pid, title }] as const));
     const groupSchoolIds = new Set(userGroups.map((g: any) => objectIdHex(g.schoolId)));
     const docRef = (d: any) => ({
         _id: objectIdHex(d.docId),
@@ -545,7 +536,7 @@ async function resolveTaskParamRefs(domainId: string, graph: TaskGraph) {
         contests: contestDocs.map(docRef),
         homeworks: homeworkDocs.map(docRef),
         trainings: trainingDocs.map((d: any) => ({ _id: objectIdHex(d.docId), title: d.title || objectIdHex(d.docId) })),
-        problems: problems.filter(Boolean),
+        problems: problemIds.map((id) => problemsById.get(id)).filter(Boolean),
         schools: schools
             .filter((s: any) => refs.schoolIds.has(objectIdHex(s._id)) || groupSchoolIds.has(objectIdHex(s._id)))
             .map((s: any) => ({ _id: objectIdHex(s._id), name: s.name })),
@@ -616,31 +607,31 @@ class TaskCenterHandler extends Handler {
     }
 }
 
+async function loadAssignmentsWithProgress(domainId: string, load: () => Promise<TaskAssignmentDoc[]>) {
+    const assignments = await load();
+    const unchecked = assignments.filter((a) => a.status === 'pending' && a.progressUpdatedAt === null);
+    if (!unchecked.length) return assignments;
+    for (const { _id } of unchecked) {
+        try {
+            await taskModel.checkTaskCompletion(domainId, _id);
+        } catch (error) {
+            console.error('[krypton-tasks] Progress check failed', { domainId, assignmentId: _id }, error);
+            throw error;
+        }
+    }
+    return load();
+}
+
 class TaskMyHandler extends Handler {
     async get({ domainId }: { domainId: string }) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        const assignments = await taskModel.getUserAssignments(domainId, this.user._id);
-        // Light recompute on view for pending ones whose progress is stale.
-        for (const a of assignments) {
-            if (a.status === 'pending' && a.progressUpdatedAt === null) {
-                try {
-                    await taskModel.checkTaskCompletion(domainId, a._id);
-                } catch {
-                    /* swallow per-row */
-                }
-            }
-        }
-        const fresh = await taskModel.getUserAssignments(domainId, this.user._id);
-        const taskIds = Array.from(new Set(fresh.map((a) => a.taskId.toHexString())));
-        const tasks: Record<string, TaskDoc> = {};
-        for (const idHex of taskIds) {
-            const t = await taskModel.getTask(domainId, new ObjectId(idHex));
-            if (t) tasks[idHex] = t;
-        }
+        const assignments = await loadAssignmentsWithProgress(domainId, () => taskModel.getUserAssignments(domainId, this.user._id));
+        const ids = new Map(assignments.map(({ taskId }) => [taskId.toHexString(), taskId]));
+        const tasks = ids.size ? await tasksColl.find({ domainId, _id: { $in: [...ids.values()] } }).toArray() : [];
         this.response.template = 'tasks_my.html';
         this.response.body = {
-            assignments: fresh,
-            tasks,
+            assignments,
+            tasks: Object.fromEntries(tasks.map((task) => [task._id.toHexString(), task])),
             canManage: canManageAllTasks(this.user as any),
         };
     }
@@ -664,13 +655,12 @@ class TaskDetailHandler extends Handler {
             const r = await taskModel.checkTaskCompletion(domainId, myAssignment._id);
             progress = r.progress;
         }
-        const creator = await UserModel.getById(domainId, task.createdBy);
-        const assignmentCount = (
-            await taskModel.getTaskAssignments(domainId, tid, {
-                status: { $ne: 'cancelled' },
-            })
-        ).length;
-        const paramRefs = await resolveTaskParamRefs(domainId, task.graph);
+        const [creator, assignmentCount, paramRefs, myStudent] = await Promise.all([
+            UserModel.getById(domainId, task.createdBy),
+            assignmentsColl.countDocuments({ domainId, taskId: tid, status: { $ne: 'cancelled' } }),
+            resolveTaskParamRefs(domainId, task.graph),
+            userBindModel.findStudentByUserId(domainId, this.user._id),
+        ]);
         const selectedCanonicalTags = new Set(
             task.graph.nodes.flatMap((node) =>
                 node.type === 'task' && node.presetId === 'tag_ac_count' && typeof node.params?.tag === 'string' ? [node.params.tag] : [],
@@ -679,9 +669,6 @@ class TaskDetailHandler extends Handler {
         const tagOptions = selectedCanonicalTags.size
             ? (await listTagAcCountOptions(domainId)).filter((option) => selectedCanonicalTags.has(option.value))
             : [];
-        // Resolve current user's enrollmentYear so the UI can highlight the
-        // matching `by_grade` branch (read-only — has no effect on backend).
-        const myStudent = await userBindModel.findStudentByUserId(domainId, this.user._id);
         this.response.template = 'tasks_detail.html';
         this.response.body = {
             task,
@@ -1106,22 +1093,9 @@ export class AdminTasksStatsHandler extends Handler {
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        const assignments = await taskModel.getTaskAssignments(domainId, tid, {
-            status: { $ne: 'cancelled' },
-        });
-        // Recompute progress on the fly for the report (only pending ones; completed are frozen).
-        for (const a of assignments) {
-            if (a.status === 'pending' && a.progressUpdatedAt === null) {
-                try {
-                    await taskModel.checkTaskCompletion(domainId, a._id);
-                } catch {
-                    /* */
-                }
-            }
-        }
-        const fresh = await taskModel.getTaskAssignments(domainId, tid, {
-            status: { $ne: 'cancelled' },
-        });
+        const fresh = await loadAssignmentsWithProgress(domainId, () =>
+            taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } }),
+        );
         const uids = fresh.map((a) => a.userId);
         const [udict, studentByUid] = await Promise.all([UserModel.getList(domainId, uids), userBindModel.findStudentsByUserIds(domainId, uids)]);
         const taskNodes = task.graph.nodes.filter((n) => n.type === 'task');

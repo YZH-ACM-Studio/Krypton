@@ -8,6 +8,14 @@ const originalLoad = Module._load;
 
 const groupId = new ObjectId();
 const schoolId = new ObjectId();
+const taskId = new ObjectId();
+const pending = { _id: new ObjectId(), taskId, status: 'pending', progressUpdatedAt: null, userId: 7 };
+const completed = { ...pending, status: 'completed' };
+const previous = { ...completed, _id: new ObjectId(), taskId: new ObjectId() };
+let reads = 0;
+let checks: ObjectId[] = [];
+let progressFailure: Error | null = null;
+const queries: unknown[] = [];
 const calls = {
     getTask: 0,
     assignmentFilter: null as unknown,
@@ -16,12 +24,21 @@ const calls = {
 };
 
 const taskModel = {
+    async getUserAssignments() {
+        reads++;
+        return checks.length ? [previous, completed] : [previous, pending];
+    },
+    async checkTaskCompletion(domainId: string, id: ObjectId) {
+        checks.push(id);
+        if (progressFailure) throw progressFailure;
+    },
     async getTask() {
         calls.getTask++;
         return { _id: new ObjectId(), title: '任务', graph: { nodes: [], edges: [] } };
     },
     async getTaskAssignments(_domainId: string, _tid: ObjectId, filter: unknown) {
         calls.assignmentFilter = filter;
+        if (progressFailure) return [pending];
         return [{ userId: 42 }, { userId: 7 }, { userId: 42 }];
     },
 };
@@ -97,7 +114,16 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 canModifyTask: () => true,
             };
         }
-        if (request === './db') return { cspScoreColl: {}, gpltScoreColl: {}, patScoreColl: {} };
+        if (request === './db') {
+            return {
+                tasksColl: {
+                    find(query: unknown) {
+                        queries.push(query);
+                        return { toArray: async () => [{ _id: taskId, title: '任务' }] };
+                    },
+                },
+            };
+        }
         if (request === './model') return { taskModel };
         if (request === './presets') return { presetSummaries: () => [] };
         if (request === './types') return { emptyTaskGraph: () => ({ nodes: [], edges: [] }) };
@@ -106,9 +132,15 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let AdminTasksStatsHandler: any;
+let MyTasksHandler: new () => FakeHandler & { get(args: { domainId: string }): Promise<void> };
 try {
     delete require.cache[handlerPath];
     ({ AdminTasksStatsHandler } = require(handlerPath));
+    require(handlerPath).applyHandlers({
+        Route(name: string, path: string, ctor: typeof MyTasksHandler) {
+            if (name === 'tasks_my') MyTasksHandler = ctor;
+        },
+    });
 } finally {
     Module._load = originalLoad;
 }
@@ -130,10 +162,43 @@ async function captureFailure(run: Promise<unknown>): Promise<any> {
 }
 
 beforeEach(() => {
+    reads = 0;
+    checks = [];
+    queries.length = 0;
+    progressFailure = null;
     calls.getTask = 0;
     calls.assignmentFilter = null;
     calls.groupArgs = null;
     calls.oplog = null;
+});
+
+describe('task progress reads', () => {
+    it('only reloads after checking pending progress and batches task lookups', async () => {
+        const instance = new MyTasksHandler();
+        instance.user = { _id: 7, hasPriv: () => true };
+        await instance.get({ domainId: 'school' });
+        expect(checks).to.deep.equal([pending._id]);
+        expect(reads).to.equal(2);
+        expect(queries).to.deep.equal([{ domainId: 'school', _id: { $in: [previous.taskId, taskId] } }]);
+        expect(instance.response.body.tasks[taskId.toHexString()].title).to.equal('任务');
+        expect(instance.response.body.assignments).to.deep.equal([previous, completed]);
+        await instance.get({ domainId: 'school' });
+        expect(reads).to.equal(3);
+    });
+
+    it('stops the student page and CSV export on progress failures', async (t) => {
+        const log = t.mock.method(console, 'error', () => undefined);
+        progressFailure = new Error('checker failed');
+        const instance = new MyTasksHandler();
+        instance.user = { _id: 7, hasPriv: () => true };
+        expect(await captureFailure(instance.get({ domainId: 'school' }))).to.equal(progressFailure);
+        expect(await captureFailure(handler(true).get({ domainId: 'school' }, taskId, 'csv'))).to.equal(progressFailure);
+        expect(checks).to.deep.equal([pending._id, pending._id]);
+        expect(log.mock.calls.map((call) => call.arguments[1])).to.deep.equal([
+            { domainId: 'school', assignmentId: pending._id },
+            { domainId: 'school', assignmentId: pending._id },
+        ]);
+    });
 });
 
 describe('P1.6 task group export route', () => {

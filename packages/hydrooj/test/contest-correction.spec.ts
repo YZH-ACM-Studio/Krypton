@@ -270,6 +270,12 @@ describe('post-contest practice eligibility', () => {
 });
 
 describe('personal post-contest problem statuses', () => {
+    it('includes the exact deadline and excludes a timestamp one millisecond before it', () => {
+        const record = { _id: new TimestampedRid('at-end', endAt), pid: 1, status: 1 };
+        expect(buildPersonalPracticeStatusByPid([record], [1], beginAt, endAt)[1].phase).to.equal('after');
+        expect(buildPersonalPracticeStatusByPid([record], [1], beginAt, new Date(endAt.getTime() + 1))[1].phase).to.equal('other');
+    });
+
     it('labels accepted work by when the personal accepted record was created', () => {
         const statuses = buildPersonalPracticeStatusByPid(
             [
@@ -323,6 +329,7 @@ describe('personal post-contest problem statuses', () => {
             contestTeamId: { $exists: false },
             virtualAttemptId: { $exists: false },
             setPractice: { $exists: false },
+            setPracticePretest: { $exists: false },
             hackTarget: { $exists: false },
             input: { $exists: false },
         });
@@ -338,6 +345,7 @@ describe('personal post-contest problem statuses', () => {
             { _id: rid, pid: 1, status: 1, contestTeamId: 'team' },
             { _id: rid, pid: 1, status: 1, virtualAttemptId: 'vp-attempt' },
             { _id: rid, pid: 1, status: 1, setPractice: { paperKey: 'fixed' } },
+            { _id: rid, pid: 1, status: 1, setPracticePretest: { paperKey: 'fixed' } },
             { _id: rid, pid: 1, status: 1, hackTarget: 'target-rid' },
             { _id: rid, pid: 1, status: 1, input: 'self-test' },
         ]) {

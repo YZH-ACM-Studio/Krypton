@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
-import { ObjectId } from 'mongodb';
+import { type Collection, MongoClient, ObjectId } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
 
 const Module = require('node:module');
@@ -93,10 +94,7 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
 
     let contestDocs: Record<string, any>;
     let statusRows: any[];
-    let multiStatusRows: any[];
-    let nonFormalRecordRids: Set<string>;
-    let lastNonFormalQuery: any;
-    let problemStatusQueries: number;
+    const records: { coll?: Collection } = {};
     let lastProjectVisiblePids: number[] | undefined;
     let lastProjectManager: boolean | undefined;
     let lastPracticeRounds: Map<number, ObjectId | null> | undefined;
@@ -106,10 +104,7 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
     function resetModelState() {
         contestDocs = {};
         statusRows = [];
-        multiStatusRows = [];
-        nonFormalRecordRids = new Set();
-        lastNonFormalQuery = null;
-        problemStatusQueries = 0;
+        delete records.coll;
         lastProjectVisiblePids = undefined;
         lastProjectManager = undefined;
         lastPracticeRounds = undefined;
@@ -206,26 +201,7 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
                     User: class {},
                 };
             }
-            if (request === './record') {
-                return {
-                    __esModule: true,
-                    default: {
-                        coll: {
-                            find(query: any) {
-                                lastNonFormalQuery = query;
-                                const requested = Array.isArray(query?._id?.$in) ? query._id.$in : [];
-                                const matched = requested
-                                    .filter((id: ObjectId) => nonFormalRecordRids.has(id.toHexString()))
-                                    .map((_id: ObjectId) => ({ _id }));
-                                return {
-                                    project() { return this; },
-                                    async toArray() { return matched; },
-                                };
-                            },
-                        },
-                    },
-                };
-            }
+            if (request === './record') return { __esModule: true, default: records };
             if (request === './problem') {
                 const stub = {
                     PROJECTION_CONTEST_DETAIL: ['docId', 'title', 'config'],
@@ -237,10 +213,6 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
                     },
                     async getList(_d: string, pids: number[]) {
                         return Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}`, config: { type: 'programming', maxScore: 100 } }]));
-                    },
-                    getMultiStatus() {
-                        problemStatusQueries += 1;
-                        return { async toArray() { return multiStatusRows; } };
                     },
                 };
                 return { __esModule: true, default: stub, ProblemModel: stub };
@@ -375,68 +347,80 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
         resetModelState();
     });
 
-    it('filters non-ObjectId and setPractice/setPracticePretest/virtualAttemptId rids from oi.scoreboard psdict and gates on open state (#8 #1)', async () => {
-        const cleanRid = new ObjectId('689000010000000000000010');
-        const practiceRid = new ObjectId('689000010000000000000011');
-        const pretestRid = new ObjectId('689000010000000000000012');
-        const virtualRid = new ObjectId('689000010000000000000013');
-        const formalRid = new ObjectId('688000000000000000000001');
-        nonFormalRecordRids = new Set([practiceRid.toHexString(), pretestRid.toHexString(), virtualRid.toHexString()]);
-
+    it('keeps only post-contest personal results on legacy OI and IOI boards', async (t) => {
+        const mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
+        const client = new MongoClient(mongo.getUri());
+        t.after(async () => {
+            await client.close();
+            await mongo.stop();
+        });
+        records.coll = client.db('practice').collection('record');
         const endAt = new Date('2025-01-01T00:00:00Z');
-        const pastBegin = new Date('2024-12-31T00:00:00Z');
-        const oiTdoc: any = {
-            domainId: 'd',
-            docId: tid,
-            rule: 'oi',
-            pids: [11, 12, 13, 14],
-            beginAt: pastBegin,
-            endAt,
-            allowPostContestView: true,
-            allowPostContestPractice: true,
-            allowPostContestSubmit: true,
-        };
-        multiStatusRows = [
-            { domainId: 'd', docId: 11, uid: 7, rid: cleanRid, score: 100 },
-            { domainId: 'd', docId: 12, uid: 7, rid: practiceRid, score: 100 },
-            { domainId: 'd', docId: 13, uid: 7, rid: virtualRid, score: 100 },
-            { domainId: 'd', docId: 14, uid: 7, rid: 'not-an-object-id', score: 100 },
-        ];
-        const tsdoc = {
-            uid: 7,
-            score: 0,
-            detail: {
-                11: { rid: formalRid, score: 20, status: STATUS.STATUS_WRONG_ANSWER },
-                12: { rid: formalRid, score: 20, status: STATUS.STATUS_WRONG_ANSWER },
-                13: { rid: formalRid, score: 20, status: STATUS.STATUS_WRONG_ANSWER },
-                14: { rid: formalRid, score: 20, status: STATUS.STATUS_WRONG_ANSWER },
-            },
-            journal: [],
-        };
-        const pdict: any = {
-            11: { docId: 11, title: 'P11', nAccept: 0, nSubmit: 0 },
-            12: { docId: 12, title: 'P12', nAccept: 0, nSubmit: 0 },
-            13: { docId: 13, title: 'P13', nAccept: 0, nSubmit: 0 },
-            14: { docId: 14, title: 'P14', nAccept: 0, nSubmit: 0 },
-        };
-
-        const [rows] = await contestModel.RULES.oi.scoreboard({ isExport: false, showDisplayName: false }, (s: string) => s, oiTdoc, pdict, [tsdoc] as any);
-        assert.equal(problemStatusQueries, 4);
-        assert.ok(lastNonFormalQuery?.$or);
-        expect(lastNonFormalQuery.$or).to.deep.equal([
-            { setPractice: { $exists: true } },
-            { setPracticePretest: { $exists: true } },
-            { virtualAttemptId: { $exists: true } },
+        const rid = (offset: number) => ObjectId.createFromTime(endAt.getTime() / 1000 + offset);
+        const submission = (offset: number, pid: number, extra: Record<string, unknown> = {}) => ({
+            _id: rid(offset), domainId: 'd', uid: 7, pid, status: STATUS.STATUS_ACCEPTED, score: 100, ...extra,
+        });
+        await records.coll.insertMany([
+            submission(-1, 11),
+            submission(17, 11, { contest: new ObjectId() }),
+            submission(2, 12),
+            submission(3, 12, { virtualAttemptId: new ObjectId() }),
+            submission(4, 12, { status: STATUS.STATUS_WRONG_ANSWER, score: 10 }),
+            submission(5, 13, { setPractice: { tid } }),
+            submission(6, 13, { setPracticePretest: { tid } }),
+            submission(7, 13, { contestTeamId: new ObjectId() }),
+            submission(8, 13, { domainId: 'other' }),
+            submission(9, 13, { uid: 8 }),
+            submission(10, 14, { status: STATUS.STATUS_WRONG_ANSWER, score: 60 }),
+            submission(11, 14, { status: STATUS.STATUS_WRONG_ANSWER, score: 50 }),
+            submission(12, 14, { status: STATUS.STATUS_CANCELED, score: 0 }),
+            submission(13, 14, { status: STATUS.STATUS_JUDGING, score: 0 }),
+            submission(14, 13, { input: 'pretest' }),
+            submission(15, 13, { hackTarget: new ObjectId() }),
+            submission(16, 13, { scoreCancellation: { at: endAt } }),
         ]);
-        expect((rows[1][3] as any).type).to.equal('records');
-        expect((rows[1][3] as any).raw[1].raw.toHexString()).to.equal(cleanRid.toHexString());
-        for (const colIdx of [4, 5, 6]) {
-            expect((rows[1][colIdx] as any).type).to.equal('record');
+        const pids = [11, 12, 13, 14];
+        const pdict = Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}` }]));
+        const detail = Object.fromEntries(pids.map((pid) => [pid, { rid: rid(-5), score: 40, status: STATUS.STATUS_WRONG_ANSWER }]));
+        const tsdoc = { uid: 7, attend: 1, score: 160, detail, journal: [] };
+        const board = async (rule: 'oi' | 'ioi' | 'strictioi', settings = {}, options = {}) => {
+            const tdoc = { domainId: 'd', docId: tid, rule, pids, beginAt: new Date('2024-12-31T00:00:00Z'), endAt, ...settings };
+            const [rows] = await contestModel.RULES[rule].scoreboard(
+                { isExport: false, showDisplayName: false, ...options }, (s: string) => s, tdoc as any, pdict as any, [tsdoc] as any,
+            );
+            assert.equal(rows[1].find((cell) => cell.type === 'total_score')?.value, 160);
+            return rows[1].slice(-pids.length);
+        };
+        for (const rule of ['oi', 'ioi', 'strictioi'] as const) {
+            const [foreign, accepted, excluded, partial] = await board(rule);
+            assert.equal(foreign.type, 'record');
+            assert.equal(excluded.type, 'record');
+            assert.equal(accepted.type, 'records');
+            assert.equal(accepted.raw[0].score, 40);
+            assert.equal(accepted.raw[1].score, 100);
+            assert.ok(accepted.raw[1].raw.equals(rid(2)));
+            assert.equal(partial.raw[1].score, 50);
+            assert.ok(partial.raw[1].raw.equals(rid(11)));
         }
-
-        problemStatusQueries = 0;
-        await contestModel.RULES.oi.scoreboard({ isExport: false, showDisplayName: false }, (s: string) => s, { ...oiTdoc, allowPostContestPractice: false }, pdict, [tsdoc] as any);
-        assert.equal(problemStatusQueries, 0);
+        await records.coll.insertMany([submission(0, 11), submission(1, 13)]);
+        const atDeadline = await board('oi');
+        assert.equal(atDeadline[0].type, 'records');
+        assert.ok(atDeadline[0].raw[1].raw.equals(rid(0)));
+        const fractionalDeadline = await board('oi', { endAt: new Date(endAt.getTime() + 1) });
+        assert.equal(fractionalDeadline[0].type, 'record');
+        assert.ok(fractionalDeadline[2].raw[1].raw.equals(rid(1)));
+        delete records.coll;
+        for (const settings of [
+            { allowPostContestPractice: false }, { allowPostContestView: false }, { allowPostContestSubmit: false },
+            { entryMode: 'client_required', endAt: new Date(Date.now() - 60_000) },
+        ]) {
+            const cells = await board('oi', settings);
+            assert.ok(cells.every((cell) => cell.type === 'record'));
+        }
+        for (const options of [{ isExport: true }, { lockAt: endAt }, { setPracticeColumns: true }]) {
+            const cells = await board('oi', {}, options);
+            assert.ok(cells.every((cell) => cell.type === 'record'));
+        }
     });
 
     it('keeps drawn set scoreboard on a single masked round without splicing unmasked official details (#8 #2)', async () => {

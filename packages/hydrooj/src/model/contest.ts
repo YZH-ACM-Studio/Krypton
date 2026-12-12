@@ -28,13 +28,8 @@ import {
     Tdoc,
 } from '../interface';
 import avatar from '../lib/avatar';
-import {
-    allowsPostContestPractice,
-    allowsPostContestSubmit,
-    allowsPostContestView,
-    getPostContestPracticeState,
-    isPostContestPracticeRule,
-} from '../lib/contest-correction';
+import { getPostContestPracticeState } from '../lib/contest-correction';
+import { postContestPracticeCells } from '../lib/contest-problem-status';
 import { contestScoreboardRankValue } from '../lib/contest-unrank';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
@@ -664,15 +659,9 @@ const oi = buildContestRule({
         const tsddict = (config.lockAt && isLocked(tdoc, new Date()) ? tsdoc.display : tsdoc.detail) || {};
         const useRelativeTime = !!tdoc.duration;
         for (const pid of tdoc.pids) {
-            const index = `${tsdoc.uid}/${tdoc.domainId}/${pid}`;
-
+            const practice = meta?.practice?.[pid];
             const node: ScoreboardNode =
-                !config.isExport &&
-                !config.lockAt &&
-                isDone(tdoc) &&
-                meta?.psdict?.[index]?.rid &&
-                tsddict[pid]?.rid?.toHexString() !== meta?.psdict?.[index]?.rid?.toHexString() &&
-                meta?.psdict?.[index]?.rid?.getTimestamp() > tdoc.endAt
+                practice
                     ? {
                           type: 'records',
                           value: '',
@@ -683,9 +672,9 @@ const oi = buildContestRule({
                                   score: tsddict[pid]?.score,
                               },
                               {
-                                  value: displayScore(pid, meta?.psdict?.[index]?.score),
-                                  raw: meta?.psdict?.[index]?.rid ?? null,
-                                  score: meta?.psdict?.[index]?.score,
+                                  value: displayScore(pid, practice.score),
+                                  raw: practice.rid,
+                                  score: practice.score,
                               },
                           ],
                       }
@@ -729,7 +718,7 @@ const oi = buildContestRule({
         );
         const uids = rankedTsdocs.map(([, tsdoc]) => tsdoc.uid);
         const udict = await UserModel.getListForRender(tdoc.domainId, uids, config.showDisplayName ? ['displayName'] : []);
-        const psdict = {};
+        const practiceByUid: Record<number, Record<number, { rid: ObjectId; score: number }>> = {};
         const first = {};
         const useRelativeTime = !!tdoc.duration;
         for (const [, tsdoc] of rankedTsdocs) {
@@ -740,42 +729,19 @@ const oi = buildContestRule({
             }
         }
 
-        const practiceAllowed = isPostContestPracticeRule(tdoc.rule)
-            && allowsPostContestPractice(tdoc)
-            && allowsPostContestView(tdoc)
-            && allowsPostContestSubmit(tdoc)
-            && (tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date ? getPostContestPracticeState(tdoc, null).open : true);
-        if (!config.setPracticeColumns && isDone(tdoc) && practiceAllowed) {
-            const psdocs = await Promise.all(
-                tdoc.pids.map((pid) => problem.getMultiStatus(tdoc.domainId, { docId: pid, uid: { $in: uids } }).toArray()),
-            );
-            const loaded = psdocs.flat().filter((psdoc) => psdoc?.rid instanceof ObjectId);
-            const excludedRids = new Set<string>();
-            if (loaded.length) {
-                const nonFormal = await RecordModel.coll
-                    .find({
-                        domainId: tdoc.domainId,
-                        _id: { $in: loaded.map((psdoc) => psdoc.rid) },
-                        $or: [
-                            { setPractice: { $exists: true } },
-                            { setPracticePretest: { $exists: true } },
-                            { virtualAttemptId: { $exists: true } },
-                        ],
-                    })
-                    .project({ _id: 1 })
-                    .toArray();
-                for (const rdoc of nonFormal) excludedRids.add(rdoc._id.toHexString());
-            }
-            for (const psdoc of loaded) {
-                if (excludedRids.has(psdoc.rid.toHexString())) continue;
-                psdict[`${psdoc.uid}/${psdoc.domainId}/${psdoc.docId}`] = psdoc;
+        if (!config.setPracticeColumns && !config.isExport && !config.lockAt && uids.length && tdoc.pids.length
+            && getPostContestPracticeState(tdoc, null).open) {
+            const cells = await postContestPracticeCells(RecordModel.coll, tdoc.domainId, uids, tdoc.pids, tdoc.endAt);
+            for (const { _id: { uid, pid }, rid, score } of cells) {
+                practiceByUid[uid] ||= {};
+                practiceByUid[uid][pid] = { rid, score };
             }
         }
         const columns = await this.scoreboardHeader(config, _, tdoc, pdict);
         const rows: ScoreboardRow[] = [
             columns,
             ...(await Promise.all(
-                rankedTsdocs.map(([rank, tsdoc]) => this.scoreboardRow(config, _, tdoc, pdict, udict[tsdoc.uid], rank, tsdoc, { psdict, first })),
+                rankedTsdocs.map(([rank, tsdoc]) => this.scoreboardRow(config, _, tdoc, pdict, udict[tsdoc.uid], rank, tsdoc, { practice: practiceByUid[tsdoc.uid], first })),
             )),
         ];
         return [rows, udict];
@@ -861,14 +827,9 @@ const strictioi = buildContestRule(
                 }
             }
             for (const pid of tdoc.pids) {
-                const index = `${tsdoc.uid}/${tdoc.domainId}/${pid}`;
+                const practice = meta?.practice?.[pid];
                 const n: ScoreboardNode =
-                    !config.isExport &&
-                    !config.lockAt &&
-                    isDone(tdoc) &&
-                    meta?.psdict?.[index]?.rid &&
-                    tsddict[pid]?.rid?.toHexString() !== meta?.psdict?.[index]?.rid?.toHexString() &&
-                    meta?.psdict?.[index]?.rid?.getTimestamp() > tdoc.endAt
+                    practice
                         ? {
                               type: 'records',
                               value: '',
@@ -879,9 +840,9 @@ const strictioi = buildContestRule(
                                       score: tsddict[pid]?.score,
                                   },
                                   {
-                                      value: ((meta?.psdict?.[index]?.score || 0) * ((tdoc.score?.[pid] || 100) / 100)).toString() || '',
-                                      raw: meta?.psdict?.[index]?.rid ?? null,
-                                      score: meta?.psdict?.[index]?.score,
+                                      value: (practice.score * ((tdoc.score?.[pid] || 100) / 100)).toString(),
+                                      raw: practice.rid,
+                                      score: practice.score,
                                   },
                               ],
                           }

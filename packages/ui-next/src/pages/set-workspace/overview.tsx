@@ -480,14 +480,18 @@ function contestAction(ws: SetWorkspace, now: number): ActionView {
   if (ws.phase === 'ended') {
     const practice = ws.urls.practice;
     const virtual = ws.urls.virtual;
+    const review = ws.officialRound !== undefined && !ws.locked && ws.groups.length ? problemsHome(ws) : null;
     const buttons: ActionLink[] = [];
     if (practice) buttons.push({ label: '赛后补题', variant: 'primary', href: practice });
     if (virtual) buttons.push({ label: '虚拟参赛', variant: practice ? 'secondary' : 'primary', href: virtual });
+    if (review && review !== practice) {
+      buttons.push({ label: ws.officialRound ? '查看答卷' : '查看题目', variant: buttons.length ? 'secondary' : 'primary', href: review });
+    }
     const closed = !practice && !virtual ? ' · 赛后补题未开放' : '';
     return {
       tone: 'neutral',
       status: '已结束',
-      headline: contestScoreHeadline(ws),
+      headline: ws.totals.showScore ? contestScoreHeadline(ws) : '已结束',
       sentence: `${endLabel} 结束${closed}`,
       buttons,
     };
@@ -550,6 +554,7 @@ function contestAction(ws: SetWorkspace, now: number): ActionView {
 
 function buildAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): ActionView {
   if (ws.locked?.reason === 'client_only') return clientOnly();
+  if (ws.kind === 'contest' && ws.phase === 'ended') return contestAction(ws, now);
   if (ws.officialRound !== undefined && ws.team?.role === 'member' && ws.phase !== 'ended') {
  return {
     tone: 'info', status: ws.phase === 'upcoming' ? '即将开始' : ws.phase === 'submitted' ? '本轮已结束' : '团队作答',

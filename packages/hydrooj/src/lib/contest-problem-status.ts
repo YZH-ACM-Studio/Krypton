@@ -1,3 +1,7 @@
+import { type Collection, ObjectId } from 'mongodb';
+import { STATUS } from '@hydrooj/common/status';
+import type { RecordDoc } from '../interface';
+
 export interface ContestProblemJournalStatus {
     pid: number;
     rid: unknown;
@@ -21,11 +25,12 @@ export interface PersonalPracticeRecord {
     contestTeamId?: unknown;
     virtualAttemptId?: unknown;
     setPractice?: unknown;
+    setPracticePretest?: unknown;
     hackTarget?: unknown;
     input?: unknown;
 }
 
-const STATUS_ACCEPTED = 1;
+const { STATUS_ACCEPTED } = STATUS;
 
 export function buildLatestContestProblemStatusByPid(
     journal: ContestProblemJournalStatus[],
@@ -58,21 +63,57 @@ function recordTimestamp(rid: unknown, pid: number): Date {
     return timestamp;
 }
 
-export function buildPersonalPracticeRecordQuery(uid: number, problemIds: number[]) {
-    if (!Number.isSafeInteger(uid) || uid <= 0) throw new TypeError('Personal practice uid must be a positive integer.');
+function personalPracticeFilter(problemIds: number[]) {
     if (!Array.isArray(problemIds) || problemIds.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
         throw new TypeError('Contest problem ids must be positive integers.');
     }
     return {
-        uid,
         pid: { $in: Array.from(new Set(problemIds)) },
         contest: { $exists: false },
         contestTeamId: { $exists: false },
         virtualAttemptId: { $exists: false },
         setPractice: { $exists: false },
+        setPracticePretest: { $exists: false },
         hackTarget: { $exists: false },
         input: { $exists: false },
     };
+}
+
+export function buildPersonalPracticeRecordQuery(uid: number, problemIds: number[]) {
+    if (!Number.isSafeInteger(uid) || uid <= 0) throw new TypeError('Personal practice uid must be a positive integer.');
+    return { uid, ...personalPracticeFilter(problemIds) };
+}
+
+interface PracticeCell {
+    _id: { uid: number; pid: number };
+    rid: ObjectId;
+    score: number;
+}
+
+export function postContestPracticeCells(
+    records: Pick<Collection<RecordDoc>, 'aggregate'>,
+    domainId: string,
+    uids: number[],
+    pids: number[],
+    endAt: Date,
+) {
+    // ObjectId timestamps use whole seconds. Match the personal view's timestamp >= endAt.
+    const firstSecond = Math.ceil(endAt.getTime() / 1000);
+    const judged = [
+        STATUS_ACCEPTED, STATUS.STATUS_WRONG_ANSWER, STATUS.STATUS_TIME_LIMIT_EXCEEDED, STATUS.STATUS_MEMORY_LIMIT_EXCEEDED,
+        STATUS.STATUS_OUTPUT_LIMIT_EXCEEDED, STATUS.STATUS_RUNTIME_ERROR, STATUS.STATUS_COMPILE_ERROR, STATUS.STATUS_FORMAT_ERROR,
+        STATUS.STATUS_HACKED, STATUS.STATUS_MANUAL_GRADED,
+    ];
+    return records.aggregate<PracticeCell>([
+        { $match: {
+            domainId, uid: { $in: uids }, ...personalPracticeFilter(pids),
+            _id: { $gte: ObjectId.createFromTime(firstSecond) }, status: { $in: judged }, scoreCancellation: { $exists: false },
+        } },
+        // Match the personal status view. Prefer the latest AC, otherwise the latest judged submission.
+        { $project: { uid: 1, pid: 1, score: 1, accepted: { $eq: ['$status', STATUS_ACCEPTED] } } },
+        { $sort: { accepted: -1, _id: -1 } },
+        { $group: { _id: { uid: '$uid', pid: '$pid' }, rid: { $first: '$_id' }, score: { $first: '$score' } } },
+    ]).toArray();
 }
 
 function isNewerRecord(candidate: PersonalPracticeRecord, current: PersonalPracticeRecord | undefined): boolean {
@@ -117,6 +158,7 @@ export function buildPersonalPracticeStatusByPid(
             Object.hasOwn(record, 'contestTeamId') ||
             Object.hasOwn(record, 'virtualAttemptId') ||
             Object.hasOwn(record, 'setPractice') ||
+            Object.hasOwn(record, 'setPracticePretest') ||
             Object.hasOwn(record, 'hackTarget') ||
             Object.hasOwn(record, 'input')
         ) {

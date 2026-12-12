@@ -709,10 +709,15 @@ describe('workspace overview', () => {
     expect(postCall()[0]).toBe(PAPER_START);
   });
 
-  it('keeps a single primary when practice and virtual are both offered', async () => {
+  it.each([
+    { label: 'legacy', officialRound: undefined },
+    { label: 'configured with no round', officialRound: null },
+    { label: 'configured with a round', officialRound: { id: 'round-1', roundNo: 1, startedAt: NOW_ISO, closedAt: NOW_ISO } },
+  ])('shows both authorized post-contest actions with a single primary for $label', async ({ officialRound }) => {
     await renderOverview(workspace({
       kind: 'contest',
       flavor: 'acm',
+      officialRound,
       title: '周赛',
       phase: 'ended',
       numbering: 'letter',
@@ -725,9 +730,32 @@ describe('workspace overview', () => {
     const practice = controlByName('赛后补题');
     const virtual = controlByName('虚拟参赛');
     expect(practice).toHaveAttribute('data-variant', 'primary');
+    expect(practice).toHaveAttribute('href', PRACTICE_URL);
+    expect(screen.queryByRole('link', { name: '查看答卷' })).toBeNull();
     expect(virtual).toHaveAttribute('data-variant', 'secondary');
     expect(virtual).toHaveAttribute('href', VIRTUAL_URL);
     expect(document.querySelectorAll('[data-slot="button"][data-variant="primary"]')).toHaveLength(1);
+  });
+
+  it.each([
+    { hasRound: false, virtual: VIRTUAL_URL, locked: null },
+    { hasRound: true, virtual: null, locked: null },
+    { hasRound: true, virtual: VIRTUAL_URL, locked: null },
+    { hasRound: true, virtual: null, locked: { reason: 'view_closed' as const } },
+  ])('keeps review separate from virtual entry when practice is closed (%o)', async ({ hasRound, virtual, locked }) => {
+    await renderOverview(workspace({
+      kind: 'contest', flavor: 'ioi', phase: 'ended', locked,
+      officialRound: hasRound ? { id: 'round-1', roundNo: 1, startedAt: NOW_ISO, closedAt: NOW_ISO } : null,
+      action: actionOf({ attended: hasRound, canSubmit: false }),
+      urls: urlsOf(CONTEST_OVERVIEW, { practice: null, virtual }),
+    }));
+    expect(screen.queryByRole('link', { name: '赛后补题' })).toBeNull();
+    if (virtual) expect(controlByName('虚拟参赛')).toHaveAttribute('href', virtual);
+    else expect(screen.queryByRole('link', { name: '虚拟参赛' })).toBeNull();
+    if (hasRound && !locked) expect(controlByName('查看答卷')).toHaveAttribute('href', PRACTICE_URL);
+    else expect(screen.queryByRole('link', { name: '查看答卷' })).toBeNull();
+    if (!hasRound && !locked) expect(controlByName('查看题目')).toHaveAttribute('href', PRACTICE_URL);
+    else expect(screen.queryByRole('link', { name: '查看题目' })).toBeNull();
   });
 
   it('starts an untimed homework and opens the problem list after attend', async () => {

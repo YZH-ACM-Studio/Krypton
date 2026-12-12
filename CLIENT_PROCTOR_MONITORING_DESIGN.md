@@ -21,7 +21,7 @@
 | 仓库                           | 改动                                                                                   |
 | ------------------------------ | -------------------------------------------------------------------------------------- |
 | **VigilClient**（独立 repo）   | `RtmpPublisher` 模块 + 8 类事件检测 + 命令处理扩展 + UI 信号路由修复 + 内置 ffmpeg.exe |
-| **VigilSystem/Server**         | DB schema 扩展 + 11 个新路由 + SRS callback + WS 协议扩展 + TTL + cleanup cron         |
+| **VigilSystem/Server**         | DB schema 扩展 + 11 个新路由 + SRS callback + WS 协议扩展 + 录像归属和永久保留         |
 | **Krypton/krypton-vigilguard** | contest 字段扩展 + pushExamToVigil 透传                                                |
 | **Krypton/packages/ui-next**   | `/admin/vigil/exams/:examId` 完全重构 + 直播/录屏/详情三个弹窗                         |
 | **Krypton/packages/ui-next**   | contest-manage "客户端与反作弊" tab 字段扩充                                           |
@@ -44,9 +44,9 @@
 | Q10 | 事件 = 8 类（去任务管理器 + 键盘 hook）；进程白名单 server 全局+contest 双层；USB 仅存储；severity 4 级；客户端 60s 聚合                                                    |
 | Q11 | 权限 = 沿用 `admin.vigil.*`；新建 `vigil.command_audit` 表；高危 + critical 二次确认 + 可选 reason；命令回执 InfoBar toast                                                  |
 | Q12 | 群发 = 仅 `send_message` / `notify_warning`；顶部固定按钮；stream key 格式 `{contestId}_{machineId}_{stream}`；SRS 仅 IP 白名单                                             |
-| Q13 | TTL 各类型独立（文件 7-14d，DB 30-90d）；mongo TTL index + cron 清文件；5 个新 WS 消息；contest 维度订阅；30s/60s 应用层心跳                                                |
+| Q13 | 录像及关联证据永久保留。5 个新 WS 消息；contest 维度订阅；30s/60s 应用层心跳                                                |
 | Q14 | 推流栈 = QProcess + 内置 ffmpeg.exe（最新版）；屏幕用 ddagrab；摄像头用 dshow；启动时锁定配置；ffmpeg `-reconnect` + QProcess 重启；fail-soft 不打扰学生                    |
-| Q15 | 服务器 = 11 个新 REST endpoint；HLS 走 Caddy 反代到 oj-vigil（forward_auth 鉴权）；SRS 二进制 + systemd；live-record / live-nodvr 双 application                            |
+| Q15 | 服务器 = 11 个新 REST endpoint；HLS 走 Caddy 反代到 oj-vigil（forward_auth 鉴权）；SRS 二进制 + systemd；live-record / live-manual / live-nodvr 三种应用                            |
 | Q16 | 实施 = 5 个 Phase（MVP 直播 → 监考核心 → 事件 → 录屏 → 运维加固）；先 audit client；建本设计文档                                                                            |
 | Q17 | 性能 = 每页 30 张卡片分页；状态优先级排序；筛选 + 搜索；4 个直播弹窗上限；视频强制 cleanup；混合 WS 订阅（status 全收 / screenshot 按页）                                   |
 
@@ -57,7 +57,7 @@
 | 300 学生 × 1080p 推流 = oj-vigil 千兆口接近饱和（570 Mbps / 940 Mbps） | systemd `CPUAffinity` 隔离 SRS 与 vigil API；机房交换机做 QoS；监控 Phase 4 加                              |
 | 软编 H.264 老旧学生机 CPU 占用过高                                     | libx264 `-preset ultrafast` 实测 i5 8 代约 15-25% 单核，可承受；客户端预装时机房按硬件分级（老机器降 720p） |
 | 推流失败影响考试                                                       | **强制 fail-soft 原则**：所有推流 / 编码 / 网络错误只 log + 上报 event，绝不阻塞 ExamWebview 流程           |
-| 录屏 0.5 TB / 场                                                       | 默认 OFF；oj-vigil 扩盘到 2 TB；7d TTL；关键场次手动归档                                                    |
+| 录屏 0.5 TB / 场                                                       | 默认 OFF；oj-vigil 扩盘到 2 TB；按永久保留评估容量                                                    |
 | WS 订阅消息风暴                                                        | contest 维度订阅 + status 全收 + screenshot/event 按页订阅 + 客户端 60s 聚合                                |
 | 客户端键盘 hook 触发杀软告警                                           | 不做键盘 hook（Q10 决策）；防绕过靠 watchdog 重启                                                           |
 
@@ -222,7 +222,7 @@ reload_config, restart_agent, launch_exam_webview, close_exam_webview
                           │  └─ krypton-vigil.db (SQLite)            │
                           │                                          │
                           │  systemd: krypton-vigil + srs            │
-                          │           + vigil-cleanup.timer (daily)  │
+                          │           + 录像归属和封装回调          │
                           └────────────────┬─────────────────────────┘
                                            │ RTMP push (per student)
                           ┌────────────────┴─────────────────────────┐
@@ -312,7 +312,7 @@ interface Tdoc {
 | 字段                    | 默认                      | 含义                                                                                                                        |
 | ----------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `liveEnabled`           | `true`                    | 客户端推 RTMP 屏幕流。`false` 时跳过整个 RTMP 屏幕推流，老师看不到实时画面                                                  |
-| `recordEnabled`         | `false`                   | SRS dvr 落地 mp4。**仅在 `liveEnabled=true` 时有效**；客户端推 RTMP 时 stream key prefix 用 `live-record` 而非 `live-nodvr` |
+| `recordEnabled`         | `false`                   | 全程录制使用 `live-record`。临时录制和纯监看的选择见第 4 节。 |
 | `cameraEnabled`         | `true`                    | 客户端额外推一路 RTMP 摄像头流。`false` 时不调 `QCamera`，省 CPU                                                            |
 | `screenshotJitterMs`    | `30000`                   | 客户端定时截屏的随机抖动幅度。实际间隔 = `screenshotIntervalMs ± rand(0, screenshotJitterMs)`                               |
 | `vigilProcessWhitelist` | `[]` (用 server 全局默认) | 比赛允许的进程名列表。客户端检测进程启动时对照此列表 + server 全局默认                                                      |
@@ -384,7 +384,8 @@ Vigil server 收到后写到 `vigil.exams` 表（已有），客户端 launch �
 {prefix}/{contestId}_{machineId}_{streamType}
 
 prefix     = live-record  (when contest.recordEnabled = true)
-           = live-nodvr   (when contest.recordEnabled = false)
+           = live-manual  (manual recording)
+           = live-nodvr   (watch only)
 streamType = screen | camera
 ```
 
@@ -395,90 +396,9 @@ streamType = screen | camera
 
 ### 4.3 SRS 部署与配置
 
-**部署位置**：oj-vigil 同机器，独立 systemd unit。
+各媒体节点使用相同的 [SRS 6.0.184 补丁、构建和停服流程](ops/srs/README.md)及[生产配置](ops/srs/krypton.conf)。`krypton-dvr-shutdown-v2` 在首次推流和热重载时按 application 关闭纯监看流的 DVR。自动录像走 `live-record`，教师临时录制走 `live-manual`。使用原版二进制配合同一配置会误录纯监看流。
 
-**安装路径**：
-
-```
-/opt/srs/                      # SRS 二进制 + 静态资源
-├── objs/srs                   # 二进制
-├── conf/krypton.conf          # 主配置
-└── objs/nginx/html/           # HLS 输出目录（symlink 或 dvr_path 写到这）
-```
-
-**systemd unit** (`/etc/systemd/system/srs.service`)：
-
-```ini
-[Unit]
-Description=SRS (Simple Realtime Server) for Krypton Vigil
-After=network.target krypton-vigil.service
-Requires=krypton-vigil.service
-
-[Service]
-Type=simple
-ExecStart=/opt/srs/objs/srs -c /opt/srs/conf/krypton.conf
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
-RestartSec=5
-User=srs
-Group=srs
-
-# 资源隔离 (oj-vigil 同机器，不要抢 vigil-server CPU)
-CPUQuota=400%        # 最多 4 核
-MemoryMax=4G
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**krypton.conf** 关键段（详细见附录 C）：
-
-```nginx
-listen 1935;
-max_connections 1000;
-srs_log_tank file;
-srs_log_file /var/log/srs.log;
-http_server { enabled on; listen 8080; dir ./objs/nginx/html; }
-http_api { enabled on; listen 1985; }   # localhost only
-
-vhost __defaultVhost__ {
-  hls {
-    enabled on;
-    hls_path ./objs/nginx/html;
-    hls_fragment 2;
-    hls_window 30;
-    hls_dispose 30;        # 流断开 30s 后清理 ts 文件
-  }
-  http_hooks {
-    enabled on;
-    on_publish    http://127.0.0.1:8765/api/internal/srs/on_publish;
-    on_unpublish  http://127.0.0.1:8765/api/internal/srs/on_unpublish;
-    on_play       http://127.0.0.1:8765/api/internal/srs/on_play;
-  }
-}
-
-# 两个 application 区分 dvr 启停
-vhost live-record {
-  refer { enabled on; all 10.1.0.0/16; }   # IP 白名单
-  hls { enabled on; ... }
-  dvr {
-    enabled on;
-    dvr_plan session;
-    dvr_path /data/vigil/recordings/[stream]_[20060102_150405].mp4;
-    dvr_duration 1800;     # 半小时分片，避免单 mp4 过大
-    dvr_wait_keyframe on;
-  }
-  http_hooks {
-    on_dvr http://127.0.0.1:8765/api/internal/srs/on_dvr;
-  }
-}
-
-vhost live-nodvr {
-  refer { enabled on; all 10.1.0.0/16; }
-  hls { enabled on; ... }
-  # 没有 dvr block
-}
-```
+Vigil Server 用节点、SRS 实例、应用、流名、客户端 ID 区分发布者。先取同场同机最新会话，再核对是否仍在考试。旧发布者迟到的停流通知不能停止新发布者。录像归属见第 10 节。
 
 ### 4.4 Caddy 反代与 HLS 鉴权
 
@@ -791,7 +711,6 @@ type CommandResult = {
 }
 ```
 
-TTL index: 90 天 (`ts` field, `expireAfterSeconds: 7776000`)
 
 ---
 
@@ -1082,6 +1001,18 @@ URL 状态：`/admin/vigil/exams/:cid?page=2&status=anomaly,offline&sort=status_
 
 ---
 
+### 监看和手动录制
+
+接口前缀为 `/api/admin/vigil/proctor`。打开监看和切换手动录制均提交比赛、机器和卡片上的 `expectedSessionId`。续租沿用原租约绑定的考试会话。服务器返回 `session_changed` 时停止播放，教师重新选择考生。
+
+`POST /streams/record` 返回 `{ok, requested}`，表示录制请求已保存。只有监看或续租返回的 `recording` 为真时才展示录制中。等待推流时显示启动中，媒体节点故障时展示原因。
+
+### 考生审批
+
+`GET /api/approvals` 先按 `contestId` 和 `status` 筛选。监考页按 `beforeId` 读取全部待审，再取本场最近 200 条已处理申请，断线重连后重查。并发批准与驳回只能成功一次。审批失败后释放占用，单实例启动时恢复中断的申请。
+
+有匹配账号时可以直接批准。未知考生可选择创建临时账号并批准或驳回。OJ 按 `approvalId` 在创建账号时同时写入绑定。请求中断后按原申请重试，避免重复创建账号。
+
 ## 9. WebSocket 协议
 
 ### 9.1 连接和审批
@@ -1116,54 +1047,12 @@ Vigil Server 每 10 秒检查活动会话，超过 60 秒未更新的会话标�
 
 ## 10. 数据生命周期
 
-### 10.1 TTL 配置
+录像和关联证据永久保留。停止采集只影响后续推流。每次自动或手动推流开始时，Vigil Server 把发布者与当时的考试会话写入 `DvrPublish`。同机换人或教师停录后到达的封装回调仍按原归属登记。
 
-| Collection / 文件                             | TTL              | 实现                                    |
-| --------------------------------------------- | ---------------- | --------------------------------------- |
-| `vigil.events`                                | 30 天            | MongoDB TTL index on `ts`               |
-| `vigil.screenshots` (DB rec)                  | 14 天            | MongoDB TTL index on `ts`               |
-| screenshots 文件 (`/data/vigil/screenshots/`) | 同 DB rec        | cron 扫描 DB 找到过期 doc 后删文件      |
-| `vigil.recordings` (DB rec)                   | 7 天             | MongoDB TTL index on `ts`               |
-| recordings 文件 (`/data/vigil/recordings/`)   | 同 DB rec        | cron 同上                               |
-| `vigil.command_audit`                         | 90 天            | MongoDB TTL index on `ts`               |
-| `vigil.client_sessions`                       | 比赛结束 + 30 天 | cron task，无 TTL（依赖 contest endAt） |
-| `vigil.approval_requests`                     | 30 天            | MongoDB TTL index on `ts`               |
-
-### 10.2 cleanup cron 实现
-
-systemd timer (`/etc/systemd/system/vigil-cleanup.timer`)：
-
-```ini
-[Unit]
-Description=Krypton Vigil cleanup (daily)
-
-[Timer]
-OnCalendar=*-*-* 04:00:00     # 每天凌晨 4 点
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-service (`/etc/systemd/system/vigil-cleanup.service`)：
-
-```ini
-[Unit]
-Description=Krypton Vigil cleanup runner
-
-[Service]
-Type=oneshot
-ExecStart=/opt/krypton-vigil/.venv/bin/python -m app.scripts.cleanup
-User=krypton-vigil
-```
-
-`app/scripts/cleanup.py` 任务：
-
-- 扫描 `vigil.screenshots` 中 `ts > 14 days ago` 的过期 doc，删 `/data/vigil/screenshots/...` 文件
-- 扫描 `vigil.recordings` 同上，删 mp4 文件
-- 扫描 `vigil.client_sessions` 中 contestEndAt > 30 days ago，删 doc
-
----
+- 同来源、同文件的重复回调复用原 `Recording`。元数据或归属冲突时保留原件，回调报错。
+- 没有发布绑定时，必须恰有一个相交会话且它完整覆盖视频时间段。推流时无人、时间重叠、只覆盖部分片段等情形保留文件并记录待核原因，不能把片段归给后来入场的学生。
+- 录像时长取封装后的媒体信息。读取失败时保留原件、返回失败并记录原因。部署和启动不会改写历史归属或处理旧临时文件。
+- [部署手册](ops/PROCTOR_DEPLOYMENT.md)要求核对自动清理、转码任务和系统临时文件规则。删除或替换原件需单独授权。
 
 ## 11. 权限与审计
 
@@ -1367,7 +1256,7 @@ screenshotTimer_->setInterval(nextDelay);
 | POST   | `/api/internal/srs/on_publish`   | 推流开始（仅记录）                     |
 | POST   | `/api/internal/srs/on_unpublish` | 推流停止                               |
 | POST   | `/api/internal/srs/on_play`      | 老师拉流（仅记录）                     |
-| POST   | `/api/internal/srs/on_dvr`       | 录屏分片落盘完成 → 写 vigil.recordings |
+| POST   | `/api/internal/srs/on_dvr`       | 封装后按发布绑定和文件来源登记，重复回调复用记录 |
 
 ### 13.5 OJ → Caddy（forward_auth target）
 
@@ -1464,7 +1353,7 @@ screenshotTimer_->setInterval(nextDelay);
 
 | Task                                                  | 工日 |
 | ----------------------------------------------------- | ---- |
-| MongoDB TTL index 配置 + cleanup cron + systemd timer | 1    |
+| 录像容量和回调核对 | 1    |
 | 磁盘扩容（按场景预留 2 TB）                           | 0.5  |
 | 防火墙 IP 白名单（限制 SRS 推流来源）                 | 0.5  |
 | 压测脚本 + 30/100/300 学生测试 + 调优                 | 1    |
@@ -1537,11 +1426,10 @@ screenshotTimer_->setInterval(nextDelay);
   count: number,              // 客户端聚合 count
   firstTs: Date,
   lastTs: Date,
-  ts: Date,                   // = lastTs，用于 TTL index
+  ts: Date,                   // = lastTs
   screenshotId?: ObjectId,    // 事件触发截屏的关联
 }
 
-// TTL index: ts (expireAfterSeconds: 2592000) — 30 days
 ```
 
 ### A.4 vigil.screenshots (扩展现有)
@@ -1565,30 +1453,11 @@ screenshotTimer_->setInterval(nextDelay);
   ts: Date,
 }
 
-// TTL index: ts (expireAfterSeconds: 1209600) — 14 days
 ```
 
-### A.5 vigil.recordings (新增)
+### A.5 录像与发布绑定
 
-```ts
-{
-  _id: ObjectId,
-  contestId: string,
-  machineId: string,
-  uid: number,
-  streamType: "screen" | "camera",
-  filename: string,           // SRS dvr 生成
-  filePath: string,           // /data/vigil/recordings/...
-  url: string,                // HLS URL (mp4 via Caddy)
-  size: number,
-  durationMs: number,
-  startTs: Date,
-  endTs: Date,
-  ts: Date,                   // = startTs，用于 TTL index
-}
-
-// TTL index: ts (expireAfterSeconds: 604800) — 7 days
-```
+Vigil Server 的 `app/models.py` 定义 SQLite 表 `Recording` 和 `DvrPublish`。前者保存封装文件、来源、时间区间和可确定的账号与会话。后者以 `origin / service_id / app / stream / client_id` 为复合主键，保存推流时的会话及发布时间。两表由 Server 的数据库初始化流程建立。
 
 ### A.6 vigil.command_audit (新增)
 
@@ -1604,90 +1473,13 @@ screenshotTimer_->setInterval(nextDelay);
 
 ## 附录 C. 完整 SRS 配置
 
-```nginx
-listen 1935;
-max_connections 1000;
-daemon off;
-srs_log_tank file;
-srs_log_file /var/log/srs.log;
-srs_log_level info;
-
-http_server {
-  enabled on;
-  listen 8080;
-  dir ./objs/nginx/html;
-  crossdomain on;
-}
-
-http_api {
-  enabled on;
-  listen 127.0.0.1:1985;
-}
-
-stats {
-  network 0;
-}
-
-# 默认 vhost - 兜底，不应被使用（客户端必须指定 app）
-vhost __defaultVhost__ {}
-
-# Application: live-record (开 dvr)
-vhost live-record {
-  refer {
-    enabled on;
-    all 10.1.0.0/16;
-  }
-  hls {
-    enabled on;
-    hls_path ./objs/nginx/html;
-    hls_fragment 2;
-    hls_window 30;
-    hls_dispose 30;
-  }
-  dvr {
-    enabled on;
-    dvr_plan session;
-    dvr_path /data/vigil/recordings/[stream]_[20060102_150405].mp4;
-    dvr_duration 1800;
-    dvr_wait_keyframe on;
-  }
-  http_hooks {
-    enabled on;
-    on_publish http://127.0.0.1:8765/api/internal/srs/on_publish;
-    on_unpublish http://127.0.0.1:8765/api/internal/srs/on_unpublish;
-    on_play http://127.0.0.1:8765/api/internal/srs/on_play;
-    on_dvr http://127.0.0.1:8765/api/internal/srs/on_dvr;
-  }
-}
-
-# Application: live-nodvr (不开 dvr)
-vhost live-nodvr {
-  refer {
-    enabled on;
-    all 10.1.0.0/16;
-  }
-  hls {
-    enabled on;
-    hls_path ./objs/nginx/html;
-    hls_fragment 2;
-    hls_window 30;
-    hls_dispose 30;
-  }
-  http_hooks {
-    enabled on;
-    on_publish http://127.0.0.1:8765/api/internal/srs/on_publish;
-    on_unpublish http://127.0.0.1:8765/api/internal/srs/on_unpublish;
-    on_play http://127.0.0.1:8765/api/internal/srs/on_play;
-  }
-}
-```
-
----
+[部署配置](ops/srs/krypton.conf)与[补丁及真实验收步骤](ops/srs/README.md)配套使用。配置文件中的 `dvr_apply all` 由补丁在初始化时排除 `live-nodvr`。
 
 ## 文档更新历史
 
 | 日期       | 内容                                                                                                                                                                                                                                                 |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-12 | 更新监看会话、录制确认、审批、录像归属与永久保留协议。 |
 | 2026-05-27 | 初版，基于 17 个 grill 决策。客户端架构章节占位，待 audit 回填。                                                                                                                                                                                     |
 | 2026-05-27 | Audit 完成，回填 §1 现状基线、§5.3 上传协议、§6 命令清单（capture_screenshot/show_message 复用而非新增）、§9.1.1 client WS 现状、§12 客户端架构。**重要修订**：bug #2 比预期严重（ExamShell 不实例化 PeriodicCollector，学生模式定时截屏从未跑过）。 |
 | 2026-05-27 | Phase 0-4 实施完成。文件清单见 §16。未 commit、未 push、未部署。                                                                                                                                                                                     |
@@ -1700,7 +1492,7 @@ vhost live-nodvr {
 
 新建：
 
-- `ops/srs/krypton.conf` — SRS 配置（live-record / live-nodvr 双 application）
+- `ops/srs/krypton.conf` — SRS 配置（live-record / live-manual / live-nodvr 三种应用）
 - `ops/systemd/srs.service` — systemd unit
 - `ops/caddy/Caddyfile` — Caddy 全量配置（与生产 `/root/.hydro/Caddyfile` 同步；vigil-hls + vigil-flv 反代到 SRS，ObjectId-trust，无 forward_auth）
 - `ecosystems/KryptonVigilSystem/Server/app/api/srs_callbacks.py` — 4 个 SRS callback endpoints
@@ -1789,9 +1581,7 @@ vhost live-nodvr {
 
 新建：
 
-- `ecosystems/KryptonVigilSystem/Server/app/scripts/cleanup.py` — 文件 + DB row TTL 清理
 - `ecosystems/KryptonVigilSystem/Server/scripts/load_test.py` — N 学生压测脚本
-- `ops/systemd/vigil-cleanup.{service,timer}` — 每日 04:00 oneshot
 - `ops/firewall/README.md` — UFW 配置 + 磁盘扩容文档
 - `ops/PROCTOR_DEPLOYMENT.md` — 部署 runbook
 - `packages/krypton-vigilguard/src/migration.ts` 加 v2 migration — 新字段默认值 backfill

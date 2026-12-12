@@ -234,6 +234,7 @@ const WikiHelpPage = lazyPage(loadWiki, 'WikiHelpPage');
 
 export const AUTH_PAGES = {
   'user_login.html': LoginPage,
+  'user_logout.html': LogoutPage,
   'telegram_login.html': TelegramLoginPage,
   'user_register.html': RegisterPage,
   'user_register_with_code.html': RegisterPage,
@@ -338,7 +339,6 @@ const PAGE_MAP: Record<string, PageComponent> = {
 
   // Auth
   ...AUTH_PAGES,
-  'user_logout.html': LogoutPage,
   'user_sudo.html': SudoPage,
   'user_sudo_redirect.html': SudoRedirectPage,
   'user_delete_pending.html': UserDeletePendingPage,

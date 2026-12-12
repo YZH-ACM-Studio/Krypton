@@ -8,7 +8,7 @@
  *   - when the lockout ends (DateTime)
  *   - a "Open Qt Client" call-to-action (just informational — we can't
  *     actually launch the client from a browser)
- *   - logout link in case the user wanted to sign out
+ *   - logout action for sessions that are still signed in
  */
 import { ExternalLink, LogOut, MonitorSmartphone } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
@@ -27,7 +27,8 @@ interface NoticeData {
 }
 
 export function ClientRequiredNoticePage() {
-  const data = useBootstrap().page.data as NoticeData;
+  const { page, urls, user } = useBootstrap();
+  const data = page.data as NoticeData;
   const title = data?.title;
   const blockEnd = data?.blockEnd;
 
@@ -61,12 +62,14 @@ export function ClientRequiredNoticePage() {
       </Alert>
 
       <div className="flex flex-col flex-wrap gap-2 sm:flex-row">
-        <Button asChild variant="secondary" className="w-full sm:w-auto">
-          <a href="/logout">
-            <LogOut />
-            退出登录
-          </a>
-        </Button>
+        {user.signedIn ? (
+          <form method="post" action={urls.logout}>
+            <Button type="submit" variant="secondary" className="w-full sm:w-auto">
+              <LogOut />
+              退出登录
+            </Button>
+          </form>
+        ) : null}
         <Button asChild variant="ghost" className="w-full sm:w-auto">
           <a href="/userbind">
             <ExternalLink />

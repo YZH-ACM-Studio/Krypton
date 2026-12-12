@@ -408,7 +408,6 @@ describe('e02 exam-mode pages and client-required notice', () => {
     expect(src).toContain('审批通过后客户端会自动打开比赛工作台');
     expect(src).toContain('退出登录');
     expect(src).toContain('绑定 / 认领账号');
-    expect(src).toContain('href="/logout"');
     expect(src).toContain('href="/userbind"');
   });
 

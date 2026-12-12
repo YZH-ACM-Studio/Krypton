@@ -287,24 +287,18 @@ export function LostPasswordWithCodePage() {
 }
 
 export function LogoutPage() {
-  const bs = useBootstrap();
+  const { user, urls } = useBootstrap();
 
   return (
-    <Page width="form">
-      <PageHeader title="确认退出" description="你确定要退出登录吗？" />
-      <Panel>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Button asChild variant="secondary" className="w-full sm:w-auto">
-            <a href={bs.urls.home}>取消</a>
-          </Button>
-          <form method="post">
-            <Button type="submit" variant="danger" className="w-full sm:w-auto">
-              退出
-            </Button>
-          </form>
-        </div>
-      </Panel>
-    </Page>
+    <div className="flex flex-col gap-6">
+      <PageHeader title="确认退出登录？" description={<>当前账号为 <strong className="break-all">{user.name}</strong></>} />
+      <form method="post" action={urls.logout} className="flex flex-col gap-3">
+        <Button type="submit" variant="danger" size="lg">退出登录</Button>
+        <Button asChild variant="ghost" size="lg">
+          <a href={urls.home}>取消</a>
+        </Button>
+      </form>
+    </div>
   );
 }
 

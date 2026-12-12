@@ -29,7 +29,6 @@ const TOKENS = 'src/design/tokens.css';
 const STYLES = 'src/styles.css';
 
 const ACCOUNT_PAGES = [
-  'LogoutPage',
   'UserDeletePendingPage',
   'ChangeMailSentPage',
 ] as const;
@@ -182,7 +181,7 @@ describe('s20 auth, error, sudo, redeem and small pages', () => {
     });
   });
 
-  it('退出、注销等待和更换邮箱仍使用站内表单页', () => {
+  it('注销等待和更换邮箱仍使用站内表单页', () => {
     assertShellForm(AUTH, ACCOUNT_PAGES);
   });
 

@@ -37,7 +37,7 @@ import { AUTH_PAGES, PageContent, PageResolver } from '@/pages/resolver';
 
 const AuthShell = lazy(() => import('@/components/layout/auth-shell'));
 // A rejected form POST renders a shared error template at its original URL.
-const AUTH_PATH = /^\/(?:d\/[^/]+\/)?(?:login|(?:register|lostpass)(?:\/[^/]+)?|oauth\/[^/]+\/(?:login|callback))\/?$/;
+const AUTH_PATH = /^\/(?:d\/[^/]+\/)?(?:login|logout|(?:register|lostpass)(?:\/[^/]+)?|oauth\/[^/]+\/(?:login|callback))\/?$/;
 
 const SIDEBAR_KEY = 'krypton:sidebar-collapsed';
 const CHROME_HEIGHT_BEFORE_MEASURE_PX = 48;
@@ -137,6 +137,7 @@ function themeMenuEntries(setPreference: (pref: ThemePreference) => void): UserM
 
 function UserMenu({ smUp, setPreference }: { smUp: boolean; setPreference: (pref: ThemePreference) => void }) {
   const bs = useBootstrap();
+  const logoutForm = useRef<HTMLFormElement>(null);
   if (!bs.user.signedIn) {
     return (
       <div className="flex items-center gap-1.5">
@@ -179,33 +180,36 @@ function UserMenu({ smUp, setPreference }: { smUp: boolean; setPreference: (pref
   items.push('separator', {
     label: '退出登录',
     icon: <LogOut />,
-    href: bs.urls.logout,
+    onSelect: () => logoutForm.current!.requestSubmit(),
     danger: true,
   });
 
   return (
-    <Menu
-      label="用户菜单"
-      placement="bottom-end"
-      trigger={({ ref, onClick, 'aria-expanded': expanded }) => (
-        <Button
-          ref={ref}
-          variant="ghost"
-          size="sm"
-          className="max-w-full gap-2 px-2"
-          aria-expanded={expanded}
-          aria-label={bs.user.name}
-          onClick={onClick}
-        >
-          <Avatar className="size-7">
-            {bs.user.avatarUrl ? <AvatarImage src={bs.user.avatarUrl} alt={bs.user.name} /> : null}
-            <AvatarFallback className="text-2xs">{makeInitials(bs.user.name)}</AvatarFallback>
-          </Avatar>
-          <span className="hidden max-w-32 truncate sm:inline">{bs.user.name}</span>
-        </Button>
-      )}
-      items={items}
-    />
+    <>
+      <form ref={logoutForm} method="post" action={bs.urls.logout} hidden />
+      <Menu
+        label="用户菜单"
+        placement="bottom-end"
+        trigger={({ ref, onClick, 'aria-expanded': expanded }) => (
+          <Button
+            ref={ref}
+            variant="ghost"
+            size="sm"
+            className="max-w-full gap-2 px-2"
+            aria-expanded={expanded}
+            aria-label={bs.user.name}
+            onClick={onClick}
+          >
+            <Avatar className="size-7">
+              {bs.user.avatarUrl ? <AvatarImage src={bs.user.avatarUrl} alt={bs.user.name} /> : null}
+              <AvatarFallback className="text-2xs">{makeInitials(bs.user.name)}</AvatarFallback>
+            </Avatar>
+            <span className="hidden max-w-32 truncate sm:inline">{bs.user.name}</span>
+          </Button>
+        )}
+        items={items}
+      />
+    </>
   );
 }
 

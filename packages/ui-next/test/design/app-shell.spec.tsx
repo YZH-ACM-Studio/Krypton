@@ -284,6 +284,64 @@ describe('independent account entry', () => {
   });
 });
 
+describe('logout', () => {
+  const logout = '/d/class/logout';
+
+  async function renderAccountPage(templateName: string, signedIn = true) {
+    installMatchMedia(1366);
+    const bs = shellBootstrap();
+    bs.user.signedIn = signedIn;
+    bs.urls.logout = logout;
+    bs.page = { templateName, data: {} };
+    await renderShell(bs);
+  }
+
+  function expectLogoutPost(control: HTMLElement) {
+    const submissions: string[] = [];
+    const capture = (event: SubmitEvent) => {
+      event.preventDefault();
+      if (event.target instanceof HTMLFormElement) {
+        submissions.push(`${event.target.method} ${event.target.getAttribute('action')}`);
+      }
+    };
+    document.addEventListener('submit', capture);
+    try {
+      fireEvent.click(control);
+    } finally {
+      document.removeEventListener('submit', capture);
+    }
+    expect(submissions).toEqual([`post ${logout}`]);
+  }
+
+  it('posts from the avatar menu without navigating to a confirmation page', async () => {
+    await renderAccountPage('main.html');
+    fireEvent.click(screen.getByRole('button', { name: 'root' }));
+    const action = await screen.findByRole('menuitem', { name: '退出登录' });
+    expect(action.tagName).toBe('BUTTON');
+    expectLogoutPost(action);
+  });
+
+  it('keeps direct visits on a standalone confirmation page', async () => {
+    await renderAccountPage('user_logout.html');
+    await screen.findByRole('heading', { name: '确认退出登录？' });
+    expect(screen.getByRole('link', { name: '取消' }).getAttribute('href')).toBe('/');
+    expect(screen.getByRole('link', { name: 'Krypton 首页' })).toBeTruthy();
+    expect(document.querySelector('aside, footer')).toBeNull();
+    expectLogoutPost(screen.getByRole('button', { name: '退出登录' }));
+  });
+
+  it('posts directly from the client notice when signed in', async () => {
+    await renderAccountPage('client_required_notice.html');
+    expectLogoutPost(await screen.findByRole('button', { name: '退出登录' }));
+  });
+
+  it('hides logout on the client notice when the session is already cleared', async () => {
+    await renderAccountPage('client_required_notice.html', false);
+    await screen.findByText('该时间段禁止普通网页登录');
+    expect(screen.queryByText('退出登录')).toBeNull();
+  });
+});
+
 describe('default app shell', () => {
   it('shows the system theme control and applies dark from the dark control', async () => {
     installMatchMedia(1280);

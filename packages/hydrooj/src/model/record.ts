@@ -521,7 +521,7 @@ export default class RecordModel {
         $push?: PushOperator<RecordDoc>,
         $unset?: OnlyFieldsOfType<RecordDoc, any, true | '' | 1>,
         $inc?: Partial<Record<NumberKeys<RecordDoc>, number>>,
-        options: { judgeRun?: string | null; renewPracticeRun?: boolean } = {},
+        options: { judgeRun?: string | null; renewPracticeRun?: boolean; onlyIfUnjudged?: boolean } = {},
     ): Promise<RecordDoc | null> {
         const $update: UpdateFilter<RecordDoc> = {};
         if ($set && Object.keys($set).length) $update.$set = $set;
@@ -535,6 +535,7 @@ export default class RecordModel {
             return null;
         }
         if (Object.keys($update).length) {
+            const filter = options.onlyIfUnjudged ? { _id, domainId, judgeAt: null } : { _id, domainId };
             const scoringFields = new Set(['score', 'status', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
             const affectsScore = [$set, $push, $unset, $inc].some((update) => Object.keys(update ?? {}).some((field) => scoringFields.has(field)));
             if (options.judgeRun !== undefined || affectsScore) {
@@ -549,11 +550,11 @@ export default class RecordModel {
                 }
                 if (affectsScore && current?.setRoundId) {
                     return RecordModel.withSetScoreMutation(current, () => RecordModel.coll.findOneAndUpdate(
-                        { _id, domainId }, $update, { returnDocument: 'after' },
+                        filter, $update, { returnDocument: 'after' },
                     ));
                 }
             }
-            return await RecordModel.coll.findOneAndUpdate({ _id, domainId }, $update, { returnDocument: 'after' });
+            return await RecordModel.coll.findOneAndUpdate(filter, $update, { returnDocument: 'after' });
         }
         return await RecordModel.coll.findOne({ _id }, { readPreference: 'primary' });
     }

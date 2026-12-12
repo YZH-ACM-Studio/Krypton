@@ -71,9 +71,10 @@ function processPayload(body: Partial<JudgeResultBody>) {
 }
 
 export class JudgeResultCallbackContext {
-    private resolve: (_: any) => void;
-    private finishPromise: Promise<any>;
-    private operationPromise = Promise.resolve(null);
+    private readonly completion = Promise.withResolvers<RecordDoc | null>();
+    private pending = Promise.resolve();
+    private closing = false;
+    private stage: 'next' | 'end' | 'postJudge' | 'reset';
     private relatedId = new ObjectId();
     private meta: { rejudge?: JudgeMeta['rejudge'] };
 
@@ -84,9 +85,21 @@ export class JudgeResultCallbackContext {
         public readonly task: Omit<Task, '_id'> & { type: string },
     ) {
         this.meta = (task.meta as JudgeMeta) || {};
-        this.finishPromise = new Promise((resolve) => {
-            this.resolve = resolve;
+        // Built-in reporters may consume only individual writes. Remote connections await the entire task.
+        this.completion.promise.catch((error) => {
+            logger.error('Judge callback failed domain=%s rid=%s stage=%s error=%o', task.domainId, String(task.rid), this.stage, error);
         });
+    }
+
+    private enqueue(stage: 'next' | 'end' | 'reset', write: () => Promise<void>) {
+        if (this.closing) return this.pending;
+        this.closing = stage !== 'next';
+        this.pending = this.pending.then(() => {
+            this.stage = stage;
+            return write();
+        });
+        this.pending.catch(this.completion.reject);
+        return this.pending;
     }
 
     async _next(body: Partial<JudgeResultBody>) {
@@ -119,8 +132,7 @@ export class JudgeResultCallbackContext {
     }
 
     next(body: Partial<JudgeResultBody>) {
-        this.operationPromise = this.operationPromise.then(() => this._next(body));
-        return this.operationPromise;
+        return this.enqueue('next', () => this._next(body));
     }
 
     static async postJudge(rdoc: RecordDoc, context?: JudgeResultCallbackContext) {
@@ -167,7 +179,17 @@ export class JudgeResultCallbackContext {
         await app.parallel('record/judge', rdoc, updated, pdoc, context);
     }
 
-    async _end(body: Partial<JudgeResultBody>) {
+    get awaitingEnd() {
+        return !this.closing;
+    }
+
+    async markWriteFailed() {
+        if (this.stage !== 'next' && this.stage !== 'end') return;
+        this.closing = true;
+        await this._end({ status: STATUS.STATUS_SYSTEM_ERROR, score: 0, message: 'Failed to persist judge result' }, true);
+    }
+
+    async _end(body: Partial<JudgeResultBody>, onlyIfUnjudged = false) {
         const { $set, $push } = processPayload(body);
         const $unset: any = { progress: '' };
         $set.judgeAt = new Date();
@@ -177,25 +199,29 @@ export class JudgeResultCallbackContext {
             await record.collHistory.updateOne(
                 {
                     _id: this.relatedId,
+                    ...(onlyIfUnjudged ? { judgeAt: null } : {}),
                 },
                 {
                     $set,
                     $push,
                     $unset,
                 },
-                { upsert: true },
+                { upsert: !onlyIfUnjudged },
             );
-            this.resolve(null);
-            return;
+            return null;
         }
 
-        const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, undefined, { judgeRun: this.task.setPractice?.run ?? null });
+        const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, undefined, {
+            judgeRun: this.task.setPractice?.run ?? null,
+            onlyIfUnjudged,
+        });
         if (rdoc) {
+            this.stage = 'postJudge';
             body.key = 'end';
             bus.broadcast('record/change', rdoc, null, null, body); // trigger a full update
             await JudgeResultCallbackContext.postJudge(rdoc, this);
         }
-        this.resolve(rdoc);
+        return rdoc;
     }
 
     static async end(domainId: string, rid: ObjectId, body: Partial<JudgeResultBody>) {
@@ -212,22 +238,24 @@ export class JudgeResultCallbackContext {
     }
 
     end(body?: Partial<JudgeResultBody>) {
-        if (!body) this.resolve(null);
-        else this.operationPromise = this.operationPromise.then(() => this._end(body));
-        return this.operationPromise;
+        return this.enqueue('end', async () => {
+            this.completion.resolve(body ? await this._end(body) : null);
+        });
     }
 
     reset() {
-        return this.operationPromise.then(async () => {
+        return this.enqueue('reset', async () => {
             const rdoc = await record.reset(this.task.domainId, this.task.rid, false, this.task.setPractice ? this.task.setPractice.run ?? null : undefined);
-            if (this.task.setPractice && !rdoc) return null;
-            this.ctx.broadcast('record/change', rdoc);
-            return task.add(this.task);
+            if (!this.task.setPractice || rdoc) {
+                this.ctx.broadcast('record/change', rdoc);
+                await task.add(this.task);
+            }
+            this.completion.resolve(null);
         });
     }
 
     then(onfulfilled?: (value: any) => void, onrejected?: (reason: any) => void) {
-        return this.finishPromise.then(onfulfilled, onrejected);
+        return this.completion.promise.then(onfulfilled, onrejected);
     }
 }
 
@@ -328,6 +356,9 @@ export class JudgeConnectionHandler extends ConnectionHandler {
     concurrency = 1;
     consumer: Consumer = null;
     tasks: Record<string, JudgeResultCallbackContext> = {};
+    private disconnected = false;
+    // The daemon echoes only the record ID. Drain a failed run before reusing it on this socket.
+    private readonly draining = new Set<string>();
 
     async prepare() {
         logger.info('Judge daemon connected from ', this.request.ip);
@@ -342,21 +373,36 @@ export class JudgeConnectionHandler extends ConnectionHandler {
     async newTask(t: Task) {
         const rid = t.rid.toHexString();
         const context = new JudgeResultCallbackContext(this.ctx, t);
-        if (this.tasks[rid]) {
-            for (let i = 1; i <= 300; i++) {
-                if (!this.tasks[rid]) break;
-                if (i === 300) {
-                    context.end({ message: 'Wait for previous judge timeout', status: STATUS.STATUS_SYSTEM_ERROR });
-                    return;
-                }
-                await sleep(1000);
+        for (let i = 0; !this.disconnected && (this.tasks[rid] || this.draining.has(rid)); i++) {
+            if (i === 300) {
+                await context.end({ message: 'Wait for previous judge timeout', status: STATUS.STATUS_SYSTEM_ERROR });
+                return;
             }
+            await sleep(1000);
+        }
+        if (this.disconnected) {
+            await task.add(t);
+            return;
+        }
+        try {
+            this.send({ task: t });
+        } catch (error) {
+            logger.error('Judge dispatch failed domain=%s rid=%s error=%o', t.domainId, rid, error);
+            this.consumer?.destroy();
+            await task.add(t);
+            throw error;
         }
         this.tasks[rid] = context;
-        this.send({ task: t });
-        this.tasks[rid].next({ status: STATUS.STATUS_FETCHED });
-        await this.tasks[rid];
-        delete this.tasks[rid];
+        try {
+            context.next({ status: STATUS.STATUS_FETCHED });
+            await context;
+        } catch (error) {
+            if (context.awaitingEnd && !this.disconnected) this.draining.add(rid);
+            await context.markWriteFailed();
+            throw error;
+        } finally {
+            delete this.tasks[rid];
+        }
     }
 
     async message(msg) {
@@ -366,6 +412,10 @@ export class JudgeConnectionHandler extends ConnectionHandler {
             logger[method]('%o', omit(msg, keys));
         }
         if (['next', 'end'].includes(msg.key)) {
+            if (this.draining.has(msg.rid)) {
+                if (msg.key === 'end') this.draining.delete(msg.rid);
+                return;
+            }
             const t = this.tasks[msg.rid];
             if (!t) {
                 logger.warn('Unknown judge rid reported: %s', msg.rid);
@@ -394,12 +444,13 @@ export class JudgeConnectionHandler extends ConnectionHandler {
             }
         } else if (msg.key === 'start') {
             if (this.consumer) throw new BadRequestError(localizedErrorText`Judge daemon already started`);
-            this.consumer = task.consume(this.query, this.newTask.bind(this), true, this.concurrency);
+            this.consumer = task.consume(this.query, this.newTask.bind(this), false, this.concurrency);
             logger.info('Judge daemon started');
         }
     }
 
     async cleanup() {
+        this.disconnected = true;
         this.consumer?.destroy();
         logger.info('Judge daemon disconnected from ', this.request.ip);
         await Promise.all(Object.values(this.tasks).map((cb) => cb.reset()));

@@ -550,6 +550,13 @@ describe('record judge problem config', () => {
         expect(queuedTasks[0].type).to.equal('generate');
     });
 
+    it('guards a failed judge write against an already committed result', async () => {
+        const rid = new ObjectId();
+        storedRecords.push({ _id: rid, domainId: 'system', judgeAt: new Date() });
+        await recordModel.update('system', rid, { status: 8 }, undefined, undefined, undefined, { onlyIfUnjudged: true });
+        expect(resetUpdates[0].query).to.deep.equal({ domainId: 'system', _id: rid, judgeAt: null });
+    });
+
     it('rejects case-only and final judge updates after a practice record has finished', async () => {
         const rid = new ObjectId();
         storedRecords.push({ _id: rid, domainId: 'system', setPractice: { paperKey: 'fixed' }, judgeAt: new Date() });

@@ -28,7 +28,7 @@ function hasClass(value: string, name: string): boolean {
 }
 
 function expectJoinedClasses(src: string, names: readonly string[]): void {
-  const hit = classStrings(src).some((value) => names.every((name) => hasClass(value, name)));
+  const hit = tagClassValues(src).some((value) => names.every((name) => hasClass(value, name)));
   expect(hit, names.join(' ')).toBe(true);
 }
 

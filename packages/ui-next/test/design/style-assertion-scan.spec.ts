@@ -1,11 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import {
-  DOM_CLASS_WHITELIST,
-  findStyleAssertions,
-  isUtilityToken,
-  parseIntents,
-} from './style-assertion-scan.ts';
+import { DOM_CLASS_WHITELIST, findStyleAssertions, isUtilityToken } from './style-assertion-scan.ts';
 
 function expectOne(source: string, kind: 'source-class' | 'dom-class' | 'class-locator'): void {
   const lineText = source.split('\n')[0]?.trim() ?? '';
@@ -16,16 +11,6 @@ function expectOne(source: string, kind: 'source-class' | 'dom-class' | 'class-l
 
 function expectNone(source: string): void {
   expect(findStyleAssertions(source)).toEqual([]);
-}
-
-function thrownError(run: () => void): Error {
-  try {
-    run();
-  } catch (error) {
-    if (error instanceof Error) return error;
-    throw new TypeError('parseIntents threw a non-Error');
-  }
-  throw new TypeError('parseIntents did not throw');
 }
 
 describe('isUtilityToken', () => {
@@ -324,62 +309,5 @@ describe('findStyleAssertions', () => {
     expect(findStyleAssertions(source)).toEqual([
       { line: 2, kind: 'source-class', text: "expect(src).to.include('flex');" },
     ]);
-  });
-});
-
-describe('parseIntents', () => {
-  it('returns one intent per section, splitting on the first :: and dropping backticks', () => {
-    const markdown = [
-      '## test/collect-pages.spec.ts::keeps left::right together',
-      '- 源文件：`src/pages/collect.tsx`',
-      '- 删除的断言：`expect(page).to.include(\'min-h-0\')`',
-      '- 意图（一句话）：列表区域必须能独立滚动。',
-      '- 后续阶段应如何表达：页面迁移后保留滚动容器。',
-      '',
-      '##  test/admin-pages.spec.tsx :: shows the admin shell',
-      '- 源文件：src/pages/admin.tsx',
-      '- 意图（一句话）：管理壳占满宽度。',
-    ].join('\n');
-    expect(parseIntents(markdown)).toEqual([
-      {
-        testFile: 'test/collect-pages.spec.ts',
-        itName: 'keeps left::right together',
-        sourceFile: 'src/pages/collect.tsx',
-      },
-      {
-        testFile: 'test/admin-pages.spec.tsx',
-        itName: 'shows the admin shell',
-        sourceFile: 'src/pages/admin.tsx',
-      },
-    ]);
-  });
-
-  it('throws an Error whose message contains the heading when :: or the source line is missing', () => {
-    const missingSeparator = [
-      '## collect list has no separator',
-      '- 源文件：src/pages/collect.tsx',
-    ].join('\n');
-    const missingSource = [
-      '## test/home-training-progress.spec.ts::fills the shared width',
-      '- 意图（一句话）：没有源文件行。',
-    ].join('\n');
-    expect(thrownError(() => {
-      parseIntents(missingSeparator);
-    }).message).toContain('collect list has no separator');
-    expect(thrownError(() => {
-      parseIntents(missingSource);
-    }).message).toContain('test/home-training-progress.spec.ts::fills the shared width');
-  });
-
-  it('throws for a later section that does not have its own source file', () => {
-    const markdown = [
-      '## test/a.spec.ts::first section',
-      '- 源文件：src/pages/a.tsx',
-      '## test/b.spec.ts::second section',
-      '- 意图（一句话）：没有源文件。',
-    ].join('\n');
-    expect(thrownError(() => {
-      parseIntents(markdown);
-    }).message).toContain('test/b.spec.ts::second section');
   });
 });

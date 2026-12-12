@@ -6,12 +6,6 @@ export interface StyleHit {
   text: string;
 }
 
-export interface Intent {
-  testFile: string;
-  itName: string;
-  sourceFile: string;
-}
-
 export const DOM_CLASS_WHITELIST: readonly string[] = [
   'min-h-0',
   'min-w-0',
@@ -164,7 +158,6 @@ const VARIANT_PREFIX = /^[^:\s]+:/;
 const LEADING_DELIMITERS = /^["'`*+?(){]+/;
 const TRAILING_DELIMITERS = /["'`}>/;,)*+?]+$/;
 const ATTRIBUTE_NAME = /^[\w-]+=/;
-const SOURCE_MARKER = '- 源文件：';
 const SOURCE_CALLS = [
   'include(',
   'include.members(',
@@ -230,37 +223,6 @@ export function findStyleAssertions(testSource: string): StyleHit[] {
     if (line.includes('])')) inMembers = false;
   }
   return hits;
-}
-
-export function parseIntents(markdown: string): Intent[] {
-  const intents: Intent[] = [];
-  let title: string | null = null;
-  let sourceFile: string | null = null;
-  const finish = (): void => {
-    if (title === null) return;
-    const splitAt = title.indexOf('::');
-    if (splitAt < 0) throw new Error(`意图清单标题缺少 ::：${title}`);
-    if (sourceFile === null) throw new Error(`意图清单标题缺少源文件：${title}`);
-    intents.push({
-      testFile: title.slice(0, splitAt).trim(),
-      itName: title.slice(splitAt + 2).trim(),
-      sourceFile,
-    });
-  };
-  for (const line of markdown.split(/\r?\n/)) {
-    if (line.startsWith('## ')) {
-      finish();
-      title = line.slice(3).trim();
-      sourceFile = null;
-      continue;
-    }
-    if (title === null) continue;
-    const trimmed = line.trim();
-    if (!trimmed.startsWith(SOURCE_MARKER)) continue;
-    sourceFile = trimmed.slice(SOURCE_MARKER.length).replaceAll('`', '').trim();
-  }
-  finish();
-  return intents;
 }
 
 function classifyLine(line: string, literals: readonly Literal[]): StyleHitKind | null {

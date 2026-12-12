@@ -1,11 +1,10 @@
 import { activePaperPids, asExamPaperDate, pointsForIssuedRound, resolveExamPaperPids, type SetPaperPoints } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import type { ObjectId } from 'mongodb';
 import { ContestNotFoundError, ForbiddenError, NotAssignedError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
-import { createParticipantScoreReader, listRounds, participantKey } from '../model/set-round';
+import { createParticipantScoreReader, listRounds, participantKey, type RoundDoc } from '../model/set-round';
 import type { Handler } from '../service/server';
 import { allowsPostContestSubmit, allowsPostContestView } from './contest-correction';
 import { effectiveLockoutWindow } from './contest-lockout';
@@ -19,7 +18,7 @@ const logger = new Logger('set-practice');
 export interface PracticePaper { key: string; pids: number[]; points?: SetPaperPoints }
 type Actor = Pick<Handler, 'domain' | 'user' | 'session'>;
 
-type PracticeRound = { _id: ObjectId; paperPids: number[]; issuedWithPaperPoints?: true };
+type PracticeRound = Pick<RoundDoc, '_id' | 'paperPids' | 'issuedWithPaperPoints'>;
 type PracticeStatus = Awaited<ReturnType<typeof contest.getStatus>>;
 export function practicePaperFromRound(tdoc: Tdoc, status: PracticeStatus, round?: PracticeRound): PracticePaper | null {
     const config = storedSetConfigOrNull(tdoc);
@@ -47,7 +46,10 @@ export async function scoringPracticePaper(tdoc: Tdoc, uid: number, status: Prac
 }
 
 export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Date(), denied?: (reason: string) => void): Promise<PracticePaper | null> {
-    const reject = (reason: string): null => { denied?.(reason); return null; };
+    const reject = (reason: string): null => {
+        denied?.(reason);
+        return null;
+    };
     const purpose = practicePurpose(tdoc);
     if (!purpose || !allowsPostContestView(tdoc) || !allowsPostContestSubmit(tdoc)) return reject('practice_closed');
     if (handler.domain._id !== tdoc.domainId) return reject('wrong_domain');

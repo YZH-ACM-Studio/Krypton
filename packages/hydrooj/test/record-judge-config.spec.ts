@@ -195,9 +195,12 @@ try {
 afterEach(() => { Module._load = originalLoad; });
 beforeEach(() => {
     Module._load = function (request, parent, ...args) {
-        if (parent?.filename === recordPath && request === './set-round') return {
-            participantKey: (uid, team) => team ? 't:' + team : 'u:' + uid, bindCodeSubmitToRound: async () => null,
-        };
+        if (parent?.filename === recordPath && request === './set-round') {
+            return {
+                participantKey: (uid: number, team?: ObjectId) => team ? `t:${team.toHexString()}` : `u:${uid}`,
+                bindCodeSubmitToRound: async () => null,
+            };
+        }
         return originalLoad.call(this, request, parent, ...args);
     };
     problemConfig = undefined;

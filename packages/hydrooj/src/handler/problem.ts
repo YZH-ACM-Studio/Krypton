@@ -4409,7 +4409,6 @@ export class ProblemFileDownloadHandler extends ProblemDetailHandler {
         });
         this.response.redirect = await storage.signDownloadLink(target, noDisposition ? undefined : filename, false, 'user');
     }
-
 }
 
 function requireProblemSolutionView(handler: { user: any; checkPerm(perm: bigint): void }, accepted: boolean) {

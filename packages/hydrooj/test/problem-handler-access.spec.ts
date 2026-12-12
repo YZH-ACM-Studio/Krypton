@@ -5237,7 +5237,7 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         expect(calls.contestUpdates).to.deep.equal([]);
     });
 
-    for (const pretest of [false, true]) it(`stores a post-contest ${pretest ? 'pretest' : 'judged submission'} outside formal contest records`, async () => {
+    async function checkPostContestSubmission(pretest: boolean) {
         const handler = makeHandler(ProblemSubmitHandler, {});
         handler.pdoc = {
             domainId: 'system',
@@ -5266,7 +5266,10 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         if (pretest) expect(options.input).to.deep.equal(['42']);
         expect(calls.contestUpdates).to.deep.equal([]);
         expect(handler.response.body).to.deep.equal({ rid: 'rid' });
-    });
+    }
+
+    it('stores a post-contest judged submission outside formal contest records', () => checkPostContestSubmission(false));
+    it('stores a post-contest pretest outside formal contest records', () => checkPostContestSubmission(true));
 });
 
 describe('P2.11 scoped Mongo search', () => {

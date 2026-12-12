@@ -125,8 +125,10 @@ export class JudgeResultCallbackContext {
 
     static async postJudge(rdoc: RecordDoc, context?: JudgeResultCallbackContext) {
         if (rdoc.contest?.toString().startsWith('0'.repeat(23))) return;
-        if (rdoc.setPractice) logger.info('practice graded domain=%s tid=%s paper=%s uid=%d pid=%d rid=%s status=%d score=%d',
-            rdoc.domainId, rdoc.setPractice.tid, rdoc.setPractice.paperKey, rdoc.uid, rdoc.pid, rdoc._id, rdoc.status, rdoc.score);
+        if (rdoc.setPractice) {
+            logger.info('practice graded domain=%s tid=%s paper=%s uid=%d pid=%d rid=%s status=%d score=%d',
+                rdoc.domainId, rdoc.setPractice.tid, rdoc.setPractice.paperKey, rdoc.uid, rdoc.pid, rdoc._id, rdoc.status, rdoc.score);
+        }
         const accept = rdoc.status === builtin.STATUS.STATUS_ACCEPTED;
         const updated = await problem.updateStatus(rdoc.domainId, rdoc.pid, rdoc.uid, rdoc._id, rdoc.status, rdoc.score);
         if (rdoc.virtualAttemptId) {

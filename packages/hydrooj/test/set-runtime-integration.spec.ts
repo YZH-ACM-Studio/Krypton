@@ -456,7 +456,7 @@ describe('configured sets runtime integrations', () => {
                     { type: 'judge', contest: storedContest.docId, legacyDraftAcceptedAt: savedAt });
                 const row = data.get('record')!.find((item) => item._id.equals(rid));
                 expect(row.setAcceptedAt).to.deep.equal(savedAt);
-                expect(row.setRoundId).to.be.undefined;
+                expect(row.setRoundId).to.equal(undefined);
             }
             await rejects(record.add('test', 1, 7, 'cpp', 'int main() {}', false, { type: 'judge', contest: storedContest.docId }));
         } finally { global.bus = previousBus; }

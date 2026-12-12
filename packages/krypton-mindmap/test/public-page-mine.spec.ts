@@ -569,19 +569,20 @@ async function dispatchMindmapPage(user: FixtureUser = makeStudent(), query: Rec
 }
 
 describe('mindmap public page mine courses', () => {
-    for (const title of ['算法', '算法知识图谱']) {
-        it(`opens the visible ${title} course by default and respects an explicit course and visibility`, async () => {
-            const algorithm = nodes.find((node) => node._id.equals(courseC));
-            if (!algorithm) throw new Error('missing course fixture');
-            algorithm.topic = title;
-            expect((await dispatchMindmapPage(makeGuest())).body.course).to.equal(courseC.toHexString());
-            expect((await dispatchMindmapPage(makeStudent())).body.course).to.equal(courseC.toHexString());
-            expect((await dispatchMindmapPage(makeTeacher(TEACHER_B))).body.course).to.equal(courseC.toHexString());
-            expect((await dispatchMindmapPage(makeStudent(), { course: courseA.toHexString() })).body.course).to.equal(courseA.toHexString());
-            algorithm.courseVisibility = 'hidden';
-            expect((await dispatchMindmapPage(makeStudent())).body.course).to.equal(courseA.toHexString());
-        });
+    async function checkDefaultCourse(title: string) {
+        const algorithm = nodes.find((node) => node._id.equals(courseC));
+        if (!algorithm) throw new Error('missing course fixture');
+        algorithm.topic = title;
+        expect((await dispatchMindmapPage(makeGuest())).body.course).to.equal(courseC.toHexString());
+        expect((await dispatchMindmapPage(makeStudent())).body.course).to.equal(courseC.toHexString());
+        expect((await dispatchMindmapPage(makeTeacher(TEACHER_B))).body.course).to.equal(courseC.toHexString());
+        expect((await dispatchMindmapPage(makeStudent(), { course: courseA.toHexString() })).body.course).to.equal(courseA.toHexString());
+        algorithm.courseVisibility = 'hidden';
+        expect((await dispatchMindmapPage(makeStudent())).body.course).to.equal(courseA.toHexString());
     }
+
+    it('defaults to visible 算法 and respects an explicit course', () => checkDefaultCourse('算法'));
+    it('recognizes the legacy 算法知识图谱 title under the same visibility rules', () => checkDefaultCourse('算法知识图谱'));
 
     it('marks the responsible teacher and selects that course ahead of an earlier public course', async () => {
         const response = await dispatchMindmapPage(makeTeacher(TEACHER_B));

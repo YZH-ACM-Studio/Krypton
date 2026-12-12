@@ -246,7 +246,7 @@ export function configuredFlavor(config: SetConfig): ContestFlavor {
     return 'oi';
 }
 
-export function serializeContestRow(input: SerializeContestRowInput): ContestRow {
+export function serializeContestRow(input: SerializeContestRowInput, config = storedSetConfigOrNull(input.tdoc)): ContestRow {
     const { tdoc, tsdoc, currentRound, draftCount, problemAccess } = input;
     const href = requireText(input.href, 'href');
     const now = requireDate(input.now, 'now');
@@ -254,7 +254,6 @@ export function serializeContestRow(input: SerializeContestRowInput): ContestRow
     const beginAt = requireDate(tdoc.beginAt, 'beginAt');
     const endAt = requireDate(tdoc.endAt, 'endAt');
     const title = requireText(tdoc.title, 'title');
-    const config = storedSetConfigOrNull(tdoc);
     const flavor = config ? configuredFlavor(config) : flavorOf(tdoc.rule);
     const pids = contestPids(tdoc);
     const duration = readDuration(config ? config.settings.personalLimit.hours : tdoc.duration);

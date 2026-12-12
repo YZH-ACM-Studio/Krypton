@@ -732,6 +732,7 @@ const studentRecord: StudentDirectoryStudent = {
     boundAt: new Date('2026-01-01T00:00:00Z'),
 };
 
+let studentLookups = 0;
 const directory: StudentDirectory = {
     async listSchools() {
         return [];
@@ -743,6 +744,7 @@ const directory: StudentDirectory = {
         return [];
     },
     async findStudentByUserId(_domainId: string, userId: number) {
+        studentLookups++;
         return userId === STUDENT_UID ? studentRecord : null;
     },
     async findStudentsByUserIds() {
@@ -969,6 +971,37 @@ function seedOpenBatch(batchId: ObjectId, title: string): void {
 describe('student sets loader and route', { concurrency: false }, () => {
     beforeEach(() => {
         resetStores();
+        studentLookups = 0;
+    });
+
+    it('shares membership across list rows, applies each policy and refreshes after a group change', async () => {
+        const now = new Date();
+        const first = baseContest(oid(630), 'contest', '第一场', OTHER_UID, hoursFrom(now, -1), hoursFrom(now, 1));
+        const second = baseContest(oid(631), 'contest', '第二场', OTHER_UID, first.beginAt, first.endAt);
+        contests.push(first, second);
+        const access = async () => {
+            studentLookups = 0;
+            const response = await callGet(student(), { tab: 'running' });
+            const rows = readRows(asRecord(response.body, 'body'));
+            return Object.fromEntries(rows.map((row) => [row.id, row.problemAccess]));
+        };
+        await access();
+        const listLookups = studentLookups;
+        first.setConfig.settings.authorization = {
+            defaults: { ...SET_DEFAULT_PERMISSIONS }, groups: [{ ...SET_DEFAULT_PERMISSIONS, groupId: GROUP_A.toHexString(), problems: 'hidden' }],
+        };
+        second.setConfig.settings.authorization = {
+            defaults: { ...SET_DEFAULT_PERMISSIONS }, groups: [{ ...SET_DEFAULT_PERMISSIONS, groupId: GROUP_A.toHexString(), problems: 'view' }],
+        };
+        expect(await access()).to.deep.equal({ [first.docId.toHexString()]: 'hidden', [second.docId.toHexString()]: 'view' });
+        expect(studentLookups).to.equal(listLookups + 1);
+        const originalGroups = studentRecord.groupIds;
+        try {
+            studentRecord.groupIds = [GROUP_B];
+            expect(await access()).to.deep.equal({ [first.docId.toHexString()]: 'answer', [second.docId.toHexString()]: 'answer' });
+        } finally {
+            studentRecord.groupIds = originalGroups;
+        }
     });
 
     it('shows a student the running contests and homework in their groups', async () => {

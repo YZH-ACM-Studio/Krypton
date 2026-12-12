@@ -8,6 +8,7 @@ import type { TeachActor } from '../src/lib/teach-permissions';
 global.Hydro ||= { model: {} } as typeof global.Hydro;
 const groupId = new ObjectId('64b000000000000000000001');
 let groupIds: ObjectId[] = [];
+let lookups = 0;
 const Module = require('node:module');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, main: boolean) {
@@ -15,6 +16,7 @@ Module._load = function load(request: string, parent: NodeModule, main: boolean)
         return {
             studentDirectory: () => ({
                 findStudentByUserId: async (domainId: string, uid: number) => {
+                    lookups++;
                     assert.equal(domainId, 'system');
                     assert.equal(uid, 7);
                     return { groupIds };
@@ -57,9 +59,30 @@ beforeEach(() => {
         setConfig,
     };
     groupIds = [groupId];
+    lookups = 0;
 });
 
 describe('canonical set group authorization', () => {
+    it('parses once per decision, skips unneeded lookups and enforces discussion visibility', async () => {
+        const config = doc.setConfig;
+        const authorization = config.settings.authorization!;
+        let parses = 0;
+        Object.defineProperty(config.settings, 'authorization', { enumerable: true, get: () => {
+            parses++;
+            return authorization;
+        } });
+        authorization.groups[0].problems = 'hidden';
+        await assert.rejects(policy.assertSetDiscussion(doc, student), (error: Error & { params: unknown[] }) =>
+            error.name === 'ValidationError' && error.params[0] === 'authorization');
+        assert.equal(parses, 1);
+        assert.equal(lookups, 1);
+        assert.equal(await policy.canUseSetCapability(doc, { ...student, hasPriv: () => true }, 'answer'), true);
+        assert.equal(lookups, 1);
+        authorization.groups = [];
+        assert.equal(await policy.canUseSetCapability(doc, student, 'answer'), true);
+        assert.equal(lookups, 1);
+        assert.equal(parses, 3);
+    });
     it('distinguishes viewing, answering, listing others and reading their code', async () => {
         assert.equal(await policy.canUseSetCapability(doc, student, 'view'), true);
         assert.equal(await policy.canUseSetCapability(doc, student, 'answer'), false);

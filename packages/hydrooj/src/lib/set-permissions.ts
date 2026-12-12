@@ -1,28 +1,45 @@
-import { readStoredSetConfig, resolveSetPermissions, type SetPermissions } from '@hydrooj/common';
+import { readStoredSetConfig, resolveSetPermissions, type SetConfig, type SetPermissions } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import { localizedErrorText, ValidationError } from '../error';
 import { studentDirectory } from '../service/student-directory';
 import type { TeachActor } from './teach-permissions';
 
 export function isSetManager(tdoc: Tdoc, actor: TeachActor): boolean {
+    return managesSet(tdoc, actor, readStoredSetConfig(tdoc));
+}
+
+function managesSet(tdoc: Tdoc, actor: TeachActor, config: SetConfig): boolean {
     const { canManageTeachContainer } = require('./teach-permissions') as typeof import('./teach-permissions');
-    const config = readStoredSetConfig(tdoc);
     return canManageTeachContainer(actor, config.purpose === 'homework' ? 'homework' : 'exam', tdoc);
 }
 
-export async function setPermissionsFor(tdoc: Tdoc, uid: number): Promise<SetPermissions | null> {
-    if (!tdoc.setConfig) return null;
-    const policy = readStoredSetConfig(tdoc).settings.authorization;
-    if (!policy) return null;
-    const student = policy.groups.length ? await studentDirectory().findStudentByUserId(tdoc.domainId, uid) : null;
-    return resolveSetPermissions(policy, student?.groupIds.map((id) => id.toHexString()) ?? []);
+export type SetPermissionReader = (config: SetConfig) => Promise<SetPermissions | null>;
+
+/** Share membership within one request. Each set still applies its own policy. */
+export function createSetPermissionReader(domainId: string, uid: number): SetPermissionReader {
+    let groupIds: Promise<string[]> | undefined;
+    return async ({ settings }) => {
+        const policy = settings.authorization;
+        if (!policy) return null;
+        if (!policy.groups.length) return { ...policy.defaults };
+        groupIds ??= studentDirectory().findStudentByUserId(domainId, uid)
+            .then((student) => student?.groupIds.map((id) => id.toHexString()) ?? []);
+        return resolveSetPermissions(policy, await groupIds);
+    };
 }
 
 export type SetCapability = 'view' | 'answer' | 'selfRecords' | 'recordsList' | 'recordDetails' | 'scoreboard';
 
 export async function canUseSetCapability(tdoc: Tdoc, actor: TeachActor, capability: SetCapability, now = new Date()): Promise<boolean> {
-    if (!tdoc.setConfig || !readStoredSetConfig(tdoc).settings.authorization || isSetManager(tdoc, actor)) return true;
-    const permissions = await setPermissionsFor(tdoc, actor._id);
+    if (!tdoc.setConfig) return true;
+    const config = readStoredSetConfig(tdoc);
+    if (!config.settings.authorization || managesSet(tdoc, actor, config)) return true;
+    return studentCanUse(tdoc, actor._id, config, capability, now);
+}
+
+async function studentCanUse(tdoc: Tdoc, uid: number, config: SetConfig, capability: SetCapability, now: Date) {
+    const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
+    const permissions = await permissionsFor(config);
     if (!permissions) return true;
     if (tdoc.endAt && now >= tdoc.endAt && !permissions.afterEnd) return false;
     if (capability === 'view') return permissions.problems !== 'hidden';
@@ -34,12 +51,17 @@ export async function canUseSetCapability(tdoc: Tdoc, actor: TeachActor, capabil
 }
 
 export async function assertSetCapability(tdoc: Tdoc, actor: TeachActor, capability: SetCapability) {
-    if (await canUseSetCapability(tdoc, actor, capability)) return;
-    throw new ValidationError('authorization', null, localizedErrorText`当前用户组没有这项题目集权限。`);
+    requireCapability(await canUseSetCapability(tdoc, actor, capability));
+}
+
+function requireCapability(allowed: boolean) {
+    if (!allowed) throw new ValidationError('authorization', null, localizedErrorText`当前用户组没有这项题目集权限。`);
 }
 
 export async function assertSetDiscussion(tdoc: Tdoc, actor: TeachActor) {
-    if (!tdoc.setConfig || isSetManager(tdoc, actor)) return;
-    if (readStoredSetConfig(tdoc).settings.experience?.discussion === false) { throw new ValidationError('discussion', null, localizedErrorText`本题目集未开放讨论区。`); }
-    await assertSetCapability(tdoc, actor, 'view');
+    if (!tdoc.setConfig) return;
+    const config = readStoredSetConfig(tdoc);
+    if (managesSet(tdoc, actor, config)) return;
+    if (config.settings.experience?.discussion === false) throw new ValidationError('discussion', null, localizedErrorText`本题目集未开放讨论区。`);
+    requireCapability(await studentCanUse(tdoc, actor._id, config, 'view', new Date()));
 }

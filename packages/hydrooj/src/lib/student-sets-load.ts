@@ -44,7 +44,7 @@ import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/c
 import { getTeamByMember as getContestTeamByMember } from '../model/contest-team';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { listRounds, listSubmittedPids, participantKey, type RoundDoc } from '../model/set-round';
-import { setPermissionsFor } from './set-permissions';
+import { createSetPermissionReader, type SetPermissionReader } from './set-permissions';
 import { canShowFormalSetScore } from './set-round-score-visible';
 import user from '../model/user';
 
@@ -148,14 +148,14 @@ function publishedSetClause(): Filter<Tdoc> {
     return { 'setConfig.publication': 'published' };
 }
 
-async function endedResult(tdoc: Tdoc, config: SetConfig, rounds: RoundDoc[], uid: number, now: Date): Promise<EndedRow['result']> {
+async function endedResult(tdoc: Tdoc, config: SetConfig, rounds: RoundDoc[], permissionsFor: SetPermissionReader, now: Date): Promise<EndedRow['result']> {
     // The deadline closes an attempt even if the student has not revisited the workspace.
     const closed = rounds.map((round) => round.state === 'closed' ? round : {
         ...round, state: 'closed' as const, closedAt: roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt),
     });
     const chosen = selectRound(config.settings, closed);
     if (!chosen) return { kind: 'absent' };
-    if (!await canShowFormalSetScore(tdoc, config, chosen, uid, now)) return { kind: 'hidden' };
+    if (!await canShowFormalSetScore(tdoc, config, chosen, permissionsFor, now)) return { kind: 'hidden' };
     const candidates = config.settings.retake.pick === 'last_round' ? [chosen] : closed;
     if (candidates.some((round) => !round.legacy?.scoreLocked && (round.scoreDirty || tdoc.statusRecalcToken))) return { kind: 'pending' };
     if (config.settings.codePolicy === 'acm') {
@@ -236,7 +236,7 @@ function studentSetVisibility(domainId: string, actor: StudentSetsActor) {
         })();
         return contestStudentFilter;
     };
-    return { contestClass, filterFor };
+    return { contestClass, filterFor, permissionsFor: createSetPermissionReader(domainId, actor._id) };
 }
 
 async function participantRounds(domainId: string, uid: number, docs: readonly Tdoc[]): Promise<Map<string, RoundDoc[]>> {
@@ -264,6 +264,7 @@ async function serializeVisibleContests(
     docs: readonly Tdoc[],
     hrefs: StudentSetHrefs,
     now: Date,
+    permissionsFor: SetPermissionReader,
 ): Promise<ContestRow[]> {
     if (!docs.length) return [];
     const [registrations, rounds] = await Promise.all([
@@ -278,14 +279,15 @@ async function serializeVisibleContests(
         const id = tdoc.docId.toHexString();
         const round = current.get(id);
         const attended = getParticipationMode(tdoc) === 'team' ? rounds.has(id) : registered.has(id);
-        const permissions = await setPermissionsFor(tdoc, uid);
+        const config = readStoredSetConfig(tdoc);
+        const permissions = await permissionsFor(config);
         return serializeContestRow({
             tdoc, tsdoc: attended ? { attend: 1 } : null, currentRound: round,
             submittedPids: round && submitted.get(round._id.toHexString()),
             problemAccess: permissions?.afterEnd === false && now >= tdoc.endAt ? 'hidden' : permissions?.problems,
             href: tdoc.rule === 'homework' ? hrefs.homework(id) : hrefs.contest(id),
             draftCount: null, now,
-        });
+        }, config);
     }));
 }
 
@@ -331,7 +333,7 @@ export async function loadStudentCalendar(
         view: 'calendar',
         from: from.toISOString(),
         to: to.toISOString(),
-        rows: await serializeVisibleContests(domainId, actor._id, docs, hrefs, now),
+        rows: await serializeVisibleContests(domainId, actor._id, docs, hrefs, now, visibility.permissionsFor),
     };
 }
 
@@ -366,7 +368,7 @@ export async function loadStudentSets(
         ...(await loadDocs('contest', 'open', 'all')),
         ...(await loadDocs('homework', 'open', 'all')),
     ];
-    const openRows = await serializeVisibleContests(domainId, actor._id, openDocs, hrefs, now);
+    const openRows = await serializeVisibleContests(domainId, actor._id, openDocs, hrefs, now, visibility.permissionsFor);
     const contestRunning = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'running');
     const contestUpcoming = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'upcoming');
     const teams = visibility.contestClass === 'teacher' ? [] : await loadTeamRows(domainId, actor._id, hrefs);
@@ -420,7 +422,7 @@ export async function loadStudentSets(
                         title: tdoc.title,
                         href: tdoc.rule === 'homework' ? hrefs.homework(id) : hrefs.contest(id),
                         endAt: tdoc.endAt.toISOString(),
-                        result: await endedResult(tdoc, config, rounds.get(id) ?? [], actor._id, now),
+                        result: await endedResult(tdoc, config, rounds.get(id) ?? [], visibility.permissionsFor, now),
                     };
                 })),
                 page,

@@ -10,7 +10,7 @@ import { withSetParticipantBoundary } from './set-participant-boundary';
 import { loadPaperProblemFacts } from './set-paper-facts';
 import { getSetResultVisibility } from './set-result-visibility';
 import type { DraftFacts, JournalFacts, SetWorkspaceInput } from './set-workspace';
-import { setPermissionsFor } from './set-permissions';
+import { createSetPermissionReader } from './set-permissions';
 
 export interface SavedAnswerView {
     pid: number;
@@ -36,7 +36,8 @@ function answerBody(value: unknown): Record<string, string | string[]> {
 export async function loadSetStudentState(tdoc: Tdoc, uid: number, teamId?: ObjectId | null, now = new Date()) {
     return withSetParticipantBoundary(tdoc.domainId, tdoc.docId, participantKey(uid, teamId), async () => {
         const config = readStoredSetConfig(tdoc);
-        const permissions = await setPermissionsFor(tdoc, uid);
+        const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
+        const permissions = await permissionsFor(config);
         const rounds = await settleParticipantRounds(tdoc.domainId, tdoc.docId, uid, teamId, now);
         const round = rounds.find((entry) => entry.state === 'open') ?? rounds[rounds.length - 1] ?? null;
         const selected = selectRound(config.settings, rounds) as RoundDoc | null;

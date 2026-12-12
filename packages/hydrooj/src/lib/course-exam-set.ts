@@ -1,18 +1,23 @@
-import { planRoundEntry, readStoredSetConfig, roundPassed, roundPersonalEnd, selectRound } from '@hydrooj/common';
+import { planRoundEntry, readStoredSetConfig, roundPassed, roundPersonalEnd, selectRound, type SetConfig } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
 import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { getTeamByMember } from '../model/contest-team';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
-import { acknowledgeParticipantStatus, handInRound, participantKey, projectParticipantStatus, readSettledParticipantStatus, settleParticipantRounds } from '../model/set-round';
+import { acknowledgeParticipantStatus, handInRound, participantKey, projectParticipantStatus, readSettledParticipantStatus, settleParticipantRounds, type RoundDoc } from '../model/set-round';
 import { courseCompleteFromSet } from './set-public-score';
 import { withSetParticipantBoundary } from './set-participant-boundary';
-
-export { canShowFormalSetScore as canShowFormalCourseScore } from './set-round-score-visible';
+import { createSetPermissionReader } from './set-permissions';
+import { canShowFormalSetScore } from './set-round-score-visible';
 
 const logger = new Logger('course-set-round');
+
+export function canShowFormalCourseScore(tdoc: Tdoc, config: SetConfig, round: RoundDoc | null, uid: number, now = new Date()) {
+    return canShowFormalSetScore(tdoc, config, round, createSetPermissionReader(tdoc.domainId, uid), now);
+}
 
 /** Course gates and cards read the same whole-round result as the grade book. */
 export async function loadFormalCourseExamState(domainId: string, tid: ObjectId, uid: number, now = new Date()) {

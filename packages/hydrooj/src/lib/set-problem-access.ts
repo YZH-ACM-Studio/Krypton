@@ -4,7 +4,7 @@ import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/c
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { storedSetConfigOrNull } from './set-publication';
 import { projectStudentContestTdoc } from './exam-paper';
-import { setPermissionsFor } from './set-permissions';
+import { createSetPermissionReader } from './set-permissions';
 
 /** The active/latest formal round owns its paper, including after hand-in and retries. */
 export async function currentSetProblemPids(tdoc: Tdoc, uid: number, manager: boolean): Promise<number[] | null> {
@@ -12,7 +12,8 @@ export async function currentSetProblemPids(tdoc: Tdoc, uid: number, manager: bo
     if (!config) return null;
     if (manager) return [...tdoc.pids];
     if (config.publication !== 'published') return [];
-    const permissions = await setPermissionsFor(tdoc, uid);
+    const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
+    const permissions = await permissionsFor(config);
     if (permissions && (permissions.problems === 'hidden' || (Date.now() >= tdoc.endAt.getTime() && !permissions.afterEnd))) return [];
     return withContestTeamBoundary(tdoc.domainId, tdoc.docId, async () => {
         let teamId;

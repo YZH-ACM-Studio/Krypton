@@ -1252,34 +1252,18 @@ class AdminTasksCandidatesHandler extends Handler {
         };
     }
 
-    /**
-     * Parse a comma/space-separated string of ObjectId hex strings.
-     * Silently drops malformed entries.
-     */
-    private parseAids(raw: string): ObjectId[] {
-        if (!raw) return [];
-        const out: ObjectId[] = [];
-        for (const s of raw
-            .split(/[\s,]+/)
-            .map((x) => x.trim())
-            .filter(Boolean)) {
-            try {
-                out.push(new ObjectId(s));
-            } catch {
-                /* skip */
-            }
-        }
-        return out;
-    }
-
     private async applyOperation(domainId: string, tid: ObjectId, operation: 'admit' | 'unadmit' | 'confirm', aidsCsv: string, note: string) {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        const aids = this.parseAids(aidsCsv);
-        if (!aids.length) throw new ValidationError('aids', null, localizedErrorText`未选中任何分配`);
+        const ids = new Set(aidsCsv.toLowerCase().split(/[\s,]+/).filter(Boolean));
+        if (!ids.size) throw new ValidationError('aids', null, localizedErrorText`未选中任何分配`);
+        const aids = Array.from(ids, (id) => {
+            if (!ObjectId.isValid(id)) throw new ValidationError('aids', null, localizedErrorText`分配记录 ID 无效`);
+            return new ObjectId(id);
+        });
 
         let ok = 0;
         const errors: Array<{ aid: string; code: string; reason: string }> = [];

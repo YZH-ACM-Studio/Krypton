@@ -262,6 +262,29 @@ beforeEach(() => {
 });
 
 describe('task candidate admission HTTP route', () => {
+    it('rejects a malformed selection before writing any candidate', async () => {
+        const aids = `${new ObjectId()},invalid ${new ObjectId()}`;
+        for (const operation of ['admit', 'unadmit', 'confirm']) {
+            const response = await dispatchCandidates({ operation, aids, note: '' }, true);
+            expect(response.status).to.equal(403);
+            expect(response.body.error.params).to.deep.equal(['aids', null, '分配记录 ID 无效']);
+        }
+        expect(calls.admitArgs).to.equal(null);
+        expect(calls.unadmitArgs).to.equal(null);
+        expect(calls.confirmArgs).to.equal(null);
+        expect(calls.oplog).to.have.lengthOf(0);
+    });
+
+    it('counts each selected assignment once across separators and letter case', async () => {
+        const id = 'abcdef0123456789abcdef01';
+        const other = new ObjectId();
+        const aids = ` ${id}, ${id.toUpperCase()}\n${other}, `;
+        const response = await dispatchCandidates({ operation: 'confirm', aids, note: '' }, true);
+        expect(response.body).to.deep.equal({ success: true, ok: 2, errors: [] });
+        expect(calls.confirmArgs[2].equals(other)).to.equal(true);
+        expect(calls.oplog[0].payload).to.deep.include({ count: 2, errors: 0 });
+    });
+
     it('dispatches operation=confirm to the confirmation write exactly once', async () => {
         const aid = new ObjectId();
         const response = await dispatchCandidates({ operation: 'confirm', aids: aid.toHexString(), note: '现场确认' });

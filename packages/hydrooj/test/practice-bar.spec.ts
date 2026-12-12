@@ -597,6 +597,7 @@ function handlerStub(request: string): unknown {
     if (request === '../model/record') return recordStub;
     if (request === '../model/builtin') return null;
     if (request === './problem-reference') return problemReferenceStub;
+    if (request === '../lib/problem-attachment') return throwingModule(request);
     if (request === '../lib/practice-roster-load') return rosterLoadStub;
     if (request === '../lib/container-problem-kinds') return containerKindsStub;
     if (request === '../service/student-directory') return studentDirectoryStub;

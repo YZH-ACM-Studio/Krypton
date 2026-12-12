@@ -2,7 +2,7 @@ import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } fr
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, PencilLine, Plus, Save, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { problemSaveError, useProblemDataWriteGuard, type ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
+import { problemSaveError, useProblemStatementGuard, type ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
 import { StructuredRegionAuthorEditor, type AuthorLineRange, type AuthorLineSelection } from '@/components/structured-region-author-editor';
 import { StructuredRegionInputs } from '@/components/structured-region-inputs';
 import {
@@ -399,7 +399,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   }, [publicRanges, regions, source, structureBlocked]);
   const dirtyState = useFormDirtyState(formRef, JSON.stringify({ structuredConfig, antiAiMarkers }));
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || uploading || saving || cloning || deleting);
-  const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
+  const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
   const localRegionCounter = useRef(0);
   const nextLocalKey = (prefix: string) => {
     localRegionCounter.current += 1;
@@ -552,14 +552,11 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       }
       if (completing) formData.set('completeCodeEvaluationDraft', 'true');
       const statementChanged = !isCreate && (markerChanged || contentChanged);
-      const confirmation = statementChanged ? await statementGuard.confirm('保存题面勘误', 'statement-edit') : true;
-      if (!confirmation) {
-        setError('此题正在比赛或考试中使用，当前角色不能修改题面。');
+      if (statementChanged && !(await statementGuard.confirm(formData))) {
         setSaving(false);
         setSaveAction('save');
         return;
       }
-      if (typeof confirmation === 'string') formData.set('activeContainerConfirmation', confirmation);
       const { destination } = await saveProblemForm(form, formData, kind);
       if (dirtyState.snapshot() !== submittedSnapshot) {
         console.warn('Structured code problem saved, but local form changed during request; navigation withheld', { destination });

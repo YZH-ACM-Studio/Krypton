@@ -4590,6 +4590,18 @@ export class ProblemModel {
             });
         }
         if ($set.content === current.content) delete $set.content;
+        // The editor submits the canonical statement even for a title change.
+        // Exclude it only after validating the projection and the write hooks.
+        if (
+            confirmedProgrammingStatement &&
+            !finalStatementTouched &&
+            $set.statementFormat === current.statementFormat &&
+            $set.html === (current.html ?? false)
+        ) {
+            delete $set.statementFormat;
+            delete $set.programmingStatement;
+            delete $set.html;
+        }
         const structuralPatch = isStructuralPatch($set as any, $unset);
         const submissionLockedPatch = isSubmissionLockedPatch($set as any, $unset);
         const editorialPatch = isEditorialPatch($set as any, $unset);

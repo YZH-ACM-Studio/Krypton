@@ -2,7 +2,7 @@ import { Archive, ArrowLeft, Save } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
 import { PROBLEM_KIND_TO_SLUG } from '@hydrooj/common';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { type ProblemDataWriteGuardState, problemSaveError, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
+import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
   type KnowledgeMapOption,
@@ -54,7 +54,7 @@ export function SubjectiveProblemEditorPage() {
   const formRef = useRef<HTMLFormElement>(null);
   const dirtyState = useFormDirtyState(formRef, JSON.stringify({ instructions, antiAiMarkers }));
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || saving);
-  const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
+  const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -76,14 +76,12 @@ export function SubjectiveProblemEditorPage() {
       }
     }
     const statementChanged = !isCreate && (markerChanged || contentChanged);
-    const confirmation = statementChanged ? await statementGuard.confirm('保存题面勘误', 'statement-edit') : true;
-    if (!confirmation) {
-      setError('此题正在比赛或考试中使用，当前角色不能修改题面。');
-      return;
-    }
-    if (typeof confirmation === 'string') formData.set('activeContainerConfirmation', confirmation);
     setSaving(true);
     setError('');
+    if (statementChanged && !(await statementGuard.confirm(formData))) {
+      setSaving(false);
+      return;
+    }
     try {
       const { destination } = await saveProblemForm(form, formData, PROBLEM_KIND_TO_SLUG.subjective);
       if (dirtyState.snapshot() !== submittedSnapshot) {

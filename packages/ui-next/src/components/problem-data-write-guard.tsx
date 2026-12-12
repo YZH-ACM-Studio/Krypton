@@ -24,13 +24,12 @@ export type PrepareProblemDataWrite = (operation: ProblemDataWriteOperation) => 
 export interface ProblemDataWriteGuardState {
   active?: ActiveContainer[];
   canOverride?: boolean;
-  confirmationRequestIds?: Partial<Record<ProblemDataWriteOperation, string>>;
 }
 
 function parseActiveContainers(value: unknown): ActiveContainer[] {
-  if (!Array.isArray(value)) throw new Error('赛中数据确认响应缺少容器列表');
+  if (!Array.isArray(value)) throw new Error('赛中修改确认响应缺少比赛列表');
   return value.map((entry) => {
-    if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) throw new Error('赛中数据确认响应包含无效容器');
+    if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) throw new Error('赛中修改确认响应包含无效比赛');
     return {
       id: entry.id,
       ...(typeof entry.title === 'string' ? { title: entry.title } : {}),
@@ -50,39 +49,37 @@ export async function prepareProblemDataWrite(endpoint: string, operation: Probl
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
   });
-  if (!response.ok) throw new Error(await readHydroResponseError(response, '获取赛中数据修改确认失败'));
-  if (response.redirected) throw new Error('赛中数据确认请求发生了非预期重定向');
+  if (!response.ok) throw new Error(await readHydroResponseError(response, '获取赛中修改确认失败'));
+  if (response.redirected) throw new Error('赛中修改确认请求发生了非预期重定向');
   let payload: unknown;
   try {
     payload = await response.json();
   } catch (error) {
     console.error('Problem data write preparation returned invalid JSON', { endpoint, operation, error });
-    throw new Error('赛中数据确认响应不是有效 JSON');
+    throw new Error('赛中修改确认响应不是有效 JSON');
   }
   if (!isRecord(payload) || payload.ok !== true || typeof payload.canOverride !== 'boolean') {
-    throw new Error('服务器未明确确认赛中数据修改状态');
+    throw new Error('服务器未明确确认赛中修改状态');
   }
   const active = parseActiveContainers(payload.active);
   const confirmationRequestId = typeof payload.confirmationRequestId === 'string' ? payload.confirmationRequestId : undefined;
   if (active.length && payload.canOverride && !confirmationRequestId) {
-    throw new Error('服务器未签发赛中数据修改确认凭据');
+    throw new Error('服务器未签发赛中修改确认凭据');
   }
   return { active, canOverride: payload.canOverride, confirmationRequestId };
 }
 
 export function useProblemDataWriteGuard(
   state: ProblemDataWriteGuardState | undefined,
-  scope: 'data' | 'statement' | 'attachment' = 'data',
-  prepare?: PrepareProblemDataWrite,
+  scope: 'data' | 'statement' | 'attachment',
+  prepare: PrepareProblemDataWrite,
 ) {
-  const active = Array.isArray(state?.active) ? state.active : [];
-  const canOverride = state?.canOverride === true;
-  const confirmationRequestIds = state?.confirmationRequestIds;
-  const blocked = !prepare && active.length > 0 && (!canOverride || !confirmationRequestIds);
+  const [current, setCurrent] = useState(state);
+  const active = current?.active ?? [];
+  const canOverride = current?.canOverride === true;
   const [preparationError, setPreparationError] = useState('');
   const [action, setAction] = useState<{
     label: string;
-    operation: ProblemDataWriteOperation;
     active: ActiveContainer[];
     confirmationRequestId: string;
   } | null>(null);
@@ -116,19 +113,15 @@ export function useProblemDataWriteGuard(
       setPreparationError('');
       let prepared: ProblemDataWritePreparation;
       try {
-        prepared = prepare
-          ? await prepare(operation)
-          : {
-              active,
-              canOverride,
-              confirmationRequestId: confirmationRequestIds?.[operation],
-            };
+        prepared = await prepare(operation);
       } catch (error) {
         console.error('Problem data write preparation failed', { operation, error });
-        setPreparationError(error instanceof Error ? error.message : '获取赛中数据修改确认失败');
+        setPreparationError(error instanceof Error ? error.message : '获取赛中修改确认失败');
         preparing.current = false;
         return false;
       }
+      if (!preparing.current) return false;
+      if (scope !== 'attachment') setCurrent({ active: prepared.active, canOverride: prepared.canOverride });
       if (!prepared.active.length) {
         preparing.current = false;
         return true;
@@ -139,13 +132,12 @@ export function useProblemDataWriteGuard(
         return false;
       }
       if (!prepared.confirmationRequestId) {
-        setPreparationError('服务器未签发赛中数据修改确认凭据，请重试。');
+        setPreparationError('服务器未签发赛中修改确认凭据，请重试。');
         preparing.current = false;
         return false;
       }
       setAction({
         label: nextAction,
-        operation,
         active: prepared.active,
         confirmationRequestId: prepared.confirmationRequestId,
       });
@@ -153,21 +145,19 @@ export function useProblemDataWriteGuard(
         resolver.current = resolve;
       });
     },
-    [active, canOverride, confirmationRequestIds, prepare, scopeLabel],
+    [prepare, scope, scopeLabel],
   );
 
   const notice =
     active.length || preparationError ? (
       <div className="space-y-2">
-        {active.length ? (
+        {active.length && !action ? (
           <Alert tone="warning">
             <p className="font-medium text-fg">此题正在比赛或考试中使用</p>
             <p className="mt-1 text-xs text-fg-subtle">
               {!canOverride
-                ? `当前角色不能在比赛或考试进行中修改${scopeLabel}；操作时会重新检查当前状态。`
-                : blocked
-                  ? `赛中${scopeLabel}修改确认已失效，请重试。`
-                  : `系统管理员每次修改${scopeLabel}前都必须在自定义确认框中明确确认，操作会写入审计日志。`}
+                ? `当前角色不能在比赛或考试进行中修改${scopeLabel}。操作时会重新检查当前状态。`
+                : `管理员每次修改${scopeLabel}前都需要确认，操作会写入审计日志。`}
             </p>
             <ul className="mt-1 list-inside list-disc text-xs text-fg-subtle">
               {active.map((item) => (
@@ -212,7 +202,21 @@ export function useProblemDataWriteGuard(
     </Dialog>
   ) : null;
 
-  return { active: active.length > 0, blocked, confirm, notice, dialog };
+  return { confirm, notice, dialog };
+}
+
+function prepareStatementWrite(operation: ProblemDataWriteOperation) {
+  return prepareProblemDataWrite(window.location.pathname, operation);
+}
+
+export function useProblemStatementGuard(state: ProblemDataWriteGuardState | undefined) {
+  const { confirm, notice, dialog } = useProblemDataWriteGuard(state, 'statement', prepareStatementWrite);
+  async function confirmStatement(fields: FormData) {
+    const result = await confirm('保存题面勘误', 'statement-edit');
+    if (typeof result === 'string') fields.set('activeContainerConfirmation', result);
+    return result !== false;
+  }
+  return { confirm: confirmStatement, notice, dialog };
 }
 
 export function problemSaveError(cause: unknown) {

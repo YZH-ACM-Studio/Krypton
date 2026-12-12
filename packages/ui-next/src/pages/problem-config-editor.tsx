@@ -412,7 +412,7 @@ export function ProblemConfigEditor({
               OK
             </Badge>
           )}
-          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving || dataGuard.blocked}>
+          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving}>
             <Save />
             {saving ? '保存中…' : dirty ? '保存修改' : '保存'}
           </Button>

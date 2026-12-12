@@ -22,6 +22,7 @@ import {
   type ProblemDataWriteOperation,
   problemSaveError,
   useProblemDataWriteGuard,
+  useProblemStatementGuard,
 } from '@/components/problem-data-write-guard';
 import { useFormDirtyState, useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { Alert } from '@/components/ui/alert';
@@ -968,7 +969,7 @@ export function ProblemEditPage() {
   const [saveError, setSaveError] = useState<ReactNode>('');
   const formRef = useRef<HTMLFormElement>(null);
   const editVersion = useRef(0);
-  const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
+  const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
   const prepareStatementAttachmentWrite = useCallback(
     (operation: ProblemDataWriteOperation) => {
       if (!filesBase) throw new Error('题目尚未创建，不能上传题面图片');
@@ -1360,7 +1361,7 @@ export function ProblemEditPage() {
     }
     const persistedContentText = typeof contentValue === 'string' ? contentValue : JSON.stringify(contentValue);
     const contentChanged = structuredSave
-      ? JSON.stringify(programmingStatement) !== JSON.stringify(pdoc.programmingStatement || legacyStatementPreview?.statement)
+      ? convertingLegacy || JSON.stringify(programmingStatement) !== JSON.stringify(pdoc.programmingStatement)
       : contentText !== persistedContentText;
     const markerChanged = JSON.stringify(antiAiMarkers) !== JSON.stringify(persistedAntiAiMarkers);
     const statementChanged = markerChanged || contentChanged;
@@ -1378,14 +1379,13 @@ export function ProblemEditPage() {
     // metadata edit does not change the statement, so sending it would lock the
     // title write to the statement revision.
     if (!structuredSave && !statementChanged) fd.delete('expectedStructureRevision');
-    const confirmation = !isCreate && statementChanged ? await statementGuard.confirm('保存题面勘误', 'statement-edit') : true;
-    if (!confirmation) {
-      setSaveError('此题正在比赛或考试中使用，当前角色不能修改题面。');
-      setSaveState('error');
-      return;
-    }
-    if (typeof confirmation === 'string') fd.set('activeContainerConfirmation', confirmation);
     const savedVersion = editVersion.current;
+    if (!isCreate && statementChanged) {
+      setSaveState('saving');
+      const confirmed = await statementGuard.confirm(fd);
+      setSaveState('dirty');
+      if (!confirmed) return;
+    }
     const submitContent = async () => {
       setSaveState('saving');
       try {

@@ -14,6 +14,7 @@ class TokenModel {
     static TYPE_EXPORT = 6;
     static TYPE_IMPORT = 7;
     static TYPE_WEBAUTHN = 8;
+    static TYPE_PROBLEM_STATEMENT_CONFIRMATION = 9;
     static TYPE_TEXTS = {
         [TokenModel.TYPE_SESSION]: 'Session',
         [TokenModel.TYPE_REGISTRATION]: 'Registration',
@@ -23,6 +24,7 @@ class TokenModel {
         [TokenModel.TYPE_EXPORT]: 'Export',
         [TokenModel.TYPE_IMPORT]: 'Import',
         [TokenModel.TYPE_WEBAUTHN]: 'WebAuthn',
+        [TokenModel.TYPE_PROBLEM_STATEMENT_CONFIRMATION]: 'Problem Statement Confirmation',
     };
 
     static async add(tokenType: number, expireSeconds: number, data: any, id = randomstring(32)): Promise<[string, TokenDoc]> {
@@ -46,6 +48,10 @@ class TokenModel {
 
     static getMulti(tokenType: number, query: Filter<TokenDoc> = {}) {
         return TokenModel.coll.find({ tokenType, ...query });
+    }
+
+    static async consume(tokenId: string, tokenType: number, scope: Filter<TokenDoc>) {
+        return await TokenModel.coll.findOneAndDelete({ ...scope, _id: tokenId, tokenType, expireAt: { $gt: new Date() } });
     }
 
     static async update(tokenId: string, tokenType: number, expireSeconds: number, data: object) {

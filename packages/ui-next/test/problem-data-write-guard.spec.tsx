@@ -24,7 +24,6 @@ function GuardHarness({
     <>
       <button
         type="button"
-        disabled={guard.blocked}
         onClick={() => {
           void guard.confirm('修改测试数据', operation).then((confirmation) => setResult(String(confirmation)));
         }}
@@ -86,7 +85,7 @@ describe('problem data write guard', () => {
     expect(screen.getByText(/期中考试/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '我已确认，继续' }));
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('fresh-upload-confirmation'));
+    expect(await screen.findByText('fresh-upload-confirmation', { selector: 'output' })).toBeInTheDocument();
     expect(prepare).toHaveBeenCalledExactlyOnceWith('files-upload');
   });
 

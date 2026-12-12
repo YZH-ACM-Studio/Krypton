@@ -171,6 +171,7 @@ import * as setting from '../model/setting';
 import solution from '../model/solution';
 import storage from '../model/storage';
 import system from '../model/system';
+import token from '../model/token';
 import user from '../model/user';
 import { Handler, param, post, Query, query, route, Types } from '../service/server';
 import { canBrowseAssignRestrictedContests, ContestDetailBaseHandler } from './contest';
@@ -715,15 +716,21 @@ function confirmationStore(handler: Handler): Record<string, ProblemDataWriteCon
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
 }
 
-function resolveDataWriteConfirmation(
+async function resolveDataWriteConfirmation(
     handler: Handler,
     pdoc: ProblemDoc,
     operation: ProblemDataWriteOperation,
     requestId?: string,
-): ProblemDataWriteConfirmation | undefined {
+): Promise<ProblemDataWriteConfirmation | undefined> {
     if (!requestId) return undefined;
-    const store = confirmationStore(handler);
-    const confirmation = store[requestId];
+    const confirmation: ProblemDataWriteConfirmation | undefined = operation === 'statement-edit'
+        ? (await token.consume(requestId, token.TYPE_PROBLEM_STATEMENT_CONFIRMATION, {
+              sessionId: handler.session._id,
+              uid: handler.user._id,
+              'confirmation.domainId': pdoc.domainId,
+              'confirmation.pid': pdoc.docId,
+          }))?.confirmation
+        : confirmationStore(handler)[requestId];
     const now = Date.now();
     if (
         !confirmation ||
@@ -744,16 +751,12 @@ function resolveDataWriteConfirmation(
             operation,
             requestId,
         );
-        throw new ValidationError(
-            'activeContainerConfirmation',
-            null,
-            localizedErrorText`${operation === 'statement-edit' ? '赛中题面' : '赛中数据'}修改确认已失效，请刷新页面后重新确认`,
-        );
+        if (operation === 'statement-edit') {
+            throw new ValidationError('activeContainerConfirmation', null, localizedErrorText`赛中题面修改确认已失效，请重新操作并确认`);
+        }
+        throw new ValidationError('activeContainerConfirmation', null, localizedErrorText`赛中数据修改确认已失效，请重新操作并确认`);
     }
     if (operation === 'statement-edit') {
-        const nextStore = { ...store };
-        delete nextStore[requestId];
-        (handler.session as any)[DATA_WRITE_CONFIRMATION_SESSION_KEY] = nextStore;
         logger.info(
             'Active-container statement confirmation consumed domain=%s pid=%d actor=%d confirmationRequestId=%s result=consumed',
             pdoc.domainId,
@@ -768,52 +771,66 @@ function resolveDataWriteConfirmation(
 async function dataWriteGuardState(
     handler: Handler,
     pdoc: ProblemDoc,
-    udoc: User,
     scope: 'data' | 'statement' = 'data',
-    operations?: ProblemDataWriteOperation[],
+    operation?: ProblemDataWriteOperation,
 ) {
-    const active = await problem.listActiveDataWriteContainers(pdoc.domainId, pdoc.docId);
-    const facts = problem.activeDataWriteContainerFacts(active);
-    const canOverride = problem.isProblemBankAdmin(udoc);
-    const contributionOnly = !problem.canEditProblemContent(udoc, pdoc);
-    const guardedFacts = scope === 'statement' || canOverride || contributionOnly ? facts : [];
-    const state: any = {
-        active: guardedFacts.map((item) => ({ id: item.id, title: item.title, rule: item.rule, endAt: item.endAt })),
-        canOverride,
-    };
-    if (!guardedFacts.length || !canOverride) return state;
-    const confirmationOperations = scope === 'statement' ? (['statement-edit'] as ProblemDataWriteOperation[]) : operations || [];
-    if (!confirmationOperations.length) return state;
-    if (!handler.session) throw new TypeError('active-container confirmation requires an HTTP session');
-    const issuedAt = Date.now();
-    const retained = Object.values(confirmationStore(handler))
-        .filter(
-            (entry) =>
-                Number.isSafeInteger(entry?.issuedAt) &&
-                entry.issuedAt <= issuedAt &&
-                issuedAt - entry.issuedAt <= problem.PROBLEM_DATA_WRITE_CONFIRMATION_TTL_MS,
-        )
-        .sort((left, right) => right.issuedAt - left.issuedAt)
-        .slice(0, 28);
-    const store = Object.fromEntries(retained.map((entry) => [entry.requestId, entry]));
-    const containerFingerprint = problem.activeDataWriteContainerFingerprint(pdoc.domainId, pdoc.docId, guardedFacts);
-    state.confirmationRequestIds = Object.fromEntries(
-        confirmationOperations.map((operation) => {
-            const requestId = `problem-data-confirm:${nanoid(20)}`;
-            store[requestId] = {
-                requestId,
-                domainId: pdoc.domainId,
-                pid: pdoc.docId,
-                actor: udoc._id,
-                operation,
-                containerFingerprint,
-                issuedAt,
+    const canOverride = problem.isProblemBankAdmin(handler.user);
+    const guarded = scope === 'statement' || canOverride || !problem.canEditProblemContent(handler.user, pdoc);
+    const facts = guarded ? problem.activeDataWriteContainerFacts(await problem.listActiveDataWriteContainers(pdoc.domainId, pdoc.docId)) : [];
+    const active = facts.map(({ id, title, rule, endAt }) => ({ id, title, rule, endAt }));
+    if (!operation) return { active, canOverride };
+
+    let confirmationRequestId: string | null = null;
+    if (active.length && canOverride) {
+        if (!handler.session) throw new TypeError('active-container confirmation requires an HTTP session');
+        const issuedAt = Date.now();
+        confirmationRequestId = `problem-data-confirm:${nanoid(20)}`;
+        const confirmation: ProblemDataWriteConfirmation = {
+            requestId: confirmationRequestId,
+            domainId: pdoc.domainId,
+            pid: pdoc.docId,
+            actor: handler.user._id,
+            operation,
+            containerFingerprint: problem.activeDataWriteContainerFingerprint(pdoc.domainId, pdoc.docId, facts),
+            issuedAt,
+        };
+        if (operation === 'statement-edit') {
+            // Session snapshots can overwrite another tab's consumption when requests finish out of order.
+            if (!handler.session._id) throw new TypeError('statement confirmation requires a persisted HTTP session');
+            await token.add(
+                token.TYPE_PROBLEM_STATEMENT_CONFIRMATION,
+                problem.PROBLEM_DATA_WRITE_CONFIRMATION_TTL_MS / 1000,
+                { uid: handler.user._id, sessionId: handler.session._id, confirmation },
+                confirmationRequestId,
+            );
+        } else {
+            const retained = Object.values(confirmationStore(handler))
+                .filter(
+                    (entry) =>
+                        Number.isSafeInteger(entry?.issuedAt) &&
+                        entry.issuedAt <= issuedAt &&
+                        issuedAt - entry.issuedAt <= problem.PROBLEM_DATA_WRITE_CONFIRMATION_TTL_MS,
+                )
+                .sort((left, right) => right.issuedAt - left.issuedAt)
+                .slice(0, 28);
+            (handler.session as any)[DATA_WRITE_CONFIRMATION_SESSION_KEY] = {
+                ...Object.fromEntries(retained.map((entry) => [entry.requestId, entry])),
+                [confirmationRequestId]: confirmation,
             };
-            return [operation, requestId];
-        }),
+        }
+    }
+    logger.info(
+        'Active-container %s challenge prepared domain=%s pid=%d actor=%d operation=%s confirmationRequestId=%s containers=%o result=%s',
+        scope,
+        pdoc.domainId,
+        pdoc.docId,
+        handler.user._id,
+        operation,
+        confirmationRequestId || '-',
+        active.map((item) => item.id),
+        !active.length ? 'not-required' : confirmationRequestId ? 'issued' : 'denied',
     );
-    (handler.session as any)[DATA_WRITE_CONFIRMATION_SESSION_KEY] = store;
-    return state;
+    return { ok: true, active, canOverride, confirmationRequestId };
 }
 
 export interface QueryContext {
@@ -3199,7 +3216,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         }
         if (capabilities.canEditContent) {
             this.response.body.statementLangs = this.ctx.i18n.langs(false);
-            this.response.body.statementWriteGuard = await dataWriteGuardState(this, this.pdoc, this.user, 'statement');
+            this.response.body.statementWriteGuard = await dataWriteGuardState(this, this.pdoc, 'statement');
         }
         const problemKind = effectiveProblemKind(this.pdoc);
         if (problemKind === 'programming') {
@@ -3342,6 +3359,15 @@ export class ProblemEditHandler extends ProblemManageHandler {
         this.response.template = 'problem_edit.html';
     }
 
+    async postPrepareDataWrite() {
+        await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'prepare_data_write', 'content');
+        const body = this.request.body;
+        if (body.writeOperation !== 'statement-edit' || Object.keys(body).some((key) => key !== 'operation' && key !== 'writeOperation')) {
+            throw new ValidationError('writeOperation', null, localizedErrorText`题面编辑页仅支持准备题面修改确认`);
+        }
+        this.response.body = await dataWriteGuardState(this, this.pdoc, 'statement', 'statement-edit');
+    }
+
     @route('pid', Types.ProblemId)
     @post('title', Types.Title, true)
     @post('content', Types.String, true, isRawStatementContentInput)
@@ -3391,10 +3417,8 @@ export class ProblemEditHandler extends ProblemManageHandler {
         trainingId?: string,
         chapterId?: string,
     ) {
-        // The framework invokes `post` before `postDelete` for operation requests.
-        // Deletion has its own capability and reference checks, so it must not
-        // first run the ordinary edit pipeline or require an edit payload.
-        if (this.request.body?.operation === 'delete') return;
+        // The framework invokes post before the operation-specific handler.
+        if (this.request.body?.operation === 'delete' || this.request.body?.operation === 'prepare_data_write') return;
         await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'edit', 'content');
         const domainId = this.pdoc.domainId;
         const problemKind = effectiveProblemKind(this.pdoc);
@@ -3596,7 +3620,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         ) {
             throw new ValidationError('statementFormat', null, localizedErrorText`旧托管草稿必须先完成显式题面转换`);
         }
-        const statementConfirmation = resolveDataWriteConfirmation(this, this.pdoc, 'statement-edit', activeContainerConfirmation);
+        const consumeStatementConfirmation = () => resolveDataWriteConfirmation(this, this.pdoc, 'statement-edit', activeContainerConfirmation);
         if (newPid === undefined) newPid = this.pdoc.pid || '';
         else if (typeof newPid !== 'string') newPid = `P${newPid}`;
         if (newPid !== this.pdoc.pid && (await problem.get(domainId, newPid))) throw new ProblemAlreadyExistError(newPid);
@@ -3713,7 +3737,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 user: this.user,
                 expectedStructureRevision,
                 programmingStatement,
-                activeContainerConfirmation: statementConfirmation,
+                activeContainerConfirmation: await consumeStatementConfirmation(),
                 ...(conversionFingerprint ? { conversionFingerprint } : {}),
                 ...(conversionUnclassified !== undefined ? { conversionUnclassified } : {}),
                 metadata: $update,
@@ -3746,7 +3770,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 config: parsedStructuredConfig,
                 metadata: $update,
                 completeCodeEvaluationDraft,
-                activeContainerConfirmation: statementConfirmation,
+                activeContainerConfirmation: await consumeStatementConfirmation(),
             });
             const responsePid = newPid || pdoc.docId;
             this.response.body = {
@@ -3770,7 +3794,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 {},
                 {
                     expectedStructureRevision,
-                    activeContainerConfirmation: statementConfirmation,
+                    activeContainerConfirmation: await consumeStatementConfirmation(),
                 },
             );
         }
@@ -4050,7 +4074,7 @@ export class ProblemConfigHandler extends ProblemManageHandler {
         if (this.pdoc.reference) throw new ProblemIsReferencedError(localizedErrorText`edit config`);
         this.response.body.pdoc = this.pdoc;
         this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
-        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc, this.user);
+        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
         const configFile = (this.pdoc.data || []).filter((i) => i.name.toLowerCase() === 'config.yaml');
         this.response.body.config = '';
@@ -4088,7 +4112,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         // get different navigation merely because they changed routes.
         this.response.body.pdoc = this.pdoc;
         this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
-        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc, this.user);
+        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
         this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
         this.response.body.reference = this.pdoc.reference;
@@ -4113,25 +4137,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
 
     @post('writeOperation', Types.Range(DATA_WRITE_CONFIRMATION_OPERATIONS))
     async postPrepareDataWrite(_domainId: string, writeOperation: ProblemDataWriteOperation) {
-        const guard = await dataWriteGuardState(this, this.pdoc, this.user, 'data', [writeOperation]);
-        const confirmationRequestId = guard.confirmationRequestIds?.[writeOperation];
-        const result = !guard.active.length ? 'not-required' : confirmationRequestId ? 'issued' : 'denied';
-        logger.info(
-            'Active-container data challenge prepared domain=%s pid=%d actor=%d operation=%s confirmationRequestId=%s containers=%o result=%s',
-            this.pdoc.domainId,
-            this.pdoc.docId,
-            this.user._id,
-            writeOperation,
-            confirmationRequestId || '-',
-            guard.active.map((item) => item.id),
-            result,
-        );
-        this.response.body = {
-            ok: true,
-            active: guard.active,
-            canOverride: guard.canOverride,
-            confirmationRequestId: confirmationRequestId || null,
-        };
+        this.response.body = await dataWriteGuardState(this, this.pdoc, 'data', writeOperation);
     }
 
     @post('files', Types.Set)
@@ -4242,7 +4248,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                     }
                 }
             },
-            { activeContainerConfirmation: resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
+            { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
         );
         const includeTests = type === 'testdata' && (this.pdoc.problemKind === PROGRAM_FILL_KIND || this.pdoc.problemKind === FUNCTION_KIND);
         if (includeTests || (type === 'additional_file' && this.pdoc.problemKind !== undefined)) {
@@ -4295,7 +4301,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                     }
                 }
             },
-            { activeContainerConfirmation: resolveDataWriteConfirmation(this, this.pdoc, 'files-rename', activeContainerConfirmation) },
+            { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-rename', activeContainerConfirmation) },
         );
         this.back();
     }
@@ -4325,7 +4331,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                 type === 'testdata'
                     ? problem.delTestdataWithClaim(claim, files, this.user._id)
                     : problem.delAdditionalFileWithClaim(claim, files, this.user._id),
-            { activeContainerConfirmation: resolveDataWriteConfirmation(this, this.pdoc, 'files-delete', activeContainerConfirmation) },
+            { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-delete', activeContainerConfirmation) },
         );
         this.back();
     }
@@ -4335,7 +4341,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
     @post('activeContainerConfirmation', Types.String, true)
     async postGenerateTestdata(_domainId: string, std: string, gen: string, activeContainerConfirmation?: string) {
         const domainId = this.pdoc.domainId;
-        const confirmation = resolveDataWriteConfirmation(this, this.pdoc, 'generate-testdata-request', activeContainerConfirmation);
+        const confirmation = await resolveDataWriteConfirmation(this, this.pdoc, 'generate-testdata-request', activeContainerConfirmation);
         let enqueueError: unknown;
         const rid = await problem.withAuthorizedDataWriteClaim(
             domainId,

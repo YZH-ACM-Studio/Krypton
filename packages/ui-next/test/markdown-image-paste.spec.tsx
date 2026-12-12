@@ -449,6 +449,91 @@ describe('markdown image paste uploads', () => {
     expect(screen.getByLabelText('标题')).toHaveValue('修订标题');
   });
 
+  it.each(['legacy', 'structured-v1', 'conversion'] as const)('prepares each %s statement correction on the edit route, including retries', async (format) => {
+    const endpoint = '/d/system/p/P1000/edit';
+    const original = window.location.href;
+    window.history.replaceState(null, '', endpoint);
+    const bootstrap = problemEditBootstrap(format === 'conversion' ? 'legacy' : format);
+    if (format === 'conversion') {
+      const statement = emptyProgrammingStatement();
+      statement.description = { state: 'present', content: '原题面' };
+      const data = bootstrap.page.data as { pdoc: Record<string, unknown> };
+      Object.assign(data.pdoc, { problemKind: 'programming', structureRevision: 7, content: '原题面' });
+      Object.assign(data, { legacyStatementPreview: { fingerprint: 'preview', statement, unclassified: '' } });
+    }
+    const checks: string[] = [];
+    const saves: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL, init: RequestInit) => {
+      if (init.body instanceof FormData) {
+        checks.push(new URL(String(url), window.location.href).pathname);
+        expect(Object.fromEntries(init.body)).toEqual({ operation: 'prepare_data_write', writeOperation: 'statement-edit' });
+        return Response.json({
+          ok: true,
+          active: [{ id: 'contest-1', title: '正在考试' }],
+          canOverride: true,
+          confirmationRequestId: `confirmation-${checks.length}`,
+        });
+      }
+      saves.push(init.body as URLSearchParams);
+      return saveConflict();
+    });
+    try {
+      render(<BootstrapProvider bootstrap={bootstrap}><ProblemEditPage /></BootstrapProvider>);
+      if (format === 'conversion') {
+        fireEvent.click(screen.getByRole('button', { name: '转为结构化题面' }));
+      } else {
+        fireEvent.change(screen.getAllByPlaceholderText(/在此输入 Markdown 内容/)[0], { target: { value: '修正后的题面' } });
+      }
+      const save = screen.getAllByRole('button', { name: '保存修改' })[0];
+      expect(checks).toEqual([]);
+      fireEvent.click(save);
+      const dialog = await screen.findByRole('dialog', { name: '确认修改赛中题面' });
+      expect(dialog).toHaveTextContent('正在考试');
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      await waitFor(() => expect(save).toBeEnabled());
+      expect(saves).toHaveLength(0);
+      expect(screen.queryByText(/当前角色不能修改题面/)).not.toBeInTheDocument();
+      for (const n of [2, 3]) {
+        fireEvent.click(save);
+        fireEvent.click(await screen.findByRole('button', { name: '我已确认，继续' }));
+        await screen.findByRole('link', { name: '在新标签页核对题目' });
+        const fields = saves[n - 2];
+        expect(fields.get('activeContainerConfirmation')).toBe(`confirmation-${n}`);
+        expect(fields.get(format === 'legacy' ? 'content' : 'programmingStatement')).toContain(format === 'conversion' ? '原题面' : '修正后的题面');
+        if (format !== 'legacy') expect(fields.get('expectedStructureRevision')).toBe('7');
+        if (format === 'conversion') expect(fields.get('conversionFingerprint')).toBe('preview');
+      }
+      expect(checks).toEqual([endpoint, endpoint, endpoint]);
+    } finally {
+      window.history.replaceState(null, '', original);
+    }
+  });
+
+  it('lets the same teacher retry an unsaved correction after the exam ends', async () => {
+    const bootstrap = problemEditBootstrap('legacy');
+    const active = [{ id: 'contest-1', title: '现场考试' }];
+    Object.assign(bootstrap.page.data as object, { statementWriteGuard: { active, canOverride: false } });
+    let ongoing = true;
+    const saves: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', async (_url: RequestInfo | URL, init: RequestInit) => {
+      if (init.body instanceof FormData) return Response.json({ ok: true, active: ongoing ? active : [], canOverride: false });
+      saves.push(init.body as URLSearchParams);
+      return saveConflict();
+    });
+    render(<BootstrapProvider bootstrap={bootstrap}><ProblemEditPage /></BootstrapProvider>);
+    fireEvent.change(screen.getAllByPlaceholderText(/在此输入 Markdown 内容/)[0], { target: { value: '赛后勘误' } });
+    const save = screen.getAllByRole('button', { name: '保存修改' })[0];
+    fireEvent.click(save);
+    expect(await screen.findByText(/当前角色不能修改题面/)).toBeInTheDocument();
+    expect(saves).toHaveLength(0);
+    ongoing = false;
+    fireEvent.click(save);
+    await waitFor(() => expect(saves).toHaveLength(1));
+    expect(saves[0].get('content')).toContain('赛后勘误');
+    expect(saves[0].has('activeContainerConfirmation')).toBe(false);
+    expect(screen.queryByText('现场考试')).not.toBeInTheDocument();
+  });
+
   it('does not send marker state or a structure revision when a legacy marker problem only changes metadata', async () => {
     const bootstrap = problemEditBootstrap('legacy');
     const data = bootstrap.page.data as {
@@ -456,7 +541,6 @@ describe('markdown image paste uploads', () => {
       statementWriteGuard?: {
         active: { id: string; title: string }[];
         canOverride: boolean;
-        confirmationRequestIds: Record<string, string>;
       };
     };
     data.pdoc.structureRevision = 7;
@@ -474,7 +558,6 @@ describe('markdown image paste uploads', () => {
     data.statementWriteGuard = {
       active: [{ id: 'contest-1', title: '进行中的比赛' }],
       canOverride: true,
-      confirmationRequestIds: {},
     };
     let requestBody: URLSearchParams | undefined;
     vi.stubGlobal(

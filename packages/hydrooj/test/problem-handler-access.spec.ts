@@ -5,6 +5,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { localizeError, localizeErrorParameter, localizedErrorText, param as realParam, Types as realTypes } from '@hydrooj/framework';
 import { beforeEach, describe, it } from 'node:test';
+import type { TokenDoc } from '../src/interface';
 import { selectPracticeIssueTargets, type PracticeIssueIdentity } from '../src/lib/practice-issue-targets';
 import { getParticipationMode } from '../src/model/contest-participation';
 
@@ -112,6 +113,7 @@ let knowledgeMapResults: any[] = [];
 let managedPublishResult: any = null;
 let managedPublicationPreviewError: Error | null = null;
 let activeDataWriteContainers: any[] = [];
+const statementTokens = new Map<string, TokenDoc>();
 let pendingContributionRows: any[] = [];
 let practiceContextResult: any;
 let practiceLatestRevision: any;
@@ -567,6 +569,26 @@ const userStub = {
 };
 
 const handlerPath = require.resolve('../src/handler/problem.ts');
+const statementTokenCollection = {
+    async insertOne(doc: TokenDoc) {
+        expect(statementTokens.has(doc._id)).to.equal(false);
+        statementTokens.set(doc._id, structuredClone(doc));
+    },
+    async findOneAndDelete(query: Record<string, any>) {
+        const doc = statementTokens.get(query._id);
+        if (
+            !doc ||
+            doc.tokenType !== query.tokenType ||
+            doc.uid !== query.uid ||
+            doc.sessionId !== query.sessionId ||
+            doc.confirmation.domainId !== query['confirmation.domainId'] ||
+            doc.confirmation.pid !== query['confirmation.pid'] ||
+            doc.expireAt <= query.expireAt.$gt
+        ) return null;
+        statementTokens.delete(doc._id);
+        return doc;
+    },
+};
 const originalLoad = Module._load;
 let sourceTemplateFixture = INITIAL_SOURCE_TEMPLATES.filter((template) => ['self', 'pat_basic'].includes(template.id));
 const sourceTemplateWrites: unknown[] = [];
@@ -925,7 +947,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         };
     }
     if (request === '../service/db' || request === './db') {
-        const collection = () => ({
+        const collection = (name: string) => name === 'token' ? statementTokenCollection : ({
             createIndex() {},
             find() {
                 return { toArray: async () => [] };
@@ -1042,6 +1064,7 @@ beforeEach(() => {
     managedPublishResult = null;
     managedPublicationPreviewError = null;
     activeDataWriteContainers = [];
+    statementTokens.clear();
     pendingContributionRows = [];
     practiceContextResult = {
         _id: new ObjectId('66b800000000000000000020'),
@@ -4067,7 +4090,7 @@ describe('P3.15 files workspace capability contract', () => {
         expect(handler.response.body.dataWriteGuard).to.deep.equal({ active: [], canOverride: false });
     });
 
-    it('consumes an active-contest statement confirmation after exactly one save attempt', async () => {
+    function statementEditor(user: Record<string, boolean>) {
         const pdoc = {
             domainId: 'system',
             docId: 7,
@@ -4080,52 +4103,137 @@ describe('P3.15 files workspace capability contract', () => {
             data: [],
             additional_file: [],
         };
-        const handler = makeHandler(ProblemEditHandler, {
-            admin: true,
-            canEditContent: true,
-            canEditData: true,
-            canEditTags: false,
-        });
+        const handler = makeHandler(ProblemEditHandler, { canEditContent: true, canEditData: false, canEditTags: false, ...user });
+        handler.session = Object.create({ _id: 'statement-session' });
         handler.pdoc = pdoc;
-        handler.canEditLoadedProblem = true;
-        handler.request.body = {
-            title: pdoc.title,
-            content: 'corrected statement',
-            hidden: 'true',
-            expectedStructureRevision: '4',
-        };
+        handler.canEditLoadedProblem = handler.user.canEditContent;
+        return handler;
+    }
+
+    async function prepareStatement(handler: ReturnType<typeof makeHandler>, writeOperation = 'statement-edit') {
+        handler.request.body = { operation: 'prepare_data_write', writeOperation };
+        maintainableResults.push({ ...handler.pdoc });
+        await handler.prepare();
+        await handler.post('forged', 'P7');
+        await handler.postPrepareDataWrite();
+        return handler.response.body;
+    }
+
+    function saveStatement(handler: ReturnType<typeof makeHandler>, requestId: string, newPid?: string) {
+        const { title } = handler.pdoc;
+        const content = 'corrected statement';
+        handler.request.body = { title, content, hidden: 'true', expectedStructureRevision: '4', activeContainerConfirmation: requestId };
+        return handler.post('forged', 'P7', title, content, newPid, true, [], undefined, [], 1, undefined, 4, '', '', false, false, requestId);
+    }
+
+    it('only issues the statement challenge on save and consumes it once after input validation', async (t) => {
+        const handler = statementEditor({ admin: true });
+        const { pdoc } = handler;
+        const openedAt = Date.now();
         maintainableResults = [{ ...pdoc, config: '' }];
         activeDataWriteContainers = [{ docId: 'contest-1', title: '期中考试', rule: 'exam' }];
-
         await handler.get();
-        const requestId = handler.response.body.statementWriteGuard.confirmationRequestIds['statement-edit'];
-        handler.request.body.activeContainerConfirmation = requestId;
-        const args = [
-            'forged',
-            'P7',
-            pdoc.title,
-            'corrected statement',
-            undefined,
-            true,
-            [],
-            undefined,
-            [],
-            1,
-            undefined,
-            4,
-            '',
-            '',
-            false,
-            false,
-            requestId,
-        ] as const;
+        expect(handler.response.body.statementWriteGuard).to.deep.equal({
+            active: [{ id: 'contest-1', title: '期中考试', rule: 'exam', endAt: undefined }],
+            canOverride: true,
+        });
+        expect(handler.session).not.to.have.property('problemDataWriteConfirmations');
+        expect(statementTokens.size).to.equal(0);
 
-        await handler.post(...args);
+        const savingAt = openedAt + 30 * 60 * 1000;
+        t.mock.method(Date, 'now', () => savingAt);
+        activeDataWriteContainers = [{ docId: 'contest-2', title: '另一次考试', rule: 'exam' }];
+        const prepared = await prepareStatement(handler);
+        expect(calls.getCapabilityAuthorized.at(-1).slice(0, 4)).to.deep.equal(['system', 7, handler.user, 'content']);
+        expect(prepared.active.map((item: { id: string }) => item.id)).to.deep.equal(['contest-2']);
+        const requestId = prepared.confirmationRequestId;
+        expect(requestId).to.be.a('string').and.not.equal('');
+        expect(statementTokens.get(requestId)?.confirmation).to.deep.include({
+            domainId: 'system', pid: 7, actor: 42, operation: 'statement-edit', containerFingerprint: 'fingerprint:contest-2', issuedAt: savingAt,
+        });
+        getResults = [{ docId: 8, pid: 'P8' }];
+        expect(await captureFailure(() => saveStatement(handler, requestId, 'P8'))).to.be.instanceOf(GenericError);
+        expect(calls.edit).to.have.length(0);
+        expect(statementTokens.has(requestId)).to.equal(true);
+        await saveStatement(handler, requestId);
         expect(calls.edit).to.have.length(1);
-        const replay = await captureFailure(() => handler.post(...args));
+        expect(calls.edit[0][5].activeContainerConfirmation.requestId).to.equal(requestId);
+        const replay = await captureFailure(() => saveStatement(handler, requestId));
         expect(replay).to.be.instanceOf(GenericError);
         expect(calls.edit).to.have.length(1);
-        expect((handler.session as any).problemDataWriteConfirmations[requestId]).to.equal(undefined);
+        expect(statementTokens.has(requestId)).to.equal(false);
+    });
+
+    it('keeps concurrent preparations and consumes a shared statement challenge exactly once', async () => {
+        activeDataWriteContainers = [{ docId: 'contest-1', title: '期中考试', rule: 'exam' }];
+        const [a, b] = await Promise.all([prepareStatement(statementEditor({ admin: true })), prepareStatement(statementEditor({ admin: true }))]);
+        expect(a.confirmationRequestId).not.to.equal(b.confirmationRequestId);
+        const results = await Promise.all(
+            [a, a, b].map(({ confirmationRequestId }) => captureFailure(() => saveStatement(statementEditor({ admin: true }), confirmationRequestId))),
+        );
+        expect(results.filter(Boolean)).to.have.length(1);
+        expect(results[2]).to.equal(null);
+        const consumed = calls.edit.map((args) => args[5].activeContainerConfirmation.requestId);
+        expect(consumed).to.have.members([a.confirmationRequestId, b.confirmationRequestId]);
+    });
+
+    it('cannot restore a spent statement challenge when a later response flushes an older session snapshot', async () => {
+        activeDataWriteContainers = [{ docId: 'contest-1', title: '期中考试', rule: 'exam' }];
+        const first = statementEditor({ admin: true });
+        const a = await prepareStatement(first);
+        const session = { _id: first.session._id, ...first.session };
+        const openRequest = () => {
+            const handler = statementEditor({ admin: true });
+            handler.session = Object.create(structuredClone(session));
+            return handler;
+        };
+        const saving = openRequest();
+        const preparing = openRequest();
+        const [, b] = await Promise.all([saveStatement(saving, a.confirmationRequestId), prepareStatement(preparing)]);
+        Object.assign(session, saving.session, preparing.session);
+        expect(await captureFailure(() => saveStatement(openRequest(), a.confirmationRequestId))).to.be.instanceOf(GenericError);
+        await saveStatement(openRequest(), b.confirmationRequestId);
+        expect(calls.edit).to.have.length(2);
+    });
+
+    it('binds statement confirmations to the session, actor and problem and enforces expiry before TTL removal', async () => {
+        activeDataWriteContainers = [{ docId: 'contest-1', title: '期中考试', rule: 'exam' }];
+        const handler = statementEditor({ admin: true });
+        const { confirmationRequestId } = await prepareStatement(handler);
+        const otherSession = statementEditor({ admin: true });
+        otherSession.session._id = 'different-session';
+        const otherActor = statementEditor({ admin: true });
+        otherActor.user._id = 100;
+        const otherProblem = statementEditor({ admin: true });
+        otherProblem.pdoc.docId = 12;
+        for (const wrong of [otherSession, otherActor, otherProblem]) {
+            expect(await captureFailure(() => saveStatement(wrong, confirmationRequestId))).to.be.instanceOf(GenericError);
+        }
+        statementTokens.get(confirmationRequestId)!.expireAt = new Date(0);
+        expect(await captureFailure(() => saveStatement(handler, confirmationRequestId))).to.be.instanceOf(GenericError);
+        expect(calls.edit).to.have.length(0);
+    });
+
+    it('rechecks active contests for content editors without file permissions', async () => {
+        const handler = statementEditor({ admin: false });
+        activeDataWriteContainers = [{ docId: 'contest-1', title: '现场赛', rule: 'acm' }];
+        const during = await prepareStatement(handler);
+        expect(during.active).to.have.length(1);
+        expect(during).to.deep.include({ ok: true, canOverride: false, confirmationRequestId: null });
+        activeDataWriteContainers = [];
+        expect(await prepareStatement(handler)).to.deep.equal({ ok: true, active: [], canOverride: false, confirmationRequestId: null });
+        expect(handler.session).not.to.have.property('problemDataWriteConfirmations');
+        expect(calls.edit).to.have.length(0);
+    });
+
+    it('does not issue statement confirmations to data-only editors or file challenges at the editor endpoint', async () => {
+        activeDataWriteContainers = [{ docId: 'contest-1', title: '期中考试', rule: 'exam' }];
+        const contributor = statementEditor({ canEditContent: false, canEditData: true });
+        expect(await captureFailure(() => prepareStatement(contributor))).to.be.instanceOf(TestPermissionError);
+        const admin = statementEditor({ admin: true });
+        expect(await captureFailure(() => prepareStatement(admin, 'files-upload'))).to.be.instanceOf(GenericError);
+        expect(admin.session).not.to.have.property('problemDataWriteConfirmations');
+        expect(calls.edit).to.have.length(0);
     });
 
     it('publishes the canonical managed capabilities for authors, maintainers, and administrators', async () => {

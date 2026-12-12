@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
+import { compileProgrammingStatement, emptyProgrammingStatement } from '../src/lib/programming-statement';
 
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: {}, ui: {} };
@@ -14,6 +15,8 @@ let innerWorkCalls = 0;
 let claimOptions: any = null;
 let namespaceGrantAllowed = true;
 let problemStructureLockedAt: Date | undefined;
+let storedStatement: Record<string, unknown> | undefined;
+const statementWrites: Array<{ patch: Record<string, unknown>; expectedRevision: number }> = [];
 
 class StubError extends Error {
     params: unknown[];
@@ -24,6 +27,8 @@ class StubError extends Error {
         this.params = params;
     }
 }
+
+class StatementConflict extends StubError {}
 
 const documentStub = {
     TYPE_PROBLEM: 10,
@@ -41,6 +46,7 @@ const documentStub = {
             return {
                 domainId: 'system',
                 docId: 7,
+                ...storedStatement,
                 aclWriteClaim: {
                     requestId: 'data-claim',
                     actor: 42,
@@ -81,10 +87,24 @@ const genericRelativeStub = new Proxy(
 );
 
 const problemPath = require.resolve('../src/model/problem.ts');
+const lifecyclePath = require.resolve('../src/model/problem-lifecycle.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (parent?.filename === lifecyclePath && request === '../service/db') return { collection: () => ({}) };
+    if (parent?.filename === lifecyclePath && request === './document') return documentStub;
     if (parent?.filename === problemPath) {
-        if (request === '../service/bus') return { __esModule: true, default: {}, parallelAllSettled: async () => [] };
+        if (request === '../service/bus') return { __esModule: true, default: { parallel: async () => {}, emit() {} }, parallelAllSettled: async () => [] };
+        if (request === './domain') return { get: async () => ({ namespaces: {} }) };
+        if (request === '../lib/programming-statement' || request === './problem-lifecycle') return originalLoad.call(this, request, parent, isMain);
+        if (request === './problem-access') {
+            return {
+                async commitProblemWriteClaimUpdate(_claim, patch, _unset, _capability, options) {
+                    if (options.expectedStructureRevision !== storedStatement?.structureRevision) return null;
+                    statementWrites.push({ patch, expectedRevision: options.expectedStructureRevision });
+                    return { ...storedStatement, ...patch };
+                },
+            };
+        }
         if (request === './document') return documentStub;
         if (request === './oplog') {
             return {
@@ -104,6 +124,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             return new Proxy(
                 {
                     ProblemDataActiveContainerError: StubError,
+                    ProblemStructureConflictError: StatementConflict,
                     ValidationError: StubError,
                 },
                 { get: (target, key: string) => target[key] || StubError },
@@ -204,6 +225,8 @@ beforeEach(() => {
     claimOptions = null;
     namespaceGrantAllowed = true;
     problemStructureLockedAt = undefined;
+    storedStatement = undefined;
+    statementWrites.length = 0;
 });
 
 describe('P2.24 active contest data-write guard', () => {
@@ -385,6 +408,60 @@ describe('P2.24 active contest data-write guard', () => {
 
         expect(await captureFailure(() => runStatement({ admin: false, existingContent: true }))).to.be.instanceOf(StubError);
         expect(oplogCalls).to.deep.equal([]);
+    });
+
+    it('rechecks the active statement challenge at write time before auditing an override', async () => {
+        activeContainers = [{ docId: 'contest-1', title: '现场赛', rule: 'acm' }];
+        const stale = confirmation('statement-edit');
+        activeContainers = [{ docId: 'contest-2', title: '补赛', rule: 'acm' }];
+        const expired = confirmation('statement-edit', Date.now() - ProblemModel.PROBLEM_DATA_WRITE_CONFIRMATION_TTL_MS - 1);
+        for (const invalid of [stale, expired, confirmation('files-upload'), { ...confirmation('statement-edit'), actor: 8 }]) {
+            expect(await captureFailure(() => runStatement({ admin: true }, invalid))).to.be.instanceOf(StubError);
+        }
+        expect(oplogCalls).to.deep.equal([]);
+    });
+
+    it('keeps metadata-only structured saves revision-checked and subjects actual statement changes to the active guard', async () => {
+        activeContainers = [{ docId: 'contest-1', title: '现场赛', rule: 'acm' }];
+        const statement = emptyProgrammingStatement();
+        statement.description = { state: 'present', content: '原题面' };
+        storedStatement = {
+            problemKind: 'programming',
+            structureRevision: 4,
+            statementFormat: 'structured-v1',
+            programmingStatement: statement,
+            content: compileProgrammingStatement(statement),
+            hidden: true,
+        };
+        const save = (programmingStatement: typeof statement, expectedStructureRevision: number, confirmed?: ReturnType<typeof confirmation>) =>
+            ProblemModel.editWithClaim(
+                { domainId: 'system', pid: 7, actor: 42, requestId: 'statement-claim', operation: 'metadata-edit', capability: 'maintain' },
+                { title: '修正标题', statementFormat: 'structured-v1', programmingStatement },
+                {},
+                {
+                    user: { _id: 42, admin: true },
+                    requireExpectedStructureRevision: true,
+                    expectedStructureRevision,
+                    activeContainerConfirmation: confirmed,
+                },
+            );
+        await save(structuredClone(statement), 4);
+        expect(statementWrites).to.have.length(1);
+        expect(statementWrites[0].expectedRevision).to.equal(4);
+        expect(statementWrites[0].patch).to.have.property('title', '修正标题');
+        expect(statementWrites[0].patch).not.to.have.property('programmingStatement');
+        expect(statementWrites[0].patch).not.to.have.property('html');
+        storedStatement.html = false;
+        expect(await captureFailure(() => save(statement, 3))).to.be.instanceOf(StatementConflict);
+        const changed = structuredClone(statement);
+        changed.description.content = '修正题面';
+        expect(await captureFailure(() => save(changed, 4))).to.be.instanceOf(StubError);
+        expect(statementWrites).to.have.length(1);
+        expect(oplogCalls).to.have.length(0);
+        await save(changed, 4, confirmation('statement-edit'));
+        expect(statementWrites).to.have.length(2);
+        expect(statementWrites[1].patch.programmingStatement).to.deep.equal(changed);
+        expect(oplogCalls).to.have.length(1);
     });
 
     it('requires and audits an exact administrator confirmation for an active-contest statement correction', async () => {

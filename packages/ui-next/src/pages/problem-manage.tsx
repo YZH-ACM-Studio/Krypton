@@ -152,7 +152,6 @@ interface ProblemFileSectionProps {
   selected: Set<string>;
   setSelected: (s: Set<string>) => void;
   reference: Record<string, unknown> | null;
-  dataGuard: { blocked: boolean };
   toggleUpload: (type: ProblemFileType) => Promise<void>;
   uploadTarget: ProblemFileType | null;
   downloadingType: ProblemFileType | null;
@@ -173,7 +172,6 @@ function FileSection({
   selected,
   setSelected,
   reference,
-  dataGuard,
   toggleUpload,
   uploadTarget,
   downloadingType,
@@ -204,7 +202,6 @@ function FileSection({
                 type="button"
                 size="sm"
                 variant="secondary"
-                disabled={dataGuard.blocked}
                 onClick={() => void toggleUpload(type)}
                 aria-expanded={uploadTarget === type}
               >
@@ -225,7 +222,7 @@ function FileSection({
                   {downloadingType === type ? '准备下载…' : `下载 (${selected.size})`}
                 </Button>
                 {!reference && (
-                  <Button size="sm" variant="secondary" disabled={dataGuard.blocked} onClick={() => startRename(selected, type)}>
+                  <Button size="sm" variant="secondary" onClick={() => startRename(selected, type)}>
                     <Pencil />
                     重命名
                   </Button>
@@ -237,7 +234,7 @@ function FileSection({
                     {Array.from(selected).map((f) => (
                       <input key={f} type="hidden" name="files" value={f} />
                     ))}
-                    <Button type="submit" size="sm" variant="danger-soft" disabled={dataGuard.blocked}>
+                  <Button type="submit" size="sm" variant="danger-soft">
                       <Trash2 />
                       删除 ({selected.size})
                     </Button>
@@ -383,7 +380,6 @@ export function ProblemFilesPage() {
   const guardedSubmit = (event: FormEvent<HTMLFormElement>, action: string, operation: ProblemDataWriteOperation) => {
     const form = event.currentTarget;
     event.preventDefault();
-    if (dataGuard.blocked) return;
     void dataGuard.confirm(action, operation).then((confirmation) => {
       if (!confirmation) return;
       if (typeof confirmation === 'string') {
@@ -485,7 +481,6 @@ export function ProblemFilesPage() {
             selected={selectedTestdata}
             setSelected={setSelectedTestdata}
             reference={reference}
-            dataGuard={dataGuard}
             toggleUpload={toggleUpload}
             uploadTarget={uploadTarget}
             downloadingType={downloadingType}
@@ -506,7 +501,6 @@ export function ProblemFilesPage() {
             selected={selectedAdditional}
             setSelected={setSelectedAdditional}
             reference={reference}
-            dataGuard={dataGuard}
             toggleUpload={toggleUpload}
             uploadTarget={uploadTarget}
             downloadingType={downloadingType}
@@ -571,7 +565,7 @@ export function ProblemFilesPage() {
                   </FormField>
                 </FormRow>
                 <div>
-                  <Button type="submit" size="sm" variant="secondary" disabled={dataGuard.blocked}>
+                  <Button type="submit" size="sm" variant="secondary">
                     <RefreshCw />
                     生成数据
                   </Button>

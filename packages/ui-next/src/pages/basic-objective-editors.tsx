@@ -2,7 +2,7 @@ import { Archive, ArrowLeft, CheckCircle2, CircleDot, ListChecks, Plus, Save, Te
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { BASIC_OBJECTIVE_KIND, type BasicObjectiveKind } from '@hydrooj/common';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { type ProblemDataWriteGuardState, problemSaveError, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
+import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
   type KnowledgeMapOption,
@@ -96,7 +96,7 @@ function ObjectiveEditorShell({
   const configKey = JSON.stringify({ config, antiAiMarkers });
   const dirtyState = useFormDirtyState(formRef, configKey);
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || saving);
-  const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
+  const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -123,13 +123,11 @@ function ObjectiveEditorShell({
       }
     }
     const statementChanged = !isCreate && (markerChanged || contentChanged);
-    const confirmation = statementChanged ? await statementGuard.confirm('保存题面勘误', 'statement-edit') : true;
-    if (!confirmation) {
-      setError('此题正在比赛或考试中使用，当前角色不能修改题面。');
+    setSaving(true);
+    if (statementChanged && !(await statementGuard.confirm(formData))) {
+      setSaving(false);
       return;
     }
-    if (typeof confirmation === 'string') formData.set('activeContainerConfirmation', confirmation);
-    setSaving(true);
     try {
       const { destination } = await saveProblemForm(form, formData, kind);
       if (dirtyState.snapshot() !== submittedSnapshot) {

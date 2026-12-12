@@ -37,7 +37,6 @@ vi.mock('../src/lib/bootstrap', () => ({
     },
   }),
 }));
-vi.mock('../src/components/markdown-renderer', () => ({ MarkdownEditor: () => null }));
 vi.mock('../src/components/structured-region-author-editor', () => ({ StructuredRegionAuthorEditor: () => null }));
 vi.mock('../src/components/structured-region-inputs', () => ({ StructuredRegionInputs: () => null }));
 vi.mock('../src/components/structured-problem-metadata-panel', () => ({ StructuredProblemMetadataPanel: () => null }));
@@ -61,9 +60,6 @@ onClick={() => {
 vi.mock('../src/components/unsaved-changes-guard', () => ({
   useFormDirtyState: () => ({ dirty: false, recompute: vi.fn(), reset: vi.fn(), snapshot: () => 'draft' }),
   useUnsavedChangesGuard: () => ({ allowNavigation: vi.fn() }),
-}));
-vi.mock('../src/components/problem-data-write-guard', () => ({
-  useProblemDataWriteGuard: () => ({ notice: null, confirm: async () => true, appendToFormData: vi.fn() }),
 }));
 
 function submittedCases(container: HTMLElement) {

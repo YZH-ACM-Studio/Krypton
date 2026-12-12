@@ -1,135 +1,122 @@
-/**
- * claimTemporaryAccount tests — verify record-transfer atomicity.
- *
- * Uses an in-memory MongoDB. We pre-populate `user`, `record`, and
- * `document.status` collections with a temp account holding some records,
- * then exercise the claim logic and assert all references are re-pointed.
- *
- * The real `claimTemporaryAccount` lives in src/binding.ts and uses dynamic
- * imports of hydrooj. To keep this test focused on the algorithm and avoid
- * booting hydrooj, we re-implement the documented behavior here and verify
- * the contract. Any divergence between this test and src/binding.ts should
- * be considered a regression in the implementation.
- */
+import { rejects } from 'node:assert/strict';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
-import { describe, it, before, after } from 'node:test';
-import { MongoClient, ObjectId } from 'mongodb';
+import { MongoClient, ObjectId, type Collection } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import * as framework from '@hydrooj/framework';
 
-const HAS_MEMORY_SERVER = (() => {
-    try {
-        require.resolve('mongodb-memory-server');
-        return true;
-    } catch {
-        return false;
-    }
-})();
+const tempUid = 9000001;
+const realUid = 1234;
+const reviewer = 2;
+const requestId = new ObjectId();
+const schoolId = new ObjectId();
+const identity = { studentIdInput: '202601001', realNameInput: '测试学生' };
 
-describe('claimTemporaryAccount', { skip: !HAS_MEMORY_SERVER }, () => {
-    let memServer: any = null;
-    let client: MongoClient | null = null;
-    let db: any = null;
+describe('temporary account claims', () => {
+    let server: MongoMemoryServer;
+    let client: MongoClient;
+    let users: Collection<{ _id: number; isTemporary?: boolean; claimedAt?: Date; claimedBy?: number }>;
+    let records: Collection<{ uid: number; pid: number }>;
+    let requests: Collection;
+    let binding: typeof import('../src/binding');
 
-    const TEMP_UID = 9000001;
-    const REAL_UID = 1234;
+    before(async () => {
+        server = await MongoMemoryServer.create();
+        client = await MongoClient.connect(server.getUri());
+        const db = client.db('claim_test');
+        users = db.collection('user');
+        records = db.collection('record');
+        requests = db.collection('userbind.binding_requests');
+        await db.collection('userbind.students').insertOne({
+            domainId: 'system',
+            schoolId,
+            studentId: identity.studentIdInput,
+            realName: identity.realNameInput,
+            boundUserId: realUid,
+        });
 
-    before(
-        async () => {
-            if (!HAS_MEMORY_SERVER) return;
-            const { MongoMemoryServer } = require('mongodb-memory-server');
-            memServer = await MongoMemoryServer.create();
-            client = new MongoClient(memServer.getUri());
-            await client.connect();
-            db = client.db('claim_test');
-
-            await db.collection('user').insertMany([
-                {
-                    _id: TEMP_UID,
-                    uname: 'temp_xxx',
-                    priv: 4,
-                    isTemporary: true,
-                    tempStudentIdInput: '202301001',
-                    tempRealNameInput: '张三',
-                },
-                { _id: REAL_UID, uname: 'zhangsan', priv: 4 },
-            ]);
-            // Some records owned by the temp account.
-            for (let i = 0; i < 5; i++) {
-                await db.collection('record').insertOne({
-                    _id: new ObjectId(),
-                    uid: TEMP_UID,
-                    pid: 100 + i,
-                    lang: 'cpp',
-                    status: 1,
-                    contest: new ObjectId(),
-                });
-            }
-            // A contest status doc for the temp account.
-            await db.collection('document.status').insertOne({
-                domainId: 'system',
-                docType: 30,
-                docId: new ObjectId(),
-                uid: TEMP_UID,
-                score: 80,
-            });
-            // A message to the temp account.
-            await db.collection('message').insertOne({
-                _id: new ObjectId(),
-                to: TEMP_UID,
-                from: 1,
-                content: 'welcome',
-            });
-        },
-        { timeout: 60000 },
-    );
+        const Module = require('module');
+        const originalLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === 'hydrooj') return { ...framework, db, ObjectId, UserModel: { coll: users } };
+            if (request === 'hydrooj/src/model/record') return { __esModule: true, default: { coll: records } };
+            if (request === './binding-notification') return {};
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            binding = require('../src/binding');
+        } finally {
+            Module._load = originalLoad;
+        }
+    });
 
     after(async () => {
         await client?.close();
-        await memServer?.stop();
+        await server?.stop();
     });
 
-    /** Test-port of claimTemporaryAccount documented behavior. */
-    async function claim(tempUid: number, realUid: number) {
-        const r1 = await db
-            .collection('record')
-            .updateMany({ uid: tempUid }, { $set: { uid: realUid, _claimedFromTemp: tempUid, _claimedAt: new Date() } });
-        await db.collection('document.status').updateMany({ uid: tempUid }, { $set: { uid: realUid } });
-        await db.collection('message').updateMany({ to: tempUid }, { $set: { to: realUid } });
-        await db.collection('message').updateMany({ from: tempUid }, { $set: { from: realUid } });
-        await db.collection('user').updateOne({ _id: tempUid }, { $set: { priv: 0, _claimedBy: realUid, _claimedAt: new Date() } });
-        return { recordsTransferred: r1.modifiedCount };
-    }
-
-    it('re-points all records to the real account', async () => {
-        const beforeCount = await db.collection('record').countDocuments({ uid: TEMP_UID });
-        expect(beforeCount).to.equal(5);
-        const result = await claim(TEMP_UID, REAL_UID);
-        expect(result.recordsTransferred).to.equal(5);
-        const tempLeft = await db.collection('record').countDocuments({ uid: TEMP_UID });
-        const realNow = await db.collection('record').countDocuments({ uid: REAL_UID });
-        expect(tempLeft).to.equal(0);
-        expect(realNow).to.equal(5);
+    beforeEach(async () => {
+        await users.deleteMany({});
+        await records.deleteMany({});
+        await requests.deleteMany({});
+        await users.insertMany([{ _id: tempUid, isTemporary: true }, { _id: realUid }]);
+        await records.insertMany([{ uid: tempUid, pid: 1 }, { uid: tempUid, pid: 2 }, { uid: 99, pid: 3 }]);
+        await requests.insertOne({
+            _id: requestId,
+            domainId: 'system',
+            schoolId,
+            ...identity,
+            userId: realUid,
+            claimTempUserId: tempUid,
+            status: 'pending',
+        });
     });
 
-    it('records carry _claimedFromTemp marker for audit', async () => {
-        const sample = await db.collection('record').findOne({ uid: REAL_UID });
-        expect(sample._claimedFromTemp).to.equal(TEMP_UID);
-        expect(sample._claimedAt).to.be.instanceOf(Date);
+    it('transfers only the source submissions before recording the claim', async () => {
+        expect(await binding.claimTemporaryAccount(tempUid, realUid)).to.deep.equal({ recordsTransferred: 2 });
+        expect(await records.distinct('pid', { uid: realUid })).to.have.members([1, 2]);
+        expect(await records.countDocuments({ uid: tempUid })).to.equal(0);
+        expect(await records.countDocuments({ uid: 99 })).to.equal(1);
+        const temp = await users.findOne({ _id: tempUid });
+        expect(temp?.claimedBy).to.equal(realUid);
+        expect(temp?.claimedAt).to.be.instanceOf(Date);
+        expect(temp).not.to.have.property('pendingClaimUid');
+        await rejects(binding.claimTemporaryAccount(tempUid, 99), framework.ValidationError);
     });
 
-    it('contest tsdocs are re-pointed too', async () => {
-        const docs = await db.collection('document.status').find({ uid: REAL_UID }).toArray();
-        expect(docs).to.have.lengthOf(1);
-        expect(docs[0].score).to.equal(80);
+    it('accepts a successful transfer with no submissions', async () => {
+        await records.deleteMany({ uid: tempUid });
+        expect(await binding.claimTemporaryAccount(tempUid, realUid)).to.deep.equal({ recordsTransferred: 0 });
+        expect((await users.findOne({ _id: tempUid }))?.claimedBy).to.equal(realUid);
     });
 
-    it('messages are re-pointed in both directions', async () => {
-        const msgs = await db.collection('message').find({ to: REAL_UID }).toArray();
-        expect(msgs).to.have.lengthOf.at.least(1);
+    it('keeps approval pending and retries the remaining submissions after a partial transfer', async (t) => {
+        const failure = new Error('record write interrupted');
+        const transfer = t.mock.method(records, 'updateMany', async () => {
+            await records.updateOne({ uid: tempUid }, { $set: { uid: realUid } });
+            throw failure;
+        });
+        await rejects(binding.approveBindingRequest(requestId, reviewer), (error) => error === failure);
+        expect(await users.findOne({ _id: tempUid })).not.to.have.any.keys('claimedBy', 'claimedAt');
+        expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
+        transfer.mock.restore();
+        await rejects(binding.claimTemporaryAccount(tempUid, 99), framework.ValidationError);
+        await binding.approveBindingRequest(requestId, reviewer);
+        expect(await records.countDocuments({ uid: realUid })).to.equal(2);
+        expect((await users.findOne({ _id: tempUid }))?.claimedBy).to.equal(realUid);
+        expect(await requests.findOne({ _id: requestId })).to.include({ status: 'approved', reviewedBy: reviewer });
     });
 
-    it('temp account is disabled (priv=0) and marked claimed', async () => {
-        const tempUser = await db.collection('user').findOne({ _id: TEMP_UID });
-        expect(tempUser.priv).to.equal(0);
-        expect(tempUser._claimedBy).to.equal(REAL_UID);
+    it('refuses to approve a transfer with an incomplete write count', async (t) => {
+        t.mock.method(records, 'updateMany', async () => ({ acknowledged: true, matchedCount: 2, modifiedCount: 1 }));
+        await rejects(binding.approveBindingRequest(requestId, reviewer), /incomplete temporary account transfer/i);
+        expect(await users.findOne({ _id: tempUid })).not.to.have.any.keys('claimedBy', 'claimedAt');
+        expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
+    });
+
+    it('keeps approval pending if the temporary account cannot be marked', async (t) => {
+        t.mock.method(users, 'updateOne', async () => ({ acknowledged: true, matchedCount: 0, modifiedCount: 0 }));
+        await rejects(binding.approveBindingRequest(requestId, reviewer), /temporary account/i);
+        expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
     });
 });

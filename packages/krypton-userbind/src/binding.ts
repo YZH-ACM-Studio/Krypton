@@ -888,24 +888,34 @@ export const computeEligibleExamContests = computeEligibleContests;
 // ─── Claim temporary account (Task 2 / Phase 1.6) ─────────────────────────
 
 export async function claimTemporaryAccount(tempUid: number, realUid: number): Promise<{ recordsTransferred: number }> {
-    const tempUser = await UserModel.coll.findOne({ _id: tempUid });
-    if (!tempUser) throw new NotFoundError(localizedErrorText`Temp user`);
-    if (!(tempUser as any).isTemporary) {
-        throw new ValidationError('user', null, localizedErrorText`Source UID is not a temporary account`);
+    if (tempUid === realUid) throw new ValidationError('user', null, localizedErrorText`不能认领自己的临时账号`);
+
+    // updateMany can stop midway. Keep the recipient fixed until all remaining records have moved.
+    const tempUser = await UserModel.coll.findOneAndUpdate(
+        { _id: tempUid, isTemporary: true, claimedBy: { $in: [null, realUid] }, pendingClaimUid: { $in: [null, realUid] } },
+        { $set: { pendingClaimUid: realUid } },
+        { projection: { claimedAt: 1 } },
+    );
+    if (!tempUser) {
+        if (!(await UserModel.coll.findOne({ _id: tempUid }, { projection: { _id: 1 } }))) throw new NotFoundError(localizedErrorText`Temp user`);
+        throw new ValidationError('user', null, localizedErrorText`该账号不是临时账号或已有其他认领人`);
     }
-    // Reassign all the temp user's records to the real user.
-    let recordsTransferred = 0;
-    try {
-        if (RecordModel?.coll) {
-            const res = await RecordModel.coll.updateMany({ uid: tempUid }, { $set: { uid: realUid } });
-            recordsTransferred = res.modifiedCount || 0;
-        }
-    } catch {
-        // RecordModel might not be exposed in all builds; best-effort.
+    rosterLogger.info('Temporary account claim started source=%d target=%d', tempUid, realUid);
+    const transfer = await RecordModel.coll.updateMany({ uid: tempUid }, { $set: { uid: realUid } });
+    if (!transfer.acknowledged || transfer.modifiedCount !== transfer.matchedCount) {
+        throw new Error(
+            `Incomplete temporary account transfer source=${tempUid} target=${realUid} matched=${transfer.matchedCount} modified=${transfer.modifiedCount}`,
+        );
     }
-    // Mark temp user as claimed (we don't delete to preserve audit trail).
-    await UserModel.coll.updateOne({ _id: tempUid }, { $set: { isTemporary: true, claimedBy: realUid, claimedAt: nowDate() } as any });
-    return { recordsTransferred };
+    const mark = await UserModel.coll.updateOne(
+        { _id: tempUid, isTemporary: true, pendingClaimUid: realUid },
+        { $set: { claimedBy: realUid, claimedAt: tempUser.claimedAt ?? nowDate() }, $unset: { pendingClaimUid: '' } },
+    );
+    if (mark.matchedCount !== 1) {
+        throw new Error(`Could not mark temporary account source=${tempUid} target=${realUid} transferred=${transfer.modifiedCount}`);
+    }
+    rosterLogger.info('Temporary account claimed source=%d target=%d records=%d', tempUid, realUid, transfer.modifiedCount);
+    return { recordsTransferred: transfer.modifiedCount };
 }
 
 /**

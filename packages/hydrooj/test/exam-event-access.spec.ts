@@ -50,6 +50,8 @@ hydro.model.user = { getById: async (_domainId: string, uid: number) => users.ge
 hydro.model.contest = {
     get: async (domainId: string, contestId: ObjectId) => {
         if (domainId !== 'system' || contestId.toHexString().endsWith('999')) throw new ContestNotFoundError(domainId, contestId);
+        if (contestId.toHexString().endsWith('502')) return { owner: 2, maintainer: [] };
+        if (contestId.toHexString().endsWith('503')) throw new Error('contest read failed');
         return { owner: 2, maintainer: [3] };
     },
 };
@@ -143,6 +145,22 @@ describe('ExamEvent school and role authorization', () => {
         const dangling = event({ type: 'krypton', contestId: new ObjectId('66b800000000000000000999') });
         await access.assertCanManageExamEvent('system', dangling, administrator);
         await access.assertCanManageExamEvent('system', dangling, owner);
+    });
+
+    it('lists only manageable activities when one linked contest is inaccessible to the collaborator', async () => {
+        const linked = (suffix: string) => event({ type: 'krypton', contestId: new ObjectId(`66b800000000000000000${suffix}`) });
+        const allowed = linked('501');
+        const denied = linked('502');
+        const dangling = linked('999');
+        const external = event();
+        const candidates = [allowed, denied, dangling, external];
+        const schools = await access.resolveExamEventSchoolScope('system', collaborator);
+        expect(await access.filterManageableExamEvents('system', candidates, collaborator, schools)).to.deep.equal([allowed, dangling, external]);
+        expect(await access.filterManageableExamEvents('system', candidates, collaborator, [])).to.deep.equal([]);
+        expect(await access.filterManageableExamEvents('system', candidates, administrator)).to.deep.equal(candidates);
+        expect(await rejects(() => access.assertCanManageExamEvent('system', denied, collaborator))).to.have.property('name', 'PermissionError');
+        expect(await rejects(() => access.filterManageableExamEvents('system', [allowed, linked('503')], collaborator, schools)))
+            .to.have.property('message', 'contest read failed');
     });
 
     it('admits a teacher listed only in staffUids and rejects a teacher who is not listed', async () => {

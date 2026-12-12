@@ -41,14 +41,18 @@ export function hideUnavailableExamEvent(
     }
 }
 
-export async function assertCanManageExamEvent(domainId: string, event: ExamEventDoc, actor: ExamEventActor): Promise<void> {
+async function checkEventManagement(
+    domainId: string, event: ExamEventDoc, actor: ExamEventActor, schoolScope?: ReadonlySet<string>,
+): Promise<void> {
     if (event.domainId !== domainId) throw new PermissionError(PERM.PERM_CREATE_EXAM_EVENT);
     if (!isExamInfrastructureAdmin(actor)) {
         if (!actor.hasPerm(PERM.PERM_CREATE_EXAM_EVENT)) throw new PermissionError(PERM.PERM_CREATE_EXAM_EVENT);
         if (event.ownerUid !== actor._id && !event.collaboratorUids.includes(actor._id)) {
             throw new PermissionError(PERM.PERM_CREATE_EXAM_EVENT);
         }
-        await assertExamEventSchoolAccess(domainId, event.schoolId, actor);
+        if (schoolScope) {
+            if (!schoolScope.has(event.schoolId.toHexString())) throw new PermissionError(PERM.PERM_CREATE_EXAM_EVENT);
+        } else await assertExamEventSchoolAccess(domainId, event.schoolId, actor);
     }
     if (event.contestId) {
         try {
@@ -58,6 +62,26 @@ export async function assertCanManageExamEvent(domainId: string, event: ExamEven
             throw error;
         }
     }
+}
+
+export async function assertCanManageExamEvent(domainId: string, event: ExamEventDoc, actor: ExamEventActor): Promise<void> {
+    await checkEventManagement(domainId, event, actor);
+}
+
+export async function filterManageableExamEvents(
+    domainId: string, events: ExamEventDoc[], actor: ExamEventActor, schoolIds?: ObjectId[],
+): Promise<ExamEventDoc[]> {
+    const scope = schoolIds && new Set(schoolIds.map((id) => id.toHexString()));
+    const visible = await Promise.all(events.map(async (event) => {
+        try {
+            await checkEventManagement(domainId, event, actor, scope);
+            return true;
+        } catch (error) {
+            if (error instanceof PermissionError) return false;
+            throw error;
+        }
+    }));
+    return events.filter((_, index) => visible[index]);
 }
 
 export async function assertExamEventCollaborators(

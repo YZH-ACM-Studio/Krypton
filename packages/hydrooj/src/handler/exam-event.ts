@@ -6,6 +6,7 @@ import { PERM } from '../model/builtin';
 import { AUDITED_EVENT_FIELDS, ExamEventAuditContext, runAuditedExamEventMutation } from '../model/exam-event-audit';
 import {
     assertCanManageExamEvent,
+    filterManageableExamEvents,
     hideUnavailableExamEvent,
     assertExamEventCollaborators,
     assertExamEventContestAccess,
@@ -154,11 +155,11 @@ export function translateExamEventError(error: unknown): never {
     throw error;
 }
 
-async function availableSchools(domainId: string, actor: typeof Handler.prototype.user) {
+async function availableSchools(domainId: string, actor: typeof Handler.prototype.user, schoolIds?: ObjectId[]) {
     const userbind = studentDirectory();
     const schools = isExamInfrastructureAdmin(actor)
         ? await userbind.listSchools(domainId)
-        : await Promise.all((await resolveExamEventSchoolScope(domainId, actor)).map((schoolId) => userbind.getSchool(domainId, schoolId)));
+        : await Promise.all((schoolIds ?? await resolveExamEventSchoolScope(domainId, actor)).map((schoolId) => userbind.getSchool(domainId, schoolId)));
     return schools
         .filter((school): school is NonNullable<typeof school> => school !== null)
         .map((school) => ({
@@ -182,13 +183,13 @@ class ExamEventCollectionHandler extends ExamEventBaseHandler {
         const domainId = String(this.domain._id);
         const admin = isExamInfrastructureAdmin(this.user);
         const schoolIds = admin ? undefined : await resolveExamEventSchoolScope(domainId, this.user);
-        const visible = await examEventService
+        const candidates = await examEventService
             .list(domainId, schoolIds, contestId ? 500 : 200, admin ? undefined : this.user._id, contestId)
             .toArray();
-        await Promise.all(visible.map((event) => assertCanManageExamEvent(domainId, event, this.user)));
+        const visible = await filterManageableExamEvents(domainId, candidates, this.user, schoolIds);
         this.response.body = {
             events: visible.map(serializeEvent),
-            schools: await availableSchools(domainId, this.user),
+            schools: await availableSchools(domainId, this.user, schoolIds),
             capability: { canManageAll: admin, canCreate: true },
         };
     }

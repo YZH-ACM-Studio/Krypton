@@ -407,6 +407,12 @@ function preloginPublicationIdentity(assignment: AssignmentRevision, publication
   return `${assignment.assignmentId}\0${assignment.revision}\0${assignment.fingerprint}\0${publicationRevision}`;
 }
 
+// 批次按座位分配和发布版本去重。失败重试还须核对当前活动、名单与分配指纹。
+function batchForPublication(batch: PreloginBatch, assignment: PreloginBatch['assignment'], publicationRevision: number): boolean {
+  return batch.assignment.assignmentId === assignment.assignmentId &&
+    batch.assignment.revision === assignment.revision && batch.publicationRevision === publicationRevision;
+}
+
 function preloginBatchReachedTerminalState(batch: PreloginBatch): boolean {
   if (batch.state !== 'dispatched' || batch.projection?.dispatchStatus !== 'complete' || batch.subjects.length !== batch.ticketCount) return false;
   return batch.projection.items.every((item) => retryableStatuses.has(item.status) || (item.status === 'applied' && item.stage === 'page_ready'));
@@ -1299,10 +1305,6 @@ function formatFailureReason(reason: string): string {
   return teacherCodeLabel(reason) || (HAS_CJK.test(reason) ? reason : UNKNOWN_TEACHER_ERROR);
 }
 
-function isExplicitTeacherFailure(message: string): boolean {
-  return /请求无效|访问被拒绝|没有管理|无权访问/.test(message);
-}
-
 function parseFieldValidationInner(message: string): string | null {
   const payload = message.replace(/^(?:请求无效：)+/, '').trim();
   const wrapped =
@@ -1725,6 +1727,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   const [preloginReadBusy, setPreloginReadBusy] = useState(false);
   const [preloginError, setPreloginError] = useState<string | null>(null);
   const [pendingConfirmRequestId, setPendingConfirmRequestId] = useState<string | null>(() => new URL(window.location.href).searchParams.get('requestId'));
+  const rejectedConfirm = useRef<{ requestId: string; message: string } | null>(null);
   const [holdLaunchAfterConfirm, setHoldLaunchAfterConfirm] = useState(() => Boolean(new URL(window.location.href).searchParams.get('requestId')));
   const [activeStep, setActiveStep] = useState<SeatPlanStepId | null>(readSeatPlanStepFromUrl);
   const workspaceLoadGenerationRef = useRef(0);
@@ -1893,17 +1896,34 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     [],
   );
 
-  const selectPreloginBatch = useCallback((batch: PreloginBatch) => {
+  const selectPreloginBatch = useCallback((batch: PreloginBatch | null) => {
     preloginBatchGenerationRef.current += 1;
     preloginBatchRef.current = batch;
     setPreloginBatch(batch);
-  }, []);
+    if (batch) {
+      writePreloginUrl({
+        batchId: batch.state === 'dispatched' ? batch.batchId : null,
+        requestId: batch.state === 'dispatching' ? batch.requestId : null,
+        retryRequestId: null,
+        retryProjectionRevision: null,
+      });
+    }
+  }, [writePreloginUrl]);
+
+  const findPreloginBatch = useCallback(async (id: string | null) => {
+    const payload = id === null
+      ? await apiObject(`${path}/prelogin-latest`)
+      : await apiObject(`${path}/prelogin-requests/${encodeURIComponent(requestId(id, '预登录 URL'))}`);
+    if (payload.batch === null) return null;
+    const batch = parsePreloginBatch(payload.batch, eventId);
+    if (id !== null && batch.requestId !== id) throw new Error('预登录确认响应身份不一致');
+    return batch;
+  }, [eventId, path]);
 
   const acceptPreloginBatch = useCallback(
     (
       batch: PreloginBatch,
       expected?: {
-        allowBatchSwitch?: boolean;
         batchId: string | null;
         generation: number;
       },
@@ -1915,30 +1935,25 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         return null;
       }
       const current = preloginBatchRef.current;
-      if (current && current.batchId !== batch.batchId && !expected?.allowBatchSwitch) return null;
+      if (current && current.batchId !== batch.batchId) return null;
       if (current) {
         const currentProjectionRevision = current.projection?.projectionRevision || 0;
         const incomingProjectionRevision = batch.projection?.projectionRevision || 0;
-        if (current.batchId === batch.batchId && (batch.revision < current.revision || incomingProjectionRevision < currentProjectionRevision)) {
+        if (batch.revision < current.revision || incomingProjectionRevision < currentProjectionRevision) {
           return current;
         }
-        if (
-          current.batchId === batch.batchId &&
-          batch.revision === current.revision &&
-          incomingProjectionRevision === currentProjectionRevision &&
-          batch.subjects.length < current.subjects.length
-        ) {
-          return current;
-        }
-        if (current.batchId === batch.batchId && batch.revision === current.revision && incomingProjectionRevision === currentProjectionRevision) {
+        if (batch.revision === current.revision && incomingProjectionRevision === currentProjectionRevision) {
+          if (batch.subjects.length < current.subjects.length) return current;
           for (let index = 0; index < current.subjects.length; index += 1) {
             const currentSubject = current.subjects[index];
             const incomingSubject = batch.subjects[index];
             if (currentSubject.state === 'redeemed' && incomingSubject?.state !== 'redeemed') return current;
           }
         }
+      } else {
+        preloginBatchGenerationRef.current += 1;
+        setPreloginBatchHistory((history) => history.length ? [batch, ...history.filter((item) => item.batchId !== batch.batchId)] : history);
       }
-      if (!current || current.batchId !== batch.batchId) preloginBatchGenerationRef.current += 1;
       preloginBatchRef.current = batch;
       setPreloginBatch(batch);
       return batch;
@@ -1954,6 +1969,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       };
       const payload = await apiObject(`${path}/prelogin-batches/${encodeURIComponent(batchId)}`);
       const batch = parsePreloginBatch(payload.batch, eventId);
+      if (batch.batchId !== batchId) throw new Error('预登录批次响应身份不一致');
       return acceptPreloginBatch(batch, expected);
     },
     [acceptPreloginBatch, eventId, path],
@@ -2000,16 +2016,9 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         if (!batch) return null;
         return batch.state === 'dispatching' ? resumeDispatchingPrelogin(batch) : batch;
       }
-      const payload = recoverRequestId
-        ? await apiObject(`${path}/prelogin-requests/${encodeURIComponent(requestId(recoverRequestId, '预登录 URL'))}`)
-        : await apiObject(`${path}/prelogin-latest`);
-      if (payload.batch === null) return null;
-      const batch = parsePreloginBatch(payload.batch, eventId);
-      if (current) {
-        selectPreloginBatch(batch);
-        if (batch.state === 'dispatched') writePreloginUrl({ batchId: batch.batchId, requestId: recoverRequestId ? null : undefined });
-        else writePreloginUrl({ batchId: null, requestId: batch.requestId });
-      }
+      const batch = await findPreloginBatch(recoverRequestId);
+      if (!current || !batch) return null;
+      selectPreloginBatch(batch);
       return batch.state === 'dispatching' ? resumeDispatchingPrelogin(batch) : batch;
     };
     void recover()
@@ -2018,10 +2027,34 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     return () => {
       current = false;
     };
-  }, [eventId, loadPreloginBatch, path, resumeDispatchingPrelogin, selectPreloginBatch, writePreloginUrl]);
+  }, [findPreloginBatch, loadPreloginBatch, resumeDispatchingPrelogin, selectPreloginBatch]);
+
+  const latest = workspace?.assignments[0] || null;
+  const latestV2 = latest?.schemaVersion === 2 ? latest : null;
+  const canonicalV2LockedUids = latestV2?.constraints.lockedAssignments.map((row) => row.boundUserId).sort((a, b) => a - b) || [];
+  const currentLockedUids = [...locked].sort((a, b) => a - b);
+  const dirty = Boolean(
+    latestV2 &&
+    (JSON.stringify(v2Draft) !== JSON.stringify(latestV2.assignments) || JSON.stringify(currentLockedUids) !== JSON.stringify(canonicalV2LockedUids)),
+  );
+
+  // 明确拒绝后仍按原请求查批次。只有查无批次时才能放弃该请求，重新预检。
+  const releaseRejectedConfirm = useCallback((id: string) => {
+    if (rejectedConfirm.current?.requestId !== id || preloginBatchRef.current) return false;
+    setPreloginError(rejectedConfirm.current.message);
+    rejectedConfirm.current = null;
+    setPreloginFactsFresh(false);
+    setPreloginPreparation(null);
+    setPreloginWorkflow(null);
+    setHoldLaunchAfterConfirm(false);
+    setActiveStep('preflight');
+    writePreloginUrl({ requestId: null, batchId: null, step: 'preflight' });
+    if (!dirty) void refreshWorkspace();
+    return true;
+  }, [dirty, refreshWorkspace, writePreloginUrl]);
 
   useEffect(() => {
-    if (preloginBatch || !pendingConfirmRequestId) return;
+    if (preloginBatch || !pendingConfirmRequestId || preloginBusy || preloginReadBusy) return;
     let current = true;
     let timer: number | null = null;
     const poll = async () => {
@@ -2031,25 +2064,19 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         return;
       }
       try {
-        const payload = await apiObject(`${path}/prelogin-requests/${encodeURIComponent(requestId(pendingConfirmRequestId, '预登录 URL'))}`);
+        const batch = await findPreloginBatch(pendingConfirmRequestId);
         if (!current) return;
-        if (payload.batch === null) {
-          timer = window.setTimeout(poll, 2000);
+        if (!batch) {
+          if (!releaseRejectedConfirm(pendingConfirmRequestId)) timer = window.setTimeout(poll, 2000);
           return;
         }
-        const batch = parsePreloginBatch(payload.batch, eventId);
+        setPreloginError(null);
         selectPreloginBatch(batch);
-        if (batch.state === 'dispatched') writePreloginUrl({ batchId: batch.batchId, requestId: null });
-        else writePreloginUrl({ batchId: null, requestId: batch.requestId });
         if (batch.state === 'dispatching') await resumeDispatchingPrelogin(batch);
       } catch (reason) {
         if (!current) return;
-        const message = reason instanceof Error ? reason.message : String(reason);
-        if (isExplicitTeacherFailure(message)) {
-          setPreloginError(message);
-          return;
-        }
-        timer = window.setTimeout(poll, 2000);
+        setPreloginError(reason instanceof Error ? reason.message : String(reason));
+        if (!isKnownHydroClientError(reason)) timer = window.setTimeout(poll, 2000);
       }
     };
     timer = window.setTimeout(poll, 2000);
@@ -2057,7 +2084,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       current = false;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [eventId, path, pendingConfirmRequestId, preloginBatch, resumeDispatchingPrelogin, selectPreloginBatch, writePreloginUrl]);
+  }, [findPreloginBatch, pendingConfirmRequestId, preloginBatch, preloginBusy, preloginReadBusy, releaseRejectedConfirm, resumeDispatchingPrelogin, selectPreloginBatch]);
 
   const loadPreloginBatchHistory = useCallback(async () => {
     setPreloginReadBusy(true);
@@ -2154,9 +2181,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     [load, path],
   );
 
-  const latest = workspace?.assignments[0] || null;
   const latestPlan = workspace?.seatPlans[0] || null;
-  const latestV2 = latest?.schemaVersion === 2 ? latest : null;
   const latestPlanV2 = latestPlan?.schemaVersion === 2 ? latestPlan : null;
   const latestV1 = latest?.schemaVersion === 1 ? latest : null;
   const latestPlanCurrent = workspace?.latestSeatPlanState === 'current';
@@ -2329,12 +2354,6 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   const filteredRows = rows.filter((row) =>
     `${row.studentId} ${row.realName} ${row.classroomId} ${row.seatLabel} ${row.sourceSeatId}`.toLowerCase().includes(search.toLowerCase()),
   );
-  const canonicalV2LockedUids = latestV2?.constraints.lockedAssignments.map((row) => row.boundUserId).sort((a, b) => a - b) || [];
-  const currentLockedUids = [...locked].sort((a, b) => a - b);
-  const dirty = Boolean(
-    latestV2 &&
-    (JSON.stringify(v2Draft) !== JSON.stringify(latestV2.assignments) || JSON.stringify(currentLockedUids) !== JSON.stringify(canonicalV2LockedUids)),
-  );
   const diagnostics = actionDiagnostics.length ? actionDiagnostics : latestV1?.diagnostics || latestPlan?.diagnostics || [];
   const eligibleV2Seats = latestV2
     ? latestV2.seatFacts.filter(
@@ -2403,6 +2422,11 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     preloginPreparation.publicationRevision === workspace.publicationRevision &&
     preloginPublicationIdentityRef.current === currentPreloginPublicationIdentity,
   );
+  const isCurrentPublicationBatch = (batch: PreloginBatch) => Boolean(
+    publishedPreparationAssignment && workspace && batchForPublication(batch, publishedPreparationAssignment, workspace.publicationRevision),
+  );
+  const viewingCurrentBatch = Boolean(preloginBatch && isCurrentPublicationBatch(preloginBatch));
+  const currentPublicationAlreadyConfirmed = viewingCurrentBatch || preloginBatchHistory.some(isCurrentPublicationBatch);
   const preloginBatchMatchesCurrentPublication = Boolean(
     workspaceFresh &&
     publishedAssignmentAudienceReady &&
@@ -2412,10 +2436,8 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     workspace &&
     !workspace.publishedRosterDrift?.changed &&
     preloginBatch.eventRevision === workspace.eventRevision &&
-    preloginBatch.assignment.assignmentId === publishedPreparationAssignment.assignmentId &&
-    preloginBatch.assignment.revision === publishedPreparationAssignment.revision &&
-    preloginBatch.assignment.fingerprint === publishedPreparationAssignment.fingerprint &&
-    preloginBatch.publicationRevision === workspace.publicationRevision,
+    viewingCurrentBatch &&
+    preloginBatch.assignment.fingerprint === publishedPreparationAssignment.fingerprint,
   );
   const preloginBatchAssignment = preloginBatch
     ? workspace?.assignments.find(
@@ -2439,7 +2461,6 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       ) || null
     : null;
   const preloginBatchRosterByUid = new Map((preloginBatchRoster?.entries || []).map((entry) => [entry.boundUserId, entry]));
-  const currentPublicationAlreadyConfirmed = Boolean(preloginBatch?.state === 'dispatched' && preloginBatchMatchesCurrentPublication);
 
   const loadPreloginFacts = useCallback(async () => {
     if (!publishedPreparationAssignment || workspace?.eventType !== 'krypton') throw new Error('当前考试不支持预登录');
@@ -2449,13 +2470,19 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     const workflow = parsePreloginWorkflow(payload.workflow);
     const v2WriterEnabled = boolean(payload.v2WriterEnabled, '跨教室预登录兼容写入门禁');
     const writerEnabled = boolean(payload.workflowWriterEnabled, '预登录兼容写入门禁');
+    // 从历史链接进入时，URL 指向的批次可能比本次发布的批次更早。
+    const selected = preloginBatchRef.current;
+    if (selected && !pendingConfirmRequestId && !batchForPublication(selected, preparation.assignment, preparation.publicationRevision)) {
+      const batch = await findPreloginBatch(null);
+      if (batch && batchForPublication(batch, preparation.assignment, preparation.publicationRevision)) selectPreloginBatch(batch);
+    }
     setPreloginPreparation(preparation);
     setPreloginWorkflow(workflow);
     setPreloginV2WriterEnabled(v2WriterEnabled);
     setPreloginWorkflowWriterEnabled(writerEnabled);
     setPreloginFactsFresh(true);
     return { preparation, workflow };
-  }, [eventId, path, publishedPreparationAssignment, workspace]);
+  }, [eventId, findPreloginBatch, path, pendingConfirmRequestId, publishedPreparationAssignment, selectPreloginBatch, workspace]);
 
   const loadPreloginTargetDraft = useCallback(async () => {
     setPreloginTargetFactsFresh(false);
@@ -2852,6 +2879,9 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
 
   const confirmPrelogin = useCallback(async () => {
     if (
+      preloginBusy ||
+      preloginReadBusy ||
+      (pendingConfirmRequestId && preloginBatchRef.current) ||
       !publishedPreparationAssignment ||
       !preloginFactsCurrent ||
       !preloginPreparation ||
@@ -2867,12 +2897,13 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     }
     const url = new URL(window.location.href);
     const canonicalRequestId = url.searchParams.has('requestId') ? requestId(url.searchParams.get('requestId'), '确认请求') : createRequestId();
-    writePreloginUrl({ requestId: canonicalRequestId, batchId: null });
+    rejectedConfirm.current = null;
+    if (preloginBatchRef.current) selectPreloginBatch(null);
+    writePreloginUrl({ requestId: canonicalRequestId, batchId: null, retryRequestId: null, retryProjectionRevision: null });
     setPreloginBusy(true);
     setPreloginError(null);
     const expected = {
-      allowBatchSwitch: true,
-      batchId: preloginBatchRef.current?.batchId || null,
+      batchId: null,
       generation: preloginBatchGenerationRef.current,
     };
     try {
@@ -2887,10 +2918,10 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       if (acceptPreloginBatch(batch, expected)) writePreloginUrl({ batchId: batch.batchId, requestId: null });
     } catch (reason) {
       const operationError = reason instanceof Error ? reason.message : String(reason);
+      if (isKnownHydroClientError(reason)) rejectedConfirm.current = { requestId: canonicalRequestId, message: operationError };
       try {
-        const recovered = await apiObject(`${path}/prelogin-requests/${encodeURIComponent(canonicalRequestId)}`);
-        if (recovered.batch !== null) {
-          const batch = parsePreloginBatch(recovered.batch, eventId);
+        const batch = await findPreloginBatch(canonicalRequestId);
+        if (batch) {
           if (!acceptPreloginBatch(batch, expected)) return;
           if (batch.state === 'dispatched') {
             writePreloginUrl({ batchId: batch.batchId, requestId: null });
@@ -2900,6 +2931,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
           await resumeDispatchingPrelogin(batch);
           return;
         }
+        if (releaseRejectedConfirm(canonicalRequestId)) return;
       } catch (recoveryReason) {
         const recoveryError = recoveryReason instanceof Error ? recoveryReason.message : String(recoveryReason);
         setPreloginError(`${operationError}；确认请求恢复查询失败：${recoveryError}`);
@@ -2913,14 +2945,20 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     currentPublicationAlreadyConfirmed,
     acceptPreloginBatch,
     eventId,
+    findPreloginBatch,
     path,
+    pendingConfirmRequestId,
+    preloginBusy,
+    preloginReadBusy,
     preloginFactsCurrent,
     preloginPreparation,
     preloginWorkflow,
     preloginV2WriterEnabled,
     preloginWorkflowWriterEnabled,
     publishedPreparationAssignment,
+    releaseRejectedConfirm,
     resumeDispatchingPrelogin,
+    selectPreloginBatch,
     writePreloginUrl,
   ]);
 
@@ -3037,7 +3075,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     ),
     preflight: Boolean(preloginFactsCurrent && preloginPreparation),
     lock: Boolean(preloginWorkflow?.network.ready),
-    launch: Boolean(preloginBatch),
+    launch: currentPublicationAlreadyConfirmed,
   };
   const firstIncompleteStep = ((): SeatPlanStepId => {
     if (publicContestBlocksSeating || !stepCompleted.roster) return 'roster';
@@ -4191,6 +4229,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                       variant={preloginFactsCurrent ? 'secondary' : 'primary'}
                       disabled={
                         preloginBusy ||
+                        preloginReadBusy ||
                         !workspaceFresh ||
                         !publishedAssignmentUsesCanonicalRoster ||
                         workspace?.eventLifecycle !== 'scheduled'
@@ -4337,7 +4376,9 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                   </details>
                   {!preloginBatchMatchesCurrentPublication ? (
                     <p className="rounded-md border border-warning-line bg-warning-soft p-2 text-xs text-warning-fg">
-                      这是历史发布版本的批次，仅供审计；不能对当前发布版本执行失败重试。
+                      {viewingCurrentBatch
+                        ? '活动信息或名单已变化，请核对当前座位分配后再重试。'
+                        : '这是历史发布版本的批次，仅供查看，不能重试。'}
                     </p>
                   ) : null}
                   <Button
@@ -4421,10 +4462,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                         type="button"
                         disabled={preloginBusy || preloginReadBusy || pendingRetryIdentity || pendingConfirmIdentity}
                         className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
-                        onClick={() => {
-                          selectPreloginBatch(batch);
-                          writePreloginUrl({ batchId: batch.batchId, requestId: null });
-                        }}
+                        onClick={() => selectPreloginBatch(batch)}
                       >
                         <span>
                           分配 r{batch.assignment.revision} · 发布 r{batch.publicationRevision} · 批次 r{batch.revision}
@@ -4446,21 +4484,22 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                   ))}
                 </div>
               ) : null}
-              {currentPublicationAlreadyConfirmed || preloginBatch ? (
+              {currentPublicationAlreadyConfirmed ? (
                 <p className="rounded-md border border-warning-line bg-warning-soft p-3 text-sm text-warning-fg">
-                  当前发布版本已有预登录批次，不能再点一键预启动。失败项用上方“只重试失败项”。若终端报已有活动考试会话，先到 Vigil
-                  作废该 UID 的会话。
+                  当前发布版本已有预登录批次，不能再点一键预启动。
+                  {!viewingCurrentBatch ? `请在历史批次中选择发布 r${workspace?.publicationRevision} 查看结果。` : null}
                 </p>
               ) : null}
               <StepFooter
                 sticky
                 left={rereadButton}
                 right={
-                  currentPublicationAlreadyConfirmed || preloginBatch ? null : (
+                  currentPublicationAlreadyConfirmed || (pendingConfirmIdentity && preloginBatch) ? null : (
                     <Button
                       variant="primary"
                       disabled={
                         preloginBusy ||
+                        preloginReadBusy ||
                         !preloginFactsCurrent ||
                         !preloginPreparation ||
                         !preloginWorkflow ||

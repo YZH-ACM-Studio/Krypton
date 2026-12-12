@@ -271,6 +271,16 @@ function preloginBatch(statuses: Array<{ status: string; stage: string }>) {
   };
 }
 
+function previousPublicationBatch() {
+  const batch = preloginBatch([{ status: 'failed', stage: 'launch' }]);
+  batch.publicationRevision = 2;
+  batch.batchId = '66b8000000000000000008ed';
+  batch.requestId = '55555555-5555-4555-8555-555555555555';
+  batch.projection.batchId = batch.batchId;
+  batch.projection.requestId = batch.requestId;
+  return batch;
+}
+
 function bootstrap(allowed = true): KryptonBootstrap {
   return {
     appName: 'Krypton',
@@ -2588,7 +2598,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByRole('button', { name: '下一步' })).not.toBeInTheDocument();
   });
 
-  it('recovers the same confirm request after the HTTP response is lost', async () => {
+  it.each(['lost response', 'explicit error'])('recovers a persisted batch after confirm returns %s', async (outcome) => {
     const preparation = preloginPreparation();
     const workflow = preloginWorkflow();
     const batch = preloginBatch([
@@ -2607,6 +2617,7 @@ describe('p2.5 exam seat assignment workspace', () => {
       }
       if (init?.method === 'POST' && url.endsWith('/prelogin/confirm')) {
         confirmCalls += 1;
+        if (outcome === 'explicit error') return hydroClientError(400, '确认时发生错误。');
         throw new TypeError('response lost');
       }
       if (url.endsWith(`/prelogin-requests/${request}`)) return json({ batch });
@@ -2632,16 +2643,62 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
+  it.each([false, true])('returns to preflight after a rejected confirm only once the batch is known absent (failed first lookup: %s)', async (failFirstLookup) => {
+    const accepted = preloginBatch([{ status: 'applied', stage: 'page_ready' }]);
+    accepted.eventRevision = 4;
+    const rejectedRequest = '77777777-7777-4777-8777-777777777777';
+    const confirms: string[] = [];
+    let lookups = 0;
+    let revision = 3;
+    vi.stubGlobal('crypto', { randomUUID: () => revision === 3 ? rejectedRequest : accepted.requestId });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/seat-plans')) return json({ ...PLAN_RESPONSE, event: { ...PLAN_RESPONSE.event, revision } });
+      if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
+      if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+      if (url.endsWith('/prelogin/prepare')) {
+        const preparation = { ...preloginPreparation(), eventRevision: revision };
+        return json({ preparation, workflow: preloginWorkflow(), v2WriterEnabled: true, workflowWriterEnabled: true });
+      }
+      if (url.endsWith('/prelogin/confirm')) {
+        confirms.push(JSON.parse(String(init?.body)).requestId);
+        if (confirms.length > 1) return json({ batch: accepted });
+        revision = 4;
+        return hydroClientError(400, '考试活动已变更，请重新预检。');
+      }
+      if (url.endsWith(`/prelogin-requests/${rejectedRequest}`)) {
+        lookups += 1;
+        if (failFirstLookup && lookups === 1) return hydroClientError(503, '批次查询暂不可用');
+        return json({ batch: null });
+      }
+      const assigned = assignedNetworkResponse(url);
+      if (assigned) return assigned;
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    const user = userEvent.setup();
+    renderPageAtStep('launch');
+    await openLaunchAfterReadyNetwork(user);
+    await user.click(screen.getByRole('button', { name: '一键预启动全部终端' }));
+    if (failFirstLookup) {
+      expect(await screen.findByText('确认请求未完成')).toBeInTheDocument();
+      expect(window.location.search).toContain(`requestId=${rejectedRequest}`);
+    }
+    await waitFor(() => expect(screen.getByRole('button', { name: '运行终端预检' })).toBeEnabled(), { timeout: 3500 });
+    expect(lookups).toBe(failFirstLookup ? 2 : 1);
+    expect(screen.getByText(/考试活动已变更/)).toBeInTheDocument();
+    expect(window.location.search).not.toContain('requestId=');
+    expect(window.location.search).toContain('step=preflight');
+    expect(screen.queryByText('确认范围')).not.toBeInTheDocument();
+    await openLaunchAfterReadyNetwork(user);
+    await user.click(screen.getByRole('button', { name: '一键预启动全部终端' }));
+    expect(await screen.findByText('成功 1')).toBeInTheDocument();
+    expect(confirms).toEqual([rejectedRequest, accepted.requestId]);
+  });
+
   it('retains an unresolved confirm request and locks history until the same request converges', async () => {
     const preparation = preloginPreparation();
     const workflow = preloginWorkflow();
-    const historical = preloginBatch([{ status: 'applied', stage: 'page_ready' }]);
-    historical.batchId = '66b8000000000000000008ed';
-    historical.requestId = '55555555-5555-4555-8555-555555555555';
-    if (historical.projection) {
-      historical.projection.batchId = historical.batchId;
-      historical.projection.requestId = historical.requestId;
-    }
+    const historical = previousPublicationBatch();
     const request = '77777777-7777-4777-8777-777777777777';
     const confirmBodies: Record<string, unknown>[] = [];
     vi.stubGlobal('crypto', { randomUUID: () => request });
@@ -3231,8 +3288,71 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByText('同一预登录批次版本返回了冲突内容')).not.toBeInTheDocument();
   });
 
-  it('does not create a second request for an already confirmed published assignment', async () => {
+  it('keeps a failed historical batch read-only and allows exactly one launch for the new publication', async () => {
+    const previous = previousPublicationBatch();
+    const accepted = preloginBatch([{ status: 'applied', stage: 'page_ready' }]);
+    vi.stubGlobal('crypto', { randomUUID: () => accepted.requestId });
+    const confirms: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
+      if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
+      if (url.endsWith('/prelogin-latest')) return json({ batch: previous });
+      if (url.endsWith('/prelogin/prepare')) return readyPreloginPrepareResponse();
+      if (url.endsWith('/prelogin/confirm')) {
+        confirms.push(JSON.parse(String(init?.body)).requestId);
+        return json({ batch: accepted });
+      }
+      if (url.endsWith('/prelogin-batches')) return json({ batches: [accepted, previous] });
+      const assigned = assignedNetworkResponse(url);
+      if (assigned) return assigned;
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    const user = userEvent.setup();
+    renderPageAtStep('launch');
+    await openLaunchAfterReadyNetwork(user);
+    expect(screen.getByRole('button', { name: '只重试 1 个失败项' })).toBeDisabled();
+    expect(screen.queryByText(/已有预登录批次，不能再点一键预启动/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '一键预启动全部终端' }));
+    expect(await screen.findByText('成功 1')).toBeInTheDocument();
+    expect(window.location.search).toContain(`batchId=${accepted.batchId}`);
+    await user.click(screen.getByRole('button', { name: '查看历史批次' }));
+    await screen.findByText(previous.requestId);
+    await user.click(historyBatchButton(previous.requestId));
+    expect(screen.getByText(`batch ${previous.batchId}`)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '一键预启动全部终端' })).not.toBeInTheDocument();
+    expect(confirms).toEqual([accepted.requestId]);
+  });
+
+  it('finds the confirmed current publication after opening an older batch link', async () => {
+    const previous = previousPublicationBatch();
+    const current = preloginBatch([{ status: 'failed', stage: 'launch' }]);
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
+      if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
+      if (url.endsWith(`/prelogin-batches/${previous.batchId}`)) return json({ batch: previous });
+      if (url.endsWith('/prelogin-latest')) return json({ batch: current });
+      if (url.endsWith('/prelogin/prepare')) return readyPreloginPrepareResponse();
+      const assigned = assignedNetworkResponse(url);
+      if (assigned) return assigned;
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', `/?step=launch&batchId=${previous.batchId}`);
+    renderPage();
+    await openLaunchAfterReadyNetwork(user);
+    expect(screen.getByText(`batch ${current.batchId}`)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '只重试 1 个失败项' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '一键预启动全部终端' })).not.toBeInTheDocument();
+    expect(requests.some((url) => url.endsWith('/prelogin/confirm'))).toBe(false);
+  });
+
+  it.each([3, 2])('does not create a second request for an already confirmed published assignment (event revision %i)', async (revision) => {
     const existing = preloginBatch([{ status: 'applied', stage: 'page_ready' }]);
+    existing.eventRevision = revision;
     let confirmPosts = 0;
     vi.stubGlobal(
       'fetch',

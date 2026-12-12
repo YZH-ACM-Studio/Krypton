@@ -1,8 +1,7 @@
 import { Logger } from '@hydrooj/utils';
-import type { Filter } from 'mongodb';
-import { localizedErrorText, ObjectId, PRIV, PrivilegeError, db } from 'hydrooj';
+import { localizedErrorText, NotFoundError, ObjectId, PRIV, PrivilegeError, db } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
-import { canEditCourseSubtree, courseNodeOf, type MindmapActor } from './course-nodes';
+import { canEditCourseSubtree, courseNodeInTree, courseNodeOf, type CourseNodeView, type MindmapActor } from './course-nodes';
 import { getMergedMap, mapsColl, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
 import type { KnowledgeMapDoc, MindmapMaterializeOptions, MindmapMaterializeResult, MindmapNode, MindmapPathVersion } from './types';
@@ -234,7 +233,7 @@ async function bumpMapVersion(mapId: ObjectId, expectedUpdatedAt: Date): Promise
     return now;
 }
 
-function descendantsOf(nodeId: string, nodes: MindmapNode[]): Set<string> {
+function indexChildren(nodes: MindmapNode[]): Map<string, string[]> {
     const children = new Map<string, string[]>();
     for (const node of nodes) {
         const parent = idString(node.parentId);
@@ -243,10 +242,13 @@ function descendantsOf(nodeId: string, nodes: MindmapNode[]): Set<string> {
         list.push(node._id.toHexString());
         children.set(parent, list);
     }
+    return children;
+}
+
+function descendantsOf(nodeId: string, children: Map<string, string[]>): Set<string> {
     const found = new Set<string>();
     const queue = [nodeId];
-    while (queue.length) {
-        const current = queue.shift()!;
+    for (const current of queue) {
         if (found.has(current)) conflict(localizedErrorText`当前导图已经存在环，拒绝继续修改`, 'existing-cycle');
         found.add(current);
         queue.push(...(children.get(current) || []));
@@ -469,11 +471,11 @@ export async function getPublicKnowledgeMapSnapshot(id: ObjectId | string): Prom
     const mapId = objectId(id, 'mapId');
     if (!sameId(map._id, mapId)) return null;
     const nodes = await nodesColl.find({ mapId: map._id }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
-    assertMapTree(map, nodes);
+    const { children } = indexMapTree(map, nodes);
     const hidden = new Set<string>();
     for (const node of nodes) {
         if (!sameId(node.parentId, map.rootNodeId) || node.courseVisibility === 'public') continue;
-        for (const descendant of descendantsOf(node._id.toHexString(), nodes)) hidden.add(descendant);
+        for (const descendant of descendantsOf(node._id.toHexString(), children)) hidden.add(descendant);
     }
     return { config: map, nodes: nodes.filter((node) => !hidden.has(node._id.toHexString())) };
 }
@@ -535,7 +537,7 @@ export async function updateKnowledgeMap(
     return updated;
 }
 
-function assertMapTree(map: KnowledgeMapDoc, nodes: MindmapNode[]): void {
+function indexMapTree(map: KnowledgeMapDoc, nodes: MindmapNode[]) {
     if (!nodes.length) throw new Error(`mindmap has no root map=${map._id}`);
     const mapId = map._id.toHexString();
     const byId = new Map<string, MindmapNode>();
@@ -553,10 +555,12 @@ function assertMapTree(map: KnowledgeMapDoc, nodes: MindmapNode[]): void {
             throw new Error(`mindmap parent missing map=${mapId} node=${node._id} parent=${node.parentId}`);
         }
     }
-    const reachable = descendantsOf(map.rootNodeId.toHexString(), nodes);
+    const children = indexChildren(nodes);
+    const reachable = descendantsOf(map.rootNodeId.toHexString(), children);
     if (reachable.size !== nodes.length) {
         throw new Error(`mindmap contains unreachable nodes map=${mapId} reachable=${reachable.size} total=${nodes.length}`);
     }
+    return { byId, children };
 }
 
 /* ─── tree access ─── */
@@ -860,7 +864,7 @@ export async function updateNode(
         const existing = canonicalStrings(current.tags || [], 'tags', 30, 80);
         if (!arraysEqual(tags, existing)) {
             const allNodes = await listAllNodes(mapId);
-            const affectedNodeIds = [...descendantsOf(id.toHexString(), allNodes)].map((nodeId) => new ObjectId(nodeId));
+            const affectedNodeIds = [...descendantsOf(id.toHexString(), indexChildren(allNodes))].map((nodeId) => new ObjectId(nodeId));
             const refs = await findReferencingProblems(mapId, affectedNodeIds);
             if (refs.length) {
                 conflict(localizedErrorText`该节点已被题目引用，不能直接修改标签`, 'referenced-tags-locked', refs.map(asProblemSummary));
@@ -962,7 +966,7 @@ export async function moveNode(
             if (source.id !== destination.id) requireAdmin(input.actor);
             else if (!canEditCourseSubtree(input.actor, source)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
         }
-        const subtree = descendantsOf(id.toHexString(), allNodes);
+        const subtree = descendantsOf(id.toHexString(), indexChildren(allNodes));
         if (subtree.has(newParentId.toHexString())) conflict(localizedErrorText`节点不能移动到自己的后代中`, 'descendant-parent');
         await assertReparentKeepsReferencedTags(mapId, node, newParentId, allNodes, subtree);
 
@@ -1081,28 +1085,35 @@ function difficultyOf(problem: { nSubmit?: number; nAccept?: number }): number {
     return 6;
 }
 
+interface NodeProblemScope {
+    mapId: ObjectId;
+    course: CourseNodeView | null;
+    nodes: MindmapNode[];
+}
+
+/** Authorize and enumerate against the same tree within this request. */
+export async function loadNodeProblemScope(mapId: ObjectId, nodeId: ObjectId): Promise<NodeProblemScope> {
+    const map = await getKnowledgeMap(mapId);
+    if (!map) throw new NotFoundError(localizedErrorText`mindmap`, String(mapId));
+    const { byId, children } = indexMapTree(map, await nodesColl.find({ mapId }).toArray());
+    const id = nodeId.toHexString();
+    const node = byId.get(id);
+    if (!node) throw new NotFoundError(localizedErrorText`导图节点`, id);
+    return {
+        mapId,
+        course: courseNodeInTree(map.rootNodeId, node, byId),
+        nodes: [...descendantsOf(id, children)].map((key) => byId.get(key)!),
+    };
+}
+
 export async function listProblemsForNode(
     domainId: string,
-    mapIdValue: ObjectId | string,
-    nodeId: ObjectId | string,
-    scope: Filter<any>,
+    { mapId, nodes }: NodeProblemScope,
     options: { includeHidden?: boolean } = {},
 ): Promise<PanelProblem[]> {
-    const map = await getMergedMap();
-    const mapId = objectId(mapIdValue, 'mapId');
-    if (!sameId(map._id, mapId)) conflict(localizedErrorText`导图不存在，请刷新后重试`, 'map-missing');
-    const node = await nodesColl.findOne({ _id: objectId(nodeId), mapId });
-    if (!node) throw new MindmapRequestError(localizedErrorText`导图节点不存在`);
-    const allNodes = await nodesColl.find({ mapId }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
-    const subtree = descendantsOf(node._id.toHexString(), allNodes);
-    const subtreeIds = [...subtree].map((id) => new ObjectId(id));
-    const manualDocIds: number[] = [];
-    for (const candidate of allNodes) {
-        if (!subtree.has(candidate._id.toHexString())) continue;
-        for (const docId of includedDocIds(candidate)) {
-            if (!manualDocIds.includes(docId)) manualDocIds.push(docId);
-        }
-    }
+    const subtreeIds = nodes.map((node) => node._id);
+    const subtree = new Set(subtreeIds.map((id) => id.toHexString()));
+    const manualDocIds = new Set(nodes.flatMap(includedDocIds));
     const visible = options.includeHidden ? {} : { hidden: { $ne: true } };
     const orClauses: Array<Record<string, unknown>> = [
         {
@@ -1113,18 +1124,16 @@ export async function listProblemsForNode(
             $or: [{ knowledgeNodeIds: { $in: subtreeIds } }, { 'managedAuthoring.selectedMindmapNodeIds': { $in: subtreeIds } }],
         },
     ];
-    if (manualDocIds.length) {
+    if (manualDocIds.size) {
         orClauses.push({
             docType: HYDRO_PROBLEM_DOCTYPE,
             domainId,
             ...visible,
-            docId: { $in: manualDocIds },
+            docId: { $in: [...manualDocIds] },
         });
     }
     const docs = await documentColl
-        .find({
-            $and: [scope, { $or: orClauses }],
-        })
+        .find({ $or: orClauses })
         .project({
             domainId: 1,
             pid: 1,
@@ -1137,11 +1146,10 @@ export async function listProblemsForNode(
             'managedAuthoring.selectedMindmapNodeIds': 1,
         })
         .toArray();
-    const manualSet = new Set(manualDocIds.map(String));
     return docs.map((doc: any) => {
         const sources: Array<'canonical' | 'manual'> = [];
         if (referencedNodeIds(doc).some((id) => subtree.has(id))) sources.push('canonical');
-        if (manualSet.has(String(doc.docId))) sources.push('manual');
+        if (manualDocIds.has(doc.docId)) sources.push('manual');
         return {
             ...asProblemSummary(doc),
             nSubmit: doc.nSubmit || 0,

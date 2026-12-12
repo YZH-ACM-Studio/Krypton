@@ -92,19 +92,24 @@ export async function courseNodeOf(nodeId: ObjectId | string): Promise<CourseNod
     if (id.equals(map.rootNodeId)) return null;
     const nodes = await nodesColl.find({ mapId: map._id }).toArray();
     const byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
-    let current = byId.get(id.toHexString());
-    if (!current) throw new MindmapRequestError(localizedErrorText`导图节点不存在`);
+    const node = byId.get(id.toHexString());
+    if (!node) throw new MindmapRequestError(localizedErrorText`导图节点不存在`);
+    return courseNodeInTree(map.rootNodeId, node, byId);
+}
+
+export function courseNodeInTree(rootNodeId: ObjectId, node: MindmapNode, byId: ReadonlyMap<string, MindmapNode>): CourseNodeView | null {
+    let current = node;
     const seen = new Set<string>();
     while (current.parentId) {
         const currentId = current._id.toHexString();
         if (seen.has(currentId)) throw new MindmapRequestError(localizedErrorText`知识图谱节点形成了环`);
         seen.add(currentId);
-        if (sameId(current.parentId, map.rootNodeId)) return toCourseView(current);
+        if (sameId(current.parentId, rootNodeId)) return toCourseView(current);
         const parent = byId.get(current.parentId.toHexString());
         if (!parent) throw new MindmapRequestError(localizedErrorText`知识图谱节点缺少父节点`);
         current = parent;
     }
-    if (sameId(current._id, map.rootNodeId)) return null;
+    if (sameId(current._id, rootNodeId)) return null;
     throw new MindmapRequestError(localizedErrorText`知识图谱节点不在总根下面`);
 }
 

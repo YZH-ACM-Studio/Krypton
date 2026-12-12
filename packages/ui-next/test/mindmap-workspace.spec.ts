@@ -68,8 +68,6 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
     expect(adminPage).to.include('<MindmapInspector');
     expect(adminPage).to.include('mutateKnowledgeMap');
     expect(adminPage).to.include('expectedMapUpdatedAt: config.updatedAt');
-    expect(adminPage).to.include("type MobilePane = 'outline' | 'preview' | 'inspector'");
-    expect(adminPage).to.include("setMobilePane('inspector')");
     for (const panel of ['outline', 'preview', 'inspector']) {
       expect(adminPage).to.include(`data-mindmap-panel="${panel}"`);
     }

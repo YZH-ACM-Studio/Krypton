@@ -20,7 +20,6 @@ import {
 import {
     canEditCourseSubtree,
     canSeeCourseNode,
-    courseNodeOf,
     getMergedMap,
     listCourseNodes,
     setCourseNodeSettings,
@@ -36,6 +35,7 @@ import {
     getNodeReferenceCounts,
     listAllNodes,
     listProblemsForNode,
+    loadNodeProblemScope,
     moveNode,
     searchProblemsForAdmin,
     updateKnowledgeMap,
@@ -55,12 +55,6 @@ function actorOf(user: ActorUser | null | undefined): MindmapActor {
         _id: typeof user?._id === 'number' ? user._id : 0,
         hasPriv: (...privileges: number[]) => (typeof user?.hasPriv === 'function' ? user.hasPriv(...privileges) === true : false),
     };
-}
-
-/** courseNodeOf uses this text only when the id is absent. Corruption and merge errors stay distinct. */
-function isAbsentMindmapNode(error: unknown): boolean {
-    if (!(error instanceof MindmapRequestError) || error.name !== 'MindmapRequestError') return false;
-    return error.message === '导图节点不存在';
 }
 
 function canExposeProblemMetadata(user: any, domainId: string): boolean {
@@ -471,19 +465,11 @@ class ProblemsApi extends Handler {
     @param('nodeId', Types.ObjectId)
     async get(_args: { domainId: string }, mapId: ObjectId, nodeId: ObjectId) {
         const domainId = String(this.domain?._id);
-        const map = await getKnowledgeMap(mapId);
-        if (!map) throw new NotFoundError(localizedErrorText`mindmap`, String(mapId));
-        let course: CourseNodeView | null;
-        try {
-            course = await courseNodeOf(nodeId);
-        } catch (error: unknown) {
-            if (!isAbsentMindmapNode(error)) throw error;
-            course = null;
-        }
-        if (!course || !(await canReadCourseProblems(actorOf(this.user as ActorUser), course, domainId))) {
+        const scope = await loadNodeProblemScope(mapId, nodeId);
+        if (!scope.course || !(await canReadCourseProblems(actorOf(this.user as ActorUser), scope.course, domainId))) {
             throw new NotFoundError(localizedErrorText`导图节点`, nodeId.toHexString());
         }
-        const problems = await listProblemsForNode(domainId, mapId, nodeId, {});
+        const problems = await listProblemsForNode(domainId, scope);
         this.response.body = { problems };
     }
 }
@@ -524,9 +510,8 @@ class AdminNodeProblemsApi extends AdminBase {
     @param('mapId', Types.ObjectId)
     @param('nodeId', Types.ObjectId)
     async get(_args: unknown, mapId: ObjectId, nodeId: ObjectId) {
-        const map = await getKnowledgeMap(mapId);
-        if (!map) throw new NotFoundError(localizedErrorText`mindmap`, String(mapId));
-        const problems = await listProblemsForNode(String(this.domain?._id), mapId, nodeId, {}, { includeHidden: true });
+        const scope = await loadNodeProblemScope(mapId, nodeId);
+        const problems = await listProblemsForNode(String(this.domain?._id), scope, { includeHidden: true });
         this.response.body = { problems };
     }
 }

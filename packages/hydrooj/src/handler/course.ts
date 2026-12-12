@@ -69,6 +69,7 @@ import {
     readStoredMindmapChapterSource,
     type MindmapChapterSourceNode,
 } from '../lib/course-mindmap-chapters';
+import { indexPinnedProblems, readPinnedDocIds } from '../lib/knowledge-pins';
 import { copiedCourseTitle } from '../lib/course-copy';
 import {
     parseCourseVideos,
@@ -516,14 +517,6 @@ async function resolveKnowledgeCourseNodeId(domainId: string, tid: ObjectId | nu
     return new ObjectId(canonical);
 }
 
-function readPinnedDocIds(value: unknown, field: string): number[] {
-    if (!Array.isArray(value)) throw new TypeError(`${field} must be an array`);
-    return value.map((id, index) => {
-        if (!Number.isSafeInteger(id) || id < 1) throw new TypeError(`${field}[${index}] is invalid`);
-        return id;
-    });
-}
-
 function readSubtreeNode(value: unknown, index: number): CourseSubtreeNode {
     if (!value || typeof value !== 'object') throw new TypeError(`teachNodes[${index}] must be an object`);
     const record = value as Record<string, unknown>;
@@ -616,12 +609,6 @@ function mindmapChapterSources(rootTitle: string, subtree: CourseSubtree): Mindm
     });
 }
 
-function rememberPinnedDoc(pinnedByDoc: Map<number, string[]>, docId: number, nodeId: string): void {
-    const selected = pinnedByDoc.get(docId) || [];
-    if (!selected.includes(nodeId)) selected.push(nodeId);
-    pinnedByDoc.set(docId, selected);
-}
-
 function appendMatchingNodeIds(target: Set<string>, value: unknown, field: string, allowed: Set<string>): void {
     if (value === undefined || value === null) return;
     if (!Array.isArray(value)) throw new TypeError(`${field} must be an array`);
@@ -659,11 +646,7 @@ async function courseMindmapForView(
     if (!course) throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`);
     const subtree = await loadBoundSubtree(nodeId);
     const allowed = new Set<string>([subtree.courseId, ...subtree.nodes.map((node) => node.id)]);
-    const pinnedByDoc = new Map<number, string[]>();
-    for (const docId of subtree.pinnedDocIds) rememberPinnedDoc(pinnedByDoc, docId, subtree.courseId);
-    for (const node of subtree.nodes) {
-        for (const docId of node.pinnedDocIds) rememberPinnedDoc(pinnedByDoc, docId, node.id);
-    }
+    const pinnedByDoc = indexPinnedProblems(subtree);
     const projection = [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'managedAuthoring'] as any;
     const visible = await problem.getListViewableAuthorized(domainId, pids, currentUser, projection, false, true);
     const problems: CourseMindmapProblemView[] = [];

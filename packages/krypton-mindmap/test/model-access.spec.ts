@@ -118,12 +118,6 @@ interface ModelApi {
         id: MindmapObjectId;
         expectedUpdatedAt: Date;
     }): Promise<void>;
-    listProblemsForNode(
-        domainId: string,
-        mapId: MindmapObjectId | string,
-        nodeId: MindmapObjectId | string,
-        scope: Record<string, unknown>,
-    ): Promise<Array<{ docId: number; sources: Array<'canonical' | 'manual'> }>>;
     getNodeReferenceCounts(mapId: MindmapObjectId | string, counted: NodeDocument[]): Promise<Record<string, number>>;
 }
 
@@ -315,6 +309,9 @@ const hydroojStub = {
     PrivilegeError,
     PermissionError,
     db: dbStub,
+    Handler: framework.Handler,
+    Types: framework.Types,
+    param: () => () => undefined,
 };
 
 function isMindmapFile(parent: NodeModule | undefined): boolean {
@@ -324,6 +321,7 @@ function isMindmapFile(parent: NodeModule | undefined): boolean {
 const originalLoad = Module._load;
 let mindmapModel: Record<string, unknown> | undefined;
 let loadError: unknown;
+let readPanel: (args: unknown, mapId: MindmapObjectId, nodeId: MindmapObjectId) => Promise<void>;
 
 try {
     const dbPath = require.resolve('../src/db.ts');
@@ -341,6 +339,11 @@ try {
     delete require.cache[courseNodesPath];
     require(dbPath);
     mindmapModel = require(modelPath) as Record<string, unknown>;
+    require('../src/handler.ts').applyHandlers({
+        Route(name: string, path: string, handler: { prototype: { get: typeof readPanel } }) {
+            if (name === 'mindmap_api_problems') readPanel = handler.prototype.get;
+        },
+    });
 } catch (caught) {
     loadError = caught;
 } finally {
@@ -362,7 +365,6 @@ function modelApi(): ModelApi {
         'updateNode',
         'moveNode',
         'deleteNode',
-        'listProblemsForNode',
         'getNodeReferenceCounts',
     ];
     const missing = required.filter((name) => typeof mindmapModel?.[name] !== 'function');
@@ -554,11 +556,49 @@ function isPermissionError(error: Error): boolean {
 
 let fixture = buildMerged();
 
+async function openPanel(nodeId: MindmapObjectId, uid = 0) {
+    const response: { body?: { problems: { docId: number; sources: string[] }[] } } = {};
+    const handler = { response, domain: { _id: DOMAIN_ID }, user: actor(uid, false) };
+    await readPanel.call(handler, {}, fixture.mapId, nodeId);
+    return response.body!.problems;
+}
+
 beforeEach(() => {
     fixture = buildMerged();
 });
 
 describe('merged knowledge graph model', () => {
+    it('reads the graph and its legacy marker once per node request and rechecks hidden courses', async (t) => {
+        const mapReads = t.mock.method(mapsColl, 'find');
+        const legacyChecks = t.mock.method(nodesColl, 'countDocuments');
+        const nodeReads = t.mock.method(nodesColl, 'find');
+        const singleNodeReads = t.mock.method(nodesColl, 'findOne');
+        const problemReads = t.mock.method(documentColl, 'find');
+        fixture.publicChild.problemIds = ['13'];
+        expect((await openPanel(fixture.publicCourse._id)).map((problem) => problem.docId)).to.deep.equal([13]);
+        expect([mapReads, legacyChecks, nodeReads, singleNodeReads, problemReads].map((method) => method.mock.callCount()))
+            .to.deep.equal([1, 1, 1, 0, 1]);
+
+        fixture.publicCourse.courseVisibility = 'hidden';
+        const denied = await callError(() => openPanel(fixture.publicChild._id));
+        expect(denied?.name).to.equal('NotFoundError');
+        expect(problemReads.mock.callCount()).to.equal(1);
+        expect((await openPanel(fixture.publicChild._id, 7)).map((problem) => problem.docId)).to.deep.equal([13]);
+        expect(nodeReads.mock.callCount()).to.equal(3);
+    });
+
+    it('rejects an invalid graph or missing node before querying problems', async (t) => {
+        const problemReads = t.mock.method(documentColl, 'find');
+        expect((await callError(() => openPanel(new ObjectId())))?.name).to.equal('NotFoundError');
+        fixture.hiddenGrand.parentId = new ObjectId();
+        expect((await callError(() => openPanel(fixture.publicChild._id)))?.message).to.include('parent missing');
+        fixture.hiddenGrand.parentId = fixture.hiddenGrand._id;
+        expect((await callError(() => openPanel(fixture.publicChild._id)))?.message).to.include('unreachable');
+        fixture.hiddenGrand.coursePins = [10];
+        expect((await callError(() => openPanel(fixture.publicChild._id)))?.name).to.equal('MindmapNotMergedError');
+        expect(problemReads.mock.callCount()).to.equal(0);
+    });
+
     it('lets a responsible teacher create inside their course and rejects another course', async () => {
         const api = modelApi();
         const teacher = actor(7, false);
@@ -722,7 +762,7 @@ describe('merged knowledge graph model', () => {
         if (denied) return;
         expect(node.problemIds).to.deep.equal(['13']);
 
-        const listed = await api.listProblemsForNode(DOMAIN_ID, fixture.mapId, node._id, {});
+        const listed = await openPanel(node._id);
         const panel = listed.find((item) => item.docId === 13);
         expect(panel === undefined, 'unmapped problem missing from the node panel').to.equal(false);
         if (!panel) return;

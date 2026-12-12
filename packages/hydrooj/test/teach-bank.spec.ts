@@ -82,6 +82,7 @@ interface Source {
     hidden: boolean;
     mapId: string;
     rootNodeId: string;
+    pinnedDocIds: number[];
     nodes: SourceNode[];
 }
 
@@ -631,6 +632,7 @@ after(() => {
 function cloneSources(): Source[] {
     return sources.map((course) => ({
         ...course,
+        pinnedDocIds: [...course.pinnedDocIds],
         nodes: course.nodes.map((knowledgeNode) => ({ ...knowledgeNode, pinnedDocIds: [...knowledgeNode.pinnedDocIds] })),
     }));
 }
@@ -713,6 +715,7 @@ function source(id: string, title: string, nodes: SourceNode[], hidden = false):
         hidden,
         mapId: id,
         rootNodeId: new ObjectId().toHexString(),
+        pinnedDocIds: [],
         nodes,
     };
 }
@@ -1104,6 +1107,7 @@ describe('teach bank', () => {
             hidden: false,
             mapId: mapId.toHexString(),
             rootNodeId: new ObjectId('66b900000000000000000022').toHexString(),
+            pinnedDocIds: [],
             nodes: [
                 node(nodeA.toHexString(), '树', 1, null, [3, 98]),
                 node(nodeB.toHexString(), '二叉树', 1, nodeA.toHexString(), [1]),
@@ -1115,6 +1119,7 @@ describe('teach bank', () => {
             hidden: true,
             mapId: otherMap.toHexString(),
             rootNodeId: secondRoot.toHexString(),
+            pinnedDocIds: [],
             nodes: [node(nodeC.toHexString(), '未挂题', 1, null)],
         });
         problems.push(
@@ -1167,6 +1172,7 @@ describe('teach bank', () => {
             hidden: false,
             mapId: mapId.toHexString(),
             rootNodeId: new ObjectId('66b900000000000000000043').toHexString(),
+            pinnedDocIds: [],
             nodes: [
                 node(parentId.toHexString(), '章', 0, null),
                 node(nodeA.toHexString(), '节', 0, parentId.toHexString(), [7]),
@@ -1189,6 +1195,59 @@ describe('teach bank', () => {
         expect(underParent.total).to.equal(1);
         expect(docIds(underParent)).to.deep.equal([7]);
         expect(underParent.items[0].nodePath).to.deep.equal(['章', '节']);
+    });
+
+    it('includes course-level pins once, keeps child placement and applies the problem ACL', async () => {
+        const mapId = new ObjectId();
+        const course = new ObjectId().toHexString();
+        const child = new ObjectId();
+        const chapter = new ObjectId().toHexString();
+        sources.push({
+            ...source(course, '隐藏课程', [
+                node(chapter, '章', 1, null, [27]),
+                node(child.toHexString(), '节', 1, chapter, [26, 27]),
+            ], true),
+            mapId: mapId.toHexString(),
+            rootNodeId: course,
+            pinnedDocIds: [25, 26, 27, 28, 29],
+        });
+        problems.push(
+            problem(25),
+            problem(26, { knowledgeMapId: mapId, knowledgeNodeIds: [child] }),
+            problem(27, { knowledgeMapId: mapId, managedAuthoring: { selectedMindmapNodeIds: [child] } }),
+            problem(28, { hidden: true, owner: OTHER }),
+            problem(29, { archivedAt: new Date() }),
+        );
+        const [entry] = await tree(teacher(), 'exam');
+        expect(entry.hidden).to.equal(true);
+        expect(entry.total).to.equal(3);
+        expect(entry.nodes[0].count).to.equal(2);
+        expect(entry.nodes[0].children[0].count).to.equal(2);
+
+        const query = { type: 'exam', course };
+        const page = await bank(teacher(), query);
+        expect(page.items.map((item) => [item.docId, item.courseId, item.nodePath])).to.deep.equal([
+            [27, course, ['章']],
+            [26, course, ['章', '节']],
+            [25, course, []],
+        ]);
+        expect(docIds(await bank(teacher(), { ...query, node: course }))).to.deep.equal([27, 26, 25]);
+        expect(docIds(await bank(teacher(), { ...query, node: chapter }))).to.deep.equal([27, 26]);
+        expect((await preview(teacher(), 25, 'exam')).item.courseId).to.equal(course);
+    });
+
+    it('rejects invalid course pins and disconnected cycles before querying the bank', async () => {
+        const course = source(new ObjectId().toHexString(), '课程', []);
+        sources.push(course);
+        course.pinnedDocIds = [0];
+        expect(await rejectionOf(() => tree(teacher(), 'exam'))).to.be.instanceOf(TypeError);
+
+        course.pinnedDocIds = [];
+        const left = new ObjectId().toHexString();
+        const right = new ObjectId().toHexString();
+        course.nodes.push(node(left, '甲', 0, right), node(right, '乙', 1, left));
+        expect(await rejectionOf(() => bank(teacher(), { type: 'exam' }))).to.be.instanceOf(TypeError);
+        expect(problemReads).to.deep.equal([]);
     });
 
     it('hides another teachers unshared problem until it is shared', async () => {

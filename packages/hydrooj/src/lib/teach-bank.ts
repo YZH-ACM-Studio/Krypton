@@ -14,6 +14,7 @@ import {
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { localizeError, localizedErrorText, type LocalizedErrorText, NotFoundError, ValidationError } from '../error';
 import { readProblemSchoolBank } from './teach-fields';
+import { indexPinnedProblems, readPinnedDocIds } from './knowledge-pins';
 import { parseProblemConfigObject } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
 import { parseConfig } from './testdataConfig';
@@ -116,16 +117,13 @@ interface Source {
     hidden: boolean;
     mapId: string;
     rootNodeId: string;
+    pinnedDocIds: number[];
     nodes: SourceNode[];
 }
 
-interface BuiltNode {
-    id: string;
-    title: string;
+interface BuiltNode extends SourceNode {
     path: string[];
-    ownPins: Set<number>;
-    pins: number[];
-    selfAndDescendants: string[];
+    preorder: number;
     children: BuiltNode[];
 }
 
@@ -137,9 +135,7 @@ interface IndexedSource {
     rootNodeId: string;
     roots: BuiltNode[];
     byId: Map<string, BuiltNode>;
-    preorder: BuiltNode[];
-    allNodeIds: string[];
-    allPins: number[];
+    pinnedByDoc: Map<number, Set<string>>;
 }
 
 interface ProblemHit {
@@ -184,12 +180,7 @@ function readSourceNode(value: unknown): SourceNode {
     else parentId = hexId(value.parentId, 'parent');
     if (typeof value.title !== 'string') throw new TypeError('teach knowledge node title is invalid');
     if (typeof value.order !== 'number' || !Number.isFinite(value.order)) throw new TypeError('teach knowledge node order is invalid');
-    if (!Array.isArray(value.pinnedDocIds)) throw new TypeError('teach knowledge pins are invalid');
-    const pinnedDocIds: number[] = [];
-    for (const pin of value.pinnedDocIds) {
-        if (typeof pin !== 'number' || !Number.isSafeInteger(pin) || pin < 1) throw new TypeError('teach knowledge pins are invalid');
-        pinnedDocIds.push(pin);
-    }
+    const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge node ${id} pins`);
     return { id, parentId, title: value.title, order: value.order, pinnedDocIds };
 }
 
@@ -206,7 +197,8 @@ function readSource(value: unknown): Source {
         if (node.id === rootNodeId) throw new TypeError(`teach knowledge node repeats the root node=${node.id}`);
         if (node.parentId === rootNodeId) node.parentId = null;
     }
-    return { courseId, title: value.title, hidden: value.hidden, mapId, rootNodeId, nodes };
+    const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge course ${courseId} pins`);
+    return { courseId, title: value.title, hidden: value.hidden, mapId, rootNodeId, pinnedDocIds, nodes };
 }
 
 async function loadSources(): Promise<Source[]> {
@@ -242,46 +234,17 @@ function indexSource(source: Source): IndexedSource {
     for (const list of byParent.values()) list.sort(compareNodes);
 
     const byId = new Map<string, BuiltNode>();
-    const preorder: BuiltNode[] = [];
-    const visiting = new Set<string>();
-
     function build(node: SourceNode, prefix: string[]): BuiltNode {
-        if (visiting.has(node.id)) throw new TypeError(`teach knowledge cycle node=${node.id}`);
-        visiting.add(node.id);
         const path = [...prefix, node.title];
-        const children = (byParent.get(node.id) ?? []).map((child) => build(child, path));
-        visiting.delete(node.id);
-        const ownPins = new Set(node.pinnedDocIds);
-        const pinSet = new Set<number>(ownPins);
-        const selfAndDescendants = [node.id];
-        for (const child of children) {
-            for (const pin of child.pins) pinSet.add(pin);
-            for (const id of child.selfAndDescendants) selfAndDescendants.push(id);
-        }
-        const built: BuiltNode = {
-            id: node.id,
-            title: node.title,
-            path,
-            ownPins,
-            pins: [...pinSet],
-            selfAndDescendants,
-            children,
-        };
+        const built: BuiltNode = { ...node, path, preorder: byId.size, children: [] };
         byId.set(node.id, built);
+        built.children = (byParent.get(node.id) ?? []).map((child) => build(child, path));
         return built;
     }
 
     const roots = (byParent.get(null) ?? []).map((node) => build(node, []));
-    function walk(nodes: BuiltNode[]): void {
-        for (const node of nodes) {
-            preorder.push(node);
-            walk(node.children);
-        }
-    }
-    walk(roots);
-    if (preorder.length !== source.nodes.length) throw new TypeError(`teach knowledge unreachable nodes map=${source.mapId}`);
-    const allPins = new Set<number>();
-    for (const node of preorder) for (const pin of node.ownPins) allPins.add(pin);
+    // With unique ids and one parent per node a cycle is unreachable from the roots.
+    if (byId.size !== source.nodes.length) throw new TypeError(`teach knowledge unreachable nodes map=${source.mapId}`);
     return {
         courseId: source.courseId,
         title: source.title,
@@ -290,9 +253,7 @@ function indexSource(source: Source): IndexedSource {
         rootNodeId: source.rootNodeId,
         roots,
         byId,
-        preorder,
-        allNodeIds: preorder.map((node) => node.id),
-        allPins: [...allPins],
+        pinnedByDoc: indexPinnedProblems(source),
     };
 }
 
@@ -309,17 +270,13 @@ function hitOf(doc: ProblemDoc): ProblemHit {
 }
 
 function directNodeIds(hit: ProblemHit, source: IndexedSource): Set<string> {
-    const direct = new Set<string>();
-    // Canonical node ids belong only to the problem's own map. Course pins are
-    // a separate membership and stay attached when knowledgeMapId is absent or elsewhere.
+    // A node can include a problem without a knowledgeMapId.
+    const direct = new Set(source.pinnedByDoc.get(hit.docId));
     if (hit.mapId === source.mapId) {
         if (hit.nodeIds.has(source.rootNodeId)) direct.add(source.rootNodeId);
         for (const id of hit.nodeIds) {
             if (source.byId.has(id)) direct.add(id);
         }
-    }
-    for (const [id, node] of source.byId) {
-        if (node.ownPins.has(hit.docId)) direct.add(id);
     }
     return direct;
 }
@@ -328,10 +285,12 @@ function placement(hit: ProblemHit, sources: readonly IndexedSource[]): { course
     for (const source of sources) {
         const direct = directNodeIds(hit, source);
         if (direct.size === 0) continue;
-        for (const node of source.preorder) {
-            if (direct.has(node.id)) return { courseId: source.courseId, nodePath: [...node.path] };
+        let first: BuiltNode | undefined;
+        for (const id of direct) {
+            const node = source.byId.get(id);
+            if (node && (!first || node.preorder < first.preorder)) first = node;
         }
-        if (direct.has(source.rootNodeId)) return { courseId: source.courseId, nodePath: [] };
+        return { courseId: source.courseId, nodePath: first ? [...first.path] : [] };
     }
     return { courseId: null, nodePath: [] };
 }
@@ -344,8 +303,14 @@ function countCourse(source: IndexedSource, hits: readonly ProblemHit[]): { tota
         const direct = directNodeIds(hit, source);
         if (direct.size === 0) continue;
         courseDocs.add(hit.docId);
-        for (const [id, node] of source.byId) {
-            if (node.selfAndDescendants.some((desc) => direct.has(desc))) perNode.get(id)?.add(hit.docId);
+        for (const id of direct) {
+            let node = source.byId.get(id);
+            while (node) {
+                const docs = perNode.get(node.id)!;
+                if (docs.has(hit.docId)) break;
+                docs.add(hit.docId);
+                node = node.parentId === null ? undefined : source.byId.get(node.parentId);
+            }
         }
     }
     const counts = new Map<string, number>();
@@ -487,11 +452,19 @@ function findCourse(sources: readonly IndexedSource[], courseId: string): Indexe
 
 function courseScope(source: IndexedSource, nodeId: string): { ids: string[]; pins: number[] } {
     if (nodeId === 'all' || nodeId.toLowerCase() === source.rootNodeId) {
-        return { ids: [source.rootNodeId, ...source.allNodeIds], pins: source.allPins };
+        return { ids: [source.rootNodeId, ...source.byId.keys()], pins: [...source.pinnedByDoc.keys()] };
     }
     const node = source.byId.get(nodeId.toLowerCase());
     if (!node) invalid('node', localizedErrorText`知识点不存在。`);
-    return { ids: node.selfAndDescendants, pins: node.pins };
+    const ids: string[] = [];
+    const pins = new Set<number>();
+    function collect(current: BuiltNode): void {
+        ids.push(current.id);
+        for (const pin of current.pinnedDocIds) pins.add(pin);
+        for (const child of current.children) collect(child);
+    }
+    collect(node);
+    return { ids, pins: [...pins] };
 }
 
 function courseMembershipFilter(source: IndexedSource, nodeId: string): Filter<ProblemDoc> {

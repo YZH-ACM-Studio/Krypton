@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
@@ -226,6 +226,20 @@ afterEach(() => {
 });
 
 describe('admin mindmap page on the merged tree', () => {
+  it('opens the inspector for the node selected in the preview', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const tabs = within(screen.getByRole('tablist', { name: '导图工作区面板' }));
+    await user.click(tabs.getByRole('tab', { name: '预览' }));
+    expect(tabs.getByRole('tab', { selected: true })).toHaveAccessibleName('预览');
+
+    const preview = within(screen.getByRole('region', { name: '实时预览' }));
+    fireEvent.click(await preview.findByText('实验室安全与防护'));
+    expect(tabs.getByRole('tab', { selected: true })).toHaveAccessibleName('检查器');
+    const inspector = within(screen.getByRole('complementary', { name: '节点检查器' }));
+    expect(inspector.getByRole('textbox', { name: '名称' })).toHaveValue('实验室安全与防护');
+  });
+
   it('does not offer creating a map', () => {
     renderPage();
     expect(screen.queryByRole('button', { name: /新建导图/ })).to.equal(null);

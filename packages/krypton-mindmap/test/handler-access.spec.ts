@@ -327,6 +327,9 @@ const modelStub = {
     },
     listAllNodes: async (requestedMapId: MindmapObjectId) => bootstrapNodes.filter((node) => node.mapId.equals(requestedMapId)),
     listKnowledgeMaps: async () => bootstrapMaps.slice(),
+    async loadNodeProblemScope(requestedMapId: MindmapObjectId, nodeId: MindmapObjectId) {
+        return { mapId: requestedMapId, course: await courseNodeOf(nodeId), nodes: [bootstrapNodes.find((node) => node._id.equals(nodeId))] };
+    },
     async listProblemsForNode(...args: unknown[]) {
         calls.listProblems.push(args);
         return sensitiveProblems;
@@ -781,7 +784,7 @@ describe('mindmap problem enumeration HTTP boundary', () => {
         expect(response.status).to.equal(200);
         expect(calls.canBrowse).to.deep.equal([]);
         expect(calls.listProblems).to.have.lengthOf(1);
-        expect(calls.listProblems[0]).to.deep.equal(['system', requestedMapId, nodeId, {}]);
+        expect(calls.listProblems[0]).to.deep.equal(['system', await modelStub.loadNodeProblemScope(requestedMapId, nodeId)]);
         expect(response.body).to.deep.equal({ problems: sensitiveProblems });
     });
 
@@ -790,7 +793,7 @@ describe('mindmap problem enumeration HTTP boundary', () => {
 
         expect(response.status).to.equal(200);
         expect(calls.assertDomain).to.deep.equal([]);
-        expect(calls.listProblems[0]).to.deep.equal(['system', requestedMapId, nodeId, {}]);
+        expect(calls.listProblems[0]).to.deep.equal(['system', await modelStub.loadNodeProblemScope(requestedMapId, nodeId)]);
     });
 
     it('does not list problems on a hidden course the caller cannot see', async () => {
@@ -805,7 +808,7 @@ describe('mindmap problem enumeration HTTP boundary', () => {
         const { mapId: requestedMapId, nodeId, response } = await dispatchProblemsApi(makeTeacher(), 'system', 'system', hiddenChildId);
 
         expect(response.status).to.equal(200);
-        expect(calls.listProblems[0]).to.deep.equal(['system', requestedMapId, nodeId, {}]);
+        expect(calls.listProblems[0]).to.deep.equal(['system', await modelStub.loadNodeProblemScope(requestedMapId, nodeId)]);
     });
 });
 
@@ -1003,7 +1006,8 @@ describe('mindmap administrator HTTP boundary', () => {
         expect(search.status, JSON.stringify(search.body)).to.equal(200);
         expect(associations.status, JSON.stringify(associations.body)).to.equal(200);
         expect(calls.searchProblems[0]).to.deep.equal(['course-a', new ObjectId(requestedMapId), 'graph']);
-        expect(calls.listProblems[0]).to.deep.equal(['course-a', new ObjectId(requestedMapId), new ObjectId(nodeId), {}, { includeHidden: true }]);
+        const scope = await modelStub.loadNodeProblemScope(new ObjectId(requestedMapId), new ObjectId(nodeId));
+        expect(calls.listProblems[0]).to.deep.equal(['course-a', scope, { includeHidden: true }]);
     });
 
     it('rejects legacy write fields and removed operations before calling the model', async () => {

@@ -353,6 +353,9 @@ const modelStub = {
         return counts;
     },
     listAllNodes: async (requestedMapId: MindmapObjectId) => graphNodes.filter((node) => node.mapId.equals(requestedMapId)),
+    async loadNodeProblemScope(requestedMapId: MindmapObjectId, nodeId: MindmapObjectId) {
+        return { mapId: requestedMapId, course: await courseNodeOf(nodeId), nodes: graphNodes };
+    },
     async listProblemsForNode() {
         return [];
     },

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ManualGradingPanel, parseManualGradingData } from '../src/pages/manual-grading';
 
 const initial = {
@@ -13,8 +13,31 @@ beforeEach(() => {
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
 });
+afterEach(() => {
+  window.history.replaceState(null, '', '/');
+  vi.unstubAllGlobals();
+});
 
 describe('embedded grading', () => {
+  it.each([
+    ['/d/class-a/teach/set-1', '/manage/grading/set-1', '/d/class-a/manage/grading/set-1'],
+    ['/d/class-a/manage/grading/set-1', '/d/class-a/manage/grading/set-1', '/d/class-a/manage/grading/set-1'],
+    ['/teach/set-1', '/manage/grading/set-1', '/manage/grading/set-1'],
+  ])('reads and writes grades in the same domain from %s', async (path, endpoint, expected) => {
+    window.history.replaceState(null, '', path);
+    fetchMock
+      .mockResolvedValueOnce(Response.json(initial))
+      .mockResolvedValueOnce(Response.json({ manualGrade: { score: 80, revision: 1 } }));
+    render(<ManualGradingPanel endpoint={endpoint} />);
+    fireEvent.change(await screen.findByLabelText('得分（0–100）'), { target: { value: '80' } });
+    await userEvent.setup().click(screen.getByRole('button', { name: '提交评分' }));
+    expect(await screen.findByText('已评分 80/100 · 第 1 次评分')).toBeVisible();
+    expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method ?? 'GET'])).toEqual([
+      [`${expected}?`, 'GET'],
+      [expected, 'POST'],
+    ]);
+  });
+
   it('writes to the grading endpoint and retains record and grade revision when revising', async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ manualGrade: { score: 80, revision: 1, comment: '正确' } }), { headers: { 'Content-Type': 'application/json' } }),

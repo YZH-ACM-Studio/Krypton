@@ -110,6 +110,19 @@ describe('resolveSudoChallengeUrl', () => {
     expect(resolveSudoChallengeUrl({ url: 'https://oj.example/user/sudo' }, HREF)).to.equal('https://oj.example/user/sudo');
   });
 
+  it('matches the path domain or dedicated host of the current permission request', () => {
+    const pathDomain = 'https://oj.example/d/math/domain/permission';
+    const hostDomain = 'https://math.example/domain/permission';
+    const expected = 'https://oj.example/d/math/user/sudo';
+    expect(resolveSudoChallengeUrl({ url: '/d/math/user/sudo' }, pathDomain)).toBe(expected);
+    expect(resolveSudoChallengeUrl({ url: expected }, pathDomain)).toBe(expected);
+    expect(resolveSudoChallengeUrl({ url: '/user/sudo' }, hostDomain)).toBe('https://math.example/user/sudo');
+    expect(() => resolveSudoChallengeUrl({ url: '/d/math/user/sudo' }, hostDomain)).toThrow(TypeError);
+    for (const url of ['/user/sudo', '/d/other/user/sudo', '/d/math/user/sudo?next=/x', '/d/math/user/sudo#step', 'https://other.example/d/math/user/sudo']) {
+      expect(() => resolveSudoChallengeUrl({ url }, pathDomain)).toThrow(TypeError);
+    }
+  });
+
   it('rejects challenge urls on a foreign origin', () => {
     expect(() => resolveSudoChallengeUrl({ url: 'https://evil.example/user/sudo' }, HREF)).to.throw('权限操作返回了无效的身份验证地址');
     expect(() => resolveSudoChallengeUrl({ url: '//evil.example/user/sudo' }, HREF)).to.throw('权限操作返回了无效的身份验证地址');

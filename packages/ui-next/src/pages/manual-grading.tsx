@@ -6,10 +6,9 @@ import { Input } from '@/components/ui/input';
 import { Page, PageHeader } from '@/components/ui/page';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Alert } from '@/components/ui/alert';
-import { getJson } from '@/pages/teach/api';
+import { getJson, postForm } from '@/pages/teach/api';
 import { EmptyState } from '@/components/ui/empty-state';
 import { useBootstrap } from '@/lib/bootstrap';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 interface ManualGrade {
   score?: string | number;
@@ -92,14 +91,8 @@ function GradeRow({ row, pid, endpoint }: { row: ManualGradingRow; pid: number; 
         comment,
         reason,
       });
-      const response = await fetchHydroResponse(endpoint, {
-        method: 'POST',
-        body,
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) throw new Error(await readHydroResponseError(response, '保存评分失败'));
-      setGrade(parseGradeResponse(await response.json()));
+      const response = await postForm(endpoint, body, '保存评分失败');
+      setGrade(parseGradeResponse(response));
       setReason('');
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '保存失败');

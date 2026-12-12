@@ -1,3 +1,5 @@
+import { domainPath } from './domain-path';
+
 export interface SudoReplayField {
   name: string;
   value: string;
@@ -54,7 +56,9 @@ export function resolveSudoChallengeUrl(payload: unknown, currentHref: string): 
   }
   const current = new URL(currentHref);
   const destination = new URL((payload as { url: string }).url, current);
-  if (destination.origin !== current.origin || destination.pathname !== '/user/sudo' || destination.search || destination.hash) {
+  // Hydro emits the root route for the system domain, including its /d/system/ alias.
+  const path = current.pathname.startsWith('/d/system/') ? '/user/sudo' : domainPath('/user/sudo', current.pathname);
+  if (destination.href !== new URL(path, current.origin).href) {
     throw new TypeError('权限操作返回了无效的身份验证地址');
   }
   return destination.href;

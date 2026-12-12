@@ -4,6 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
 import { RealPassManagePage } from '../src/pages/realpass-manage.tsx';
 
+vi.mock('@/components/ui/dialog', async (original) => ({
+  ...(await original<typeof import('@/components/ui/dialog')>()),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+}));
+
 function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
   return {
     appName: 'Krypton',
@@ -36,10 +41,53 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
 }
 
 afterEach(() => {
+  window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
 
 describe('real-pass management page', () => {
+  it.each(['', '/d/class-a'])('keeps edits, previews and links for the same problem ID in the selected domain (%s)', async (prefix) => {
+    const endpoint = `${prefix}/manage/realpass`;
+    window.history.replaceState(null, '', endpoint);
+    const conflict = () => jsonResponse({
+      error: { name: 'ConflictError', errorCode: 'ConflictError', code: 409, status: 409, params: [], message: '记录有变化' },
+    }, { status: 409 });
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(conflict())
+      .mockResolvedValueOnce(conflict())
+      .mockResolvedValueOnce(jsonResponse({
+        rows: [{ status: 'ok', line: '42 5 10', docId: 42, accepted: 5, submitted: 10 }],
+        summary: { total: 1, ok: 1, unmatched: 0, conflict: 0, invalid: 0, duplicate: 0 },
+      }))
+      .mockResolvedValueOnce(conflict());
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderPage({
+      pdocs: [{ docId: 42, title: '并查集', origStat: { accepted: 5, submitted: 10 } }],
+      page: 2, ppcount: 3, pcount: 1, q: 'A&B',
+    });
+    expect(screen.getByRole('link', { name: '并查集' })).toHaveAttribute('href', `${prefix}/p/42`);
+    expect(screen.getByRole('link', { name: '上一页' })).toHaveAttribute('href', `${endpoint}?page=1&q=A%26B`);
+    expect(screen.getByRole('link', { name: '下一页' })).toHaveAttribute('href', `${endpoint}?page=3&q=A%26B`);
+
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    await user.type(screen.getByPlaceholderText(/每行：题目ID/), '42 5 10');
+    await user.click(screen.getByRole('button', { name: '预览（不写入）' }));
+    await user.click(await screen.findByRole('button', { name: '确认写入（1 条）' }));
+
+    expect(fetchMock.mock.calls.map(([url, init]) => {
+      const body = init?.body as FormData;
+      return [url, body.get('operation'), body.get('docId') ?? body.get('target') ?? body.get('commit')];
+    })).toEqual([
+      [endpoint, 'set', '42'],
+      [endpoint, 'remove', '42'],
+      [endpoint, 'batch', 'false'],
+      [endpoint, 'batch', 'true'],
+    ]);
+  });
+
   it('renders recorded statistics, migration diagnostics and pagination from bootstrap data', () => {
     renderPage({
       pdocs: [

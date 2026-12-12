@@ -67,6 +67,9 @@ function sameKeys(left: ReadonlySet<string>, right: ReadonlySet<string>) {
 }
 
 async function postRoleOperation(endpoint: string, fields: Record<string, string>, permissions: readonly string[] = []) {
+  // The server may omit a redundant /d/.../ prefix on a domain's own host.
+  const permissionUrl = new URL(endpoint, window.location.href);
+  if (permissionUrl.origin !== window.location.origin) throw new Error('域权限写入地址必须与当前页面同源');
   const body = new URLSearchParams(fields);
   for (const permission of permissions) body.append('permissions', permission);
   const response = await fetchHydroResponse(endpoint, {
@@ -79,7 +82,7 @@ async function postRoleOperation(endpoint: string, fields: Record<string, string
     body,
   });
   if (response.redirected) {
-    const sudoUrl = resolveSudoChallengeUrl({ url: response.url }, window.location.href);
+    const sudoUrl = resolveSudoChallengeUrl({ url: response.url }, permissionUrl.href);
     if (!sudoUrl) throw new Error('权限操作发生了非预期重定向');
     window.location.assign(sudoUrl);
     throw new Error('正在跳转到身份验证页面…');
@@ -88,7 +91,7 @@ async function postRoleOperation(endpoint: string, fields: Record<string, string
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) throw new Error('服务器未返回明确的 JSON 成功结果');
   const payload: unknown = await response.json();
-  const sudoUrl = resolveSudoChallengeUrl(payload, window.location.href);
+  const sudoUrl = resolveSudoChallengeUrl(payload, permissionUrl.href);
   if (sudoUrl) {
     window.location.assign(sudoUrl);
     throw new Error('正在跳转到身份验证页面…');

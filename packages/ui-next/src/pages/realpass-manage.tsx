@@ -19,6 +19,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 interface OriginalContestStats {
@@ -87,15 +88,15 @@ function messageFromError(error: unknown): string {
 async function postOp<T = Record<string, unknown>>(fields: Record<string, string>): Promise<T> {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) form.append(k, v);
-  const res = await fetchHydroResponse('/manage/realpass', {
+  const res = await fetchHydroResponse(domainPath('/manage/realpass'), {
     method: 'POST',
     body: form,
     headers: { Accept: 'application/json' },
   });
-  if (!res.ok) throw new Error(await readHydroResponseError(res, '实名管理操作失败'));
-  const body: unknown = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(await readHydroResponseError(res, '赛时通过率管理操作失败'));
+  const body: unknown = await res.json();
   const error = (body as { error?: unknown } | null)?.error;
-  if (error) throw new Error('实名管理响应包含错误标记');
+  if (error) throw new Error('赛时通过率管理响应包含错误标记');
   return body as T;
 }
 
@@ -141,6 +142,7 @@ export function RealPassManagePage() {
   const pdocs = data.pdocs || [];
   const page = data.page || 1;
   const migration = data.migration;
+  const pageHref = (pageNumber: number) => domainPath(`/manage/realpass?page=${pageNumber}${data.q ? `&q=${encodeURIComponent(data.q)}` : ''}`);
 
   const [target, setTarget] = useState('');
   const [accepted, setAccepted] = useState('');
@@ -413,7 +415,7 @@ export function RealPassManagePage() {
                 <TableRow key={String(p.docId)}>
                   <TableCell className="whitespace-nowrap font-mono text-xs">{p.pid || `#${p.docId}`}</TableCell>
                   <TableCell className="max-w-0">
-                    <a href={`/p/${p.pid || p.docId}`} title={p.title} className="block min-w-0 truncate text-sm text-fg hover:text-brand-fg hover:underline">
+                    <a href={domainPath(`/p/${p.pid || p.docId}`)} title={p.title} className="block min-w-0 truncate text-sm text-fg hover:text-brand-fg hover:underline">
                       {p.title}
                     </a>
                   </TableCell>
@@ -456,7 +458,7 @@ export function RealPassManagePage() {
         <div className="flex items-center justify-center gap-2">
           {page > 1 ? (
             <Button asChild variant="secondary" size="sm">
-              <a href={`/manage/realpass?page=${page - 1}${data.q ? `&q=${encodeURIComponent(data.q)}` : ''}`}>上一页</a>
+              <a href={pageHref(page - 1)}>上一页</a>
             </Button>
           ) : (
             <Button variant="secondary" size="sm" disabled>
@@ -468,7 +470,7 @@ export function RealPassManagePage() {
           </span>
           {page < data.ppcount ? (
             <Button asChild variant="secondary" size="sm">
-              <a href={`/manage/realpass?page=${page + 1}${data.q ? `&q=${encodeURIComponent(data.q)}` : ''}`}>下一页</a>
+              <a href={pageHref(page + 1)}>下一页</a>
             </Button>
           ) : (
             <Button variant="secondary" size="sm" disabled>

@@ -771,6 +771,15 @@ describe('teach participants', () => {
         expect(cachedHandler === null).to.equal(false);
     });
 
+    it('rejects an unknown participant route type before reading the roster', async () => {
+        const id = new ObjectId();
+        useContest(contestDocument(id, 'homework'));
+        const error = await rejectionOf(() => invoke(manager('homework'), 'quiz', id));
+        expect(error).to.have.property('name', 'NotFoundError');
+        expect(errorText(error)).to.include('题目集不存在');
+        expect(calls).to.deep.equal([]);
+    });
+
     it('rejects a maintainer who cannot manage student records', async () => {
         const id = new ObjectId();
         const cases: ManageCase[] = [

@@ -4,9 +4,9 @@ import {
     isRecord,
     effectiveProblemKind,
     isTeachKindAllowed,
+    isTeachType,
     judgePointMaximum,
     parseProblemKind,
-    parseTeachType,
     TEACH_ALLOWED_KINDS,
     type ProblemKind,
     type TeachType,
@@ -459,14 +459,8 @@ function parseExclude(value: unknown): number[] {
 }
 
 function teachType(value: unknown): TeachType {
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') {
-            invalid('type', localizedErrorText`题目集类型无效。`);
-        }
-        throw error;
-    }
+    if (!isTeachType(value)) invalid('type', localizedErrorText`题目集类型无效。`);
+    return value;
 }
 
 function parseBankQuery(args: Record<string, unknown>): BankQuery {

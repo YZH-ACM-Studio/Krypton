@@ -1,39 +1,16 @@
+import assert from 'node:assert/strict';
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { PERM, PRIV } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { ContestNotFoundError, getLocalizedErrorMetadata, TrainingNotFoundError, type HydroError } from '../src/error';
+import type { TeachActor } from '../src/lib/teach-access';
+import * as fields from '../src/lib/teach-fields';
 
-// PLAN shows a static import. The modules do not exist yet, and a static import
-// would fail this lane's tsc gate inside the test file. Load them at runtime.
-// This line matches @hydrooj/register's CJS strip so __filename stays defined.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
-
-type TeachType = 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
-type TeachRole = 'owner' | 'maintainer' | 'admin';
-
-interface TeachActor {
-    _id: number;
-    own: (doc: { owner: number; maintainer?: number[] }, exact?: boolean) => boolean;
-    hasPerm: (...perm: bigint[]) => boolean;
-    hasPriv: (...priv: number[]) => boolean;
-}
-
-interface TeachFieldsModule {
-    readSchoolShared: (raw: unknown) => unknown;
-    readCopiedFrom: (raw: unknown) => unknown;
-    readProblemSchoolBank: (raw: unknown) => unknown;
-}
-
-interface TeachAccessModule {
-    canManageTeachContainer: (actor: TeachActor, type: TeachType, doc: { owner: number; maintainer?: number[] }) => boolean;
-    canCreateTeachType: (actor: TeachActor, type: TeachType) => boolean;
-    teachRoleOf: (actor: TeachActor, doc: { owner: number; maintainer?: number[] }) => TeachRole;
-    loadTeachContainer: (domainId: string, type: TeachType, id: ObjectId) => Promise<unknown>;
-    assertTeachManage: (domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) => Promise<unknown>;
-}
 
 interface ModelCall {
     domainId: string;
@@ -45,14 +22,6 @@ interface InvalidSample {
     value: unknown;
 }
 
-const FIELD_EXPORTS = ['readSchoolShared', 'readCopiedFrom', 'readProblemSchoolBank'] as const satisfies readonly (keyof TeachFieldsModule)[];
-const ACCESS_EXPORTS = [
-    'canManageTeachContainer',
-    'canCreateTeachType',
-    'teachRoleOf',
-    'loadTeachContainer',
-    'assertTeachManage',
-] as const satisfies readonly (keyof TeachAccessModule)[];
 const BASE_RULES = ['acm', 'oi', 'ioi', 'ledo', 'strictioi', 'exam', 'homework'] as const;
 const domainId = 'teach-domain';
 
@@ -63,48 +32,6 @@ let contestDoc: Record<string, unknown> | null | undefined = null;
 let trainingDoc: Record<string, unknown> | null = null;
 let contestFailure: Error | null = null;
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
-
-const hydroHost = global as { Hydro?: { model?: object } };
-if (!hydroHost.Hydro) hydroHost.Hydro = { model: {} };
-if (!hydroHost.Hydro.model) hydroHost.Hydro.model = {};
-// builtin assigns global.Hydro.model at import time, so it has to load after that object exists.
-const { PERM, PRIV } = requireFromTest('../src/model/builtin.ts') as typeof import('../src/model/builtin');
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isFieldsModule(value: unknown): value is TeachFieldsModule {
-    return isRecord(value) && FIELD_EXPORTS.every((name) => typeof value[name] === 'function');
-}
-
-function isAccessModule(value: unknown): value is TeachAccessModule {
-    return isRecord(value) && ACCESS_EXPORTS.every((name) => typeof value[name] === 'function');
-}
-
-function loadRecord(modulePath: string): Record<string, unknown> {
-    const loaded: unknown = requireFromTest(modulePath);
-    if (!isRecord(loaded)) throw new TypeError(`teach export missing: ${modulePath}`);
-    return loaded;
-}
-
-function loadFields(): TeachFieldsModule {
-    const loaded = loadRecord('../src/lib/teach-fields.ts');
-    if (!isFieldsModule(loaded)) {
-        const missing = FIELD_EXPORTS.find((name) => typeof loaded[name] !== 'function') ?? FIELD_EXPORTS[0];
-        throw new TypeError(`teach export missing: ${missing}`);
-    }
-    return loaded;
-}
-
-function loadAccess(): TeachAccessModule {
-    const loaded = loadRecord('../src/lib/teach-access.ts');
-    if (!isAccessModule(loaded)) {
-        const missing = ACCESS_EXPORTS.find((name) => typeof loaded[name] !== 'function') ?? ACCESS_EXPORTS[0];
-        throw new TypeError(`teach export missing: ${missing}`);
-    }
-    return loaded;
-}
 
 function installStub(relativePath: string, exports: Record<string, unknown>): void {
     const resolved = requireFromTest.resolve(relativePath);
@@ -135,16 +62,6 @@ function resetModels(): void {
     contestRules.homework = { hidden: true };
 }
 
-installStub('../src/service/db.ts', {
-    collection: () => ({
-        createIndex: async () => 'ok',
-        find: () => ({ toArray: async () => [] }),
-    }),
-});
-installStub('../src/model/document.ts', {
-    TYPE_TRAINING: 40,
-    coll: { find: () => ({ toArray: async () => [] }) },
-});
 installStub('../src/model/contest.ts', {
     RULES: contestRules,
     async get(nextDomainId: string, id: unknown) {
@@ -161,7 +78,7 @@ installStub('../src/model/training.ts', {
         return trainingDoc;
     },
 });
-resetModels();
+const access = requireFromTest('../src/lib/teach-access.ts') as typeof import('../src/lib/teach-access');
 
 after(() => {
     for (const item of replaced) {
@@ -170,9 +87,7 @@ after(() => {
     }
 });
 
-beforeEach(() => {
-    resetModels();
-});
+beforeEach(resetModels);
 
 function teachActor(uid: number, perms: readonly bigint[] = [], privs: readonly number[] = []): TeachActor {
     const permSet = new Set<bigint>(perms);
@@ -183,15 +98,6 @@ function teachActor(uid: number, perms: readonly bigint[] = [], privs: readonly 
         hasPriv: (...wanted: number[]) => wanted.some((priv) => privSet.has(priv)),
         own: (doc, exact) => (exact === true ? doc.owner === uid : doc.owner === uid || (doc.maintainer || []).includes(uid)),
     };
-}
-
-function failureOf(run: () => unknown): unknown {
-    try {
-        run();
-    } catch (error) {
-        return error;
-    }
-    throw new Error('expected the call to throw');
 }
 
 async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
@@ -217,44 +123,15 @@ function errorText(error: unknown): string {
 }
 
 function expectInvalid(run: () => unknown, message: string, label: string): void {
-    try {
-        const error = failureOf(run);
-        expect(error instanceof TypeError).to.equal(true);
-        if (!(error instanceof TypeError)) return;
-        expect(error.message).to.equal(message);
-    } catch (error) {
-        if (error instanceof Error && !error.message.startsWith(`${label}:`)) error.message = `${label}: ${error.message}`;
-        throw error;
-    }
+    assert.throws(run, (error) => error instanceof TypeError && error.message === message, label);
 }
 
-function expectShare(read: unknown, sharedBy: number, sharedAt: Date): void {
-    expect(isRecord(read)).to.equal(true);
-    if (!isRecord(read)) return;
-    expect(read.sharedBy).to.equal(sharedBy);
-    expect(read.sharedAt instanceof Date).to.equal(true);
-    if (!(read.sharedAt instanceof Date)) return;
-    expect(read.sharedAt.getTime()).to.equal(sharedAt.getTime());
-    expect(Object.keys(read).sort()).to.deep.equal(['sharedAt', 'sharedBy']);
+function expectShare(read: fields.TeachSchoolShared | null, sharedBy: number, sharedAt: Date): void {
+    assert.deepEqual(read, { sharedBy, sharedAt });
 }
 
-function expectCopied(
-    read: unknown,
-    input: { type: string; id: ObjectId; title: string; ownerUid: number; copiedBy: number; copiedAt: Date },
-): void {
-    expect(isRecord(read)).to.equal(true);
-    if (!isRecord(read)) return;
-    expect(read.type).to.equal(input.type);
-    expect(read.id instanceof ObjectId).to.equal(true);
-    if (!(read.id instanceof ObjectId)) return;
-    expect(read.id.equals(input.id)).to.equal(true);
-    expect(read.title).to.equal(input.title);
-    expect(read.ownerUid).to.equal(input.ownerUid);
-    expect(read.copiedBy).to.equal(input.copiedBy);
-    expect(read.copiedAt instanceof Date).to.equal(true);
-    if (!(read.copiedAt instanceof Date)) return;
-    expect(read.copiedAt.getTime()).to.equal(input.copiedAt.getTime());
-    expect(Object.keys(read).sort()).to.deep.equal(['copiedAt', 'copiedBy', 'id', 'ownerUid', 'title', 'type']);
+function expectCopied(input: fields.TeachCopiedFrom): void {
+    assert.deepEqual(fields.readCopiedFrom({ ...input }), input);
 }
 
 function sawCall(calls: ModelCall[], id: ObjectId): boolean {
@@ -278,7 +155,6 @@ async function expectPermission(run: () => Promise<unknown>): Promise<void> {
 
 describe('teach field readers', () => {
     it('returns null when a share is absent and the same value when the object is exact', () => {
-        const fields = loadFields();
         const sharedAt = new Date();
         const bankAt = new Date('2026-10-16T01:02:03.000Z');
         const copiedAt = new Date('2026-10-16T04:05:06.000Z');
@@ -289,14 +165,7 @@ describe('teach field readers', () => {
         expectShare(fields.readSchoolShared({ sharedBy: 3, sharedAt }), 3, sharedAt);
         expectShare(fields.readSchoolShared({ sharedBy: Number.MAX_SAFE_INTEGER, sharedAt }), Number.MAX_SAFE_INTEGER, sharedAt);
         expectShare(fields.readProblemSchoolBank({ sharedBy: 3, sharedAt: bankAt }), 3, bankAt);
-        expectCopied(fields.readCopiedFrom({
-            type: 'exam',
-            id: sourceId,
-            title: '期中考试',
-            ownerUid: 1,
-            copiedBy: Number.MAX_SAFE_INTEGER,
-            copiedAt,
-        }), {
+        expectCopied({
             type: 'exam',
             id: sourceId,
             title: '期中考试',
@@ -304,14 +173,7 @@ describe('teach field readers', () => {
             copiedBy: Number.MAX_SAFE_INTEGER,
             copiedAt,
         });
-        expectCopied(fields.readCopiedFrom({
-            type: 'practice',
-            id: sourceId,
-            title: '',
-            ownerUid: 4,
-            copiedBy: 8,
-            copiedAt,
-        }), {
+        expectCopied({
             type: 'practice',
             id: sourceId,
             title: '',
@@ -322,7 +184,6 @@ describe('teach field readers', () => {
     });
 
     it('rejects a school share that has an extra key or is not a positive safe integer and a valid date', () => {
-        const fields = loadFields();
         const sharedAt = new Date('2026-10-16T00:00:00.000Z');
         const valid: Record<string, unknown> = { sharedBy: 3, sharedAt };
         const samples: InvalidSample[] = [
@@ -346,7 +207,6 @@ describe('teach field readers', () => {
     });
 
     it('rejects a copy source that omits copiedAt or whose type is not a teach type', () => {
-        const fields = loadFields();
         const copiedAt = new Date('2026-10-16T04:05:06.000Z');
         const sourceId = new ObjectId();
         const valid: Record<string, unknown> = {
@@ -375,7 +235,6 @@ describe('teach field readers', () => {
     });
 
     it('rejects a problem school bank share with the bank error', () => {
-        const fields = loadFields();
         const sharedAt = new Date('2026-10-16T01:02:03.000Z');
         const valid: Record<string, unknown> = { sharedBy: 3, sharedAt };
         const samples: InvalidSample[] = [
@@ -391,7 +250,6 @@ describe('teach field readers', () => {
     });
 
     it('rejects a share or copy source that also has a symbol key', () => {
-        const fields = loadFields();
         const marker = Symbol('extra');
         const sharedAt = new Date('2026-10-16T00:00:00.000Z');
         const share: Record<string | symbol, unknown> = { sharedBy: 3, sharedAt };
@@ -415,20 +273,12 @@ describe('teach field readers', () => {
     });
 
     it('accepts the unix epoch and a date before it as a valid share or copy time', () => {
-        const fields = loadFields();
         const epoch = new Date(0);
         const beforeEpoch = new Date(-1);
         const sourceId = new ObjectId();
         expectShare(fields.readSchoolShared({ sharedBy: 1, sharedAt: epoch }), 1, epoch);
         expectShare(fields.readProblemSchoolBank({ sharedBy: 1, sharedAt: beforeEpoch }), 1, beforeEpoch);
-        expectCopied(fields.readCopiedFrom({
-            type: 'oi',
-            id: sourceId,
-            title: '来源',
-            ownerUid: 1,
-            copiedBy: 2,
-            copiedAt: epoch,
-        }), {
+        expectCopied({
             type: 'oi',
             id: sourceId,
             title: '来源',
@@ -439,7 +289,6 @@ describe('teach field readers', () => {
     });
 
     it('rejects a copy source whose title is a string object', () => {
-        const fields = loadFields();
         const copiedAt = new Date('2026-10-16T04:05:06.000Z');
         const sourceId = new ObjectId();
         const title: unknown = new Object('作业一');
@@ -458,7 +307,6 @@ describe('teach field readers', () => {
 
 describe('teach container access', () => {
     it('follows the old homework, contest, and problem-set manage rules', () => {
-        const access = loadAccess();
         const ownHomework = { owner: 7, maintainer: [] as number[] };
         const otherHomework = { owner: 8, maintainer: [] as number[] };
         const maintainedHomework = { owner: 8, maintainer: [7] };
@@ -491,7 +339,6 @@ describe('teach container access', () => {
     });
 
     it('checks only the create permission that belongs to the teach type', () => {
-        const access = loadAccess();
         const training = teachActor(1, [PERM.PERM_CREATE_TRAINING]);
         const contest = teachActor(1, [PERM.PERM_CREATE_CONTEST]);
         const homework = teachActor(1, [PERM.PERM_CREATE_HOMEWORK]);
@@ -519,7 +366,6 @@ describe('teach container access', () => {
     });
 
     it('reports owner, then maintainer, otherwise admin', () => {
-        const access = loadAccess();
         const actor = teachActor(9);
         expect(access.teachRoleOf(actor, { owner: 9, maintainer: [9, 4] })).to.equal('owner');
         expect(access.teachRoleOf(actor, { owner: 2, maintainer: [4, 9] })).to.equal('maintainer');
@@ -528,18 +374,17 @@ describe('teach container access', () => {
     });
 
     it('loads a hidden homework, an oi-family contest, and a problem set', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestDoc = { rule: 'homework', owner: 4 };
         const homework = await access.loadTeachContainer(domainId, 'homework', id);
-        expect(isRecord(homework) && homework.rule).to.equal('homework');
+        expect(homework.rule).to.equal('homework');
         expect(sawCall(contestCalls, id)).to.equal(true);
 
         for (const rule of ['oi', 'ioi', 'strictioi', 'ledo']) {
             contestCalls.length = 0;
             contestDoc = { rule, owner: 4 };
             const loaded = await access.loadTeachContainer(domainId, 'oi', id);
-            expect(isRecord(loaded) && loaded.rule).to.equal(rule);
+            expect(loaded.rule).to.equal(rule);
             expect(sawCall(contestCalls, id)).to.equal(true);
         }
 
@@ -548,14 +393,13 @@ describe('teach container access', () => {
             trainingDoc = { owner: 4 };
             if (kind !== undefined) trainingDoc.kind = kind;
             const loaded = await access.loadTeachContainer(domainId, 'practice', id);
-            expect(isRecord(loaded) && loaded.owner).to.equal(4);
-            if (kind !== undefined) expect(isRecord(loaded) && loaded.kind).to.equal(kind);
+            expect(loaded.owner).to.equal(4);
+            if (kind !== undefined) expect(loaded).to.have.property('kind', kind);
             expect(sawCall(trainingCalls, id)).to.equal(true);
         }
     });
 
     it('rejects an exam read as acm, a hidden non-homework rule, a course, and a missing container', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestDoc = { rule: 'exam', owner: 4 };
         await expectNotFound(() => access.loadTeachContainer(domainId, 'acm', id));
@@ -592,11 +436,10 @@ describe('teach container access', () => {
     });
 
     it('requires manage permission after the container type matches', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestDoc = { rule: 'acm', owner: 7 };
         const managed = await access.assertTeachManage(domainId, teachActor(7, [PERM.PERM_EDIT_CONTEST_SELF]), 'acm', id);
-        expect(isRecord(managed) && managed.rule).to.equal('acm');
+        expect(managed.rule).to.equal('acm');
 
         contestDoc = { rule: 'homework', owner: 8 };
         await expectPermission(() => access.assertTeachManage(domainId, teachActor(7, [PERM.PERM_EDIT_HOMEWORK_SELF]), 'homework', id));
@@ -613,17 +456,15 @@ describe('teach container access', () => {
     });
 
     it('keeps a contest whose rule is present and explicitly not hidden', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestRules.acm = { hidden: false };
         contestDoc = { rule: 'acm', owner: 4 };
         const loaded = await access.loadTeachContainer(domainId, 'acm', id);
-        expect(isRecord(loaded) && loaded.rule).to.equal('acm');
+        expect(loaded.rule).to.equal('acm');
         expect(sawCall(contestCalls, id)).to.equal(true);
     });
 
     it('reports an unsupported contest rule as a missing container', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestDoc = { rule: 'hack', owner: 4 };
         await expectNotFound(() => access.loadTeachContainer(domainId, 'acm', id));
@@ -632,11 +473,10 @@ describe('teach container access', () => {
 
     it('requires a configured contest purpose for the contest workbench', async () => {
         contestDoc = { rule: 'contest', owner: 4 };
-        await expectNotFound(() => loadAccess().loadTeachContainer(domainId, 'exam', new ObjectId()));
+        await expectNotFound(() => access.loadTeachContainer(domainId, 'exam', new ObjectId()));
     });
 
     it('reports a contest lookup that returns no document as missing', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         contestDoc = undefined;
         await expectNotFound(() => access.loadTeachContainer(domainId, 'exam', id));
@@ -644,7 +484,6 @@ describe('teach container access', () => {
     });
 
     it('does not report an unexpected contest lookup failure as a missing container', async () => {
-        const access = loadAccess();
         const id = new ObjectId();
         const failure = new Error('database down');
         contestFailure = failure;

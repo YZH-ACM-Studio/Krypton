@@ -1,15 +1,14 @@
-import { isRecord, parseTeachType, STATUS, teachDocKind, type TeachType } from '@hydrooj/common';
+import { isRecord, STATUS, teachDocKind, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
-    localizeError,
     localizedErrorText,
-    NotFoundError,
     PermissionError,
     ValidationError,
 } from '../error';
 import type { Udict } from '../interface';
 import { practicePurpose } from './set-publication';
 import { assertTeachManage, type TeachActor, type TeachDoc } from './teach-access';
+import { teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
 import { PERM, PRIV } from '../model/builtin';
 import * as document from '../model/document';
@@ -248,20 +247,9 @@ function rememberFact(facts: Map<number, ParticipantFact>, uid: number, fact: Pa
     facts.set(uid, fact);
 }
 
-function parseType(type: unknown): TeachType {
-    try {
-        return parseTeachType(type);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') {
-            throw localizeError(new NotFoundError(), '题目集不存在');
-        }
-        throw error;
-    }
-}
-
 export async function loadTeachParticipants(domainId: string, actor: TeachActor, type: unknown, id: ObjectId): Promise<TeachParticipantsPayload> {
-    if (!(id instanceof ObjectId)) throw localizeError(new NotFoundError(), '题目集不存在');
-    const parsed = parseType(type);
+    if (!(id instanceof ObjectId)) teachMissing();
+    const parsed = teachRouteType(type);
     const doc = await assertTeachManage(domainId, actor, parsed, id);
     if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !actor.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS)) {
         throw new PermissionError(PERM.PERM_USERBIND_MANAGE_STUDENTS);

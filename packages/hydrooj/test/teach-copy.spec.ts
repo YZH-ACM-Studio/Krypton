@@ -1277,6 +1277,16 @@ describe('teach copy', () => {
         expect(storedTraining(targetId)?.title).to.equal('新练习');
     });
 
+    it('ignores an unknown initial type but rejects malformed copy references', async () => {
+        const page = expectNewPage(await callRoute('teach_new', homeworkCreator, { method: 'get', query: { type: 'quiz' } }));
+        expect(page.initialType).to.equal(null);
+        for (const copy of [`quiz:${new ObjectId()}`, 'homework:invalid', 'homework']) {
+            const error = await rejectionOf(() => callRoute('teach_new', homeworkCreator, { method: 'get', query: { copy } }));
+            expect(errorName(error)).to.equal('ValidationError');
+            expect(errorText(error)).to.include('复制来源的格式无效');
+        }
+    });
+
     it('builds the new page from type, course, and copy query', async () => {
         // Nothing creatable: an empty payload, and the copy source is never loaded (it does not exist).
         const empty = expectNewPage(await callRoute('teach_new', noCreate, {

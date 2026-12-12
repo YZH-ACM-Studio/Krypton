@@ -3,9 +3,9 @@ import {
     effectiveProblemKind,
     isPlainObject,
     isRecord,
+    isTeachType,
     legacyRuleCreateKind,
     type SetPurpose,
-    parseTeachType,
     readExamAttemptLimit,
     readExamPaperQuotas,
     readExamPassScore,
@@ -633,13 +633,7 @@ function queryString(value: unknown, field: string): string | null {
 
 function optionalTeachType(value: unknown): TeachType | null {
     const text = queryString(value, 'type');
-    if (text === null) return null;
-    try {
-        return parseTeachType(text);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') return null;
-        throw error;
-    }
+    return isTeachType(text) ? text : null;
 }
 
 function parseCourseLinkQuery(rawType: unknown, fromCourse: unknown, chapter: unknown): { courseId: ObjectId; chapterId: number } | null {
@@ -731,16 +725,9 @@ function readCopyRef(raw: unknown): { type: TeachType; id: ObjectId } | null {
     if (text === null) return null;
     const split = text.indexOf(':');
     if (split <= 0) invalid('copy', localizedErrorText`复制来源的格式无效。`);
-    const typeText = text.slice(0, split);
+    const type = text.slice(0, split);
     const idText = text.slice(split + 1);
-    let type: TeachType;
-    try {
-        type = parseTeachType(typeText);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') invalid('copy', localizedErrorText`复制来源的格式无效。`);
-        throw error;
-    }
-    if (!/^[0-9a-f]{24}$/i.test(idText)) invalid('copy', localizedErrorText`复制来源的格式无效。`);
+    if (!isTeachType(type) || !/^[0-9a-f]{24}$/i.test(idText)) invalid('copy', localizedErrorText`复制来源的格式无效。`);
     return { type, id: new ObjectId(idText) };
 }
 

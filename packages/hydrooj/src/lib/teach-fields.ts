@@ -1,4 +1,4 @@
-import { isPlainObject, parseTeachType, type TeachType } from '@hydrooj/common';
+import { isPlainObject, isTeachType, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 
 export interface TeachSchoolShared {
@@ -88,15 +88,9 @@ export function readCopiedFrom(raw: unknown): TeachCopiedFrom | null {
     const { type, id, title, ownerUid, copiedBy, copiedAt } = raw;
     if (!(id instanceof ObjectId) || typeof title !== 'string') invalid('teach_copied_from_invalid');
     if (!positiveSafeInteger(ownerUid) || !positiveSafeInteger(copiedBy) || !validDate(copiedAt)) invalid('teach_copied_from_invalid');
-    let parsed: TeachType;
-    try {
-        parsed = parseTeachType(type);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') invalid('teach_copied_from_invalid');
-        throw error;
-    }
+    if (!isTeachType(type)) invalid('teach_copied_from_invalid');
     return {
-        type: parsed,
+        type,
         id,
         title,
         ownerUid,

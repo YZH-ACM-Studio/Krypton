@@ -420,7 +420,6 @@ function ProblemBodyImpl({
   }
   return (
     <ProgramProblemPage
-      key={`${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${focus.item.pid}`}
       ws={ws}
       item={focus.item}
       problems={problems}
@@ -485,7 +484,7 @@ export function SetWorkspacePage(): ReactElement {
     try {
       const actions = objectiveAnswers.current;
       if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
-      await saveEndCodeDrafts(ws, postJson);
+      await saveEndCodeDrafts(ws, bootstrap, postJson);
       setEndSaveState('saved');
     } catch (cause) {
       console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });

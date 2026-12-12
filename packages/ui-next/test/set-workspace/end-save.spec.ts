@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acknowledgeEndCode,
-  endCodeRequestId,
   endSaveDue,
   readEndCodeDrafts,
   rememberEndCode,
   saveEndCodeDrafts,
 } from '../../src/pages/set-workspace/end-save';
 import type { SetWorkspace } from '../../src/pages/set-workspace/model';
+
+const owner = { domain: { id: 'system' }, user: { id: 7 } };
 
 function workspace(): SetWorkspace {
   return {
@@ -85,64 +86,88 @@ describe('optional end-of-round code saving', () => {
     expect(endSaveDue(ws, Date.parse('2099-01-01T10:59:30Z'))).toBe(true);
     expect(endSaveDue(ws, Date.parse('2099-01-01T11:00:00Z'))).toBe(false);
     ws.rules!.autoSaveBeforeEnd = false;
-    rememberEndCode(ws, 1, 'answer', 'cc');
-    expect(readEndCodeDrafts(ws)).toEqual([]);
+    rememberEndCode(ws, owner, 1, 'answer', 'cc');
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
     expect(endSaveDue(ws, Date.parse('2099-01-01T10:59:59Z'))).toBe(false);
   });
 
   it('shares an idempotency key with manual submission and reuses it after uncertain results over HTTP', async () => {
     vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
     const ws = workspace();
-    rememberEndCode(ws, 1, 'answer', 'cc');
-    const id = endCodeRequestId(ws, 1, 'answer', 'cc');
+    const id = rememberEndCode(ws, owner, 1, 'answer', 'cc');
+    expect(id).toBeTruthy();
+    expect(rememberEndCode(ws, owner, 1, 'answer', 'cc')).toBe(id);
     const post = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ rid: 'record-1' });
-    await expect(saveEndCodeDrafts(ws, post)).rejects.toThrow('offline');
-    await saveEndCodeDrafts(ws, post);
+    await expect(saveEndCodeDrafts(ws, owner, post)).rejects.toThrow('offline');
+    await saveEndCodeDrafts(ws, owner, post);
     expect(post.mock.calls[0][1]).toEqual({ code: 'answer', lang: 'cc', roundId: 'round-1', autoSaveId: id });
     expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
-    expect(readEndCodeDrafts(ws)).toEqual([]);
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
   });
 
   it('does not erase edits made in flight or submit an already acknowledged draft', async () => {
     const ws = workspace();
-    rememberEndCode(ws, 1, 'first', 'cc');
-    const first = readEndCodeDrafts(ws)[0];
-    rememberEndCode(ws, 1, 'second', 'cc');
-    acknowledgeEndCode(ws, 1, 'first', 'cc');
-    expect(readEndCodeDrafts(ws)[0]).toMatchObject({ code: 'second' });
-    expect(readEndCodeDrafts(ws)[0].autoSaveId).not.toBe(first.autoSaveId);
-    acknowledgeEndCode(ws, 1, 'second', 'cc');
+    rememberEndCode(ws, owner, 1, 'first', 'cc');
+    const first = readEndCodeDrafts(ws, owner)[0];
+    rememberEndCode(ws, owner, 1, 'second', 'cc');
+    acknowledgeEndCode(ws, owner, 1, 'first', 'cc');
+    expect(readEndCodeDrafts(ws, owner)[0]).toMatchObject({ code: 'second' });
+    expect(readEndCodeDrafts(ws, owner)[0].autoSaveId).not.toBe(first.autoSaveId);
+    acknowledgeEndCode(ws, owner, 1, 'second', 'cc');
     const post = vi.fn();
-    await saveEndCodeDrafts(ws, post);
+    await saveEndCodeDrafts(ws, owner, post);
     expect(post).not.toHaveBeenCalled();
   });
 
   it('skips blank buffers, rejects foreign questions and retains drafts on malformed responses', async () => {
     const ws = workspace();
     const post = vi.fn().mockResolvedValue({ rid: 'record-1' });
-    rememberEndCode(ws, 1, '  ', 'cc');
-    await saveEndCodeDrafts(ws, post);
+    rememberEndCode(ws, owner, 1, '  ', 'cc');
+    await saveEndCodeDrafts(ws, owner, post);
     expect(post).not.toHaveBeenCalled();
-    rememberEndCode(ws, 1, 'answer', 'cc');
+    rememberEndCode(ws, owner, 1, 'answer', 'cc');
     post.mockResolvedValue({ ok: true });
-    await expect(saveEndCodeDrafts(ws, post)).rejects.toThrow('提交记录');
-    expect(readEndCodeDrafts(ws)).toHaveLength(1);
+    await expect(saveEndCodeDrafts(ws, owner, post)).rejects.toThrow('提交记录');
+    expect(readEndCodeDrafts(ws, owner)).toHaveLength(1);
     sessionStorage.clear();
-    rememberEndCode(ws, 2, 'foreign', 'cc');
+    rememberEndCode(ws, owner, 2, 'foreign', 'cc');
     post.mockClear();
-    await expect(saveEndCodeDrafts(ws, post)).rejects.toThrow('当前试卷');
+    await expect(saveEndCodeDrafts(ws, owner, post)).rejects.toThrow('当前试卷');
     expect(post).not.toHaveBeenCalled();
   });
 
   it('handles empty structured regions and keeps rounds separate', async () => {
     const ws = workspace();
     ws.groups[0].items[0].kind = 'function';
-    rememberEndCode(ws, 1, '{"region":""}', 'cc');
+    rememberEndCode(ws, owner, 1, '{"region":""}', 'cc');
     const post = vi.fn();
-    await saveEndCodeDrafts(ws, post);
+    await saveEndCodeDrafts(ws, owner, post);
     expect(post).not.toHaveBeenCalled();
-    rememberEndCode(ws, 1, '{"region":"return 1;"}', 'cc');
+    rememberEndCode(ws, owner, 1, '{"region":"return 1;"}', 'cc');
     ws.officialRound!.id = 'round-2';
-    expect(readEndCodeDrafts(ws)).toEqual([]);
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
+  });
+
+  it('submits and acknowledges only this account’s drafts in this domain', async () => {
+    const ws = workspace();
+    const otherAccount = { ...owner, user: { id: 8 } };
+    const otherDomain = { ...owner, domain: { id: 'class-a' } };
+    const legacy = 'set-end-save:set-1:round-1';
+    sessionStorage.setItem(legacy, JSON.stringify([{ pid: 1, code: 'old', lang: 'cc', autoSaveId: 'old-id' }]));
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
+    const id = rememberEndCode(ws, owner, 1, 'first', 'cc');
+    const post = vi.fn().mockResolvedValue({ rid: 'record-1' });
+    await saveEndCodeDrafts(ws, otherAccount, post);
+    await saveEndCodeDrafts(ws, otherDomain, post);
+    expect(post).not.toHaveBeenCalled();
+    rememberEndCode(ws, otherAccount, 1, 'second', 'cc');
+    rememberEndCode(ws, otherDomain, 1, 'third', 'cc');
+    await saveEndCodeDrafts(ws, owner, post);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0][1]).toEqual({ code: 'first', lang: 'cc', roundId: 'round-1', autoSaveId: id });
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
+    expect(readEndCodeDrafts(ws, otherAccount)[0].code).toBe('second');
+    expect(readEndCodeDrafts(ws, otherDomain)[0].code).toBe('third');
+    expect(sessionStorage.getItem(legacy)).toContain('old-id');
   });
 });

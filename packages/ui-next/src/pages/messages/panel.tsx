@@ -8,7 +8,7 @@ import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { useBootstrap } from '@/lib/bootstrap';
+import { useBootstrap, type KryptonBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { ConversationList } from './conversation-list';
 import { MessageThread } from './thread';
@@ -114,6 +114,10 @@ async function fetchMessageConversations(): Promise<Conv[]> {
 
 export function MessagesPanel(): JSX.Element {
   const bs = useBootstrap();
+  return <AccountMessages key={bs.user.id} bs={bs} />;
+}
+
+function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
   const selfUid = bs.user.id;
   const initialRef = useRef<{ conversations: Conv[]; selectedUid: number | null } | null>(null);
   const initial = (initialRef.current ??= initMessagesPanel(bs.page.data, selfUid, typeof window === 'undefined' ? '' : window.location.search));
@@ -129,8 +133,8 @@ export function MessagesPanel(): JSX.Element {
   const [readError, setReadError] = useState('');
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const draftContent = useMemo(
-    () => (selectedUid == null ? '' : drafts[selectedUid] ?? loadDraft(selectedUid)),
-    [drafts, selectedUid],
+    () => (selectedUid == null ? '' : drafts[selectedUid] ?? loadDraft(selfUid, selectedUid)),
+    [drafts, selfUid, selectedUid],
   );
   const [pendingDelete, setPendingDelete] = useState<MessageDoc | null>(null);
   const [sending, setSending] = useState(false);
@@ -333,7 +337,7 @@ export function MessagesPanel(): JSX.Element {
     if (selectedUid == null) return;
     if (pendingSend.current?.uid === selectedUid) pendingSend.current.edited = true;
     setDrafts((current) => ({ ...current, [selectedUid]: value }));
-    saveDraft(selectedUid, value);
+    saveDraft(selfUid, selectedUid, value);
   };
 
   const insertQuote = (message: MessageDoc) => {
@@ -387,7 +391,7 @@ export function MessagesPanel(): JSX.Element {
       );
       if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
       if (!sent.edited) {
-        if (loadDraft(sent.uid) === draftContent) clearDraft(sent.uid);
+        if (loadDraft(selfUid, sent.uid) === draftContent) clearDraft(selfUid, sent.uid);
         setDrafts((current) => ({ ...current, [sent.uid]: '' }));
       }
       try {

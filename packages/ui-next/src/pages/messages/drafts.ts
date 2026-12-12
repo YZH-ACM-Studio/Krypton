@@ -1,45 +1,29 @@
-const DRAFT_PREFIX = 'krypton:messages:draft:';
-
-function sessionStore(): Storage | null {
-  try {
-    if (typeof window === 'undefined') return null;
-    return window.sessionStorage;
-  } catch {
-    return null;
-  }
+function draftKey(selfUid: number, uid: number): string {
+  return `krypton:messages:draft:${selfUid}:${uid}`;
 }
 
-function draftKey(uid: number): string {
-  return `${DRAFT_PREFIX}${uid}`;
-}
-
-export function loadDraft(uid: number): string {
+export function loadDraft(selfUid: number, uid: number): string {
+  if (typeof window === 'undefined') return '';
   try {
-    const storage = sessionStore();
-    if (!storage) return '';
-    const value = storage.getItem(draftKey(uid));
-    return typeof value === 'string' ? value : '';
-  } catch {
+    return window.sessionStorage.getItem(draftKey(selfUid, uid)) ?? '';
+  } catch (cause) {
+    console.error('[messages] Draft read failed', { selfUid, uid, cause });
     return '';
   }
 }
 
-export function saveDraft(uid: number, text: string): void {
+export function saveDraft(selfUid: number, uid: number, text: string): void {
   try {
-    const storage = sessionStore();
-    if (!storage) return;
-    storage.setItem(draftKey(uid), text);
-  } catch {
-    // ignore quota / private mode
+    window.sessionStorage.setItem(draftKey(selfUid, uid), text);
+  } catch (cause) {
+    console.error('[messages] Draft save failed', { selfUid, uid, cause });
   }
 }
 
-export function clearDraft(uid: number): void {
+export function clearDraft(selfUid: number, uid: number): void {
   try {
-    const storage = sessionStore();
-    if (!storage) return;
-    storage.removeItem(draftKey(uid));
-  } catch {
-    // ignore
+    window.sessionStorage.removeItem(draftKey(selfUid, uid));
+  } catch (cause) {
+    console.error('[messages] Draft clear failed', { selfUid, uid, cause });
   }
 }

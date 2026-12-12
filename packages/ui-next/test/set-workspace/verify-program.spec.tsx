@@ -3,6 +3,7 @@ import { EditorView } from '@codemirror/view';
 import { type RenderResult, act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { codeDraftScope } from '../../src/pages/set-workspace/end-save';
 import type {
   SetWorkspace,
   WorkspaceProblem,
@@ -268,11 +269,11 @@ function historyBody(pid: number): Record<string, unknown> {
 }
 
 function seedCode(pid: number, code = CODE): void {
-  localStorage.setItem(`ws-code:${TID}:${pid}`, code);
+  localStorage.setItem(`ws-code:${codeDraftScope(workspace(), bootstrap())}:${pid}`, code);
 }
 
 function seedLang(pid: number, lang = LANG): void {
-  localStorage.setItem(`ws-lang:${TID}:${pid}`, lang);
+  localStorage.setItem(`ws-lang:${codeDraftScope(workspace(), bootstrap())}:${pid}`, lang);
 }
 
 function mount(ws: SetWorkspace, current: WsItem, problems: Map<number, WorkspaceProblem>): RenderResult {
@@ -740,7 +741,7 @@ describe('program verify in the workspace', () => {
 
     view.unmount();
     expect(storageText()).not.toContain(TEXT_ANSWER);
-    expect(localStorage.getItem(`ws-code:${TID}:${PID}`)).toBeNull();
+    expect(localStorage.getItem(`ws-code:${codeDraftScope(workspace(), bootstrap())}:${PID}`)).toBeNull();
     mount(ws, current, problems);
     expect(screen.getByRole('textbox', { name: '表达式' })).toHaveValue('');
     expect(storageText()).not.toContain(TEXT_ANSWER);

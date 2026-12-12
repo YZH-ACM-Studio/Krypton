@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { codeDraftScope } from '../../src/pages/set-workspace/end-save';
 import { formatMoment } from '../../src/pages/problem-sets/model.ts';
 import { PageResolver } from '../../src/pages/resolver.tsx';
 import { SetWorkspacePage } from '../../src/pages/set-workspace/page.tsx';
@@ -1090,7 +1091,7 @@ describe('set workspace page', () => {
 
     expect(screen.getByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
     replaceEditor(PROGRAM_CODE);
-    expect(localStorage.getItem(`ws-code:${TID}:${PROGRAM_PID}`)).toBe(PROGRAM_CODE);
+    expect(localStorage.getItem(`ws-code:${codeDraftScope(workspace({ kind: 'paper' }), bootstrapFor({}))}:${PROGRAM_PID}`)).toBe(PROGRAM_CODE);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(800);
     });

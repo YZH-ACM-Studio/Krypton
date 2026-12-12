@@ -7,6 +7,7 @@ import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { sectionHref } from '../../src/pages/set-workspace/model.ts';
+import { codeDraftScope, saveEndCodeDrafts } from '../../src/pages/set-workspace/end-save';
 import type {
   DraftMap,
   SetWorkspace,
@@ -285,16 +286,13 @@ function recordBody(status: number, score: number): Record<string, unknown> {
   return { rdoc: { status, score, time: status === 1 ? 15 : 1 } };
 }
 
-function seedCode(pid: number): void {
-  localStorage.setItem(`ws-code:${TID}:${pid}`, CODE);
+function seedCode(ws: SetWorkspace, pid: number): void {
+  localStorage.setItem(`ws-code:${codeDraftScope(ws, bootstrap())}:${pid}`, CODE);
 }
 
 function langKey(pid: number): string {
-  return `ws-lang:${TID}:${pid}`;
+  return `ws-lang:${codeDraftScope(workspace(), bootstrap())}:${pid}`;
 }
-
-type FlushFn = () => Promise<boolean>;
-type RegisterFlush = (flush: FlushFn) => () => void;
 
 function mount(
   Page: (props: ProgramPageProps) => ReactElement,
@@ -312,40 +310,12 @@ function mount(
   );
 }
 
-function mountRegistered(
-  Page: (props: ProgramPageProps) => ReactElement,
-  ws: SetWorkspace,
-  current: WsItem,
-  problems: Map<number, WorkspaceProblem>,
-  registerFlush: RegisterFlush,
-  langRange: Record<string, string> = BOTH_LANGS,
-) {
-  const data = bootstrap();
-  window.__KRYPTON_BOOTSTRAP__ = data;
-  const props = {
-    ws, item: current, problems, langRange, registerFlush,
-  } as ProgramPageProps;
-  return render(
-    <BootstrapProvider bootstrap={data}>
-      <Page {...props} />
-    </BootstrapProvider>,
-  );
-}
-
 function replaceEditor(text: string): void {
   const content = document.querySelector('.cm-content');
   if (!(content instanceof HTMLElement)) throw new TypeError('editor is missing');
   const view = EditorView.findFromDOM(content);
   if (!view) throw new TypeError('editor view is missing');
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
-}
-
-async function runFlush(flush: FlushFn): Promise<boolean> {
-  let saved = false;
-  await act(async () => {
-    saved = await flush();
-  });
-  return saved;
 }
 
 function paperProgram(current: WsItem): SetWorkspace {
@@ -438,7 +408,7 @@ describe('program problem page', () => {
     const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     transport.getJson.mockResolvedValue({ rdoc: { score: 80, judging: false } });
-    seedCode(1001);
+    seedCode(ws, 1001);
     mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
     expect(await screen.findByText('得分 20 / 25')).toBeInTheDocument();
@@ -467,11 +437,64 @@ describe('program problem page', () => {
     const Page = await loadProgramPage();
     const current = item(1001);
     const ws = workspace({ kind: 'paper', officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('programming', '编程题', [current], 7)], urls: { submitCode: `/paper/${TID}/submit-code/__PID__`, draftUpsert: null } });
-    seedCode(1001);
+    seedCode(ws, 1001);
     mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
     await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
     expect(transport.postJson.mock.calls[0]?.slice(0, 2)).toEqual([`/paper/${TID}/submit-code/1001`, { code: CODE, lang: 'cc.cc17', roundId: 'round-2' }]);
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('restores code only in its own domain, account, set, round and problem', async () => {
+    const Page = await loadProgramPage();
+    const user = userEvent.setup();
+    const editor = () => document.querySelector('.cm-content');
+    const viewFor = (uid = 7, domain = 'system', tid = TID, round = 1, pid = 1001) => {
+      const bs = bootstrap();
+      bs.user.id = uid;
+      bs.domain.id = domain;
+      const current = item(pid);
+      const ws = workspace({
+        kind: 'paper',
+        officialRound: { id: `round-${round}`, roundNo: round, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+        groups: [groupOf('programming', '编程题', [current], 7)],
+        urls: { submitCode: `/paper/${tid}/submit-code/__PID__` },
+        rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
+      });
+      ws.tid = tid;
+      const page = (
+        <BootstrapProvider bootstrap={bs}>
+          <Page ws={ws} item={current} problems={new Map([[pid, problemOf(pid, STATEMENT)]])} langRange={BOTH_LANGS} />
+        </BootstrapProvider>
+      );
+      return { ws, bs, page };
+    };
+    localStorage.setItem(`ws-code:${TID}:1001`, 'unowned');
+    const view = render(viewFor().page);
+    expect(editor()).not.toHaveTextContent('unowned');
+    act(() => replaceEditor(CODE));
+    view.unmount();
+    const same = render(viewFor().page);
+    expect(editor()).toHaveTextContent(CODE);
+    const second = viewFor(7, 'system', TID, 2);
+    for (const other of [
+      viewFor(8), viewFor(7, 'class-a'), viewFor(7, 'system', 'other-set'),
+      viewFor(7, 'system', TID, 1, 1002), second,
+    ]) {
+      same.rerender(other.page);
+      expect(editor()).not.toHaveTextContent(CODE);
+    }
+    await openLanguages(user);
+    await user.click(screen.getByRole('button', { name: /Python \(py3\)/ }));
+    expect(editor()).not.toHaveTextContent(CODE);
+    const post = vi.fn().mockResolvedValue({ rid: RID });
+    await saveEndCodeDrafts(second.ws, second.bs, post);
+    expect(post).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`ws-code:${TID}:1001`)).toBe('unowned');
+    same.rerender(viewFor().page);
+    expect(editor()).toHaveTextContent(CODE);
+    expect(languageTrigger()).toHaveTextContent('C++17');
+    expect(transport.postJson).not.toHaveBeenCalled();
     expect(transport.postForm).not.toHaveBeenCalled();
   });
 
@@ -575,6 +598,7 @@ describe('program problem page', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     transport.getJson.mockReset();
     transport.postForm.mockReset();
     transport.postJson.mockReset();
@@ -740,7 +764,7 @@ describe('program problem page', () => {
         recordDetail: `/exam-mode/${TID}/record/__RID__`,
       },
     });
-    seedCode(1001);
+    seedCode(ws, 1001);
 
     transport.getJson.mockImplementation((path: string) => {
       if (path.includes(`/exam-mode/${TID}/record`)) {
@@ -770,6 +794,30 @@ describe('program problem page', () => {
     expect(problemReads).toEqual([]);
   });
 
+  it('stops a legacy submit on draft failure and retries once without replacing fetch', async () => {
+    const Page = await loadProgramPage();
+    const current = item(1001);
+    const ws = paperProgram(current);
+    ws.urls.submitCode = `/paper/${TID}/submit-code/__PID__`;
+    const fetchBefore = window.fetch;
+    const saved = Promise.withResolvers<Record<string, unknown>>();
+    transport.postForm.mockRejectedValueOnce(new Error('保存草稿失败。')).mockReturnValueOnce(saved.promise).mockResolvedValueOnce({ rid: RID });
+    mount(Page, ws, current, new Map([[current.pid, problemOf(current.pid, STATEMENT)]]));
+    act(() => replaceEditor(CODE));
+    clickSubmit();
+    expect(await screen.findByRole('alert')).toHaveTextContent('保存草稿失败。');
+    const draft = `/paper/${TID}/draft/1001`;
+    expect(formCalls().map((call) => call.path)).toEqual([draft]);
+    expect(window.fetch).toBe(fetchBefore);
+    clickSubmit();
+    clickSubmit();
+    expect(formCalls().map((call) => call.path)).toEqual([draft, draft]);
+    expect(formCalls()[1]?.body.get('code')).toBe(CODE);
+    await act(async () => saved.resolve({ ok: true }));
+    expect(formCalls().map((call) => call.path)).toEqual([draft, draft, `/paper/${TID}/submit-code/1001`]);
+    expect(window.fetch).toBe(fetchBefore);
+  });
+
   it('saves the paper draft before submit-code', async () => {
     const Page = await loadProgramPage();
     const current = item(1001, { label: '7-1', title: '括号匹配', state: 'draft' });
@@ -788,7 +836,7 @@ describe('program problem page', () => {
         finalize: `/paper/${TID}/finalize`,
       },
     });
-    seedCode(1001);
+    seedCode(ws, 1001);
     transport.postForm.mockImplementation(async (path) => {
       if (path.includes('/submit-code/')) return { rid: RID };
       return { ok: true, updatedAt: '2026-10-18T06:00:00.000Z' };
@@ -835,7 +883,7 @@ describe('program problem page', () => {
     vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    seedCode(1001);
+    seedCode(ws, 1001);
     let polls = 0;
     transport.postJson.mockResolvedValue({ rid: RID });
     transport.getJson.mockImplementation(() => {
@@ -954,7 +1002,7 @@ describe('program problem page', () => {
     const user = userEvent.setup();
     const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    seedCode(1001);
+    seedCode(ws, 1001);
 
     mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['py.py3'] })]]));
     expect(languageTrigger()).toHaveTextContent('Python (py3)');
@@ -1014,7 +1062,7 @@ describe('program problem page', () => {
     const Page = await loadProgramPage();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    seedCode(1001);
+    seedCode(ws, 1001);
     transport.postJson.mockResolvedValue({ tid: TID, url: `/homework/${TID}` });
 
     mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
@@ -1065,7 +1113,7 @@ describe('program problem page', () => {
     vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 25 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    seedCode(1001);
+    seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 100));
 
     mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
@@ -1080,7 +1128,7 @@ describe('program problem page', () => {
     vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    seedCode(1001);
+    seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 80));
 
     mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
@@ -1133,7 +1181,7 @@ describe('program problem page', () => {
       groups: [groupOf('programming', '题目', [current], null)],
       urls: { overview: `/contest/${TID}`, problem: null },
     });
-    seedCode(1001);
+    seedCode(ws, 1001);
     let submits = 0;
     transport.postJson.mockImplementation(async () => {
       submits += 1;
@@ -1164,117 +1212,38 @@ describe('program problem page', () => {
     expect(transport.getJson).not.toHaveBeenCalled();
   });
 
-  it('registers one flush and does not send the pending paper code draft', async () => {
+  it.each(['paper', 'homework'] as const)('keeps %s edits local while idle and on unmount', async (kind) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const Page = await loadProgramPage();
-    const registered: FlushFn[] = [];
-    const unregister = vi.fn<() => void>();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
-    const problems = new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]);
-    const view = mountRegistered(Page, paperProgram(current), current, problems, (flush) => {
-      registered.push(flush);
-      return unregister;
-    });
-
-    expect(registered).toHaveLength(1);
-    const flush = registered[0];
-    if (!flush) throw new TypeError('flush was not registered');
-    expect(await runFlush(flush)).toBe(true);
-    expect(transport.postForm).not.toHaveBeenCalled();
-
-    replaceEditor('int answer = 1;');
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
-    expect(await runFlush(flush)).toBe(true);
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
-    await advance(800);
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
-    view.unmount();
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
-    expect(unregister).toHaveBeenCalledTimes(1);
-  });
-
-  it('returns true without posting when a paper code flush runs', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    transport.postForm.mockRejectedValue(new Error('保存草稿失败。'));
-    const Page = await loadProgramPage();
-    const registered: FlushFn[] = [];
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
-    mountRegistered(
-      Page,
-      paperProgram(current),
-      current,
-      new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]),
-      (flush) => {
-        registered.push(flush);
-        return () => undefined;
-      },
-    );
-
-    expect(registered).toHaveLength(1);
-    const flush = registered[0];
-    if (!flush) throw new TypeError('flush was not registered');
-    replaceEditor('int answer = 2;');
-    expect(await runFlush(flush)).toBe(true);
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
-    expect(screen.queryByText('保存草稿失败。')).toBeNull();
-  });
-
-  it('returns true without a request when a homework program flush runs', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const Page = await loadProgramPage();
-    const registered: FlushFn[] = [];
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
-    const ws = workspace({
-      kind: 'homework',
+    const current = item(1001);
+    const ws = kind === 'paper' ? paperProgram(current) : workspace({
+      kind,
       groups: [groupOf('programming', '编程题', [current], 7)],
       urls: { draftUpsert: `/homework/${TID}/draft/__PID__` },
     });
-    mountRegistered(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]), (flush) => {
-      registered.push(flush);
-      return () => undefined;
-    });
-
-    expect(registered).toHaveLength(1);
-    const flush = registered[0];
-    if (!flush) throw new TypeError('flush was not registered');
-    replaceEditor('int answer = 3;');
-    expect(await runFlush(flush)).toBe(true);
+    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    act(() => replaceEditor('int answer = 1;'));
+    await advance(800);
+    view.unmount();
+    await advance(800);
     expect(transport.postForm).not.toHaveBeenCalled();
+    expect(transport.postJson).not.toHaveBeenCalled();
   });
 
-  it('does not send the paper code draft when the page unmounts before the debounce', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  it('does not continue a legacy submit after leaving during the draft save', async () => {
     const Page = await loadProgramPage();
-    const registered: FlushFn[] = [];
-    const unregister = vi.fn<() => void>();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
-    const view = mountRegistered(
-      Page,
-      paperProgram(current),
-      current,
-      new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]),
-      (flush) => {
-        registered.push(flush);
-        return unregister;
-      },
-    );
-
-    expect(registered).toHaveLength(1);
-    replaceEditor('int answer = 4;');
-    expect(transport.postForm).not.toHaveBeenCalled();
-    expect(transport.postJson).not.toHaveBeenCalled();
+    const current = item(1001);
+    const ws = paperProgram(current);
+    ws.urls.submitCode = `/paper/${TID}/submit-code/__PID__`;
+    const saved = Promise.withResolvers<Record<string, unknown>>();
+    transport.postForm.mockReturnValueOnce(saved.promise);
+    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    act(() => replaceEditor(CODE));
+    clickSubmit();
     view.unmount();
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(transport.postForm).not.toHaveBeenCalled();
+    await act(async () => saved.resolve({ ok: true }));
+    expect(formCalls().map((call) => call.path)).toEqual([`/paper/${TID}/draft/1001`]);
     expect(transport.postJson).not.toHaveBeenCalled();
-    expect(unregister).toHaveBeenCalledTimes(1);
   });
 
   it('does not post a paper code draft on pagehide or unmount', async () => {
@@ -1290,7 +1259,7 @@ describe('program problem page', () => {
         new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]),
       );
       replaceEditor('int answer = 5;');
-      expect(localStorage.getItem(`ws-code:${TID}:1001`)).toBe('int answer = 5;');
+      expect(localStorage.getItem(`ws-code:${codeDraftScope(paperProgram(current), bootstrap())}:1001`)).toBe('int answer = 5;');
 
       await act(async () => {
         window.dispatchEvent(new Event('pagehide'));
@@ -1462,10 +1431,10 @@ describe('program problem page', () => {
       groups: [groupOf('programming', '题目', [current], null)],
       urls: { overview: `/contest/${TID}?practice=1`, problem: null, submit: `/sets/${TID}/practice/__PID__` },
     });
-    seedCode(1001);
     transport.getJson.mockResolvedValue(recordBody(2, 0));
 
     mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    act(() => replaceEditor(CODE));
     expect(screen.getByText('分数 100')).toBeInTheDocument();
     expect(screen.queryByText(/我的结果/)).toBeNull();
 
@@ -1625,7 +1594,7 @@ describe('program problem page', () => {
         records: `/record?tid=${TID}&uidOrName=7`,
       },
     });
-    seedCode(1001);
+    seedCode(ws, 1001);
     transport.postJson.mockResolvedValue({ rid: RID });
     transport.getJson.mockImplementation((url) => Promise.resolve(
       url.includes('/record?')

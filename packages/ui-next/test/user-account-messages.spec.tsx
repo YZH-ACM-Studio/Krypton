@@ -56,14 +56,19 @@ function twoConversations() {
   };
 }
 
-function renderPanel(messages: unknown) {
+function panel(messages: unknown, selfUid = 2) {
   const data = bootstrap();
+  data.user.id = selfUid;
   data.page.data = { messages };
-  return render(
+  return (
     <BootstrapProvider bootstrap={data}>
       <MessagesPanel />
-    </BootstrapProvider>,
+    </BootstrapProvider>
   );
+}
+
+function renderPanel(messages: unknown) {
+  return render(panel(messages));
 }
 
 function resetClientState() {
@@ -222,6 +227,37 @@ describe('user account messages', () => {
     expect(form.get('content')).toBe('回车发送这条');
   });
 
+  it('separates drafts to the same recipient across accounts in one tab, even during a send', async () => {
+    const conversations = (uid: number) => ({
+      3: { udoc: { _id: 3, uname: 'Alice' }, messages: [{ ...aliceMessage, from: uid }] },
+    });
+    window.history.replaceState({}, '', '/home/messages?target=3');
+    const reply = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.body instanceof FormData ? reply.promise : Response.json({ messages: conversations(2) }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const view = render(panel(conversations(2), 2));
+    const composer = () => screen.getByPlaceholderText(/输入消息/);
+    fireEvent.change(composer(), { target: { value: '甲的草稿' } });
+    view.rerender(panel(conversations(8), 8));
+    expect(composer()).toHaveValue('');
+    fireEvent.change(composer(), { target: { value: '乙的草稿' } });
+    view.rerender(panel(conversations(2), 2));
+    expect(composer()).toHaveValue('甲的草稿');
+    fireEvent.keyDown(composer(), { key: 'Enter' });
+    view.rerender(panel(conversations(8), 8));
+    await act(async () => reply.resolve(new Response('{}')));
+    expect(composer()).toHaveValue('乙的草稿');
+    expect(postFormData(fetchMock)).toHaveLength(1);
+    view.unmount();
+    const returned = render(panel(conversations(2), 2));
+    expect(composer()).toHaveValue('');
+    returned.unmount();
+    render(panel(conversations(8), 8));
+    expect(composer()).toHaveValue('乙的草稿');
+  });
+
   it.each([
     { changed: true, switched: false },
     { changed: false, switched: true },
@@ -251,18 +287,18 @@ describe('user account messages', () => {
     if (switched) {
       expect(composer).toHaveValue('给 Bob 的草稿');
       fireEvent.click(screen.getByRole('button', { name: /Alice/ }));
-      expect(sessionStorage.getItem('krypton:messages:draft:4')).toBe('给 Bob 的草稿');
+      expect(sessionStorage.getItem('krypton:messages:draft:2:4')).toBe('给 Bob 的草稿');
     }
     expect(composer).toHaveValue(changed ? '给 Alice 的下一条' : '');
     view.unmount();
-    expect(sessionStorage.getItem('krypton:messages:draft:3')).toBe(changed ? '给 Alice 的下一条' : null);
+    expect(sessionStorage.getItem('krypton:messages:draft:2:3')).toBe(changed ? '给 Alice 的下一条' : null);
   });
 
   it('keeps an edited draft even when its text matches the earlier send', async () => {
     const reply = Promise.withResolvers<Response>();
     vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(reply.promise).mockResolvedValueOnce(Response.json({ messages: twoConversations() })));
     window.history.replaceState({}, '', '/home/messages?target=3');
-    sessionStorage.setItem('krypton:messages:draft:3', '刚才那条');
+    sessionStorage.setItem('krypton:messages:draft:2:3', '刚才那条');
     renderPanel(twoConversations());
     const composer = screen.getByPlaceholderText(/输入消息/);
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
@@ -271,7 +307,7 @@ describe('user account messages', () => {
     fireEvent.change(composer, { target: { value: '刚才那条' } });
     await act(async () => reply.resolve(new Response('{}')));
     expect(composer).toHaveValue('刚才那条');
-    expect(sessionStorage.getItem('krypton:messages:draft:3')).toBe('刚才那条');
+    expect(sessionStorage.getItem('krypton:messages:draft:2:3')).toBe('刚才那条');
   });
 
   it('filters the conversation list by search name', () => {

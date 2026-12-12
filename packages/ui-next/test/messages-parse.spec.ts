@@ -225,17 +225,19 @@ describe('drafts', () => {
     sessionStorage.clear();
   });
 
-  it('saves, loads, and clears drafts via sessionStorage', () => {
-    expect(loadDraft(7)).toBe('');
-    saveDraft(7, 'hello');
-    saveDraft(8, 'other');
-    expect(sessionStorage.getItem('krypton:messages:draft:7')).toBe('hello');
-    expect(loadDraft(7)).toBe('hello');
-    expect(loadDraft(8)).toBe('other');
-    clearDraft(7);
-    expect(sessionStorage.getItem('krypton:messages:draft:7')).toBeNull();
-    expect(loadDraft(7)).toBe('');
-    expect(loadDraft(8)).toBe('other');
+  it('isolates drafts by both participants and leaves unowned drafts untouched', () => {
+    sessionStorage.setItem('krypton:messages:draft:7', 'unowned');
+    expect(loadDraft(2, 7)).toBe('');
+    saveDraft(2, 7, 'hello');
+    saveDraft(2, 8, 'other');
+    saveDraft(3, 7, 'mine');
+    expect(loadDraft(2, 7)).toBe('hello');
+    expect(loadDraft(2, 8)).toBe('other');
+    clearDraft(2, 7);
+    expect(loadDraft(2, 7)).toBe('');
+    expect(loadDraft(2, 8)).toBe('other');
+    expect(loadDraft(3, 7)).toBe('mine');
+    expect(sessionStorage.getItem('krypton:messages:draft:7')).toBe('unowned');
   });
 });
 

@@ -1,5 +1,5 @@
 import { isRecord, paperAward } from '@hydrooj/common';
-import { rememberEndCode, acknowledgeEndCode, endCodeRequestId } from './end-save';
+import { rememberEndCode, acknowledgeEndCode, codeDraftScope } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
 import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, validateSaveItems } from './answers';
@@ -48,7 +48,6 @@ const DEFERRED_RESULT = '已提交，结束后公布成绩';
 const PRACTICE_NOTE = '比赛已结束：这里是赛后补题，提交不计入比赛成绩。';
 const READONLY_PRACTICE_NOTE = '当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。';
 const PAPER_NOTE = '这道题随整卷评测，交卷后才显示对错。';
-const DRAFT_NOT_SAVED = '代码没有保存，不能提交。';
 const POLL_MS = 2000;
 const POLL_LIMIT_MS = 60_000;
 const VERIFY_POLL_LIMIT_MS = 120_000;
@@ -92,79 +91,9 @@ interface WorkspaceJudgeResult {
   cases: WorkspaceCaseResult[];
 }
 
-interface PendingCodeDraft {
-  url: string;
-  code: string;
-  lang: string;
-  generation: number;
-  tid: string;
-  pid: number;
-}
-
 function failureText(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   return fallback;
-}
-
-const codeDraftSignals = new Map<string, AbortSignal>();
-let codeFetchPatched = false;
-
-function requestUrl(input: RequestInfo | URL): string | null {
-  if (typeof input === 'string') return input;
-  if (input instanceof URL) return input.href;
-  if (typeof Request !== 'undefined' && input instanceof Request) return input.url;
-  return null;
-}
-
-function ensureCodeFetchPatch(): void {
-  if (codeFetchPatched) return;
-  codeFetchPatched = true;
-  const original = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = requestUrl(input);
-    const signal = url && !init?.keepalive ? codeDraftSignals.get(url) : undefined;
-    if (url && signal) codeDraftSignals.delete(url);
-    if (!signal) return original(input, init);
-    return original(input, { ...init, signal });
-  };
-}
-
-function abortError(): DOMException {
-  return new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === 'AbortError';
-}
-
-function postCodeDraft(pending: PendingCodeDraft, signal: AbortSignal): Promise<Record<string, unknown>> {
-  if (signal.aborted) return Promise.reject(abortError());
-  ensureCodeFetchPatch();
-  codeDraftSignals.set(pending.url, signal);
-  let onAbort: (() => void) | undefined;
-  return new Promise<Record<string, unknown>>((resolve, reject) => {
-    onAbort = () => reject(abortError());
-    signal.addEventListener('abort', onAbort, { once: true });
-    postForm(
-      pending.url,
-      new URLSearchParams({ code: pending.code, lang: pending.lang }),
-      DRAFT_FAILURE,
-    ).then(resolve, reject);
-  }).catch((error: unknown) => {
-    if (signal.aborted || isAbortError(error)) throw abortError();
-    throw error;
-  }).finally(() => {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-    if (codeDraftSignals.get(pending.url) === signal) codeDraftSignals.delete(pending.url);
-  });
-}
-
-function codeKey(tid: string, pid: number): string {
-  return `ws-code:${tid}:${pid}`;
-}
-
-function langStorageKey(tid: string, pid: number): string {
-  return `ws-lang:${tid}:${pid}`;
 }
 
 function columnStorageKey(tid: string): string {
@@ -587,9 +516,9 @@ function languageOptions(
   return ids.map((id) => ({ value: id, label: langRange[id] ?? id }));
 }
 
-function pickLang(tid: string, pid: number, options: readonly LangOption[]): string {
+function pickLang(draftKey: string, options: readonly LangOption[]): string {
   if (options.length === 0) return '';
-  const saved = localStorage.getItem(langStorageKey(tid, pid));
+  const saved = localStorage.getItem(`ws-lang:${draftKey}`);
   if (saved && options.some((option) => option.value === saved)) return saved;
   return options[0]!.value;
 }
@@ -871,25 +800,26 @@ function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: stri
   throw new TypeError('提交响应缺少记录编号');
 }
 
+interface ProgramProblemPageProps {
+  ws: SetWorkspace;
+  item: WsItem;
+  problems: Map<number, WorkspaceProblem>;
+  langRange: Record<string, string>;
+  drafts?: DraftMap;
+  onDraftsChange?: (drafts: DraftMap) => void;
+  registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
+}
+
 function ProgramProblemPageImpl({
   ws,
   item,
   problems,
   langRange,
-  registerFlush,
+  draftKey,
   drafts,
   onDraftsChange,
   registerObjectiveAnswers,
-}: {
-  ws: SetWorkspace;
-  item: WsItem;
-  problems: Map<number, WorkspaceProblem>;
-  langRange: Record<string, string>;
-  registerFlush?: (flush: () => Promise<boolean>) => () => void;
-  drafts?: DraftMap;
-  onDraftsChange?: (drafts: DraftMap) => void;
-  registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
-}) {
+}: ProgramProblemPageProps & { draftKey: string }) {
   const bs = useBootstrap();
   const preferredMarkdown = bs.locale.startsWith('zh') ? 'zh' : 'en';
   const problem = problems.get(item.pid) ?? null;
@@ -899,7 +829,6 @@ function ProgramProblemPageImpl({
   const options = ws.practice ? available.filter(({ value }) => Object.hasOwn(langRange, value)) : available;
   const optionKey = options.map((option) => option.value).join('\0');
   const located = locateItem(ws, item.pid);
-  const draftKey = codeKey(ws.tid, item.pid);
   const structured = isStructuredKind(item.kind);
   const practiceKey = ws.practice && ws.urls.submit
     ? `set-practice:${JSON.stringify([bs.domain.id, bs.user.id, fillToken(ws.urls.submit, '__PID__', String(item.pid)), ws.practice.paperKey])}` : null;
@@ -907,7 +836,7 @@ function ProgramProblemPageImpl({
   const regionIds = surface?.flatMap((segment) => segment.type === 'region' ? [segment.id] : []) ?? [];
   function readCode() {
     if (practiceKey) return structured ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, sessionStorage.getItem(`${practiceKey}/${id}`) ?? '']))) : '';
-    return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(draftKey) ?? '');
+    return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(`ws-code:${draftKey}`) ?? '');
   }
   const contestPostPractice = isContestPostPractice(ws);
   const recordDetailTemplate = contestPostPractice ? withPracticeQuery(ws.urls.recordDetail) : ws.urls.recordDetail;
@@ -937,7 +866,7 @@ function ProgramProblemPageImpl({
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const savedTextRef = useRef<WsDraft | null>(null);
-  const [lang, setLang] = useState(() => (ws.practice ? defaultPracticeLang(options) : pickLang(ws.tid, item.pid, options)));
+  const [lang, setLang] = useState(() => (ws.practice ? defaultPracticeLang(options) : pickLang(draftKey, options)));
   const [seenSubmits, setSeenSubmits] = useState(item.submits);
   const [rid, setRid] = useState<string | null>(null);
   const [recordsVisible, setRecordsVisible] = useState(true);
@@ -954,14 +883,6 @@ function ProgramProblemPageImpl({
   pidRef.current = item.pid;
   const mounted = useRef(true);
   const submittingRef = useRef(false);
-  const draftTimer = useRef<number | null>(null);
-  const draftGeneration = useRef(0);
-  const pendingRef = useRef<PendingCodeDraft | null>(null);
-  const unackedRef = useRef<PendingCodeDraft | null>(null);
-  const inflightRef = useRef<Promise<boolean> | null>(null);
-  const inflightDraftRef = useRef<PendingCodeDraft | null>(null);
-  const draftAbortRef = useRef<AbortController | null>(null);
-  const flushRef = useRef<() => Promise<boolean>>(async () => true);
 
   const regionValues = structured && regionIds.length > 0
     ? (parseStructuredRegionDraft(code, regionIds, item.kind === 'program_fill') ?? createEmptyStructuredRegionDraft(regionIds))
@@ -970,7 +891,7 @@ function ProgramProblemPageImpl({
     ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, regionValues[id] || ''])))
     : code;
   const submitLang = structured ? structuredLanguage(item.kind, config, options) : lang;
-  const interactionRef = useRef({
+  const interaction = {
     canEdit,
     formalText,
     contestPostPractice,
@@ -981,23 +902,11 @@ function ProgramProblemPageImpl({
     submitLang,
     options,
     answerCode,
-    memoryGrade,
     draftKey,
-  });
-  interactionRef.current = {
-    canEdit,
-    formalText,
-    contestPostPractice,
-    practiceKey,
-    ephemeralCode,
-    ws,
-    pid: item.pid,
-    submitLang,
-    options,
-    answerCode,
-    memoryGrade,
-    draftKey,
+    owner: bs,
   };
+  const interactionRef = useRef(interaction);
+  interactionRef.current = interaction;
 
   if (!practiceKey && item.kind === 'programming' && lang) {
     try {
@@ -1011,7 +920,7 @@ function ProgramProblemPageImpl({
     countedRid.current = null;
     settledRid.current = null;
     savedTextRef.current = null;
-    setLang(ws.practice ? defaultPracticeLang(optionsRef.current) : pickLang(ws.tid, item.pid, optionsRef.current));
+    setLang(ws.practice ? defaultPracticeLang(optionsRef.current) : pickLang(draftKey, optionsRef.current));
     const nextCode = readCode();
     codeRef.current = nextCode;
     setCode(nextCode);
@@ -1025,22 +934,14 @@ function ProgramProblemPageImpl({
     setVerifyAttempts([]);
     setRegionGrades({});
     regionStamp.current = {};
-  }, [ws.tid, item.pid, item.submits, optionKey, memoryGrade, practiceKey]);
+  }, [draftKey, item.submits, optionKey, memoryGrade, practiceKey]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      if (draftTimer.current === null) return;
-      window.clearTimeout(draftTimer.current);
-      draftTimer.current = null;
     };
   }, []);
-
-  useEffect(() => {
-    if (!registerFlush) return undefined;
-    return registerFlush(() => flushRef.current());
-  }, [registerFlush]);
 
   useEffect(() => {
     if (!rid || settledRid.current === rid || (!showVerdict(ws, item) && item.feedback?.score !== true)) return undefined;
@@ -1075,135 +976,27 @@ function ProgramProblemPageImpl({
     };
   }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
 
-  const writeCode = useCallback((next: string) => {
-    const current = interactionRef.current;
-    try {
-      localStorage.setItem(current.draftKey, next);
-    } catch (cause) {
-      console.error('Failed to store code draft', { tid: current.ws.tid, pid: current.pid, cause });
-      setError('代码草稿无法保存在本机。');
-    }
-  }, []);
-
-  function stillUnacked(pending: PendingCodeDraft): boolean {
-    return unackedRef.current?.generation === pending.generation;
-  }
-
-  function acknowledge(pending: PendingCodeDraft) {
-    if (!stillUnacked(pending)) return;
-    unackedRef.current = null;
-    if (pendingRef.current?.generation === pending.generation) pendingRef.current = null;
-  }
-
-  function keepForRetry(pending: PendingCodeDraft) {
-    if (!stillUnacked(pending)) return;
-    pendingRef.current = unackedRef.current;
-  }
-
-  function trackInflight(pending: PendingCodeDraft, controller: AbortController, task: Promise<boolean>): Promise<boolean> {
-    const tracked = task.finally(() => {
-      if (inflightRef.current === tracked) {
-        inflightRef.current = null;
-        if (inflightDraftRef.current === pending) inflightDraftRef.current = null;
-      }
-      if (draftAbortRef.current === controller) draftAbortRef.current = null;
-      const newer = unackedRef.current;
-      if (!newer || newer.generation === pending.generation || inflightRef.current) return;
-      clearDraftTimer();
-      pendingRef.current = null;
-      void emitDraft(newer, true);
-    });
-    inflightRef.current = tracked;
-    inflightDraftRef.current = pending;
-    draftAbortRef.current = controller;
-    return tracked;
-  }
-
-  function emitDraft(pending: PendingCodeDraft, updateState: boolean): Promise<boolean> {
-    const controller = new AbortController();
-    const task = postCodeDraft(pending, controller.signal).then(
-      () => {
-        acknowledge(pending);
-        if (updateState && mounted.current && draftGeneration.current === pending.generation) setError('');
-        return true;
-      },
-      (cause: unknown) => {
-        keepForRetry(pending);
-        if (isAbortError(cause)) return false;
-        console.error('Paper code draft save failed', { tid: pending.tid, pid: pending.pid, cause });
-        if (updateState && mounted.current && draftGeneration.current === pending.generation) {
-          setError(failureText(cause, DRAFT_FAILURE));
-        }
-        return false;
-      },
-    );
-    return trackInflight(pending, controller, task);
-  }
-
-  function rememberSubmitDraft(source: string, nextLang: string) {
-    if (!ws.urls.draftUpsert) throw new TypeError('试卷提交地址缺失。');
-    const url = fillToken(ws.urls.draftUpsert, '__PID__', String(item.pid));
-    const current = unackedRef.current;
-    if (current && current.url === url && current.code === source && current.lang === nextLang) return;
-    const generation = draftGeneration.current + 1;
-    draftGeneration.current = generation;
-    const pending: PendingCodeDraft = {
-      url, code: source, lang: nextLang, generation, tid: ws.tid, pid: item.pid,
-    };
-    unackedRef.current = pending;
-    pendingRef.current = pending;
-  }
-
-  async function ensureDraftSaved(): Promise<boolean> {
-    while (unackedRef.current) {
-      clearDraftTimer();
-      const latest = unackedRef.current;
-      if (inflightRef.current) {
-        const sent = inflightDraftRef.current;
-        const ok = await inflightRef.current;
-        if (!ok && sent && unackedRef.current?.generation === sent.generation) return false;
-        continue;
-      }
-      pendingRef.current = null;
-      const ok = await emitDraft(latest, true);
-      if (!ok && unackedRef.current?.generation === latest.generation) return false;
-    }
-    return true;
-  }
-
-  function clearDraftTimer() {
-    if (draftTimer.current === null) return;
-    window.clearTimeout(draftTimer.current);
-    draftTimer.current = null;
-  }
-
-  function schedulePaperDraft(_nextCode: string, _nextLangValue: string) {
-  }
-
-  async function flushCodeDraft(): Promise<boolean> {
-    clearDraftTimer();
-    unackedRef.current = null;
-    return true;
-  }
-  flushRef.current = flushCodeDraft;
-
   const updateCode = useCallback((next: string) => {
     const current = interactionRef.current;
     if (!current.canEdit || (!current.formalText && submittingRef.current) || next === codeRef.current) return;
     codeRef.current = next;
     setCode(next);
     if (current.practiceKey || current.ephemeralCode) return;
-    writeCode(next);
-    if (!current.formalText && !current.contestPostPractice) {
+    try {
+      localStorage.setItem(`ws-code:${current.draftKey}`, next);
+    } catch (cause) {
+      console.error('Failed to store code draft', { tid: current.ws.tid, pid: current.pid, cause });
+      setError('代码草稿无法保存在本机。');
+    }
+    if (!current.contestPostPractice) {
       try {
-        rememberEndCode(current.ws, current.pid, next, current.submitLang);
+        rememberEndCode(current.ws, current.owner, current.pid, next, current.submitLang);
       } catch (cause) {
         console.error('End save draft failed', { tid: current.ws.tid, pid: current.pid, cause });
         setError('结束前代码草稿未保存到本机，请手动提交。');
       }
     }
-    schedulePaperDraft(next, current.submitLang);
-  }, [writeCode]);
+  }, []);
 
   function updateRegion(id: string, value: string) {
     if (!regionIds.includes(id)) throw new Error(`structured region ${id} is not part of the current problem`);
@@ -1234,13 +1027,12 @@ function ProgramProblemPageImpl({
     if (!current.options.some((option) => option.value === next)) return;
     setLang(next);
     try {
-      localStorage.setItem(langStorageKey(current.ws.tid, current.pid), next);
-      if (!current.formalText && !current.contestPostPractice) rememberEndCode(current.ws, current.pid, current.answerCode, next);
+      localStorage.setItem(`ws-lang:${current.draftKey}`, next);
+      if (!current.ephemeralCode && !current.contestPostPractice) rememberEndCode(current.ws, current.owner, current.pid, current.answerCode, next);
     } catch (cause) {
       console.error('Failed to store language', { tid: current.ws.tid, pid: current.pid, cause });
       setError('语言选择无法保存在本机。');
     }
-    if (!current.memoryGrade) schedulePaperDraft(current.answerCode, next);
   }, []);
 
   const toggleColumn = useCallback(() => {
@@ -1336,7 +1128,6 @@ function ProgramProblemPageImpl({
         setError('作答内容不能为空。');
         return;
       }
-      clearDraftTimer();
       if (memoryGrade) {
         if (!objectiveUrl) throw new TypeError('判分地址缺失。');
         const answers = Object.fromEntries(regionIds.map((id) => [id, regionValues[id] || '']));
@@ -1391,17 +1182,16 @@ function ProgramProblemPageImpl({
         posted = await submitProgram(source, nextLang);
       } else if (ws.officialRound !== undefined) {
         if (!ws.officialRound || !ws.urls.submitCode) throw new Error('当前没有可提交的作答轮次，请刷新页面。');
-        const autoSaveId = endCodeRequestId(ws, item.pid, source, nextLang);
+        const autoSaveId = rememberEndCode(ws, bs, item.pid, source, nextLang);
         posted = await postJson(fillToken(ws.urls.submitCode, '__PID__', String(item.pid)), { code: source, lang: nextLang, roundId: ws.officialRound.id, ...(autoSaveId ? { autoSaveId } : {}) }, SUBMIT_FAILURE);
       } else if (ws.kind === 'paper') {
         if (!ws.urls.draftUpsert || !ws.urls.submitCode) throw new TypeError('试卷提交地址缺失。');
-        rememberSubmitDraft(source, nextLang);
-        const saved = await ensureDraftSaved();
+        await postForm(
+          fillToken(ws.urls.draftUpsert, '__PID__', String(item.pid)),
+          new URLSearchParams({ code: source, lang: nextLang }),
+          DRAFT_FAILURE,
+        );
         if (!mounted.current) return;
-        if (!saved) {
-          setError((current) => current || DRAFT_NOT_SAVED);
-          return;
-        }
         posted = await postForm(
           fillToken(ws.urls.submitCode, '__PID__', String(item.pid)),
           new URLSearchParams(),
@@ -1410,9 +1200,9 @@ function ProgramProblemPageImpl({
       } else {
         posted = await submitProgram(source, nextLang);
       }
-      if (!ws.practice && !contestPostPractice) acknowledgeEndCode(ws, item.pid, source, nextLang);
-      if (!mounted.current) return;
       const outcome = classifySubmit(posted);
+      if (!ws.practice && !contestPostPractice) acknowledgeEndCode(ws, bs, item.pid, source, nextLang);
+      if (!mounted.current) return;
       const immediateResult = ws.practice && isRecord(posted.result) && posted.result.done === true && typeof posted.result.status === 'number'
         ? parseRecord(posted.result)
         : null;
@@ -1698,6 +1488,8 @@ function ProgramProblemPageImpl({
 
 const ProgramProblemPageMemo = memo(ProgramProblemPageImpl);
 
-export function ProgramProblemPage(props: Parameters<typeof ProgramProblemPageImpl>[0]): ReactNode {
-  return <ProgramProblemPageMemo {...props} />;
+export function ProgramProblemPage(props: ProgramProblemPageProps): ReactNode {
+  const bs = useBootstrap();
+  const draftKey = `${codeDraftScope(props.ws, bs)}:${props.item.pid}`;
+  return <ProgramProblemPageMemo key={draftKey} draftKey={draftKey} {...props} />;
 }

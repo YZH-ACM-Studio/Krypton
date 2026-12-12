@@ -18,7 +18,7 @@ import {
   type HomeworkFormState,
   type PracticeFormState,
 } from '../legacy-forms';
-import type { TeachWorkbenchPayload } from '../model';
+import { usesAcmScoring, type TeachWorkbenchPayload } from '../model';
 import {
   SaveBar,
   SwitchRow,
@@ -188,7 +188,7 @@ function contestAudience(
   throw new TypeError(`audience_mode_invalid:${String(value.mode)}`);
 }
 
-function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDraft): URLSearchParams {
+function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDraft, basedOn: AnyLegacySnapshot): URLSearchParams {
   if (type === 'homework') {
     if (latest.kind !== 'homework') throw new TypeError('teach_snapshot_kind_invalid');
     return homeworkFormBody({ ...latest.value.state, ...homeworkAudience(draft.audience) });
@@ -201,22 +201,20 @@ function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDr
     if (draft.audience.mode === 'all') body.delete('audienceGroupIds');
     return body;
   }
-  if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
+  if (latest.kind !== 'contest' || basedOn.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
   const state = latest.value.state;
-  const participationMode = draft.participationMode;
-  const participationRevision = state.participationRevision;
-  const teamModeClearConfirmation = participationMode === 'individual' ? draft.teamModeClearConfirmation : '';
-  // Team mode posts rule=acm. The contest handler then forces client_required and clears rated.
+  const original = basedOn.value.state;
   return contestFormBody({
     ...state,
     ...contestAudience(draft.audience),
-    hidden: draft.hidden,
+    hidden: state.setCodePolicy === undefined ? draft.hidden : state.hidden,
     code: postedCode(draft),
-    participationMode,
-    participationRevision,
-    teamModeClearConfirmation,
-    rule: participationMode === 'team' ? 'acm' : state.rule,
-  });
+    ...(draft.participationMode === original.participationMode ? {} : {
+      participationMode: draft.participationMode,
+      participationRevision: original.participationRevision,
+      teamModeClearConfirmation: draft.teamModeClearConfirmation,
+    }),
+  }, state.setCodePolicy !== undefined);
 }
 
 function messageOf(error: unknown, fallback: string): string {
@@ -349,7 +347,7 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
   }
 
   async function onSave() {
-    if (!draft || savingRef.current) return;
+    if (!draft || !basedOn || savingRef.current) return;
     const nextAudienceError = audienceErrors(draft.audience);
     const nextCodeError = contest && draft.inviteOn && draft.code.trim() === '' ? INVITE_REQUIRED : null;
     setAudienceError(nextAudienceError);
@@ -360,7 +358,7 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
     setSaving(true);
     setSaveError(null);
     try {
-      await save((latest) => buildBody(type, latest, savingDraft));
+      await save((latest) => buildBody(type, latest, savingDraft, basedOn));
       toast.success('已保存');
     } catch (caught) {
       console.error('teach students save failed', { type, id: payload.container.id, error: caught });
@@ -414,14 +412,16 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
       {contest && basedOn.kind === 'contest' ? (
         <Panel title="入口">
           <div className="divide-y divide-line-subtle">
-            <SwitchRow
-              id={hiddenId}
-              label="不在比赛列表中显示"
-              description={HIDDEN_DESCRIPTION}
-              checked={draft.hidden}
-              disabled={saving}
-              onCheckedChange={(hidden) => patchDraft({ hidden })}
-            />
+            {basedOn.value.state.setCodePolicy === undefined ? (
+              <SwitchRow
+                id={hiddenId}
+                label="不在比赛列表中显示"
+                description={HIDDEN_DESCRIPTION}
+                checked={draft.hidden}
+                disabled={saving}
+                onCheckedChange={(hidden) => patchDraft({ hidden })}
+              />
+            ) : null}
             <div>
               <SwitchRow
                 id={inviteId}
@@ -454,7 +454,7 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
                 </div>
               ) : null}
             </div>
-            {type === 'acm' ? (
+            {usesAcmScoring(basedOn.value.state) ? (
               <SwitchRow
                 id={teamId}
                 label="组队参赛"

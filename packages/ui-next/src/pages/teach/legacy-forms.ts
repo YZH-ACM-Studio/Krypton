@@ -923,10 +923,11 @@ export function parsePracticeSnapshot(raw: unknown): PracticeSnapshot {
   };
 }
 
-export function contestFormBody(state: ContestFormState): URLSearchParams {
+export function contestFormBody(state: ContestFormState, audienceOnly = false): URLSearchParams {
   const body = new URLSearchParams();
   const vigil = state.vigil;
   body.set('operation', 'update');
+  body.set('audienceOnly', flag(audienceOnly));
   body.set('beginAtDate', state.beginDate);
   body.set('beginAtTime', state.beginTime);
   body.set('duration', String(state.windowHours));

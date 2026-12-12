@@ -1,4 +1,4 @@
-import type { TeachTab, TeachType } from '@hydrooj/common';
+import { createDraftConfig, type TeachTab, type TeachType } from '@hydrooj/common';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
@@ -185,7 +185,7 @@ function homeworkRaw(variant: 'mount' | 'fresh'): Record<string, unknown> {
   };
 }
 
-function contestRaw(kind: 'acm' | 'exam'): Record<string, unknown> {
+function contestRaw(kind: 'acm' | 'exam', overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const acm = kind === 'acm';
   return {
     page_name: 'contest_edit',
@@ -214,6 +214,7 @@ function contestRaw(kind: 'acm' | 'exam'): Record<string, unknown> {
       hidden: false,
       participantScopeMode: 'none',
       participationMode: acm ? 'team' : 'individual',
+      ...overrides,
     },
   };
 }
@@ -323,6 +324,25 @@ async function chooseTwoGroups(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('students tab', () => {
+  it('preserves the latest visibility from configured settings while editing groups', async () => {
+    const user = userEvent.setup();
+    const snapshot = (hidden: boolean) => {
+      const data = contestRaw('exam', { hidden, setConfig: createDraftConfig('exam') });
+      data.scopeGroups = [{ _id: 'a', name: '甲班' }, { _id: 'b', name: '乙班' }];
+      return data;
+    };
+    const StudentsTab = await loadStudentsTab();
+    const calls = installSnapshots(EXAM_PATH, [snapshot(false), snapshot(true)]);
+    renderTab(StudentsTab, workbench('exam', EXAM_ID, 'exam', 'individual'));
+    await screen.findByRole('radio', { name: /所有人/ });
+    expect(screen.queryByRole('switch', { name: '不在比赛列表中显示' })).toBeNull();
+    await chooseTwoGroups(user);
+    await user.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(postBody(calls, EXAM_PATH).get('hidden')).toBe('true'));
+    expect(postBody(calls, EXAM_PATH).get('audienceOnly')).toBe('true');
+    expect(postBody(calls, EXAM_PATH).get('participantGroupIds')).toBe('a,b');
+  });
+
   it('posts two homework groups without a school choice and keeps the refreshed snapshot', async () => {
     const user = userEvent.setup();
     const mounted = parseHomeworkSnapshot(homeworkRaw('mount'));
@@ -363,6 +383,52 @@ describe('students tab', () => {
     expect(params.get('penaltyRules')).toBe(expected.get('penaltyRules'));
     expect(params.get('title')).toBe(FRESH_TITLE);
     expect(params.toString()).toBe(expected.toString());
+  });
+
+  it.each(['contest', 'acm'])('enables ACM teams while preserving rule=%s and the mode revision', async (rule) => {
+    const user = userEvent.setup();
+    const setConfig = createDraftConfig('contest');
+    setConfig.settings.codePolicy = 'acm';
+    const data = contestRaw('exam', { rule, ...(rule === 'contest' ? { setConfig } : {}) });
+    const StudentsTab = await loadStudentsTab();
+    const calls = installSnapshots(EXAM_PATH, [data, { ...data, participationRevision: 6 }]);
+    renderTab(StudentsTab, workbench(rule === 'contest' ? 'exam' : 'acm', EXAM_ID, rule, 'individual'));
+    await user.click(await screen.findByRole('switch', { name: '组队参赛' }));
+    const dialog = await screen.findByRole('dialog', { name: '改成组队参赛？' });
+    await user.click(within(dialog).getByRole('button', { name: '改成组队参赛' }));
+    await user.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(calls.some((call) => call.method === 'POST')).toBe(true));
+    const params = postBody(calls, EXAM_PATH);
+    expect(params.getAll('rule')).toEqual([rule]);
+    expect(params.get('participationMode')).toBe('team');
+    expect(params.get('participationRevision')).toBe('4');
+  });
+
+  it('keeps a concurrent team change when only the invitation code was edited', async () => {
+    const user = userEvent.setup();
+    const setConfig = createDraftConfig('contest');
+    setConfig.settings.codePolicy = 'acm';
+    const initial = contestRaw('exam', { rule: 'contest', setConfig });
+    const changed = contestRaw('exam', { rule: 'contest', setConfig, participationMode: 'team' });
+    const StudentsTab = await loadStudentsTab();
+    const calls = installSnapshots(EXAM_PATH, [initial, { ...changed, participationRevision: 5 }]);
+    renderTab(StudentsTab, workbench('exam', EXAM_ID, 'contest', 'individual'));
+    await user.click(await screen.findByRole('switch', { name: '需要邀请码' }));
+    await user.type(screen.getByRole('textbox', { name: /邀请码/ }), 'course');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(calls.some((call) => call.method === 'POST')).toBe(true));
+    const params = postBody(calls, EXAM_PATH);
+    expect(params.get('participationMode')).toBe('team');
+    expect(params.get('participationRevision')).toBe('5');
+  });
+
+  it('does not offer teams when the configured policy supersedes the old ACM rule', async () => {
+    const data = contestRaw('exam', { rule: 'acm', setConfig: createDraftConfig('contest') });
+    const StudentsTab = await loadStudentsTab();
+    installSnapshots(EXAM_PATH, [data]);
+    renderTab(StudentsTab, workbench('acm', EXAM_ID, 'acm', 'individual'));
+    await screen.findByRole('switch', { name: '需要邀请码' });
+    expect(screen.queryByRole('switch', { name: '组队参赛' })).toBeNull();
   });
 
   it('asks before leaving team mode when three teams exist and posts the snapshot token', async () => {

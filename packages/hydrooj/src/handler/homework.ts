@@ -1295,18 +1295,28 @@ class HomeworkEditHandler extends Handler {
                 rejectSetConfigError('rule', error);
             }
         }
+        // An explicit deadline edit supplies endAtDate. The audience form echoes
+        // legacy display fields even when the draft has no dates.
+        if (setConfig && Boolean(endAtDate) !== Boolean(endAtTime)) throw new ValidationError('endAtDate', 'endAtTime');
+        if (setConfig && !endAtDate) {
+            if (extensionDays !== 0) throw new ValidationError('endAtDate', 'endAtTime');
+            const scope = await checkedHomeworkParticipantGroups(authoritativeDomainId, this.user, tdoc, participantScopeMode, participantGroupIds);
+            await assertSetBasicEdit(tdoc, scope);
+            await contest.edit(authoritativeDomainId, tid, scope);
+            logger.info('Homework audience updated domain=%s uid=%s tid=%s mode=%s groups=%d',
+                authoritativeDomainId, this.user._id, tid, participantScopeMode, scope.participantGroupIds.length);
+            this.response.body = { tid };
+            this.response.redirect = this.url('homework_detail', { tid });
+            return;
+        }
         const beginAt = moment.tz(`${beginAtDate} ${beginAtTime}`, this.user.timeZone);
         if (!beginAt.isValid()) throw new ValidationError('beginAtDate', 'beginAtTime');
-        // Existing audience forms still post the edit snapshot's deadline fields.
-        // For configured sets that snapshot has endAt and zero extension only.
-        if (setConfig && Boolean(endAtDate) !== Boolean(endAtTime)) throw new ValidationError('endAtDate', 'endAtTime');
-        if (setConfig && !endAtDate && extensionDays !== 0) throw new ValidationError('endAtDate', 'endAtTime');
         if (!setConfig) {
             if (penaltySinceDate == null || penaltySinceTime == null) throw new ValidationError('penaltySinceDate', 'penaltySinceTime');
             if (extensionDays == null || penaltyRules == null) throw new ValidationError('extensionDays', 'penaltyRules');
         }
-        const deadlineDate = setConfig ? endAtDate ?? penaltySinceDate : penaltySinceDate;
-        const deadlineTime = setConfig ? endAtTime ?? penaltySinceTime : penaltySinceTime;
+        const deadlineDate = setConfig ? endAtDate : penaltySinceDate;
+        const deadlineTime = setConfig ? endAtTime : penaltySinceTime;
         if (!deadlineDate || !deadlineTime) throw new ValidationError('endAtDate', 'endAtTime');
         const penaltySince = moment.tz(`${deadlineDate} ${deadlineTime}`, this.user.timeZone);
         if (!penaltySince.isValid()) throw new ValidationError('endAtDate', 'endAtTime');

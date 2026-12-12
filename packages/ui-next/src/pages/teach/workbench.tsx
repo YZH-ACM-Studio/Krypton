@@ -36,6 +36,7 @@ import {
   formatTeachWindow,
   parseTeachWorkbenchPayload,
   TEACH_STATUS_LABEL,
+  usesAcmScoring,
 } from './model';
 import type { TeachAudienceSummary, TeachWorkbenchPayload } from './model';
 
@@ -196,8 +197,19 @@ function WorkbenchWindowLabel({
 }
 
 function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
-  const [payload, setPayload] = useState(initialPayload);
+  const [saved, setPayload] = useState(initialPayload);
   const legacy = useLegacySnapshot();
+  const latest = legacy.snapshot?.kind === 'contest' ? legacy.snapshot.value : null;
+  const payload = latest?.tid === saved.container.id && latest.state.participationMode !== saved.container.participationMode
+    ? { ...saved, container: {
+      ...saved.container,
+      participationMode: latest.state.participationMode,
+      links: {
+        ...saved.container.links,
+        teams: latest.state.participationMode === 'team' && usesAcmScoring(latest.state) ? `/contest/${latest.tid}/teams` : null,
+      },
+    } }
+    : saved;
   const legacyStale = useRef(false);
   const [navigationError, setNavigationError] = useState('');
   const onSettingsSaved = (result: SettingsResponse) => {
@@ -206,7 +218,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     setPayload((current) => ({ ...current, container: { ...current.container,
       ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
       durationMinutes: result.settings.personalLimit.hours === null ? null : result.settings.personalLimit.hours * 60,
-      setSummary: summarizeSetSettings(result.settings), lockAt: result.lockAt,
+      setCodePolicy: result.settings.codePolicy, setSummary: summarizeSetSettings(result.settings), lockAt: result.lockAt,
     } }));
   };
   const { dirtyTabs } = useWorkbenchDirty();
@@ -235,18 +247,18 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       }
       if (!discard || tabRef.current !== current) return;
     }
-    if (next === 'advanced' && legacyStale.current) {
+    if ((next === 'advanced' || next === 'students') && legacyStale.current) {
       switching.current = true;
       setNavigationError('');
       try {
- await legacy.reload();
+        await legacy.reload();
         legacyStale.current = false;
-        } catch (cause) {
- setNavigationError(cause instanceof Error ? cause.message : '无法读取最新设置。');
+      } catch (cause) {
+        setNavigationError(cause instanceof Error ? cause.message : '无法读取最新设置。');
         return;
-        } finally {
- switching.current = false;
-        }
+      } finally {
+        switching.current = false;
+      }
     }
     window.history.replaceState(null, '', domainPath(teachPath(container.type, container.id, next)));
     setTab(next);

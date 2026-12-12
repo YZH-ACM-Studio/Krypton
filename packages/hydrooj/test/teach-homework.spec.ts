@@ -668,6 +668,23 @@ function savePaperPoints(points: Record<number, number>) {
 }
 
 describe('homework personal limit', { concurrency: false }, () => {
+    [false, true].forEach((scheduled) => {
+        it(`edits only the configured homework audience (scheduled=${scheduled})`, async () => {
+            currentHomework.setConfig = createDraftConfig('homework');
+            Reflect.deleteProperty(currentHomework, 'penaltySince');
+            if (scheduled) {
+                currentHomework.beginAt = new Date('2026-07-13T00:00:12.123Z');
+                currentHomework.endAt = new Date('2026-07-13T02:00:23.234Z');
+            } else {
+                Reflect.deleteProperty(currentHomework, 'beginAt');
+                Reflect.deleteProperty(currentHomework, 'endAt');
+            }
+            await makeEditor().postUpdate(...saveArgs({ tid: homeworkId, pids: '3' }));
+            expect(edits.map((edit) => edit[2])).to.deep.equal([{ participantScopeMode: 'none', participantGroupIds: [] }]);
+            expect(recalcIds).to.deep.equal([]);
+        });
+    });
+
     it('saves a draft homework paper without confirming synthetic edit dates', async () => {
         currentHomework.setConfig = createDraftConfig('homework');
         Reflect.deleteProperty(currentHomework, 'beginAt');

@@ -39,10 +39,6 @@ vi.mock('../../src/pages/teach/tabs/problems.tsx', () => ({
   ProblemsTab: () => <div>页签-题目</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/students.tsx', () => ({
-  StudentsTab: () => <div>页签-学生</div>,
-}));
-
 vi.mock('../../src/pages/teach/tabs/settings-contest.tsx', () => ({
   SettingsContestTab: () => <div>设置-比赛</div>,
 }));
@@ -372,6 +368,8 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     get(_target, key) { return key === 'reload' ? reload : Reflect.get(originalLocation, key, originalLocation); },
   }));
   const writes: Record<string, unknown>[] = [];
+  const audienceWrites: URLSearchParams[] = [];
+  const visibilityReads: boolean[] = [];
   let saved: Record<string, unknown> = { basic, settings, revision: 3, lockAt: null };
   let fail = false;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -387,13 +385,38 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
         saved = { ...posted, revision: posted.expectedRevision + 1 };
       }
       body = saved;
+    } else if (path === `/contest/${EXAM_ID}/edit` && purpose !== 'homework') {
+      if (init?.method === 'POST') {
+        audienceWrites.push(new URLSearchParams(String(init.body)));
+      } else {
+        const latest = saved.basic as typeof basic;
+        visibilityReads.push(latest.hidden);
+        const audience = audienceWrites.at(-1);
+        body = {
+          page_name: 'contest_edit', inviteCode: '', duration: 4, beginAt: BEGIN_AT, participationRevision: 1,
+          teamModeClearConfirmation: '', scopeSchools: [], scopeGroups: [{ _id: 'a', name: '甲班' }],
+          canAutoHideProblems: false, activeTeamCount: 0, recordCount: 0, canManageTeamBatches: false,
+          canUpdatePlannedTeamBatch: false, teamBatches: [],
+          tdoc: {
+            _id: EXAM_ID, ...latest, rule: purpose, setConfig: { ...createDraftConfig(purpose), settings: saved.settings }, pids: [],
+            participationMode: audience?.get('participationMode') ?? data.container.participationMode,
+            participantScopeMode: audience?.get('participantScopeMode') ?? 'none',
+            participantGroupIds: audience?.get('participantGroupIds')?.split(',').filter(Boolean) ?? [],
+          },
+        };
+      }
+    } else if (path === `/contest/${EXAM_ID}/teams`) {
+      body = {
+        tdoc: { docId: EXAM_ID, rule: purpose, ...basic, participationMode: 'team' }, workspaceUrl: path,
+        teams: [], users: {}, capabilities: { canManage: true, canCreate: true }, teamPage: 1, teamPageCount: 1,
+      };
     } else if (path.endsWith('/share')) {
       body = { shared: null, canShare: false, ownHiddenUnshared: [], othersHiddenUnshared: [] };
     } else status = 404;
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { data, basic, settings, writes, reload, failSave: (value: boolean) => { fail = value; } };
+  return { data, basic, settings, writes, reload, visibilityReads, audienceWrites, failSave: (value: boolean) => { fail = value; } };
 }
 
 beforeEach(() => {
@@ -565,6 +588,39 @@ describe('teach workbench page', () => {
     expect(header()).toHaveTextContent('统一设置标题');
     expect(fixture.writes[0]).toMatchObject({ basic: { ...fixture.basic, title: '统一设置标题', hidden: true }, expectedRevision: 3,
       settings: { earlyHandIn: !fixture.settings.earlyHandIn } });
+  });
+
+  it('opens team management as soon as the saved team mode is read back', async () => {
+    const fixture = unifiedFixture('contest');
+    fixture.settings.codePolicy = 'acm';
+    fixture.data.container.setCodePolicy = 'acm';
+    const { user } = await renderWorkbench(fixture.data, 'students');
+    await user.click(await screen.findByRole('switch', { name: '组队参赛' }));
+    const dialog = await screen.findByRole('dialog', { name: '改成组队参赛？' });
+    await user.click(within(dialog).getByRole('button', { name: '改成组队参赛' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(fixture.visibilityReads).toHaveLength(3));
+    await user.click(tabNamed('管理'));
+    await user.click(await screen.findByRole('tab', { name: '队伍' }));
+    expect(await screen.findByText('本场还没有有效队伍')).toBeVisible();
+    expect(fixture.reload).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the form when moving directly from saved visibility to student groups', async () => {
+    const fixture = unifiedFixture('exam');
+    const { user } = await renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('switch', { name: '不在学生列表中显示' }));
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    await user.click(tabNamed('学生'));
+    await user.click(await screen.findByRole('radio', { name: /指定用户组/ }));
+    expect(fixture.visibilityReads).toEqual([false, true]);
+    await user.click(screen.getByPlaceholderText('搜索用户组'));
+    await user.click(screen.getByRole('button', { name: '甲班' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(fixture.visibilityReads).toEqual([false, true, true, true]));
+    expect(fixture.audienceWrites).toHaveLength(1);
+    expect(fixture.audienceWrites[0]?.get('participantGroupIds')).toBe('a');
+    expect(fixture.audienceWrites[0]?.get('hidden')).toBe('true');
   });
 
   it('saves an unscheduled draft then initializes its window', async () => {

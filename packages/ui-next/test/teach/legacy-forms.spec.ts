@@ -497,6 +497,7 @@ describe('contest form body', () => {
       expect(body.has(name), name).toBe(true);
     }
     expect(body.get('operation')).toBe('update');
+    expect(body.get('audienceOnly')).toBe('false');
     expect(body.get('rule')).toBe('exam');
     expect(body.get('beginAtDate')).toBe(state.beginDate);
     expect(body.get('beginAtTime')).toBe(state.beginTime);

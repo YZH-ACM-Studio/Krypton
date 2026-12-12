@@ -75,6 +75,7 @@ const kindGuardPath = require.resolve('../src/lib/container-problem-kinds.ts');
 const problemRows = new Map<number, ProblemRow>();
 const edits: unknown[][] = [];
 const adds: unknown[][] = [];
+const clearedTeamBatches: Array<[string, string]> = [];
 let contestModule: {
     ContestEditHandler: new () => Editor;
     contestCanUnrank: (doc: Editor['tdoc'], status: { attend?: number } | null, mode: 'browser' | 'client' | 'preview') => boolean;
@@ -288,8 +289,12 @@ const contestTeamBatchStub = {
     async setContestPlannedBatch() {
         return {};
     },
-    async clearContestTeamBatchPointers() {
-        return {};
+    async clearContestTeamBatchPointers(domainId: string, tid: string) {
+        clearedTeamBatches.push([domainId, tid]);
+        for (const field of ['teamBatchId', 'teamBatchSnapshotHash', 'teamBatchSnapshotAt', 'teamBatchSnapshotCount']) {
+            Reflect.deleteProperty(currentEditorDoc!, field);
+        }
+        return currentEditorDoc;
     },
 };
 
@@ -560,6 +565,7 @@ before(async () => {
 beforeEach(() => {
     edits.length = 0;
     adds.length = 0;
+    clearedTeamBatches.length = 0;
     problemRows.clear();
     recalcCalls.length = 0;
     failRecalc = false;
@@ -569,6 +575,60 @@ beforeEach(() => {
 });
 
 describe('contest handler scores and kind guard', { concurrency: false }, () => {
+    for (const rule of ['contest', 'exam'] as const) {
+        for (const scheduled of [false, true]) {
+            it(`preserves configured ${rule} visibility and dates during audience edits (scheduled=${scheduled})`, async () => {
+                const handler = makeEditor(rule, [5]);
+                handler.tdoc.setConfig = createDraftConfig(rule);
+                Object.assign(handler.tdoc, { hidden: true });
+                if (scheduled) {
+                    handler.tdoc.beginAt = new Date('2099-01-01T00:00:12.123Z');
+                    handler.tdoc.endAt = new Date('2099-01-01T02:00:23.234Z');
+                } else {
+                    Reflect.deleteProperty(handler.tdoc, 'beginAt');
+                    Reflect.deleteProperty(handler.tdoc, 'endAt');
+                }
+                const args = postUpdateArgs(rule, '42');
+                args[10] = 'invite';
+                await handler.postUpdate(...args, true);
+                expect(handler.tdoc).to.have.property('_code', 'invite');
+                expect(handler.tdoc).to.have.property('hidden', true);
+                expect(handler.tdoc.pids).to.deep.equal([5]);
+                expect(edits.map((edit) => edit[2])).to.deep.equal([{
+                    _code: 'invite', participantScopeMode: 'none', participantSchoolIds: [], participantGroupIds: [], participationMode: 'individual',
+                }]);
+                expect(recalcCalls).to.deep.equal([]);
+            });
+        }
+    }
+
+    it('clears the finalized batch once before allowing new teams from the students tab', async () => {
+        const handler = makeEditor('contest', [5]);
+        handler.tdoc.setConfig = createDraftConfig('contest');
+        handler.tdoc.setConfig.settings.codePolicy = 'acm';
+        Object.assign(handler.tdoc, {
+            participationMode: 'team', participationRevision: 4, teamBatchId: '64b0000000000000000000c1',
+            teamBatchSnapshotHash: 'ab'.repeat(32), teamBatchSnapshotAt: new Date(), teamBatchSnapshotCount: 3,
+        });
+        const args = postUpdateArgs('contest', '5');
+        args[47] = 'individual';
+        args[48] = 4;
+        args[49] = 'clear-teams';
+        await handler.postUpdate(...args, true);
+        expect(edits[0][3]).to.include({ expectedParticipationRevision: 4, teamModeClearConfirmation: 'clear-teams' });
+        expect(currentEditorDoc?.participationMode).to.equal('individual');
+        expect(clearedTeamBatches).to.deep.equal([['system', 'contest']]);
+        args[47] = 'team';
+        args[48] = 5;
+        args[49] = '';
+        await handler.postUpdate(...args, true);
+        expect(currentEditorDoc?.participationMode).to.equal('team');
+        for (const field of ['teamBatchId', 'teamBatchSnapshotHash', 'teamBatchSnapshotAt', 'teamBatchSnapshotCount']) {
+            expect(currentEditorDoc).not.to.have.property(field);
+        }
+        expect(clearedTeamBatches).to.have.length(1);
+    });
+
     it('offers self-unrank by configured scoring while preserving entry and roster gates', () => {
         const doc = makeEditor('contest', []).tdoc;
         doc.setConfig = { ...createDraftConfig('contest'), publication: 'published' };

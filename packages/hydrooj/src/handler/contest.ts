@@ -1928,6 +1928,7 @@ export class ContestEditHandler extends Handler {
     @param('examPassScore', Types.Content, true)
     @param('examAttemptLimit', Types.Content, true)
     @param('examScores', Types.Content, true)
+    @param('audienceOnly', Types.Boolean, true)
     @serializedContestEdit
     async postUpdate(
         _domainId: string,
@@ -1986,6 +1987,7 @@ export class ContestEditHandler extends Handler {
         examPassScore = '',
         examAttemptLimit = '',
         examScores = '',
+        audienceOnly = false,
     ) {
         content = content ?? '';
         const creatingContest = !tid;
@@ -1995,6 +1997,88 @@ export class ContestEditHandler extends Handler {
         if (setConfig) {
             if (rule !== this.tdoc.rule) throw new ValidationError('rule', null, localizedErrorText`请在高级设置中调整计分方式。`);
         } else if (!Object.keys(contest.RULES).includes(rule) || contest.RULES[rule].hidden) throw new ValidationError('rule');
+        if (audienceOnly && !setConfig) throw new ValidationError('setConfig');
+        const effectiveParticipationMode = participationMode || (this.tdoc ? contest.getParticipationMode(this.tdoc) : 'individual');
+        if (!creatingContest && this.tdoc && effectiveParticipationMode === 'team') {
+            const practiceEnabled = setConfig
+                ? deadlineMode(setConfig.settings.late) === 'practice'
+                : Boolean(this.tdoc.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice');
+            if (practiceEnabled) {
+                throw new ValidationError('participationMode', null, localizedErrorText`小组模式不支持截止后补题`);
+            }
+        }
+        if (!creatingContest && this.tdoc && readUnrankRoster(this.tdoc).kind !== 'off') {
+            try {
+                assertUnrankRosterCanEnable(unrankRosterRule(this.tdoc), effectiveParticipationMode);
+            } catch (error) {
+                if (error instanceof ValidationError) {
+                    throw new ValidationError('rule', null, localizedErrorText`这场比赛已打开指定打星名单，请先关闭后再修改赛制或参赛方式。`);
+                }
+                throw error;
+            }
+        }
+        const existingTeamBatchId = this.tdoc?.teamBatchId ? new ObjectId(this.tdoc.teamBatchId) : null;
+        const existingPlannedTeamBatchId = this.tdoc?.plannedTeamBatchId ? new ObjectId(this.tdoc.plannedTeamBatchId) : null;
+        if (audienceOnly && effectiveParticipationMode === 'team') plannedTeamBatchId = existingPlannedTeamBatchId;
+        if (plannedTeamBatchId && effectiveParticipationMode !== 'team') throw new ValidationError('plannedTeamBatchId');
+        const requestedPlannedTeamBatchId = effectiveParticipationMode === 'team' ? plannedTeamBatchId : null;
+        const plannedTeamBatchChanged =
+            !!existingPlannedTeamBatchId !== !!requestedPlannedTeamBatchId ||
+            (!!existingPlannedTeamBatchId && !!requestedPlannedTeamBatchId && !existingPlannedTeamBatchId.equals(requestedPlannedTeamBatchId));
+        if (plannedTeamBatchChanged) {
+            if (!contestTeamBatch.canManageTeamBatches(this.user)) throw new PermissionError(PERM.PERM_EDIT_CONTEST);
+            if (existingTeamBatchId) {
+                throw new ValidationError('plannedTeamBatchId', null, localizedErrorText`A finalized contest roster cannot be rebound.`);
+            }
+            if (requestedPlannedTeamBatchId && !(await contestTeamBatch.getBatch(authoritativeDomainId, requestedPlannedTeamBatchId))) {
+                throw new ValidationError('plannedTeamBatchId');
+            }
+        }
+
+        // Participant scope normalization (§5.2): the two lists are
+        // mutually exclusive — clear whichever isn't active.
+        const sids = participantScopeMode === 'schools' ? participantSchoolIds.map((s) => new ObjectId(s.trim())).filter(Boolean) : [];
+        let gids: ObjectId[] = [];
+        const previous = creatingContest || !this.tdoc ? [] : storedParticipantGroupIds(this.tdoc.participantGroupIds);
+        if (participantScopeMode === 'groups') {
+            gids = parseGroupIdList('participantGroupIds', participantGroupIds);
+            // 空白 token 会被 parseGroupIdList 跳过。全被跳过时不能静默存成空范围。
+            if (!gids.length && participantGroupIds.length) throw new ValidationError('participantGroupIds');
+            await assertGroupsAttachable(authoritativeDomainId, this.user, {
+                field: 'participantGroupIds',
+                previous,
+                next: gids,
+                unrestricted: contestGroupsUnrestricted(this.user),
+            });
+        }
+
+        const audience = { _code, participantScopeMode, participantSchoolIds: sids, participantGroupIds: gids };
+        const participationOptions = {
+            actor: this.user,
+            expectedParticipationRevision: participationRevision ?? (this.tdoc?.participationRevision || 0),
+            teamModeClearConfirmation,
+        };
+        const saveTeamBatch = async () => {
+            if (effectiveParticipationMode === 'individual' && existingTeamBatchId) {
+                await contestTeamBatch.clearContestTeamBatchPointers(authoritativeDomainId, tid, { user: this.user });
+            } else if (this.tdoc && plannedTeamBatchChanged) {
+                await contestTeamBatch.setContestPlannedBatch(authoritativeDomainId, tid, requestedPlannedTeamBatchId, existingPlannedTeamBatchId, {
+                    user: this.user,
+                });
+            }
+        };
+        if (audienceOnly) {
+            const patch = { ...audience, participationMode: effectiveParticipationMode };
+            await assertSetBasicEdit(this.tdoc, patch);
+            await contest.edit(authoritativeDomainId, tid, patch, participationOptions);
+            await saveTeamBatch();
+            logger.info('Contest audience updated domain=%s uid=%s tid=%s mode=%s groups=%d schools=%d participation=%s',
+                authoritativeDomainId, this.user._id, tid, participantScopeMode, gids.length, sids.length, effectiveParticipationMode);
+            this.response.body = { tid };
+            this.response.redirect = this.url('contest_detail', { tid });
+            return;
+        }
+
         const pids = parseProblemDocIds(_pids);
         if (!setConfig && rule !== 'exam' && examPaperQuotas) {
             throw new ValidationError('examPaperQuotas', null, localizedErrorText`只有选择题考试能设置抽题`);
@@ -2046,13 +2130,19 @@ export class ContestEditHandler extends Handler {
         const trackedAutoHidePids = new Set(
             Array.isArray(this.tdoc?.autoHideProblemPids) ? this.tdoc.autoHideProblemPids : this.tdoc?.autoHide ? Array.from(previousPids) : [],
         );
-        const beginAtMoment = moment.tz(`${beginAtDate} ${beginAtTime}`, this.user.timeZone);
-        if (!beginAtMoment.isValid()) throw new ValidationError('beginAtDate', 'beginAtTime');
-        const endAt = beginAtMoment.clone().add(duration, 'hours').toDate();
-        if (beginAtMoment.isSameOrAfter(endAt)) throw new ValidationError('duration');
-        const beginAt = beginAtMoment.toDate();
+        // Only the versioned settings editor owns a configured set's window.
+        // Audience and advanced forms include display defaults for unscheduled drafts.
+        const legacyWindow = () => {
+            const beginAtMoment = moment.tz(`${beginAtDate} ${beginAtTime}`, this.user.timeZone);
+            if (!beginAtMoment.isValid()) throw new ValidationError('beginAtDate', 'beginAtTime');
+            const endAt = beginAtMoment.clone().add(duration, 'hours').toDate();
+            if (beginAtMoment.isSameOrAfter(endAt)) throw new ValidationError('duration');
+            return { beginAt: beginAtMoment.toDate(), endAt };
+        };
+        const { beginAt, endAt } = setConfig ? this.tdoc : legacyWindow();
+        if (autoHide && !(endAt instanceof Date)) throw new ValidationError('endAt');
         const now = Date.now();
-        const autoHideActive = now <= endAt.getTime();
+        const autoHideActive = endAt instanceof Date && now <= endAt.getTime();
         const persistedAutoHideEndAt = this.tdoc?.endAt ? new Date(this.tdoc.endAt as any).getTime() : null;
         const persistedAutoHideActive = !!this.tdoc?.autoHide && persistedAutoHideEndAt !== null && now <= persistedAutoHideEndAt;
         const previousSortedPids = Array.from(previousPids).sort((a, b) => a - b);
@@ -2108,7 +2198,7 @@ export class ContestEditHandler extends Handler {
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, this.tdoc?.pids);
         await assertContainerProblemKinds(authoritativeDomainId, setConfig ? 'exam' : teachTypeOfContestRule(rule), pids, this.tdoc?.pids ?? []);
         if (setConfig) {
-            await assertSetBasicEdit(this.tdoc, { rule, beginAt, endAt, pids, ...(nextExamScores ? { score: nextExamScores } : {}) });
+            await assertSetBasicEdit(this.tdoc, { rule, pids, ...(nextExamScores ? { score: nextExamScores } : {}) });
         }
         const poolPids = normalizeExamPaperPids(pids);
         let examPaperKinds: Map<number, ProblemKind> | undefined;
@@ -2173,48 +2263,12 @@ export class ContestEditHandler extends Handler {
             new Set([...autoUnhideTargets, ...removedAutoHideTargets, ...(autoHideScheduleChanged ? Array.from(trackedAutoHidePids) : [])]),
         );
         if (actorUnhideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, actorUnhideTargets, this.user);
-        const effectiveParticipationMode = participationMode || (this.tdoc ? contest.getParticipationMode(this.tdoc) : 'individual');
-        if (!creatingContest && this.tdoc && effectiveParticipationMode === 'team') {
-            const practiceEnabled = setConfig
-                ? deadlineMode(setConfig.settings.late) === 'practice'
-                : Boolean(this.tdoc.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice');
-            if (practiceEnabled) {
-                throw new ValidationError('participationMode', null, localizedErrorText`小组模式不支持截止后补题`);
-            }
-        }
         if (!creatingContest && !setConfig && rule === 'exam' && this.tdoc?.legacyDeadline?.late.enabled) {
             const onTimeAt = this.tdoc.legacyDeadline.late.onTimeAt;
             if (beginAt > onTimeAt || endAt <= onTimeAt) {
                 throw setValidationError('duration', setConfigMessage('set_config_late_outside_window'));
             }
         }
-        if (!creatingContest && this.tdoc && readUnrankRoster(this.tdoc).kind !== 'off') {
-            try {
-                assertUnrankRosterCanEnable(unrankRosterRule(this.tdoc), effectiveParticipationMode);
-            } catch (error) {
-                if (error instanceof ValidationError) {
-                    throw new ValidationError('rule', null, localizedErrorText`这场比赛已打开指定打星名单，请先关闭后再修改赛制或参赛方式。`);
-                }
-                throw error;
-            }
-        }
-        const existingTeamBatchId = this.tdoc?.teamBatchId ? new ObjectId(this.tdoc.teamBatchId) : null;
-        const existingPlannedTeamBatchId = this.tdoc?.plannedTeamBatchId ? new ObjectId(this.tdoc.plannedTeamBatchId) : null;
-        if (plannedTeamBatchId && effectiveParticipationMode !== 'team') throw new ValidationError('plannedTeamBatchId');
-        const requestedPlannedTeamBatchId = effectiveParticipationMode === 'team' ? plannedTeamBatchId : null;
-        const plannedTeamBatchChanged =
-            !!existingPlannedTeamBatchId !== !!requestedPlannedTeamBatchId ||
-            (!!existingPlannedTeamBatchId && !!requestedPlannedTeamBatchId && !existingPlannedTeamBatchId.equals(requestedPlannedTeamBatchId));
-        if (plannedTeamBatchChanged) {
-            if (!contestTeamBatch.canManageTeamBatches(this.user)) throw new PermissionError(PERM.PERM_EDIT_CONTEST);
-            if (existingTeamBatchId) {
-                throw new ValidationError('plannedTeamBatchId', null, localizedErrorText`A finalized contest roster cannot be rebound.`);
-            }
-            if (requestedPlannedTeamBatchId && !(await contestTeamBatch.getBatch(authoritativeDomainId, requestedPlannedTeamBatchId))) {
-                throw new ValidationError('plannedTeamBatchId');
-            }
-        }
-
         // Normalize the shared client-entry contract before the first write so
         // a participation-mode change can never leave a half-configured team contest.
         if (effectiveParticipationMode === 'team') {
@@ -2224,37 +2278,16 @@ export class ContestEditHandler extends Handler {
         } else if (entryMode === 'client_required') vigilEnabled = true;
         else if (!vigilEnabled) entryMode = 'open';
 
-        // Participant scope normalization (§5.2): the two lists are
-        // mutually exclusive — clear whichever isn't active.
-        const sids = participantScopeMode === 'schools' ? participantSchoolIds.map((s) => new ObjectId(s.trim())).filter(Boolean) : [];
-        let gids: ObjectId[] = [];
-        const previous = creatingContest || !this.tdoc ? [] : storedParticipantGroupIds(this.tdoc.participantGroupIds);
-        if (participantScopeMode === 'groups') {
-            gids = parseGroupIdList('participantGroupIds', participantGroupIds);
-            // 空白 token 会被 parseGroupIdList 跳过。全被跳过时不能静默存成空范围。
-            if (!gids.length && participantGroupIds.length) throw new ValidationError('participantGroupIds');
-            await assertGroupsAttachable(authoritativeDomainId, this.user, {
-                field: 'participantGroupIds',
-                previous,
-                next: gids,
-                unrestricted: contestGroupsUnrestricted(this.user),
-            });
-        }
-
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
         if (tid) {
             await contest.edit(
                 authoritativeDomainId,
                 tid,
                 {
-                    title,
-                    content,
                     rule,
-                    beginAt,
-                    endAt,
                     pids,
                     rated,
-                    ...(!setConfig ? { duration: contestDuration } : {}),
+                    ...(!setConfig ? { title, content, beginAt, endAt, duration: contestDuration } : {}),
                     participationMode: effectiveParticipationMode,
                     vigilEnabled,
                     entryMode,
@@ -2267,9 +2300,7 @@ export class ContestEditHandler extends Handler {
                     ...(setConfig && statusRecalcReasons.includes('score') ? { setConfig: { ...setConfig, revision: setConfig.revision + 1 } } : {}),
                 },
                 {
-                    actor: this.user,
-                    expectedParticipationRevision: participationRevision ?? (this.tdoc.participationRevision || 0),
-                    teamModeClearConfirmation,
+                    ...participationOptions,
                     ...(unsetExamPaperQuotas ? { unset: { examPaperQuotas: 1 as const } } : {}),
                 },
             );
@@ -2416,16 +2447,13 @@ export class ContestEditHandler extends Handler {
             ? true : allowPostContestSubmit;
         await contest.edit(authoritativeDomainId, tid, {
             assign,
-            hidden,
-            _code,
+            ...audience,
             autoHide,
             autoHidePendingPids: [],
             autoHideProblemPids: autoHide && autoHideActive ? pids : [],
-            ...(!setConfig ? { lockAt } : {}),
+            ...(!setConfig ? { hidden, maintainer, langs, lockAt, allowViewCode, allowPrint, keepScoreboardHidden } : {}),
             ...(lockBoundaryChanged ? { unlocked: false } : {}),
             ...(statusRecalcToken ? { statusRecalcToken } : {}),
-            maintainer,
-            ...(!setConfig ? { allowViewCode, allowPrint, keepScoreboardHidden } : {}),
             ...(!setConfig && rule === 'exam' ? { examShowVerdict: examShowVerdict !== false } : {}),
             ...(!setConfig && rule === 'exam' && nextExamPassScore !== null ? { examPassScore: nextExamPassScore } : {}),
             ...(!setConfig && rule === 'exam' && nextExamAttemptLimit > 1 ? { examAttemptLimit: nextExamAttemptLimit } : {}),
@@ -2433,7 +2461,6 @@ export class ContestEditHandler extends Handler {
             ...(!setConfig && allowPostContestPractice != null ? { allowPostContestPractice } : {}),
             ...(!setConfig && allowPostContestView != null ? { allowPostContestView } : {}),
             ...(!setConfig && effectiveAllowPostContestSubmit != null ? { allowPostContestSubmit: effectiveAllowPostContestSubmit } : {}),
-            langs,
             vigilEnabled,
             entryMode,
             approvalMode,
@@ -2453,9 +2480,6 @@ export class ContestEditHandler extends Handler {
             cameraEnabled,
             screenshotJitterMs: jitterMs,
             vigilProcessWhitelist: processWhitelist,
-            participantScopeMode,
-            participantSchoolIds: sids,
-            participantGroupIds: gids,
         }, {
             ...(unsetExamPassScore || unsetExamAttemptLimit || unsetExamPassOnRuleChange || unsetExamLimitOnRuleChange || unsetExamShowVerdictOnRuleChange || unsetLegacyDeadlineOnRuleChange
                 ? {
@@ -2468,11 +2492,7 @@ export class ContestEditHandler extends Handler {
                 }
                 : {}),
         });
-        if (this.tdoc && plannedTeamBatchChanged) {
-            await contestTeamBatch.setContestPlannedBatch(authoritativeDomainId, tid, requestedPlannedTeamBatchId, existingPlannedTeamBatchId, {
-                user: this.user,
-            });
-        }
+        await saveTeamBatch();
         if (statusRecalcReasons.length) {
             try {
                 await contest.recalcStatus(authoritativeDomainId, tid);
@@ -2525,9 +2545,6 @@ export class ContestEditHandler extends Handler {
                 lockAt?.toISOString() || null,
                 cleared ? 'complete' : 'superseded',
             );
-        }
-        if (effectiveParticipationMode === 'individual' && existingTeamBatchId) {
-            await contestTeamBatch.clearContestTeamBatchPointers(authoritativeDomainId, tid, { user: this.user });
         }
         this.response.body = { tid };
         this.response.redirect = this.url(creatingContest ? 'contest_edit' : 'contest_detail', { tid });

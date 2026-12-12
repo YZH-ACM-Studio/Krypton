@@ -164,6 +164,31 @@ describe('formal rounds', () => {
         expect(selectRound(config, [{ ...closed(1, 1), penaltySeconds: 2400 }, { ...closed(2, 1), penaltySeconds: 1230 }])?.roundNo).to.equal(2);
     });
 
+    it('keeps paper order, the first saved answer and the earliest tied score across interleaved problems', () => {
+        const attempts = ['c', 'b', 'a'].map((recordId) => ({
+            pid: recordId === 'b' ? 2 : 1, acceptedAt: begin, recordId, score: 75, status: STATUS.STATUS_WRONG_ANSWER,
+        }));
+        const answers = [30, 90].map((rawScore) => ({ pid: 3, acceptedAt: begin, rawScore }));
+        const result = roundTotal(settings({ codePolicy: 'subtask_best' }), [2, 3, 1], answers, attempts, new Map(), new Set([1, 2]), begin);
+        expect(result.problems.map(({ pid, score, recordId }) => [pid, score, recordId])).to.deep.equal([
+            [2, 75, 'b'], [3, 30, undefined], [1, 75, 'a'],
+        ]);
+        expect(attempts.map((item) => item.recordId)).to.deep.equal(['c', 'b', 'a']);
+    });
+
+    it('counts only eligible retries and uses the final eligible attempt for an unsolved ACM problem', () => {
+        const attempts = [STATUS.STATUS_COMPILE_ERROR, STATUS.STATUS_FORMAT_ERROR, STATUS.STATUS_WRONG_ANSWER,
+            STATUS.STATUS_WRONG_ANSWER, STATUS.STATUS_IGNORED, STATUS.STATUS_CANCELED].map((status, i) => ({
+            pid: 1, acceptedAt: begin, recordId: String(i), score: i === 2 ? 20 : 100, status,
+        })).reverse();
+        const acm = settings({ codePolicy: 'acm' });
+        const result = roundTotal(acm, [1], [], attempts, new Map(), new Set([1]), begin);
+        expect(result.problems[0]).to.include({ score: 0, recordId: '3', wrongAttempts: 2 });
+        expect(result.penaltySeconds).to.equal(0);
+        expect(codeScoreForProblem(acm, attempts)).to.include({ score: 0, recordId: '3' });
+        expect(codeScoreForProblem(settings({ codePolicy: 'retry_decay' }), attempts)).to.include({ recordId: '3', score: 95 });
+    });
+
     it('applies lateness independently when selecting subtask best results', () => {
         const config = settings({ codePolicy: 'subtask_best',
             late: { enabled: true, onTimeAt: new Date(+begin + 3600_000), rules: { 0: 0.5 } } });

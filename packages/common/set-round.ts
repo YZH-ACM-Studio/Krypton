@@ -286,24 +286,37 @@ export function planHandIn(settings: SetSettings, state: 'open' | 'closed', now:
 }
 
 type ScoringSettings = Pick<SetSettings, 'codePolicy' | 'late'>;
-
-function attemptEffective(settings: ScoringSettings, attempt: CodeAttempt): number {
-    return effectiveScore(settings, attempt.score, attempt.acceptedAt);
-}
+type CodeScore = Pick<CodeAttempt, 'score' | 'acceptedAt' | 'recordId' | 'status'>;
+type ScoredAnswer = Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'status' | 'rid'>;
 
 export function compareCodeAttempts(left: CodeAttempt, right: CodeAttempt): number {
     return left.acceptedAt.getTime() - right.acceptedAt.getTime() || left.recordId.localeCompare(right.recordId);
 }
 
-export function codeScoreForProblem(settings: ScoringSettings, attempts: readonly CodeAttempt[]): { score: number; acceptedAt: Date; recordId: string; status: number } | null {
-    const ordered = attempts.filter((attempt) => ![STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED].includes(attempt.status)).slice().sort(compareCodeAttempts);
+function orderedAttempts(attempts: readonly CodeAttempt[]) {
+    return attempts.filter(({ status }) => status !== STATUS.STATUS_CANCELED && status !== STATUS.STATUS_IGNORED).sort(compareCodeAttempts);
+}
+
+function scored({ acceptedAt, recordId, status }: CodeAttempt, score: number): CodeScore {
+    return { score, acceptedAt, recordId, status };
+}
+
+function acmScore(ordered: readonly CodeAttempt[]): CodeScore | null {
+    if (!ordered.length) return null;
+    const solved = ordered.find(({ status }) => status === STATUS.STATUS_ACCEPTED);
+    return solved ? scored(solved, 1) : scored(ordered[ordered.length - 1], 0);
+}
+
+export function codeScoreForProblem(settings: ScoringSettings, attempts: readonly CodeAttempt[]): CodeScore | null {
+    const ordered = orderedAttempts(attempts);
+    if (settings.codePolicy === 'acm') return acmScore(ordered);
     if (!ordered.length) return null;
     if (settings.codePolicy === 'last') {
-        const last = ordered[ordered.length - 1] as CodeAttempt;
-        return { score: attemptEffective(settings, last), acceptedAt: last.acceptedAt, recordId: last.recordId, status: last.status };
+        const last = ordered[ordered.length - 1];
+        return scored(last, effectiveScore(settings, last.score, last.acceptedAt));
     }
     if (settings.codePolicy === 'subtask_best') {
-        const subtasks = new Map<string, { score: number; status: number; acceptedAt: Date; recordId: string }>();
+        const subtasks = new Map<string, CodeScore>();
         for (const attempt of ordered) {
             for (const [key, subtask] of Object.entries(attempt.subtasks ?? {})) {
                 const current = subtasks.get(key);
@@ -313,55 +326,31 @@ export function codeScoreForProblem(settings: ScoringSettings, attempts: readonl
                 }
             }
         }
-        if (!subtasks.size) {
-            const best = ordered.reduce((win, attempt) => (attemptEffective(settings, attempt) > attemptEffective(settings, win) ? attempt : win));
-            return { score: attemptEffective(settings, best), acceptedAt: best.acceptedAt, recordId: best.recordId, status: best.status };
-        }
-        let score = 0;
-        let acceptedAt = ordered[0] as CodeAttempt;
-        let recordId = acceptedAt.recordId;
-        for (const subtask of subtasks.values()) {
-            score += subtask.score;
-            if (subtask.acceptedAt.getTime() >= acceptedAt.acceptedAt.getTime()) {
-                acceptedAt = { ...acceptedAt, acceptedAt: subtask.acceptedAt };
-                recordId = subtask.recordId;
+        if (subtasks.size) {
+            let score = 0;
+            let status = Number.NEGATIVE_INFINITY;
+            let { acceptedAt, recordId } = ordered[0];
+            for (const subtask of subtasks.values()) {
+                score += subtask.score;
+                status = Math.max(status, subtask.status);
+                if (subtask.acceptedAt >= acceptedAt) ({ acceptedAt, recordId } = subtask);
             }
+            return { score, acceptedAt, recordId, status };
         }
-        return { score, acceptedAt: acceptedAt.acceptedAt, recordId, status: Math.max(...[...subtasks.values()].map((item) => item.status)) };
     }
-    if (settings.codePolicy === 'retry_decay') {
-        let tries = 0;
-        let best: { score: number; acceptedAt: Date; recordId: string; status: number } | null = null;
-        for (const attempt of ordered) {
+    let tries = 0;
+    let best: CodeScore | null = null;
+    for (const attempt of ordered) {
+        let raw = attempt.score;
+        if (settings.codePolicy === 'retry_decay') {
             const valid = attempt.status !== STATUS.STATUS_COMPILE_ERROR && attempt.status !== STATUS.STATUS_FORMAT_ERROR;
             if (valid) tries += 1;
-            const decayed = valid ? Math.round(Math.max(0.7, 0.95 ** (tries - 1)) * attempt.score) : 0;
-            const score = effectiveScore(settings, decayed, attempt.acceptedAt);
-            if (!best || score > best.score) best = { score, acceptedAt: attempt.acceptedAt, recordId: attempt.recordId, status: attempt.status };
+            raw = valid ? Math.round(Math.max(0.7, 0.95 ** (tries - 1)) * raw) : 0;
         }
-        return best;
+        const score = effectiveScore(settings, raw, attempt.acceptedAt);
+        if (!best || score > best.score) best = scored(attempt, score);
     }
-    if (settings.codePolicy === 'acm') {
-        for (const attempt of ordered) {
-            if (attempt.status === STATUS.STATUS_COMPILE_ERROR || attempt.status === STATUS.STATUS_FORMAT_ERROR) continue;
-            if (attempt.status === STATUS.STATUS_ACCEPTED) {
-                return { score: 1, acceptedAt: attempt.acceptedAt, recordId: attempt.recordId, status: attempt.status };
-            }
-        }
-        const last = ordered[ordered.length - 1] as CodeAttempt;
-        return { score: 0, acceptedAt: last.acceptedAt, recordId: last.recordId, status: last.status };
-    }
-    let best: CodeAttempt | null = null;
-    let bestScore = Number.NEGATIVE_INFINITY;
-    for (const attempt of ordered) {
-        const score = attemptEffective(settings, attempt);
-        if (score > bestScore) {
-            best = attempt;
-            bestScore = score;
-        }
-    }
-    if (!best) return null;
-    return { score: bestScore, acceptedAt: best.acceptedAt, recordId: best.recordId, status: best.status };
+    return best;
 }
 
 export interface ProblemScore {
@@ -378,13 +367,24 @@ export interface ProblemScore {
 export function roundTotal(
     settings: ScoringSettings,
     paperPids: readonly number[],
-    answers: readonly Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'status' | 'rid'>[],
+    answers: readonly ScoredAnswer[],
     attempts: readonly CodeAttempt[],
     weights: ReadonlyMap<number, number>,
     codePids: ReadonlySet<number>,
     roundStartedAt: Date,
     points?: SetPaperPoints,
 ): { total: number; problems: ProblemScore[]; accept: number; penaltySeconds: number } {
+    const attemptsByPid = new Map<number, CodeAttempt[]>();
+    for (const attempt of attempts) {
+        const { pid } = attempt;
+        const group = attemptsByPid.get(pid);
+        if (group) group.push(attempt);
+        else attemptsByPid.set(pid, [attempt]);
+    }
+    const answerByPid = new Map<number, ScoredAnswer>();
+    for (const answer of answers) {
+        if (!answerByPid.has(answer.pid)) answerByPid.set(answer.pid, answer);
+    }
     const problems: ProblemScore[] = [];
     let total = 0;
     let accept = 0;
@@ -395,9 +395,8 @@ export function roundTotal(
         if (entry?.excluded) continue;
         if (settings.codePolicy === 'acm') {
             if (!codePids.has(pid)) continue;
-            const problemAttempts = attempts.filter((attempt) => attempt.pid === pid
-                && ![STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED].includes(attempt.status)).sort(compareCodeAttempts);
-            const picked = codeScoreForProblem(settings, problemAttempts);
+            const problemAttempts = orderedAttempts(attemptsByPid.get(pid) ?? []);
+            const picked = acmScore(problemAttempts);
             const winning = picked?.score === 1 ? problemAttempts.find((attempt) => attempt.recordId === picked.recordId) : undefined;
             const wrongBefore = problemAttempts.filter((attempt) =>
                 ![STATUS.STATUS_ACCEPTED, STATUS.STATUS_COMPILE_ERROR, STATUS.STATUS_FORMAT_ERROR].includes(attempt.status)
@@ -414,7 +413,7 @@ export function roundTotal(
             continue;
         }
         if (codePids.has(pid)) {
-            const picked = codeScoreForProblem(settings, attempts.filter((attempt) => attempt.pid === pid));
+            const picked = codeScoreForProblem(settings, attemptsByPid.get(pid) ?? []);
             const raw = picked?.score ?? 0;
             const score = entry ? paperAward(entry, raw) : raw * weight;
             total += score;
@@ -422,7 +421,7 @@ export function roundTotal(
                 ...(picked ? { recordId: picked.recordId } : {}) });
             continue;
         }
-        const answer = answers.find((item) => item.pid === pid);
+        const answer = answerByPid.get(pid);
         const raw = answer ? effectiveScore(settings, answer.rawScore, answer.acceptedAt) : 0;
         const score = entry ? paperAward(entry, raw) : raw * weight;
         total += score;

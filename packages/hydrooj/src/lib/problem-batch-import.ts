@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -203,12 +204,6 @@ export class ProblemBatchImportError extends Error {
 
 function invariant(condition: unknown, message: string, code = 'BATCH_IMPORT_INVALID', details?: unknown): asserts condition {
     if (!condition) throw new ProblemBatchImportError(message, code, details);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function assertKeys(value: Record<string, unknown>, allowed: readonly string[], field: string): void {

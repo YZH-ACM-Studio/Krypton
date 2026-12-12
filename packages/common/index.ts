@@ -5,6 +5,7 @@ export * from './error-envelope';
 export * from './exam-paper';
 export * from './exam-teacher-errors';
 export * from './lang';
+export * from './object-guards';
 export * from './objective';
 export * from './permission';
 export * from './problem-kind';

@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
 import {
+    isRecord,
     parseTeachType,
     publishDraftConfig,
     SET_CREATE_TEXT,
@@ -53,10 +54,6 @@ class TeachWorkbenchHandler extends Handler {
         this.response.body = await buildTeachWorkbenchPayload(domainId, this.user, type, doc);
         this.response.template = 'teach_workbench.html';
     }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 class TeachPublishHandler extends Handler {

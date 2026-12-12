@@ -1,4 +1,4 @@
-import { assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, parseTeachType, setConfigMessage, type TeachType } from '@hydrooj/common';
+import { isRecord, assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, parseTeachType, setConfigMessage, type TeachType } from '@hydrooj/common';
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
@@ -20,10 +20,6 @@ import { Handler, param, Types } from '../service/server';
 import { scheduleContestUnhide } from './contest';
 
 const logger = new Logger('set-settings');
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function chineseError(message: string): LocalizedErrorText {
     const strings = [message] as unknown as TemplateStringsArray;

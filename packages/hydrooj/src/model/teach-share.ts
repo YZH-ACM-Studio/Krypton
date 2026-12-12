@@ -1,4 +1,4 @@
-import { teachDocKind, type TeachType } from '@hydrooj/common';
+import { isRecord, teachDocKind, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { localizeError, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
@@ -50,10 +50,6 @@ function teacherValidation(field: string, template: string, ...params: readonly 
         return '';
     });
     throw localizeError(new ValidationError(field, null, filled), template, ...params);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function positiveId(value: unknown): value is number {

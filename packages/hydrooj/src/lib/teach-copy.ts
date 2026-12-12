@@ -1,6 +1,8 @@
 import { ObjectId, type Filter } from 'mongodb';
 import {
     effectiveProblemKind,
+    isPlainObject,
+    isRecord,
     legacyRuleCreateKind,
     type SetPurpose,
     parseTeachType,
@@ -128,16 +130,6 @@ function invalid(field: string, text: LocalizedErrorText): never {
 
 function missingContainer(): never {
     throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!isRecord(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function rethrowType(error: unknown, code: string, field: string, text: LocalizedErrorText): never {

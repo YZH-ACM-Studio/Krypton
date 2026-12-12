@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { effectiveProblemKind, parseTeachType, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import { isRecord, effectiveProblemKind, parseTeachType, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { PERM, PRIV } from '@hydrooj/common/permission';
 import { Logger } from '@hydrooj/utils';
 import {
@@ -60,10 +60,6 @@ interface Attempt {
     pid: number;
     kind: string;
     logged: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function teachMissing(): never {

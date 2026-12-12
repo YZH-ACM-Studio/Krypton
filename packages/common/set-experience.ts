@@ -1,3 +1,5 @@
+import { isRecord } from './object-guards';
+
 /** Optional container rules. Missing rules keep the pre-existing set behavior. */
 export interface SetExperience {
     announcement: string;
@@ -49,8 +51,8 @@ export const SET_DEFAULT_PERMISSIONS: Readonly<SetPermissions> = Object.freeze({
 });
 
 function object(value: unknown): Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('set_config_experience_invalid');
-    return value as Record<string, unknown>;
+    if (!isRecord(value)) throw new TypeError('set_config_experience_invalid');
+    return value;
 }
 
 function exact(value: Record<string, unknown>, keys: readonly string[]) {

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+    isRecord,
     activePaperPids, assertExamPaperPoolSatisfiesQuotas, assertSetPublishable, examPaperQuotasEqual,
     paperMaximum, paperProblemMaximum, parseExamPaperQuotas, readStoredSetConfig, roundPaperPoints,
     setConfigMessage, validPaperPoints, type SetPaperPoints,
@@ -14,10 +15,6 @@ import { loadSetPublishFacts } from './set-publish-facts';
 
 function reject(message: string): never {
     throw new ValidationError('problemScores', null, localizedErrorText`${message}`);
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 interface ImpactRound { participantKey: string; paperPids: number[]; legacy?: { scoreLocked?: boolean } }
@@ -54,7 +51,7 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     }
     const config = readStoredSetConfig(doc);
     if (config.settings.codePolicy === 'acm') reject('ACM 按通过题数和罚时排名。');
-    if (!object(input) || !object(input.points) || !Array.isArray(input.excluded) || !Number.isSafeInteger(input.revision)
+    if (!isRecord(input) || !isRecord(input.points) || !Array.isArray(input.excluded) || !Number.isSafeInteger(input.revision)
         || (input.syncRawMax !== undefined && !Array.isArray(input.syncRawMax))
         || Object.keys(input).some((k) => !['revision', 'points', 'excluded', 'target', 'quotas', 'confirm', 'reason', 'syncRawMax'].includes(k))) reject('试卷配分格式无效。');
     const target = input.target;

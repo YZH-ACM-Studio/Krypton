@@ -1,5 +1,5 @@
 import { PERM, PRIV } from '@hydrooj/common/permission';
-import { parseTeachType, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import { isRecord, parseTeachType, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { Handler } from '@hydrooj/framework';
 import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
@@ -33,10 +33,6 @@ type TeachDoc = Tdoc | TrainingDoc;
 
 function teachMissing(): never {
     throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isNamedError(error: unknown, name: string): boolean {

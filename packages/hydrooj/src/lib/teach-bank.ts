@@ -1,6 +1,7 @@
 import { escapeRegExp } from 'lodash';
 import { type Filter, ObjectId } from 'mongodb';
 import {
+    isRecord,
     effectiveProblemKind,
     isTeachKindAllowed,
     judgePointMaximum,
@@ -161,10 +162,6 @@ interface BankQuery {
 
 function invalid(field: string, detail: ReturnType<typeof localizedErrorText>): never {
     throw new ValidationError(field, null, detail);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function readTeachBankArgs(raw: unknown): Record<string, unknown> {

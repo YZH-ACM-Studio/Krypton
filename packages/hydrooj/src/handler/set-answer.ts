@@ -1,6 +1,6 @@
 import { randomInt } from 'crypto';
 import { ObjectId } from 'mongodb';
-import { activePaperPids, effectiveProblemKind, readStoredSetConfig, type ProblemKind } from '@hydrooj/common';
+import { isRecord, activePaperPids, effectiveProblemKind, readStoredSetConfig, type ProblemKind } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { ContestAlreadyAttendedError, localizedErrorText, ValidationError } from '../error';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
@@ -20,12 +20,8 @@ import { Handler } from '../service/server';
 
 const logger = new Logger('set-answer');
 
-function object(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function requestBody(handler: Handler): Record<string, unknown> {
-    if (!object(handler.request.body)) throw new ValidationError('body');
+    if (!isRecord(handler.request.body)) throw new ValidationError('body');
     return handler.request.body;
 }
 

@@ -1,3 +1,4 @@
+import { isRecord } from './object-guards';
 import { PROBLEM_KINDS, parseProblemKind, type ProblemKind } from './problem-kind';
 import { STATUS } from './status';
 
@@ -34,10 +35,6 @@ export const EXAM_ATTEMPT_PENDING_STATUSES = [
     STATUS.STATUS_FETCHED,
 ] as const;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isValidDate(value: unknown): value is Date {
     return value instanceof Date && !Number.isNaN(value.getTime());
 }
@@ -70,7 +67,7 @@ export function readExamPaperQuotas(raw: unknown): ExamPaperQuotas | null {
 }
 
 export function parseExamPaperQuotas(raw: unknown): ExamPaperQuotas {
-    if (!isPlainObject(raw)) throw new TypeError('exam_paper_quotas_invalid');
+    if (!isRecord(raw)) throw new TypeError('exam_paper_quotas_invalid');
     const keys = Object.keys(raw);
     if (!keys.length) throw new TypeError('exam_paper_quotas_invalid');
     const quotas: ExamPaperQuotas = {};
@@ -148,7 +145,7 @@ export function examShowsVerdict(tdoc: { rule?: unknown; examShowVerdict?: unkno
 /** Contest-scoped weight. Missing or invalid = 100. Does not read the problem bank. */
 export function contestProblemScoreWeight(tdoc: { score?: unknown }, pid: number): number {
     if (!Number.isInteger(pid) || pid <= 0) return 100;
-    if (!isPlainObject(tdoc.score)) return 100;
+    if (!isRecord(tdoc.score)) return 100;
     const raw = tdoc.score[String(pid)];
     const weight = typeof raw === 'number' ? raw : Number(raw);
     if (!Number.isFinite(weight) || weight <= 0) return 100;
@@ -161,7 +158,7 @@ export function scaleByContestProblemScore(tdoc: { score?: unknown }, pid: numbe
 }
 
 export function parseContestProblemScores(raw: unknown): Record<number, number> {
-    if (!isPlainObject(raw)) throw new TypeError('contest_score_map');
+    if (!isRecord(raw)) throw new TypeError('contest_score_map');
     const out: Record<number, number> = {};
     for (const [key, value] of Object.entries(raw)) {
         const pid = Number(key);
@@ -274,7 +271,7 @@ export function examAttemptScore(tsdoc?: ExamPaperStatusClock | null): number {
 
 function journalRows(tsdoc?: ExamPaperStatusClock | null): Record<string, unknown>[] {
     if (!Array.isArray(tsdoc?.journal)) return [];
-    return tsdoc.journal.filter((row): row is Record<string, unknown> => isPlainObject(row));
+    return tsdoc.journal.filter(isRecord);
 }
 
 export function isExamAttemptJudgePending(tsdoc?: ExamPaperStatusClock | null): boolean {
@@ -463,7 +460,7 @@ export function studentContestProblemPids(
 }
 
 function filterPidKeyedRecord(raw: unknown, visible: Set<number>): Record<string, unknown> | undefined {
-    if (!isPlainObject(raw)) return undefined;
+    if (!isRecord(raw)) return undefined;
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(raw)) {
         if (visible.has(Number(key))) out[key] = value;

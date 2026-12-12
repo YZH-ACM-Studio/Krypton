@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Db, Document } from 'mongodb';
@@ -58,12 +59,6 @@ function mongoUrl(options: HydroMongoOptions): string {
     let url = `${options.protocol || 'mongodb'}://`;
     if (options.username) url += `${options.username}:${encodeURIComponent(options.password || '')}@`;
     return `${url}${options.host}:${options.port}/${options.name}`;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function problemFromRow(row: Record<string, unknown>): ProblemAuditProblem | null {

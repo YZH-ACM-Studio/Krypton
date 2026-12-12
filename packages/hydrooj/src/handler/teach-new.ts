@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { parseTeachType, type TeachType } from '@hydrooj/common';
+import { isRecord, parseTeachType, type TeachType } from '@hydrooj/common';
 import { localizeError, localizedErrorText, NotFoundError, ValidationError, type LocalizedErrorText } from '../error';
 import { buildTeachNewPayload, loadTeachCopySource, recordTeachProvenance } from '../lib/teach-copy';
 import type { TeachActor } from '../lib/teach-access';
@@ -14,12 +14,8 @@ function missingContainer(): never {
     throw localizeError(new NotFoundError(), '题目集不存在');
 }
 
-function isArgs(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function argsOf(raw: unknown): Record<string, unknown> {
-    if (!isArgs(raw)) invalid('query', localizedErrorText`请求参数无效。`);
+    if (!isRecord(raw)) invalid('query', localizedErrorText`请求参数无效。`);
     return raw;
 }
 

@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import { createHash } from 'node:crypto';
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { localizeErrorParameter, localizedErrorText, ValidationError } from '../error';
@@ -91,12 +92,6 @@ export function programmingStatementFormError(error: unknown): InstanceType<type
         error.localizedMessage.template,
         ...error.localizedMessage.params,
     );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function text(value: unknown, field: string): string {

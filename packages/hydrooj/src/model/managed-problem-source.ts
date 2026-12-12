@@ -1,4 +1,4 @@
-import { SOURCE_FIELDS, sourceTemplateTags, type ProblemSourceMeta, type SourceTemplateDefinition } from '@hydrooj/common';
+import { isPlainObject, SOURCE_FIELDS, sourceTemplateTags, type ProblemSourceMeta, type SourceTemplateDefinition } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 
 export type ManagedSourceMeta = ProblemSourceMeta;
@@ -6,12 +6,6 @@ export type ManagedSourceTemplate = string;
 export type ManagedSourceTemplateDefinition = SourceTemplateDefinition;
 
 export { INITIAL_SOURCE_TEMPLATES as MANAGED_SOURCE_TEMPLATES } from '@hydrooj/common';
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
 
 function parseInteger(value: unknown, field: string, minimum: number, maximum: number): number {
     const normalized = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;

@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
 import {
+    isRecord,
     activePaperPids, contestProblemScoreWeight, type SetPaperPoints, paperProblemMaximum, roundPaperPoints,
     effectiveProblemKind,
     groupByPta,
@@ -80,10 +81,6 @@ interface PreparedProblem {
 
 function invalid(field: string, text: LocalizedErrorText): never {
     throw new ValidationError(field, null, text);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function positiveInt(value: unknown): value is number {

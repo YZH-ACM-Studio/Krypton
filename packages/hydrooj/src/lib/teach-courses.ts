@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common/object-guards';
 import { escapeRegExp } from 'lodash';
 import { type Filter, ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError, type LocalizedErrorText } from '../error';
@@ -43,10 +44,6 @@ const SCOPES = ['mine', 'all'] as const;
 
 function invalid(field: string, detail: LocalizedErrorText): never {
     throw new ValidationError(field, null, detail);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function readTeachCourseScope(value: unknown): TeachCourseScope {

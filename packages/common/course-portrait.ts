@@ -1,3 +1,5 @@
+import { isRecord } from './object-guards';
+
 export const PORTRAIT_K_PREFERENCES = ['auto', 4, 5, 6] as const;
 export type PortraitKPreference = (typeof PORTRAIT_K_PREFERENCES)[number];
 
@@ -363,10 +365,6 @@ export const PORTRAIT_OVERRIDE_TAGLINE_MAX = 80;
 
 const OBJECT_ID_HEX_RE = /^[a-f0-9]{24}$/;
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 export function isPortraitObjectIdHex(value: unknown): value is string {
     return typeof value === 'string' && OBJECT_ID_HEX_RE.test(value);
 }
@@ -396,7 +394,7 @@ export function parsePortraitSourceItems(value: unknown): PortraitSourceItem[] {
     if (value.length > PORTRAIT_MAX_SOURCES) throw new RangeError('portrait_sources_too_many');
     const seen = new Set<string>();
     return value.map((entry, index) => {
-        if (!isPlainRecord(entry)) throw new TypeError(`portrait_source_invalid:${index}`);
+        if (!isRecord(entry)) throw new TypeError(`portrait_source_invalid:${index}`);
         const keys = Object.keys(entry);
         if (keys.some((key) => key !== 'tid' && key !== 'optional')) {
             throw new TypeError(`portrait_source_unknown_key:${index}`);
@@ -414,12 +412,12 @@ export function parsePortraitArchetypeOverrides(
     value: unknown,
 ): Partial<Record<PortraitArchetypeId, PortraitArchetypeOverride>> {
     if (value === undefined || value === null) return {};
-    if (!isPlainRecord(value)) throw new TypeError('portrait_overrides_invalid');
+    if (!isRecord(value)) throw new TypeError('portrait_overrides_invalid');
     const result: Partial<Record<PortraitArchetypeId, PortraitArchetypeOverride>> = {};
     for (const [key, rawItem] of Object.entries(value)) {
         if (!isPortraitArchetypeId(key)) throw new TypeError(`portrait_override_archetype_invalid:${key}`);
         if (rawItem === undefined || rawItem === null) continue;
-        if (!isPlainRecord(rawItem)) throw new TypeError(`portrait_override_entry_invalid:${key}`);
+        if (!isRecord(rawItem)) throw new TypeError(`portrait_override_entry_invalid:${key}`);
         for (const itemKey of Object.keys(rawItem)) {
             if (itemKey !== 'name' && itemKey !== 'tagline') {
                 throw new TypeError(`portrait_override_unknown_key:${key}.${itemKey}`);
@@ -450,7 +448,7 @@ export function parsePortraitArchetypeOverrides(
 }
 
 export function parseCoursePortraitConfigInput(raw: unknown): CoursePortraitConfigInput {
-    if (!isPlainRecord(raw)) throw new TypeError('portrait_config_invalid');
+    if (!isRecord(raw)) throw new TypeError('portrait_config_invalid');
     const allowedKeys = new Set([
         'expectedRevision',
         'sources',

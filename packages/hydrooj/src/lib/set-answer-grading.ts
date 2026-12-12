@@ -1,4 +1,4 @@
-import { gradeObjectiveAnswer, STATUS } from '@hydrooj/common';
+import { isRecord, gradeObjectiveAnswer, STATUS } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import { gradeProgramFillTextSubmission, parseProblemConfigObject, questionKindMap } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
@@ -10,13 +10,9 @@ export interface SetAnswerGrade {
     status: number;
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** Use the same graders as submitted Records; no teacher answers leave this function. */
 export function gradeSetAnswer(pdoc: { problemKind?: unknown; config?: unknown }, body: unknown): SetAnswerGrade {
-    if (!object(body) || Object.values(body).some((value) => typeof value !== 'string'
+    if (!isRecord(body) || Object.values(body).some((value) => typeof value !== 'string'
         && (!Array.isArray(value) || value.some((part) => typeof part !== 'string')))) {
         throw new ValidationError('answers', null, localizedErrorText`答案格式无效。`);
     }
@@ -32,7 +28,7 @@ export function gradeSetAnswer(pdoc: { problemKind?: unknown; config?: unknown }
             status: grade.correctCount === grade.regions.length ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER,
         };
     }
-    if (config?.type !== 'objective' || !object(config.answers) || Object.keys(config.answers).length === 0) {
+    if (config?.type !== 'objective' || !isRecord(config.answers) || Object.keys(config.answers).length === 0) {
         throw new ValidationError('answers', null, localizedErrorText`题目评分配置无效。`);
     }
     const answers = config.answers;

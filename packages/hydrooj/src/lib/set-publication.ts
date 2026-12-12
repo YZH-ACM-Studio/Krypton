@@ -1,6 +1,8 @@
 import {
     copyConfigAsDraft,
     deadlineMode,
+    isPlainObject,
+    isRecord,
     mapLegacyContest,
     storedSetConfigOrNull,
     type SetConfig,
@@ -14,16 +16,10 @@ import { legacyDeadlineSettings } from './set-settings-edit';
 
 const logger = new Logger('set-publication');
 
-function plainObject(value: unknown): value is Record<string, unknown> {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
-
 /** Own keys must be the decimal form of a copied pid. Values are finite scores at least 0. */
 function copiedScore(raw: unknown, pids: readonly number[]): Record<number, number> | undefined {
     if (raw === undefined || raw === null) return undefined;
-    if (!plainObject(raw) || Object.getOwnPropertySymbols(raw).length !== 0) throw new TypeError('set_copy_score_invalid');
+    if (!isPlainObject(raw) || Object.getOwnPropertySymbols(raw).length !== 0) throw new TypeError('set_copy_score_invalid');
     const score: Record<number, number> = {};
     for (const key of Object.getOwnPropertyNames(raw)) {
         const pid = pids.find((item) => key === String(item));
@@ -67,16 +63,15 @@ export function copiedDraftUpdate(
     source: unknown,
     kind: SetPurpose,
 ): { pids: number[]; setConfig: SetConfig; score?: Record<number, number> } {
-    if (typeof source !== 'object' || source === null || Array.isArray(source)) throw new TypeError('set_copy_source_missing');
-    const record = source as Record<string, unknown>;
-    const config = copyConfigAsDraft(storedSetConfigOrNull(record) ?? mapLegacyContest(record));
+    if (!isRecord(source)) throw new TypeError('set_copy_source_missing');
+    const config = copyConfigAsDraft(storedSetConfigOrNull(source) ?? mapLegacyContest(source));
     if (config.purpose !== kind) throw new TypeError('set_copy_purpose_mismatch');
-    const pids = record.pids;
+    const pids = source.pids;
     if (!Array.isArray(pids) || pids.some((pid) => typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) {
         throw new TypeError('set_copy_pids_invalid');
     }
     const pidList = pids as number[];
-    const score = copiedScore(record.score, pidList);
+    const score = copiedScore(source.score, pidList);
     if (score === undefined) return { pids: pidList, setConfig: config };
     return { pids: pidList, setConfig: config, score };
 }

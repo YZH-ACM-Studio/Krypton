@@ -1,5 +1,5 @@
 import type { ProblemKind } from '@hydrooj/common';
-import { compareStructuredCodeRegions, parseProblemKind } from '@hydrooj/common';
+import { isPlainObject, compareStructuredCodeRegions, parseProblemKind } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import db from '../service/db';
@@ -108,12 +108,6 @@ export function problemEditAuditedFields($set: Record<string, unknown>): string[
     const fields = Object.keys($set);
     if (Object.hasOwn($set, 'pid')) fields.push('sort');
     return fields;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function assertNoSecondaryStatement(value: unknown, path = 'config'): void {

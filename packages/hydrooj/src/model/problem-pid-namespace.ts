@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
@@ -147,12 +148,6 @@ export async function withPidNamespaceBoundary<T>(domainId: string, namespaceId:
         release();
         if (namespaceBoundaries.get(key) === tail) namespaceBoundaries.delete(key);
     }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function parseInteger(value: unknown, field: string, minimum: number, maximum: number): number {

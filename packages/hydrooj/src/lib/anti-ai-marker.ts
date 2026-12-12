@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import { isEqual } from 'lodash';
 
 const CONTEXT_LENGTH = 24;
@@ -67,12 +68,6 @@ interface StatementLikeProblem {
     content?: unknown;
     statementFormat?: unknown;
     programmingStatement?: unknown;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function exactKeys(value: Record<string, unknown>, expected: string[], path: string) {

@@ -1,4 +1,4 @@
-import { parseTeachType, STATUS, teachDocKind, type TeachType } from '@hydrooj/common';
+import { isRecord, parseTeachType, STATUS, teachDocKind, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
     localizeError,
@@ -75,10 +75,6 @@ function invalidStudent(): never {
     throw new ValidationError('participants', null, localizedErrorText`学生记录无效`);
 }
 
-function isRow(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function readUid(row: Record<string, unknown>): number {
     if (typeof row.uid !== 'number' || !Number.isSafeInteger(row.uid)) invalidParticipants();
     return row.uid;
@@ -91,7 +87,7 @@ function readOptionalDate(value: unknown, field: string): Date | null {
 }
 
 function readJournalEntry(entry: unknown): { time: number; row: Record<string, unknown> } {
-    if (!isRow(entry) || !(entry.rid instanceof ObjectId)) invalidSubmission();
+    if (!isRecord(entry) || !(entry.rid instanceof ObjectId)) invalidSubmission();
     const time = entry.rid.getTimestamp().getTime();
     if (Number.isNaN(time)) invalidSubmission();
     return { time, row: entry };
@@ -241,7 +237,7 @@ async function loadStatusRows(domainId: string, docType: number, query: Record<s
     const rows: unknown = await document.getMultiStatus(domainId, docType, query).toArray();
     if (!Array.isArray(rows)) invalidParticipants();
     return rows.map((row) => {
-        if (!isRow(row)) invalidParticipants();
+        if (!isRecord(row)) invalidParticipants();
         return row;
     });
 }

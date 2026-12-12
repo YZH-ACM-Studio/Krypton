@@ -1,4 +1,4 @@
-import { readSubtasksFromFiles } from '@hydrooj/common';
+import { isPlainObject, readSubtasksFromFiles } from '@hydrooj/common';
 import { BUILTIN_PID_NAMESPACE_IDS } from './problem-pid-namespace-registry';
 import { parseProblemConfigObject } from './problem-config';
 import type { ProblemAuditProblem } from './problem-audit';
@@ -23,12 +23,6 @@ export interface PatInventoryRow {
     hidden: boolean;
     archived: boolean;
     flags: string[];
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function testdataNames(data: unknown): string[] {

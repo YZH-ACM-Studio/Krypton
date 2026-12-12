@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BUILTIN_PID_NAMESPACE_IDS } from './problem-pid-namespace-registry';
@@ -108,12 +109,6 @@ export interface ProblemAuditRunInput {
     generatedAt?: string;
     renderLatex?: LatexRenderer;
     patMap?: Record<string, string>;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 export function parseProblemAuditKind(value: unknown): ProblemAuditKind {

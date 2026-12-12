@@ -1,3 +1,4 @@
+import { isRecord } from './object-guards';
 import {
     assertExamPaperPoolSatisfiesQuotas,
     examDrawUnitContributions,
@@ -301,12 +302,8 @@ function fail(code: keyof typeof SET_CONFIG_TEXT): never {
     throw new TypeError(code);
 }
 
-function isPlain(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function readObject(value: unknown, code: keyof typeof SET_CONFIG_TEXT): Record<string, unknown> {
-    if (!isPlain(value)) fail(code);
+    if (!isRecord(value)) fail(code);
     return value;
 }
 
@@ -554,7 +551,7 @@ export function parseSetConfig(value: unknown): SetConfig {
 
 /** Only an absent field selects legacy behavior. A present configuration must parse. */
 export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
-    if (!isPlain(doc) || !Object.hasOwn(doc, 'setConfig')) return null;
+    if (!isRecord(doc) || !Object.hasOwn(doc, 'setConfig')) return null;
     return parseSetConfig(doc.setConfig);
 }
 
@@ -629,11 +626,11 @@ function checkCombination({ codePolicy, draw }: SetSettings, problems?: readonly
     if (!problems) return;
     if (codePolicy === 'acm') {
         for (const problem of problems) {
-            if (!isPlain(problem) || problem.judged !== true || !ACM_KINDS.has(problem.kind)) fail('set_config_acm_kind');
+            if (!isRecord(problem) || problem.judged !== true || !ACM_KINDS.has(problem.kind)) fail('set_config_acm_kind');
         }
     }
     if ((codePolicy === 'subtask_best' || codePolicy === 'retry_decay') && problems.length > 0) {
-        if (!problems.some((problem) => isPlain(problem) && problem.judged === true)) fail('set_config_code_policy_kind');
+        if (!problems.some((problem) => isRecord(problem) && problem.judged === true)) fail('set_config_code_policy_kind');
     }
 }
 

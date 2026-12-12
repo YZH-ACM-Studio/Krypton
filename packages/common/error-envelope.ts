@@ -1,3 +1,5 @@
+import { isRecord } from './object-guards';
+
 export interface HydroClientErrorPayload {
     name: string;
     errorCode: string;
@@ -31,10 +33,6 @@ export class InvalidHydroErrorEnvelopeError extends TypeError {
 
 const RESIDUAL_PLACEHOLDER = /\{\d+\}/;
 const NESTED_KEY = /^(?:0|[1-9]\d*)$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 function requiredString(source: Record<string, unknown>, field: string, path: string): string {
     const value = source[field];

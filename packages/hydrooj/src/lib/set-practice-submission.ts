@@ -1,5 +1,5 @@
 import type { ObjectId } from 'mongodb';
-import { examShowsVerdict, STATUS } from '@hydrooj/common';
+import { isRecord, examShowsVerdict, STATUS } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, NotFoundError, ProblemNotAllowPretestError, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
@@ -34,10 +34,6 @@ type PracticeProblemReader = (domainId: string, pid: number) => Promise<{
     doc: { problemKind?: unknown; config: ReturnType<typeof parsePracticeConfigObject> };
 }>;
 
-function isPlainBody(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function practiceCode(
     doc: Awaited<ReturnType<PracticeProblemReader>>['doc'],
     code: string,
@@ -58,7 +54,7 @@ function practiceCode(
 
 export async function acceptPracticePretest(handler: Handler, tid: ObjectId, pid: number, paperKey: string,
     raw: unknown, readProblem: PracticeProblemReader) {
-    if (!isPlainBody(raw) || raw.pretest !== true || typeof raw.code !== 'string' || !raw.code.trim() || typeof raw.lang !== 'string'
+    if (!isRecord(raw) || raw.pretest !== true || typeof raw.code !== 'string' || !raw.code.trim() || typeof raw.lang !== 'string'
         || !Array.isArray(raw.input) || !raw.input.length || raw.input.length > MAX_PRETEST_CASES) throw new ValidationError('pretest');
     let totalInput = 0;
     const input: string[] = [];
@@ -127,7 +123,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
     readProblem: PracticeProblemReader) {
     const domainId = handler.domain._id;
     const uid = handler.user._id;
-    if (!isPlainBody(raw) || typeof raw.operationId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(raw.operationId) || typeof raw.code !== 'string'
+    if (!isRecord(raw) || typeof raw.operationId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(raw.operationId) || typeof raw.code !== 'string'
         || !raw.code.trim() || typeof raw.lang !== 'string' || typeof raw.paperKey !== 'string') throw new ValidationError('submission');
     const operationId = raw.operationId;
     const code = raw.code.replace(/\r\n/g, '\n');

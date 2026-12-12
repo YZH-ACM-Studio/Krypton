@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { STATUS, type CodeAttempt, type OfficialAnswer } from '@hydrooj/common';
+import { isRecord, STATUS, type CodeAttempt, type OfficialAnswer } from '@hydrooj/common';
 
 const pending = new Set<number>([
     STATUS.STATUS_WAITING, STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED,
@@ -8,10 +8,6 @@ const excluded = new Set<number>([STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED]
 
 export function isJudgedSetStatus(status: number): boolean {
     return !pending.has(status) && !excluded.has(status);
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function date(value: unknown): value is Date {
@@ -29,7 +25,7 @@ export function setRecordAcceptedAt(rid: unknown, value: unknown): Date {
 export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
     const attempts: CodeAttempt[] = [];
     for (const row of rows) {
-        if (!object(row)) throw new TypeError('set_record_invalid');
+        if (!isRecord(row)) throw new TypeError('set_record_invalid');
         if (row.setAnswerVersion !== undefined) continue;
         if (typeof row.status !== 'number' || !Number.isInteger(row.status)) throw new TypeError('set_record_status_invalid');
         if (!isJudgedSetStatus(row.status) || row.judgeAt == null) continue;
@@ -39,9 +35,9 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
         if (typeof row.score !== 'number' || !Number.isFinite(row.score)) throw new TypeError('set_record_score_invalid');
         const subtasks: Record<string, { score: number; status: number }> = {};
         if (row.subtasks != null) {
-            if (!object(row.subtasks)) throw new TypeError('set_record_subtasks_invalid');
+            if (!isRecord(row.subtasks)) throw new TypeError('set_record_subtasks_invalid');
             for (const [key, subtask] of Object.entries(row.subtasks)) {
-                if (!object(subtask) || typeof subtask.score !== 'number' || !Number.isFinite(subtask.score)
+                if (!isRecord(subtask) || typeof subtask.score !== 'number' || !Number.isFinite(subtask.score)
                     || typeof subtask.status !== 'number' || !Number.isInteger(subtask.status)) {
                     throw new TypeError('set_record_subtasks_invalid');
                 }
@@ -58,7 +54,7 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
 
 export function hasPendingSetAttempts(rows: readonly unknown[], answers: readonly OfficialAnswer[] = []): boolean {
     return rows.some((row) => {
-        if (!object(row) || typeof row.status !== 'number' || !pending.has(row.status)) return false;
+        if (!isRecord(row) || typeof row.status !== 'number' || !pending.has(row.status)) return false;
         if (row.setAnswerVersion === undefined) return true;
         const rid = row._id instanceof ObjectId ? row._id.toHexString() : null;
         return rid !== null && answers.some((answer) => answer.rid === rid
@@ -71,7 +67,7 @@ export function answersWithManualGrades<T extends Pick<OfficialAnswer, 'pid' | '
     saved: readonly T[], records: readonly unknown[],
 ): T[] {
     const byRid = new Map<string, Record<string, unknown>>();
-    for (const row of records) if (object(row) && row._id instanceof ObjectId) byRid.set(row._id.toHexString(), row);
+    for (const row of records) if (isRecord(row) && row._id instanceof ObjectId) byRid.set(row._id.toHexString(), row);
     return saved.map((answer) => {
         if (!answer.rid) return answer;
         const row = byRid.get(answer.rid);

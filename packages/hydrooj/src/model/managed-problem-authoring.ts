@@ -1,3 +1,4 @@
+import { isPlainObject } from '@hydrooj/common/object-guards';
 import { getManagedSourceTemplate, listManagedSourceTemplates } from './problem-source-template';
 import { ObjectId } from 'mongodb';
 import { createHash } from 'node:crypto';
@@ -228,12 +229,6 @@ const MANAGED_PROBLEM_BATCH_IMPORT_INDEX = {
         partialFilterExpression: { docType: document.TYPE_PROBLEM, hasBatchImportIdentity: true },
     },
 } as const;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
 
 function parseInteger(value: unknown, field: string, minimum: number, maximum: number): number {
     const normalized = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;

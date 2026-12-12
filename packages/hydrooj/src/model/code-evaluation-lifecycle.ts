@@ -1,5 +1,5 @@
 import type { ProblemKind, StructuredCodeRange, StructuredCodeRegion, StructuredCodeTemplate } from '@hydrooj/common';
-import { compareStructuredCodeRegions, parseProblemKind } from '@hydrooj/common';
+import { isPlainObject, compareStructuredCodeRegions, parseProblemKind } from '@hydrooj/common';
 import { nanoid } from 'nanoid';
 import { localizeErrorParameter, localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import {
@@ -52,12 +52,6 @@ function throwStructuredConfigError(error: unknown, field: string): never {
         'The code-evaluation configuration is invalid: {0}',
         message,
     );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
 }
 
 function assertExactKeys(value: Record<string, unknown>, allowed: string[], field: string): void {

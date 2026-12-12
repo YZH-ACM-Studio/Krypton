@@ -1,10 +1,6 @@
 import { ObjectId } from 'mongodb';
-import { parseProblemKind, type ProblemKind } from '@hydrooj/common';
+import { isRecord, parseProblemKind, type ProblemKind } from '@hydrooj/common';
 import { ContestNotFoundError, LocalizedErrorText, ValidationError } from '../error';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function fail(message: string): never {
     const strings = [message] as unknown as TemplateStringsArray;

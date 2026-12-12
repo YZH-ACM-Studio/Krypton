@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
 import {
+    isRecord,
     assertSetCreateAllowed,
     isContestPurpose,
     setConfigMessage,
@@ -19,10 +20,6 @@ import * as contest from '../model/contest';
 import { Handler } from '../service/server';
 
 const logger = new Logger('set-draft');
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function teacherText(error: unknown): string | null {
     if (!(error instanceof TypeError)) return null;

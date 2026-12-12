@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
 import {
+    isRecord,
     contestProblemScoreWeight, judgePointMaximum, paperProblemMaximum,
     effectiveProblemKind,
     readExamAttemptLimit,
@@ -180,10 +181,6 @@ const STATUS_PROJECTION = {
 
 function invalid(field: string, text: ReturnType<typeof localizedErrorText>): never {
     throw new ValidationError(field, null, text);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function rethrowType(error: unknown, codes: readonly string[], field: string, text: ReturnType<typeof localizedErrorText>): never {

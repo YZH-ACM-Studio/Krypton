@@ -1,4 +1,4 @@
-import { parseTeachType, type TeachType } from '@hydrooj/common';
+import { isPlainObject, parseTeachType, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 
 export interface TeachSchoolShared {
@@ -43,12 +43,6 @@ declare module '../model/problem' {
 
 const SCHOOL_SHARE_KEYS = ['sharedBy', 'sharedAt'] as const;
 const COPIED_FROM_KEYS = ['copiedAt', 'copiedBy', 'id', 'ownerUid', 'title', 'type'] as const;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
 
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
     const names = Object.getOwnPropertyNames(value);

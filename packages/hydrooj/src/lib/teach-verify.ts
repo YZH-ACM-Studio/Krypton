@@ -1,5 +1,5 @@
 import { flattenDeep, intersection } from 'lodash';
-import { effectiveProblemKind, gradeObjectiveAnswer, type AnswerEntry } from '@hydrooj/common';
+import { isRecord, effectiveProblemKind, gradeObjectiveAnswer, type AnswerEntry } from '@hydrooj/common';
 import {
     type LocalizedErrorText,
     localizedErrorText,
@@ -33,10 +33,6 @@ interface LangRuntime {
     hidden?: boolean;
     remote?: boolean;
     validAs?: Record<string, string>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function failPid(message: LocalizedErrorText): never {

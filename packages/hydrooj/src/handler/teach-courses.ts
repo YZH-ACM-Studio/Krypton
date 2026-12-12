@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { localizeError, localizedErrorText, PermissionError, ValidationError, type LocalizedErrorText } from '../error';
 import type { TrainingDoc } from '../interface';
@@ -22,10 +23,6 @@ import { studentDirectory } from '../service/student-directory';
 
 function invalid(field: string, detail: LocalizedErrorText): never {
     throw new ValidationError(field, null, detail);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function argsOf(raw: unknown): Record<string, unknown> {

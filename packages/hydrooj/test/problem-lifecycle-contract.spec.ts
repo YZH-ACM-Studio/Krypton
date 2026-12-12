@@ -360,10 +360,11 @@ describe('P2.12 YAGNI lifecycle contract', () => {
         const importStart = source.indexOf('static async import(');
         const importEnd = source.indexOf('static async export(', importStart);
         const importer = source.slice(importStart, importEnd);
-        expect(importer).to.include("'testdata', 'attachments', 'generators', 'include', 'data', 'output_validators'");
-        expect(importer.indexOf('await validateImportedTestdataConfigs()')).to.be.lessThan(
-            importer.indexOf('await ProblemModel.createManagedProgrammingDraft('),
-        );
+        expect(importer).to.include("getFiles('testdata', 'attachments', 'generators', 'include')");
+        expect(importer).to.include("getFiles('data')");
+        expect(importer).to.include("getFiles('output_validators')");
+        const configRead = importer.indexOf('await readProblemTestdataConfig(configPath)');
+        expect(configRead).to.be.greaterThan(-1).and.lessThan(importer.indexOf('await ProblemModel.createManagedProgrammingDraft('));
         expect(importer).not.to.include('await ProblemModel.add(');
         expect(importer).not.to.include('await ProblemModel.addTestdata(');
         expect(importer).not.to.include('await ProblemModel.addAdditionalFile(');

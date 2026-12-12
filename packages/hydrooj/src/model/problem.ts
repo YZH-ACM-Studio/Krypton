@@ -51,7 +51,7 @@ import {
     type ProblemReaction,
 } from '../lib/problem-reaction';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
-import { normalizeProblemTestdataUpload } from '../lib/problem-testdata-upload';
+import { normalizeProblemTestdataUpload, readProblemTestdataConfig } from '../lib/problem-testdata-upload';
 import { problemWritePreflightFailure } from '../lib/problem-write-preflight';
 import { syncUnstartedSetRawMaxForProblem } from '../lib/set-points-sync';
 import { parseConfig } from '../lib/testdataConfig';
@@ -5932,33 +5932,49 @@ export class ProblemModel {
                     if (totalSize > SystemModel.get('limit.problem_files_size')) {
                         throw new ValidationError('files', null, localizedErrorText`Files too large`);
                     }
-                    const validateImportedTestdataConfigs = async () => {
-                        const entries = await getFiles('testdata', 'attachments', 'generators', 'include', 'data', 'output_validators');
-                        for (const [entry, location] of entries) {
-                            if (entry.isFile()) {
-                                if (isProblemConfigFilename(entry.name)) {
-                                    await normalizeProblemTestdataUpload(entry.name, location);
-                                }
-                                continue;
-                            }
-                            if (!entry.isDirectory()) continue;
-                            const children = await fs.readdir(location, { withFileTypes: true });
-                            for (const childEntry of children) {
-                                if (!childEntry.isFile() || !isProblemConfigFilename(childEntry.name)) continue;
-                                await normalizeProblemTestdataUpload(childEntry.name, path.join(location, childEntry.name));
-                            }
+                    const testdataUploads: Array<{ name: string; source: string }> = [];
+                    const additionalFileUploads: Array<{ name: string; source: string }> = [];
+                    let configPath: string | undefined;
+                    const addTestdata = (name: string, source: string) => {
+                        if (!isProblemConfigFilename(name)) {
+                            testdataUploads.push({ name, source });
+                            return;
                         }
+                        if (configPath) throw new ValidationError('config', null, localizedErrorText`题包中有多个测试数据配置文件，请只保留一份 config.yaml 或 config.yml`);
+                        configPath = source;
                     };
-                    await validateImportedTestdataConfigs();
-                    let configChanged = false;
-                    let config: ProblemConfigFile = {};
-                    if (await fs.exists(path.join(tmpdir, i, 'testdata/config.yaml'))) {
-                        try {
-                            config = yaml.load(await fs.readFile(path.join(tmpdir, i, 'testdata/config.yaml'), 'utf-8'));
-                        } catch (e) {
-                            throw new ValidationError('config', null, localizedErrorText`Invalid testdata/config.yaml: ${e.message}`);
+                    for (const [entry, location] of await getFiles('testdata', 'attachments', 'generators', 'include')) {
+                        if (entry.isDirectory()) {
+                            for (const filename of await fs.readdir(location)) addTestdata(filename, path.join(location, filename));
+                        } else if (entry.isFile()) addTestdata(entry.name, location);
+                    }
+                    for (const [entry, location] of await getFiles('data')) {
+                        if (!entry.isDirectory()) continue;
+                        for (const filename of await fs.readdir(location)) {
+                            const source = path.join(location, filename);
+                            if (entry.name === 'sample') additionalFileUploads.push({ name: filename, source });
+                            addTestdata(filename, source);
                         }
                     }
+                    const validators: ProblemConfigFile = {};
+                    for (const [entry, location] of await getFiles('output_validators')) {
+                        if (!entry.isDirectory()) continue;
+                        for (const filename of await fs.readdir(location)) {
+                            if (filename === 'testlib.h') continue;
+                            addTestdata(filename, path.join(location, filename));
+                            if (isProblemConfigFilename(filename)) continue;
+                            if (entry.name === 'checker') {
+                                validators.checker_type = 'testlib';
+                                validators.checker = filename;
+                            } else if (entry.name === 'interactor') {
+                                validators.type = ProblemType.Interactive;
+                                validators.interactor = filename;
+                            }
+                        }
+                    }
+                    const originalConfig = configPath ? await readProblemTestdataConfig(configPath) : null;
+                    const config: ProblemConfigFile = { ...originalConfig?.config, ...validators };
+                    let configChanged = Object.keys(validators).length > 0;
                     if (await fs.exists(path.join(tmpdir, i, 'domjudge-problem.ini'))) {
                         const djConfig = ((await fs.readFile(path.join(tmpdir, i, 'domjudge-problem.ini'), 'utf-8')) as string)
                             .split('\n')
@@ -5977,55 +5993,18 @@ export class ProblemModel {
                         config.memory = (pdoc as any).limits.memory ? `${(pdoc as any).limits.memory}m` : config.memory || undefined;
                         configChanged = true;
                     }
-                    const testdataUploads: Array<{ name: string; source: string | Buffer }> = [];
-                    const additionalFileUploads: Array<{ name: string; source: string }> = [];
-                    for (const [entry, location] of await getFiles('testdata', 'attachments', 'generators', 'include')) {
-                        if (entry.isDirectory()) {
-                            const children = await fs.readdir(location);
-                            for (const filename of children) testdataUploads.push({ name: filename, source: path.join(location, filename) });
-                        } else if (entry.isFile()) testdataUploads.push({ name: entry.name, source: location });
-                    }
-                    for (const [entry, location] of await getFiles('data')) {
-                        if (!entry.isDirectory()) continue;
-                        const children = await fs.readdir(location);
-                        for (const filename of children) {
-                            const source = path.join(location, filename);
-                            if (entry.name === 'sample') additionalFileUploads.push({ name: filename, source });
-                            testdataUploads.push({ name: filename, source });
-                        }
-                    }
-                    for (const [entry, location] of await getFiles('output_validators')) {
-                        if (entry.isFile()) continue;
-                        const children = await fs.readdir(location);
-                        for (const filename of children) {
-                            if (filename === 'testlib.h') continue;
-                            testdataUploads.push({ name: filename, source: path.join(location, filename) });
-                            if (entry.name === 'checker') {
-                                config.checker_type = 'testlib';
-                                config.checker = filename;
-                            } else if (entry.name === 'interactor') {
-                                config.type = ProblemType.Interactive;
-                                config.interactor = filename;
-                            }
-                            configChanged = true;
-                        }
-                    }
                     for (const [entry, location] of await getFiles('additional_file', 'attachments', 'statement', 'problem_statement')) {
                         if (entry.isFile()) additionalFileUploads.push({ name: entry.name, source: location });
                     }
                     for (const [entry] of await getFiles('attachments', 'include')) {
-                        if (!entry.isFile()) continue;
+                        if (!entry.isFile() || isProblemConfigFilename(entry.name)) continue;
                         config.user_extra_files ||= [];
                         config.user_extra_files = Array.from(new Set(config.user_extra_files.concat(entry.name)));
                         config.judge_extra_files ||= [];
                         config.judge_extra_files = Array.from(new Set(config.judge_extra_files.concat(entry.name)));
                         configChanged = true;
                     }
-                    if (configChanged) {
-                        const canonicalConfigIndex = testdataUploads.findIndex((file) => file.name === 'config.yaml');
-                        if (canonicalConfigIndex >= 0) testdataUploads.splice(canonicalConfigIndex, 1);
-                        testdataUploads.push({ name: 'config.yaml', source: Buffer.from(yaml.dump(config)) });
-                    }
+                    const configContent = configChanged ? Buffer.from(yaml.dump(config)) : originalConfig?.content;
                     const importedAuthorUid = keepOriginalAuthor ? Number(pdoc.owner) : operator;
                     if (!Number.isSafeInteger(importedAuthorUid) || importedAuthorUid < 1) throw new ValidationError('owner');
                     if (keepOriginalAuthor && importedAuthorUid !== operator) {
@@ -6060,24 +6039,20 @@ export class ProblemModel {
                         actorUser,
                     );
                     const docId = created.docId;
-                    const configUploads = testdataUploads.filter((file) => isProblemConfigFilename(file.name));
-                    const ordinaryTestdataUploads = testdataUploads.filter((file) => !isProblemConfigFilename(file.name));
-                    if (ordinaryTestdataUploads.length || additionalFileUploads.length || configUploads.length) {
+                    if (testdataUploads.length || additionalFileUploads.length || configContent) {
                         await ProblemModel.withAuthorizedDataWriteClaim(
                             domainId,
                             docId,
                             actorUser,
                             'files-upload',
                             async (claim) => {
-                                for (const file of ordinaryTestdataUploads) {
+                                for (const file of testdataUploads) {
                                     await ProblemModel.addTestdataWithClaim(claim, file.name, file.source, operator);
                                 }
                                 for (const file of additionalFileUploads) {
                                     await ProblemModel.addAdditionalFileWithClaim(claim, file.name, file.source, operator);
                                 }
-                                for (const file of configUploads) {
-                                    await ProblemModel.addTestdataWithClaim(claim, file.name, file.source, operator);
-                                }
+                                if (configContent) await ProblemModel.addTestdataWithClaim(claim, 'config.yaml', configContent, operator);
                             },
                             { requestId: `problem-import-upload:${domainId}:${docId}:${operator}` },
                         );

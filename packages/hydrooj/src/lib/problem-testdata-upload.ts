@@ -61,6 +61,10 @@ export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void
  */
 export async function normalizeProblemTestdataUpload(name: string, source: Readable | Buffer | string): Promise<Readable | Buffer | string> {
     if (!isProblemConfigFilename(name)) return source;
+    return (await readProblemTestdataConfig(source)).content;
+}
+
+export async function readProblemTestdataConfig(source: Readable | Buffer | string) {
     const readStream = async (stream: Readable) => {
         const chunks: Buffer[] = [];
         for await (const chunk of stream) {
@@ -77,16 +81,16 @@ export async function normalizeProblemTestdataUpload(name: string, source: Reada
         }
         throw error;
     }
-    let parsed: any;
+    let parsed: unknown;
     try {
         parsed = yaml.load(content.toString('utf8'));
     } catch (error) {
         throw new ValidationError('config', null, localizedErrorText`配置 YAML 无法解析：${error.message}`);
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isRecord(parsed)) {
         throw new ValidationError('config', null, localizedErrorText`配置 YAML 必须是对象`);
     }
-    if (['objective', 'fill_function', 'program_fill', 'function'].includes(parsed.type)) {
+    if (typeof parsed.type === 'string' && ['objective', 'fill_function', 'program_fill', 'function'].includes(parsed.type)) {
         throw new ValidationError(
             'config',
             null,
@@ -94,5 +98,5 @@ export async function normalizeProblemTestdataUpload(name: string, source: Reada
         );
     }
     assertValidSubtaskScoring(parsed);
-    return content;
+    return { content, config: parsed };
 }

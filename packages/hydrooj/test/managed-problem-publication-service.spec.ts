@@ -1,12 +1,15 @@
 import { INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
 import { legacyImportSourceMeta } from '../src/model/managed-problem-source';
 import { expect } from 'chai';
-import { localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
+import { localizeError, localizeErrorParameter, localizedErrorText, UserFacingError, ValidationError } from '@hydrooj/framework';
+import { rejects } from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
+import yaml from 'js-yaml';
+import { isProblemConfigFilename } from '../src/lib/problem-config';
 import { compileProgrammingStatement, emptyProgrammingStatement } from '../src/lib/programming-statement';
 
 const Module = require('module');
@@ -126,8 +129,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === '../error') {
         return new Proxy(
             {
+                localizeError,
                 localizeErrorParameter,
                 localizedErrorText,
+                UserFacingError,
                 ManagedProblemMetadataConflictError: TestMetadataConflictError,
                 PermissionError: TestPermissionError,
                 ProblemStructureConflictError: TestStructureConflictError,
@@ -138,11 +143,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (request === '../lib/problem-config') {
         return {
-            isProblemConfigFilename: () => false,
+            isProblemConfigFilename,
             parseProblemConfigObject: (pdoc: any) => pdoc?.config || null,
         };
     }
-    if (request === '../lib/programming-statement') return originalLoad.call(this, request, parent, isMain);
+    if (request === '../lib/programming-statement' || request === '../lib/problem-testdata-upload') return originalLoad.call(this, request, parent, isMain);
     if (request === '../service/bus') {
         return {
             __esModule: true,
@@ -512,6 +517,49 @@ describe('managed programming creation boundary', () => {
         expect(documentAddCalls).to.have.lengthOf(1);
         expect(bootstrapAuthorCalls).to.have.lengthOf(1);
         expect(bootstrapAuthorCalls[0].slice(0, 3)).to.deep.equal(['system', result.docId, 2]);
+    });
+
+    it('merges limits and included files into exactly one validated Hydro config before creating a draft', async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'krypton-import-config-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const data = join(directory, 'testdata');
+        await mkdir(data);
+        await mkdir(join(directory, 'include'));
+        await writeFile(join(directory, 'problem.yaml'), 'title: Test\nlimits: { time_limit: 2, memory: 128 }\n');
+        await writeFile(join(directory, 'include', 'helper.h'), 'int helper();');
+        await writeFile(join(data, '1.in'), '1');
+        await writeFile(join(data, '1.out'), '1');
+        const raw = 'checker: custom.cpp\ncases: [{input: 1.in, output: 1.out}]\n';
+        t.mock.method(ProblemModel, 'resolveProgrammingKnowledgeMap', async () => ({ mapId: draft.knowledgeMapId }));
+        const create = t.mock.method(ProblemModel, 'createManagedProgrammingDraft', async () => ({ docId: 101, pid: 'P5001' }));
+        t.mock.method(ProblemModel, 'withAuthorizedDataWriteClaim', async (_domain, _pid, _actor, _operation, work) => work({}));
+        const configs: unknown[] = [];
+        t.mock.method(ProblemModel, 'addTestdataWithClaim', async (_claim, name: string, content: Buffer) => {
+            if (!isProblemConfigFilename(name)) return;
+            expect(name).to.equal('config.yaml');
+            configs.push(yaml.load(content.toString()));
+        });
+        const load = () => ProblemModel.import('system', directory, {
+            actorUser: { _id: 2, hasPerm: () => false, hasPriv: () => true },
+            knowledgeMapId: draft.knowledgeMapId,
+        });
+        for (const name of ['config.yml', 'Config.YAML']) {
+            await writeFile(join(data, name), raw);
+            configs.length = 0;
+            await load();
+            expect(configs).to.deep.equal([{
+                checker: 'custom.cpp', cases: [{ input: '1.in', output: '1.out' }], time: '2000ms', memory: '128m',
+                user_extra_files: ['helper.h'], judge_extra_files: ['helper.h'],
+            }]);
+            await rm(join(data, name));
+        }
+        await writeFile(join(data, 'config.yml'), raw);
+        await writeFile(join(data, 'config.yaml'), raw);
+        await rejects(load, (error: Error) => error.cause instanceof TestValidationError);
+        await rm(join(data, 'config.yaml'));
+        await writeFile(join(data, 'config.yml'), 'type: objective\n');
+        await rejects(load, (error) => error instanceof UserFacingError && error.params[0] instanceof ValidationError);
+        expect(create.mock.callCount()).to.equal(2);
     });
 
     it('imports a real Hydro fixture through the managed-draft creation boundary', async () => {

@@ -1,19 +1,16 @@
 import { ObjectId } from 'mongodb';
-import { isRecord, effectiveProblemKind, parseTeachType, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
-import { PERM, PRIV } from '@hydrooj/common/permission';
+import { isRecord, effectiveProblemKind, type TeachType } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
-    ContestNotFoundError,
     localizeError,
-    type LocalizedErrorText,
     localizeErrorParameter,
     localizedErrorText,
     NotFoundError,
     PermissionError,
     ProblemNotFoundError,
-    TrainingNotFoundError,
     ValidationError,
 } from '../error';
+import { loadManagedTeachPaper, type TeachActor, type TeachDoc } from '../lib/teach-access';
 import { teachRouteId, teachRouteType } from '../lib/teach-route';
 import {
     getProblemConfigErrorText,
@@ -21,37 +18,15 @@ import {
     parseStructuredRegionSubmission,
 } from '../lib/problem-config';
 import { gradeVerifyObjective, resolveVerifySubmitLanguage } from '../lib/teach-verify';
-import { isProblemSetKind } from '../lib/training-kind';
-import * as contest from '../model/contest';
 import domain from '../model/domain';
 import problem from '../model/problem';
 import record from '../model/record';
 import * as setting from '../model/setting';
 import system from '../model/system';
-import * as training from '../model/training';
 import { Handler } from '../service/server';
 
 const logger = new Logger('teach-verify');
 const verifyLog = 'teach verify domain=%s uid=%d type=%s id=%s pid=%d kind=%s result=%s';
-
-// teach-access imports model/builtin, which writes global.Hydro.model at import time.
-// Keep the predicates here so this file's model imports stay on the stubbed boundary.
-interface TeachActor {
-    _id: number;
-    own(doc: { owner: number; maintainer?: number[] }, exact?: boolean): boolean;
-    hasPerm(...perm: bigint[]): boolean;
-    hasPriv(...priv: number[]): boolean;
-}
-
-interface TeachContainer {
-    owner: number;
-    maintainer?: number[];
-    rule?: unknown;
-    kind?: unknown;
-    pids?: unknown;
-    dag?: unknown;
-    langs?: unknown;
-}
 
 interface Attempt {
     domainId: string;
@@ -61,45 +36,6 @@ interface Attempt {
     pid: number;
     kind: string;
     logged: boolean;
-}
-
-function teachMissing(): never {
-    throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
-function isNamedError(error: unknown, name: string): boolean {
-    return error instanceof Error && error.name === name;
-}
-
-function canManagePractice(actor: TeachActor, doc: TeachContainer): boolean {
-    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
-    if (actor.hasPerm(PERM.PERM_EDIT_TRAINING)) return true;
-    return actor.own(doc) && actor.hasPerm(PERM.PERM_EDIT_TRAINING_SELF);
-}
-
-function canManageHomework(actor: TeachActor, doc: TeachContainer): boolean {
-    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-        || (actor.own(doc) ? actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF) : actor.hasPerm(PERM.PERM_EDIT_HOMEWORK));
-}
-
-function canManageContest(actor: TeachActor, doc: TeachContainer): boolean {
-    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-        || (actor.own(doc) ? actor.hasPerm(PERM.PERM_EDIT_CONTEST_SELF) : actor.hasPerm(PERM.PERM_EDIT_CONTEST));
-}
-
-function canManageTeachContainer(actor: TeachActor, type: TeachType, doc: TeachContainer): boolean {
-    const parsed = parseTeachType(type);
-    if (parsed === 'practice') return canManagePractice(actor, doc);
-    if (parsed === 'homework') return canManageHomework(actor, doc);
-    if (parsed === 'exam' || parsed === 'acm' || parsed === 'oi') return canManageContest(actor, doc);
-    const unreachable: never = parsed;
-    throw new TypeError(`teach_type_invalid:${String(unreachable)}`);
-}
-
-function isHiddenNonHomeworkRule(rule: unknown): boolean {
-    if (typeof rule !== 'string' || rule === 'homework') return false;
-    const entry = contest.RULES[rule];
-    return entry?.hidden === true;
 }
 
 function begin(handler: Handler): Attempt {
@@ -158,10 +94,10 @@ function readPidList(raw: unknown, field: string): number[] {
     return pids;
 }
 
-function practicePids(doc: TeachContainer): number[] {
-    if (!Array.isArray(doc.dag)) throw new ValidationError('dag', null, localizedErrorText`练习的阶段数据无效。`);
+function practicePids(dag: unknown): number[] {
+    if (!Array.isArray(dag)) throw new ValidationError('dag', null, localizedErrorText`练习的阶段数据无效。`);
     const pids: number[] = [];
-    for (const node of doc.dag) {
+    for (const node of dag) {
         if (!isRecord(node)) throw new ValidationError('dag', null, localizedErrorText`练习的阶段数据无效。`);
         pids.push(...readPidList(node.pids, 'dag'));
         if (node.sections == null) continue;
@@ -176,47 +112,10 @@ function practicePids(doc: TeachContainer): number[] {
 }
 
 /** Exam draws still verify against the whole pool, not one student's frozen paper. */
-function containerPids(type: TeachType, doc: TeachContainer): number[] {
-    if (type === 'practice') return practicePids(doc);
+function containerPids(type: TeachType, doc: TeachDoc): number[] {
+    if (type === 'practice') return practicePids('dag' in doc ? doc.dag : undefined);
     if (doc.pids == null) return [];
     return readPidList(doc.pids, 'pids');
-}
-
-async function loadContest(domainId: string, type: TeachType, id: ObjectId): Promise<TeachContainer> {
-    let doc: TeachContainer;
-    try {
-        doc = await contest.get(domainId, id);
-    } catch (error) {
-        if (error instanceof ContestNotFoundError || isNamedError(error, 'ContestNotFoundError')) teachMissing();
-        throw error;
-    }
-    if (!doc || isHiddenNonHomeworkRule(doc.rule)) teachMissing();
-    let resolved: TeachType;
-    try {
-        resolved = teachTypeOfContestRule(doc.rule);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_rule_unsupported') teachMissing();
-        throw error;
-    }
-    if (resolved !== type) teachMissing();
-    return doc;
-}
-
-async function loadPractice(domainId: string, id: ObjectId): Promise<TeachContainer> {
-    let doc: TeachContainer;
-    try {
-        doc = await training.get(domainId, id);
-    } catch (error) {
-        if (error instanceof TrainingNotFoundError || isNamedError(error, 'TrainingNotFoundError')) teachMissing();
-        throw error;
-    }
-    if (!doc || !isProblemSetKind(doc.kind)) teachMissing();
-    return doc;
-}
-
-async function loadContainer(domainId: string, type: TeachType, id: ObjectId): Promise<TeachContainer> {
-    if (teachDocKind(type) === 'training') return loadPractice(domainId, id);
-    return loadContest(domainId, type, id);
 }
 
 function parseAnswers(value: unknown): Record<string, unknown> {
@@ -241,7 +140,7 @@ function parseLang(value: unknown): string {
     return value;
 }
 
-function problemKindOf(pdoc: { problemKind?: unknown }): string {
+function problemKindOf(pdoc: { problemKind?: unknown }) {
     try {
         return effectiveProblemKind(pdoc);
     } catch (error) {
@@ -286,34 +185,15 @@ async function problemForVerify(domainId: string, pid: number): Promise<LoadedVe
     };
 }
 
-function compiledStructuredKind(pdoc: { config?: unknown; problemKind?: unknown }): 'program_fill' | 'function' | null {
-    const config = parseProblemConfigObject(pdoc);
-    if (!isRecord(config)) return null;
-    let kind = '';
-    try {
-        kind = effectiveProblemKind(pdoc);
-    } catch (error) {
-        if (error instanceof TypeError) return null;
-        throw error;
-    }
-    if (config.type === 'function' && kind === 'function') return 'function';
-    if (config.type === 'program_fill' && kind === 'program_fill' && config.mode === 'compile') return 'program_fill';
-    return null;
-}
-
 function structuredSubmissionFailure(error: unknown): boolean {
     if (getProblemConfigErrorText(error)) return true;
     return error instanceof Error && error.message.includes('submission language mismatch');
 }
 
-function throwLocalized(field: string, text: LocalizedErrorText): never {
-    throw new ValidationError(field, null, text);
-}
-
 function rejectStructuredCode(error: unknown): never {
     if (error instanceof ValidationError) throw error;
     const text = getProblemConfigErrorText(error);
-    if (text) throwLocalized('code', text);
+    if (text) throw new ValidationError('code', null, text);
     const message = error instanceof Error ? error.message : String(error);
     throw localizeErrorParameter(
         new ValidationError('code', null, message),
@@ -323,21 +203,9 @@ function rejectStructuredCode(error: unknown): never {
     );
 }
 
-function assertStructuredRegions(pdoc: { config?: unknown; problemKind?: unknown }, code: string): void {
-    const kind = compiledStructuredKind(pdoc);
-    if (!kind) return;
-    try {
-        parseStructuredRegionSubmission(kind, parseProblemConfigObject(pdoc)?.template, code);
-    } catch (error) {
-        rejectStructuredCode(error);
-    }
-}
-
-async function runObjective(handler: Handler, attempt: Attempt, raw: Record<string, unknown>): Promise<void> {
-    if (attempt.domainId === '-' || !attempt.uid) {
-        if (attempt.domainId === '-') throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
-        throw new PermissionError();
-    }
+async function loadVerifyProblem(handler: Handler, attempt: Attempt, raw: Record<string, unknown>) {
+    if (attempt.domainId === '-') throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
+    if (!attempt.uid) throw new PermissionError();
     const actor = actorOf(handler);
     const type = teachRouteType(raw.type);
     const id = teachRouteId(raw.id);
@@ -345,42 +213,27 @@ async function runObjective(handler: Handler, attempt: Attempt, raw: Record<stri
     attempt.type = type;
     attempt.id = id.toHexString();
     attempt.pid = pid;
-    const doc = await loadContainer(attempt.domainId, type, id);
-    if (!canManageTeachContainer(actor, type, doc)) {
-        throw localizeError(new PermissionError(), '你不能管理这个题目集。');
-    }
+    const doc = await loadManagedTeachPaper(attempt.domainId, actor, type, id);
     if (!containerPids(type, doc).includes(pid)) {
         throw new ValidationError('pid', null, localizedErrorText`这道题不在这个题目集里。`);
     }
     const loaded = await problemForVerify(attempt.domainId, pid);
-    attempt.kind = problemKindOf(loaded.pdoc);
+    const kind = problemKindOf(loaded.pdoc);
+    attempt.kind = kind;
+    return { doc, loaded, actor, pid, kind };
+}
+
+async function runObjective(handler: Handler, attempt: Attempt, raw: Record<string, unknown>): Promise<void> {
+    const { loaded } = await loadVerifyProblem(handler, attempt, raw);
     const graded = gradeVerifyObjective(loaded.pdoc, parseAnswers(raw.answers));
     logAttempt(attempt, 'graded');
     handler.response.body = { results: graded.results, skipped: graded.skipped };
 }
 
 async function runSubmit(handler: Handler, attempt: Attempt, raw: Record<string, unknown>): Promise<void> {
-    if (attempt.domainId === '-' || !attempt.uid) {
-        if (attempt.domainId === '-') throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
-        throw new PermissionError();
-    }
-    const actor = actorOf(handler);
-    const type = teachRouteType(raw.type);
-    const id = teachRouteId(raw.id);
-    const pid = parsePid(raw.pid);
-    attempt.type = type;
-    attempt.id = id.toHexString();
-    attempt.pid = pid;
-    const doc = await loadContainer(attempt.domainId, type, id);
-    if (!canManageTeachContainer(actor, type, doc)) {
-        throw localizeError(new PermissionError(), '你不能管理这个题目集。');
-    }
-    if (!containerPids(type, doc).includes(pid)) {
-        throw new ValidationError('pid', null, localizedErrorText`这道题不在这个题目集里。`);
-    }
-    const loaded = await problemForVerify(attempt.domainId, pid);
-    attempt.kind = problemKindOf(loaded.pdoc);
-    const lang = resolveVerifySubmitLanguage(loaded.pdoc, parseLang(raw.lang), setting.langs, {
+    const { doc, loaded, actor, pid, kind } = await loadVerifyProblem(handler, attempt, raw);
+    const config = parseProblemConfigObject(loaded.pdoc);
+    const lang = resolveVerifySubmitLanguage({ kind, config }, parseLang(raw.lang), setting.langs, {
         contestLangs: doc.langs,
         domainLangs: domainLangs(handler),
         sourceDomainLangs: loaded.sourceDomainLangs,
@@ -388,14 +241,21 @@ async function runSubmit(handler: Handler, attempt: Attempt, raw: Record<string,
     const code = parseCode(raw.code);
     const lengthLimit = system.get('limit.codelength') || 128 * 1024;
     if (code.length > lengthLimit) throw new ValidationError('code', null, localizedErrorText`代码超过长度限制。`);
-    assertStructuredRegions(loaded.pdoc, code);
+    const structured = kind === 'function' || kind === 'program_fill';
+    if (structured) {
+        try {
+            parseStructuredRegionSubmission(kind, config.template, code);
+        } catch (error) {
+            rejectStructuredCode(error);
+        }
+    }
     await handler.limitRate('add_record', 60, system.get('limit.submission_user'), '{{user}}');
     await handler.limitRate('add_record', 60, system.get('limit.submission'));
     let rid: unknown;
     try {
         rid = await record.add(attempt.domainId, pid, actor._id, lang, code, true, { type: 'verify' });
     } catch (error) {
-        if (compiledStructuredKind(loaded.pdoc) && structuredSubmissionFailure(error)) rejectStructuredCode(error);
+        if (structured && structuredSubmissionFailure(error)) rejectStructuredCode(error);
         throw error;
     }
     if (!(rid instanceof ObjectId)) throw new ValidationError('rid', null, localizedErrorText`验题记录没有创建。`);

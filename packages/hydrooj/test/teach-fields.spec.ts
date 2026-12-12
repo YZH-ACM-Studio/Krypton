@@ -630,6 +630,11 @@ describe('teach container access', () => {
         expect(sawCall(contestCalls, id)).to.equal(true);
     });
 
+    it('requires a configured contest purpose for the contest workbench', async () => {
+        contestDoc = { rule: 'contest', owner: 4 };
+        await expectNotFound(() => loadAccess().loadTeachContainer(domainId, 'exam', new ObjectId()));
+    });
+
     it('reports a contest lookup that returns no document as missing', async () => {
         const access = loadAccess();
         const id = new ObjectId();

@@ -119,6 +119,7 @@ const enrollCalls: unknown[][] = [];
 const draftWrites: unknown[][] = [];
 const statusWrites: unknown[][] = [];
 const recordAdds: unknown[][] = [];
+let submissionRateChecks = 0;
 const infoLogs: unknown[][] = [];
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 let statusDoc: Record<string, unknown> | null = null;
@@ -463,6 +464,7 @@ function resetFixtures(): void {
     draftWrites.length = 0;
     statusWrites.length = 0;
     recordAdds.length = 0;
+    submissionRateChecks = 0;
     infoLogs.length = 0;
     statusDoc = null;
 }
@@ -608,7 +610,7 @@ function createHandler(
     handler.checkPriv = (...privs: number[]) => {
         if (!actor.hasPriv(...privs)) throw new PermissionError(...privs);
     };
-    handler.limitRate = async () => undefined;
+    handler.limitRate = async () => { submissionRateChecks++; };
     return handler;
 }
 
@@ -1252,6 +1254,7 @@ describe('teach verify endpoints', { concurrency: false }, () => {
         expect(rejected instanceof ValidationError).to.equal(true);
         expect(errorField(rejected)).to.equal('code');
         expect(recordAdds.length).to.equal(0);
+        expect(submissionRateChecks).to.equal(0);
         expectNoContainerMutation();
 
         const code = JSON.stringify({ [regionId]: 'return 1;' });
@@ -1265,6 +1268,7 @@ describe('teach verify endpoints', { concurrency: false }, () => {
         expect(recordAdds.length).to.equal(1);
         const args = recordAdds[0];
         expect(args?.[3]).to.equal('cc');
+        expect(submissionRateChecks).to.equal(2);
         expect(args?.[4]).to.equal(code);
         expect(isRecord(args?.[6]), 'record.add options').to.equal(true);
         if (!isRecord(args?.[6])) throw new TypeError('record.add options');

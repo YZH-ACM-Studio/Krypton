@@ -1,4 +1,4 @@
-import { parseTeachType, storedSetConfigOrNull, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import { storedSetConfigOrNull, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
     ContestNotFoundError,
@@ -35,10 +35,6 @@ async function loadContest(domainId: string, type: TeachType, id: ObjectId): Pro
         throw error;
     }
     if (!doc || isHiddenNonHomeworkRule(doc.rule)) teachMissing();
-    if (doc.rule === 'contest') {
-        if (storedSetConfigOrNull(doc)?.purpose !== 'contest' || type !== 'exam') teachMissing();
-        return doc;
-    }
     let resolved: TeachType;
     try {
         resolved = teachTypeOfContestRule(doc.rule);
@@ -62,16 +58,28 @@ async function loadPractice(domainId: string, id: ObjectId): Promise<TrainingDoc
     return doc;
 }
 
-export async function loadTeachContainer(domainId: string, type: TeachType, id: ObjectId): Promise<TeachDoc> {
-    const parsed = parseTeachType(type);
-    if (teachDocKind(parsed) === 'training') return loadPractice(domainId, id);
-    return loadContest(domainId, parsed, id);
+async function loadByTeachRoute(domainId: string, type: TeachType, id: ObjectId): Promise<TeachDoc> {
+    return teachDocKind(type) === 'training' ? loadPractice(domainId, id) : loadContest(domainId, type, id);
 }
 
-export async function assertTeachManage(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId): Promise<TeachDoc> {
-    const doc = await loadTeachContainer(domainId, type, id);
+export async function loadTeachContainer(domainId: string, type: TeachType, id: ObjectId): Promise<TeachDoc> {
+    const doc = await loadByTeachRoute(domainId, type, id);
+    if (type !== 'practice' && doc.rule === 'contest' && storedSetConfigOrNull(doc)?.purpose !== 'contest') teachMissing();
+    return doc;
+}
+
+function requireManager(actor: TeachActor, type: TeachType, doc: TeachDoc) {
     if (!canManageTeachContainer(actor, type, doc)) {
         throw localizeError(new PermissionError(), '你不能管理这个题目集。');
     }
     return doc;
+}
+
+/** Verification and export follow the paper's route even for legacy containers without setConfig. */
+export async function loadManagedTeachPaper(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
+    return requireManager(actor, type, await loadByTeachRoute(domainId, type, id));
+}
+
+export async function assertTeachManage(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
+    return requireManager(actor, type, await loadTeachContainer(domainId, type, id));
 }

@@ -1,5 +1,5 @@
 import { flattenDeep, intersection } from 'lodash';
-import { isRecord, effectiveProblemKind, gradeObjectiveAnswer, type AnswerEntry } from '@hydrooj/common';
+import { isRecord, gradeObjectiveAnswer, type AnswerEntry, type ProblemKind } from '@hydrooj/common';
 import {
     type LocalizedErrorText,
     localizedErrorText,
@@ -192,14 +192,12 @@ function baseLangs(
  * source domain, current domain, and contest lists.
  */
 export function resolveVerifySubmitLanguage(
-    pdoc: { config?: unknown; problemKind?: unknown },
+    { kind, config }: { kind: ProblemKind; config: unknown },
     requestedLang: string,
     langs: Record<string, LangRuntime | undefined>,
     scope: { contestLangs?: unknown; domainLangs?: unknown; sourceDomainLangs?: unknown },
 ): string {
-    const config = parseProblemConfigObject(pdoc);
     if (!isRecord(config)) failPid(localizedErrorText`这道题不能提交验题代码。`);
-    const kind = effectiveProblemKind(pdoc);
     const type = typeof config.type === 'string' ? config.type : 'default';
     let lang = requestedLang;
     if (type === 'program_fill' && config.mode === 'text') {

@@ -1,7 +1,7 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PERM, PRIV } from '@hydrooj/common/permission';
+import { isRecord, PERM, PRIV, type TeachType } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import {
@@ -17,14 +17,10 @@ import {
     type StudentDirectoryGroup,
     type StudentDirectoryStudent,
 } from '../src/service/student-directory';
+import { teachRoutes } from './helpers/teach-routes';
 
-// PLAN shows a static import. The handler does not exist yet, and a static import
-// would fail this lane's tsc gate inside the test file. Load it at runtime.
-// This line matches @hydrooj/register's CJS strip so __filename stays defined.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
-
-type TeachType = 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
 
 interface TeachActor {
     _id: number;
@@ -75,12 +71,10 @@ interface TeachHandler {
     request: Record<string, unknown>;
     args: Record<string, unknown>;
     prepare?: (...methodArgs: unknown[]) => Promise<unknown> | unknown;
-    get?: (...methodArgs: unknown[]) => Promise<unknown> | unknown;
+    get: (...methodArgs: unknown[]) => Promise<unknown> | unknown;
     checkPerm: (...perms: bigint[]) => void;
     checkPriv: (...privs: number[]) => void;
 }
-
-type HandlerConstructor = new (...ctorArgs: unknown[]) => TeachHandler;
 
 interface StatusCursor {
     project: (fields?: Record<string, unknown>) => StatusCursor;
@@ -132,7 +126,6 @@ const names = new Map<number, string>();
 let contestDoc: Record<string, unknown> | null = null;
 let trainingDoc: Record<string, unknown> | null = null;
 let directory: RecordingDirectory;
-let cachedHandler: HandlerConstructor | null = null;
 
 class RecordingDirectory extends InMemoryStudentDirectory {
     override async findStudentsByUserIds(nextDomainId: string, userIds: number[]): Promise<Record<string, StudentDirectoryStudent>> {
@@ -181,10 +174,6 @@ class CapturingLogger {
     info(...args: unknown[]) {
         logLines.push(args);
     }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function sameId(left: unknown, right: unknown): boolean {
@@ -683,52 +672,14 @@ function readPayload(body: unknown): Payload {
     return { participants, groups };
 }
 
-function createHandler(HandlerClass: HandlerConstructor): TeachHandler {
-    try {
-        return new HandlerClass();
-    } catch (error) {
-        const message = error instanceof Error ? error.message : '';
-        if (!message.includes('session') && !message.includes('HydroContext') && !message.includes('context')) throw error;
-        const context = {
-            session: {},
-            HydroContext: {
-                args: {},
-                request: { query: {}, params: {}, body: {} },
-                response: {},
-                UiContext: {},
-            },
-        };
-        return new HandlerClass(context, {});
-    }
-}
+const { routeNamed } = teachRoutes<TeachHandler>(requireFromTest('../src/handler/teach-participants.ts'));
 
-async function loadHandler(): Promise<HandlerConstructor> {
-    if (cachedHandler) return cachedHandler;
-    const loaded: unknown = requireFromTest('../src/handler/teach-participants.ts');
-    if (!isRecord(loaded) || typeof loaded.apply !== 'function') throw new TypeError('teach export missing: apply');
-    const found: Array<{ name: string; path: string; Handler: HandlerConstructor }> = [];
-    const ctx = {
-        Route(name: string, routePath: string, Handler: HandlerConstructor) {
-            found.push({ name, path: routePath, Handler });
-        },
-        inject(_deps: unknown, callback: (context: object) => unknown) {
-            return callback(ctx);
-        },
-    };
-    await loaded.apply(ctx);
-    const route = found.find((item) => item.name === 'teach_participants');
-    if (!route || typeof route.Handler !== 'function') throw new TypeError('teach export missing: teach_participants');
-    expect(route.path).to.equal('/teach/:type/:id/participants');
-    cachedHandler = route.Handler;
-    return route.Handler;
-}
-
-async function invoke(user: TeachActor, type: string, id: ObjectId): Promise<unknown> {
-    const HandlerClass = await loadHandler();
+async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId): Promise<unknown> {
+    const { HandlerClass } = routeNamed('teach_participants');
     calls.length = 0;
     logLines.length = 0;
-    const handler = createHandler(HandlerClass);
-    handler.domain = { _id: domainId };
+    const handler = new HandlerClass();
+    handler.domain = { _id: requestDomain };
     handler.user = user;
     handler.response = {};
     handler.request = { query: {}, params: {}, body: {}, json: null };
@@ -742,7 +693,6 @@ async function invoke(user: TeachActor, type: string, id: ObjectId): Promise<unk
     const methodArgs: [string, string, ObjectId] = ['forged-domain', type, id];
     return withStudentDirectory(directory, async () => {
         if (typeof handler.prepare === 'function') await handler.prepare(...methodArgs);
-        if (typeof handler.get !== 'function') throw new TypeError('teach export missing: get');
         await handler.get(...methodArgs);
         return handler.response.body;
     });
@@ -766,9 +716,16 @@ function sortedCopy(values: readonly string[]): string[] {
 }
 
 describe('teach participants', () => {
-    it('registers the participants route', async () => {
-        await loadHandler();
-        expect(cachedHandler === null).to.equal(false);
+    it('registers the participants route', () => {
+        expect(routeNamed('teach_participants').path).to.equal('/teach/:type/:id/participants');
+    });
+
+    it('rejects an empty request domain before reading the roster', async () => {
+        const id = new ObjectId();
+        useContest(contestDocument(id, 'homework'));
+        const error = await rejectionOf(() => invoke(manager('homework'), 'homework', id, ''));
+        expect(error).to.have.property('name', 'ValidationError');
+        expect(calls).to.deep.equal([]);
     });
 
     it('rejects an unknown participant route type before reading the roster', async () => {

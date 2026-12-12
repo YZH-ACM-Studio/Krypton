@@ -1,7 +1,7 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PERM, PRIV } from '@hydrooj/common/permission';
+import { isRecord, PERM, PRIV } from '@hydrooj/common';
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
@@ -11,9 +11,8 @@ import {
     PrivilegeError,
     ValidationError,
 } from '../src/error';
+import { teachRoutes } from './helpers/teach-routes';
 
-// The handler is loaded at runtime. A static import fails this lane's tsc gate
-// while packages/hydrooj/src/handler/teach-bank.ts is still absent.
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);
 
@@ -141,18 +140,12 @@ interface TeachHandler {
     args: Record<string, unknown>;
     init?: () => Promise<unknown> | unknown;
     prepare?: (raw: unknown) => Promise<unknown> | unknown;
-    get?: (raw: unknown) => Promise<unknown> | unknown;
+    get: (raw: unknown) => Promise<unknown> | unknown;
     checkPerm: (...perms: bigint[]) => void;
     checkPriv: (...privs: number[]) => void;
 }
 
 type HandlerConstructor = new (...ctorArgs: unknown[]) => TeachHandler;
-
-interface Route {
-    name: string;
-    path: string;
-    Handler: HandlerConstructor;
-}
 
 interface ProblemRead {
     op: string;
@@ -180,6 +173,7 @@ interface AccessModule {
 }
 
 const problems: Record<string, unknown>[] = [];
+const containers: Record<string, unknown>[] = [];
 const sources: Source[] = [];
 const names = new Map<number, string>([
     [TEACHER, '老师甲'],
@@ -199,12 +193,6 @@ if (!hydroRoot.ui) hydroRoot.ui = {};
 const hydroModel = hydroRoot.model;
 const mindmapModel: Record<string, unknown> = {};
 hydroModel.mindmap = mindmapModel;
-
-let cachedRoutes: Route[] | null = null;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function moduleExports(loaded: unknown): Record<string, unknown> {
     if (!isRecord(loaded)) throw new TypeError('module exports are not an object');
@@ -468,6 +456,9 @@ function stubDocCount(domainId: string, docType: number, query: unknown): Promis
 function stubFind(filter: unknown) {
     const query = asQuery(filter);
     const domainId = typeof query.domainId === 'string' ? query.domainId : '';
+    if (query.docType === documentProxy.TYPE_CONTEST || query.docType === documentProxy.TYPE_TRAINING) {
+        return { toArray: async () => containers.filter((row) => matches(row, query)) };
+    }
     const read = beginRead('coll.find', domainId, query);
     return cursor(problems.filter((row) => matches(row, query)), read);
 }
@@ -644,6 +635,7 @@ function cloneSources(): Source[] {
 
 beforeEach(() => {
     problems.length = 0;
+    containers.length = 0;
     sources.length = 0;
     problemReads.length = 0;
     aclCalls.length = 0;
@@ -727,33 +719,7 @@ function node(id: string, title: string, order: number, parentId: string | null,
     return { id, parentId, title, order, pinnedDocIds };
 }
 
-async function loadRoutes(): Promise<Route[]> {
-    if (cachedRoutes) return cachedRoutes;
-    const loaded: unknown = requireFromTest('../src/handler/teach-bank.ts');
-    if (!isRecord(loaded) || typeof loaded.apply !== 'function') throw new TypeError('teach export missing: apply');
-    const found: Route[] = [];
-    const ctx = {
-        Route(name: string, routePath: string, Handler: HandlerConstructor) {
-            found.push({ name, path: routePath, Handler });
-        },
-        inject(_deps: unknown, callback: (context: object) => unknown) {
-            return callback(ctx);
-        },
-    };
-    await loaded.apply(ctx);
-    const expected = new Map([
-        ['teach_knowledge_tree', '/teach-api/knowledge-tree'],
-        ['teach_bank', '/teach-api/bank'],
-        ['teach_bank_preview', '/teach-api/bank/:docId'],
-    ]);
-    for (const [name, routePath] of expected) {
-        const route = found.find((item) => item.name === name);
-        if (!route) throw new TypeError(`teach export missing: ${name}`);
-        expect(route.path).to.equal(routePath);
-    }
-    cachedRoutes = found;
-    return found;
-}
+const { routes, routeNamed } = teachRoutes<TeachHandler>(requireFromTest('../src/handler/teach-bank.ts'));
 
 function createHandler(HandlerClass: HandlerConstructor, query: Record<string, unknown>, params: Record<string, unknown>): TeachHandler {
     const request = {
@@ -787,14 +753,12 @@ function createHandler(HandlerClass: HandlerConstructor, query: Record<string, u
 }
 
 async function invoke(routeName: string, user: TeachActor, query: Record<string, unknown>, params: Record<string, unknown> = {}): Promise<unknown> {
-    const routes = await loadRoutes();
-    const route = routes.find((item) => item.name === routeName);
-    if (!route) throw new TypeError(`teach export missing: ${routeName}`);
+    const route = routeNamed(routeName);
     problemReads.length = 0;
     aclCalls.length = 0;
     userReads.length = 0;
     const payload: Record<string, unknown> = { domainId: FORGED, ...params, ...query };
-    const handler = createHandler(route.Handler, { ...query, ...params }, { ...params });
+    const handler = createHandler(route.HandlerClass, { ...query, ...params }, { ...params });
     handler.user = user;
     handler.checkPerm = (...perms: bigint[]) => {
         if (!user.hasPerm(...perms)) throw new PermissionError(...perms);
@@ -804,9 +768,8 @@ async function invoke(routeName: string, user: TeachActor, query: Record<string,
     };
     if (typeof handler.init === 'function') await handler.init();
     if (typeof handler.prepare === 'function') await handler.prepare(payload);
-    if (typeof handler.get !== 'function') throw new TypeError('teach export missing: get');
-    const returned = await handler.get(payload);
-    return handler.response.body !== undefined ? handler.response.body : returned;
+    await handler.get(payload);
+    return handler.response.body;
 }
 
 async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
@@ -1041,6 +1004,14 @@ async function preview(user: TeachActor, docId: number, type: string): Promise<P
 }
 
 describe('teach bank', () => {
+    it('refreshes managed problem IDs from containers in the current domain', async () => {
+        const user = teacher();
+        const contest = { domainId: DOMAIN, docType: documentProxy.TYPE_CONTEST, owner: user._id, pids: [42] };
+        containers.push(contest, { ...contest, domainId: FORGED, pids: [43] }, { ...contest, owner: OTHER, pids: [44] });
+        await tree(user, 'exam');
+        expect(user._managedContainerPids).to.deep.equal(new Set([42]));
+    });
+
     it('matches container selection scope membership', async () => {
         const scopeUser = teacher();
         await access.refreshProblemAcl(scopeUser, DOMAIN);
@@ -1053,8 +1024,10 @@ describe('teach bank', () => {
         expect(matches(problem(6, { aclMutationLocks: { uid: TEACHER } }), scope)).to.equal(false);
     });
 
-    it('registers knowledge tree, bank, and preview routes', async () => {
-        const routes = await loadRoutes();
+    it('registers knowledge tree, bank, and preview routes', () => {
+        expect(routeNamed('teach_knowledge_tree').path).to.equal('/teach-api/knowledge-tree');
+        expect(routeNamed('teach_bank').path).to.equal('/teach-api/bank');
+        expect(routeNamed('teach_bank_preview').path).to.equal('/teach-api/bank/:docId');
         expect(routes.map((route) => route.name).sort()).to.deep.equal(['teach_bank', 'teach_bank_preview', 'teach_knowledge_tree']);
     });
 

@@ -36,6 +36,7 @@ interface CourseNodeFixture {
     order: number;
     visibility: 'public' | 'hidden';
     ownerUids: number[];
+    problemIds?: string[];
 }
 
 interface SubtreeNodeFixture {
@@ -83,6 +84,7 @@ interface ChapterFixture {
     pids: number[];
     tids: ObjectId[];
     problemSetId?: ObjectId;
+    stageIds?: number[];
     content?: string;
     sourceMindmapNodeId?: string;
     sourceMindmapBody?: string;
@@ -132,6 +134,23 @@ let ownedMap: Record<string, unknown> | null = null;
 const problemDocs = new Map<number, ProblemFixture>();
 let trainingRows: Array<Record<string, unknown>> = [];
 let currentCourse: CourseFixture | null = null;
+let contests: Array<{ domainId: string; docId: ObjectId }> = [];
+const referenceReads: Array<{ source: string; domainId: string; ids: string[] }> = [];
+let readFailure: { source: string; error: Error } | null = null;
+
+function referenceQuery(source: 'sets' | 'contests', domainId: string, query: { docId: { $in: ObjectId[] } }) {
+    const ids = query.docId.$in.map(String);
+    referenceReads.push({ source, domainId, ids });
+    return {
+        project() {
+            return this;
+        },
+        async toArray() {
+            if (readFailure?.source === source) throw readFailure.error;
+            return (source === 'sets' ? trainingRows : contests).filter((row) => row.domainId === domainId && ids.includes(String(row.docId)));
+        },
+    };
+}
 const savedEdits: SavedCall[] = [];
 const savedAdds: unknown[][] = [];
 const mindmapDeletes: string[] = [];
@@ -189,6 +208,7 @@ async function listTeachKnowledgeSources(): Promise<Array<Record<string, unknown
             hidden: course.visibility === 'hidden',
             mapId: MERGED_MAP,
             rootNodeId: course.id,
+            pinnedDocIds: course.problemIds?.map(Number) ?? [],
             nodes,
         };
     });
@@ -298,6 +318,9 @@ const problemStub = {
 
 const trainingStub = {
     getPids,
+    getMulti(domainId: string, query: { docId: { $in: ObjectId[] } }) {
+        return referenceQuery('sets', domainId, query);
+    },
     async get(_domainId: string, tid: unknown) {
         const listed = trainingRows.find((row) => String(row.docId) === String(tid));
         if (listed) return listed;
@@ -394,16 +417,8 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             async get() {
                 return null;
             },
-            getMulti() {
-                const value = {
-                    project() {
-                        return value;
-                    },
-                    async toArray() {
-                        return [];
-                    },
-                };
-                return value;
+            getMulti(domainId: string, query: { docId: { $in: ObjectId[] } }) {
+                return referenceQuery('contests', domainId, query);
             },
         };
     }
@@ -411,6 +426,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         return { contextualCompletionService: { async getCompletedByScope() {
             return new Map();
         } } };
+    }
+    if (fromSrc && request === '../model/course-portrait') {
+        return { isCoursePortraitPublished: async () => false, deleteCoursePortrait: async () => undefined };
     }
     if (fromSrc && request === '../model/course-video-progress') {
         return {
@@ -628,6 +646,9 @@ beforeEach(() => {
     ownedMap = null;
     problemDocs.clear();
     trainingRows = [];
+    contests = [];
+    referenceReads.length = 0;
+    readFailure = null;
     currentCourse = null;
     savedEdits.length = 0;
     savedAdds.length = 0;
@@ -790,7 +811,7 @@ describe('course binds a course node', () => {
 
     it('shows chapter problems on the bound subtree and hides another course', async () => {
         courseNodeRows = [
-            { id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [] },
+            { id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [], problemIds: ['16', '17', '18'] },
             { id: OTHER_COURSE, title: '操作系统', order: 1, visibility: 'public', ownerUids: [] },
         ];
         subtreeRows = [
@@ -809,6 +830,9 @@ describe('course binds a course node', () => {
         problemDocs.set(13, problem(13, '隐藏题', { hidden: true, knowledgeNodeIds: [new ObjectId(NODE_ARRAY)] }));
         problemDocs.set(14, problem(14, '别的课', { knowledgeNodeIds: [new ObjectId(NODE_OTHER)] }));
         problemDocs.set(15, problem(15, '托管知识点', { managedAuthoring: { selectedMindmapNodeIds: [new ObjectId(NODE_ARRAY)] } }));
+        problemDocs.set(16, problem(16, '课程节点收录'));
+        problemDocs.set(17, problem(17, '课程节点收录的隐藏题', { hidden: true }));
+        problemDocs.set(18, problem(18, '不在章节中'));
         problemDocs.set(21, problem(21, '题集题', { knowledgeNodeIds: [new ObjectId(NODE_ARRAY)] }));
         const course = makeCourse({
             knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
@@ -816,7 +840,7 @@ describe('course binds a course node', () => {
                 _id: 1,
                 title: '第一章',
                 requireNids: [],
-                pids: [11, 12, 13, 14, 15],
+                pids: [11, 12, 13, 14, 15, 16, 17],
                 tids: [],
                 problemSetId: setId,
             }],
@@ -825,7 +849,7 @@ describe('course binds a course node', () => {
         const detail = makeHandler('course_detail');
         const viewed = await captureFailure(() => detail.get('forged-domain', course.docId, 'mindmap'));
         expect(viewed).to.equal(null);
-        expect(sorted(shownProblemIds(detail.response.body))).to.deep.equal([11, 12, 15, 21]);
+        expect(sorted(shownProblemIds(detail.response.body))).to.deep.equal([11, 12, 15, 16, 21]);
     });
 
     it('reports create_mindmap and delete_mindmap as missing operations', () => {
@@ -834,6 +858,24 @@ describe('course binds a course node', () => {
         const deleted = captureSync(() => dispatchMissingOperation(editor, 'delete_mindmap'));
         expect(created?.name).to.equal('InvalidOperationError');
         expect(deleted?.name).to.equal('InvalidOperationError');
+    });
+
+    it('rejects a missing course service even when public map methods exist', async () => {
+        const hydro = hydroGlobal.Hydro!;
+        hydro.model.mindmap = {
+            listPublicMaps: mindmapStub.listPublicMaps,
+            getPublicMap: mindmapStub.getPublicMap,
+            getPublicSnapshot: mindmapStub.getPublicSnapshot,
+        };
+        try {
+            const editor = makeHandler('course_edit');
+            editor.tdoc = makeCourse();
+            currentCourse = editor.tdoc;
+            const error = await captureFailure(() => editor.get('forged-domain'));
+            expect(error?.message).to.equal('mindmap model service is unavailable');
+        } finally {
+            hydro.model.mindmap = mindmapStub;
+        }
     });
 
     it('publishes course nodes and the bound node on the editor', async () => {
@@ -940,3 +982,96 @@ function captureSync(callback: () => void): Error | null {
         return error as Error;
     }
 }
+
+describe('course chapter references', () => {
+    const set = new ObjectId();
+    const contest = new ObjectId();
+    const dag = [1, 2].map((_id) => ({
+        _id, title: `章 ${_id}`, requireNids: [], pids: [], problemSetId: set, stageIds: [_id], tids: [contest],
+    }));
+    let editor: CourseHandler;
+    let course: CourseFixture;
+    const post = (raw: string) => editor.post('forged-domain', course.docId, '课程', '', raw);
+    const save = (chapters = dag) => post(chaptersJson(chapters));
+    const copy = () => editor.postCopy('forged-domain', course.docId);
+
+    beforeEach(() => {
+        trainingRows = [{
+            domainId: 'system', docId: set, kind: 'problem_set',
+            dag: [{ _id: 1, requireNids: [] }, { _id: 2, requireNids: [1] }],
+        }];
+        contests = [{ domainId: 'system', docId: contest }];
+        course = makeCourse({ dag });
+        currentCourse = course;
+        editor = makeHandler('course_edit');
+        editor.tdoc = course;
+    });
+
+    it('reads each unique reference once in the course domain on save and copy', async () => {
+        const otherSet = new ObjectId();
+        const otherContest = new ObjectId();
+        trainingRows.push({ ...trainingRows[0], docId: otherSet, kind: 'training' });
+        contests.push({ domainId: 'system', docId: otherContest });
+        const chapters = [
+            ...dag,
+            { ...dag[0], _id: 3, title: '章 3', problemSetId: otherSet, tids: [otherContest, contest] },
+        ];
+        course.dag = chapters;
+        await save(chapters);
+        await copy();
+        const expected = [
+            { source: 'sets', domainId: 'system', ids: [String(set), String(otherSet)] },
+            { source: 'contests', domainId: 'system', ids: [String(contest), String(otherContest)] },
+        ];
+        expect(referenceReads).to.deep.equal([...expected, ...expected]);
+        for (const saved of [lastEdit().set.dag, savedAdds[0][4]]) {
+            expect(saved).to.have.length(chapters.length);
+            chapters.forEach((chapter, i) => expect((saved as ChapterFixture[])[i]).to.deep.include(chapter));
+        }
+    });
+
+    it('rejects malformed references before any query', async () => {
+        for (const invalid of [{ tids: ['bad'] }, { tids: 'bad' }, { problemSetId: 'bad' }, { stageIds: 'bad' }]) {
+            const bad = JSON.stringify([dag[0], { ...dag[1], ...invalid }]);
+            const error = await captureFailure(() => post(bad));
+            expect(error?.name).to.equal('ValidationError');
+        }
+        expect(referenceReads).to.deep.equal([]);
+        expect(savedEdits).to.deep.equal([]);
+    });
+
+    it('checks every chapter stage and its prerequisites even on a shared problem set', async () => {
+        const missing = await captureFailure(() => save([dag[0], { ...dag[1], stageIds: [42] }]));
+        expect(missing?.name).to.equal('ValidationError');
+        trainingRows[0].dag = [{ _id: 1, requireNids: [] }, { _id: 2, requireNids: [3] }];
+        expect((await captureFailure(copy))?.name).to.equal('ValidationError');
+        trainingRows[0].dag = [{ _id: 1, requireNids: [2] }, { _id: 2, requireNids: [1] }];
+        expect((await captureFailure(save))?.name).to.equal('ValidationError');
+        expect(savedEdits).to.deep.equal([]);
+        expect(savedAdds).to.deep.equal([]);
+    });
+
+    it('rejects missing or wrong-kind references and ignores matches in other domains', async () => {
+        contests[0].domainId = 'elsewhere';
+        const missingContest = await captureFailure(save);
+        expect(missingContest?.name).to.equal('ValidationError');
+        expect(errorText(missingContest!)).to.include('比赛不存在');
+        contests[0].domainId = 'system';
+        trainingRows[0].kind = 'course';
+        expect((await captureFailure(copy))?.name).to.equal('ValidationError');
+        trainingRows[0].domainId = 'elsewhere';
+        expect((await captureFailure(save))?.name).to.equal('TrainingNotFoundError');
+        expect(savedEdits).to.deep.equal([]);
+        expect(savedAdds).to.deep.equal([]);
+    });
+
+    it('propagates storage errors unchanged and does not persist a partial edit or copy', async () => {
+        for (const source of ['sets', 'contests']) {
+            readFailure = { source, error: new Error(`${source} unavailable`) };
+            expect(await captureFailure(save)).to.equal(readFailure.error);
+            expect(await captureFailure(copy)).to.equal(readFailure.error);
+        }
+        expect(savedEdits).to.deep.equal([]);
+        expect(savedAdds).to.deep.equal([]);
+    });
+});

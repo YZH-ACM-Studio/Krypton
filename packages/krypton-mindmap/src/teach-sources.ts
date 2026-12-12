@@ -6,6 +6,7 @@ export interface TeachKnowledgeSourceNode {
     id: string;
     parentId: string | null;
     title: string;
+    description?: string;
     order: number;
     pinnedDocIds: number[];
 }
@@ -20,6 +21,7 @@ export interface TeachKnowledgeSource {
     mapId: string;
     /** Course node id. Its direct children use `parentId: null`. Siblings are ordered by `order`, then id. */
     rootNodeId: string;
+    pinnedDocIds: number[];
     /** Course node omitted. */
     nodes: TeachKnowledgeSourceNode[];
 }
@@ -116,10 +118,12 @@ function teachNodes(mapId: string, rootId: string, documents: MindmapNode[]): Te
     for (const [id, node] of byId) {
         if (id === rootId) continue;
         const parentId = idHex(node.parentId, 'parent');
+        if (node.description != null && typeof node.description !== 'string') throw new TypeError(`mindmap node description must be a string node=${id}`);
         nodes.push({
             id,
             parentId: parentId === rootId ? null : parentId,
             title: nodeTitle(node, id),
+            ...(node.description != null ? { description: node.description } : {}),
             order: nodeOrder(node, id),
             pinnedDocIds: pinnedDocIds(node, id),
         });
@@ -213,6 +217,7 @@ export async function listTeachKnowledgeSources(): Promise<TeachKnowledgeSource[
             hidden: courseHidden(course, courseId),
             mapId,
             rootNodeId: courseId,
+            pinnedDocIds: pinnedDocIds(course, courseId),
             nodes: teachNodes(mapId, courseId, subtree),
         });
     }

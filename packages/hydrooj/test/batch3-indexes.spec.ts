@@ -167,6 +167,7 @@ describe('Batch 3 MongoDB indexes creation and query plans', () => {
             if (request === './domain-lifecycle-boundary' || request === '../model/domain-lifecycle-boundary') {
                 return { settleDomainCleanupOperations: async () => {}, withDomainLifecycleDeletion: async (_d: any, fn: any) => fn() };
             }
+            if (request === 'hydrooj' && parentFile.endsWith('/krypton-mindmap/src/error.ts')) return require('@hydrooj/framework');
             if (request === 'hydrooj') return { db: dbShim, ObjectId };
             if (parentFile.endsWith('/model/record.ts')) {
                 if (request === './practice-integrity') return { assertTrustedPracticeContextBinding() {} };

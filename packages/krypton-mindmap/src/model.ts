@@ -1,28 +1,13 @@
-import { createRequire } from 'node:module';
 import { Logger } from '@hydrooj/utils';
 import type { Filter } from 'mongodb';
 import { localizedErrorText, ObjectId, PRIV, PrivilegeError, db } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
-import type { MindmapActor } from './course-nodes';
+import { canEditCourseSubtree, courseNodeOf, type MindmapActor } from './course-nodes';
 import { getMergedMap, mapsColl, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
 import type { KnowledgeMapDoc, MindmapMaterializeOptions, MindmapMaterializeResult, MindmapNode, MindmapPathVersion } from './types';
 
 export type { MindmapActor };
-
-declare const __filename: string;
-
-const nodeRequire = createRequire(__filename);
-
-interface CourseNodeAccess {
-    courseNodeOf(nodeId: ObjectId | string): Promise<{ id: string; ownerUids: number[] } | null>;
-    canEditCourseSubtree(actor: MindmapActor, course: { id: string; ownerUids: number[] }): boolean;
-}
-
-/** Loaded on use so importing model.ts does not pull course-nodes' hydrooj import. */
-function courseNodeAccess(): CourseNodeAccess {
-    return nodeRequire('./course-nodes') as CourseNodeAccess;
-}
 
 const logger = new Logger('krypton-mindmap.model');
 const documentColl = db.collection<any>('document');
@@ -417,9 +402,8 @@ function isCourseNode(map: KnowledgeMapDoc, node: { parentId: ObjectId | null })
 }
 
 async function requireSubtreeEditor(actor: MindmapActor, nodeId: ObjectId): Promise<void> {
-    const access = courseNodeAccess();
-    const course = await access.courseNodeOf(nodeId);
-    if (!course || !access.canEditCourseSubtree(actor, course)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+    const course = await courseNodeOf(nodeId);
+    if (!course || !canEditCourseSubtree(actor, course)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
 }
 
 /** Resolve root branch sides without writing defaults into existing data. */
@@ -634,22 +618,6 @@ function buildMaterializePath(node: MindmapNode, byId: Map<string, MindmapNode>,
 }
 
 /**
- * Production db always exports getMergedMap, which fail-closes until the graph is merged.
- * The managed-problem authoring test stubs db.ts with only the collections, so that path
- * still resolves the requested map by id.
- */
-async function mapForMaterialize(mapId: ObjectId): Promise<KnowledgeMapDoc> {
-    if (typeof getMergedMap === 'function') {
-        const map = await getMergedMap();
-        if (!sameId(map._id, mapId)) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
-        return map;
-    }
-    const map = await mapsColl.findOne({ _id: mapId });
-    if (!map) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
-    return map;
-}
-
-/**
  * Problem-write materialization: required mapId, selected nodes must belong to that
  * map and carry their own tags, paths must terminate at the map root, and tags stay
  * in first-seen insertion order. Does not apply tagsForSelection's zh-CN sort or the
@@ -662,7 +630,8 @@ export async function materialize(
 ): Promise<MindmapMaterializeResult> {
     const field = options.field === 'mindmapNodeIds' ? 'mindmapNodeIds' : 'knowledgeNodeIds';
     const mapId = normalizeMaterializeMapId(mapIdInput);
-    const map = await mapForMaterialize(mapId);
+    const map = await getMergedMap();
+    if (!sameId(map._id, mapId)) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
     const nodeIds = normalizeMaterializeNodeIds(nodeIdsInput, options.required === true, field);
     const nodes = await nodesColl.find({ mapId: map._id }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
     const byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
@@ -987,12 +956,11 @@ export async function moveNode(
         const intoCourseSlot = isMergedRoot(map, parent);
         if (movingCourseNode || intoCourseSlot) requireAdmin(input.actor);
         else {
-            const access = courseNodeAccess();
-            const source = await access.courseNodeOf(node._id);
-            const destination = await access.courseNodeOf(newParentId);
+            const source = await courseNodeOf(node._id);
+            const destination = await courseNodeOf(newParentId);
             if (!source || !destination) throw new MindmapRequestError(localizedErrorText`知识图谱节点不在总根下面`);
             if (source.id !== destination.id) requireAdmin(input.actor);
-            else if (!access.canEditCourseSubtree(input.actor, source)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+            else if (!canEditCourseSubtree(input.actor, source)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
         }
         const subtree = descendantsOf(id.toHexString(), allNodes);
         if (subtree.has(newParentId.toHexString())) conflict(localizedErrorText`节点不能移动到自己的后代中`, 'descendant-parent');

@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { InvalidOperationError, localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
+import { HydroError, InvalidOperationError, LocalizedErrorText, localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
@@ -120,7 +120,7 @@ registerStudentDirectory(new CourseGroupDirectory());
             }))
             .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id));
     },
-    async courseNodeOf(_domainId: string, nodeId: unknown) {
+    async courseNodeOf(nodeId: unknown) {
         const id = String(nodeId || '');
         const course = courseNodeRows.find((row) => row.id === id);
         if (course) return { id: course.id, title: course.title, ownerUids: course.ownerUids };
@@ -128,10 +128,8 @@ registerStudentDirectory(new CourseGroupDirectory());
         const owner = child && courseNodeRows.find((row) => row.id === child.courseId);
         return owner ? { id: owner.id, title: owner.title, ownerUids: owner.ownerUids } : null;
     },
-    async canEditCourseSubtree(_domainId: string, courseNodeId: unknown, actor: { _id?: number; hasPriv?: (priv: number) => boolean }) {
-        if (actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM)) return true;
-        const course = courseNodeRows.find((row) => row.id === String(courseNodeId || ''));
-        return Boolean(course && actor?._id != null && course.ownerUids.includes(actor._id));
+    canEditCourseSubtree(actor: { _id: number; hasPriv: (priv: number) => boolean }, course: CourseNodeFixture) {
+        return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || course.ownerUids.includes(actor._id);
     },
     async getMergedMap() {
         return {
@@ -148,15 +146,16 @@ registerStudentDirectory(new CourseGroupDirectory());
             hidden: course.visibility === 'hidden',
             mapId: '64b0000000000000000000aa',
             rootNodeId: course.id,
+            pinnedDocIds: [],
             nodes: subtreeRows
                 .filter((row) => row.courseId === course.id)
                 .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id))
                 .map((row) => ({
-                    _id: row.id,
+                    id: row.id,
                     parentId: row.parentId === course.id ? null : row.parentId,
                     title: row.title,
                     order: row.order,
-                    pinnedDocIds: row.problemIds,
+                    pinnedDocIds: row.problemIds.map(Number),
                 })),
         }));
     },
@@ -185,12 +184,12 @@ class TestPermissionError extends Error {
     status = 403;
 }
 
-class TestValidationError extends Error {
+class TestValidationError extends HydroError {
     name = 'ValidationError';
     status = 400;
 
-    constructor(...args: any[]) {
-        super(args.at(-1) instanceof Error ? args.at(-1).message : String(args.at(-1) || 'validation failed'));
+    msg() {
+        return String(this.params.at(-1) ?? 'validation failed');
     }
 }
 
@@ -448,7 +447,7 @@ const trainingStub = {
         const rows = Array.isArray(kindUnion)
             ? trainingRows.filter((row) => row.kind === undefined || row.kind === null || kindUnion.includes(row.kind))
             : trainingRows;
-        return cursor(rows);
+        return cursor(query?.title?.$regex ? rows.filter((row) => query.title.$regex.test(row.title)) : rows);
     },
     getMultiStatus() {
         return cursor(trainingStatusRows);
@@ -566,6 +565,8 @@ const serverStub = {
 };
 
 const errors = {
+    HydroError,
+    LocalizedErrorText,
     FileLimitExceededError: class extends Error {},
     FileUploadError: class extends Error {},
     localizeErrorParameter,
@@ -589,6 +590,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromSrc && request === '../model/builtin') return { PERM, PRIV, STATUS };
     if (fromSrc && request === '../model/contest') return contestStub;
     if (fromSrc && request === '../model/contextual-completion') return contextualCompletionStub;
+    if (fromSrc && request === '../model/course-portrait') {
+        return { isCoursePortraitPublished: async () => false, deleteCoursePortrait: async () => undefined };
+    }
     if (fromSrc && request === '../model/course-video-progress') {
         return {
             async deleteCourseVideoProgress() {
@@ -599,7 +603,16 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             },
         };
     }
-    if (fromSrc && request === '../model/document') return { getMultiStatus: () => cursor(), TYPE_PROBLEM: 10 };
+    if (fromSrc && request === '../model/document') {
+        return {
+            TYPE_PROBLEM: 10,
+            getMultiStatus: () => cursor(),
+            getMulti(domain: string, docType: number, query: { docId: { $in: number[] } }) {
+                expect(docType).to.equal(10);
+                return cursor(query.docId.$in.map((id) => problemDocs.get(id)).filter((doc) => doc?.domainId === domain));
+            },
+        };
+    }
     if (fromSrc && request === '../model/oplog') {
         return {
             async log() {
@@ -669,6 +682,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     return originalLoad.call(this, request, parent, isMain);
 };
 
+let loadPracticeList: typeof import('../src/lib/practice-list').loadPracticeList;
 let trainingModule: typeof import('../src/handler/training');
 let courseModule: typeof import('../src/handler/course');
 try {
@@ -677,6 +691,7 @@ try {
     delete require.cache[trainingPath];
     delete require.cache[coursePath];
     delete require.cache[require.resolve('../src/lib/course-live-ref.ts')];
+    loadPracticeList = require('../src/lib/practice-list').loadPracticeList;
     trainingModule = require(trainingPath);
     courseModule = require(coursePath);
 } finally {
@@ -1311,22 +1326,20 @@ describe('P3.8 course workspace capabilities', () => {
         expect(calls.assign).to.deep.equal([]);
     });
 
-    it('still requires title, content, and chapters for ordinary course saves', async () => {
+    it('requires title and chapters and allows omitting the course overview', async () => {
         const handler = makeHandler(courseRoutes.course_create);
         const missingTitle = await captureFailure(() => handler.post('forged-domain', null));
         expect(missingTitle?.name).to.equal('ValidationError');
         expect(missingTitle?.message).to.equal('title');
         expect(calls.add).to.have.length(0);
 
-        const missingContent = await captureFailure(() => handler.post('forged-domain', null, 'Course'));
-        expect(missingContent?.name).to.equal('ValidationError');
-        expect(missingContent?.message).to.equal('content');
-        expect(calls.add).to.have.length(0);
-
         const missingChapters = await captureFailure(() => handler.post('forged-domain', null, 'Course', 'Overview'));
         expect(missingChapters?.name).to.equal('ValidationError');
         expect(missingChapters?.message).to.equal('chapters');
         expect(calls.add).to.have.length(0);
+
+        await handler.post('forged-domain', null, 'Course', undefined, JSON.stringify([{ _id: 1, title: 'Chapter' }]));
+        expect(calls.add[0][2]).to.equal('');
     });
 
     it('publishes assign users on the course list only for edit-all actors', async () => {
@@ -1526,41 +1539,25 @@ describe('P1.4 contextual practice progress', () => {
         trainingStatusRows = [legacyStatus];
         contextualDoneByScope = new Map();
 
-        const empty = makeHandler(trainingRoutes.training_main);
-        await empty.get('forged-domain', 1, '');
-        expect(empty.response.body.tsdict[String(tid)]).to.include(legacyStatus);
-        expect(empty.response.body.tsdict[String(tid)].contextualProgress).to.deep.equal({
-            completedProblemCount: 0,
-            totalProblemCount: 2,
-            doneNids: [],
-            done: false,
-            nsdict: {
-                1: { donePids: [], isDone: false, isProgress: false, isOpen: true, isInvalid: false },
-                2: { donePids: [], isDone: false, isProgress: false, isOpen: false, isInvalid: true },
-            },
-        });
+        const read = async () => (await loadPracticeList('system', makeUser())).rows[0];
+        const empty = await read();
+        expect(empty).to.include({ id: String(tid), enrolled: true, doneCount: 0, problemCount: 2 });
+        expect(empty.stages.map((stage) => stage.status)).to.deep.equal(['open', 'locked']);
 
         contextualDoneByScope = new Map([[1, new Set([11])]]);
-        const partial = makeHandler(trainingRoutes.training_main);
-        await partial.get('forged-domain', 1, '');
-        expect(partial.response.body.tsdict[String(tid)].contextualProgress).to.deep.include({
-            completedProblemCount: 1,
-            doneNids: [1],
-        });
-        expect(partial.response.body.tsdict[String(tid)].contextualProgress.nsdict[2].donePids).to.deep.equal([]);
+        const partial = await read();
+        expect(partial.doneCount).to.equal(1);
+        expect(partial.stages.map((stage) => stage.status)).to.deep.equal(['done', 'open']);
 
         contextualDoneByScope = new Map([
             [1, new Set([11])],
             [2, new Set([11])],
         ]);
-        const complete = makeHandler(trainingRoutes.training_main);
-        await complete.get('forged-domain', 1, '');
-        expect(complete.response.body.tsdict[String(tid)].contextualProgress).to.deep.include({
-            completedProblemCount: 2,
-            totalProblemCount: 2,
-            doneNids: [1, 2],
-            done: true,
-        });
+        const complete = await read();
+        expect(complete.doneCount).to.equal(2);
+        expect(complete.stages.map((stage) => stage.status)).to.deep.equal(['done', 'done']);
+        expect(legacyStatus).to.deep.equal({ docId: tid, uid: 42, enroll: 1, donePids: [11], doneNids: [1, 2], done: true });
+        expect(calls.trainingStatusWrites).to.deep.equal([]);
     });
 
     it('derives controlled progress for enrolled problem sets outside the current page', async () => {
@@ -1593,24 +1590,17 @@ describe('P1.4 contextual practice progress', () => {
             { docId: enrolledTid, uid: 42, enroll: 1, donePids: [11], doneNids: [1], done: true },
         ];
         contextualDoneByScope = new Map();
-        const handler = makeHandler(trainingRoutes.training_main);
-        handler.paginate = async (value: any) => {
-            const docs = await value.toArray();
-            return [[docs[0]], 1, 1];
-        };
-
-        await handler.get('forged-domain', 1, '');
-
-        expect(handler.response.body.tdict[String(enrolledTid)].title).to.equal('Enrolled outside page');
-        expect(handler.response.body.tsdict[String(enrolledTid)].contextualProgress).to.deep.include({
-            completedProblemCount: 0,
-            totalProblemCount: 1,
-            doneNids: [],
-            done: false,
-        });
+        const page = await loadPracticeList('system', makeUser(), { pageSize: 1, q: 'Current page' });
+        expect(page.total).to.equal(1);
+        expect(page.rows.map((row) => row.id)).to.deep.equal([String(currentTid), String(enrolledTid)]);
+        expect(page.rows[1]).to.include({ title: 'Enrolled outside page', doneCount: 0, problemCount: 1, enrolled: true });
+        expect(page.rows[1].stages[0].status).to.equal('open');
+        const secondPage = await loadPracticeList('system', makeUser(), { pageSize: 1, page: 2 });
+        expect(secondPage.rows.map((row) => row.id)).to.deep.equal([String(enrolledTid)]);
+        expect(secondPage.rows[0].doneCount).to.equal(0);
     });
 
-    it('keeps uncontrolled list progress on the existing global training status', async () => {
+    it('uses global problem status for uncontrolled cards and keeps enrollment unchanged', async () => {
         const tid = new ObjectId();
         trainingRows = [
             {
@@ -1625,10 +1615,13 @@ describe('P1.4 contextual practice progress', () => {
         trainingStatusRows = [{ docId: tid, uid: 42, enroll: 1, donePids: [11], doneNids: [1], done: true }];
         publishedIntegrity = null;
 
-        const handler = makeHandler(trainingRoutes.training_main);
-        await handler.get('forged-domain', 1, '');
-        expect(handler.response.body.tsdict[String(tid)]).to.deep.equal(trainingStatusRows[0]);
-        expect(handler.response.body.tsdict[String(tid)].contextualProgress).to.equal(undefined);
+        const { rows } = await loadPracticeList('system', makeUser());
+        expect(rows[0]).to.include({ id: String(tid), enrolled: true, doneCount: 1 });
+        problemStatuses = {};
+        const changed = await loadPracticeList('system', makeUser());
+        expect(changed.rows[0]).to.include({ enrolled: true, doneCount: 0 });
+        expect(trainingStatusRows[0]).to.deep.equal({ docId: tid, uid: 42, enroll: 1, donePids: [11], doneNids: [1], done: true });
+        expect(calls.trainingStatusWrites).to.deep.equal([]);
     });
 });
 
@@ -1854,9 +1847,20 @@ describe('training/course problem selection', () => {
         expect(calls.edit).to.deep.equal([]);
     });
 
+    it('rejects practice creation by a non-admin with training creation permission', async () => {
+        problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, hidden: true });
+        const handler = makeHandler(trainingRoutes.training_create);
+        const dag = [{ _id: 1, title: 'N', requireNids: [], pids: [11] }];
+        const error = await captureFailure(() => handler.post('system', null, 'Training', 'Body', JSON.stringify(dag), 0, ''));
+        expect(error?.name).to.equal('ValidationError');
+        expect(calls.add).to.deep.equal([]);
+    });
+
     it('normalizes valid training/course problem ids to deduplicated numeric docIds', async () => {
         problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, hidden: true });
-        const trainingHandler = makeHandler(trainingRoutes.training_create);
+        const trainingHandler = makeHandler(trainingRoutes.training_create, makeUser({
+            hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM || priv === PRIV.PRIV_USER_PROFILE,
+        }));
         await trainingHandler.post(
             'forged',
             null,
@@ -1986,11 +1990,10 @@ describe('P3.1 training kind canonical handlers', () => {
             { docId: setId, uid: 42, enroll: 1 },
             { docId: courseId, uid: 42, enroll: 1 },
         ];
-        const handler = makeHandler(trainingRoutes.training_main);
-        await handler.get('forged-domain', 1, '');
+        const { rows } = await loadPracticeList('system', makeUser());
         expect(calls.trainingQueries[0].query.$or).to.deep.include({ kind: { $in: ['training', 'problem_set'] } });
-        expect(handler.response.body.tdict[String(courseId)]).to.equal(undefined);
-        expect(handler.response.body.tdict[String(setId)]).to.include({ kind: 'problem_set' });
+        expect(rows.map((row) => row.id)).to.deep.equal([String(setId)]);
+        expect(rows[0]).to.include({ kind: 'practice', title: 'Set', enrolled: true });
     });
 
     it('rejects course and unknown kinds on training list/detail/edit/file routes', async () => {

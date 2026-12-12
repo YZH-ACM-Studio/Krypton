@@ -46,8 +46,8 @@ describe('course hide and delete gates', () => {
         expect(visibility).to.include('export function courseAssignsUserGroups');
         expect(handler).to.include('canEnroll: canDownloadFiles && !courseAssignsUserGroups(tdoc) && !tsdoc?.enroll');
         const editor = handler.slice(handler.indexOf('class CourseEditHandler'), handler.indexOf('class CourseFilesHandler'));
-        const editorGet = editor.slice(editor.indexOf('async get('), editor.indexOf('async postUpdate('));
-        expect(editorGet).to.include('listCourseMindmapOptions()');
+        const editorGet = editor.slice(editor.indexOf('async get('), editor.indexOf('async post('));
+        expect(editorGet).to.include('editorCourseNodes(this.user)');
         const integrity = readSrc('src/model/practice-integrity-access.ts');
         expect(integrity).to.include('isCourseHidden(tdoc)');
     });

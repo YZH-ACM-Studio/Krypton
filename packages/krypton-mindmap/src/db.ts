@@ -1,9 +1,7 @@
-import Module, { createRequire } from 'node:module';
 import { Logger } from '@hydrooj/utils';
 import { db, ObjectId } from 'hydrooj';
+import { MindmapNotMergedError } from './error';
 import type { KnowledgeMapDoc, MindmapNode } from './types';
-
-declare const __filename: string;
 
 const logger = new Logger('mindmap.seed');
 
@@ -116,23 +114,14 @@ export async function seedDefaultMapIfEmpty(): Promise<void> {
     await seedMergedMap();
 }
 
-const nodeRequire = createRequire(__filename);
-
-function throwNotMerged(): never {
-    const { MindmapNotMergedError } = nodeRequire('./course-nodes') as { MindmapNotMergedError: new () => Error };
-    throw new MindmapNotMergedError();
-}
-
-/** Re-check the merged-map preconditions on every call. The success path does not load course-nodes. */
 export async function getMergedMap(): Promise<KnowledgeMapDoc> {
-    const maps = mapsColl as typeof mapsColl & { countDocuments?: (filter?: Record<string, unknown>) => Promise<number> };
-    const nodes = nodesColl as typeof nodesColl & { countDocuments: (filter: Record<string, unknown>) => Promise<number> };
-    const mapCount = typeof maps.countDocuments === 'function' ? await maps.countDocuments({}) : await mapsColl.estimatedDocumentCount();
-    const pinned = await nodes.countDocuments({ coursePins: { $exists: true } });
-    if (mapCount !== 1 || pinned !== 0) throwNotMerged();
-    const map = await mapsColl.findOne({});
+    const [maps, pinned] = await Promise.all([
+        mapsColl.find({}).limit(2).toArray(),
+        nodesColl.countDocuments({ coursePins: { $exists: true } }, { limit: 1 }),
+    ]);
+    if (maps.length !== 1 || pinned !== 0) throw new MindmapNotMergedError();
+    const [map] = maps;
     if (
-        !map ||
         Object.hasOwn(map, 'isDefault') ||
         Object.hasOwn(map, 'ownerDomainId') ||
         Object.hasOwn(map, 'ownerCourseId') ||
@@ -143,45 +132,7 @@ export async function getMergedMap(): Promise<KnowledgeMapDoc> {
         !(map.createdAt instanceof Date) ||
         !(map.updatedAt instanceof Date)
     ) {
-        throwNotMerged();
+        throw new MindmapNotMergedError();
     }
     return map;
 }
-
-interface CourseNodeApi {
-    getMergedMap: unknown;
-    setCourseNodeSettings: unknown;
-    listCourseNodes: unknown;
-    courseNodeOf: unknown;
-    canSeeCourseNode: unknown;
-    canEditCourseSubtree: unknown;
-}
-
-function isMindmapModelRequest(request: string, parent: NodeModule | null | undefined): boolean {
-    const normalized = request.replaceAll('\\', '/');
-    if (normalized.endsWith('/krypton-mindmap/src/model.ts') || normalized.endsWith('/krypton-mindmap/src/model')) return true;
-    const parentFile = parent?.filename?.replaceAll('\\', '/') ?? '';
-    if (!parentFile.includes('/krypton-mindmap/')) return false;
-    return normalized === './model' || normalized === './model.ts' || normalized === './src/model' || normalized === './src/model.ts';
-}
-
-// course-nodes.ts is the implementation, but a static import from this file makes db-seed load
-// real hydrooj before Hydro exists, and a static import from model.ts does the same to model-access.
-// Attach the exports when the mindmap model module is loaded instead.
-type NodeModuleLoad = (this: unknown, request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
-const moduleLoader = Module as typeof Module & { _load: NodeModuleLoad };
-const previousLoad = moduleLoader._load;
-moduleLoader._load = function load(this: unknown, request: string, parent: NodeModule | null | undefined, isMain: boolean) {
-    const loaded = previousLoad.call(this, request, parent, isMain) as Record<string, unknown>;
-    if (loaded && isMindmapModelRequest(request, parent)) {
-        const api = nodeRequire('./course-nodes') as CourseNodeApi;
-        loaded.listCourseNodes = api.listCourseNodes;
-        loaded.courseNodeOf = api.courseNodeOf;
-        loaded.canSeeCourseNode = api.canSeeCourseNode;
-        loaded.canEditCourseSubtree = api.canEditCourseSubtree;
-        const dbExports = nodeRequire('./db') as Record<string, unknown>;
-        dbExports.getMergedMap = api.getMergedMap;
-        dbExports.setCourseNodeSettings = api.setCourseNodeSettings;
-    }
-    return loaded;
-};

@@ -1,6 +1,6 @@
 import { installSourceTemplateFixture } from './helpers/source-template-fixture';
 import { expect } from 'chai';
-import { localizeError, localizedErrorText } from '@hydrooj/framework';
+import { CreateError, localizeError, localizedErrorText, UserFacingError } from '@hydrooj/framework';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
@@ -37,6 +37,9 @@ function matchesObjectId(value: unknown, expected: unknown): boolean {
 const collectionStub = (name: string) => {
     if (name === 'mindmap.nodes') {
         return {
+            async countDocuments(filter: { coursePins: { $exists: boolean } }) {
+                return mindmapDocs.filter((doc) => Object.hasOwn(doc, 'coursePins') === filter.coursePins.$exists).length;
+            },
             find(filter: any = {}) {
                 const cursor = {
                     sort() {
@@ -202,59 +205,17 @@ const authoring = require(modulePath) as typeof import('../src/model/managed-pro
 const sourceTemplates = require('../src/model/managed-problem-source').MANAGED_SOURCE_TEMPLATES;
 
 const mindmapModelPath = require.resolve('../../krypton-mindmap/src/model.ts');
-const mindmapErrorPath = require.resolve('../../krypton-mindmap/src/error.ts');
-const mindmapDbPath = require.resolve('../../krypton-mindmap/src/db.ts');
 const originalLoad = Module._load;
-
-class MindmapRequestError extends Error {
-    name = 'MindmapRequestError';
-    params: unknown[];
-    constructor(message: unknown, details?: unknown) {
-        super(String(message));
-        this.params = [message, details];
-    }
-}
-
-class MindmapConflictError extends Error {
-    name = 'MindmapConflictError';
-    params: unknown[];
-    constructor(message: unknown, details?: unknown) {
-        super(String(message));
-        this.params = [message, details];
-    }
-}
-
-require.cache[mindmapErrorPath] = {
-    id: mindmapErrorPath,
-    filename: mindmapErrorPath,
-    loaded: true,
-    exports: { MindmapRequestError, MindmapConflictError },
-} as NodeModule;
-require.cache[mindmapDbPath] = {
-    id: mindmapDbPath,
-    filename: mindmapDbPath,
-    loaded: true,
-    exports: {
-        get nodesColl() {
-            return collectionStub('mindmap.nodes');
-        },
-        get mapsColl() {
-            return collectionStub('mindmap.maps');
-        },
-    },
-} as NodeModule;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-    if (parent?.filename === mindmapModelPath && request === 'hydrooj') {
-        return { localizeError, localizedErrorText, ObjectId, db: { collection: collectionStub } };
+    if (parent?.filename.includes('/krypton-mindmap/src/') && request === 'hydrooj') {
+        return { CreateError, UserFacingError, localizeError, localizedErrorText, ObjectId, db: { collection: collectionStub } };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
+let MindmapNotMergedError: new () => Error;
 try {
-    delete require.cache[mindmapModelPath];
-    const mindmapModel = require(mindmapModelPath) as { materialize: (...args: unknown[]) => Promise<unknown> };
-    (global as any).Hydro.model.mindmap = {
-        materialize: (...args: unknown[]) => mindmapModel.materialize(...args),
-    };
+    MindmapNotMergedError = require('../../krypton-mindmap/src/error.ts').MindmapNotMergedError;
+    (global as any).Hydro.model.mindmap = { materialize: require(mindmapModelPath).materialize };
 } finally {
     Module._load = originalLoad;
 }
@@ -593,6 +554,8 @@ describe('P2.14 managed problem mindmap tags', () => {
                 title: '算法知识图谱',
                 rootNodeId: root,
                 visibility: 'public',
+                layoutDirection: 'RIGHT',
+                createdAt: new Date('2026-07-20T00:00:00.000Z'),
                 updatedAt: new Date('2026-07-20T00:00:00.000Z'),
             },
         ];
@@ -698,6 +661,8 @@ describe('P2.17 legacy programming tag normalization', () => {
                 title: '算法知识图谱',
                 rootNodeId: root,
                 visibility: 'public',
+                layoutDirection: 'RIGHT',
+                createdAt: new Date(mindmapVersion.getTime()),
                 updatedAt: new Date(mindmapVersion.getTime()),
             },
         ];
@@ -867,8 +832,8 @@ describe('P2.29 single-map problem knowledge ownership', () => {
 
     beforeEach(() => {
         mindmapMaps = [
-            { _id: mapA, title: '算法图', rootNodeId: rootA, visibility: 'public', updatedAt: version },
-            { _id: mapB, title: '面向对象图', rootNodeId: rootB, visibility: 'public', updatedAt: version },
+            { _id: mapA, title: '算法图', rootNodeId: rootA, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: mapB, title: '面向对象图', rootNodeId: rootB, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
         ];
         mindmapDocs = [
             { _id: rootA, mapId: mapA, parentId: null, topic: '算法', tags: ['基础'], updatedAt: version },
@@ -878,8 +843,10 @@ describe('P2.29 single-map problem knowledge ownership', () => {
         ];
     });
 
-    it('requires an explicit map when more than one public map exists and never derives ownership from selected nodes', async () => {
+    it('rejects unmerged maps even with an explicit map id and resumes after the merge', async () => {
         await expectReject(authoring.materializeManagedMindmapTags([leafA]), TestValidationError);
+        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapA }), MindmapNotMergedError);
+        mindmapMaps = [mindmapMaps[0]];
         const materialized = await authoring.materializeKnowledgeMindmapTags([leafA], {
             knowledgeMapId: mapA,
             required: true,
@@ -896,14 +863,17 @@ describe('P2.29 single-map problem knowledge ownership', () => {
         expect(optionsB.map((option) => option.mapId)).to.deep.equal([mapB.toHexString(), mapB.toHexString()]);
         expect(optionsA.find((option) => option.id === leafA.toHexString())?.label).to.equal('算法 / 模拟');
         expect(optionsB.find((option) => option.id === leafB.toHexString())?.label).to.equal('面向对象 / 类');
+        mindmapMaps = [mindmapMaps[0]];
         await expectReject(authoring.materializeKnowledgeMindmapTags([leafB], { knowledgeMapId: mapA, required: true }), TestMetadataConflictError);
+        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapB, required: true }), TestMetadataConflictError);
         await expectReject(
             authoring.materializeKnowledgeMindmapTags([leafA, 123] as any, { knowledgeMapId: mapA, required: true }),
             TestValidationError,
         );
     });
 
-    it('previews an explicit cross-map replacement with both map identities in its CAS fingerprint', async () => {
+    it('includes both map identities in the CAS fingerprint when replacing a legacy map reference', async () => {
+        mindmapMaps = [mindmapMaps[1]];
         const preview = await authoring.previewProgrammingTagNormalization({
             domainId: 'system',
             docId: 29,
@@ -949,14 +919,15 @@ describe('P2.29 single-map problem knowledge ownership', () => {
     });
 
     it('fails closed when a node path does not terminate at the map root', async () => {
+        mindmapMaps = [mindmapMaps[0]];
         mindmapMaps[0].rootNodeId = new ObjectId('64b000000000000000000099');
         await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapA, required: true }), TestMetadataConflictError);
     });
 
     it('rejects a hidden map at every new problem selection and switch boundary', async () => {
-        mindmapMaps[1].visibility = 'hidden';
+        mindmapMaps = [{ ...mindmapMaps[1], visibility: 'hidden' }];
         await expectReject(authoring.listKnowledgeMindmapOptions(mapB), TestMetadataConflictError);
-        await expectReject(authoring.materializeManagedMindmapTags([leafB], mapB), TestMetadataConflictError);
+        await expectReject(authoring.materializeManagedMindmapTags([leafB], mapB), MindmapNotMergedError);
         await expectReject(
             authoring.previewProgrammingTagNormalization({
                 domainId: 'system',
@@ -969,7 +940,7 @@ describe('P2.29 single-map problem knowledge ownership', () => {
                 targetKnowledgeMapId: mapB,
                 selectedNodeIds: [leafB],
             }),
-            TestMetadataConflictError,
+            MindmapNotMergedError,
         );
     });
 });
@@ -985,6 +956,8 @@ describe('P2.14 managed problem training placement', () => {
                 title: '算法知识图谱',
                 rootNodeId: defaultRootId,
                 visibility: 'public',
+                layoutDirection: 'RIGHT',
+                createdAt: new Date('2026-07-20T00:00:00.000Z'),
                 updatedAt: new Date('2026-07-20T00:00:00.000Z'),
             },
         ];

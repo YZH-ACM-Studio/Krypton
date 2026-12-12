@@ -89,7 +89,7 @@ import {
     removedChapterFilePaths,
 } from '../lib/course-chapter-file';
 import { registerCourseChapterFileRoutes, sendInlineFile } from './course-chapter-file';
-import { computePrerequisiteClosure } from '../lib/problem-set-stage';
+import { computePrerequisiteClosure, ProblemSetStageGraphError } from '../lib/problem-set-stage';
 import { canManageProblemSet, problemSetAccessService } from '../model/problem-set-access';
 import { getVisibleReferencedProblems, normalizeProblemDocIds } from './problem-reference';
 import { loadCompletedPidsByUid } from '../lib/practice-roster-load';
@@ -399,7 +399,6 @@ interface CourseSubtreeNode {
     title: string;
     order: number;
     pinnedDocIds: number[];
-    /** Present only when a fixture carries it. Production teach sources omit this; the node document is authoritative. */
     description?: string;
 }
 
@@ -408,6 +407,7 @@ interface CourseSubtree {
     title: string;
     hidden: boolean;
     rootNodeId: string;
+    pinnedDocIds: number[];
     nodes: CourseSubtreeNode[];
 }
 
@@ -418,7 +418,7 @@ interface CourseKnowledgeActor {
 
 interface CourseKnowledgeService {
     listCourseNodes(): Promise<unknown>;
-    canEditCourseSubtree(...args: unknown[]): unknown;
+    canEditCourseSubtree(actor: CourseKnowledgeActor, course: CourseNodeView): boolean;
     listTeachKnowledgeSources(): Promise<unknown>;
 }
 
@@ -475,17 +475,7 @@ function readCourseNodeView(value: unknown, index: number): CourseNodeView {
     };
 }
 
-/** Pre-merge fixtures only install the public-map methods and have no course nodes. */
-function publicMapFixtureWithoutCourseNodes(): boolean {
-    const service = (global as any).Hydro?.model?.mindmap as Record<string, unknown> | undefined;
-    if (!service || typeof service.listCourseNodes === 'function') return false;
-    return typeof service.listPublicMaps === 'function'
-        && typeof service.getPublicMap === 'function'
-        && typeof service.getPublicSnapshot === 'function';
-}
-
 async function loadCourseNodes(): Promise<CourseNodeView[]> {
-    if (publicMapFixtureWithoutCourseNodes()) return [];
     const listed = await courseKnowledgeService().listCourseNodes();
     if (!Array.isArray(listed)) throw new TypeError('course node list must be an array');
     const nodes = listed.map((node, index) => readCourseNodeView(node, index));
@@ -493,26 +483,14 @@ async function loadCourseNodes(): Promise<CourseNodeView[]> {
     return nodes;
 }
 
-async function courseNodeEditable(actor: CourseKnowledgeActor, course: CourseNodeView): Promise<boolean> {
-    const fn = courseKnowledgeService().canEditCourseSubtree;
-    // Contract is (actor, course). One fixture still passes (domainId, nodeId, actor).
-    const allowed = fn.length >= 3 ? await fn('', course.id, actor) : await fn(actor, course);
-    if (typeof allowed !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${course.id}`);
-    return allowed;
-}
-
 async function editorCourseNodes(actor: CourseKnowledgeActor): Promise<EditorCourseNode[]> {
     const nodes = await loadCourseNodes();
-    const rows: EditorCourseNode[] = [];
-    for (const node of nodes) {
-        rows.push({
-            id: node.id,
-            title: node.title,
-            visibility: node.visibility,
-            canEdit: await courseNodeEditable(actor, node),
-        });
-    }
-    return rows;
+    const service = courseKnowledgeService();
+    return nodes.map((node) => {
+        const canEdit = service.canEditCourseSubtree(actor, node);
+        if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${node.id}`);
+        return { id: node.id, title: node.title, visibility: node.visibility, canEdit };
+    });
 }
 
 function storedCourseNodeId(value: unknown): string | null {
@@ -538,32 +516,23 @@ async function resolveKnowledgeCourseNodeId(domainId: string, tid: ObjectId | nu
     return new ObjectId(canonical);
 }
 
-function readPinnedDocId(value: unknown, field: string): number {
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return value;
-    if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
-        const parsed = Number(value);
-        if (Number.isSafeInteger(parsed) && String(parsed) === value) return parsed;
-    }
-    throw new TypeError(`${field} is invalid`);
-}
-
-function readTeachNodeId(record: Record<string, unknown>, field: string): string {
-    const primary = record.id;
-    const legacy = record._id;
-    if (typeof primary === 'string' && typeof legacy === 'string' && primary !== legacy) throw new TypeError(`${field} id mismatch`);
-    return canonicalNodeId(typeof primary === 'string' ? primary : legacy, field);
+function readPinnedDocIds(value: unknown, field: string): number[] {
+    if (!Array.isArray(value)) throw new TypeError(`${field} must be an array`);
+    return value.map((id, index) => {
+        if (!Number.isSafeInteger(id) || id < 1) throw new TypeError(`${field}[${index}] is invalid`);
+        return id;
+    });
 }
 
 function readSubtreeNode(value: unknown, index: number): CourseSubtreeNode {
     if (!value || typeof value !== 'object') throw new TypeError(`teachNodes[${index}] must be an object`);
     const record = value as Record<string, unknown>;
-    const id = readTeachNodeId(record, `teachNodes[${index}]`);
+    const id = canonicalNodeId(record.id, `teachNodes[${index}].id`);
     let parentId: string | null;
     if (record.parentId === null || record.parentId === undefined) parentId = null;
     else parentId = canonicalNodeId(record.parentId, `teachNodes[${index}].parentId`);
     if (typeof record.title !== 'string') throw new TypeError(`teachNodes[${index}].title must be a string`);
     if (typeof record.order !== 'number' || !Number.isFinite(record.order)) throw new TypeError(`teachNodes[${index}].order is invalid`);
-    if (!Array.isArray(record.pinnedDocIds)) throw new TypeError(`teachNodes[${index}].pinnedDocIds must be an array`);
     let description: string | undefined;
     if (record.description !== undefined && record.description !== null) {
         if (typeof record.description !== 'string') throw new TypeError(`teachNodes[${index}].description must be a string`);
@@ -574,7 +543,7 @@ function readSubtreeNode(value: unknown, index: number): CourseSubtreeNode {
         parentId,
         title: record.title,
         order: record.order,
-        pinnedDocIds: record.pinnedDocIds.map((docId, pinIndex) => readPinnedDocId(docId, `teachNodes[${index}].pinnedDocIds[${pinIndex}]`)),
+        pinnedDocIds: readPinnedDocIds(record.pinnedDocIds, `teachNodes[${index}].pinnedDocIds`),
         ...(description !== undefined ? { description } : {}),
     };
 }
@@ -591,7 +560,8 @@ function readCourseSubtree(value: unknown, index: number): CourseSubtree {
     const nodes = record.nodes.map((node, nodeIndex) => readSubtreeNode(node, nodeIndex));
     if (new Set(nodes.map((node) => node.id)).size !== nodes.length) throw new TypeError(`teachSources[${index}] contains a duplicate node`);
     if (nodes.some((node) => node.id === courseId)) throw new TypeError(`teachSources[${index}] includes the course node`);
-    return { courseId, title: record.title, hidden: record.hidden, rootNodeId, nodes };
+    const pinnedDocIds = readPinnedDocIds(record.pinnedDocIds, `teachSources[${index}].pinnedDocIds`);
+    return { courseId, title: record.title, hidden: record.hidden, rootNodeId, pinnedDocIds, nodes };
 }
 
 async function loadCourseSubtrees(): Promise<CourseSubtree[]> {
@@ -606,80 +576,6 @@ async function loadBoundSubtree(nodeId: string): Promise<CourseSubtree> {
     const source = (await loadCourseSubtrees()).find((item) => item.courseId === nodeId);
     if (!source) throw new TypeError(`course knowledge source missing node=${nodeId}`);
     return source;
-}
-
-interface MindmapNodeFacts {
-    description?: string;
-    problemIds: number[];
-}
-
-interface MindmapNodesCollection {
-    find: (
-        filter: { _id: { $in: ObjectId[] } },
-        options: { projection: { description: 1; problemIds: 1 } },
-    ) => { toArray: () => Promise<unknown[]> };
-}
-
-/** Unit tests do not start Mongo. A running server always has this collection. */
-function mindmapNodesCollection(): MindmapNodesCollection | null {
-    const service = (globalThis as { app?: { get?: (name: string) => { collection?: (name: string) => unknown } } }).app?.get?.('db');
-    if (!service || typeof service.collection !== 'function') return null;
-    const collection = service.collection('mindmap.nodes') as Partial<MindmapNodesCollection> | null;
-    if (!collection || typeof collection.find !== 'function') return null;
-    return collection as MindmapNodesCollection;
-}
-
-function readMindmapNodeFacts(value: unknown, index: number): { id: string; facts: MindmapNodeFacts } {
-    if (!value || typeof value !== 'object') throw new TypeError(`mindmap.nodes[${index}] must be an object`);
-    const doc = value as Record<string, unknown>;
-    const id = storedObjectIdString(doc._id, `mindmap.nodes[${index}]._id`);
-    let description: string | undefined;
-    if (doc.description !== undefined && doc.description !== null) {
-        if (typeof doc.description !== 'string') throw new TypeError(`mindmap node description must be a string node=${id}`);
-        description = doc.description;
-    }
-    let problemIds: number[] = [];
-    if (doc.problemIds !== undefined && doc.problemIds !== null) {
-        if (!Array.isArray(doc.problemIds)) throw new TypeError(`mindmap node problemIds must be an array node=${id}`);
-        problemIds = doc.problemIds.map((docId, pinIndex) => readPinnedDocId(docId, `mindmap.nodes.${id}.problemIds[${pinIndex}]`));
-    }
-    return { id, facts: { ...(description !== undefined ? { description } : {}), problemIds } };
-}
-
-async function loadMindmapNodeFacts(ids: string[]): Promise<Map<string, MindmapNodeFacts> | null> {
-    const collection = mindmapNodesCollection();
-    if (!collection) return null;
-    const facts = new Map<string, MindmapNodeFacts>();
-    if (!ids.length) return facts;
-    const docs = await collection.find(
-        { _id: { $in: ids.map((id) => new ObjectId(id)) } },
-        { projection: { description: 1, problemIds: 1 } },
-    ).toArray();
-    docs.forEach((doc, index) => {
-        const read = readMindmapNodeFacts(doc, index);
-        if (facts.has(read.id)) throw new TypeError(`mindmap.nodes duplicate node=${read.id}`);
-        facts.set(read.id, read.facts);
-    });
-    for (const id of ids) {
-        if (!facts.has(id)) throw new TypeError(`mindmap node missing node=${id}`);
-    }
-    return facts;
-}
-
-async function chapterSourceDescriptions(subtree: CourseSubtree): Promise<Map<string, string>> {
-    const facts = await loadMindmapNodeFacts(subtree.nodes.map((node) => node.id));
-    const descriptions = new Map<string, string>();
-    if (facts) {
-        for (const node of subtree.nodes) {
-            const description = facts.get(node.id)?.description;
-            if (description !== undefined) descriptions.set(node.id, description);
-        }
-        return descriptions;
-    }
-    for (const node of subtree.nodes) {
-        if (node.description !== undefined) descriptions.set(node.id, node.description);
-    }
-    return descriptions;
 }
 
 function denseSiblingOrders(nodes: Array<{ id: string; parentId: string | null; order: number }>): Map<string, number> {
@@ -701,11 +597,7 @@ function denseSiblingOrders(nodes: Array<{ id: string; parentId: string | null; 
     return orders;
 }
 
-function mindmapChapterSources(
-    rootTitle: string,
-    subtree: CourseSubtree,
-    descriptions: Map<string, string>,
-): MindmapChapterSourceNode[] {
+function mindmapChapterSources(rootTitle: string, subtree: CourseSubtree): MindmapChapterSourceNode[] {
     const drafted = [
         { id: subtree.rootNodeId, parentId: null as string | null, topic: rootTitle, order: 0 },
         ...subtree.nodes.map((node) => ({
@@ -713,20 +605,14 @@ function mindmapChapterSources(
             parentId: node.parentId === null ? subtree.rootNodeId : node.parentId,
             topic: node.title,
             order: node.order,
+            ...(node.description !== undefined ? { description: node.description } : {}),
         })),
     ];
     const orders = denseSiblingOrders(drafted);
     return drafted.map((node) => {
         const order = orders.get(node.id);
         if (order === undefined) throw new TypeError(`chapter source order missing node=${node.id}`);
-        const description = descriptions.get(node.id);
-        return {
-            id: node.id,
-            parentId: node.parentId,
-            topic: node.topic,
-            order,
-            ...(description !== undefined ? { description } : {}),
-        };
+        return { ...node, order };
     });
 }
 
@@ -774,12 +660,9 @@ async function courseMindmapForView(
     const subtree = await loadBoundSubtree(nodeId);
     const allowed = new Set<string>([subtree.courseId, ...subtree.nodes.map((node) => node.id)]);
     const pinnedByDoc = new Map<number, string[]>();
+    for (const docId of subtree.pinnedDocIds) rememberPinnedDoc(pinnedByDoc, docId, subtree.courseId);
     for (const node of subtree.nodes) {
         for (const docId of node.pinnedDocIds) rememberPinnedDoc(pinnedByDoc, docId, node.id);
-    }
-    const nodeFacts = await loadMindmapNodeFacts([subtree.courseId, ...subtree.nodes.map((node) => node.id)]);
-    if (nodeFacts) {
-        for (const docId of nodeFacts.get(subtree.courseId)?.problemIds || []) rememberPinnedDoc(pinnedByDoc, docId, subtree.courseId);
     }
     const projection = [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'managedAuthoring'] as any;
     const visible = await problem.getListViewableAuthorized(domainId, pids, currentUser, projection, false, true);
@@ -809,16 +692,13 @@ async function courseMindmapForView(
     }
     return {
         courseNode: { id: course.id, title: course.title, visibility: course.visibility },
-        nodes: subtree.nodes.map((node) => {
-            const description = nodeFacts?.get(node.id)?.description;
-            return {
-                id: node.id,
-                parentId: node.parentId,
-                title: node.title,
-                order: node.order,
-                ...(description ? { description } : {}),
-            };
-        }),
+        nodes: subtree.nodes.map((node) => ({
+            id: node.id,
+            parentId: node.parentId,
+            title: node.title,
+            order: node.order,
+            ...(node.description ? { description: node.description } : {}),
+        })),
         problems,
         usedNodeIds: [...usedNodeIds],
     };
@@ -882,7 +762,7 @@ function chapterGenerateError(error: CourseChapterGenerateError) {
     }
 }
 
-async function parseChaptersJson(domainId: string, raw: string, previous: TrainingNode[] = []): Promise<TrainingNode[]> {
+function parseChapterStructure(raw: string, previous: TrainingNode[]): TrainingNode[] {
     const parsed: TrainingNode[] = [];
     try {
         const chapters = JSON.parse(raw);
@@ -911,32 +791,25 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
             let problemSetId: ObjectId | undefined;
             let stageIds: number[] | undefined;
             if (node.problemSetId) {
-                try {
-                    problemSetId = node.problemSetId instanceof ObjectId ? node.problemSetId : new ObjectId(String(node.problemSetId));
-                } catch {
+                if (typeof node.problemSetId !== 'string' || !ObjectId.isValid(node.problemSetId)) {
                     throw new ValidationError('problemSetId', null, localizedErrorText`无效的题集 id`);
                 }
-                const setDoc = await training.get(domainId, problemSetId);
-                if (!isProblemSetKind(setDoc.kind)) throw new ValidationError('problemSetId', null, localizedErrorText`引用的不是题集`);
-                if (Array.isArray(node.stageIds) && node.stageIds.length) {
-                    stageIds = Array.from(new Set(node.stageIds.map(Number)));
-                    for (const stageId of stageIds) computePrerequisiteClosure(setDoc.dag || [], stageId);
+                problemSetId = new ObjectId(node.problemSetId);
+                if (node.stageIds != null && !Array.isArray(node.stageIds)) {
+                    throw new ValidationError('stageIds', null, localizedErrorText`练习阶段数据无效。`);
                 }
+                if (node.stageIds?.length) stageIds = Array.from(new Set(node.stageIds.map(Number)));
             }
-            const rawTids: string[] = Array.isArray(node.tids) ? node.tids : [];
-            // 校验比赛存在。
+            if (node.tids != null && !Array.isArray(node.tids)) {
+                const field = `chapters[${node._id}].tids`;
+                throw new ValidationError('tids', null, localizedErrorText`${field} 必须是数组`);
+            }
             const tids: ObjectId[] = [];
-            for (const t of rawTids) {
-                let tid: ObjectId;
-                try {
-                    tid = new ObjectId(t);
-                } catch {
-                    throw new ValidationError('tids', null, localizedErrorText`无效的比赛 id: ${t}`);
+            for (const id of node.tids ?? []) {
+                if (typeof id !== 'string' || !ObjectId.isValid(id)) {
+                    throw new ValidationError('tids', null, localizedErrorText`无效的比赛 id: ${id}`);
                 }
-
-                const tdoc = await contest.get(domainId, tid).catch(() => null);
-                if (!tdoc) throw new ValidationError('tids', null, localizedErrorText`比赛不存在: ${t}`);
-                tids.push(tid);
+                tids.push(new ObjectId(id));
             }
             const source = readStoredMindmapChapterSource(node, `章节 ${node._id}`);
             parsed.push({
@@ -968,6 +841,62 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
         const detail = /\{\d+\}/.test(message) ? '无法解析该课程结构。' : message;
         throw localizeErrorParameter(new ValidationError('chapters', null, detail), 2, 'The course structure is invalid: {0}', detail);
     }
+}
+
+async function parseChaptersJson(domainId: string, raw: string, previous: TrainingNode[] = []): Promise<TrainingNode[]> {
+    const chapters = parseChapterStructure(raw, previous);
+    const setIds = new Map<string, ObjectId>();
+    const contestIds = new Map<string, ObjectId>();
+    for (const { problemSetId, tids } of chapters) {
+        if (problemSetId) setIds.set(problemSetId.toHexString(), problemSetId);
+        for (const tid of tids || []) contestIds.set(tid.toHexString(), tid);
+    }
+    if (!setIds.size && !contestIds.size) return chapters;
+
+    type ReferencedSet = Pick<TrainingDoc, 'docId' | 'kind' | 'dag'>;
+    let sets: ReferencedSet[];
+    let contests: { docId: ObjectId }[];
+    try {
+        [sets, contests] = await Promise.all([
+            setIds.size
+                ? training.getMulti(domainId, { docId: { $in: [...setIds.values()] } })
+                      .project<ReferencedSet>({ docId: 1, kind: 1, dag: 1 }).toArray()
+                : [],
+            contestIds.size
+                ? contest.getMulti(domainId, { docId: { $in: [...contestIds.values()] } })
+                      .project<{ docId: ObjectId }>({ docId: 1 }).toArray()
+                : [],
+        ]);
+    } catch (error) {
+        logger.error('Course chapter reference lookup failed domain=%s stage=loadReferences sets=%o contests=%o error=%o',
+            domainId, [...setIds.keys()], [...contestIds.keys()], error);
+        throw error;
+    }
+
+    const byId = new Map(sets.map((doc) => [doc.docId.toHexString(), doc]));
+    const existingContests = new Set(contests.map((doc) => doc.docId.toHexString()));
+    for (const { _id, problemSetId, stageIds, tids } of chapters) {
+        if (problemSetId) {
+            const set = byId.get(problemSetId.toHexString());
+            if (!set) throw new TrainingNotFoundError(domainId, problemSetId);
+            if (!isProblemSetKind(set.kind)) throw new ValidationError('problemSetId', null, localizedErrorText`引用的不是题集`);
+            for (const stage of stageIds || []) {
+                try {
+                    computePrerequisiteClosure(set.dag, stage);
+                } catch (error) {
+                    if (!(error instanceof ProblemSetStageGraphError)) throw error;
+                    logger.warn('Course chapter reference invalid domain=%s chapter=%s set=%s stage=%s reason=%s error=%o',
+                        domainId, _id, problemSetId, stage, error.reason, error);
+                    if (error.reason === 'cycle') throw new ValidationError('stageIds', null, localizedErrorText`练习阶段数据无效。`);
+                    throw new ValidationError('stageIds', null, localizedErrorText`选择的阶段不在这个题目集里。`);
+                }
+            }
+        }
+        for (const tid of tids || []) {
+            if (!existingContests.has(tid.toHexString())) throw new ValidationError('tids', null, localizedErrorText`比赛不存在: ${tid}`);
+        }
+    }
+    return chapters;
 }
 
 class CourseExamOptionsHandler extends Handler {
@@ -1858,7 +1787,7 @@ class CourseEditHandler extends Handler {
         try {
             result = applyMindmapToChapters({
                 dag: fresh.dag || [],
-                nodes: mindmapChapterSources(course.title, subtree, await chapterSourceDescriptions(subtree)),
+                nodes: mindmapChapterSources(course.title, subtree),
                 rootNodeId: subtree.rootNodeId,
                 protectedChapterIds,
             });

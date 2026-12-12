@@ -6,6 +6,7 @@ const Module = require('module');
 const requireFromFramework = createRequire(require.resolve('../../../framework/framework/package.json'));
 const { ObjectId } = requireFromFramework('mongodb');
 const dbPath = require.resolve('../src/db.ts');
+const errorPath = require.resolve('../src/error.ts');
 const originalLoad = Module._load;
 
 interface RecordedIndex {
@@ -86,8 +87,9 @@ const mapsColl = {
     async estimatedDocumentCount() {
         return maps.length;
     },
-    async countDocuments(filter: Record<string, unknown> = {}) {
-        return maps.filter((map) => matches(map, filter)).length;
+    find(filter: Record<string, unknown>) {
+        const rows = maps.filter((map) => matches(map, filter));
+        return { limit: (limit: number) => ({ toArray: async () => rows.slice(0, limit) }) };
     },
     async findOne(filter: Record<string, unknown>) {
         return maps.find((map) => matches(map, filter)) || null;
@@ -119,6 +121,7 @@ class Logger {
 }
 
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (parent?.filename === errorPath && request === 'hydrooj') return require('../../../framework/framework');
     if (parent?.filename === dbPath && request === 'hydrooj') {
         return {
             db: dbStub,
@@ -205,9 +208,7 @@ describe('mindmap fresh-install seed compensation', () => {
         expect(Object.hasOwn(map, 'isDefault')).to.equal(false);
         expect(Object.hasOwn(map, 'ownerDomainId')).to.equal(false);
         expect(Object.hasOwn(map, 'ownerCourseId')).to.equal(false);
-        const merged = await (mindmapDb as typeof mindmapDb & {
-            getMergedMap(): Promise<{ _id: { equals(other: unknown): boolean }; rootNodeId: { equals(other: unknown): boolean } }>;
-        }).getMergedMap();
+        const merged = await mindmapDb.getMergedMap();
         expect(merged._id.equals(map._id)).to.equal(true);
         expect(merged.rootNodeId.equals(root._id)).to.equal(true);
     });

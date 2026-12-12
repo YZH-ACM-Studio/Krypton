@@ -1,4 +1,4 @@
-import { CreateError as Err, UserFacingError } from 'hydrooj';
+import { CreateError as Err, localizedErrorText, UserFacingError } from 'hydrooj';
 
 /** A user-correctable malformed mindmap request. */
 export const MindmapRequestError = Err(
@@ -9,6 +9,14 @@ export const MindmapRequestError = Err(
     },
     400,
 );
+
+export class MindmapNotMergedError extends MindmapRequestError {
+    name = 'MindmapNotMergedError';
+
+    constructor() {
+        super(localizedErrorText`知识图谱尚未合并，请先运行 mindmap:merge-courses`);
+    }
+}
 
 /** A stale edit or a mutation blocked by the live tree/reference state. */
 export const MindmapConflictError = Err(

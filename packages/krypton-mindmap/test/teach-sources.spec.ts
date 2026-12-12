@@ -27,6 +27,7 @@ interface TeachKnowledgeSourceNode {
     title: string;
     order: number;
     pinnedDocIds: number[];
+    description?: string;
 }
 
 interface TeachKnowledgeSource {
@@ -35,6 +36,7 @@ interface TeachKnowledgeSource {
     hidden: boolean;
     mapId: string;
     rootNodeId: string;
+    pinnedDocIds: number[];
     nodes: TeachKnowledgeSourceNode[];
 }
 
@@ -53,6 +55,7 @@ interface NodeDocument {
     topic: string;
     tags: string[];
     problemIds: string[];
+    description?: string;
     coursePins?: number[];
     courseVisibility?: 'public' | 'hidden';
     ownerUids?: number[];
@@ -525,6 +528,15 @@ describe('teach knowledge sources', { concurrency: 1 }, () => {
             },
         ]);
         expect(sourceByTitle(sources, '课程专属导图').nodes).to.deep.equal([]);
+    });
+
+    it('includes pins on the course itself and descriptions from the same node snapshot', async () => {
+        seed();
+        requireNode(id.coursePublic).problemIds = ['25', '3'];
+        requireNode(id.dp).description = '状态和转移';
+        const source = sourceByTitle(await readSources(), '公开导图');
+        expect(source.pinnedDocIds).to.deep.equal([3, 25]);
+        expect(source.nodes.find((node) => node.id === id.dp)?.description).to.equal('状态和转移');
     });
 
     it('pins positive problem doc ids in ascending order', async () => {

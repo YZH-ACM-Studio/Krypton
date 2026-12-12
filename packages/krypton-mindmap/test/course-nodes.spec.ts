@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
+import type { CourseNodeView, MindmapActor } from '../src/course-nodes';
 
 const Module = require('module');
 const framework = require('../../../framework/framework');
@@ -11,34 +12,6 @@ const PRIV_EDIT_SYSTEM = 1;
 const NOT_MERGED_MESSAGE = '知识图谱尚未合并，请先运行 mindmap:merge-courses';
 
 type MindmapObjectId = InstanceType<typeof ObjectId>;
-
-interface MindmapActor {
-    _id: number;
-    hasPriv(...privileges: number[]): boolean;
-}
-
-interface CourseNodeView {
-    id: string;
-    title: string;
-    order: number;
-    visibility: 'public' | 'hidden';
-    ownerUids: number[];
-}
-
-interface CourseNodesApi {
-    getMergedMap(): Promise<{ _id: MindmapObjectId; rootNodeId: MindmapObjectId; title: string; visibility: string }>;
-    listCourseNodes(): Promise<CourseNodeView[]>;
-    courseNodeOf(nodeId: MindmapObjectId | string): Promise<CourseNodeView | null>;
-    canEditCourseSubtree(actor: MindmapActor, course: CourseNodeView): boolean;
-    canSeeCourseNode(actor: MindmapActor | null, course: CourseNodeView): boolean;
-    setCourseNodeSettings(input: {
-        actor: MindmapActor;
-        nodeId: string;
-        expectedUpdatedAt: Date;
-        visibility: 'public' | 'hidden';
-        ownerUids: number[];
-    }): Promise<CourseNodeView>;
-}
 
 interface NodeDocument {
     _id: MindmapObjectId;
@@ -298,59 +271,27 @@ function isMindmapFile(parent: NodeModule | undefined): boolean {
     return typeof parent?.filename === 'string' && parent.filename.includes('/packages/krypton-mindmap/');
 }
 
-const originalLoad = Module._load;
-let mindmapDb: Record<string, unknown> | undefined;
-let mindmapModel: Record<string, unknown> | undefined;
-let loadError: unknown;
-
-try {
-    const dbPath = require.resolve('../src/db.ts');
-    const modelPath = require.resolve('../src/model.ts');
-    const errorPath = require.resolve('../src/error.ts');
-    const defaultMapPath = require.resolve('../src/default-map.ts');
-    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+function loadCourseNodes(first: 'db' | 'model' | 'course-nodes'): typeof import('../src/course-nodes') {
+    const originalLoad = Module._load;
+    const fixtureLoad = function (this: unknown, request: string, parent: NodeModule, isMain: boolean) {
         if (request === 'hydrooj' && isMindmapFile(parent)) return hydroojStub;
         if (request === '@hydrooj/utils' && isMindmapFile(parent)) return { Logger };
         return originalLoad.call(this, request, parent, isMain);
     };
-    delete require.cache[dbPath];
-    delete require.cache[modelPath];
-    delete require.cache[errorPath];
-    delete require.cache[defaultMapPath];
-    mindmapDb = require(dbPath) as Record<string, unknown>;
-    mindmapModel = require(modelPath) as Record<string, unknown>;
-} catch (caught) {
-    loadError = caught;
-} finally {
-    Module._load = originalLoad;
+    Module._load = fixtureLoad;
+    try {
+        for (const name of ['db', 'model', 'error', 'course-nodes']) delete require.cache[require.resolve(`../src/${name}.ts`)];
+        require(`../src/${first}.ts`);
+        const api = require('../src/course-nodes.ts');
+        require('../src/model.ts');
+        expect(Module._load, `loading ${first} first must preserve the process loader`).to.equal(fixtureLoad);
+        return api;
+    } finally {
+        Module._load = originalLoad;
+    }
 }
 
-function courseApi(): CourseNodesApi {
-    if (!mindmapDb || !mindmapModel) {
-        const reason = loadError instanceof Error ? loadError.message : String(loadError ?? 'db.ts or model.ts did not load');
-        const failure = new Error(`failed to load db.ts and model.ts: ${reason}`);
-        if (loadError instanceof Error) failure.cause = loadError;
-        throw failure;
-    }
-    const required: Array<[Record<string, unknown>, string, string]> = [
-        [mindmapDb, 'db.ts', 'getMergedMap'],
-        [mindmapDb, 'db.ts', 'setCourseNodeSettings'],
-        [mindmapModel, 'model.ts', 'listCourseNodes'],
-        [mindmapModel, 'model.ts', 'courseNodeOf'],
-        [mindmapModel, 'model.ts', 'canSeeCourseNode'],
-        [mindmapModel, 'model.ts', 'canEditCourseSubtree'],
-    ];
-    const missing = required.filter(([bucket, , name]) => typeof bucket[name] !== 'function').map(([, moduleName, name]) => `${moduleName} ${name}`);
-    if (missing.length) throw new Error(`missing exports: ${missing.join(', ')}`);
-    return {
-        getMergedMap: mindmapDb.getMergedMap as CourseNodesApi['getMergedMap'],
-        setCourseNodeSettings: mindmapDb.setCourseNodeSettings as CourseNodesApi['setCourseNodeSettings'],
-        listCourseNodes: mindmapModel.listCourseNodes as CourseNodesApi['listCourseNodes'],
-        courseNodeOf: mindmapModel.courseNodeOf as CourseNodesApi['courseNodeOf'],
-        canSeeCourseNode: mindmapModel.canSeeCourseNode as CourseNodesApi['canSeeCourseNode'],
-        canEditCourseSubtree: mindmapModel.canEditCourseSubtree as CourseNodesApi['canEditCourseSubtree'],
-    };
-}
+const api = loadCourseNodes('course-nodes');
 
 function actor(id: number, admin: boolean): MindmapActor {
     return {
@@ -529,8 +470,16 @@ beforeEach(() => {
 });
 
 describe('merged knowledge graph course nodes', () => {
+    it('exposes the same course operations regardless of module load order', async () => {
+        for (const first of ['db', 'model'] as const) {
+            const loaded = loadCourseNodes(first);
+            expect((await loaded.getMergedMap())._id.equals(fixture.mapId)).to.equal(true);
+            expect((await loaded.courseNodeOf(fixture.grandchild._id))?.id).to.equal(fixture.courseEarly._id.toHexString());
+            expect(loaded.setCourseNodeSettings).to.be.a('function');
+        }
+    });
+
     it('throws MindmapNotMergedError when the knowledge graph is not merged', async () => {
-        const api = courseApi();
         const admin = actor(1, true);
         const cases: Array<{ label: string; arrange: () => void }> = [
             {
@@ -598,7 +547,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('rechecks the merged-map preconditions on every getMergedMap call', async () => {
-        const api = courseApi();
         const first = await api.getMergedMap();
         expect(first._id.equals(fixture.mapId)).to.equal(true);
         expect(first.rootNodeId.equals(fixture.rootId)).to.equal(true);
@@ -613,7 +561,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('lists course nodes by order then id and resolves a grandchild to its course node', async () => {
-        const api = courseApi();
         const listed = await api.listCourseNodes();
         expect(listed.map((course) => course.id)).to.deep.equal([
             fixture.courseEarly._id.toHexString(),
@@ -633,7 +580,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('rejects course node settings without system privilege or with a stale version', async () => {
-        const api = courseApi();
         const teacher = actor(7, false);
         const admin = actor(424242, true);
         const teacherBefore = snapshot(fixture.courseEarly);
@@ -664,7 +610,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('saves course node settings with compare-and-swap and normalized owner uids', async () => {
-        const api = courseApi();
         const admin = actor(424242, true);
         const nodeId = fixture.courseLate._id.toHexString();
         const originalUpdatedAt = new Date(fixture.courseLate.updatedAt.getTime());
@@ -727,7 +672,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('rejects settings on a non-course node or with invalid owner uids', async () => {
-        const api = courseApi();
         const admin = actor(1, true);
         const courseLate = fixture.courseLate;
         const nodeId = courseLate._id.toHexString();
@@ -770,7 +714,6 @@ describe('merged knowledge graph course nodes', () => {
     });
 
     it('hides a hidden course node from anonymous viewers and shows it to a responsible teacher', () => {
-        const api = courseApi();
         const hidden = courseView(fixture.courseEarly);
         const visible = courseView(fixture.courseLate);
         const teacher = actor(7, false);

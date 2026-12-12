@@ -198,41 +198,14 @@ interface CourseDocument {
 
 function installMindmap() {
     (global.Hydro.model as { mindmap?: Record<string, unknown> }).mindmap = {
-        async listPublicMaps() {
+        async listCourseNodes() {
             return [];
         },
-        async getPublicMap() {
-            return null;
+        async listTeachKnowledgeSources() {
+            return [];
         },
-        async getPublicSnapshot() {
-            return null;
-        },
-        async getCourseOwnedMap() {
-            return null;
-        },
-        async getCourseOwnedSnapshot() {
-            return null;
-        },
-        async createCourseOwnedMap() {
-            return null;
-        },
-        async updateCourseOwnedMap() {
-            return null;
-        },
-        async deleteCourseOwnedMap() {
-            return null;
-        },
-        async createCourseOwnedNode() {
-            return null;
-        },
-        async updateCourseOwnedNode() {
-            return null;
-        },
-        async moveCourseOwnedNode() {
-            return null;
-        },
-        async deleteCourseOwnedNode() {
-            return undefined;
+        canEditCourseSubtree() {
+            return false;
         },
     };
 }

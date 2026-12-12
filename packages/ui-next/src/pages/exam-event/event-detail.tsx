@@ -10,6 +10,7 @@ import { Menu } from '@/components/ui/menu';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { BasicsStep } from './basics-step';
 import {
   apiObject,
@@ -45,6 +46,7 @@ import {
   type SchoolView,
   type TargetAssignment,
 } from './model';
+import { examEventPath } from './paths';
 import { PolicyStep } from './policy-step';
 import { RunStep } from './run-step';
 import { ConfirmActionDialog, MutationNotice, statusBadge } from './shared';
@@ -253,7 +255,7 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
     );
   }
   const readOnly = event.lifecycle === 'archived';
-  const seatsHref = `/admin/exam-infrastructure/events/${event.eventId}/seats`;
+  const seatsHref = `${examEventPath(event.eventId)}/seats`;
   const facts = { event, config, templates, assignment, execution };
   const openArchive = () => {
     runPlan({
@@ -315,7 +317,7 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
         </>
       )}
     >
-      <a href="/admin/exam-infrastructure" className="inline-flex items-center gap-1.5 text-sm text-fg-muted hover:text-fg">
+      <a href={domainPath('/admin/exam-infrastructure')} className="inline-flex items-center gap-1.5 text-sm text-fg-muted hover:text-fg">
         <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
         返回活动列表
       </a>

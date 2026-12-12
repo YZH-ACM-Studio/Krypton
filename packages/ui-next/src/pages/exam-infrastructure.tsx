@@ -28,6 +28,7 @@ import {
   type ExamEventView,
   type SchoolView,
 } from './exam-event/model';
+import { examEventPath } from './exam-event/paths';
 import { CollaboratorSelect, ContestSearchSelect, MutationNotice, statusBadge } from './exam-event/shared';
 
 function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools: SchoolView[]; onClose: () => void }) {
@@ -62,7 +63,7 @@ function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools:
       if (type === 'krypton' && contest) body.contestId = contest.contestId;
       const payload = await postJson('/api/admin/exam-events', body, '创建考试活动失败');
       const created = parseEvent(payload.event);
-      path = `/admin/exam-infrastructure/events/${created.eventId}`;
+      path = examEventPath(created.eventId);
       if (schedule) {
         await postJson(`/api/admin/exam-events/${created.eventId}`, {
           action: 'schedule', expectedRevision: created.revision,
@@ -255,7 +256,7 @@ function EventListPage() {
           {events.map((event) => (
             <a
               key={event.eventId}
-              href={`/admin/exam-infrastructure/events/${event.eventId}`}
+              href={examEventPath(event.eventId)}
               className="group block min-w-0 rounded-lg outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
               <Panel

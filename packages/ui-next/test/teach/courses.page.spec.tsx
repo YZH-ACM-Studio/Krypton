@@ -149,21 +149,21 @@ function formBody(init: RequestInit | undefined): URLSearchParams | null {
   return new URLSearchParams(body);
 }
 
-function createCalls(fetchMock: FetchMock): URL[] {
+function createCalls(fetchMock: FetchMock, prefix = ''): URL[] {
   const urls: URL[] = [];
   for (const call of fetchMock.mock.calls) {
     if (methodOf(call[1]) !== 'POST') continue;
     const url = requestUrl(call[0]);
-    if (url.pathname === '/course/create') urls.push(url);
+    if (url.pathname === `${prefix}/course/create`) urls.push(url);
   }
   return urls;
 }
 
-function createForm(fetchMock: FetchMock): URLSearchParams {
-  expect(createCalls(fetchMock)).toHaveLength(1);
+function createForm(fetchMock: FetchMock, prefix = ''): URLSearchParams {
+  expect(createCalls(fetchMock, prefix)).toHaveLength(1);
   const call = fetchMock.mock.calls.find((item) => {
     if (methodOf(item[1]) !== 'POST') return false;
-    return requestUrl(item[0]).pathname === '/course/create';
+    return requestUrl(item[0]).pathname === `${prefix}/course/create`;
   });
   if (call === undefined) throw new TypeError('course create request');
   const form = formBody(call[1]);
@@ -629,13 +629,14 @@ describe('teacher course list page', () => {
     expect(screen.getByRole('dialog', { name: '新建课程' })).toBeInTheDocument();
   });
 
-  it('creates the course and opens its editor', async () => {
+  it.each(['', '/d/class-a'])('creates the course and opens its editor in the same domain (%s)', async (prefix) => {
     const user = userEvent.setup();
     const fetchMock = installFetch((url) => {
-      expect(url.pathname).toBe('/course/create');
+      expect(url.pathname).toBe(`${prefix}/course/create`);
       return jsonResponse({ tid: NEW_ID });
     });
     await renderPage(shell(), true);
+    window.history.replaceState(null, '', `${prefix}/teach/courses?new=1`);
     const assign = stubAssign();
     const dialog = await screen.findByRole('dialog', { name: '新建课程' });
     const content = '按章节组织视频和讲义。';
@@ -648,13 +649,13 @@ describe('teacher course list page', () => {
     await waitFor(() => {
       expect(assign).toHaveBeenCalled();
     });
-    const form = createForm(fetchMock);
+    const form = createForm(fetchMock, prefix);
     expect(form.get('title')).toBe(DATA_TITLE);
     expect(form.get('term')).toBe(DATA_TERM);
     expect(form.get('content')).toBe(content);
     expect(form.get('chapters')).toBe(INITIAL_CHAPTERS);
     const target = assignedPath(assign);
-    expect(target.pathname).toBe(`/course/${NEW_ID}/edit`);
+    expect(target.pathname).toBe(`${prefix}/course/${NEW_ID}/edit`);
     expect(target.search).toBe('');
     expect(target.hash).toBe('');
   });

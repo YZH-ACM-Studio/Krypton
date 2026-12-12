@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import type { TeachType } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
 import { Copy } from 'lucide-react';
@@ -89,7 +90,7 @@ function entriesOf(payload: TeachListPayload, scope: CopyScope, now: Date): Copy
 }
 
 function copyHref(type: TeachType, id: string): string {
-  return `/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`;
+  return domainPath(`/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`);
 }
 
 function CopyListSkeleton() {

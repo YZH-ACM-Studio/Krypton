@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { DescriptionList, Panel } from '@/components/ui/panel';
+import { examEventPath } from '../exam-event/paths';
 import {
   compactEndpoint,
   DISABLED_REASON_LABELS,
@@ -197,7 +198,7 @@ export function SeatDetail({
             {view.references.map((reference) => (
               <a
                 key={`${reference.kind}:${reference.eventId}:${reference.targetRevision}`}
-                href={`/admin/exam-infrastructure/events/${reference.eventId}`}
+                href={examEventPath(reference.eventId)}
                 className="block min-w-0 rounded-lg border border-line px-3 py-2 text-xs hover:border-line-strong hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
                 <span className="font-medium">{reference.eventTitle}</span>

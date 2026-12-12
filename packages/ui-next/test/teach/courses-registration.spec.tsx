@@ -117,6 +117,14 @@ afterEach(() => {
 });
 
 describe('course list registration and sidebar', () => {
+  it('keeps the selected path domain when entering teaching from the sidebar', () => {
+    window.history.replaceState(null, '', '/d/class-a/');
+    renderSidebar(true, 'main.html');
+    const teaching = within(groupAt(0));
+    expect(teaching.getByRole('link', { name: '课程' })).toHaveAttribute('href', '/d/class-a/teach/courses');
+    expect(teaching.getByRole('link', { name: '题目集' })).toHaveAttribute('href', '/d/class-a/teach');
+  });
+
   it('points the teaching course link to /teach/courses when canTeach is true', () => {
     renderSidebar(true, 'main.html');
 

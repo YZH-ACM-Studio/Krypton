@@ -71,10 +71,12 @@ import { ContestPage, ContestPageHeader, useContestBootstrap as useBootstrap, us
 import { cn } from '@/lib/cn';
 import { companionContestEligibility, contestProblemLetter } from '@/lib/competitive-companion';
 import { getContestProblemStatus, getPersonalPracticeStatus, type PersonalPracticeStatusSnapshot } from '@/lib/contest-exam-display';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, presentHydroResponseError, readHydroResponseError, type PresentedResponseError } from '@/lib/error-presenter';
 import { formatDateTime, formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { isSystemAdmin } from '@/lib/perms';
 import { ExamContestManagePage, ExamManagementChrome, isExamRule } from './contest-exam-manage';
+import { examEventPath } from './exam-event/paths';
 
 /**
  * Loose server-payload record — kept only for payloads whose shape is not
@@ -1693,7 +1695,7 @@ export function ContestExamSeatEntry({
   const loadLinkedEvents = useCallback(async (): Promise<ContestExamEventSummary[]> => {
     try {
       const response = await fetchHydroResponse(
-        `/api/admin/exam-events?contestId=${encodeURIComponent(linkedContestId)}`,
+        domainPath(`/api/admin/exam-events?contestId=${encodeURIComponent(linkedContestId)}`),
         { credentials: 'include', headers: { Accept: 'application/json' } },
         '加载比赛考试活动失败',
       );
@@ -1740,7 +1742,7 @@ export function ContestExamSeatEntry({
 
   const openEvent = (eventId: string) => {
     if (!/^[a-f0-9]{24}$/i.test(eventId)) throw new Error('考试活动标识无效');
-    onNavigate(`/admin/exam-infrastructure/events/${eventId}/seats`);
+    onNavigate(`${examEventPath(eventId)}/seats`);
   };
 
   const markCreateOutcomeUnknown = async (operationError: string) => {
@@ -1767,7 +1769,7 @@ export function ContestExamSeatEntry({
       let response: Response;
       try {
         response = await fetchHydroResponse(
-          '/api/admin/exam-events',
+          domainPath('/api/admin/exam-events'),
           {
             method: 'POST',
             credentials: 'include',

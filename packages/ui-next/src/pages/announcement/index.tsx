@@ -7,6 +7,7 @@
  *   admin_announce_list.html       → AdminAnnounceListPage
  *   admin_announce_categories.html → AdminAnnounceCategoriesPage
  */
+import { domainPath } from '@/lib/domain-path';
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpDown, Calendar, Eye, EyeOff, GripVertical, Pencil, Pin, PinOff, Plus, Save, Trash2 } from 'lucide-react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
@@ -89,7 +90,7 @@ const ANNOUNCEMENT_WORKSPACE_NAV: Array<ModuleWorkspaceNavItem & { systemOnly: b
 ];
 
 function announcementWorkspaceNav(canManageCategories: boolean): ModuleWorkspaceNavItem[] {
-  return ANNOUNCEMENT_WORKSPACE_NAV.filter((item) => canManageCategories || !item.systemOnly).map(({ systemOnly: _systemOnly, ...item }) => item);
+  return ANNOUNCEMENT_WORKSPACE_NAV.filter((item) => canManageCategories || !item.systemOnly).map(({ systemOnly: _systemOnly, ...item }) => ({ ...item, href: domainPath(item.href) }));
 }
 
 function CategoryChip({ category, size = 'sm' }: { category: { name: string; color: string } | undefined; size?: 'sm' | 'md' }) {
@@ -128,7 +129,7 @@ export function AnnounceListPage() {
     const np: string[] = [];
     if (data.category) np.push(`category=${encodeURIComponent(data.category)}`);
     if (currentSort === 'desc') np.push('sort=asc'); // otherwise omit (= desc default)
-    return np.length ? `/announce?${np.join('&')}` : '/announce';
+    return domainPath(np.length ? `/announce?${np.join('&')}` : '/announce');
   };
 
   return (
@@ -154,7 +155,7 @@ export function AnnounceListPage() {
             const q: string[] = [];
             if (v !== 'all') q.push(`category=${encodeURIComponent(v)}`);
             if (currentSort === 'asc') q.push('sort=asc');
-            window.location.href = q.length ? `/announce?${q.join('&')}` : '/announce';
+            window.location.href = domainPath(q.length ? `/announce?${q.join('&')}` : '/announce');
           }}
           items={[{ value: 'all', label: '全部' }, ...data.categories.map((c) => ({ value: c.key, label: c.name }))]}
         />
@@ -170,7 +171,7 @@ export function AnnounceListPage() {
                 const cat = catMap.get(doc.category);
                 return (
                   <li key={doc._id} className="min-w-0">
-                    <a href={`/announce/${doc._id}`} className="flex min-w-0 items-center gap-3 px-5 py-3.5 transition-colors hover:bg-surface-hover">
+                    <a href={domainPath(`/announce/${doc._id}`)} className="flex min-w-0 items-center gap-3 px-5 py-3.5 transition-colors hover:bg-surface-hover">
                       {doc.pin ? <Pin className="size-3.5 shrink-0 text-warning-fg" /> : <span className="size-3.5 shrink-0" />}
                       <CategoryChip category={cat} />
                       <span className="min-w-0 flex-1 truncate text-sm font-medium">{doc.title}</span>
@@ -222,7 +223,7 @@ export function AnnounceDetailPage() {
         )}
         actions={(
           <Button variant="ghost" size="sm" asChild>
-            <a href="/announce">
+            <a href={domainPath('/announce')}>
               <ArrowUpDown className="rotate-90" />
               返回公告列表
             </a>
@@ -272,7 +273,7 @@ export function AdminAnnounceListPage() {
     form.set('operation', 'reorder');
     for (const id of orderedIds) form.append('orderedIds', id);
     try {
-      const response = await fetchHydroResponse('/admin/announce', {
+      const response = await fetchHydroResponse(domainPath('/admin/announce'), {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
         body: form,
@@ -300,7 +301,7 @@ export function AdminAnnounceListPage() {
             {savingOrder ? '保存中…' : '保存顺序'}
           </Button>
           <Button asChild variant="primary" className="min-h-10">
-            <a href="/admin/announce/new">
+            <a href={domainPath('/admin/announce/new')}>
               <Plus />
               新建公告
             </a>
@@ -367,7 +368,7 @@ export function AdminAnnounceListPage() {
                       <CategoryChip category={cat} />
                     </TableCell>
                     <TableCell className="text-sm font-medium">
-                      <a href={`/announce/${doc._id}`} className="inline-flex min-h-10 min-w-0 items-center text-fg hover:text-brand-fg">
+                      <a href={domainPath(`/announce/${doc._id}`)} className="inline-flex min-h-10 min-w-0 items-center text-fg hover:text-brand-fg">
                         {doc.title}
                       </a>
                     </TableCell>
@@ -398,11 +399,11 @@ export function AdminAnnounceListPage() {
                     </TableCell>
                     <TableCell className="pr-5">
                       <TableActions>
-                        <TableAction href={`/admin/announce/${doc._id}/edit`} icon={Pencil} className="min-h-10">
+                        <TableAction href={domainPath(`/admin/announce/${doc._id}/edit`)} icon={Pencil} className="min-h-10">
                           编辑
                         </TableAction>
                         <TableAction
-                          formAction={`/admin/announce/${doc._id}/edit`}
+                          formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
                           hidden={{ operation: 'update', aid: doc._id, pin: doc.pin ? 'false' : 'true' }}
                           icon={doc.pin ? PinOff : Pin}
                           className="min-h-10"
@@ -410,7 +411,7 @@ export function AdminAnnounceListPage() {
                           {doc.pin ? '取消置顶' : '置顶'}
                         </TableAction>
                         <TableAction
-                          formAction={`/admin/announce/${doc._id}/edit`}
+                          formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
                           hidden={{ operation: 'delete', aid: doc._id }}
                           icon={Trash2}
                           variant="destructive"
@@ -499,11 +500,11 @@ export function AdminAnnounceEditorPage() {
       bypassPrivGate
       actions={
         <Button asChild variant="secondary" className="min-h-10">
-          <a href="/admin/announce">返回列表</a>
+          <a href={domainPath('/admin/announce')}>返回列表</a>
         </Button>
       }
     >
-      <form method="post" action={isNew ? '/admin/announce' : `/admin/announce/${data.doc!._id}/edit`} className="space-y-5">
+      <form method="post" action={domainPath(isNew ? '/admin/announce' : `/admin/announce/${data.doc!._id}/edit`)} className="space-y-5">
         <input type="hidden" name="operation" value={isNew ? 'create' : 'update'} />
         {!isNew && <input type="hidden" name="aid" value={data.doc!._id} />}
         <input type="hidden" name="content" value={content} />
@@ -607,7 +608,7 @@ export function AdminAnnounceEditorPage() {
 
         <div className="sticky bottom-0 z-20 -mx-1 flex min-w-0 flex-wrap justify-end gap-2 border-t border-line bg-bg px-1 pt-4 pb-4">
           <Button type="button" variant="ghost" asChild className="min-h-10">
-            <a href="/admin/announce">取消</a>
+            <a href={domainPath('/admin/announce')}>取消</a>
           </Button>
           <Button type="submit" variant="primary" className="min-h-10">
             <Save />
@@ -679,7 +680,7 @@ export function AdminAnnounceCategoriesPage() {
                       </TableAction>
                       {!c.builtin && (
                         <TableAction
-                          formAction="/admin/announce/categories"
+                          formAction={domainPath('/admin/announce/categories')}
                           hidden={{ operation: 'delete', key: c.key }}
                           icon={Trash2}
                           variant="destructive"
@@ -725,7 +726,7 @@ function CategoryEditorDialog({ category, onClose }: { category: Category | null
         <DialogHeader>
           <DialogTitle>{isNew ? '新增分类' : '编辑分类'}</DialogTitle>
         </DialogHeader>
-        <form method="post" action="/admin/announce/categories" className="flex flex-col">
+        <form method="post" action={domainPath('/admin/announce/categories')} className="flex flex-col">
           <DialogBody className="space-y-4 p-5">
             <input type="hidden" name="operation" value="upsert" />
             <FormRow columns={2}>

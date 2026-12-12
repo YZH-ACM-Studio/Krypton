@@ -1,4 +1,5 @@
 import type { BadgeTone } from '@/components/ui/badge';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
 
@@ -598,7 +599,7 @@ export function parseClassroomSummary(value: unknown): ClassroomSummary {
 }
 
 export async function apiObject(path: string, init?: RequestInit, fallback = '操作失败'): Promise<Record<string, unknown>> {
-  const response = await fetchHydroResponse(path, init);
+  const response = await fetchHydroResponse(domainPath(path), init);
   if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
   return asRecord(await response.json(), fallback);
 }

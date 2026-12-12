@@ -113,6 +113,7 @@ function expectNoSeatWorkflow() {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
 });
 
 describe('contest exam seat entry', () => {
@@ -193,20 +194,21 @@ describe('contest exam seat entry', () => {
     expect([...document.querySelectorAll('form')].some((form) => form.contains(seatEntryCard()))).toBe(false);
   });
 
-  it('prefills and explicitly creates the only missing exam event from a fixed contest audience', async () => {
+  it.each(['', '/d/class-a'])('比赛入口在原域 %s 查询和创建考试活动后打开座位工作台', async (prefix) => {
+    window.history.replaceState(null, '', `${prefix}/contest/${CONTEST_ID}/edit`);
     const user = userEvent.setup();
     const navigate = vi.fn();
     const posts: Record<string, unknown>[] = [];
     const created = event('66bf00000000000000000104', '2026 校赛');
-    const gets: string[] = [];
+    const requests: string[] = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(String(input));
         if (init?.method === 'POST') {
           posts.push(JSON.parse(String(init.body)) as Record<string, unknown>);
           return json({ event: created });
         }
-        gets.push(String(input));
         return json({ events: [], schools: [SCHOOL_ONE, SCHOOL_TWO] });
       }),
     );
@@ -227,8 +229,8 @@ describe('contest exam seat entry', () => {
       endAt: '2026-08-20T04:00:00.000Z',
       collaboratorUids: [],
     });
-    expect(gets).toEqual([`/api/admin/exam-events?contestId=${CONTEST_ID}`]);
-    expect(navigate).toHaveBeenCalledWith(`/admin/exam-infrastructure/events/${created.eventId}/seats`);
+    expect(requests).toEqual([`${prefix}/api/admin/exam-events?contestId=${CONTEST_ID}`, `${prefix}/api/admin/exam-events`]);
+    expect(navigate).toHaveBeenCalledWith(`${prefix}/admin/exam-infrastructure/events/${created.eventId}/seats`);
   });
 
   it('opens the only linked event directly', async () => {

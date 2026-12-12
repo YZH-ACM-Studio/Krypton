@@ -35,7 +35,9 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { isSystemAdmin } from '@/lib/perms';
+import { examClassroomPath } from './exam-event/paths';
 import { OperationalPanel } from './exam-classroom/operational-panel';
 import { PairingCard, RecentActionNotice } from './exam-classroom/pairing-card';
 import { SeatDetail } from './exam-classroom/seat-detail';
@@ -958,7 +960,7 @@ function ExamClassroomWorkspace({ classroomId }: { classroomId: string }) {
       }
     >
       <a
-        href="/admin/exam-infrastructure"
+        href={domainPath('/admin/exam-infrastructure')}
         className="inline-flex items-center gap-1.5 text-sm text-fg-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
@@ -1282,7 +1284,7 @@ export function ClassroomLauncher({ schools }: { schools: ClassroomLauncherSchoo
                 {visible.map((classroom) => (
                   <a
                     key={classroom.classroomId}
-                    href={`/admin/exam-infrastructure/classrooms/${classroom.classroomId}`}
+                    href={examClassroomPath(classroom.classroomId)}
                     className="min-w-0 rounded-lg border border-line bg-surface px-4 py-3 hover:border-line-strong hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     <p className="truncate text-sm font-medium">{classroom.name}</p>

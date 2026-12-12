@@ -190,6 +190,17 @@ describe('exam classroom endpoint binding workspace', () => {
     expect(screen.getByText('朝向：未设置')).toBeInTheDocument();
   });
 
+  it('教室详情在当前域读取绑定并保留活动和列表链接的域前缀', async () => {
+    const base = '/d/class-a/admin/exam-infrastructure';
+    window.history.replaceState({}, '', `${base}/classrooms/${CLASSROOM_ID}?seat=seat-1`);
+    const fetchMock = vi.fn().mockResolvedValue(json(stateFixture()));
+    vi.stubGlobal('fetch', fetchMock);
+    renderPage();
+    expect(await screen.findByRole('link', { name: /校赛网络保障/ })).toHaveAttribute('href', `${base}/events/66b800000000000000000710`);
+    expect(screen.getByRole('link', { name: '返回考试基础设施' })).toHaveAttribute('href', base);
+    expect(fetchMock.mock.calls[0][0]).toBe(`/d/class-a/api/admin/exam-infrastructure/classrooms/${CLASSROOM_ID}/seat-bindings`);
+  });
+
   it('shows mixed business-facing marks on the map without inheriting visual seat rotation', async () => {
     const mixed = stateFixture();
     mixed.classroom.layout.seats[0].rotation = 90;

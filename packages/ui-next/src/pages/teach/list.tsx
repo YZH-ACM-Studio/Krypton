@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { teachPath } from '@hydrooj/common';
 import type { TeachStatus, TeachType } from '@hydrooj/common';
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
@@ -112,7 +113,7 @@ function listHref(query: ListQuery): string {
   if (query.status !== 'all') params.set('status', query.status);
   if (query.q !== '') params.set('q', query.q);
   if (query.page !== undefined) params.set('page', String(query.page));
-  return `/teach?${params.toString()}`;
+  return domainPath(`/teach?${params.toString()}`);
 }
 
 function currentQuery(payload: TeachListPayload, page?: number): ListQuery {
@@ -157,7 +158,7 @@ function windowText(row: Pick<TeachListRow, 'type' | 'beginAt' | 'endAt' | 'dura
 }
 
 function copyHref(type: TeachType, id: string): string {
-  return `/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`;
+  return domainPath(`/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`);
 }
 
 function studentHref(type: TeachType, id: string): string {
@@ -167,7 +168,7 @@ function studentHref(type: TeachType, id: string): string {
 }
 
 function openStudent(type: TeachType, id: string) {
-  window.open(studentHref(type, id), '_blank', 'noopener,noreferrer');
+  window.open(domainPath(studentHref(type, id)), '_blank', 'noopener,noreferrer');
 }
 
 function roleLabel(role: TeachListRow['role']): string {
@@ -263,7 +264,7 @@ function mineTitle(row: TeachListRow): ReactNode {
   return (
     <div className="min-w-0">
       <div className="flex min-w-0">
-        <a href={teachPath(row.type, row.id)} className="min-w-0 truncate font-medium text-fg hover:underline">
+        <a href={domainPath(teachPath(row.type, row.id))} className="min-w-0 truncate font-medium text-fg hover:underline">
           {row.title}
         </a>
         {/* 窄屏卡片会拆掉这个链接，标题变成直接文本。跟在同一行的零宽字符让该容器的文本不等于标题，避免和桌面链接一起被 getByText 命中。 */}
@@ -309,7 +310,7 @@ function RowMenu({ row }: { row: TeachListRow }) {
         </Button>
       )}
       items={[
-        { label: '打开工作台', href: teachPath(row.type, row.id) },
+        { label: '打开工作台', href: domainPath(teachPath(row.type, row.id)) },
         { label: '学生视角', onSelect: () => openStudent(row.type, row.id) },
         { label: '复制为新题目集', href: copyHref(row.type, row.id) },
       ]}
@@ -512,7 +513,7 @@ function ListEmpty({ payload, creatable }: { payload: TeachListPayload; creatabl
         title="没有匹配的题目集"
         action={(
           <Button variant="secondary" asChild>
-            <a href={`/teach?scope=${payload.scope}`}>清除筛选</a>
+            <a href={domainPath(`/teach?scope=${payload.scope}`)}>清除筛选</a>
           </Button>
         )}
       />
@@ -525,7 +526,7 @@ function ListEmpty({ payload, creatable }: { payload: TeachListPayload; creatabl
       description="新建一个练习、作业、考试或比赛。"
       action={creatable ? (
         <Button variant="secondary" asChild>
-          <a href="/teach/new">
+          <a href={domainPath('/teach/new')}>
             <Plus />
             新建题目集
           </a>
@@ -727,7 +728,7 @@ export function TeachListPage() {
             </Button>
             {creatable ? (
               <Button variant={selectionActive ? 'secondary' : 'primary'} asChild>
-                <a href="/teach/new">
+                <a href={domainPath('/teach/new')}>
                   <Plus />
                   新建题目集
                 </a>
@@ -745,7 +746,7 @@ export function TeachListPage() {
           />
         )}
       >
-        <form method="get" action="/teach">
+        <form method="get" action={domainPath('/teach')}>
           <input type="hidden" name="scope" value={payload.scope} />
           <input type="hidden" name="type" value={payload.filter.type} />
           <input type="hidden" name="status" value={payload.filter.status} />
@@ -776,7 +777,7 @@ export function TeachListPage() {
         )}
         {shared && payload.filter.status !== 'all' && !rowsEmpty ? (
           <Button variant="secondary" asChild>
-            <a href="/teach?scope=shared">清除筛选</a>
+            <a href={domainPath('/teach?scope=shared')}>清除筛选</a>
           </Button>
         ) : null}
       </Toolbar>
@@ -844,7 +845,7 @@ export function TeachListPage() {
               mobile="stack"
               rows={payload.rows}
               rowKey={(row) => `${row.type}:${row.id}`}
-              rowHref={(row) => teachPath(row.type, row.id)}
+              rowHref={(row) => domainPath(teachPath(row.type, row.id))}
               columns={mineColumns(selectedKeys, toggleSummary, exporting)}
             />
           ) : null}

@@ -144,12 +144,14 @@ afterEach(() => {
   cleanup();
   restoreLocation?.();
   restoreLocation = null;
+  window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
 
 describe('teach new homework draft', () => {
-  it('creates a homework draft and opens the problems tab', async () => {
+  it.each(['', '/d/class-a'])('creates a homework draft and opens the problems tab in the same domain (%s)', async (prefix) => {
     expect(PRIV.PRIV_EDIT_SYSTEM).toBe(1);
+    window.history.replaceState(null, '', `${prefix}/teach/new`);
     restoreLocation = installLocationAssign();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void input;
@@ -178,14 +180,14 @@ describe('teach new homework draft', () => {
     const call = fetchMock.mock.calls[0];
     if (!call) throw new TypeError('draft request was not sent');
     const [input, init] = call;
-    expect(requestUrl(input)).toBe('/teach/draft');
+    expect(requestUrl(input)).toBe(`${prefix}/teach/draft`);
     expect(jsonBody(input, init)).toEqual({ kind: 'homework', title: TITLE });
 
     await waitFor(() => {
       expect(locationAssign()).toHaveBeenCalled();
     });
     const target: unknown = locationAssign().mock.calls[0]?.[0];
-    expect(target).toEqual(expect.stringContaining(`/teach/homework/${DRAFT_ID}`));
+    expect(target).toBe(`${prefix}/teach/homework/${DRAFT_ID}?tab=problems`);
     expect(target).toEqual(expect.stringContaining('tab=problems'));
     expectNoAnswerModeCopy();
   });

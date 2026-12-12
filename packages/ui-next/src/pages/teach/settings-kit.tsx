@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import type { TeachTab, TeachType } from '@hydrooj/common';
 import {
   createContext,
@@ -697,7 +698,7 @@ export function DangerPanel({
       pendingRef.current = false;
       return;
     }
-    location.assign('/teach');
+    location.assign(domainPath('/teach'));
   }
 
   return (

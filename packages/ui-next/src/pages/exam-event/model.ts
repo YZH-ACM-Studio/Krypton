@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { examTeacherErrorZh, examTeacherExactZh } from '@hydrooj/common';
 import { loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 export type EventStatus = 'draft' | 'scheduled' | 'active' | 'ended' | 'archived';
@@ -667,7 +668,7 @@ export function parseExecution(value: unknown): NetworkExecution | null {
 
 export async function apiObject(path: string, init?: RequestInit, fallback = '操作失败'): Promise<Record<string, unknown>> {
   const response = await fetchHydroResponse(
-    path,
+    domainPath(path),
     {
       ...init,
       credentials: 'include',

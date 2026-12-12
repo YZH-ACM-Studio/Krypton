@@ -562,6 +562,18 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.getByText('离线')).toBeInTheDocument();
   });
 
+  it('座位工作台按活动所在域加载座位并返回同域活动', async () => {
+    const eventPath = `/d/class-a/admin/exam-infrastructure/events/${EVENT_ID}`;
+    window.history.replaceState(null, '', `${eventPath}/seats?step=adjust`);
+    const requests = fetchFixture();
+    vi.stubGlobal('fetch', requests);
+    renderPage();
+    expect(await screen.findByText('20260001')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '返回考试活动' })).toHaveAttribute('href', eventPath);
+    const api = `/d/class-a/api/admin/exam-events/${EVENT_ID}`;
+    expect(requests.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([`${api}/seat-plans`, `${api}/seat-assignments`]));
+  });
+
   it('keeps the seat workspace open when classroom sources are unavailable', async () => {
     vi.stubGlobal(
       'fetch',

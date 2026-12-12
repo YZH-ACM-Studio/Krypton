@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import {
   DndContext,
   DragOverlay,
@@ -226,7 +227,7 @@ export function PracticeComposeWorkspace({ payload }: { payload: TeachComposePay
     toast.success(`已加入 ${fresh.length} 道到「阶段 ${stageIdx} · ${stageTitle}」`);
   };
 
-  const destination = teachPath(container.type, container.id, 'problems');
+  const destination = domainPath(teachPath(container.type, container.id, 'problems'));
 
   const leave = async () => {
     if (savingRef.current) return;

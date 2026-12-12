@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { isRecord, teachPath, teachTypeOfContestRule } from '@hydrooj/common';
 import { useEffect } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -74,7 +75,7 @@ export function LegacyEditRedirectPage() {
 
   useEffect(() => {
     if (target !== null) {
-      window.location.replace(target);
+      window.location.replace(domainPath(target));
       return;
     }
     console.error('teach legacy edit redirect missing target', { templateName, pageName });
@@ -85,7 +86,7 @@ export function LegacyEditRedirectPage() {
       {target === null ? (
         <Alert tone="danger" title={OPEN_FAILED}>
           <a
-            href="/teach"
+            href={domainPath('/teach')}
             className="font-medium text-fg underline outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             返回题目集

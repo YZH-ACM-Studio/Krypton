@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { TeachTab, TeachType } from '@hydrooj/common';
 import {
   cleanup, render, screen, waitFor, within,
@@ -17,7 +15,6 @@ import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstra
 const kitLoaders = import.meta.glob('../../src/pages/teach/settings-kit.tsx');
 
 const KIT_SOURCE = 'src/pages/teach/settings-kit.tsx';
-const KIT_FILE = resolve(import.meta.dirname, '../../src/pages/teach/settings-kit.tsx');
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d4f';
 const EDIT_PATH = `/problem-sets/${PRACTICE_ID}/edit`;
 const SHARE_PATH = `/teach/practice/${PRACTICE_ID}/share`;
@@ -186,11 +183,6 @@ async function loadKit(): Promise<SettingsKit> {
     SharePanel: asComponent(readField(imported, 'SharePanel'), 'SharePanel'),
     DangerPanel: asComponent(readField(imported, 'DangerPanel'), 'DangerPanel'),
   };
-}
-
-function kitSource(): string {
-  if (!existsSync(KIT_FILE)) return '';
-  return readFileSync(KIT_FILE, 'utf8');
 }
 
 function requestUrl(input: RequestInfo | URL): URL {
@@ -835,12 +827,20 @@ describe('danger panel', () => {
     expect(new URLSearchParams(posted?.body ?? '').get('operation')).toBe('delete');
   }
 
-  it('posts a practice delete and leaves for the teach list', async () => {
+  it.each(['', '/d/physics'])('deletes and returns to the teach list within "%s"', async (prefix) => {
     const kit = await loadKit();
-    await confirmDelete(kit, 'practice', `/problem-sets/${PRACTICE_ID}`, '链表练习', '练习');
-    await confirmDelete(kit, 'homework', `/homework/${PRACTICE_ID}/edit`, '一次函数', '作业');
-    await confirmDelete(kit, 'exam', `/contest/${PRACTICE_ID}/edit`, '期末考试', '考试');
-    expect(kitSource()).toMatch(/location\.assign\(\s*(['"`])\/teach\1\s*\)/);
+    const assign = vi.fn();
+    window.history.replaceState(null, '', `${prefix}/teach/practice/${PRACTICE_ID}`);
+    vi.stubGlobal('location', { pathname: window.location.pathname, assign });
+    try {
+      await confirmDelete(kit, 'practice', `${prefix}/problem-sets/${PRACTICE_ID}`, '链表练习', '练习');
+      await confirmDelete(kit, 'homework', `${prefix}/homework/${PRACTICE_ID}/edit`, '一次函数', '作业');
+      await confirmDelete(kit, 'exam', `${prefix}/contest/${PRACTICE_ID}/edit`, '期末考试', '考试');
+      await waitFor(() => expect(assign.mock.calls).toEqual(Array(3).fill([`${prefix}/teach`])));
+    } finally {
+      vi.unstubAllGlobals();
+      window.history.replaceState(null, '', '/');
+    }
   });
 
   it('does not render the danger panel when the teacher cannot delete', async () => {

@@ -11,6 +11,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import {
   applyHydratedCollaborators,
   collaboratorsFromUids,
@@ -88,7 +89,7 @@ function contestValue(contestId: string | null, option: ContestOption | null, un
   if (!contestId) return '纯外部考试';
   return (
     <a
-      href={`/contest/${contestId}`}
+      href={domainPath(`/contest/${contestId}`)}
       className="rounded-sm text-brand-fg outline-none hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
     >
       {contestTitleFact(contestId, option, unavailable)}

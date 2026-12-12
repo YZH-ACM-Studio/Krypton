@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { parseTeachTab, teachPath, teachTabsFor, summarizeSetSettings, teachStatusOf } from '@hydrooj/common';
 import type { TeachStatus, TeachTab, TeachType } from '@hydrooj/common';
 import { Eye, MoreHorizontal } from 'lucide-react';
@@ -247,12 +248,12 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
  switching.current = false;
         }
     }
-    window.history.replaceState(null, '', teachPath(container.type, container.id, next));
+    window.history.replaceState(null, '', domainPath(teachPath(container.type, container.id, next)));
     setTab(next);
   }
 
   const menuItems: MenuItem[] = [
-    { label: '复制为新题目集', href: `/teach/new?copy=${container.type}:${container.id}` },
+    { label: '复制为新题目集', href: domainPath(`/teach/new?copy=${container.type}:${container.id}`) },
   ];
   if (container.links.scoreboard !== null) {
     menuItems.push({ label: '查看排行榜', href: container.links.scoreboard });
@@ -266,7 +267,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       <PageHeader
         breadcrumb={(
           <Breadcrumb items={[
-            { label: '题目集', href: '/teach' },
+            { label: '题目集', href: domainPath('/teach') },
             { label: container.title },
           ]}
           />
@@ -289,7 +290,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         actions={(
           <>
             <Button asChild variant="secondary">
-              <a href={container.links.studentView} target="_blank" rel="noreferrer">
+              <a href={domainPath(container.links.studentView)} target="_blank" rel="noreferrer">
                 <Eye />
                 学生视角
               </a>

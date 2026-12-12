@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { isTeachGroupedByKind, TEACH_KIND_ORDER } from '@hydrooj/common';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
@@ -204,7 +205,7 @@ export function SharedPreviewDialog({ open, onOpenChange, type, id }: SharedPrev
         <DialogFooter>
           <Button variant="secondary" type="button" onClick={() => onOpenChange(false)}>关闭</Button>
           <Button variant="primary" asChild>
-            <a href={`/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`}>
+            <a href={domainPath(`/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`)}>
               <Copy />
               使用这个题目集
             </a>

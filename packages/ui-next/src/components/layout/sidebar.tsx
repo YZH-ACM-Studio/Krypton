@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import {
   Award,
   BarChart3,
@@ -133,7 +134,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
   };
   const teachingCourseNav: NavItem = {
     label: '课程',
-    href: '/teach/courses',
+    href: domainPath('/teach/courses'),
     icon: BookMarked,
     templates: [...courseTemplates, 'teach_courses.html'],
   };
@@ -144,7 +145,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       items: [
         {
           label: '题目集',
-          href: '/teach',
+          href: domainPath('/teach'),
           icon: Layers,
           templates: [
             'teach_main.html',
@@ -306,7 +307,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canManageAnnouncements) {
         adminItems.push({
           label: '公告管理',
-          href: '/admin/announce',
+          href: domainPath('/admin/announce'),
           icon: Megaphone,
           templates: ['admin_announce_list.html', 'admin_announce_edit.html', 'admin_announce_categories.html'],
         });
@@ -346,7 +347,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canManageExamInfrastructure) {
         adminItems.push({
           label: '考试基础设施',
-          href: '/admin/exam-infrastructure',
+          href: domainPath('/admin/exam-infrastructure'),
           icon: HardDriveDownload,
           templates: ['admin_exam_infrastructure.html', 'admin_exam_event.html', 'admin_exam_classroom.html', 'admin_exam_seats.html'],
         });

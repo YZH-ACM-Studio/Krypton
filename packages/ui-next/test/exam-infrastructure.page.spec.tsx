@@ -316,11 +316,14 @@ describe('exam infrastructure workspace', () => {
     expect(typeof posts[0].endAt).toBe('string');
   });
 
-  it('选择比赛后带入时间并保留老师填的名称，计划失败后直接打开已建活动', async () => {
+  it.each(['', '/d/class-a'])('选择比赛后保留老师填的名称，计划失败后在原域 %s 打开已建活动', async (prefix) => {
+    window.history.replaceState(null, '', `${prefix}/admin/exam-infrastructure`);
     const contest = { docId: '66b800000000000000000633', title: '秋季校赛', beginAt: EVENT.startAt, endAt: EVENT.endAt };
     const posted: Record<string, unknown>[] = [];
+    const requests: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).startsWith('/contest?q=')) return json({ tdocs: [contest] });
+      if (String(input).startsWith(`${prefix}/contest?q=`)) return json({ tdocs: [contest] });
+      requests.push(String(input));
       if (init?.method === 'POST') {
         posted.push(JSON.parse(String(init.body)) as Record<string, unknown>);
         if (String(input).endsWith(EVENT.eventId)) return new Response('计划冲突', { status: 409 });
@@ -339,7 +342,9 @@ describe('exam infrastructure workspace', () => {
     await user.keyboard('校赛');
     await user.click(await screen.findByRole('button', { name: /秋季校赛/ }));
     await user.click(screen.getByRole('button', { name: '创建并计划' }));
-    expect(await screen.findByRole('link', { name: '打开已创建的活动' })).toHaveAttribute('href', `/admin/exam-infrastructure/events/${EVENT.eventId}`);
+    expect(await screen.findByRole('link', { name: '打开已创建的活动' })).toHaveAttribute('href', `${prefix}/admin/exam-infrastructure/events/${EVENT.eventId}`);
+    const collection = `${prefix}/api/admin/exam-events`;
+    expect(requests).toEqual([collection, collection, `${collection}/${EVENT.eventId}`]);
     expect(posted).toEqual([
       { type: 'krypton', contestId: contest.docId, title: '一号机房', startAt: EVENT.startAt, endAt: EVENT.endAt,
         schoolId: EVENT.schoolId, collaboratorUids: [] },
@@ -402,9 +407,10 @@ describe('exam infrastructure workspace', () => {
     expect(screen.getByText('外部考试')).toBeInTheDocument();
   });
 
-  it('opens the canonical classroom workspace from the infrastructure page without a second navigation system', async () => {
+  it('活动列表和教室入口均使用当前路径域', async () => {
+    window.history.replaceState(null, '', '/d/class-a/admin/exam-infrastructure');
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input) === '/api/admin/exam-infrastructure/classrooms') {
+      if (String(input) === '/d/class-a/api/admin/exam-infrastructure/classrooms') {
         return json({
           classrooms: [
             {
@@ -423,10 +429,31 @@ describe('exam infrastructure workspace', () => {
     const user = userEvent.setup();
     renderPage({ eventId: null });
 
-    await user.click(await screen.findByRole('button', { name: '教室终端' }));
+    expect(await screen.findByRole('link', { name: /校赛网络保障/ })).toHaveAttribute('href', `/d/class-a/admin/exam-infrastructure/events/${EVENT.eventId}`);
+    await user.click(screen.getByRole('button', { name: '教室终端' }));
     const link = await screen.findByRole('link', { name: /北实 201 机房/ });
-    expect(link).toHaveAttribute('href', '/admin/exam-infrastructure/classrooms/66b800000000000000000701');
+    expect(link).toHaveAttribute('href', '/d/class-a/admin/exam-infrastructure/classrooms/66b800000000000000000701');
     expect(screen.getByText('120 座 · layout r3')).toBeInTheDocument();
+  });
+
+  it('活动详情、策略、终端、执行和关联比赛均在原域读取和跳转', async () => {
+    const contestId = '66b800000000000000000633';
+    const listPath = '/d/class-a/admin/exam-infrastructure';
+    const eventPath = `${listPath}/events/${EVENT.eventId}`;
+    window.history.replaceState(null, '', `${eventPath}?panel=basics`);
+    const api = detailFetch(null, [], { ...EVENT, domainId: 'class-a', type: 'krypton', contestId });
+    const fetchMock = vi.fn((input: RequestInfo | URL) => api(String(input).replace(/^\/d\/class-a\//, '/')));
+    vi.stubGlobal('fetch', fetchMock);
+    const bs = bootstrap({ eventId: EVENT.eventId });
+    bs.domain.id = 'class-a';
+    render(<BootstrapProvider bootstrap={bs}><ExamEventPage /></BootstrapProvider>);
+
+    expect(await screen.findByRole('link', { name: '关联比赛' })).toHaveAttribute('href', `/d/class-a/contest/${contestId}`);
+    expect(screen.getByRole('link', { name: '返回活动列表' })).toHaveAttribute('href', listPath);
+    expect(screen.getByRole('link', { name: '打开座位工作台' })).toHaveAttribute('href', `${eventPath}/seats`);
+    const calls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(calls.every((url) => url.startsWith('/d/class-a/'))).toBe(true);
+    expect(calls).toContain(`/d/class-a/api/admin/exam-policy-templates?eventId=${EVENT.eventId}`);
   });
 
   it('loads an empty classroom collection once instead of polling the launcher', async () => {

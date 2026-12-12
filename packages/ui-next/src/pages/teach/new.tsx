@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { TEACH_KIND_ORDER, examDefinitePaperMax, teachPath } from '@hydrooj/common';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -989,7 +990,8 @@ export function TeachNewPage() {
         const id = created.id;
         if (typeof id !== 'string' || id === '') throw new Error(MISSING_TID);
         flushSync(() => setDirty(false));
-        window.location.assign(card === 'contest' ? teachPath('exam', id, 'overview') : teachPath(card, id, 'problems'));
+        const target = card === 'contest' ? teachPath('exam', id, 'overview') : teachPath(card, id, 'problems');
+        window.location.assign(domainPath(target));
       } catch (error) {
         console.error('teach draft failed', { card, error });
         setSubmitError(messageOf(error, CREATE_FAILED));
@@ -1010,13 +1012,8 @@ export function TeachNewPage() {
         const id = created.id;
         if (typeof id !== 'string' || id === '') throw new Error(MISSING_TID);
         flushSync(() => setDirty(false));
-        window.location.assign(
-          kind === 'contest'
-            ? teachPath('exam', id, 'overview')
-            : kind === 'homework'
-              ? teachPath('homework', id, 'problems')
-              : teachPath('exam', id, 'problems'),
-        );
+        const target = kind === 'contest' ? teachPath('exam', id, 'overview') : teachPath(kind, id, 'problems');
+        window.location.assign(domainPath(target));
       } catch (error) {
         console.error('teach draft copy failed', { type: copy.type, error });
         setSubmitError(messageOf(error, CREATE_FAILED));
@@ -1093,7 +1090,7 @@ export function TeachNewPage() {
         }
       }
       flushSync(() => setDirty(false));
-      window.location.assign(teachPath(type, tid, 'problems'));
+      window.location.assign(domainPath(teachPath(type, tid, 'problems')));
     } catch (error) {
       console.error('teach create failed', { type, error });
       setSubmitError(messageOf(error, CREATE_FAILED));
@@ -1127,7 +1124,7 @@ export function TeachNewPage() {
               <Button variant="ghost" type="button" onClick={() => setCopyOpen(true)}>从已有题目集复制…</Button>
               <div className="flex shrink-0 items-center gap-2">
                 <Button variant="secondary" asChild>
-                  <a href="/teach">取消</a>
+                  <a href={domainPath('/teach')}>取消</a>
                 </Button>
                 <Button variant="primary" type="button" disabled={card === null} onClick={() => setStep(2)}>下一步</Button>
               </div>

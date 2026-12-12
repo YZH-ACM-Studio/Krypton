@@ -15,6 +15,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, presentHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
 import {
@@ -26,6 +27,7 @@ import {
   sourcesAreRequestedSeat,
   type TargetAssignment,
 } from './exam-event/model';
+import { examClassroomPath, examEventPath } from './exam-event/paths';
 
 type AssignmentMode = 'random' | 'studentId';
 
@@ -1111,7 +1113,7 @@ function isKnownHydroClientError(reason: unknown): boolean {
 
 async function apiObject(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const response = await fetchHydroResponse(
-    path,
+    domainPath(path),
     { ...init, credentials: 'include', headers: { Accept: 'application/json', ...(init?.headers || {}) } },
     '座位分配操作失败',
   );
@@ -1681,6 +1683,7 @@ function ClassroomSeatMap({
 
 function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   const path = `/api/admin/exam-events/${eventId}`;
+  const eventHref = examEventPath(eventId);
   const [workspace, setWorkspace] = useState<AssignmentWorkspace | null>(null);
   const [draft, setDraft] = useState<AssignmentMapping[]>([]);
   const [v2Draft, setV2Draft] = useState<AssignmentV2Mapping[]>([]);
@@ -3166,7 +3169,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       description="核对参赛名单和教室，安排座位后配置考试终端。"
     >
       <div className="min-w-0 space-y-4 pb-10">
-        <a href={`/admin/exam-infrastructure/events/${eventId}`} className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
+        <a href={eventHref} className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
           <ArrowLeft className="size-4 shrink-0" /> 返回考试活动
         </a>
         {error ? (
@@ -3421,7 +3424,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                           </span>
                         </label>
                         <a
-                          href={`/admin/exam-infrastructure/classrooms/${classroom.classroomId}`}
+                          href={examClassroomPath(classroom.classroomId)}
                           target="_blank"
                           rel="noreferrer"
                           className="shrink-0 text-sm text-brand-fg underline-offset-4 hover:underline"
@@ -3981,7 +3984,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                   </Button>
                 </div>
               ) : preloginTargetFactsFresh ? (
-                <a className="text-sm text-brand underline" href={`/admin/exam-infrastructure/events/${eventId}?panel=policy`}>
+                <a className="text-sm text-brand underline" href={`${eventHref}?panel=policy`}>
                   前往考试活动设置网络策略
                 </a>
               ) : null}
@@ -4265,7 +4268,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                   外部考试没有受信 Contest 工作台；可继续使用教室或指定终端目标完成网络控制，不创建空名单或伪造票据。
                 </p>
                 <Button asChild className="mt-3" size="sm" variant="secondary">
-                  <a href={`/admin/exam-infrastructure/events/${eventId}`}>返回网络策略与目标</a>
+                  <a href={eventHref}>返回网络策略与目标</a>
                 </Button>
               </div>
             </div>

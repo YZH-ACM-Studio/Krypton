@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import type { TeachType } from '@hydrooj/common';
 import { parseTeachType } from '@hydrooj/common';
 import { buildDocx } from '@/lib/docx';
@@ -8,7 +9,7 @@ import { paperDocxBlocks, parseTeachPaperExport } from './paper-export-model';
 const EXPORT_FAILED = '导出试卷失败。';
 
 export function paperExportPath(type: TeachType, id: string, answers: boolean): string {
-  const path = `/teach/${parseTeachType(type)}/${id}/paper`;
+  const path = domainPath(`/teach/${parseTeachType(type)}/${id}/paper`);
   if (!answers) return path;
   return `${path}?answers=1`;
 }

@@ -2,6 +2,7 @@
  * Compose workspace: toolbar, lock, two panes, and drag between them.
  * The bank and paper panes register with this page's DndContext.
  */
+import { domainPath } from '@/lib/domain-path';
 import {
   DndContext,
   DragOverlay,
@@ -358,7 +359,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   const inPaper = useMemo(() => new Set(state.current.items.map((item) => item.docId)), [state.current.items]);
   const interactiveLocked = state.locked || saving;
   const paneState = interactiveLocked === state.locked ? state : { ...state, locked: true };
-  const destination = teachPath(container.type, container.id, 'problems');
+  const destination = domainPath(teachPath(container.type, container.id, 'problems'));
   const banner = state.locked
     ? lockBanner(container.status, container.type, TEACH_TYPE_NOUN[container.type], payload.examStartedCount)
     : null;

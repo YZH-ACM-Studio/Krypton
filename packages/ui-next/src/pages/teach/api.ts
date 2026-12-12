@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { parseProblemKind, parseTeachType } from '@hydrooj/common';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -42,7 +43,7 @@ function asResponseRecord(value: unknown): Record<string, unknown> {
 }
 
 async function requestJson(path: string, init: RequestInit, fallback: string): Promise<unknown> {
-  const response = await fetchHydroResponse(path, init, fallback);
+  const response = await fetchHydroResponse(domainPath(path), init, fallback);
   if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
   return readResponseJson(response);
 }

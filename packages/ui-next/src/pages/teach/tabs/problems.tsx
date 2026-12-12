@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import type { ProblemKind, TeachTab } from '@hydrooj/common';
 import { teachComposePath } from '@hydrooj/common';
 import { FileDown, PenLine } from 'lucide-react';
@@ -73,7 +74,7 @@ function StandardProblemsTab({ payload }: { payload: TeachWorkbenchPayload }) {
         end={<span className="text-sm text-fg-muted tabular">{paperSummary(paper)}</span>}
       >
         <Button variant="primary" asChild>
-          <a href={teachComposePath(type, id)}>
+          <a href={domainPath(teachComposePath(type, id))}>
             <PenLine />
             编辑题目
           </a>

@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import {
   useId, useRef, useState, type FormEvent, type ReactNode,
 } from 'react';
@@ -199,7 +200,7 @@ function listHref(scope: TeachCourseScope, q: string): string {
   const params = new URLSearchParams();
   params.set('scope', scope);
   if (q !== '') params.set('q', q);
-  return `/teach/courses?${params.toString()}`;
+  return domainPath(`/teach/courses?${params.toString()}`);
 }
 
 function roleLabel(role: TeachCourseRole): string {
@@ -248,7 +249,7 @@ function courseTitle(row: TeachCourseRow): ReactNode {
     <div className="min-w-0">
       <div className="flex min-w-0">
         <a
-          href={`/course/${row.id}/edit`}
+          href={domainPath(`/course/${row.id}/edit`)}
           className="min-w-0 truncate font-medium text-fg hover:underline outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {row.title}
@@ -402,7 +403,7 @@ function CreateCourseDialog({ open, onOpenChange }: { open: boolean; onOpenChang
       const created = await postForm('/course/create', body, CREATE_FAILED);
       const tid = created.tid;
       if (typeof tid !== 'string' || !OBJECT_ID.test(tid)) throw new TypeError('teach_course_create_tid_invalid');
-      window.location.assign(`/course/${tid}/edit`);
+      window.location.assign(domainPath(`/course/${tid}/edit`));
     } catch (error) {
       console.error('teach course create failed', { error });
       setSubmitError(messageOf(error, CREATE_FAILED));
@@ -494,7 +495,7 @@ function CourseList({ payload }: { payload: TeachCourseListPayload }) {
       mobile="stack"
       rows={payload.rows}
       rowKey={(row) => row.id}
-      rowHref={(row) => `/course/${row.id}/edit`}
+      rowHref={(row) => domainPath(`/course/${row.id}/edit`)}
       columns={courseColumns()}
     />
   );
@@ -530,7 +531,7 @@ export function TeachCourseListPage() {
           />
         ) : undefined}
       >
-        <form method="get" action="/teach/courses">
+        <form method="get" action={domainPath('/teach/courses')}>
           <input type="hidden" name="scope" value={payload.scope} />
           <SearchInput
             name="q"

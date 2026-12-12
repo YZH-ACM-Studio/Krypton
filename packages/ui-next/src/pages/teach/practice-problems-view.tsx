@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { teachComposePath } from '@hydrooj/common';
 import {
   ChevronDown,
@@ -55,7 +56,7 @@ function problemHref(pid: string, docId: number): string {
 }
 
 function stageComposeHref(id: string, stageId: number): string {
-  return `${teachComposePath('practice', id)}?stage=${stageId}`;
+  return `${domainPath(teachComposePath('practice', id))}?stage=${stageId}`;
 }
 
 function difficultySummary(items: readonly PaperItem[]): string {
@@ -300,7 +301,7 @@ export function PracticeProblemsView({ payload }: { payload: TeachWorkbenchPaylo
   const composeTargetStageId = activeStage?.id ?? stages[0]?.id ?? null;
   const composeHref = composeTargetStageId !== null
     ? stageComposeHref(id, composeTargetStageId)
-    : teachComposePath('practice', id);
+    : domainPath(teachComposePath('practice', id));
 
   const toggleAccordion = (stageId: number) => {
     setExpandedIds((prev) => (

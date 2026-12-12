@@ -59,12 +59,12 @@ function enter(stats: Stats) {
 }
 function watch(collection: Collection<Document>, stats: Stats, beforeRead?: (filter: Document) => void): RecalcCollection {
     return {
-        find(filter) {
+        find(filter, options) {
             return { toArray: async () => {
                 enter(stats);
                 try {
                     beforeRead?.(filter);
-                    return await collection.find(filter).toArray();
+                    return await collection.find(filter, options).toArray();
                 } finally { stats.active--; }
             } };
         },
@@ -385,7 +385,7 @@ async function main() {
                 } },
                 answers: watch(answers, stats),
                 records: watch(records, stats, (filter) => {
-                    if (!race || triggerSeen || !(filter.setRoundId instanceof ObjectId) || !filter.setRoundId.equals(racedRound._id)) return;
+                    if (!race || triggerSeen || !filter.setRoundId.$in.some((id: ObjectId) => id.equals(racedRound._id))) return;
                     triggerSeen = true;
                     trace.push('bulk-participant-read');
                     releaseJudge();

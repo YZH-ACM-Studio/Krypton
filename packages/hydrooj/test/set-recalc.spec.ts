@@ -18,6 +18,10 @@ function equal(left: unknown, right: unknown): boolean {
     return left === right;
 }
 
+function roundIds(value: ObjectId | { $in: ObjectId[] }) {
+    return value instanceof ObjectId ? [value] : value.$in;
+}
+
 function comparable(value: unknown): number | string {
     if (value instanceof ObjectId) return value.toHexString();
     if (value instanceof Date) return +value;
@@ -27,7 +31,7 @@ function comparable(value: unknown): number | string {
 
 function matches(doc: Document, filter: Document): boolean {
     return Object.entries(filter).every(([key, value]: [string, unknown]) => {
-        const actual: unknown = doc[key];
+        const actual: unknown = key === 'setConfig.revision' ? doc.setConfig.revision : doc[key];
         if (value && typeof value === 'object' && !(value instanceof ObjectId) && !(value instanceof Date)) {
             return Object.entries(value).every(([operator, expected]: [string, unknown]) => {
                 if (operator === '$in') {
@@ -125,11 +129,11 @@ function fixture(count = 1) {
             domainId, roundId: round._id, pid: 1, rawScore: 100, acceptedAt: at(110),
         })), activity, (filter) => {
             assert.equal(filter.domainId, domainId);
-            assert.ok(rounds.some((round) => equal(round._id, filter.roundId)));
+            assert.ok(roundIds(filter.roundId).every((id) => rounds.some((round) => equal(round._id, id))));
         }),
         records: new Collection([], activity, (filter) => {
             assert.equal(filter.domainId, domainId);
-            assert.ok(rounds.some((round) => equal(round._id, filter.setRoundId)), 'unscoped setRoundId');
+            assert.ok(roundIds(filter.setRoundId).every((id) => rounds.some((round) => equal(round._id, id))), 'unscoped setRoundId');
         }),
     };
     const logs: string[] = [];
@@ -155,6 +159,28 @@ it('recalculates affected participants concurrently with a pool bounded by eight
     assert.equal(f.otherStatus.score, 777);
     assert.equal(f.collections.contests.docs[0].statusRecalcToken, undefined);
     assert.match(f.logs[0], /changedPids=1 rounds=19 durationMs=\d+/);
+});
+
+it('reads grading facts once per participant and keeps retake scores and pending judgments separate', async () => {
+    const f = fixture();
+    const [first] = f.rounds;
+    const retry = { ...first, _id: new ObjectId(), roundNo: 2 };
+    f.rounds.push(retry);
+    f.collections.rounds.docs.push(retry);
+    const rid = idAt(140);
+    f.collections.answers.docs.push({ domainId, roundId: retry._id, pid: 1, version: 2, rid: rid.toHexString(),
+        rawScore: 0, status: STATUS.STATUS_WAITING, acceptedAt: at(130) });
+    f.collections.records.docs.push(
+        { domainId, _id: rid, setRoundId: retry._id, pid: 1, setAnswerVersion: 2, score: 60, status: STATUS.STATUS_WRONG_ANSWER, judgeAt: at(160) },
+        { domainId, _id: idAt(151), setRoundId: first._id, pid: 2, status: STATUS.STATUS_JUDGING },
+        { domainId, _id: idAt(152), setRoundId: retry._id, pid: 2, status: STATUS.STATUS_ACCEPTED, score: 80, judgeAt: at(170) },
+    );
+    await recalcSetScores(f.input);
+    assert.deepEqual(f.rounds.map((row) => [row.total, row.judgePending]), [[50, true], [110, false]]);
+    assert.equal(f.collections.answers.docs[1].rawScore, 60);
+    assert.equal(f.statuses[0].score, 110);
+    assert.equal(f.collections.records.filters.length, 1);
+    assert.equal(f.collections.answers.filters.filter((query) => query.pid === undefined).length, 1);
 });
 
 it('counts a judged attempt outside the id window and ignores an unjudged score', async () => {
@@ -183,6 +209,7 @@ it('rescales paper points and preserves locked scores and the grade release sett
         Object.assign(locked, { legacy: { scoreLocked: true }, total: 85, maxPoints: 100, passed: true });
         const original = { ...locked };
         f.collections.answers.docs[0].rawScore = 60;
+        f.collections.records.docs.push({ domainId, setRoundId: current._id, pid: 2, status: STATUS.STATUS_JUDGING });
         f.input.points = { 1: { rawMax: 100, points: 30 }, 2: { rawMax: 100, points: 50, excluded: true } };
         f.input.changedPids = [1, 2];
         await recalcSetScores(f.input);
@@ -191,6 +218,7 @@ it('rescales paper points and preserves locked scores and the grade release sett
         assert.equal(current.passed, true);
         assert.equal(current.detail[1].score, 18);
         assert.equal(current.detail[2], undefined);
+        assert.equal(current.judgePending, false);
         assert.deepEqual(locked, original);
         assert.deepEqual(f.statuses.map((row) => row.score), [18, 85]);
         assert.equal(f.collections.contests.docs[0].setConfig.settings.feedback.gradesReleased, released);
@@ -231,8 +259,8 @@ for (const pick of ['highest_total', 'last_round'] as const) {
         assert.ok(equal(status.setRoundId, selected._id));
         assert.deepEqual(status.detail, selected.detail);
         assert.equal(status.setScoreRevision, selected.scoreRevision);
-        assert.ok(f.collections.answers.filters.every((filter) => !equal(filter.roundId, locked._id)));
-        assert.ok(f.collections.records.filters.every((filter) => !equal(filter.setRoundId, locked._id)));
+        assert.ok(f.collections.answers.filters.every((filter) => roundIds(filter.roundId).every((id) => !equal(id, locked._id))));
+        assert.ok(f.collections.records.filters.every((filter) => roundIds(filter.setRoundId).every((id) => !equal(id, locked._id))));
         assert.equal(f.collections.contests.docs[0].statusRecalcToken, undefined);
         assert.match(f.logs[0], /set score recalc complete lockedRounds=1 /);
     });
@@ -322,6 +350,16 @@ it('stops writes when a newer token and totals appear', async () => {
     assert.equal(f.collections.contests.docs[0].statusRecalcToken, 'newer');
     assert.equal(f.statuses[0].score, 999);
     assert.equal(f.rounds[0].total, 999);
+});
+
+it('keeps the recovery token when settings change before the final acknowledgement', async () => {
+    const f = fixture();
+    f.input.expectedRevision = f.config.revision;
+    f.collections.contests.before = (_filter, update) => {
+        if (update?.$unset) f.config.revision++;
+    };
+    await assert.rejects(recalcSetScores(f.input), /set_recalc_superseded/);
+    assert.equal(typeof f.collections.contests.docs[0].statusRecalcToken, 'string');
 });
 
 it('clears only its own token even when a newer task arrives between the final read and clear', async () => {

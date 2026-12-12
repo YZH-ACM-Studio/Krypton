@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { isRecord, STATUS, type CodeAttempt, type OfficialAnswer } from '@hydrooj/common';
+import { isRecord, STATUS, type CodeAttempt, type OfficialAnswer, type SetPaperPoints } from '@hydrooj/common';
 
 const pending = new Set<number>([
     STATUS.STATUS_WAITING, STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED,
@@ -52,9 +52,10 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
     return attempts;
 }
 
-export function hasPendingSetAttempts(rows: readonly unknown[], answers: readonly OfficialAnswer[] = []): boolean {
+export function hasPendingSetAttempts(rows: readonly unknown[], answers: readonly Pick<OfficialAnswer, 'rid' | 'version'>[] = [], points?: SetPaperPoints): boolean {
     return rows.some((row) => {
         if (!isRecord(row) || typeof row.status !== 'number' || !pending.has(row.status)) return false;
+        if (typeof row.pid === 'number' && points?.[row.pid]?.excluded) return false;
         if (row.setAnswerVersion === undefined) return true;
         const rid = row._id instanceof ObjectId ? row._id.toHexString() : null;
         return rid !== null && answers.some((answer) => answer.rid === rid

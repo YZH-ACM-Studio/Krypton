@@ -241,6 +241,8 @@ it('scores every candidate before selecting the highest whole round and keeps an
     assert.equal(result.detail[1].score, 100);
     assert.equal(first.total, 60);
     assert.equal(other.total, 0);
+    assert.equal(coll('record').reads.length, 1);
+    assert.equal(coll('contest.answers').reads.length, 1);
 });
 
 it('recomputes an older round on late judging before choosing a different existing round', async () => {
@@ -256,7 +258,7 @@ it('recomputes an older round on late judging before choosing a different existi
     assert.ok(result.setRoundId.equals(second._id));
     assert.equal(first.total, 0);
     assert.equal(coll('record').reads.length, 1);
-    assert.ok(coll('record').reads[0].setRoundId.equals(first._id));
+    assert.deepEqual(coll('record').reads[0].setRoundId, { $in: [first._id] });
 });
 
 it('settles a personal deadline and rejects a stale save or code binding', async () => {

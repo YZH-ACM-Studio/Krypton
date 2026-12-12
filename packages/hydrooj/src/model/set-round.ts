@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
-    formalSetEnd, paperMaximum, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, roundPassed, scoreboardRoundMaximum, STATUS,
+    formalSetEnd, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
     roundPersonalEnd, roundTotal, selectRound, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
@@ -12,14 +12,17 @@ import { LocalizedErrorText, localizedErrorText, ValidationError } from '../erro
 import type { RecordDoc, Tdoc } from '../interface';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer } from '../lib/set-answer-grading';
-import { judgedSetAttempts, hasPendingSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
+import { judgedSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { judgedProblemIds, loadPaperProblemFacts, loadSetProblemFacts } from '../lib/set-paper-facts';
 import { setProblemFact } from '../lib/set-problem-fact';
 import type { SetResultVisibility } from '../lib/set-result-visibility';
 import { countSetSubmission, includeRoundProblem, type ParticipantProblemCounts } from '../lib/set-scoreboard-stats';
 import type { ReplayRound } from '../lib/virtual-contest-replay';
-import { setParticipantProjection, setRoundDetail, type ScoredSetRound, type SetParticipantProjection } from '../lib/set-score-projection';
+import {
+    roundScoreProjection, scoreParticipantRounds, setParticipantProjection, setRoundDetail,
+    type ScoreAnswer, type ScoredSetRound, type SetParticipantProjection,
+} from '../lib/set-score-projection';
 import * as contest from './contest';
 import { isTeamBatchFinalizationPending } from './contest-participation';
 import ProblemModel from './problem';
@@ -33,7 +36,6 @@ export interface RoundDoc extends ScoredSetRound {
     tid: ObjectId;
     participantKey: string;
     openSlot?: string;
-    scoreStartedAt?: Date;
     legacy?: {
         sourceRule: string;
         sourceStatusId: ObjectId;
@@ -512,34 +514,33 @@ async function refreshScores(domainId: string, score: Record<number, number> | n
     const pids = [...new Set(refresh.flatMap((round) => round.paperPids))];
     const codePids = judgedProblemIds(await loadSetProblemFacts(ProblemModel, domainId, pids));
     const weights = new Map(pids.map((pid) => [pid, typeof score?.[pid] === 'number' ? score[pid] : 100]));
-    for (const round of refresh) {
-        const records = await record.coll.find({ domainId, setRoundId: round._id }).toArray();
-        const current = await getOfficialAnswers(domainId, round);
-        const graded = answersWithManualGrades(current, records);
-        for (let index = 0; index < graded.length; index++) {
-            if (graded[index].rawScore === current[index].rawScore && graded[index].status === current[index].status) continue;
-            const answer = graded[index];
+    const scores = await scoreParticipantRounds(domainId, refresh, config, { weights, codePids, points }, { answers, records: record.coll });
+    for (const { round, changed, projection } of scores) {
+        for (const answer of changed) {
             const result = await answers.updateOne({ domainId, roundId: round._id, pid: answer.pid, rid: answer.rid, version: answer.version },
                 { $set: { rawScore: answer.rawScore, status: answer.status } });
             if (result.matchedCount !== 1) deny('set_round_conflict');
             logger.info('problem set manual grade recovered domain=%s tid=%s round=%s pid=%d version=%d',
                 domainId, round.tid.toHexString(), round._id.toHexString(), answer.pid, answer.version);
         }
-        Object.assign(round, await writeRoundScore(round, config.settings, judgedSetAttempts(records), weights, codePids,
-            config.revision, hasPendingSetAttempts(records.filter((r) => !points?.[r.pid]?.excluded), graded), points));
+        await persistRoundScore(round, projection);
+        Object.assign(round, projection);
     }
 }
 
-export async function writeRoundScore(round: RoundDoc, settings: SetSettings, attempts: readonly CodeAttempt[], weights: ReadonlyMap<number, number>, codePids: ReadonlySet<number>, revision = round.scoreRevision ?? 0, judgePending = false, points?: SetPaperPoints): Promise<RoundDoc> {
+async function persistRoundScore(round: RoundDoc, update: ReturnType<typeof roundScoreProjection>) {
+    const written = await rounds.updateOne({ domainId: round.domainId, tid: round.tid, _id: round._id }, { $set: update });
+    if (written.matchedCount !== 1) deny('set_round_conflict');
+}
+
+export async function writeRoundScore(round: RoundDoc, settings: SetSettings, attempts: readonly CodeAttempt[],
+    weights: ReadonlyMap<number, number>, codePids: ReadonlySet<number>, revision = round.scoreRevision ?? 0,
+    judgePending = false, points?: SetPaperPoints): Promise<RoundDoc> {
     return withSetParticipantBoundary(round.domainId, round.tid, round.participantKey, async () => {
         if (round.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
         const rows = await getOfficialAnswers(round.domainId, round);
-        const scored = roundTotal(settings, round.paperPids, rows, attempts, weights, codePids, round.scoreStartedAt ?? round.startedAt, pointsForIssuedRound(points, round));
-        const update = { total: scored.total, ...(points && settings.codePolicy !== 'acm' ? { maxPoints: paperMaximum(points, round.paperPids) } : {}), passed: roundPassed(settings, scored.total), accept: scored.accept,
-            penaltySeconds: scored.penaltySeconds, detail: setRoundDetail(scored), scoreRevision: revision,
-            judgePending, scoreDirty: false, statusDirty: true };
-        const written = await rounds.updateOne({ domainId: round.domainId, tid: round.tid, _id: round._id }, { $set: update });
-        if (written.matchedCount !== 1) deny('set_round_conflict');
+        const update = roundScoreProjection(round, { settings, revision }, { weights, codePids, points }, rows, attempts, judgePending);
+        await persistRoundScore(round, update);
         return { ...round, ...update };
     });
 }
@@ -574,8 +575,6 @@ export interface SetScoreReadOptions {
     cutoff?: Date;
     visibility?: (round: RoundDoc, pid: number) => Pick<SetResultVisibility, 'score' | 'verdict'>;
 }
-
-type ScoreAnswer = Pick<OfficialAnswer, 'pid' | 'version' | 'acceptedAt' | 'rawScore' | 'status' | 'rid'>;
 
 async function answersAt(round: RoundDoc, records: readonly RecordDoc[], cutoff: Date | undefined,
     verdictPids: ReadonlySet<number>, counts: ParticipantProblemCounts) {

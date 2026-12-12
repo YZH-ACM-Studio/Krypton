@@ -5,62 +5,49 @@
 
 ## 0. 前置检查
 
-- [ ] 客户端代码 build 通过（Windows CI 绿色）
+监看、审批和录像更新涉及 OJ、Vigil Server、UINext 及媒体节点。选择空场维护窗口，记录四者原版本并确认有可读备份。使用已授权的运维账号，远端提权通过交互终端完成。
+
+1. 先在隔离环境完成[媒体节点验收](srs/README.md)，包括 Linux 二进制、systemd、满载停服、纯监看和两种录像。为组合发布准备匹配的 OJ 和 UINext 制品。
+2. 正常结束全部推流，核对文件和回调。先停 SRS，确认进程成功退出，再停 Vigil。任何停止或封装失败均中止切换并保留现场。
+3. 部署 OJ 和 Vigil Server，确认临时用户接口识别 `approvalId`、SQLite 已创建 `DvrPublish`。启动已验收的 SRS，检查推流和封装回调，再开放配套 UINext。已打开的监考页刷新后再操作。
+4. 用测试考试验证同机换人后旧窗口关闭、审批列表按场次隔离、同一申请重试不重复建号。纯监看不得生成 DVR 文件，手动录制和全程录制需能回放。关闭录制后确认最后一个已封装片段仍归原考生。
+
+
+- [ ] 涉及客户端变更时，Windows CI 通过
 - [ ] `packages/hydrooj/src/{interface.ts,handler/contest.ts,handler/vigil-integration.ts,service/vigil-bridge.ts}` 修改已通过 OJ build
 - [ ] `packages/krypton-vigilguard/{index.ts,src/migration.ts}` 修改已通过 build
 - [ ] `packages/ui-next/src/pages/{contest-manage.tsx,vigil/*}` 构建通过
 - [ ] Vigil server (`ecosystems/KryptonVigilSystem/Server`) 改动通过本机 `uvicorn` 启动检查
-- [ ] 已构建 vendor ffmpeg（按 `Client/deploy/ffmpeg-build.md`）
+- [ ] 涉及客户端打包时，已构建 vendor ffmpeg（按 `Client/deploy/ffmpeg-build.md`）
 - [ ] **生产 mongo 与 sqlite 已备份**（按 CLAUDE.md §3 坑 11 模板）
 
-## 1. SRS 安装到 oj-vigil
+## 1. 媒体节点
 
-```bash
-# 下载 SRS 6.x linux x86_64 binary
-ssh oj-vigil 'SP=jyh521315
-  echo $SP | sudo -S -p "" mkdir -p /opt/srs/objs /opt/srs/conf
-  # 假设已经把 srs 二进制传到 /tmp/srs
-  echo $SP | sudo -S -p "" install -m 755 /tmp/srs /opt/srs/objs/srs
-  echo $SP | sudo -S -p "" useradd -r -s /usr/sbin/nologin srs 2>/dev/null || true
-  echo $SP | sudo -S -p "" mkdir -p /data/vigil/recordings /opt/srs/objs/nginx/html
-  echo $SP | sudo -S -p "" ln -sfn /data/vigil/recordings /opt/srs/objs/nginx/html/recordings
-  echo $SP | sudo -S -p "" chown -R srs:srs /data/vigil/recordings /opt/srs/objs/nginx/html /var/log
-'
+使用 [SRS 6.0.184 固定源码、补丁及部署流程](srs/README.md)，核对各节点的构建清单为 `krypton-dvr-shutdown-v2`。普通发行版和旧补丁会为 `live-nodvr` 写入录像。仅更新 [krypton.conf](srs/krypton.conf) 无法解决此问题。
 
-# 安装配置
-rsync -a /Users/motricseven/Krypton/ops/srs/krypton.conf oj-vigil:/tmp/krypton.conf
-rsync -a /Users/motricseven/Krypton/ops/systemd/srs.service oj-vigil:/tmp/srs.service
-ssh oj-vigil 'SP=jyh521315
-  echo $SP | sudo -S -p "" install -m 644 /tmp/krypton.conf /opt/srs/conf/krypton.conf
-  echo $SP | sudo -S -p "" install -m 644 /tmp/srs.service /etc/systemd/system/srs.service
-  echo $SP | sudo -S -p "" systemctl daemon-reload
-  echo $SP | sudo -S -p "" systemctl enable --now srs
-  echo $SP | sudo -S -p "" systemctl status srs --no-pager
-'
+在节点本机验证 SRS API 及服务状态。
+
+```sh
+curl -fsS http://127.0.0.1:1985/api/v1/summaries
+systemctl status srs --no-pager
 ```
 
-验证：
-
-```bash
-ssh oj-vigil 'curl -s http://127.0.0.1:1985/api/v1/summaries | head -c 500'
-# 应输出 JSON
-```
-
-## 2. Vigil server 同步更新（旧服务器代码 + 新字段 + 新路由）
+## 2. Vigil Server 更新
 
 参考 CLAUDE.md §4.5 Vigil server 代码同步：
 
 ```bash
-rsync -a --delete --exclude='.venv' --exclude='__pycache__' --exclude='data' --exclude='.env' \
+rsync -a --delete --exclude='.git' --exclude='.venv' --exclude='__pycache__' --exclude='data' --exclude='.env' \
   /Users/motricseven/Krypton/ecosystems/KryptonVigilSystem/Server/ \
   oj-vigil:/tmp/vigil-stage/
 
-ssh oj-vigil 'SP=jyh521315
-  echo $SP | sudo -S -p "" rsync -a --delete --exclude=.venv --exclude=data --exclude=.env \
+ssh -t oj-vigil 'set -e
+  sudo -v
+  sudo rsync -a --delete --exclude=.git --exclude=.venv --exclude=data --exclude=.env \
     /tmp/vigil-stage/ /opt/krypton-vigil/
-  echo $SP | sudo -S -p "" systemctl restart krypton-vigil
+  sudo systemctl restart krypton-vigil
 '
-ssh oj-vigil 'sudo tail -100 /var/log/krypton-vigil.log'
+ssh -t oj-vigil 'sudo tail -100 /var/log/krypton-vigil.log'
 ```
 
 启动日志应该包含：
@@ -77,59 +64,22 @@ HLS 反代 + vigil-flv 低延迟 HTTP-FLV 反代到 SRS:8080，ObjectId-trust，
 
 ```bash
 cat ops/caddy/Caddyfile | ssh oj 'cat > /tmp/Caddyfile.new'
-ssh oj 'export SP=zhangzhi93
-  echo $SP | sudo -S -p "" cp /root/.hydro/Caddyfile /data/backup/Caddyfile.$(date +%s).bak
-  echo $SP | sudo -S -p "" /root/.nix-profile/bin/caddy validate --config /tmp/Caddyfile.new --adapter caddyfile \
-    && echo $SP | sudo -S -p "" install -m 644 /tmp/Caddyfile.new /root/.hydro/Caddyfile \
-    && echo $SP | sudo -S -p "" /root/.nix-profile/bin/caddy reload --config /root/.hydro/Caddyfile --adapter caddyfile
+ssh -t oj 'set -e
+  sudo -v
+  sudo cp /root/.hydro/Caddyfile /data/backup/Caddyfile.$(date +%s).bak
+  sudo /root/.nix-profile/bin/caddy validate --config /tmp/Caddyfile.new --adapter caddyfile \
+    && sudo install -m 644 /tmp/Caddyfile.new /root/.hydro/Caddyfile \
+    && sudo /root/.nix-profile/bin/caddy reload --config /root/.hydro/Caddyfile --adapter caddyfile
 '
 ```
 
 > 同步生产→仓库（反向）：`ssh oj 'sudo cat /root/.hydro/Caddyfile' > ops/caddy/Caddyfile`
 
-## 4. OJ 代码增量更新
+## 4. OJ 与 UINext
 
-按 CLAUDE.md §4.4 同时改了 plugin + UI + 新 deps 的模板：
+OJ 代码和前端协议变更使用[组合发布流程](ui-next-release.md)。在独立构建目录准备后端提交及对应前端制品，保留原后端和原 `ui_root`。切换后用 `krypton-ops status` 和站点实际响应核对版本。
 
-```bash
-# 一定要清理生成的 .js / .d.ts（坑 18）
-find packages/hydrooj/src -type f \( -name '*.js' -o -name '*.d.ts' -o -name '*.js.map' \) -delete
-
-# Mac → tempserver 全量同步
-rsync -a --delete --exclude=node_modules --exclude=public/next /Users/motricseven/Krypton/ tempserver:/tmp/Krypton-build/
-
-# tempserver build
-ssh tempserver 'cd /tmp/Krypton-build && bun install && bun run build:ui:production >/dev/null 2>&1'
-
-# 推到 oj
-ssh tempserver 'cd /tmp/Krypton-build && tar c node_modules \
-  framework/*/node_modules packages/*/node_modules \
-  packages/ui-default/public packages/ui-next/public | pigz -3' \
-  | ssh oj 'cat > /tmp/krypton-all.tgz'
-
-rsync -a --delete --exclude=node_modules --exclude=public/next \
-  /Users/motricseven/Krypton/ oj:/tmp/Krypton-stage/
-ssh oj 'export SP=zhangzhi93
-  echo $SP | sudo -S -p "" rsync -a --delete --exclude=node_modules \
-    --exclude=public/next /tmp/Krypton-stage/ /opt/Krypton/
-  cd /opt/Krypton && echo $SP | sudo -S -p "" tar xzf /tmp/krypton-all.tgz
-  rm /tmp/krypton-all.tgz
-  echo $SP | sudo -S -p "" /root/.nix-profile/bin/pm2 restart hydrooj
-'
-ssh oj 'sudo /root/.nix-profile/bin/pm2 logs hydrooj --lines 100 --nostream'
-```
-
-启动日志应该出现：
-
-- `vigilguard migration v2_media_defaults` upgrade count
-- `check-hls-access` route loaded
-
-验证 manifest hash:
-
-```bash
-ssh oj "grep -oE 'assets/index-[A-Za-z0-9_-]+\\.js' /opt/Krypton/packages/ui-next/public/next/manifest.json | head -1"
-# 应当与本地 mac 的 manifest hash 一致
-```
+监考接口要求所选学生的考试会话 ID。教师点手动录制时先检查 `requested`，等监看或续租响应的 `recording` 变成真再确认录制。切换后应核验媒体节点故障会撤下录制中提示。
 
 ## 5. 录像永久保留：禁止安装清理计划
 
@@ -143,7 +93,7 @@ ssh oj "grep -oE 'assets/index-[A-Za-z0-9_-]+\\.js' /opt/Krypton/packages/ui-nex
 
 按 `ops/firewall/README.md` 在 oj-vigil 上配置 UFW，限制 1935/8080/1985 端口。
 
-## 7. 客户端打包
+## 7. 客户端打包（仅客户端改动时）
 
 ```bash
 # 在 Windows CI 上：
@@ -177,10 +127,9 @@ ssh oj "grep -oE 'assets/index-[A-Za-z0-9_-]+\\.js' /opt/Krypton/packages/ui-nex
 
 ## 9. 回滚
 
-按 CLAUDE.md §5 回滚流程：
+后端和前端需配套恢复，保留新产生的录像、会话、审批和数据库记录。
 
 - 客户端：旧版 installer 重新分发
 - Vigil server: `systemctl stop krypton-vigil` + 恢复 `/opt/krypton-vigil.bak`
 - SRS：停止会中断实时推流。原版 6.0.184 的 SIGTERM 会遗留未封装录像，SIGQUIT 又会等待活动推流不退出；必须先读 [SRS 停止与录像协议](srs/README.md)，使用已验证的修复制品并核对 DVR 回调完成。首次替换旧制品前必须先结束全部推流并核对录像，禁止直接停止旧 SRS。
-- hydrooj：恢复 `addon.json.bak` + `pm2 restart hydrooj`
-- mongo migration: `db.system.updateOne({_id:'db.ver-vigilguard'}, {$set:{value:1}})` 把 dbVer 回滚到 v1（不会触发 v2 反向 — 字段保留，不会损坏）
+- OJ 和 UINext 按[组合回滚流程](ui-next-release.md)恢复匹配的后端和原 `ui_root`。

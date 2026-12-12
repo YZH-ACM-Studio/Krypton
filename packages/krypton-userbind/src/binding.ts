@@ -394,7 +394,7 @@ export async function bindByRosterOrQueue(
     if (outcome.kind === 'matched_unbound') {
         const { studentRecord, school } = await bindMatchedStudent(outcome.studentRecord, userId);
         await bindingRequestsColl.updateMany(
-            { domainId, userId, status: 'pending' },
+            { domainId, userId, status: 'pending', claimTempUserId: null },
             {
                 $set: {
                     status: 'rejected',

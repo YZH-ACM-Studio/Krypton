@@ -49,6 +49,7 @@ describe('temporary account claims', () => {
             schoolId,
             studentId: identity.studentIdInput,
             realName: identity.realNameInput,
+            groupIds: [],
             boundUserId: realUid,
         });
 
@@ -133,7 +134,8 @@ describe('temporary account claims', () => {
         expect((await users.findOne({ _id: tempUid }))?.claimedBy).to.equal(realUid);
     });
 
-    it('keeps approval pending and retries the remaining submissions after a partial transfer', async (t) => {
+    it('keeps a partial transfer resumable when the claimant binds through the roster', async (t) => {
+        await client.db('claim_test').collection('userbind.students').updateOne({ schoolId }, { $set: { boundUserId: null } });
         const failure = new Error('record write interrupted');
         const transfer = t.mock.method(records, 'updateMany', async () => {
             await records.updateOne({ uid: tempUid }, { $set: { uid: realUid } });
@@ -143,9 +145,14 @@ describe('temporary account claims', () => {
         expect(await users.findOne({ _id: tempUid })).not.to.have.any.keys('claimedBy', 'claimedAt');
         expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
         transfer.mock.restore();
+        const result = await binding.bindByRosterOrQueue('system', schoolId, realUid, identity.studentIdInput, identity.realNameInput);
+        expect(result.kind).to.equal('bound');
+        expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
+        expect(await records.countDocuments({ uid: tempUid })).to.equal(1);
         await rejects(binding.claimTemporaryAccount(tempUid, 99), framework.ValidationError);
         await binding.approveBindingRequest(requestId, reviewer);
-        expect(await records.countDocuments({ uid: realUid })).to.equal(2);
+        expect(await records.distinct('pid', { uid: realUid })).to.have.members([1, 2]);
+        expect(await records.countDocuments({ uid: tempUid })).to.equal(0);
         expect((await users.findOne({ _id: tempUid }))?.claimedBy).to.equal(realUid);
         expect(await requests.findOne({ _id: requestId })).to.include({ status: 'approved', reviewedBy: reviewer });
     });

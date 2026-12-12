@@ -368,6 +368,9 @@ class CollectDetailHandler extends CollectBaseHandler {
             dueAt: request.dueAt.toISOString(),
             status: request.status,
             member,
+            maxFileBytes: request.maxFileBytes,
+            maxTotalBytes: request.maxTotalBytes,
+            maxFiles: request.maxFiles,
             submitted: submission?.status === 'submitted',
             filled: requiredSlotsFilled(request.slots, files),
             examGate,
@@ -898,9 +901,10 @@ class AdminCollectStatsHandler extends CollectBaseHandler {
     async postNudge(_domainId: string, id: ObjectId) {
         const request = await getRequest(domainIdOf(this), id);
         await assertCanViewCollectOrHide(this.user, request, domainIdOf(this), '无权查看该收集');
-        const uids = await nudgeUnsubmitted(request, actorOf(this));
-        await notifyUids(uids, request.title, collectUrl(this, request._id));
-        await OplogModel.log(this, 'collect.nudge', { requestId: String(id), count: uids.length });
+        const count = await nudgeUnsubmitted(request, actorOf(this), async (uids, current) => {
+            await MessageModel.send(1, uids, `请在截止前提交「${current.title}」的文件\n${this.url('collect_detail', { id })}`, MessageModel.FLAG_UNREAD);
+        });
+        await OplogModel.log(this, 'collect.nudge', { requestId: String(id), count });
         this.back();
     }
 

@@ -7,8 +7,6 @@ import { isRecord } from '@hydrooj/common';
  * the list/detail pages consume after structural narrowing.
  */
 
-export const COLLECT_MAX_FILE_BYTES = 32 * 1024 * 1024;
-
 export type CollectRequestStatus = 'draft' | 'published' | 'closed' | 'archived';
 
 export interface CollectListItem {
@@ -71,6 +69,9 @@ export interface CollectDetailPayload {
   dueAt: string;
   status: CollectRequestStatus;
   member: boolean;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  maxFiles: number;
   submitted: boolean;
   filled: boolean;
   examGate: CollectExamGate;
@@ -307,6 +308,9 @@ function unwrapDetailSource(data: unknown): unknown {
     description: request.description,
     dueAt: request.dueAt,
     status: request.status,
+    maxFileBytes: request.maxFileBytes,
+    maxTotalBytes: request.maxTotalBytes,
+    maxFiles: request.maxFiles,
     slots: request.slots,
     member: data.member,
     submitted: typeof data.submitted === 'boolean' ? data.submitted : submittedFromSubmission,
@@ -330,6 +334,12 @@ export function parseCollectDetailPayload(data: unknown): CollectParseResult<Col
   if (!status) return { ok: false, error: 'status 无效' };
   if (typeof source.submitted !== 'boolean') return { ok: false, error: '缺少 submitted' };
   if (typeof source.member !== 'boolean') return { ok: false, error: '缺少 member' };
+  const { maxFileBytes, maxTotalBytes, maxFiles } = source;
+  if (
+    typeof maxFileBytes !== 'number' || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 ||
+    typeof maxTotalBytes !== 'number' || !Number.isSafeInteger(maxTotalBytes) || maxTotalBytes < maxFileBytes ||
+    typeof maxFiles !== 'number' || !Number.isSafeInteger(maxFiles) || maxFiles < 1
+  ) return { ok: false, error: '文件上传限额无效' };
   if (!Array.isArray(source.slots) || source.slots.length === 0) return { ok: false, error: '缺少 slots 数组' };
   const slots: CollectSlotView[] = [];
   const slotIds = new Set<string>();
@@ -366,6 +376,9 @@ export function parseCollectDetailPayload(data: unknown): CollectParseResult<Col
     dueAt,
     status,
     member: source.member,
+    maxFileBytes,
+    maxTotalBytes,
+    maxFiles,
     submitted: source.submitted,
     filled,
     examGate: examGate.value,

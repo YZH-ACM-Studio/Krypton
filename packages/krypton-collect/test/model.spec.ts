@@ -161,6 +161,25 @@ const filesColl = memoryCollection([
 const stored = new Map<string, Buffer | string>();
 const operations: string[] = [];
 const notifications: number[][] = [];
+const messages = { async send(_sender: number, uids: number[]) { notifications.push(uids); } };
+const storage = {
+    async put(path: string, file: Buffer | string) {
+        stored.set(path, file);
+        return path;
+    },
+    async del(paths: string[]) {
+        for (const path of paths) stored.delete(path);
+    },
+    async signDownloadLink(path: string, name: string) {
+        expect(stored.has(path)).to.equal(true);
+        return `/download/${name}`;
+    },
+    async get(path: string) {
+        const value = stored.get(path);
+        if (!value) throw new Error(`Missing test asset: ${path}`);
+        return Readable.from([typeof value === 'string' ? await readFile(value) : value]);
+    },
+};
 const usersById = new Map<number, { _id: number; hasPerm(perm: bigint): boolean; hasPriv(priv: number): boolean }>();
 let nanoidSeq = 0;
 let students: Array<{
@@ -176,7 +195,7 @@ let groups: Array<{ _id: ObjectId; domainId: string; schoolId: ObjectId }> = [];
 let userbindMissing = false;
 let userbindNoGroups = false;
 
-let hydroUsers: typeof import('../../hydrooj/src/model/user');
+let hydroUsers: typeof import('hydrooj/src/model/user');
 
 function actor(id: number, flags?: { perms?: bigint[]; privs?: number[] }) {
     const priv = (flags?.privs ?? []).reduce((mask, value) => mask | value, 0);
@@ -201,6 +220,7 @@ type TestHandler = HandlerStub & {
     postPublish(domainId: string, id: ObjectId): Promise<void>;
     postSave(domainId: string, id?: ObjectId): Promise<void>;
     postCopy(domainId: string, id: ObjectId): Promise<void>;
+    postNudge(domainId: string, id: ObjectId): Promise<void>;
 };
 const routes = new Map<string, new () => TestHandler>();
 function handler(name: string, user = teacher) {
@@ -256,7 +276,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             Types: { ObjectId, String, Int: Number },
             param: () => () => undefined,
             OplogModel: { async log(_handler: HandlerStub, event: string) { operations.push(event); } },
-            MessageModel: { async send(_sender: number, uids: number[]) { notifications.push(uids); } },
+            MessageModel: messages,
             CreateError: framework.CreateError,
             ForbiddenError: framework.ForbiddenError,
             NotFoundError: framework.NotFoundError,
@@ -265,21 +285,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             PERM,
             PRIV,
             nanoid: (len = 21) => `f${String(++nanoidSeq).padStart(Math.max(len - 1, 1), '0')}`,
-            StorageModel: {
-                async signDownloadLink(path: string, name: string) {
-                    expect(stored.has(path)).to.equal(true);
-                    return `/download/${name}`;
-                },
-                async get(path: string) {
-                    const value = stored.get(path);
-                    if (!value) throw new Error(`Missing test asset: ${path}`);
-                    return Readable.from([typeof value === 'string' ? await readFile(value) : value]);
-                },
-                async put(path: string, file: Buffer | string) {
-                    stored.set(path, file);
-                    return path;
-                },
-            },
+            StorageModel: storage,
             UserModel: {
                 async getById(_domainId: string, uid: number) {
                     return usersById.get(uid) ?? null;
@@ -1019,6 +1025,138 @@ describe('krypton-collect lists', () => {
 });
 
 describe('krypton-collect files', () => {
+    for (const first of ['confirm', 'delete']) {
+        it(`keeps the draft and pack consistent when ${first} starts first`, async (t) => {
+            const request = await createPublished();
+            const bytes = pdf();
+            const { file } = await model.putStudentFile({
+                request, uid: 101, slotId: request.slots[0].id, originalName: 'a.pdf', size: bytes.length, bytes,
+            });
+            const entered = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            const collection = first === 'confirm' ? submissionsColl : filesColl;
+            const update = collection.updateOne;
+            t.mock.method(collection, 'updateOne', async (filter, mutation) => {
+                entered.resolve();
+                await release.promise;
+                return update(filter, mutation);
+            });
+            const confirm = () => model.confirmSubmit(request, 101);
+            const remove = () => model.deleteCurrentFile(request, 101, file.fileId);
+            const started = first === 'confirm' ? confirm() : remove();
+            await entered.promise;
+            const following = first === 'confirm' ? remove() : expectReject(confirm, 'CollectFileRejectedError', '必填');
+            const result = Promise.all([started, following]);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            release.resolve();
+            await result;
+            expect(submissionsColl.docs[0]).to.include({ status: 'draft', submittedAt: null });
+            expect(submissionsColl.docs[0].currentFiles).to.deep.equal([]);
+            const pack = await model.listPackEntries(request);
+            expect(pack.entries).to.deep.equal([]);
+            expect(pack.missing.map((row) => row.uid)).to.deep.equal([101, 102]);
+        });
+    }
+
+    it('shows the same file and total limits it enforces before storage or draft creation', async (t) => {
+        const bytes = pdf('test');
+        const limit = bytes.length;
+        const request = await createPublished({ maxFileBytes: limit, maxTotalBytes: limit, maxFiles: 2 });
+        const page = handler('collect_detail', studentActor);
+        await page.get(domainId, request._id);
+        expect(page.response.body).to.include({ maxFileBytes: limit, maxTotalBytes: limit, maxFiles: 2 });
+        const input = { request, uid: 101, slotId: request.slots[0].id, originalName: 'a.pdf', bytes, size: limit };
+        const oversized = { ...input, bytes: pdf('extra'), size: limit + 1 };
+        const put = t.mock.method(storage, 'put');
+        for (let i = 0; i < 2; i++) {
+            await expectReject(() => model.putStudentFile(oversized), 'CollectFileRejectedError', '文件过大');
+        }
+        expect(put.mock.callCount()).to.equal(0);
+        expect(submissionsColl.docs).to.have.length(0);
+        const { file } = await model.putStudentFile(input);
+        await expectReject(() => model.putStudentFile(input), 'CollectFileRejectedError', '合计大小');
+        await expectReject(() => model.replaceFile({ ...oversized, fileId: file.fileId }), 'CollectFileRejectedError', '文件过大');
+        expect(put.mock.callCount()).to.equal(1);
+        expect(filesColl.docs).to.deep.equal([file]);
+        const replacement = await model.replaceFile({ ...input, fileId: file.fileId });
+        expect(replacement.file.version).to.equal(2);
+    });
+
+    it('discards only the new blob when a rule changes during replacement', async (t) => {
+        const request = await createPublished();
+        const bytes = pdf('original');
+        const input = { request, uid: 101, slotId: request.slots[0].id, originalName: 'a.pdf', bytes, size: bytes.length };
+        const { file, submission } = await model.putStudentFile(input);
+        const put = storage.put;
+        t.mock.method(storage, 'put', async (path, data) => {
+            await put(path, data);
+            await model.updateRequest(domainId, request._id, teacher, request.revision, { maxFileBytes: bytes.length });
+            return path;
+        });
+        const replacement = pdf('replacement');
+        await expectReject(
+            () => model.replaceFile({ ...input, fileId: file.fileId, bytes: replacement, size: replacement.length }),
+            'CollectFileRejectedError', '文件过大',
+        );
+        expect([...stored.entries()]).to.deep.equal([[file.storagePath, bytes]]);
+        expect(filesColl.docs).to.deep.equal([file]);
+        expect(submissionsColl.docs).to.deep.equal([submission]);
+    });
+
+    for (const stage of ['insert', 'retire', 'retire failed', 'insert conflict']) {
+        it(`keeps one active version after replacement with ${stage} interruption`, async (t) => {
+            const request = await createPublished({ maxFiles: 1, slots: [{ title: '报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }] });
+            const bytes = pdf();
+            const input = { request, uid: 101, slotId: request.slots[0].id, originalName: 'a.pdf', size: bytes.length, bytes };
+            const { file } = await model.putStudentFile(input);
+            const insert = filesColl.insertOne;
+            const update = filesColl.updateOne;
+            if (stage === 'insert') {
+                t.mock.method(filesColl, 'insertOne', async (doc) => {
+                    await insert(doc);
+                    throw new Error('insert ack lost');
+                });
+            } else if (stage === 'insert conflict') {
+                t.mock.method(filesColl, 'insertOne', async (doc) => {
+                    await insert({ ...doc, _id: new ObjectId(), uid: 102, storagePath: 'another-path' });
+                    return insert(doc);
+                });
+            } else {
+                t.mock.method(filesColl, 'updateOne').mock.mockImplementationOnce(async (filter, mutation) => {
+                    if (stage === 'retire') await update(filter, mutation);
+                    throw new Error('retire interrupted');
+                });
+            }
+            const replace = () => model.replaceFile({ ...input, originalName: 'b.pdf', fileId: file.fileId });
+            let expectedFile = file;
+            if (stage === 'insert conflict') await expectReject(replace, 'Error', 'duplicate key');
+            else if (stage === 'retire failed') await expectReject(replace, 'Error', 'retire interrupted');
+            else expectedFile = (await replace()).file;
+            if (expectedFile === file) expect([...stored.keys()]).to.deep.equal([file.storagePath]);
+            expect(stored.has(file.storagePath)).to.equal(true);
+            expect(stored.has(expectedFile.storagePath)).to.equal(true);
+            const submitted = await model.confirmSubmit(request, 101);
+            expect(submitted.currentFiles.map((entry) => entry.fileId)).to.deep.equal([expectedFile.fileId]);
+            const pack = await model.listPackEntries(request);
+            expect(pack.entries.map((entry) => entry.fileId)).to.deep.equal([expectedFile.fileId]);
+        });
+    }
+
+    it('checks current quotas again before accepting an existing draft', async () => {
+        const request = await createPublished();
+        const bytes = pdf();
+        const input = { request, uid: 101, slotId: request.slots[0].id, originalName: 'a.pdf', size: bytes.length, bytes };
+        const first = await model.putStudentFile(input);
+        const second = await model.putStudentFile({ ...input, originalName: 'b.pdf' });
+        await model.updateRequest(domainId, request._id, teacher, request.revision, { maxFiles: 1 });
+        await expectReject(() => model.confirmSubmit(request, 101), 'CollectFileRejectedError', '数量');
+        expect(submissionsColl.docs[0].status).to.equal('draft');
+        expect((await model.listPackEntries(request)).entries).to.deep.equal([]);
+        await model.deleteCurrentFile(request, 101, second.file.fileId);
+        await model.confirmSubmit(request, 101);
+        expect((await model.listPackEntries(request)).entries.map((entry) => entry.fileId)).to.deep.equal([first.file.fileId]);
+    });
+
     it('rejects empty, mismatched magic, and over-quota uploads', async () => {
         const published = await createPublished({ maxFiles: 1, slots: [{ title: '报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }] });
         await expectReject(
@@ -1067,6 +1205,7 @@ describe('krypton-collect files', () => {
             'CollectFileRejectedError',
             '数量',
         );
+        expect(stored.size).to.equal(1);
     });
 
     it('stores files, replaces, deletes, confirms, and authorizes downloads', async () => {
@@ -1181,16 +1320,72 @@ describe('krypton-collect nudge', () => {
         });
         await model.confirmSubmit(published, 101);
 
-        const uids = await model.nudgeUnsubmitted(published, teacher);
-        expect(uids).to.deep.equal([102]);
-        await expectReject(() => model.nudgeUnsubmitted(published, teacher), 'CollectNudgeRateError');
-        await expectReject(() => model.nudgeUnsubmitted(published, studentActor), 'CollectForbiddenError');
+        const stats = handler('admin_collect_stats');
+        await stats.postNudge(domainId, published._id);
+        expect(notifications).to.deep.equal([[102]]);
+        await expectReject(() => stats.postNudge(domainId, published._id), 'CollectNudgeRateError');
+        await expectReject(() => handler('admin_collect_stats', studentActor).postNudge(domainId, published._id), 'CollectForbiddenError');
 
         const storedRequest = requestsColl.docs[0];
         storedRequest.lastNudgeAt = new Date(Date.now() - 11 * 60 * 1000);
-        const again = await model.nudgeUnsubmitted(await model.getRequest(domainId, published._id), teacher);
-        expect(again).to.deep.equal([102]);
+        await stats.postNudge(domainId, published._id);
+        expect(notifications).to.deep.equal([[102], [102]]);
     });
+
+    ['files', 'signing'].forEach((kind) => {
+        it(`does not charge a failed ${kind} nudge and only sends once on concurrent retries`, async (t) => {
+            const admin = actor(9, { privs: [PRIV.PRIV_EDIT_SYSTEM] });
+            const request = kind === 'files' ? await createPublished() : await model.createRequest(domainId, admin._id, {
+                kind: 'signing', title: '签署', schoolId, groupIds: [groupId], dueAt: futureDate(),
+            }, admin);
+            if (kind === 'signing') {
+                requestsColl.docs[0].status = 'published';
+                students.forEach((student) => { student._id = new ObjectId(); });
+            }
+            const route = kind === 'files' ? 'admin_collect_stats' : 'admin_collect_sign';
+            const nudge = () => handler(route, admin).postNudge(domainId, request._id);
+            const send = t.mock.method(messages, 'send');
+            send.mock.mockImplementationOnce(async () => { throw new Error('message insert failed'); });
+            await expectReject(nudge, 'Error', 'message insert failed');
+            expect(operations).to.deep.equal([]);
+            expect(notifications).to.deep.equal([]);
+            expect(requestsColl.docs[0].lastNudgeAt).to.equal(null);
+            const results = await Promise.allSettled([nudge(), nudge()]);
+            expect(results.map((r) => r.status === 'fulfilled' ? 'sent' : r.reason.name).sort())
+                .to.deep.equal(['CollectNudgeRateError', 'sent']);
+            expect(notifications).to.deep.equal([[101, 102]]);
+            expect(operations).to.deep.equal([kind === 'files' ? 'collect.nudge' : 'collect.signing.nudge']);
+        });
+    });
+
+    it('does not start a cooldown if no one needs a reminder', async () => {
+        const request = await createPublished();
+        const stats = handler('admin_collect_stats');
+        students[1].groupIds = [];
+        await submitPdf(request, 101, 'a.pdf', pdf());
+        await stats.postNudge(domainId, request._id);
+        expect(requestsColl.docs[0].lastNudgeAt).to.equal(null);
+        students[1].groupIds = [groupId];
+        await stats.postNudge(domainId, request._id);
+        expect(notifications).to.deep.equal([[102]]);
+    });
+
+    for (const committed of [false, true]) {
+        it(`only delivers once when the cooldown write fails (committed=${committed})`, async (t) => {
+            const request = await createPublished();
+            const update = requestsColl.updateOne;
+            t.mock.method(requestsColl, 'updateOne').mock.mockImplementationOnce(async (filter, mutation) => {
+                if (committed) await update(filter, mutation);
+                throw new Error('cooldown interrupted');
+            });
+            const nudge = () => handler('admin_collect_stats').postNudge(domainId, request._id);
+            const outcomes = await Promise.allSettled([nudge(), nudge()]);
+            expect(outcomes.filter((row) => row.status === 'fulfilled')).to.have.length(1);
+            expect(notifications).to.deep.equal([[101, 102]]);
+            expect(operations).to.deep.equal(['collect.nudge']);
+            await expectReject(nudge, 'CollectNudgeRateError');
+        });
+    }
 });
 
 describe('krypton-collect naming Rev.2', () => {

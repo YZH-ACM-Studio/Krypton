@@ -28,7 +28,6 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import {
   acceptFromSlot,
-  COLLECT_MAX_FILE_BYTES,
   collectDueMs,
   collectFileHref,
   isCollectWindowClosed,
@@ -280,18 +279,24 @@ export function CollectListPage() {
 
 function SlotFiles({
   requestId,
+  maxFileBytes,
+  remainingBytes,
   slot,
   files,
   open,
+  busy,
   replacingFileId,
   busyFileId,
   onReplace,
   onDelete,
 }: {
   requestId: string;
+  maxFileBytes: number;
+  remainingBytes: number;
   slot: CollectSlotView;
   files: CollectCurrentFileView[];
   open: boolean;
+  busy: boolean;
   replacingFileId: string | null;
   busyFileId: string | null;
   onReplace: (fileId: string) => void;
@@ -304,6 +309,7 @@ function SlotFiles({
     <ul className="flex flex-col gap-1.5">
       {files.map((file) => {
         const assignedName = file.assignedName || file.originalName;
+        const replacementBytes = Math.min(maxFileBytes, remainingBytes + file.size);
         return (
           <li key={file.fileId} className="min-w-0 rounded-md bg-surface-sunken px-2.5 py-2 text-xs">
             <div className="flex min-w-0 flex-wrap items-start gap-2">
@@ -325,7 +331,7 @@ function SlotFiles({
                 </Button>
                 {open ? (
                   <>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => onReplace(file.fileId)}>
+                    <Button type="button" variant="ghost" size="sm" disabled={busy || replacementBytes <= 0} onClick={() => onReplace(file.fileId)}>
                       替换
                     </Button>
                     <Button
@@ -334,7 +340,7 @@ function SlotFiles({
                       size="sm"
                       iconOnly
                       loading={busyFileId === file.fileId}
-                      disabled={busyFileId === file.fileId}
+                      disabled={busy}
                       onClick={() => onDelete(file)}
                       aria-label={`删除${file.originalName}`}
                     >
@@ -349,7 +355,7 @@ function SlotFiles({
                 <FileUploader
                   endpoint={`/collect/${encodeURIComponent(requestId)}`}
                   meta={{ operation: 'replace_file', slotId: slot.id, fileId: file.fileId }}
-                  maxFileSize={COLLECT_MAX_FILE_BYTES}
+                  maxFileSize={replacementBytes}
                   maxFiles={1}
                   uploadConcurrency={1}
                   retryOnFailure={false}
@@ -424,9 +430,13 @@ export function CollectDetailPage() {
   const open = !closed && data.member;
   const examLocked = data.examGate.locked;
   const writable = open && !examLocked;
+  const busy = confirming || busyFileId !== null;
+  const usedBytes = data.currentFiles.reduce((sum, file) => sum + file.size, 0);
+  const remainingBytes = data.maxTotalBytes - usedBytes;
+  const remainingFiles = data.maxFiles - data.currentFiles.length;
 
   const confirm = async () => {
-    if (confirming || !writable || data.submitted || !data.filled) return;
+    if (busy || !writable || data.submitted || !data.filled) return;
     setConfirming(true);
     setActionError('');
     try {
@@ -439,7 +449,7 @@ export function CollectDetailPage() {
   };
 
   const deleteFile = async (file: CollectCurrentFileView) => {
-    if (!writable || busyFileId) return;
+    if (!writable || busy) return;
     setBusyFileId(file.fileId);
     setActionError('');
     try {
@@ -492,7 +502,7 @@ export function CollectDetailPage() {
                   variant="primary"
                   size="sm"
                   className="min-h-11"
-                  disabled={!data.filled || confirming}
+                  disabled={!data.filled || busy}
                   loading={confirming}
                   onClick={() => void confirm()}
                 >
@@ -521,6 +531,11 @@ export function CollectDetailPage() {
         {writable && !data.submitted && !data.filled ? (
           <Alert tone="warning">请先为每个必填槽上传文件，再点确认提交。</Alert>
         ) : null}
+        {writable ? (
+          <p className="text-sm text-fg-subtle tabular">
+            单文件上限 {formatSize(data.maxFileBytes)} · 已用 {formatSize(usedBytes)} / {formatSize(data.maxTotalBytes)} · 共 {data.currentFiles.length} / {data.maxFiles} 个文件
+          </p>
+        ) : null}
       </div>
 
       {actionError ? <Alert tone="danger">{actionError}</Alert> : null}
@@ -533,6 +548,7 @@ export function CollectDetailPage() {
 
       {data.slots.map((slot) => {
         const files = filesForSlot(data.currentFiles, slot.id);
+        const availableFiles = Math.min(slot.maxFiles - files.length, remainingFiles);
         return (
           <Panel
             key={slot.id}
@@ -552,22 +568,25 @@ export function CollectDetailPage() {
             <div className="flex flex-col gap-3">
               <SlotFiles
                 requestId={data._id}
+                maxFileBytes={data.maxFileBytes}
+                remainingBytes={remainingBytes}
                 slot={slot}
                 files={files}
                 open={writable}
+                busy={busy}
                 replacingFileId={replacingFileId}
                 busyFileId={busyFileId}
                 onReplace={(fileId) => setReplacingFileId((current) => (current === fileId ? null : fileId))}
                 onDelete={(file) => void deleteFile(file)}
               />
-              {writable && files.length < slot.maxFiles ? (
+              {writable && availableFiles > 0 && remainingBytes > 0 ? (
                 <div className="flex flex-col gap-2">
                   <p className="break-all text-xs text-fg-subtle">将保存为 {slot.nextAssignedName}</p>
                   <FileUploader
                     endpoint={`/collect/${encodeURIComponent(data._id)}`}
                     meta={{ operation: 'upload_file', slotId: slot.id }}
-                    maxFileSize={COLLECT_MAX_FILE_BYTES}
-                    maxFiles={slot.maxFiles - files.length}
+                    maxFileSize={Math.min(data.maxFileBytes, remainingBytes)}
+                    maxFiles={availableFiles}
                     uploadConcurrency={1}
                     retryOnFailure={false}
                     accept={acceptFromSlot(slot)}
@@ -586,7 +605,7 @@ export function CollectDetailPage() {
             type="button"
             variant="secondary"
             className="min-h-11"
-            disabled={!data.filled || confirming}
+            disabled={!data.filled || busy}
             loading={confirming}
             onClick={() => void confirm()}
           >

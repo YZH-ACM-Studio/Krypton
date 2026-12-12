@@ -1122,13 +1122,12 @@ export async function ensureSubmission(
     uid: number,
 ): Promise<CollectSubmissionDoc> {
     assertDomainId(domainId);
-    if (collectKind(request) === 'signing') throw new CollectForbiddenError('请通过文档签署入口完成签署');
     if (request.domainId !== domainId) throw new CollectNotFoundError();
     assertSafeUid(uid);
-    const existing = await submissionsColl.findOne({ domainId, requestId: request._id, uid });
-    if (existing) return existing;
     assertOpenWindow(request);
     if (!(await isAudienceMember(domainId, uid, request))) throw new CollectForbiddenError('不在收集名单中');
+    const existing = await submissionsColl.findOne({ domainId, requestId: request._id, uid });
+    if (existing) return existing;
     const now = new Date();
     const doc: CollectSubmissionDoc = {
         _id: new ObjectId(),
@@ -1177,23 +1176,30 @@ async function loadUploadBody(
     rejectFile('缺少文件内容');
 }
 
+type FileUsage = Pick<CollectCurrentFileRef, 'slotId' | 'size'>;
+
 interface PreparedUpload {
-    request: CollectRequestDoc;
     uid: number;
-    slot: CollectSlot;
+    slotId: string;
     originalName: string;
     ext: CollectAllowedExt;
     size: number;
     sha256: string;
     fileId: string;
     storagePath: string;
-    body: Buffer | string | null;
-    replacing: CollectFileDoc | null;
+    body: Buffer | string;
+    replacingFileId?: string;
+    planned: FileUsage[];
+}
+
+interface UploadOptions {
+    existing?: Pick<AddFileMetaInput, 'fileId' | 'storagePath'>;
+    replacingFileId?: string;
 }
 
 async function prepareUpload(
     input: PutStudentFileInput,
-    opts: { fileId?: string; storagePath?: string; replacingFileId?: string; putStorage: boolean },
+    opts: UploadOptions,
 ): Promise<PreparedUpload> {
     const request = await loadRequest(input.request.domainId, input.request._id);
     assertOpenWindow(request);
@@ -1205,75 +1211,67 @@ async function prepareUpload(
     if (!slot) rejectFile('槽位不存在');
     const originalName = displayName(input.originalName);
     if (!Number.isFinite(input.size) || input.size <= 0) rejectFile('空文件');
-    if (input.size > COLLECT_HARD_MAX_FILE_BYTES) rejectFile('文件过大');
+    const currentFiles = await loadCurrentFiles(request.domainId, request._id, input.uid);
+    if (opts.replacingFileId !== undefined && !currentFiles.some((file) => file.fileId === opts.replacingFileId && file.slotId === slot.id)) {
+        rejectFile('只能替换当前槽位中的文件');
+    }
+    const planned = [
+        ...currentFiles.filter((file) => file.fileId !== opts.replacingFileId),
+        { slotId: slot.id, size: input.size },
+    ];
+    assertFileCapacity(request, planned);
     if (typeof input.tempPath === 'string' && input.tempPath) {
         const info = await stat(input.tempPath);
         if (info.size !== input.size) rejectFile('文件大小不一致');
-        if (info.size > COLLECT_HARD_MAX_FILE_BYTES) rejectFile('文件过大');
     }
     const loaded = await loadUploadBody(input.bytes, input.tempPath);
     assertOpenWindow(request);
     if (input.size !== loaded.size) rejectFile('文件大小不一致');
     if (input.sha256 && input.sha256 !== loaded.sha256) rejectFile('文件校验失败');
-    let replacing: CollectFileDoc | null = null;
-    if (opts.replacingFileId) {
-        const currentFiles = await loadCurrentFiles(request.domainId, request._id, input.uid);
-        replacing = currentFiles.find((file) => file.fileId === opts.replacingFileId) || null;
-        if (!replacing || replacing.slotId !== slot.id) rejectFile('只能替换当前槽位中的文件');
-    }
     const validated = assertUploadAllowed({
         filename: originalName,
         size: loaded.size,
         slot,
         header: loaded.header,
     });
-    const fileId = opts.fileId ? asFileId(opts.fileId) : nanoid(16);
-    const path = opts.storagePath || storagePath(request.domainId, request._id, input.uid, fileId);
-    const expected = storagePath(request.domainId, request._id, input.uid, fileId);
-    if (path !== expected) rejectFile('存储路径不合法');
+    const fileId = opts.existing ? asFileId(opts.existing.fileId) : nanoid(16);
+    const path = storagePath(request.domainId, request._id, input.uid, fileId);
+    if (opts.existing && path !== opts.existing.storagePath) rejectFile('存储路径不合法');
     return {
-        request,
         uid: input.uid,
-        slot,
+        slotId: slot.id,
         originalName: validated.originalName,
         ext: validated.ext,
         size: loaded.size,
         sha256: loaded.sha256,
         fileId,
         storagePath: path,
-        body: opts.putStorage ? loaded.body : null,
-        replacing,
+        body: loaded.body,
+        replacingFileId: opts.replacingFileId,
+        planned,
     };
 }
 
-function assertUploadCapacity(
-    request: CollectRequestDoc,
-    slot: CollectSlot,
-    counted: CollectFileDoc[],
-    size: number,
-): void {
-    const currentCountInSlot = counted.filter((file) => file.slotId === slot.id).length;
-    const currentTotalBytes = counted.reduce((sum, file) => sum + file.size, 0);
-    if (size > COLLECT_HARD_MAX_FILE_BYTES || size > request.maxFileBytes) rejectFile('文件过大');
-    if (currentTotalBytes + size > COLLECT_HARD_MAX_TOTAL_BYTES || currentTotalBytes + size > request.maxTotalBytes) {
-        rejectFile('合计大小超限');
+function assertFileCapacity(request: CollectRequestDoc, files: readonly FileUsage[]): void {
+    if (files.length > COLLECT_HARD_MAX_FILES || files.length > request.maxFiles) rejectFile('文件数量超限');
+    let total = 0;
+    for (const file of files) {
+        if (file.size > COLLECT_HARD_MAX_FILE_BYTES || file.size > request.maxFileBytes) rejectFile('文件过大');
+        total += file.size;
     }
-    if (currentCountInSlot >= slot.maxFiles) rejectFile('该槽位文件数量超限');
-    if (counted.length >= COLLECT_HARD_MAX_FILES || counted.length >= request.maxFiles) rejectFile('文件数量超限');
+    if (total > COLLECT_HARD_MAX_TOTAL_BYTES || total > request.maxTotalBytes) rejectFile('合计大小超限');
+    for (const slot of request.slots) {
+        if (files.filter((file) => file.slotId === slot.id).length > slot.maxFiles) rejectFile('该槽位文件数量超限');
+    }
 }
 
-async function insertPreparedFile(prepared: PreparedUpload): Promise<{ file: CollectFileDoc; submission: CollectSubmissionDoc }> {
-    const request = await loadRequest(prepared.request.domainId, prepared.request._id);
+async function insertPreparedFile(request: CollectRequestDoc, prepared: PreparedUpload) {
     assertOpenWindow(request);
-    const slot = request.slots.find((item) => item.id === prepared.slot.id);
+    const slot = request.slots.find((item) => item.id === prepared.slotId);
     if (!slot) rejectFile('槽位不存在');
     if (!slot.allowedExt.includes(prepared.ext)) rejectFile('不允许的文件类型');
-    const currentFiles = await loadCurrentFiles(request.domainId, request._id, prepared.uid);
-    const replacing = prepared.replacing
-        ? currentFiles.find((file) => file.fileId === prepared.replacing?.fileId && file.slotId === slot.id) || null
-        : null;
-    if (prepared.replacing && !replacing) rejectFile('只能替换当前槽位中的文件');
-    const counted = replacing ? currentFiles.filter((file) => file.fileId !== replacing.fileId) : currentFiles;
+    // The student lock protects retained files. The teacher may have edited the rules during storage I/O.
+    assertFileCapacity(request, prepared.planned);
     const submission = await ensureSubmission(request.domainId, request, prepared.uid);
     const now = new Date();
     const file: CollectFileDoc = {
@@ -1289,67 +1287,74 @@ async function insertPreparedFile(prepared: PreparedUpload): Promise<{ file: Col
         size: prepared.size,
         sha256: prepared.sha256,
         ext: prepared.ext,
-        version: await nextFileVersion(request.domainId, request._id, prepared.uid, prepared.slot.id),
+        version: await nextFileVersion(request.domainId, request._id, prepared.uid, prepared.slotId),
         current: true,
         createdAt: now,
     };
-    assertUploadCapacity(request, slot, counted, prepared.size);
-    await filesColl.insertOne(file);
-    if (replacing) {
-        const unmarked = await filesColl.updateOne(
-            {
-                domainId: request.domainId,
-                requestId: request._id,
-                uid: prepared.uid,
-                fileId: replacing.fileId,
-                current: true,
-            },
-            { $set: { current: false } },
-        );
-        if (unmarked.matchedCount !== 1) {
-            await filesColl.updateOne(
-                {
-                    domainId: request.domainId,
-                    requestId: request._id,
-                    uid: prepared.uid,
-                    fileId: file.fileId,
-                    current: true,
-                },
-                { $set: { current: false } },
-            );
-            throw new CollectFileRejectedError('原文件已不是当前版本');
+    try {
+        await filesColl.insertOne(file);
+    } catch (error) {
+        // Match the full write, including the generated _id. A duplicate fileId alone is a conflict.
+        if (!(await filesColl.findOne(file))) throw error;
+        console.warn(`[krypton-collect] recovered file insertion request=${request._id} file=${file.fileId}`);
+    }
+    if (prepared.replacingFileId !== undefined) {
+        const previous = {
+            domainId: request.domainId,
+            requestId: request._id,
+            uid: prepared.uid,
+            slotId: slot.id,
+            fileId: prepared.replacingFileId,
+        };
+        try {
+            const unmarked = await filesColl.updateOne({ ...previous, current: true }, { $set: { current: false } });
+            if (unmarked.matchedCount !== 1) throw new CollectFileRejectedError('原文件已不是当前版本');
+        } catch (error) {
+            if (error instanceof CollectFileRejectedError || !(await filesColl.findOne({ ...previous, current: false }))) {
+                const reverted = await filesColl.deleteOne(file);
+                if (reverted.deletedCount !== 1) throw new Error(`Collect replacement rollback failed file=${file.fileId}`, { cause: error });
+                throw error;
+            }
+            console.warn(`[krypton-collect] recovered file replacement request=${request._id} file=${file.fileId}`);
         }
     }
     return { file, submission: await syncSubmissionFiles(request, submission) };
 }
 
-export async function putStudentFile(input: PutStudentFileInput): Promise<{ file: CollectFileDoc; submission: CollectSubmissionDoc }> {
-    return withCollectLock(collectUserLockKey(input.request.domainId, String(input.request._id), input.uid), async () => {
-        const prepared = await prepareUpload(input, { putStorage: true });
-        await StorageModel.put(prepared.storagePath, prepared.body as Buffer | string, input.uid);
-        return insertPreparedFile(prepared);
+async function saveStudentFile(input: PutStudentFileInput, opts: UploadOptions) {
+    const { domainId, _id } = input.request;
+    return withCollectLock(collectUserLockKey(domainId, String(_id), input.uid), async () => {
+        const prepared = await prepareUpload(input, opts);
+        const commit = () => withLockedRequest(domainId, _id, (request) => insertPreparedFile(request, prepared));
+        if (opts.existing) return commit();
+        const path = prepared.storagePath;
+        await StorageModel.put(path, prepared.body, input.uid);
+        try {
+            return await commit();
+        } catch (error) {
+            // A lost insert acknowledgement can leave a valid file reference.
+            try {
+                if (!(await filesColl.findOne({ storagePath: path }))) await StorageModel.del([path], input.uid);
+            } catch (cleanupError) {
+                throw new AggregateError([error, cleanupError], `Collect upload cleanup failed request=${_id} file=${prepared.fileId}`);
+            }
+            throw error;
+        }
     });
+}
+
+export function putStudentFile(input: PutStudentFileInput) {
+    return saveStudentFile(input, {});
 }
 
 export const addFile = putStudentFile;
 
-export async function addFileMeta(input: AddFileMetaInput): Promise<{ file: CollectFileDoc; submission: CollectSubmissionDoc }> {
-    return withCollectLock(collectUserLockKey(input.request.domainId, String(input.request._id), input.uid), async () => {
-        const prepared = await prepareUpload(input, {
-            fileId: input.fileId,
-            storagePath: input.storagePath,
-            putStorage: false,
-        });
-        return insertPreparedFile(prepared);
-    });
+export function addFileMeta(input: AddFileMetaInput) {
+    return saveStudentFile(input, { existing: input });
 }
 
-export async function replaceFile(input: ReplaceFileInput): Promise<{ file: CollectFileDoc; submission: CollectSubmissionDoc }> {
-    return withCollectLock(collectUserLockKey(input.request.domainId, String(input.request._id), input.uid), async () => {
-        const prepared = await prepareUpload(input, { putStorage: true, replacingFileId: input.fileId });
-        await StorageModel.put(prepared.storagePath, prepared.body as Buffer | string, input.uid);
-        return insertPreparedFile(prepared);
-    });
+export function replaceFile(input: ReplaceFileInput) {
+    return saveStudentFile(input, { replacingFileId: input.fileId });
 }
 
 export async function deleteCurrentFile(
@@ -1374,13 +1379,19 @@ export async function deleteCurrentFile(
 }
 
 export async function confirmSubmit(requestInput: CollectRequestDoc, uid: number): Promise<CollectSubmissionDoc> {
-    return withLockedRequest(requestInput.domainId, requestInput._id, async (request) => {
+    const { domainId, _id } = requestInput;
+    return withCollectLock(collectUserLockKey(domainId, String(_id), uid), () =>
+        withLockedRequest(domainId, _id, (request) => confirmCurrentFiles(request, uid)));
+}
+
+async function confirmCurrentFiles(request: CollectRequestDoc, uid: number): Promise<CollectSubmissionDoc> {
     assertOpenWindow(request);
     assertSafeUid(uid);
     if (!(await isAudienceMember(request.domainId, uid, request))) throw new CollectForbiddenError('不在收集名单中');
     const submission = await submissionsColl.findOne({ domainId: request.domainId, requestId: request._id, uid });
     if (!submission) rejectFile('尚未上传文件');
     const currentFiles = (await loadCurrentFiles(request.domainId, request._id, uid)).map(toCurrentRef);
+    assertFileCapacity(request, currentFiles);
     if (!requiredSlotsFilled(request.slots, currentFiles)) rejectFile('必填槽位尚未交齐');
     if (submission.status === 'submitted') {
         await submissionsColl.updateOne(
@@ -1400,7 +1411,6 @@ export async function confirmSubmit(requestInput: CollectRequestDoc, uid: number
         throw new CollectRevisionConflictError();
     }
     return { ...submission, status: 'submitted', submittedAt: now, currentFiles, updatedAt: now };
-    });
 }
 
 export async function getFileForDownload(
@@ -1699,22 +1709,7 @@ export function listSubmittedCsvRows(entries: CollectPackFileEntry[]): CollectSu
     }));
 }
 
-export async function nudgeUnsubmitted(requestInput: CollectRequestDoc, actor: CollectActor): Promise<number[]> {
-    const request = await loadRequest(requestInput.domainId, requestInput._id);
-    assertCanView(actor, request);
-    if (request.status !== 'published' && request.status !== 'closed') {
-        throw new CollectForbiddenError('只有已发布或已关闭的收集可以催交');
-    }
-    const cutoff = new Date(Date.now() - COLLECT_NUDGE_COOLDOWN_MS);
-    const result = await requestsColl.updateOne(
-        {
-            domainId: request.domainId,
-            _id: request._id,
-            $or: [{ lastNudgeAt: null }, { lastNudgeAt: { $lte: cutoff } }],
-        },
-        { $set: { lastNudgeAt: new Date(), lastNudgeBy: actor._id } },
-    );
-    if (result.matchedCount !== 1) throw new CollectNudgeRateError();
+async function nudgeRecipients(request: CollectRequestDoc): Promise<number[]> {
     if (collectKind(request) === 'signing') {
         const { signingProgress } = require('./signing-model') as typeof import('./signing-model');
         const progress = await signingProgress(request);
@@ -1732,4 +1727,46 @@ export async function nudgeUnsubmitted(requestInput: CollectRequestDoc, actor: C
         .toArray();
     const submitted = new Set(submissions.map((row) => row.uid));
     return audience.map((student) => student.boundUserId).filter((uid) => !submitted.has(uid));
+}
+
+export async function nudgeUnsubmitted(
+    requestInput: CollectRequestDoc,
+    actor: CollectActor,
+    send: (uids: number[], request: CollectRequestDoc) => Promise<void>,
+): Promise<number> {
+    return withLockedRequest(requestInput.domainId, requestInput._id, async (request) => {
+        assertCanView(actor, request);
+        if (request.status !== 'published' && request.status !== 'closed') {
+            throw new CollectForbiddenError('只有已发布或已关闭的收集可以催交');
+        }
+        if (request.lastNudgeAt && Date.now() - request.lastNudgeAt.getTime() < COLLECT_NUDGE_COOLDOWN_MS) {
+            throw new CollectNudgeRateError();
+        }
+        const uids = await nudgeRecipients(request);
+        if (!uids.length) return 0;
+        // Reserve before sending so a later database failure cannot trigger a second broadcast.
+        const key = { domainId: request.domainId, _id: request._id };
+        const previous = { lastNudgeAt: request.lastNudgeAt, lastNudgeBy: request.lastNudgeBy };
+        const reservation = { lastNudgeAt: new Date(), lastNudgeBy: actor._id };
+        try {
+            const result = await requestsColl.updateOne({ ...key, ...previous }, { $set: reservation });
+            if (result.matchedCount !== 1) throw new CollectNudgeRateError();
+        } catch (error) {
+            if (error instanceof CollectNudgeRateError || !(await requestsColl.findOne({ ...key, ...reservation }))) throw error;
+            console.warn(`[krypton-collect] recovered nudge reservation request=${request._id} actor=${actor._id}`);
+        }
+        try {
+            await send(uids, request);
+        } catch (error) {
+            console.error(`[krypton-collect] nudge failed request=${request._id} actor=${actor._id} count=${uids.length}`, error);
+            try {
+                const reverted = await requestsColl.updateOne({ ...key, ...reservation }, { $set: previous });
+                if (reverted.matchedCount !== 1) throw new CollectRevisionConflictError();
+            } catch (rollbackError) {
+                throw new AggregateError([error, rollbackError], `Collect nudge rollback failed request=${request._id}`);
+            }
+            throw error;
+        }
+        return uids.length;
+    });
 }

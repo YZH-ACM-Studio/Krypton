@@ -311,16 +311,15 @@ class AdminSigningHandler extends SigningPrivateHandler {
     @param('id', Types.ObjectId)
     async postNudge(domainId: string, id: ObjectId) {
         const request = await signingRequest(domainId, id);
-        const uids = await nudgeUnsubmitted(request, this.user);
-        if (uids.length) {
- await MessageModel.send(
+        const recipients = await nudgeUnsubmitted(request, this.user, async (uids, current) => {
+            await MessageModel.send(
                 this.user._id,
                 uids,
-                `请完成知情书签署：${request.title}\n${this.url('collect_sign', { id })}`,
+                `请完成知情书签署：${current.title}\n${this.url('collect_sign', { id })}`,
                 MessageModel.FLAG_UNREAD,
             );
-}
-        await OplogModel.log(this, 'collect.signing.nudge', { requestId: String(id), recipients: uids.length });
+        });
+        await OplogModel.log(this, 'collect.signing.nudge', { requestId: String(id), recipients });
         this.response.body = { ok: true };
     }
 }

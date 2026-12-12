@@ -8,10 +8,11 @@ import {
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
-import { LocalizedErrorText, localizedErrorText, ValidationError } from '../error';
+import { localizedErrorText, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer } from '../lib/set-answer-grading';
+import { setValidationError } from '../lib/set-config-error';
 import { judgedSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { judgedProblemIds, loadPaperProblemFacts, loadSetProblemFacts } from '../lib/set-paper-facts';
@@ -129,14 +130,8 @@ export async function loadReplayRounds(domainId: string, tid: ObjectId): Promise
     return byParticipant;
 }
 
-function chinese(message: string): LocalizedErrorText {
-    const strings = [message] as unknown as TemplateStringsArray;
-    Object.defineProperty(strings, 'raw', { value: [message] });
-    return new LocalizedErrorText(strings, []);
-}
-
 function deny(code: string): never {
-    throw new ValidationError('round', null, chinese(setRoundMessage(code)));
+    throw setValidationError('round', setRoundMessage(code));
 }
 
 export function participantKey(uid: number, contestTeamId?: ObjectId | null): string {
@@ -382,7 +377,7 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
         if (input.now >= deadline) deny('set_round_closed');
         if (!input.items.length || new Set(input.items.map((item) => item.pid)).size !== input.items.length) deny('set_round_problem');
         for (const item of input.items) {
-            if (tdoc.setPoints?.[item.pid]?.excluded) throw new ValidationError('pid', null, chinese('这道题已从本卷剔除。'));
+            if (tdoc.setPoints?.[item.pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
             if (!round.paperPids.includes(item.pid) || !Number.isSafeInteger(item.baseVersion) || item.baseVersion < 0) deny('set_round_problem');
             const pdoc = await ProblemModel.get(input.domainId, item.pid, undefined, true);
             if (!pdoc) deny('set_round_problem');
@@ -492,11 +487,11 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
             return { roundId: null, acceptedAt };
         }
         if (config.publication !== 'published') deny('set_round_closed');
-        if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('round', null, chinese('队伍还没有定版，不能开始。'));
+        if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('round', null, localizedErrorText`队伍还没有定版，不能开始。`);
         const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
         const open = existing.find((round) => round.state === 'open');
         if (!open) deny('set_round_not_open');
-        if (tdoc.setPoints?.[pid]?.excluded) throw new ValidationError('pid', null, chinese('这道题已从本卷剔除。'));
+        if (tdoc.setPoints?.[pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
         if (!open.paperPids.includes(pid)) deny('set_round_problem');
         if (now < open.startedAt || now >= roundPersonalEnd(config.settings, tdoc.endAt, open.startedAt)) deny('set_round_closed');
         if (open.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');

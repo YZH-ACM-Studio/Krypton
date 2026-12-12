@@ -10,7 +10,7 @@ import {
     type TeachType,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ValidationError } from '../error';
+import { localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { TYPE_CONTEST, TYPE_TRAINING } from '../model/document';
 import { problemSetAudienceOf } from './problem-set-audience';
@@ -93,7 +93,7 @@ export interface TeachSharedRowContext {
 
 type TeachContainerDoc = Tdoc | TrainingDoc;
 
-function invalid(field: string, detail: ReturnType<typeof localizedErrorText>): never {
+function invalid(field: string, detail: LocalizedErrorText): never {
     throw new ValidationError(field, null, detail);
 }
 

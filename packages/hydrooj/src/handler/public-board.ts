@@ -1,6 +1,6 @@
 import { ObjectId } from 'mongodb';
 import { Context } from '../context';
-import { NotFoundError } from '../error';
+import { localizedErrorText, NotFoundError } from '../error';
 import type { ProblemDoc } from '../interface';
 import { CAUC_GPLT_2026_REGISTRATIONS } from '../lib/public-board-caucgplt-2026';
 import { buildPublicBoard, LUCKY_BIG_RANKS, LUCKY_YUAN } from '../lib/public-contest-board';
@@ -53,7 +53,7 @@ class PublicBoardHandler extends Handler {
     async get(_domainId: string, series: string, year: number) {
         const key = `${series}/${year}`;
         const entry = PUBLIC_BOARDS[key];
-        if (!entry) throw new NotFoundError('board', key);
+        if (!entry) throw new NotFoundError(localizedErrorText`board`, key);
         // This URL has a private administrator projection as well as a public one.
         this.response.addHeader('Cache-Control', 'private, no-store');
         const tdoc = await contest.get(entry.domainId, new ObjectId(entry.tid));

@@ -684,7 +684,7 @@ export function TeachListPage() {
         } catch (error: unknown) {
           const message = failureText(error);
           console.error('teach summary export failed', { type: item.type, id: item.id, error });
-          setExportError(`${item.title}：${message}`);
+          setExportError(`总表导出失败，${item.title}：${message}`);
           return;
         }
       }

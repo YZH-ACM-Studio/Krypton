@@ -3,15 +3,13 @@ import {
     isRecord,
     assertSetCreateAllowed,
     isContestPurpose,
-    setConfigMessage,
-    setLifecycleMessage,
-    SET_CREATE_TEXT,
     teachTypeOfContestRule,
     type SetPurpose,
     type TeachType,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { ContestNotFoundError, LocalizedErrorText, ValidationError } from '../error';
+import { ContestNotFoundError, localizedErrorText, ValidationError } from '../error';
+import { rejectSetConfigError } from '../lib/set-config-error';
 import type { TeachActor } from '../lib/teach-access';
 import { canReadTeachCopy, loadUsableDocIds } from '../lib/teach-copy';
 import { copiedDraftUpdate, selectCopiedDraftFields } from '../lib/set-publication';
@@ -21,33 +19,10 @@ import { Handler } from '../service/server';
 
 const logger = new Logger('set-draft');
 
-function teacherText(error: unknown): string | null {
-    if (!(error instanceof TypeError)) return null;
-    if (error.message === 'set_title_invalid') return setLifecycleMessage(error.message);
-    if (error.message === 'set_publish_state_invalid') return SET_CREATE_TEXT.set_publish_state_invalid.zh;
-    try {
-        return setConfigMessage(error.message);
-    } catch {
-        return null;
-    }
-}
-
-function chineseError(message: string): LocalizedErrorText {
-    const strings = [message] as unknown as TemplateStringsArray;
-    Object.defineProperty(strings, 'raw', { value: [message] });
-    return new LocalizedErrorText(strings, []);
-}
-
-function rejectConfig(error: unknown): never {
-    const text = teacherText(error);
-    if (text) throw new ValidationError('set', null, chineseError(text));
-    throw error;
-}
-
 function actorOf(handler: Handler): TeachActor {
     const actor = handler.user as TeachActor | undefined;
     if (!actor || typeof actor._id !== 'number' || typeof actor.hasPerm !== 'function' || typeof actor.hasPriv !== 'function' || typeof actor.own !== 'function') {
-        throw new ValidationError('user', null, chineseError('用户无效。'));
+        throw new ValidationError('user', null, localizedErrorText`用户无效。`);
     }
     return actor;
 }
@@ -58,14 +33,14 @@ function sourceTeachType(rule: unknown): TeachType {
         return teachTypeOfContestRule(rule);
     } catch (error) {
         if (error instanceof TypeError && error.message === 'teach_rule_unsupported') {
-            throw new ValidationError('sourceId', null, chineseError('要复制的题目集不存在。'));
+            missingSource();
         }
         throw error;
     }
 }
 
 function missingSource(): never {
-    throw new ValidationError('sourceId', null, chineseError('要复制的题目集不存在。'));
+    throw new ValidationError('sourceId', null, localizedErrorText`要复制的题目集不存在。`);
 }
 
 function targetTeachType(kind: SetPurpose): TeachType {
@@ -75,9 +50,9 @@ function targetTeachType(kind: SetPurpose): TeachType {
 class SetDraftCreateHandler extends Handler {
     async post(raw: unknown) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        if (!isRecord(raw)) throw new ValidationError('query', null, chineseError('请求参数无效。'));
+        if (!isRecord(raw)) throw new ValidationError('query', null, localizedErrorText`请求参数无效。`);
         const domainId = this.domain?._id;
-        if (typeof domainId !== 'string' || !domainId) throw new ValidationError('domainId', null, chineseError('域无效。'));
+        if (typeof domainId !== 'string' || !domainId) throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
         let kind;
         try {
             kind = assertSetCreateAllowed(
@@ -90,15 +65,15 @@ class SetDraftCreateHandler extends Handler {
                 raw.kind,
             );
         } catch (error) {
-            rejectConfig(error);
+            rejectSetConfigError('set', error);
         }
         if (!isContestPurpose(kind)) {
-            throw new ValidationError('kind', null, chineseError('练习仍从练习入口创建。'));
+            throw new ValidationError('kind', null, localizedErrorText`练习仍从练习入口创建。`);
         }
         const sourceId = raw.sourceId;
         if (sourceId !== undefined) {
             if (typeof sourceId !== 'string' || !/^[0-9a-f]{24}$/i.test(sourceId)) {
-                throw new ValidationError('sourceId', null, chineseError('要复制的题目集不存在。'));
+                missingSource();
             }
             const sourceObjectId = new ObjectId(sourceId);
             let source;
@@ -117,12 +92,12 @@ class SetDraftCreateHandler extends Handler {
                 copied = copiedDraftUpdate(source, kind);
             } catch (error) {
                 if (error instanceof TypeError && error.message === 'set_copy_purpose_mismatch') {
-                    throw new ValidationError('kind', null, chineseError('不能把这种题目集复制成所选类型。'));
+                    throw new ValidationError('kind', null, localizedErrorText`不能把这种题目集复制成所选类型。`);
                 }
                 if (error instanceof TypeError && error.message === 'set_copy_score_invalid') {
-                    throw new ValidationError('score', null, chineseError('题目分值无法复制。'));
+                    throw new ValidationError('score', null, localizedErrorText`题目分值无法复制。`);
                 }
-                rejectConfig(error);
+                rejectSetConfigError('set', error);
             }
             const usable = await loadUsableDocIds(domainId, actor, copied.pids);
             const unusable = new Set<number>(copied.pids.filter((pid) => !usable.has(pid)));
@@ -145,14 +120,14 @@ class SetDraftCreateHandler extends Handler {
                     copiedAt: new Date(),
                 });
             } catch (error) {
-                rejectConfig(error);
+                rejectSetConfigError('set', error);
             }
             if (targetTeachType(kind) !== sourceType && kind !== 'contest') missingSource();
             let docId;
             try {
                 docId = await contest.addDraft(domainId, this.user._id, kind, raw.title);
             } catch (error) {
-                rejectConfig(error);
+                rejectSetConfigError('set', error);
             }
             await contest.edit(domainId, docId, {
                 pids: fields.pids,
@@ -171,7 +146,7 @@ class SetDraftCreateHandler extends Handler {
         try {
             docId = await contest.addDraft(domainId, this.user._id, kind, raw.title);
         } catch (error) {
-            rejectConfig(error);
+            rejectSetConfigError('set', error);
         }
         this.response.body = { id: String(docId), kind };
     }

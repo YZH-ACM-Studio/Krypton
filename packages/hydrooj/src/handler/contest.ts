@@ -25,7 +25,6 @@ import { Counter, getAlphabeticId, Logger, randomstring, sortFiles, Time, yaml }
 import { Context, Service } from '../context';
 import {
     localizeError,
-    LocalizedErrorText,
     localizedErrorText,
     BadRequestError,
     ContestClientFinishedError,
@@ -60,6 +59,7 @@ import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
+import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
     canUsePostContestPractice,
@@ -2185,10 +2185,7 @@ export class ContestEditHandler extends Handler {
         if (!creatingContest && !setConfig && rule === 'exam' && this.tdoc?.legacyDeadline?.late.enabled) {
             const onTimeAt = this.tdoc.legacyDeadline.late.onTimeAt;
             if (beginAt > onTimeAt || endAt <= onTimeAt) {
-                const gateMessage = setConfigMessage('set_config_late_outside_window');
-                const strings = [gateMessage] as unknown as TemplateStringsArray;
-                Object.defineProperty(strings, 'raw', { value: [gateMessage] });
-                throw new ValidationError('duration', null, new LocalizedErrorText(strings, []));
+                throw setValidationError('duration', setConfigMessage('set_config_late_outside_window'));
             }
         }
         if (!creatingContest && this.tdoc && readUnrankRoster(this.tdoc).kind !== 'off') {
@@ -2288,11 +2285,7 @@ export class ContestEditHandler extends Handler {
                     legacyRuleCreateKind(rule),
                 );
             } catch (error) {
-                if (!(error instanceof TypeError)) throw error;
-                const gateMessage = setConfigMessage(error.message);
-                const strings = [gateMessage] as unknown as TemplateStringsArray;
-                Object.defineProperty(strings, 'raw', { value: [gateMessage] });
-                throw new ValidationError('rule', null, new LocalizedErrorText(strings, []));
+                rejectSetConfigError('rule', error);
             }
             tid = await contest.add(authoritativeDomainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, {
                 duration: contestDuration,

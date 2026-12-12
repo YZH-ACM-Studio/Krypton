@@ -5,6 +5,7 @@ __langname: 简体中文
 'Failed to fill input': '填充输入失败'
 'Failed to load file: {0}': '加载文件失败：{0}'
 'Failed to save changes:': '保存更改失败：'
+Could not save read status. Reopen the conversation to try again.: 保存消息已读状态失败，请重新打开会话重试。
 'No file selected.': '未选择文件。'
 'No groups to import.': '没有可导入的用户组。'
 'Please input the generator.': '请输入数据生成器。'

@@ -19,7 +19,7 @@ export class LocalizedErrorText {
     readonly template: string;
     readonly params: readonly unknown[];
 
-    constructor(strings: TemplateStringsArray, params: readonly unknown[]) {
+    constructor(strings: readonly string[], params: readonly unknown[]) {
         this.params = [...params];
         this.template = strings.reduce((result, part, index) => result + (index ? `{${index - 1}}` : '') + part, '');
         this.raw = strings.reduce((result, part, index) => result + (index ? String(params[index - 1]) : '') + part, '');
@@ -60,13 +60,15 @@ export class HydroError extends Error {
 
 function setLocalizedTemplate(error: HydroError, target: 'message' | number, template: string, params: readonly unknown[]): void {
     if (!template) throw new TypeError('Localized error template must not be empty');
-    const metadata = localizedErrorMetadata.get(error) || { parameters: new Map<number, LocalizedErrorTemplate>() };
     const value = { template, params: [...params] };
-    if (target === 'message') metadata.message = value;
-    else {
-        if (!Number.isSafeInteger(target) || target < 0) throw new TypeError('Localized error parameter index must be non-negative');
-        metadata.parameters.set(target, value);
+    if (target === 'message') {
+        // A replacement message has its own argument list, independent of the constructor parameters.
+        localizedErrorMetadata.set(error, { message: value, parameters: new Map() });
+        return;
     }
+    if (!Number.isSafeInteger(target) || target < 0) throw new TypeError('Localized error parameter index must be non-negative');
+    const metadata = localizedErrorMetadata.get(error) || { parameters: new Map<number, LocalizedErrorTemplate>() };
+    metadata.parameters.set(target, value);
     localizedErrorMetadata.set(error, metadata);
 }
 

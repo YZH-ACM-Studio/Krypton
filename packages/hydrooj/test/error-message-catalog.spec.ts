@@ -40,8 +40,9 @@ import {
     UserNotFoundError,
 } from '../src/error';
 import { ObjectId } from 'mongodb';
-import { examTeacherCatalogTranslations } from '@hydrooj/common';
+import { examTeacherCatalogTranslations, SET_CONFIG_TEXT, SET_CREATE_TEXT, SET_LIFECYCLE_TEXT, SET_ROUND_TEXT } from '@hydrooj/common';
 import { getProblemConfigErrorText, validateStructuredCodeTemplate } from '../src/lib/problem-config';
+import { rejectSetConfigError, setValidationError } from '../src/lib/set-config-error';
 
 const workspaceRoot = process.cwd();
 const canonicalFiles = [
@@ -943,6 +944,40 @@ describe('P2.43 error message catalog', () => {
         });
         assert.equal(result.message, '向 teacher@example.com 发送邮件失败。（SMTP unavailable）');
         assert.deepEqual(result.params, ['teacher@example.com', 'SMTP unavailable']);
+    });
+
+    it('keeps localized set errors in sync with the shared configuration and round messages', () => {
+        for (const group of [SET_CONFIG_TEXT, SET_CREATE_TEXT, SET_LIFECYCLE_TEXT, SET_ROUND_TEXT]) {
+            for (const [code, { zh, en }] of Object.entries(group)) {
+                const error = setValidationError('set', zh);
+                assert.deepEqual(error.params, ['set', null, zh], code);
+                assert.deepEqual(ERROR_MESSAGE_TRANSLATIONS[zh], { en, 'zh-CN': zh }, code);
+                if (group !== SET_ROUND_TEXT) {
+                    assert.throws(() => rejectSetConfigError('set', new TypeError(code)), { params: error.params });
+                }
+            }
+        }
+        const unknown = new TypeError('unrelated failure');
+        assert.throws(() => rejectSetConfigError('set', unknown), (error) => error === unknown);
+        assert.throws(() => rejectSetConfigError('set', new TypeError('set_config_revision_conflict')), {
+            params: ['set', null, '设置已经更新，请刷新后再保存。'],
+        });
+    });
+
+    it('binds nested translations to the current message and preserves original validation details', () => {
+        const detail = localizedErrorText`${'uid'} 必须是正整数`;
+        const error = localizeError(new ValidationError('uid', null, detail), 'Operation {0} is invalid.', 'Problem');
+        const render = () => resolveErrorMessage(describeHydroError(error), {
+            locale: 'zh-CN',
+            lookup: lookupErrorMessageTranslation,
+            createTraceId: () => 'catalog-test-trace',
+        });
+        assert.equal(render().message, '操作 Problem 无效。');
+        localizeErrorParameter(error, 0, 'Problem');
+        const translated = render();
+        assert.equal(translated.message, '操作 题目 无效。');
+        assert.deepEqual(translated.params, ['uid', null, detail.raw]);
+        assert.equal(translated.status, error.code);
     });
 
     it('localizes dynamic first-party details without changing raw machine params', () => {

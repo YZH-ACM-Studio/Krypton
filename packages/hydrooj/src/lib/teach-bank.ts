@@ -12,7 +12,7 @@ import {
     type TeachType,
 } from '@hydrooj/common';
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
-import { localizedErrorText, NotFoundError, ValidationError } from '../error';
+import { localizeError, localizedErrorText, type LocalizedErrorText, NotFoundError, ValidationError } from '../error';
 import { readProblemSchoolBank } from './teach-fields';
 import { parseProblemConfigObject } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
@@ -160,7 +160,7 @@ interface BankQuery {
     page: number;
 }
 
-function invalid(field: string, detail: ReturnType<typeof localizedErrorText>): never {
+function invalid(field: string, detail: LocalizedErrorText): never {
     throw new ValidationError(field, null, detail);
 }
 
@@ -646,7 +646,7 @@ function limitsOf(config: unknown): { timeMs: number | null; memoryMb: number | 
 }
 
 function missingProblem(docId: number): never {
-    throw new NotFoundError(docId);
+    throw localizeError(new NotFoundError(docId), '{0} not found.', docId);
 }
 
 export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachKnowledgeTree> {

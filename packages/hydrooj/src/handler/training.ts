@@ -1,11 +1,10 @@
 import assert from 'assert';
 import { pick } from 'lodash';
 import { ObjectId } from 'mongodb';
-import { assertSetCreateAllowed, setConfigMessage } from '@hydrooj/common';
+import { assertSetCreateAllowed } from '@hydrooj/common';
 import { sortFiles } from '@hydrooj/utils/lib/utils';
 import {
     localizeErrorParameter,
-    LocalizedErrorText,
     localizedErrorText,
     FileLimitExceededError,
     FileUploadError,
@@ -16,6 +15,7 @@ import {
 import { Tdoc, TrainingDoc } from '../interface';
 import { problemSetAudienceOf } from '../lib/problem-set-audience';
 import { problemSetIntroPids, serializeProblemSetIntro } from '../lib/problem-set-stage';
+import { rejectSetConfigError } from '../lib/set-config-error';
 import { isProblemSetKind } from '../lib/training-kind';
 import { logger } from '../logger';
 import { PERM, PRIV } from '../model/builtin';
@@ -356,11 +356,7 @@ class TrainingEditHandler extends Handler {
                     'practice',
                 );
             } catch (error) {
-                if (!(error instanceof TypeError)) throw error;
-                const message = setConfigMessage(error.message);
-                const strings = [message] as unknown as TemplateStringsArray;
-                Object.defineProperty(strings, 'raw', { value: [message] });
-                throw new ValidationError('rule', null, new LocalizedErrorText(strings, []));
+                rejectSetConfigError('rule', error);
             }
             tid = await training.add(authoritativeDomainId, title, content, this.user._id, dag, description, pin);
         } else {

@@ -1,7 +1,7 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { resolveErrorTransport } from '@hydrooj/framework';
+import { lookupErrorMessageTranslation, resolveErrorTransport } from '@hydrooj/framework';
 import { get, param, post, route as routeParam } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
@@ -627,6 +627,10 @@ function expectOthersHiddenRejected(error: unknown, listed: string): void {
     expect(message).to.equal(`题目集里有别人的隐藏题还没共享，不能共享：${listed}`);
     expect(message.includes('Unexpected server error')).to.equal(false);
     expect(message.includes('{0}')).to.equal(false);
+    const english = resolveErrorTransport(error, { locale: 'en', lookup: lookupErrorMessageTranslation });
+    expect(english.status).to.equal(403);
+    expect(english.error.params).to.deep.equal(['shared', null, message]);
+    expect(english.error.message).to.equal(`This problem set contains unshared hidden problems owned by someone else, so it cannot be shared: ${listed}`);
     expectNoWrites();
 }
 
@@ -707,6 +711,16 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
     it('registers get and post /teach/:type/:id/share as teach_share', () => {
         expect(routeNamed('teach_share').path).to.equal('/teach/:type/:id/share');
         expect(routes.filter((item) => item.path === '/teach/:type/:id/share').length).to.equal(1);
+    });
+
+    it('returns the localized sharing instruction alone for an invalid switch', async () => {
+        const tid = putHomework([]);
+        const error = await rejectionOf(() => callShare('post', homeworkOwner, 'homework', tid, {}));
+        const result = resolveErrorTransport(error, { locale: 'zh-CN', lookup: lookupErrorMessageTranslation });
+        expect(result.status).to.equal(403);
+        expect(result.error.message).to.equal('请选择开启或关闭学校共享。');
+        expect(result.error.params).to.deep.equal(['shared', null, result.error.message]);
+        expectNoWrites();
     });
 
     it('lets a maintainer read canShare false and rejects the maintainer post', async () => {

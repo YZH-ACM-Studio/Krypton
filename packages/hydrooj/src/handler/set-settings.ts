@@ -1,8 +1,9 @@
-import { isRecord, assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, setConfigMessage } from '@hydrooj/common';
+import { isRecord, assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms } from '@hydrooj/common';
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
-import { LocalizedErrorText, ValidationError } from '../error';
+import { localizedErrorText, ValidationError } from '../error';
+import { rejectSetConfigError } from '../lib/set-config-error';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import { deadlineAfterSwitch, legacyDeadlineSettings, planLegacyDeadline, parseSetBasicInfo, planSetSettingsUpdate, postedSetContestOptions, setBasicInfo, setContestOptions } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
@@ -22,36 +23,11 @@ import { scheduleContestUnhide } from './contest';
 
 const logger = new Logger('set-settings');
 
-function chineseError(message: string): LocalizedErrorText {
-    const strings = [message] as unknown as TemplateStringsArray;
-    Object.defineProperty(strings, 'raw', { value: [message] });
-    return new LocalizedErrorText(strings, []);
-}
-
-function rejectSettings(error: unknown): never {
-    if (error instanceof TypeError && error.message === 'set_config_revision_conflict') {
-        throw new ValidationError('setConfig', null, chineseError('设置已经更新，请刷新后再保存。'));
-    }
-    if (error instanceof TypeError && error.message === 'set_structure_locked') {
-        throw new ValidationError('setConfig', null, chineseError('已经有人开始作答，不能再改计分方式或抽题。'));
-    }
-    if (error instanceof TypeError) {
-        let text: string | null = null;
-        try {
-            text = setConfigMessage(error.message);
-        } catch {
-            text = null;
-        }
-        if (text) throw new ValidationError('setConfig', null, chineseError(text));
-    }
-    throw error;
-}
-
 function postedSettings(handler: Handler): unknown {
     const body = handler.request?.body;
     if (isRecord(body) && Object.hasOwn(body, 'settings')) return body.settings;
     if (isRecord(handler.args) && Object.hasOwn(handler.args, 'settings')) return handler.args.settings;
-    throw new ValidationError('settings', null, chineseError('请求参数无效。'));
+    throw new ValidationError('settings', null, localizedErrorText`请求参数无效。`);
 }
 
 function storedConfig(doc: unknown): unknown {
@@ -64,7 +40,7 @@ class SetSettingsHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const domainId = teachDomainId(this);
         const type = teachRouteType(typeRaw);
-        if (type === 'practice') throw new ValidationError('type', null, chineseError('练习不能在这里改设置。'));
+        if (type === 'practice') throw new ValidationError('type', null, localizedErrorText`练习不能在这里改设置。`);
         const id = teachRouteId(idRaw);
         const tdoc = await assertTeachManage(domainId, this.user, type, id) as Tdoc;
         return { domainId, type, id, tdoc };
@@ -84,7 +60,7 @@ class SetSettingsHandler extends Handler {
         try {
             config = parseSetConfig(storedConfig(loaded.tdoc));
         } catch (error) {
-            rejectSettings(error);
+            rejectSetConfigError('setConfig', error);
         }
         this.response.template = null;
         const unrestricted = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
@@ -111,7 +87,7 @@ class SetSettingsHandler extends Handler {
         const body = isRecord(this.request.body) ? this.request.body : this.args;
         const expectedRevision = body.expectedRevision;
         if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision)) {
-            throw new ValidationError('expectedRevision', null, chineseError('设置版本无效，请刷新后再保存。'));
+            throw new ValidationError('expectedRevision', null, localizedErrorText`设置版本无效，请刷新后再保存。`);
         }
         const now = new Date();
         if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
@@ -124,7 +100,7 @@ class SetSettingsHandler extends Handler {
                     && JSON.stringify(currentDeadlineTerms(before.late)) === JSON.stringify(next);
                 changes = retry ? { legacyDeadline: before, endAt: loaded.tdoc.endAt }
                     : planLegacyDeadline(loaded.tdoc, next, expectedRevision, now);
-            } catch (error) { rejectSettings(error); }
+            } catch (error) { rejectSetConfigError('setConfig', error); }
             const regrade = before.late.enabled && changes.legacyDeadline.late.enabled
                 && JSON.stringify(currentDeadlineTerms(before.late)) !== JSON.stringify(currentDeadlineTerms(changes.legacyDeadline.late));
             const token = pending ?? (regrade ? randomUUID() : undefined);
@@ -156,7 +132,7 @@ class SetSettingsHandler extends Handler {
                 basicPatch.beginAt = new Date(beginAt);
                 basicPatch.endAt = new Date(endAt);
             } else if (loaded.tdoc.beginAt || loaded.tdoc.endAt || parseSetConfig(storedConfig(loaded.tdoc)).publication === 'published') {
-                throw new ValidationError('beginAt', 'endAt', chineseError('请填写完整的开放和结束时间。'));
+                throw new ValidationError('beginAt', 'endAt', localizedErrorText`请填写完整的开放和结束时间。`);
             }
         }
         const candidate = { ...loaded.tdoc, ...basicPatch };
@@ -167,20 +143,20 @@ class SetSettingsHandler extends Handler {
                 lockAt = new Date(body.lockAt);
                 if (!Number.isFinite(lockAt.getTime()) || !(candidate.beginAt instanceof Date) || !(candidate.endAt instanceof Date)
                     || lockAt < candidate.beginAt || lockAt >= candidate.endAt) {
-                    throw new ValidationError('lockAt', null, chineseError('封榜时间必须在开放时间内。'));
+                    throw new ValidationError('lockAt', null, localizedErrorText`封榜时间必须在开放时间内。`);
                 }
             } else throw new ValidationError('lockAt');
         }
         if (lockAt && (!(candidate.beginAt instanceof Date) || !(candidate.endAt instanceof Date)
             || lockAt < candidate.beginAt || lockAt >= candidate.endAt)) {
-            throw new ValidationError('lockAt', null, chineseError('封榜时间必须在开放时间内。'));
+            throw new ValidationError('lockAt', null, localizedErrorText`封榜时间必须在开放时间内。`);
         }
         let contestOptions;
         try {
             contestOptions = postedSetContestOptions(body);
         } catch (error) {
             if (!(error instanceof TypeError)) throw error;
-            throw new ValidationError('contestOptions', null, chineseError('比赛设置必须是布尔值。'));
+            throw new ValidationError('contestOptions', null, localizedErrorText`比赛设置必须是布尔值。`);
         }
         const roundCount = await db.collection('contest.rounds').countDocuments({ domainId: loaded.domainId, tid: loaded.id });
         const before = parseSetConfig(storedConfig(loaded.tdoc)).settings;
@@ -194,7 +170,7 @@ class SetSettingsHandler extends Handler {
                 candidate.endAt = deadlineAfterSwitch(before.late, result.setConfig.settings.late, candidate.endAt, now);
                 basicPatch.endAt = candidate.endAt;
                 if (lockAt && lockAt >= candidate.endAt) {
-                    if (+lockAt !== loaded.tdoc.lockAt?.getTime()) throw new ValidationError('lockAt', null, chineseError('封榜时间必须早于截止时间。'));
+                    if (+lockAt !== loaded.tdoc.lockAt?.getTime()) throw new ValidationError('lockAt', null, localizedErrorText`封榜时间必须早于截止时间。`);
                     lockAt = null;
                 }
             }
@@ -207,7 +183,7 @@ class SetSettingsHandler extends Handler {
                 assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig));
             }
         } catch (error) {
-            rejectSettings(error);
+            rejectSetConfigError('setConfig', error);
         }
         const after = result.setConfig.settings;
         if (JSON.stringify(before.authorization) !== JSON.stringify(after.authorization)) {
@@ -220,7 +196,7 @@ class SetSettingsHandler extends Handler {
         let langs = loaded.tdoc.langs ?? [];
         if (Object.hasOwn(body, 'langs')) {
             if (!Array.isArray(body.langs) || body.langs.some((value) => typeof value !== 'string' || !setting.langs[value] || setting.langs[value].disabled || setting.langs[value].hidden)
-                || new Set(body.langs).size !== body.langs.length) throw new ValidationError('langs', null, chineseError('编译器选择无效。'));
+                || new Set(body.langs).size !== body.langs.length) throw new ValidationError('langs', null, localizedErrorText`编译器选择无效。`);
             langs = body.langs;
         }
         const scheduleChanged = candidate.beginAt?.getTime() !== loaded.tdoc.beginAt?.getTime()

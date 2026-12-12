@@ -8,7 +8,6 @@ import {
     effectiveProblemKind,
     isTeachKindAllowed,
     scaleByContestProblemScore,
-    setConfigMessage,
     STATUS,
     teachPath,
     type ProblemKind,
@@ -20,7 +19,6 @@ import {
     FileLimitExceededError,
     FileUploadError,
     HomeworkNotLiveError,
-    LocalizedErrorText,
     localizedErrorText,
     NotAssignedError,
     PermissionError,
@@ -42,6 +40,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
+import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
@@ -1293,11 +1292,7 @@ class HomeworkEditHandler extends Handler {
                     'homework',
                 );
             } catch (error) {
-                if (!(error instanceof TypeError)) throw error;
-                const message = setConfigMessage(error.message);
-                const strings = [message] as unknown as TemplateStringsArray;
-                Object.defineProperty(strings, 'raw', { value: [message] });
-                throw new ValidationError('rule', null, new LocalizedErrorText(strings, []));
+                rejectSetConfigError('rule', error);
             }
         }
         const beginAt = moment.tz(`${beginAtDate} ${beginAtTime}`, this.user.timeZone);
@@ -1306,8 +1301,9 @@ class HomeworkEditHandler extends Handler {
         // For configured sets that snapshot has endAt and zero extension only.
         if (setConfig && Boolean(endAtDate) !== Boolean(endAtTime)) throw new ValidationError('endAtDate', 'endAtTime');
         if (setConfig && !endAtDate && extensionDays !== 0) throw new ValidationError('endAtDate', 'endAtTime');
-        if (!setConfig && (penaltySinceDate == null || penaltySinceTime == null || extensionDays == null || penaltyRules == null)) {
-            throw new ValidationError('penaltySinceDate', 'penaltySinceTime', 'extensionDays', 'penaltyRules');
+        if (!setConfig) {
+            if (penaltySinceDate == null || penaltySinceTime == null) throw new ValidationError('penaltySinceDate', 'penaltySinceTime');
+            if (extensionDays == null || penaltyRules == null) throw new ValidationError('extensionDays', 'penaltyRules');
         }
         const deadlineDate = setConfig ? endAtDate ?? penaltySinceDate : penaltySinceDate;
         const deadlineTime = setConfig ? endAtTime ?? penaltySinceTime : penaltySinceTime;
@@ -1403,11 +1399,7 @@ class HomeworkEditHandler extends Handler {
                         deadlineEdited,
                     );
                 } catch (error) {
-                    if (!(error instanceof TypeError)) throw error;
-                    const message = setConfigMessage(error.message);
-                    const strings = [message] as unknown as TemplateStringsArray;
-                    Object.defineProperty(strings, 'raw', { value: [message] });
-                    throw new ValidationError('penaltySinceDate', null, new LocalizedErrorText(strings, []));
+                    rejectSetConfigError('penaltySinceDate', error);
                 }
             }
             const effectiveEndAt = deadlinePatch?.endAt ?? endAt.toDate();

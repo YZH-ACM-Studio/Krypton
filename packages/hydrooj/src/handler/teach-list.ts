@@ -2,7 +2,7 @@ import { escapeRegExp } from 'lodash';
 import { type Filter, ObjectId } from 'mongodb';
 import { TEACH_TYPES, teachPath, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { localizeError, localizedErrorText, PermissionError, ValidationError } from '../error';
+import { localizeError, localizedErrorText, type LocalizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { canCreateTeachType, type TeachActor } from '../lib/teach-access';
 import {
@@ -49,7 +49,7 @@ function calendarRange(args: Record<string, unknown>, domainId: string, uid: num
     return { from: new Date(from), to: new Date(to) };
 }
 
-function invalid(field: string, detail: ReturnType<typeof localizedErrorText>): never {
+function invalid(field: string, detail: LocalizedErrorText): never {
     throw new ValidationError(field, null, detail);
 }
 
@@ -58,7 +58,7 @@ function readChoice<T extends string>(
     allowed: readonly T[],
     fallback: T,
     field: string,
-    detail: ReturnType<typeof localizedErrorText>,
+    detail: LocalizedErrorText,
 ): T {
     if (value === undefined || value === null || value === '') return fallback;
     if (typeof value === 'string' && (allowed as readonly string[]).includes(value)) return value as T;
@@ -238,7 +238,7 @@ function indexNames<T extends { _id: unknown; domainId: string; name: unknown }>
     rows: readonly T[],
     domainId: string,
     field: string,
-    detail: ReturnType<typeof localizedErrorText>,
+    detail: LocalizedErrorText,
 ): Map<string, string> {
     const names = new Map<string, string>();
     for (const row of rows) {

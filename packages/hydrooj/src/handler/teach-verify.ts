@@ -5,6 +5,7 @@ import {
     localizeError,
     localizeErrorParameter,
     localizedErrorText,
+    type LocalizedErrorText,
     NotFoundError,
     PermissionError,
     ProblemNotFoundError,
@@ -130,8 +131,12 @@ function parseAnswers(value: unknown): Record<string, unknown> {
     return parsed;
 }
 
+function invalidCode(detail: LocalizedErrorText): never {
+    throw new ValidationError('code', null, detail);
+}
+
 function parseCode(value: unknown): string {
-    if (typeof value !== 'string' || !value) throw new ValidationError('code', null, localizedErrorText`请填写代码。`);
+    if (typeof value !== 'string' || !value) invalidCode(localizedErrorText`请填写代码。`);
     return value.replace(/\r\n/g, '\n');
 }
 
@@ -185,15 +190,11 @@ async function problemForVerify(domainId: string, pid: number): Promise<LoadedVe
     };
 }
 
-function structuredSubmissionFailure(error: unknown): boolean {
-    if (getProblemConfigErrorText(error)) return true;
-    return error instanceof Error && error.message.includes('submission language mismatch');
-}
-
-function rejectStructuredCode(error: unknown): never {
+function rejectStructuredCode(error: unknown, stage: 'parse' | 'record'): never {
     if (error instanceof ValidationError) throw error;
     const text = getProblemConfigErrorText(error);
-    if (text) throw new ValidationError('code', null, text);
+    if (text) invalidCode(text);
+    if (stage === 'record' && (!(error instanceof Error) || !error.message.includes('submission language mismatch'))) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw localizeErrorParameter(
         new ValidationError('code', null, message),
@@ -240,13 +241,13 @@ async function runSubmit(handler: Handler, attempt: Attempt, raw: Record<string,
     });
     const code = parseCode(raw.code);
     const lengthLimit = system.get('limit.codelength') || 128 * 1024;
-    if (code.length > lengthLimit) throw new ValidationError('code', null, localizedErrorText`代码超过长度限制。`);
+    if (code.length > lengthLimit) invalidCode(localizedErrorText`代码超过长度限制。`);
     const structured = kind === 'function' || kind === 'program_fill';
     if (structured) {
         try {
             parseStructuredRegionSubmission(kind, config.template, code);
         } catch (error) {
-            rejectStructuredCode(error);
+            rejectStructuredCode(error, 'parse');
         }
     }
     await handler.limitRate('add_record', 60, system.get('limit.submission_user'), '{{user}}');
@@ -255,7 +256,7 @@ async function runSubmit(handler: Handler, attempt: Attempt, raw: Record<string,
     try {
         rid = await record.add(attempt.domainId, pid, actor._id, lang, code, true, { type: 'verify' });
     } catch (error) {
-        if (structured && structuredSubmissionFailure(error)) rejectStructuredCode(error);
+        if (structured) rejectStructuredCode(error, 'record');
         throw error;
     }
     if (!(rid instanceof ObjectId)) throw new ValidationError('rid', null, localizedErrorText`验题记录没有创建。`);

@@ -1,6 +1,6 @@
 import { isRecord, teachDocKind, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
-import { localizeError, PermissionError, ValidationError } from '../error';
+import { localizeError, localizedErrorText, type LocalizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { assertTeachManage, type TeachActor, type TeachDoc } from '../lib/teach-access';
 import { readProblemSchoolBank, readSchoolShared, type TeachSchoolShared } from '../lib/teach-fields';
@@ -42,14 +42,8 @@ interface ShareCommand {
     expectedOwnDocIds: number[] | undefined;
 }
 
-/** User text stays a parameter. A filled sentence in msg() is parsed as a template and 500s on `{` / `}`. */
-function teacherValidation(field: string, template: string, ...params: readonly unknown[]): never {
-    const filled = template.replace(/\{(0|[1-9]\d*)\}/g, (_token, indexText: string) => {
-        const value = params[Number(indexText)];
-        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
-        return '';
-    });
-    throw localizeError(new ValidationError(field, null, filled), template, ...params);
+function teacherValidation(field: string, detail: LocalizedErrorText): never {
+    throw localizeError(new ValidationError(field, null, detail), detail.template, ...detail.params);
 }
 
 function positiveId(value: unknown): value is number {
@@ -61,7 +55,7 @@ function readContainerShare(raw: unknown): TeachSchoolShared | null {
         return readSchoolShared(raw);
     } catch (error) {
         if (error instanceof TypeError && error.message === 'teach_school_shared_invalid') {
-            teacherValidation('schoolShared', '题目集的学校共享数据无效。');
+            teacherValidation('schoolShared', localizedErrorText`题目集的学校共享数据无效。`);
         }
         throw error;
     }
@@ -69,22 +63,22 @@ function readContainerShare(raw: unknown): TeachSchoolShared | null {
 
 function readContestPids(raw: unknown): number[] {
     if (raw == null) return [];
-    if (!Array.isArray(raw)) teacherValidation('pids', '题目列表无效。');
+    if (!Array.isArray(raw)) teacherValidation('pids', localizedErrorText`题目列表无效。`);
     const pids: number[] = [];
     for (const item of raw) {
-        if (!positiveId(item)) teacherValidation('pids', '题目列表无效。');
+        if (!positiveId(item)) teacherValidation('pids', localizedErrorText`题目列表无效。`);
         pids.push(item);
     }
     return pids;
 }
 
 function readPracticePids(raw: unknown): number[] {
-    if (!Array.isArray(raw)) teacherValidation('dag', '练习的阶段数据无效。');
+    if (!Array.isArray(raw)) teacherValidation('dag', localizedErrorText`练习的阶段数据无效。`);
     const pids: number[] = [];
     for (const node of raw) {
-        if (!isRecord(node) || !Array.isArray(node.pids)) teacherValidation('dag', '练习的阶段数据无效。');
+        if (!isRecord(node) || !Array.isArray(node.pids)) teacherValidation('dag', localizedErrorText`练习的阶段数据无效。`);
         for (const item of node.pids) {
-            if (!positiveId(item)) teacherValidation('dag', '练习的阶段数据无效。');
+            if (!positiveId(item)) teacherValidation('dag', localizedErrorText`练习的阶段数据无效。`);
             pids.push(item);
         }
     }
@@ -110,17 +104,17 @@ function containerPids(type: TeachType, doc: TeachDoc): number[] {
 function displayedProblemPid(docId: number, raw: unknown): string {
     if (typeof raw === 'string' && raw !== '') return raw;
     if (raw == null || raw === '') return `P${docId}`;
-    teacherValidation('pids', '题目数据无效。');
+    teacherValidation('pids', localizedErrorText`题目数据无效。`);
 }
 
 function readShareProblem(raw: unknown): ShareProblem {
-    if (!isRecord(raw) || !positiveId(raw.docId)) teacherValidation('docId', '题目编号无效。');
-    if (typeof raw.title !== 'string') teacherValidation('pids', '题目数据无效。');
+    if (!isRecord(raw) || !positiveId(raw.docId)) teacherValidation('docId', localizedErrorText`题目编号无效。`);
+    if (typeof raw.title !== 'string') teacherValidation('pids', localizedErrorText`题目数据无效。`);
     const pid = displayedProblemPid(raw.docId, raw.pid);
-    if (!positiveId(raw.owner)) teacherValidation('owner', '题目的所有者无效。');
-    if (raw.hidden !== undefined && typeof raw.hidden !== 'boolean') teacherValidation('hidden', '题目的隐藏状态无效。');
+    if (!positiveId(raw.owner)) teacherValidation('owner', localizedErrorText`题目的所有者无效。`);
+    if (raw.hidden !== undefined && typeof raw.hidden !== 'boolean') teacherValidation('hidden', localizedErrorText`题目的隐藏状态无效。`);
     if (raw.authoringMode !== undefined && raw.authoringMode !== 'managed' && typeof raw.authoringMode !== 'string') {
-        teacherValidation('authoringMode', '题目的出题方式无效。');
+        teacherValidation('authoringMode', localizedErrorText`题目的出题方式无效。`);
     }
     return {
         docId: raw.docId,
@@ -139,7 +133,7 @@ function problemInSchoolBank(schoolBank: unknown): boolean {
         parsed = readProblemSchoolBank(schoolBank);
     } catch (error) {
         if (error instanceof TypeError && error.message === 'problem_school_bank_invalid') {
-            teacherValidation('schoolBank', '题目的学校题库数据无效。');
+            teacherValidation('schoolBank', localizedErrorText`题目的学校题库数据无效。`);
         }
         throw error;
     }
@@ -156,7 +150,7 @@ async function loadProblems(domainId: string, docIds: readonly number[]): Promis
     const rows = await document.getMulti(domainId, document.TYPE_PROBLEM, { docId: { $in: [...docIds] } }).toArray();
     for (const raw of rows) {
         const problem = readShareProblem(raw);
-        if (found.has(problem.docId)) teacherValidation('pids', '题目数据无效。');
+        if (found.has(problem.docId)) teacherValidation('pids', localizedErrorText`题目数据无效。`);
         found.set(problem.docId, problem);
     }
     const missing = docIds.filter((id) => !found.has(id));
@@ -204,20 +198,20 @@ function sameIdSet(expected: readonly number[] | undefined, actual: readonly num
 }
 
 function readExpectedDocIds(raw: unknown): number[] {
-    if (!Array.isArray(raw)) teacherValidation('expectedOwnDocIds', '题目集里的题刚刚有变化，请重新打开共享');
+    if (!Array.isArray(raw)) teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
     const ids: number[] = [];
     for (const item of raw) {
-        if (!positiveId(item)) teacherValidation('expectedOwnDocIds', '题目集里的题刚刚有变化，请重新打开共享');
+        if (!positiveId(item)) teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
         ids.push(item);
     }
     return ids;
 }
 
 function readCommand(body: unknown): ShareCommand {
-    if (!isRecord(body) || typeof body.shared !== 'boolean') teacherValidation('shared', '请选择开启或关闭学校共享。');
+    if (!isRecord(body) || typeof body.shared !== 'boolean') teacherValidation('shared', localizedErrorText`请选择开启或关闭学校共享。`);
     let shareOwnProblems: boolean | undefined;
     if (Object.hasOwn(body, 'shareOwnProblems') && body.shareOwnProblems !== undefined) {
-        if (typeof body.shareOwnProblems !== 'boolean') teacherValidation('shareOwnProblems', '请确认是否一并共享你的隐藏题。');
+        if (typeof body.shareOwnProblems !== 'boolean') teacherValidation('shareOwnProblems', localizedErrorText`请确认是否一并共享你的隐藏题。`);
         shareOwnProblems = body.shareOwnProblems;
     }
     let expectedOwnDocIds: number[] | undefined;
@@ -263,7 +257,7 @@ async function stateFor(domainId: string, actor: TeachActor, type: TeachType, do
         ...(shared ? [shared.sharedBy] : []),
     ]);
     const sharedByName = shared ? names.get(shared.sharedBy) : undefined;
-    if (shared && !sharedByName) teacherValidation('schoolShared', '题目集的学校共享数据无效。');
+    if (shared && !sharedByName) teacherValidation('schoolShared', localizedErrorText`题目集的学校共享数据无效。`);
     return {
         shared: shared && sharedByName ? { sharedAt: shared.sharedAt.toISOString(), sharedByName } : null,
         canShare: canShareContainer(actor, doc),
@@ -302,17 +296,17 @@ export async function updateTeachShare(
     }
 
     const classified = await classifyProblems(domainId, actor, type, doc);
-    if (classified.missing.length) teacherValidation('pids', '题目不存在或已删除：{0}', classified.missing.join('、'));
+    if (classified.missing.length) teacherValidation('pids', localizedErrorText`题目不存在或已删除：${classified.missing.join('、')}`);
     if (classified.others.length) {
-        teacherValidation('shared', '题目集里有别人的隐藏题还没共享，不能共享：{0}', othersList(classified.others));
+        teacherValidation('shared', localizedErrorText`题目集里有别人的隐藏题还没共享，不能共享：${othersList(classified.others)}`);
     }
     if (classified.own.length && command.shareOwnProblems !== true) {
-        teacherValidation('shareOwnProblems', '需要先把你自己的 {0} 道隐藏题共享到学校题库', classified.own.length);
+        teacherValidation('shareOwnProblems', localizedErrorText`需要先把你自己的 ${classified.own.length} 道隐藏题共享到学校题库`);
     }
     const ownDocIds = classified.own.map((problem) => problem.docId);
     const ownPids = classified.own.map((problem) => problem.pid);
     if (command.shareOwnProblems === true && !sameIdSet(command.expectedOwnDocIds, ownDocIds)) {
-        teacherValidation('expectedOwnDocIds', '题目集里的题刚刚有变化，请重新打开共享');
+        teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
     }
     if (ownDocIds.length) await setProblemSchoolBank(domainId, actor, ownDocIds, true);
     if (!existing) {

@@ -31,7 +31,7 @@ export default connect(mapStateToProps)(
       request.post('', { operation: 'read', messageIds: ids }).catch((error) => {
         ids.forEach((id) => this.readIds.delete(id));
         console.error('[messages] Saving read state failed', error);
-        Notification.error('保存消息已读状态失败，请重新打开会话重试。');
+        Notification.error(i18n('Could not save read status. Reopen the conversation to try again.'));
       });
     }
 

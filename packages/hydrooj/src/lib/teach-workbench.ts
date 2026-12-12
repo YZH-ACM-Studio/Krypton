@@ -18,7 +18,7 @@ import {
     type TeachType,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ValidationError } from '../error';
+import { localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
@@ -179,11 +179,11 @@ const STATUS_PROJECTION = {
     enroll: 1,
 };
 
-function invalid(field: string, text: ReturnType<typeof localizedErrorText>): never {
+function invalid(field: string, text: LocalizedErrorText): never {
     throw new ValidationError(field, null, text);
 }
 
-function rethrowType(error: unknown, codes: readonly string[], field: string, text: ReturnType<typeof localizedErrorText>): never {
+function rethrowType(error: unknown, codes: readonly string[], field: string, text: LocalizedErrorText): never {
     if (error instanceof TypeError && codes.includes(error.message)) invalid(field, text);
     throw error;
 }

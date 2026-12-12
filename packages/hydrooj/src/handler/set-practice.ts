@@ -1,7 +1,7 @@
 import type { ObjectId } from 'mongodb';
 import { examShowsVerdict, type SetProblemFact } from '@hydrooj/common';
 import type { Context } from '../context';
-import { localizedErrorText, NotFoundError, ValidationError } from '../error';
+import { localizeError, localizedErrorText, NotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { homeworkShowsObjectiveVerdict } from '../lib/homework-objective-verdict';
 import { sendProblemAttachment } from '../lib/problem-attachment';
@@ -26,10 +26,10 @@ import { projectAndAbsolutizeStudentPdict } from './paper';
 
 export async function practiceProblem(domainId: string, pid: number) {
     const doc = await problem.get(domainId, pid, [...problem.PROJECTION_CONTEST_DETAIL, 'problemKind', 'config'], true);
-    if (!doc) throw new NotFoundError(pid);
+    if (!doc) throw localizeError(new NotFoundError(pid), 'Problem {0} not found.', pid);
     const ref = doc.reference;
     const source = ref ? await problem.get(ref.domainId, ref.pid, ['domainId', 'docId', 'config', 'additional_file'], true) : doc;
-    if (!source) throw new NotFoundError(pid);
+    if (!source) throw localizeError(new NotFoundError(pid), 'Problem {0} not found.', pid);
     return { doc: { ...doc, config: parsePracticeConfigObject(source), additional_file: source.additional_file }, source };
 }
 
@@ -220,7 +220,9 @@ export class SetPracticeFileHandler extends Handler {
         const tdoc = await contest.get(domainId, tid);
         await requirePracticePaper(this, tdoc, pid);
         const { source } = await practiceProblem(domainId, pid);
-        if (!source.additional_file?.some((file) => file.name === filename)) throw new NotFoundError(filename);
+        if (!source.additional_file?.some((file) => file.name === filename)) {
+            throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
+        }
         await sendProblemAttachment(this, `problem/${source.domainId}/${source.docId}/additional_file/${filename}`, filename, false);
         this.response.addHeader('Cache-Control', 'private, no-store');
     }

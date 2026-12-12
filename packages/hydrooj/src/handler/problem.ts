@@ -4426,7 +4426,9 @@ export class ProblemFileDownloadHandler extends ProblemDetailHandler {
             // request, and a Vigil-bound exam session is not allowed to leave the
             // exam for /storage, so the picture never loads. Serve the listed
             // attachment here. Testdata keeps the signed redirect below.
-            if (!this.pdoc.additional_file?.some((file) => file.name === filename)) throw new NotFoundError(filename);
+            if (!this.pdoc.additional_file?.some((file) => file.name === filename)) {
+                throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
+            }
             await sendProblemAttachment(this, target, filename, noDisposition);
             return;
         }

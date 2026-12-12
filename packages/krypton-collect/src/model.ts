@@ -58,6 +58,7 @@ import {
     type CollectCourseRef,
     type CollectCurrentFileRef,
     type CollectFileDoc,
+    type CollectKind,
     type CollectRequestDoc,
     type CollectSlot,
     type CollectSubmissionDoc,
@@ -114,7 +115,8 @@ export interface CollectUserbind {
 }
 
 export interface CreateCollectRequestInput {
-    kind?: 'files' | 'signing';
+    kind?: CollectKind;
+    collaboratorUids?: unknown;
     schoolId: ObjectId | string;
     groupIds?: Array<ObjectId | string>;
     title: string;
@@ -131,6 +133,7 @@ export interface CreateCollectRequestInput {
 }
 
 export interface UpdateCollectRequestPatch {
+    collaboratorUids?: unknown;
     title?: string;
     description?: string;
     dueAt?: Date | string;
@@ -184,6 +187,7 @@ export interface CollectProgressRow {
 export interface CollectPackFileEntry {
     name: string;
     assignedName: string;
+    storagePath: string;
     uid: number;
     studentId: string;
     realName: string;
@@ -195,12 +199,6 @@ export interface CollectPackFileEntry {
     sha256: string;
     ext: CollectAllowedExt;
     leftGroup: boolean;
-}
-
-export interface CollectPackMissing {
-    uid: number;
-    studentId: string;
-    realName: string;
 }
 
 export interface CollectExpectedMissingRow {
@@ -704,6 +702,25 @@ function isDuplicateKey(error: unknown): boolean {
     return typeof error === 'object' && error !== null && 'code' in error && (error as { code: unknown }).code === 11000;
 }
 
+async function resolveCollaborators(domainId: string, kind: CollectKind, ownerUid: number, raw: unknown = []): Promise<number[]> {
+    const values = typeof raw === 'string' ? raw.split(/[,，\s]+/).filter(Boolean) : raw;
+    if (!Array.isArray(values)) rejectFile('协作者不合法');
+    const uids = new Set<number>();
+    for (const value of values) {
+        const uid = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+        if (!Number.isSafeInteger(uid) || uid < 2) throw new CollectForbiddenError('协作者必须是正式用户');
+        if (kind === 'files' && uid === ownerUid) continue;
+        uids.add(uid);
+    }
+    if (uids.size > COLLABORATOR_MAX) rejectFile('协作者人数超过上限');
+    for (const uid of uids) {
+        const user = await UserModel.getById(domainId, uid);
+        if (!user) rejectFile('协作者不存在');
+        if (!canCreateCollect(user)) throw new CollectForbiddenError('协作者必须具有创建收集权限');
+    }
+    return [...uids];
+}
+
 export async function createRequest(
     domainId: string,
     actorUid: number,
@@ -714,7 +731,7 @@ export async function createRequest(
     if (!Number.isSafeInteger(actorUid) || actorUid < 2) throw new CollectForbiddenError('无权创建收集');
     assertCreateActor(actorUid, actor);
     const kind = collectKind(input);
-    if (kind === 'signing' && !canCreateCollect(actor, kind)) throw new CollectForbiddenError('无权创建此类收集');
+    if (!canCreateCollect(actor, kind)) throw new CollectForbiddenError('无权创建此类收集');
     if (kind === 'signing' && (input.slots !== undefined || input.courseRef || input.requireCourseExamComplete
         || input.fileNameTemplate !== undefined || input.packLayout !== undefined)) {
         rejectFile('文档签署不使用上传槽位、文件命名或课程考试规则');
@@ -726,7 +743,7 @@ export async function createRequest(
         _id: new ObjectId(),
         domainId,
         ownerUid: actorUid,
-        collaboratorUids: [],
+        collaboratorUids: await resolveCollaborators(domainId, kind, actorUid, input.collaboratorUids),
         schoolId: asObjectId(input.schoolId, 'schoolId'),
         groupIds: asObjectIdList(input.groupIds, 'groupIds'),
         title: asTitle(input.title),
@@ -786,7 +803,8 @@ async function applyRequestUpdate(
 ): Promise<CollectRequestDoc> {
     assertCanEdit(actor, current);
     assertMutable(current);
-    if (collectKind(current) === 'signing') {
+    const kind = collectKind(current);
+    if (kind === 'signing') {
         if (patchTouchesLockedRules(patch) || patch.courseRef !== undefined || patch.requireCourseExamComplete !== undefined) {
             rejectFile('文档签署不使用上传槽位、文件命名或课程考试规则');
         }
@@ -850,6 +868,9 @@ async function applyRequestUpdate(
         ? set.requireCourseExamComplete === true
         : current.requireCourseExamComplete === true;
     assertRequireCourseExamCompleteAllowed(nextCourseRef, nextRequire);
+    if (patch.collaboratorUids !== undefined) {
+        set.collaboratorUids = await resolveCollaborators(domainId, kind, current.ownerUid, patch.collaboratorUids);
+    }
 
     return casRequest(domainId, current._id, expectedRevision, set, current.status);
 }
@@ -1020,48 +1041,6 @@ export async function listPendingForUser(domainId: string, uid: number): Promise
         .toArray();
     const submitted = new Set(submissions.filter((row) => row.status === 'submitted').map((row) => String(row.requestId)));
     return open.filter((request) => !submitted.has(String(request._id)));
-}
-
-function asPermUser(value: unknown, uid: number): CollectActor {
-    if (!value || typeof value !== 'object') rejectFile('协作者不存在');
-    const rec = value as { hasPerm?: unknown; hasPriv?: unknown };
-    if (typeof rec.hasPerm !== 'function' || typeof rec.hasPriv !== 'function') {
-        throw new TypeError(`UserModel.getById(${uid}) returned a user without permission methods`);
-    }
-    return {
-        _id: uid,
-        hasPerm: rec.hasPerm as CollectActor['hasPerm'],
-        hasPriv: rec.hasPriv as CollectActor['hasPriv'],
-    };
-}
-
-export async function setCollaborators(
-    domainId: string,
-    id: ObjectId | string,
-    actor: CollectActor,
-    expectedRevision: number,
-    uids: number[],
-): Promise<CollectRequestDoc> {
-    const current = await loadRequest(domainId, id);
-    assertCanEdit(actor, current);
-    assertMutable(current);
-    if (!Array.isArray(uids)) rejectFile('协作者不合法');
-    const seen = new Set<number>();
-    const next: number[] = [];
-    for (const uid of uids) {
-        if (!Number.isSafeInteger(uid) || uid < 2) throw new CollectForbiddenError('协作者必须是正式用户');
-        if (collectKind(current) === 'files' && uid === current.ownerUid) continue;
-        if (seen.has(uid)) continue;
-        seen.add(uid);
-        next.push(uid);
-    }
-    if (next.length > COLLABORATOR_MAX) rejectFile('协作者人数超过上限');
-    for (const uid of next) {
-        const loaded = await UserModel.getById(domainId, uid);
-        const user = asPermUser(loaded, uid);
-        if (!canCreateCollect(user)) throw new CollectForbiddenError('协作者必须具有创建收集权限');
-    }
-    return casRequest(domainId, current._id, expectedRevision, { collaboratorUids: next }, current.status);
 }
 
 function displayName(originalName: string): string {
@@ -1630,21 +1609,18 @@ function slotForFile(request: CollectRequestDoc, slotId: string): Pick<CollectSl
 
 export async function listPackEntries(
     request: CollectRequestDoc,
-): Promise<{ entries: CollectPackFileEntry[]; missing: CollectPackMissing[] }> {
+): Promise<{ entries: CollectPackFileEntry[]; missing: CollectExpectedMissingRow[] }> {
     if (collectKind(request) === 'signing') throw new CollectForbiddenError('请从文档签署管理页下载签署归档');
     const [audience, submissions] = await Promise.all([
         resolveAudience(request.domainId, request.schoolId, request.groupIds),
         submissionsColl.find({ domainId: request.domainId, requestId: request._id, status: 'submitted' }).toArray(),
     ]);
-    const byUid = new Map(submissions.map((row) => [row.uid, row]));
     const audienceByUid = new Map(audience.map((student) => [student.boundUserId, student]));
-    const extraUids = submissions.map((row) => row.uid).filter((uid) => !audienceByUid.has(uid));
-    const names = await studentNames(request.domainId, extraUids);
-    const currentByUid = await loadCurrentFilesByUids(
-        request.domainId,
-        request._id,
-        submissions.map((row) => row.uid),
-    );
+    const uids = submissions.map((row) => row.uid);
+    const [names, currentByUid] = await Promise.all([
+        studentNames(request.domainId, uids.filter((uid) => !audienceByUid.has(uid))),
+        loadCurrentFilesByUids(request.domainId, request._id, uids),
+    ]);
     const layout = requestPackLayout(request.packLayout);
     const entries: CollectPackFileEntry[] = [];
     for (const submission of submissions) {
@@ -1653,7 +1629,17 @@ export async function listPackEntries(
         const ident = packIdentity(submission.uid, names);
         const identity = { uid: submission.uid, studentId: ident.studentId, realName: ident.realName };
         const currentFiles = currentByUid.get(submission.uid) || [];
+        // A replacement or withdrawal between reads must not produce a partial archive.
+        if (currentFiles.length !== submission.currentFiles.length
+            || !requiredSlotsFilled(request.slots, currentFiles)
+            || currentFiles.some((file) => !submission.currentFiles.some((ref) => ref.fileId === file.fileId))) {
+            throw new CollectRevisionConflictError();
+        }
         for (const file of currentFiles) {
+            if (!oidEquals(file.submissionId, submission._id)
+                || file.storagePath !== storagePath(request.domainId, request._id, submission.uid, file.fileId)) {
+                throw new TypeError(`Invalid collect file reference request=${request._id} file=${file.fileId}`);
+            }
             const slot = slotForFile(request, file.slotId);
             const assignedName = assignedNameForFile(
                 request,
@@ -1665,6 +1651,7 @@ export async function listPackEntries(
             entries.push({
                 name: renderPackEntryName(layout, ident.folder, slot.title, assignedName),
                 assignedName,
+                storagePath: file.storagePath,
                 uid: submission.uid,
                 studentId: ident.studentId,
                 realName: ident.realName,
@@ -1682,46 +1669,21 @@ export async function listPackEntries(
     entries.sort((left, right) => left.name.localeCompare(right.name) || left.fileId.localeCompare(right.fileId));
     const deduped = dedupePackNames(entries);
     deduped.sort((left, right) => left.name.localeCompare(right.name) || left.fileId.localeCompare(right.fileId));
-    const missing: CollectPackMissing[] = audience
-        .filter((student) => byUid.get(student.boundUserId)?.status !== 'submitted')
-        .map((student) => ({ uid: student.boundUserId, studentId: student.studentId, realName: student.realName }));
-    return { entries: deduped, missing };
-}
-
-export async function listExpectedMissingRows(request: CollectRequestDoc): Promise<CollectExpectedMissingRow[]> {
-    const [audience, submissions] = await Promise.all([
-        resolveAudience(request.domainId, request.schoolId, request.groupIds),
-        submissionsColl.find({ domainId: request.domainId, requestId: request._id, status: 'submitted' }).toArray(),
-    ]);
-    const submitted = new Set(submissions.map((row) => row.uid));
+    const submitted = new Set(uids);
     const requiredSlots = request.slots.filter((slot) => slot.required);
-    const rows: CollectExpectedMissingRow[] = [];
+    const missing: CollectExpectedMissingRow[] = [];
     for (const student of audience) {
         if (submitted.has(student.boundUserId)) continue;
         const identity = { uid: student.boundUserId, studentId: student.studentId, realName: student.realName };
         for (const slot of requiredSlots) {
-            const ext = slotPreviewExt(slot);
-            rows.push({
-                studentId: student.studentId,
-                realName: student.realName,
-                uid: student.boundUserId,
+            missing.push({
+                ...identity,
                 slotTitle: slot.title,
-                assignedName: assignedNameForFile(
-                    request,
-                    identity,
-                    slot,
-                    {
-                        fileId: slot.id,
-                        originalName: missingOriginalName(ext),
-                        ext,
-                        slotId: slot.id,
-                    },
-                    1,
-                ),
+                assignedName: nextAssignedNameForSlot(request, identity, slot, 1),
             });
         }
     }
-    return rows;
+    return { entries: deduped, missing };
 }
 
 export function listSubmittedCsvRows(entries: CollectPackFileEntry[]): CollectSubmittedCsvRow[] {

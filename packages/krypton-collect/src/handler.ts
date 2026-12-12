@@ -41,7 +41,6 @@ import {
     getRequest,
     isAudienceMember,
     listCollectEditorGroups,
-    listExpectedMissingRows,
     listPackEntries,
     listPendingForUser,
     listProgress,
@@ -56,7 +55,6 @@ import {
     reopenRequest,
     replaceFile,
     resolveAudience,
-    setCollaborators,
     updateRequest,
     userbindOrThrow,
     type CreateCollectRequestInput,
@@ -132,16 +130,6 @@ function parseObjectIdList(raw: unknown): string[] {
     if (Array.isArray(raw)) return raw.map((item) => String(item).trim()).filter(Boolean);
     if (typeof raw === 'string') {
         return raw.split(/[,，\s]+/).map((item) => item.trim()).filter(Boolean);
-    }
-    return [];
-}
-
-function parseUidList(raw: unknown): number[] {
-    if (Array.isArray(raw)) {
-        return raw.map((item) => Number(item)).filter((uid) => Number.isSafeInteger(uid) && uid > 1);
-    }
-    if (typeof raw === 'string') {
-        return raw.split(/[,，\s]+/).map((item) => Number(item.trim())).filter((uid) => Number.isSafeInteger(uid) && uid > 1);
     }
     return [];
 }
@@ -731,7 +719,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
         return this.applyEditPost(id, 'delete');
     }
 
-    async applyEditPost(id: ObjectId | undefined, operation: string) {
+    async applyEditPost(id: ObjectId | undefined, operation: 'create' | 'update' | 'publish' | 'close' | 'reopen' | 'archive' | 'delete') {
         const domainId = domainIdOf(this);
         const body = this.request.body || {};
         if (operation === 'close' || operation === 'reopen' || operation === 'archive' || operation === 'delete') {
@@ -792,6 +780,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
             requireCourseExamComplete,
         );
         const patch: CreateCollectRequestInput & UpdateCollectRequestPatch = {
+            collaboratorUids: body.collaboratorUids ?? [],
             title,
             description,
             dueAt,
@@ -807,50 +796,30 @@ class AdminCollectEditHandler extends CollectBaseHandler {
             packLayout: body.packLayout,
         };
 
-        if (operation === 'create' || operation === 'publish' || (!id && operation === 'update')) {
-            if (!id) {
-                const created = await createRequest(domainId, this.user._id, patch, actorOf(this));
-                const collaborators = parseUidList(body.collaboratorUids);
-                const withCollab = collaborators.length
-                    ? await setCollaborators(domainId, created._id, actorOf(this), created.revision, collaborators)
-                    : created;
-                await OplogModel.log(this, 'collect.create', { requestId: String(created._id) });
-                if (operation === 'publish') {
-                    const published = await publishRequest(domainId, created._id, actorOf(this), withCollab.revision);
-                    const audience = await resolveAudience(published.domainId, published.schoolId, published.groupIds);
-                    await notifyUids(audience.map((row) => row.boundUserId), published.title, collectUrl(this, published._id));
-                    await OplogModel.log(this, 'collect.publish', { requestId: String(created._id), assigneeCount: audience.length });
-                    this.response.redirect = `/admin/collect/${String(created._id)}`;
-                    return;
-                }
-                this.response.redirect = `/admin/collect/${String(created._id)}/edit`;
+        let saved: CollectRequestDoc;
+        if (!id) {
+            saved = await createRequest(domainId, this.user._id, patch, actorOf(this));
+            await OplogModel.log(this, 'collect.create', { requestId: String(saved._id) });
+            if (operation !== 'publish') {
+                this.response.redirect = `/admin/collect/${String(saved._id)}/edit`;
+                return;
+            }
+        } else {
+            if (operation !== 'update' && operation !== 'publish') throw new CollectForbiddenError('未知操作');
+            const current = await getRequest(domainId, id);
+            await assertCanViewCollectOrHide(this.user, current, domainId, '无权查看该收集');
+            saved = await updateRequest(domainId, id, actorOf(this), Number(body.revision), patch);
+            if (operation === 'update') {
+                await OplogModel.log(this, 'collect.update', { requestId: String(id), revision: saved.revision });
+                this.back();
                 return;
             }
         }
-        if (!id) throw new CollectNotFoundError();
-        const current = await getRequest(domainId, id);
-        await assertCanViewCollectOrHide(this.user, current, domainId, '无权查看该收集');
-        const revision = Number(body.revision || current.revision);
-        if (operation === 'update') {
-            const updated = await updateRequest(domainId, id, actorOf(this), revision, patch);
-            const collaborators = parseUidList(body.collaboratorUids);
-            if (canEditCollect(this.user, updated)) {
-                await setCollaborators(domainId, id, actorOf(this), updated.revision, collaborators);
-            }
-            await OplogModel.log(this, 'collect.update', { requestId: String(id), revision: updated.revision });
-            this.back();
-            return;
-        }
-        if (operation === 'publish') {
-            const updated = await updateRequest(domainId, id, actorOf(this), revision, patch);
-            const published = await publishRequest(domainId, id, actorOf(this), updated.revision);
-            const audience = await resolveAudience(published.domainId, published.schoolId, published.groupIds);
-            await notifyUids(audience.map((row) => row.boundUserId), published.title, collectUrl(this, published._id));
-            await OplogModel.log(this, 'collect.publish', { requestId: String(id), assigneeCount: audience.length });
-            this.response.redirect = `/admin/collect/${String(id)}`;
-            return;
-        }
-        throw new CollectForbiddenError('未知操作');
+        const published = await publishRequest(domainId, saved._id, actorOf(this), saved.revision);
+        const audience = await resolveAudience(published.domainId, published.schoolId, published.groupIds);
+        await notifyUids(audience.map((row) => row.boundUserId), published.title, collectUrl(this, published._id));
+        await OplogModel.log(this, 'collect.publish', { requestId: String(published._id), assigneeCount: audience.length });
+        this.response.redirect = `/admin/collect/${String(published._id)}`;
     }
 }
 
@@ -959,24 +928,22 @@ class AdminCollectPackHandler extends CollectBaseHandler {
     async get(_domainId: string, id: ObjectId) {
         const request = await getRequest(domainIdOf(this), id);
         await assertCanViewCollectOrHide(this.user, request, domainIdOf(this), '无权打包');
-        const { entries } = await listPackEntries(request);
-        const csvRows = await listExpectedMissingRows(request);
+        const { entries, missing } = await listPackEntries(request);
         const signed = await Promise.all(entries.map(async (entry) => {
-            const file = await getFileForDownload(request, actorOf(this), entry.fileId);
-            const url = await StorageModel.signDownloadLink(file.storagePath, entry.assignedName, false, 'user');
-            return { name: entry.name, url, sha256: entry.sha256, size: entry.size };
+            const url = await StorageModel.signDownloadLink(entry.storagePath, entry.assignedName, false, 'user');
+            return { name: entry.name, url };
         }));
         const submittedRows = listSubmittedCsvRows(entries);
         await OplogModel.log(this, 'collect.pack_download', {
             requestId: String(id),
             fileCount: signed.length,
-            totalSize: signed.reduce((sum, row) => sum + row.size, 0),
+            totalSize: entries.reduce((sum, row) => sum + row.size, 0),
         });
         this.response.body = {
-            entries: signed.map((row) => ({ name: row.name, url: row.url })),
-            csv: buildMissingCsv(csvRows),
+            entries: signed,
+            csv: buildMissingCsv(missing),
             submittedCsv: buildSubmittedCsv(submittedRows),
-            manifest: buildManifest(signed),
+            manifest: buildManifest(entries),
         };
     }
 }

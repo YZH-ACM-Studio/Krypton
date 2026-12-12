@@ -12,7 +12,6 @@ import {
     nudgeUnsubmitted,
     publishRequest,
     reopenRequest,
-    setCollaborators,
     studentMatchesAudience,
     updateRequest,
     userbindOrThrow,
@@ -208,6 +207,7 @@ class AdminSigningHandler extends SigningPrivateHandler {
             dueAt: body.dueAt,
             schoolId: body.schoolId,
             groupIds: groupIds(body.groupIds),
+            collaboratorUids: body.collaboratorUids ?? [],
         };
         const current = id ? await signingRequest(domainId, id) : null;
         const request = current
@@ -215,15 +215,11 @@ class AdminSigningHandler extends SigningPrivateHandler {
                   title: input.title,
                   dueAt: input.dueAt,
                   groupIds: input.groupIds,
+                  collaboratorUids: input.collaboratorUids,
                   ...(!current.publishedAt ? { schoolId: input.schoolId, description: input.description } : {}),
               })
             : await createRequest(domainId, this.user._id, { ...input, kind: 'signing' }, this.user);
-        const uids = String(body.collaboratorUids || '')
-            .split(/[,，\s]+/)
-            .filter(Boolean)
-            .map(Number);
-        await setCollaborators(domainId, request._id, this.user, request.revision, uids);
-        await OplogModel.log(this, 'collect.signing.save', { requestId: String(request._id) });
+        await OplogModel.log(this, 'collect.signing.save', { requestId: String(request._id), revision: request.revision });
         this.response.redirect = this.url('admin_collect_sign', { id: request._id });
     }
 
@@ -302,12 +298,12 @@ class AdminSigningHandler extends SigningPrivateHandler {
                 description: source.description,
                 schoolId: String(source.schoolId),
                 groupIds: source.groupIds.map(String),
+                collaboratorUids: source.collaboratorUids,
                 dueAt: new Date(Date.now() + 7 * 86400000),
             },
             this.user,
         );
-        const configured = await setCollaborators(domainId, created._id, this.user, created.revision, source.collaboratorUids);
-        if (source.signing) await copySigningDocument(domainId, created._id, this.user, configured.revision, source.signing);
+        if (source.signing) await copySigningDocument(domainId, created._id, this.user, created.revision, source.signing);
         await OplogModel.log(this, 'collect.signing.copy', { requestId: String(id), copyId: String(created._id) });
         this.response.body = { redirect: this.url('admin_collect_sign', { id: created._id }) };
     }

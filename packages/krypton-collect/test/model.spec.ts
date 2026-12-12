@@ -15,6 +15,7 @@ const { InMemoryStudentDirectory } = require('../../hydrooj/src/lib/testing/in-m
 const { registerStudentDirectory } = require('../../hydrooj/src/service/student-directory');
 
 const modelPath = require.resolve('../src/model.ts');
+const userModelPath = require.resolve('../../hydrooj/src/model/user');
 const authPath = require.resolve('../src/auth.ts');
 const errorsPath = require.resolve('../src/errors.ts');
 const fileValidatePath = require.resolve('../src/file-validate.ts');
@@ -158,6 +159,8 @@ const filesColl = memoryCollection([
     ['domainId', 'requestId', 'uid', 'slotId', 'version'],
 ]);
 const stored = new Map<string, Buffer | string>();
+const operations: string[] = [];
+const notifications: number[][] = [];
 const usersById = new Map<number, { _id: number; hasPerm(perm: bigint): boolean; hasPriv(priv: number): boolean }>();
 let nanoidSeq = 0;
 let students: Array<{
@@ -173,18 +176,39 @@ let groups: Array<{ _id: ObjectId; domainId: string; schoolId: ObjectId }> = [];
 let userbindMissing = false;
 let userbindNoGroups = false;
 
+let hydroUsers: typeof import('../../hydrooj/src/model/user');
+
 function actor(id: number, flags?: { perms?: bigint[]; privs?: number[] }) {
-    const perms = new Set(flags?.perms ?? []);
-    const privs = new Set(flags?.privs ?? []);
-    return {
-        _id: id,
-        hasPerm(perm: bigint) {
-            return perms.has(perm);
-        },
-        hasPriv(priv: number) {
-            return privs.has(priv);
-        },
-    };
+    const priv = (flags?.privs ?? []).reduce((mask, value) => mask | value, 0);
+    const perm = (flags?.perms ?? []).reduce((mask, value) => mask | value, 0n);
+    return new hydroUsers.User({ ...hydroUsers.default.defaultUser, _id: id, priv }, { perm });
+}
+
+class HandlerStub {
+    domain = { _id: 'system' };
+    user = teacher;
+    request = { body: {} as Record<string, unknown> };
+    response = { body: {} as { entries: { name: string; url: string }[]; csv: string; submittedCsv: string; manifest: string } };
+    checkPriv(priv: number) { expect(this.user.hasPriv(priv)).to.equal(true); }
+    back() {}
+    url(name: string, args: { id: ObjectId }) { return `/${name}/${args.id}`; }
+}
+
+type TestHandler = HandlerStub & {
+    get(domainId: string, id: ObjectId): Promise<void>;
+    postCreate(domainId: string): Promise<void>;
+    postUpdate(domainId: string, id: ObjectId): Promise<void>;
+    postPublish(domainId: string, id: ObjectId): Promise<void>;
+    postSave(domainId: string, id?: ObjectId): Promise<void>;
+    postCopy(domainId: string, id: ObjectId): Promise<void>;
+};
+const routes = new Map<string, new () => TestHandler>();
+function handler(name: string, user = teacher) {
+    const Handler = routes.get(name);
+    if (!Handler) throw new Error(`missing collect handler ${name}`);
+    const instance = new Handler();
+    instance.user = user;
+    return instance;
 }
 
 const userbind = {
@@ -219,8 +243,20 @@ const userbind = {
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     const filename = parent?.filename || '';
+    if (filename === userModelPath) {
+        if (request === '../service/db') return { collection: () => ({}) };
+        if (request === '../service/bus') return { on() {} };
+        if (request === './builtin') return { PERM, PRIV };
+        if (request === '../utils') return { ArgMethod() {} };
+        if (['../error', '../lib/avatar', '../lib/hash.hydro', '../lib/user-rename', './domain', './setting', './system', './token'].includes(request)) return {};
+    }
     if (request === 'hydrooj' && filename.includes('krypton-collect/src')) {
         return {
+            Handler: HandlerStub,
+            Types: { ObjectId, String, Int: Number },
+            param: () => () => undefined,
+            OplogModel: { async log(_handler: HandlerStub, event: string) { operations.push(event); } },
+            MessageModel: { async send(_sender: number, uids: number[]) { notifications.push(uids); } },
             CreateError: framework.CreateError,
             ForbiddenError: framework.ForbiddenError,
             NotFoundError: framework.NotFoundError,
@@ -230,6 +266,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             PRIV,
             nanoid: (len = 21) => `f${String(++nanoidSeq).padStart(Math.max(len - 1, 1), '0')}`,
             StorageModel: {
+                async signDownloadLink(path: string, name: string) {
+                    expect(stored.has(path)).to.equal(true);
+                    return `/download/${name}`;
+                },
                 async get(path: string) {
                     const value = stored.get(path);
                     if (!value) throw new Error(`Missing test asset: ${path}`);
@@ -263,8 +303,13 @@ for (const path of [modelPath, authPath, errorsPath, fileValidatePath, packPath,
 
 let model: typeof import('../src/model.ts');
 try {
+    (globalThis as { Hydro?: { model: object } }).Hydro = { model: {} };
+    hydroUsers = require(userModelPath);
     model = require(modelPath);
     require('../src/signing-model');
+    const ctx = { Route(name: string, _path: string, Handler: new () => TestHandler) { routes.set(name, Handler); } };
+    require('../src/handler').applyHandlers(ctx);
+    require('../src/signing-handler').applySigningHandlers(ctx);
 } finally {
     Module._load = originalLoad;
 }
@@ -372,6 +417,8 @@ beforeEach(() => {
     submissionsColl.docs.length = 0;
     filesColl.docs.length = 0;
     stored.clear();
+    operations.length = 0;
+    notifications.length = 0;
     usersById.clear();
     usersById.set(collaborator._id, collaborator);
     usersById.set(teacher._id, teacher);
@@ -405,6 +452,93 @@ beforeEach(() => {
     syncAttachDirectory();
 });
 
+describe('collect admin saves', () => {
+    it('validates every collaborator before saving a draft, an edit or a publish', async () => {
+        usersById.set(studentActor._id, studentActor);
+        const admin = actor(9, { privs: [PRIV.PRIV_EDIT_SYSTEM] });
+        usersById.set(admin._id, admin);
+        const edit = handler('admin_collect_edit');
+        const body = {
+            title: '报告', schoolId: String(schoolId), groupIds: String(groupId), dueAt: futureDate().toISOString(),
+            slots: [{ title: '报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }],
+            maxFileBytes: 1024, maxTotalBytes: 2048, maxFiles: 2,
+        };
+        edit.request.body = { ...body, collaboratorUids: ['20', '101'] };
+        await expectReject(() => edit.postCreate(domainId), 'CollectForbiddenError', '创建');
+        expect(requestsColl.docs).to.have.length(0);
+
+        edit.request.body = { ...body, collaboratorUids: ['10', '20', '20', '9'] };
+        await edit.postCreate(domainId);
+        const id = requestsColl.docs[0]._id as ObjectId;
+        const draft = await model.getRequest(domainId, id);
+        expect(draft.revision).to.equal(1);
+        expect(draft.collaboratorUids).to.deep.equal([collaborator._id, admin._id]);
+
+        edit.request.body = { ...body, title: '新标题', revision: draft.revision, collaboratorUids: '20,999' };
+        await expectReject(() => edit.postUpdate(domainId, id), 'CollectFileRejectedError', '不存在');
+        edit.request.body.collaboratorUids = '20,invalid';
+        await expectReject(() => edit.postUpdate(domainId, id), 'CollectForbiddenError');
+        edit.request.body.collaboratorUids = '101';
+        await expectReject(() => edit.postPublish(domainId, id), 'CollectForbiddenError');
+        expect(await model.getRequest(domainId, id)).to.deep.equal(draft);
+        expect(operations).to.deep.equal(['collect.create']);
+        expect(notifications).to.deep.equal([]);
+
+        delete edit.request.body.collaboratorUids;
+        delete edit.request.body.revision;
+        await expectReject(() => edit.postUpdate(domainId, id), 'CollectRevisionConflictError');
+        edit.request.body.revision = draft.revision;
+        await edit.postUpdate(domainId, id);
+        const cleared = await model.getRequest(domainId, id);
+        expect(cleared.revision).to.equal(2);
+        expect(cleared.title).to.equal('新标题');
+        expect(cleared.collaboratorUids).to.deep.equal([]);
+        edit.request.body.collaboratorUids = '20';
+        await expectReject(() => edit.postUpdate(domainId, id), 'CollectRevisionConflictError');
+        expect(await model.getRequest(domainId, id)).to.deep.equal(cleared);
+        edit.request.body.revision = cleared.revision;
+        await edit.postPublish(domainId, id);
+        const published = await model.getRequest(domainId, id);
+        expect(published.status).to.equal('published');
+        expect(published.collaboratorUids).to.deep.equal([collaborator._id]);
+        expect(operations).to.deep.equal(['collect.create', 'collect.update', 'collect.publish']);
+        expect(notifications).to.deep.equal([[101, 102]]);
+    });
+
+    it('keeps signing saves and copies atomic when a collaborator is missing or loses permission', async () => {
+        const edit = handler('admin_collect_sign', actor(9, { privs: [PRIV.PRIV_EDIT_SYSTEM] }));
+        edit.request.body = {
+            title: '签署', schoolId: String(schoolId), groupIds: String(groupId), dueAt: futureDate().toISOString(),
+            collaboratorUids: '10， 999',
+        };
+        await expectReject(() => edit.postSave(domainId), 'CollectFileRejectedError', '不存在');
+        expect(requestsColl.docs).to.have.length(0);
+        edit.request.body.collaboratorUids = '10， 20';
+        await edit.postSave(domainId);
+        const id = requestsColl.docs[0]._id as ObjectId;
+        const draft = await model.getRequest(domainId, id);
+        expect(draft.collaboratorUids).to.deep.equal([10, 20]);
+        expect(draft.revision).to.equal(1);
+        await edit.postCopy(domainId, id);
+        expect(requestsColl.docs[1].collaboratorUids).to.deep.equal([10, 20]);
+        expect(requestsColl.docs[1].revision).to.equal(1);
+
+        usersById.set(collaborator._id, actor(collaborator._id));
+        edit.request.body.revision = draft.revision;
+        edit.request.body.title = '新标题';
+        await expectReject(() => edit.postSave(domainId, id), 'CollectForbiddenError');
+        await expectReject(() => edit.postCopy(domainId, id), 'CollectForbiddenError');
+        expect(await model.getRequest(domainId, id)).to.deep.equal(draft);
+        expect(requestsColl.docs).to.have.length(2);
+        edit.request.body.collaboratorUids = '10';
+        await edit.postSave(domainId, id);
+        const saved = await model.getRequest(domainId, id);
+        expect(saved.revision).to.equal(2);
+        expect(saved.collaboratorUids).to.deep.equal([10]);
+        expect(saved.title).to.equal('新标题');
+    });
+});
+
 describe('krypton-collect model helpers', () => {
     it('rejects unknown kinds in student lists and pending counts as well as detail reads', async () => {
         const request = await createPublished();
@@ -420,7 +554,7 @@ describe('krypton-collect model helpers', () => {
         }, formerAdmin);
         expect(await model.listRequestsForTeacher(domainId, teacher)).to.have.length(0);
         const admin = actor(9, { privs: [PRIV.PRIV_EDIT_SYSTEM] });
-        const updated = await model.setCollaborators(domainId, draft._id, admin, draft.revision, [teacher._id]);
+        const updated = await model.updateRequest(domainId, draft._id, admin, draft.revision, { collaboratorUids: [teacher._id] });
         expect(updated.collaboratorUids).to.deep.equal([teacher._id]);
         expect(await model.listRequestsForTeacher(domainId, teacher)).to.have.length(1);
         await expectReject(() => model.updateRequest(domainId, draft._id, teacher, updated.revision, { title: '不能编辑' }), 'CollectForbiddenError');
@@ -765,18 +899,22 @@ describe('krypton-collect requests', () => {
     it('sets collaborators after stripping the owner and rejecting students', async () => {
         const draft = await createDraft();
         await expectReject(
-            () => model.setCollaborators(domainId, draft._id, teacher, draft.revision, [1]),
+            () => model.updateRequest(domainId, draft._id, teacher, draft.revision, { collaboratorUids: [1] }),
             'CollectForbiddenError',
         );
         const student = actor(103);
         usersById.set(103, student);
         await expectReject(
-            () => model.setCollaborators(domainId, draft._id, teacher, draft.revision, [103]),
+            () => model.updateRequest(domainId, draft._id, teacher, draft.revision, { collaboratorUids: [103] }),
             'CollectForbiddenError',
             '创建',
         );
-        const updated = await model.setCollaborators(domainId, draft._id, teacher, draft.revision, [teacher._id, collaborator._id, collaborator._id]);
+        const updated = await model.updateRequest(domainId, draft._id, teacher, draft.revision, {
+            collaboratorUids: [teacher._id, collaborator._id, collaborator._id],
+        });
         expect(updated.collaboratorUids).to.deep.equal([collaborator._id]);
+        const renamed = await model.updateRequest(domainId, draft._id, teacher, updated.revision, { title: '变更标题' });
+        expect(renamed.collaboratorUids).to.deep.equal(updated.collaboratorUids);
     });
 
     it('defaults requireCourseExamComplete off and rejects enabling it without a course', async () => {
@@ -838,7 +976,7 @@ describe('krypton-collect lists', () => {
         const teacherList = await model.listRequestsForTeacher(domainId, teacher);
         expect(teacherList.map((row) => String(row._id))).to.deep.equal([String(published._id)]);
         const current = await model.getRequest(domainId, published._id);
-        const afterCollab = await model.setCollaborators(domainId, current._id, teacher, current.revision, [collaborator._id]);
+        const afterCollab = await model.updateRequest(domainId, current._id, teacher, current.revision, { collaboratorUids: [collaborator._id] });
         expect(afterCollab.collaboratorUids).to.include(collaborator._id);
         expect((await model.listRequestsForTeacher(domainId, collaborator)).length).to.equal(1);
         expect((await model.listRequestsForTeacher(domainId, manager)).length).to.equal(1);
@@ -1056,6 +1194,68 @@ describe('krypton-collect nudge', () => {
 });
 
 describe('krypton-collect naming Rev.2', () => {
+    it('uses one roster and submission snapshot and signs only the batch of current files', async (t) => {
+        const published = await createPublished({ collaboratorUids: [collaborator._id] });
+        await submitPdf(published, 101, 'lab.pdf', pdf('lab'));
+        await submitPdf(published, 101, 'extra.pdf', pdf('extra'));
+        const bytes = pdf('later');
+        await model.putStudentFile({
+            request: published, uid: 102, slotId: published.slots[0].id,
+            originalName: 'later.pdf', size: bytes.length, bytes,
+        });
+        students[0].groupIds = [];
+        const pending = submissionsColl.docs.find((row) => row.uid === 102);
+        if (!pending) expect.fail('missing draft');
+        const find = submissionsColl.find;
+        const roster = t.mock.method(userbind, 'findBoundStudentsByGroupIds');
+        const submitted = t.mock.method(submissionsColl, 'find', (filter) => {
+            const cursor = find(filter);
+            pending.status = 'submitted';
+            return cursor;
+        });
+        const batch = t.mock.method(filesColl, 'find');
+        const single = t.mock.method(filesColl, 'findOne');
+        const pack = handler('admin_collect_pack', collaborator);
+        await pack.get(domainId, published._id);
+        const { entries, csv, submittedCsv, manifest } = pack.response.body;
+        expect(entries).to.deep.equal([
+            { name: '24000001-甲/报告/extra.pdf', url: '/download/extra.pdf' },
+            { name: '24000001-甲/报告/lab.pdf', url: '/download/lab.pdf' },
+        ]);
+        expect(csv).to.include('24000002,乙,102,报告');
+        expect(csv).not.to.include('24000001');
+        expect(submittedCsv).to.include('24000001,甲,101,报告,lab.pdf');
+        expect(submittedCsv).not.to.include('24000002');
+        expect(manifest).to.include('extra.pdf');
+        expect(roster.mock.callCount()).to.equal(1);
+        expect(submitted.mock.callCount()).to.equal(1);
+        expect(batch.mock.callCount()).to.equal(1);
+        expect(single.mock.callCount()).to.equal(0);
+    });
+
+    it('refuses non-viewers, signing requests and a file batch changed since the submission read', async () => {
+        const published = await createPublished();
+        await submitPdf(published, 101, 'lab.pdf', pdf());
+        await expectReject(() => handler('admin_collect_pack', studentActor).get(domainId, published._id), 'CollectForbiddenError');
+        const pack = handler('admin_collect_pack');
+        filesColl.docs[0].current = false;
+        await expectReject(() => pack.get(domainId, published._id), 'CollectRevisionConflictError');
+        const file = filesColl.docs[0];
+        file.current = true;
+        const { fileId } = file;
+        file.fileId = 'replaced';
+        await expectReject(() => pack.get(domainId, published._id), 'CollectRevisionConflictError');
+        file.fileId = fileId;
+        file.storagePath = 'collect/other-domain/other-request/101/file';
+        await expectReject(() => pack.get(domainId, published._id), 'TypeError', 'Invalid collect file reference');
+        expect(pack.response.body).to.deep.equal({});
+        const admin = actor(9, { privs: [PRIV.PRIV_EDIT_SYSTEM] });
+        const signing = await model.createRequest(domainId, admin._id, {
+            kind: 'signing', title: '签署', schoolId, groupIds: [groupId], dueAt: futureDate(),
+        }, admin);
+        await expectReject(() => handler('admin_collect_pack', admin).get(domainId, signing._id), 'CollectForbiddenError', '签署');
+    });
+
     it('keeps the default pack path as 学号-姓名/槽/原名', async () => {
         const published = await createPublished({
             slots: [{ title: '实验报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }],
@@ -1142,7 +1342,7 @@ describe('krypton-collect naming Rev.2', () => {
                 { title: '选交', required: false, allowedExt: ['jpg'], maxFiles: 1 },
             ],
         });
-        const defaultRows = await model.listExpectedMissingRows(published);
+        const { missing: defaultRows } = await model.listPackEntries(published);
         expect(defaultRows.map((row) => row.uid).sort((left, right) => left - right)).to.deep.equal([101, 101, 102, 102]);
         expect(defaultRows.every((row) => row.slotTitle !== '选交')).to.equal(true);
         expect(defaultRows.every((row) => row.assignedName.includes('未交'))).to.equal(true);
@@ -1174,7 +1374,7 @@ describe('krypton-collect naming Rev.2', () => {
         });
         await model.confirmSubmit(updated, 101);
 
-        const missing = await model.listExpectedMissingRows(await model.getRequest(domainId, published._id));
+        const { missing } = await model.listPackEntries(await model.getRequest(domainId, published._id));
         expect(missing).to.have.length(2);
         expect(missing.every((row) => row.uid === 102)).to.equal(true);
         const bySlot = new Map(missing.map((row) => [row.slotTitle, row.assignedName]));

@@ -530,7 +530,7 @@ describe('krypton-collect group attach', { concurrency: false }, () => {
 
     it('does not let a collaborator write, and does not cache unrestricted from another actor', async () => {
         const created = await createAs(teacher, [ownId]);
-        const shared = await model.setCollaborators(domainId, created._id, teacher, created.revision, [collaborator._id]);
+        const shared = await dir(() => model.updateRequest(domainId, created._id, teacher, created.revision, { collaboratorUids: [collaborator._id] }));
         expect(shared.collaboratorUids).to.deep.equal([collaborator._id]);
         attachCalls.length = 0;
         const updateError = await thrown(() => dir(() => model.updateRequest(domainId, shared._id, collaborator, shared.revision, {

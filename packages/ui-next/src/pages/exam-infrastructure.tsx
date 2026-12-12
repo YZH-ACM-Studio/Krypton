@@ -22,6 +22,8 @@ import {
   formatDate,
   parseEvent,
   postJson,
+  toLocalDateTime,
+  type ContestOption,
   type EventType,
   type ExamEventView,
   type SchoolView,
@@ -33,13 +35,21 @@ function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [type, setType] = useState<EventType>('external');
-  const [contestId, setContestId] = useState('');
+  const [contest, setContest] = useState<ContestOption | null>(null);
+  const [title, setTitle] = useState<string>();
+  const [startAt, setStartAt] = useState<string>();
+  const [endAt, setEndAt] = useState<string>();
+  const [createdPath, setCreatedPath] = useState('');
+  const canSchedule = type === 'external' || Boolean(contest);
   const [collaborators, setCollaborators] = useState<DomainUserOption[]>([]);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy || createdPath) return;
     setBusy(true);
     setError(null);
     const form = new FormData(event.currentTarget);
+    const schedule = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'schedule';
+    let path = '';
     try {
       const body: Record<string, unknown> = {
         schoolId: String(form.get('schoolId') || ''),
@@ -49,11 +59,18 @@ function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools:
         endAt: new Date(String(form.get('endAt') || '')).toISOString(),
         collaboratorUids: collaborators.map((user) => user._id),
       };
-      if (type === 'krypton' && contestId.trim()) body.contestId = contestId.trim();
+      if (type === 'krypton' && contest) body.contestId = contest.contestId;
       const payload = await postJson('/api/admin/exam-events', body, '创建考试活动失败');
       const created = parseEvent(payload.event);
-      window.location.assign(`/admin/exam-infrastructure/events/${created.eventId}`);
+      path = `/admin/exam-infrastructure/events/${created.eventId}`;
+      if (schedule) {
+        await postJson(`/api/admin/exam-events/${created.eventId}`, {
+          action: 'schedule', expectedRevision: created.revision,
+        }, '未能确认计划状态');
+      }
+      window.location.assign(path);
     } catch (cause) {
+      setCreatedPath(path);
       setError(cause instanceof Error ? cause.message : '创建考试活动失败');
       setBusy(false);
     }
@@ -61,7 +78,11 @@ function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools:
   const close = () => {
     if (busy) return;
     setType('external');
-    setContestId('');
+    setContest(null);
+    setTitle(undefined);
+    setStartAt(undefined);
+    setEndAt(undefined);
+    setCreatedPath('');
     setCollaborators([]);
     setError(null);
     onClose();
@@ -72,65 +93,105 @@ function EventCreateDialog({ open, schools, onClose }: { open: boolean; schools:
         <form onSubmit={(event) => void submit(event)}>
           <DialogHeader>
             <DialogTitle>新建考试活动</DialogTitle>
-            <p className="mt-1 text-sm text-fg-muted">Krypton 比赛和纯外部考试共用同一套基础设施流程。</p>
+            <p className="mt-1 text-sm text-fg-muted">计划后可继续配置网络和终端。考试开始后，学校、比赛和时间将锁定。</p>
           </DialogHeader>
           <DialogBody className="space-y-5">
             <MutationNotice error={error} />
-            <FormRow columns={2}>
-              <FormField label="活动名称" htmlFor="new-exam-title" required>
-                <Input id="new-exam-title" name="title" required maxLength={120} autoFocus />
-              </FormField>
-              <FormField label="学校" htmlFor="new-exam-school" required>
-                <SimpleSelect
-                  id="new-exam-school"
-                  name="schoolId"
-                  required
-                  ariaLabel="学校"
-                  defaultValue=""
-                  placeholder="请选择学校"
-                  options={[{ value: '', label: '请选择学校' }, ...schools.map((school) => ({ value: school.schoolId, label: school.name }))]}
-                />
-              </FormField>
-              <FormField label="考试类型" htmlFor="new-exam-type" required>
-                <SimpleSelect
-                  id="new-exam-type"
-                  ariaLabel="考试类型"
-                  value={type}
-                  onValueChange={(next) => {
-                    const resolved = next as EventType;
-                    setType(resolved);
-                    if (resolved === 'external') setContestId('');
-                  }}
-                  options={[
-                    { value: 'external', label: '外部考试' },
-                    { value: 'krypton', label: 'Krypton 比赛' },
-                  ]}
-                />
-              </FormField>
-              {type === 'krypton' ? (
-                <FormField label="Krypton 比赛" required hint="按标题搜索并选择比赛；可先建草稿再关联。">
-                  <ContestSearchSelect name="contestId" value={contestId} onChange={(next) => setContestId(next)} />
+            {createdPath ? (
+              <p className="text-sm">活动已创建，请打开活动核对计划状态，无需重复创建。</p>
+            ) : null}
+            <fieldset disabled={busy || Boolean(createdPath)} className="min-w-0 space-y-5">
+              <FormRow columns={2}>
+                <FormField label="活动名称" htmlFor="new-exam-title" required>
+                  <Input
+                    id="new-exam-title"
+                    name="title"
+                    required
+                    maxLength={120}
+                    autoFocus
+                    value={title ?? contest?.title ?? ''}
+                    onChange={(event) => setTitle(event.target.value)}
+                  />
                 </FormField>
-              ) : null}
-              <FormField label="开始时间" htmlFor="new-exam-start" required>
-                <Input id="new-exam-start" name="startAt" type="datetime-local" required />
+                <FormField label="学校" htmlFor="new-exam-school" required>
+                  <SimpleSelect
+                    id="new-exam-school"
+                    name="schoolId"
+                    required
+                    ariaLabel="学校"
+                    defaultValue={schools.length === 1 ? schools[0].schoolId : ''}
+                    placeholder="请选择学校"
+                    options={[{ value: '', label: '请选择学校' }, ...schools.map((school) => ({ value: school.schoolId, label: school.name }))]}
+                  />
+                </FormField>
+                <FormField label="考试类型" htmlFor="new-exam-type" required>
+                  <SimpleSelect
+                    id="new-exam-type"
+                    ariaLabel="考试类型"
+                    value={type}
+                    onValueChange={(next) => {
+                      const resolved = next as EventType;
+                      setType(resolved);
+                      if (resolved === 'external') setContest(null);
+                    }}
+                    options={[
+                      { value: 'external', label: '外部考试' },
+                      { value: 'krypton', label: 'Krypton 比赛' },
+                    ]}
+                  />
+                </FormField>
+                {type === 'krypton' ? (
+                  <FormField label="Krypton 比赛" hint="选择比赛后自动填写名称和时间。也可先存草稿。">
+                    <ContestSearchSelect name="contestId" value={contest?.contestId || ''} onChange={(_, option) => setContest(option)} />
+                  </FormField>
+                ) : null}
+                <FormField label="开始时间" htmlFor="new-exam-start" required>
+                  <Input
+                    id="new-exam-start"
+                    name="startAt"
+                    type="datetime-local"
+                    required
+                    value={startAt ?? (contest ? toLocalDateTime(contest.beginAt) : '')}
+                    onChange={(event) => setStartAt(event.target.value)}
+                  />
+                </FormField>
+                <FormField label="硬截止时间" htmlFor="new-exam-end" required>
+                  <Input
+                    id="new-exam-end"
+                    name="endAt"
+                    type="datetime-local"
+                    required
+                    value={endAt ?? (contest ? toLocalDateTime(contest.endAt) : '')}
+                    onChange={(event) => setEndAt(event.target.value)}
+                  />
+                </FormField>
+              </FormRow>
+              <FormField label="协作者" hint="可选，可与本校其他老师共同管理考试。">
+                <CollaboratorSelect domainId={bs.domain.id} value={collaborators} onChange={setCollaborators} />
               </FormField>
-              <FormField label="硬截止时间" htmlFor="new-exam-end" required>
-                <Input id="new-exam-end" name="endAt" type="datetime-local" required />
-              </FormField>
-            </FormRow>
-            <FormField label="协作者" hint="可选；服务端会重新校验学校范围。">
-              <CollaboratorSelect domainId={bs.domain.id} value={collaborators} onChange={setCollaborators} />
-            </FormField>
+            </fieldset>
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="secondary" disabled={busy} onClick={close}>
               取消
             </Button>
-            <Button type="submit" variant="primary" disabled={busy} loading={busy}>
-              <Plus />
-              创建活动
-            </Button>
+            {createdPath ? (
+              <Button asChild variant="primary">
+                <a href={createdPath}>打开已创建的活动</a>
+              </Button>
+            ) : (
+              <>
+                <Button type="submit" variant={canSchedule ? 'secondary' : 'primary'} disabled={busy} value="draft">
+                  保存为草稿
+                </Button>
+                {canSchedule ? (
+                  <Button type="submit" variant="primary" disabled={busy} loading={busy} value="schedule">
+                    <Plus />
+                    创建并计划
+                  </Button>
+                ) : null}
+              </>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>
@@ -216,7 +277,7 @@ function EventListPage() {
                   {formatDate(event.startAt)} → {formatDate(event.endAt)}
                 </p>
                 <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-fg-subtle">
-                  <span>活动版本 {event.revision}</span>
+                  <span>更新于 {formatDate(event.updatedAt)}</span>
                   <span>负责人 UID {event.ownerUid}</span>
                   <span>{event.collaboratorUids.length} 名协作者</span>
                 </div>

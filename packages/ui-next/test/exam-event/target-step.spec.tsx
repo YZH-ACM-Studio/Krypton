@@ -218,6 +218,12 @@ function installFetch(
     const record = body as Record<string, unknown>;
     posted.push({ url: String(input), body: record });
     if (mode === 'conflict' && record.action === 'saveDraft') return conflictResponse();
+    if (record.action === 'saveDraft') {
+      return json({ assignment: assignmentPayload([endpointSource(['e1', 'e2'])], [], null, 2) });
+    }
+    if (record.action === 'publish') {
+      return json({ assignment: assignmentPayload([endpointSource(['e1', 'e2'])], [snapshotRevision(8, ['e1', 'e2'])], 8, 3) });
+    }
     if (record.action === 'preview' && beforePreview) await beforePreview();
     if (mode === 'preview-fails' && record.action === 'preview') return previewFailureResponse();
     return json({ preview: PREVIEW_FIELDS });
@@ -389,18 +395,18 @@ afterEach(() => {
 });
 
 describe('exam event target step', () => {
-  it('草稿与已发布快照一致且已被本活动使用时，只给出次要的解析终端', async () => {
+  it('草稿与已发布快照一致且已被本活动使用时，只给出次要的预览终端', async () => {
     await renderTarget();
     const bar = actionBar();
     const buttons = within(bar).getAllByRole('button');
 
-    expect(within(bar).getByText('本活动正在使用 v1')).toBeInTheDocument();
+    expect(within(bar).getByText('本次考试已选择 1 台终端')).toBeInTheDocument();
     expect(buttons).toHaveLength(1);
-    expect(buttons[0]).toHaveAccessibleName('解析终端');
+    expect(buttons[0]).toHaveAccessibleName('预览终端');
     expect(buttons[0]).toHaveAttribute('data-variant', 'secondary');
   });
 
-  it('添加指定终端后保存并解析，并显示新增终端的位置', async () => {
+  it('添加指定终端后保存并预览，并显示新增终端的位置', async () => {
     const posted = installFetch('preview');
     const user = userEvent.setup();
     const TargetStep = await loadTargetStep();
@@ -422,7 +428,7 @@ describe('exam event target step', () => {
       requestConfirm,
     });
     const view = render(<TargetStep {...build()} />);
-    // Save of revision 1 returns the next CAS revision. Preview must use that reloaded value.
+    // The preview must use the save response even if the parent has not rendered yet.
     reload.mockImplementation(async () => {
       assignment = requireAssignment(assignmentPayload(
         [endpointSource(['e1', 'e2'])],
@@ -437,7 +443,7 @@ describe('exam event target step', () => {
     await user.click(await screen.findByRole('button', { name: endpointLabel(1) }));
 
     expect(within(actionBar()).getByText('有未保存修改')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '保存并解析' }));
+    await user.click(screen.getByRole('button', { name: '保存并预览' }));
     await waitFor(() => expect(posted.map((item) => item.body.action)).toEqual(['saveDraft', 'preview']));
 
     expect(reload).toHaveBeenCalledTimes(1);
@@ -452,7 +458,7 @@ describe('exam event target step', () => {
     });
     expect(posted[1]?.url).toBe(`/api/admin/exam-events/${EVENT_ID}/target-assignment`);
     expect(posted[1]?.body).toMatchObject({ action: 'preview', expectedRevision: 2, eventId: EVENT_ID });
-    expect(await screen.findByText('解析到 2 台终端')).toBeInTheDocument();
+    expect(await screen.findByText('预览共 2 台终端')).toBeInTheDocument();
     expect(previewColumn('新增').textContent).toContain(endpointLabel(1));
   });
 
@@ -466,7 +472,7 @@ describe('exam event target step', () => {
     const picker = screen.getByRole('group', { name: '指定终端' });
     await user.click(within(picker).getByRole('textbox'));
     await user.click(await screen.findByRole('button', { name: endpointLabel(1) }));
-    await user.click(screen.getByRole('button', { name: '保存并解析' }));
+    await user.click(screen.getByRole('button', { name: '保存并预览' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('目标草稿版本已变化');
     await act(async () => {
@@ -475,22 +481,19 @@ describe('exam event target step', () => {
       });
     });
     expect(posted.map((item) => item.body.action)).toEqual(['saveDraft']);
-    expect(screen.queryByText(/解析到/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/预览共/)).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('目标草稿版本已变化');
   });
 
-  it('解析完成后用发布快照确认，并带上预览指纹', async () => {
+  it('在预览中一次确认即保存并选择终端，准确传递预览指纹', async () => {
     const posted = installFetch('preview');
     const user = userEvent.setup();
     const props = await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
-    await user.click(await screen.findByRole('button', { name: '发布为快照 v2…' }));
-    const plan = capturePlan(props.requestConfirm);
-    const count = plan.facts.find((fact) => fact.label === '目标终端数');
-
-    expect(plan.title).toBe('发布目标终端快照？');
-    expect(count?.value).toBe('2 台');
-    await plan.run();
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    await user.click(await screen.findByRole('button', { name: '确认使用 2 台终端' }));
+    expect(props.requestConfirm).not.toHaveBeenCalled();
+    await waitFor(() => expect(posted.map(({ body }) => body.action)).toEqual(['preview', 'publish', 'assignTarget']));
+    expect(posted[2].body).toEqual({ eventId: EVENT_ID, action: 'assignTarget', assignmentId: ASSIGNMENT_ID, revision: 8, expectedRevision: 2 });
     expect(posted).toContainEqual({
       url: `/api/admin/exam-events/${EVENT_ID}/target-assignment`,
       body: {
@@ -502,11 +505,33 @@ describe('exam event target step', () => {
     });
   });
 
+  it('按本次考试实际选用的清单计算差异，预览失效时停止分配', async () => {
+    const send = vi.fn().mockResolvedValueOnce(json({ preview: { ...PREVIEW_FIELDS, addedEndpointIds: [], removedEndpointIds: [] } }))
+      .mockResolvedValueOnce(conflictResponse());
+    vi.stubGlobal('fetch', send);
+    const user = userEvent.setup();
+    const props = await renderTarget({
+      boundEndpoints: parseBoundEndpointOptions(boundPayload(['e1', 'e2', 'e3'])),
+      assignment: requireAssignment(assignmentPayload([endpointSource(['e1', 'e2'])], [
+        snapshotRevision(1, ['e1', 'e3']), snapshotRevision(2, ['e1', 'e2']),
+      ], 2)),
+    });
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    const confirm = await screen.findByRole('button', { name: '确认使用 2 台终端' });
+    expect(previewColumn('新增')).toHaveTextContent('e2');
+    expect(previewColumn('移除')).toHaveTextContent('e3');
+    await user.click(confirm);
+    expect(await screen.findByRole('alert')).toHaveTextContent('目标草稿版本已变化');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(props.reload).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '确认使用 2 台终端' })).not.toBeInTheDocument();
+  });
+
   it('已发布但尚未分配时，确认后把快照设为本活动目标', async () => {
     const posted = installFetch('preview');
     const user = userEvent.setup();
     const props = await renderTarget({ config: requireConfig(configPayload(null)) });
-    await user.click(screen.getByRole('button', { name: '设为本活动目标…' }));
+    await user.click(screen.getByRole('button', { name: '使用已保存的 1 台终端' }));
     await capturePlan(props.requestConfirm).run();
 
     expect(posted).toContainEqual({
@@ -546,7 +571,7 @@ describe('exam event target step', () => {
     expect(screen.getByText('现有来源保持不变')).toBeInTheDocument();
   });
 
-  it('改选指定终端但终端无法解析时，禁止保存并解析', async () => {
+  it('改选指定终端但终端无法解析时，禁止保存并预览', async () => {
     const sources: Array<Record<string, unknown>> = [
       { kind: 'classroom', ids: [CLASSROOM_ID, '66b800000000000000000702'] },
       { kind: 'endpoint', ids: ['missing-endpoint'] },
@@ -559,7 +584,7 @@ describe('exam event target step', () => {
     await user.click(screen.getByRole('tab', { name: '指定终端' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('无法解析指定终端的教室或座位');
-    expect(screen.getByRole('button', { name: '保存并解析' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存并预览' })).toBeDisabled();
   });
 
   it('快照历史摘要计入快照，展开后可查看空终端清单', async () => {
@@ -595,7 +620,7 @@ describe('exam event target step', () => {
     })));
     const user = userEvent.setup();
     await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
 
     const column = previewColumn('新增');
     await waitFor(() => expect(column.textContent).toContain('等 1 台'));
@@ -608,9 +633,9 @@ describe('exam event target step', () => {
     installFetch('preview');
     const user = userEvent.setup();
     await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
 
-    expect(await screen.findByText('解析到 2 台终端')).toBeInTheDocument();
+    expect(await screen.findByText('预览共 2 台终端')).toBeInTheDocument();
     expect(previewColumn('移除').textContent).toContain('无');
   });
 
@@ -677,14 +702,14 @@ describe('exam event target step', () => {
     installFetch('preview');
     const user = userEvent.setup();
     await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
 
-    expect(await screen.findByText('解析到 2 台终端')).toBeInTheDocument();
+    expect(await screen.findByText('预览共 2 台终端')).toBeInTheDocument();
     expect(previewColumn('新增').textContent ?? '').not.toMatch(/等 \d+ 台/);
     expect(previewColumn('移除').textContent ?? '').not.toMatch(/等 \d+ 台/);
   });
 
-  it('保存并解析成功后提示目标来源已保存', async () => {
+  it('保存并预览成功后提示目标来源已保存', async () => {
     const posted = installFetch('preview');
     const success = vi.spyOn(toast, 'success').mockImplementation(() => 'toast-id');
     const user = userEvent.setup();
@@ -693,10 +718,11 @@ describe('exam event target step', () => {
       boundEndpoints: parseBoundEndpointOptions(boundPayload(['e1', 'e2'])),
     });
     await chooseBoundEndpoint(user, 1);
-    await user.click(screen.getByRole('button', { name: '保存并解析' }));
+    await user.click(screen.getByRole('button', { name: '保存并预览' }));
 
     await waitFor(() => expect(posted.map((item) => item.body.action)).toEqual(['saveDraft', 'preview']));
     expect(success).toHaveBeenCalledWith('目标来源已保存');
+    expect(posted[1].body.expectedRevision).toBe(2);
   });
 
   it('保存成功但解析失败时显示错误，且不撤回已保存来源', async () => {
@@ -708,12 +734,12 @@ describe('exam event target step', () => {
       boundEndpoints: parseBoundEndpointOptions(boundPayload(['e1', 'e2'])),
     });
     await chooseBoundEndpoint(user, 1);
-    await user.click(screen.getByRole('button', { name: '保存并解析' }));
+    await user.click(screen.getByRole('button', { name: '保存并预览' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('目标终端解析失败');
     expect(success).toHaveBeenCalledWith('目标来源已保存');
     expect(posted.map((item) => item.body.action)).toEqual(['saveDraft', 'preview']);
-    expect(screen.queryByText(/解析到/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/预览共/)).not.toBeInTheDocument();
     expect(within(screen.getByRole('group', { name: '指定终端' })).getByText(endpointLabel(1))).toBeInTheDocument();
   });
 
@@ -735,19 +761,19 @@ describe('exam event target step', () => {
     const user = userEvent.setup();
     try {
       await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-      await user.click(screen.getByRole('button', { name: '解析终端' }));
+      await user.click(screen.getByRole('button', { name: '预览终端' }));
       await waitFor(() => expect(posted.map((item) => item.body.action)).toEqual(['preview']));
-      expect(screen.queryByText('解析到 2 台终端')).not.toBeInTheDocument();
+      expect(screen.queryByText('预览共 2 台终端')).not.toBeInTheDocument();
       await user.click(screen.getByRole('tab', { name: '整间教室' }));
       held.release();
-      await waitFor(() => expect(screen.getByRole('button', { name: '保存并解析' })).toBeEnabled());
-      expect(screen.queryByText('解析到 2 台终端')).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('combobox', { name: '教室' })).toBeEnabled());
+      expect(screen.queryByText('预览共 2 台终端')).not.toBeInTheDocument();
     } finally {
       held.release();
     }
   });
 
-  it('重新解析尚未返回时不能点发布为快照', async () => {
+  it('重新预览尚未返回时不能点发布为快照', async () => {
     const held = deferredGate();
     let previewCalls = 0;
     installFetch('preview', async () => {
@@ -757,11 +783,11 @@ describe('exam event target step', () => {
     const user = userEvent.setup();
     try {
       await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-      await user.click(screen.getByRole('button', { name: '解析终端' }));
-      expect(await screen.findByRole('button', { name: '发布为快照 v2…' })).toBeEnabled();
-      await user.click(screen.getByRole('button', { name: '重新解析' }));
+      await user.click(screen.getByRole('button', { name: '预览终端' }));
+      expect(await screen.findByRole('button', { name: '确认使用 2 台终端' })).toBeEnabled();
+      await user.click(screen.getByRole('button', { name: '重新预览' }));
       await waitFor(() => expect(previewCalls).toBe(2));
-      expectNotClickable('发布为快照 v2…');
+      expectNotClickable('确认使用 2 台终端');
     } finally {
       held.release();
     }
@@ -769,33 +795,32 @@ describe('exam event target step', () => {
 
   it('页面中 bg-brand 按钮不超过一个', async () => {
     await renderTarget({ config: requireConfig(configPayload(null)) });
-    const primary = screen.getByRole('button', { name: '设为本活动目标…' });
+    const primary = screen.getByRole('button', { name: '使用已保存的 1 台终端' });
 
     expect(primary.className.split(/\s+/)).toContain('bg-brand');
     expect(brandButtons().length).toBeLessThanOrEqual(1);
   });
 
-  it('发布快照成功后提示已发布的版本号', async () => {
+  it('使用预览的终端清单后提示实际选择数量', async () => {
     installFetch('preview');
     const success = vi.spyOn(toast, 'success').mockImplementation(() => 'toast-id');
     const user = userEvent.setup();
     const props = await renderTarget({ assignment: detailFetchAssignment(['e1']) });
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
-    await user.click(await screen.findByRole('button', { name: '发布为快照 v2…' }));
-    await capturePlan(props.requestConfirm).run();
-
-    expect(success).toHaveBeenCalledWith('已发布快照 v2');
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    await user.click(await screen.findByRole('button', { name: '确认使用 2 台终端' }));
+    await waitFor(() => expect(success).toHaveBeenCalledWith('本次考试已选择 2 台终端'));
+    expect(props.reload).toHaveBeenCalledTimes(1);
   });
 
-  it('把已发布快照设为本活动目标后提示版本号', async () => {
+  it('使用已保存的终端清单后提示选择数量', async () => {
     installFetch('preview');
     const success = vi.spyOn(toast, 'success').mockImplementation(() => 'toast-id');
     const user = userEvent.setup();
     const props = await renderTarget({ config: requireConfig(configPayload(null)) });
-    await user.click(screen.getByRole('button', { name: '设为本活动目标…' }));
+    await user.click(screen.getByRole('button', { name: '使用已保存的 1 台终端' }));
     await capturePlan(props.requestConfirm).run();
 
-    expect(success).toHaveBeenCalledWith('本活动目标已改为 v1');
+    expect(success).toHaveBeenCalledWith('本次考试已选择 1 台终端');
   });
 
   it('教室选择器只列出本活动学校的教室', async () => {
@@ -853,10 +878,10 @@ describe('exam event target step', () => {
     expect(within(current).queryByRole('button', { name: '改用此快照' })).not.toBeInTheDocument();
     await user.click(within(previous).getByRole('button', { name: '改用此快照' }));
     const plan = capturePlan(props.requestConfirm);
-    const version = plan.facts.find((fact) => fact.label === '目标版本');
+    const count = plan.facts.find((fact) => fact.label === '终端数量');
 
-    expect(plan.title).toBe('分配此目标快照？');
-    expect(version?.value).toBe('v1');
+    expect(plan.title).toBe('本次考试使用这些终端？');
+    expect(count?.value).toBe('1 台');
   });
 
   it('零快照且草稿有修改时间时，面板底部用次要文字写出修改人和时间', async () => {

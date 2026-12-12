@@ -39,9 +39,9 @@ function policyDetail(facts: EventStepFacts): StepDetail {
   const template = facts.templates.find((item) => item.templateId === assigned.id);
   const name = template?.name ?? '策略';
   if (template != null && policyHasUnpublishedChange(template, assigned.revision)) {
-    return { state: 'attention', summary: `${name} · v${assigned.revision} 生效中，有新改动` };
+    return { state: 'attention', summary: `${name} · 有未采用的改动` };
   }
-  return { state: 'done', summary: `${name} · v${assigned.revision} 已生效` };
+  return { state: 'done', summary: `${name} · 已选择` };
 }
 
 function policyHasUnpublishedChange(template: PolicyTemplate, assignedRevision: number): boolean {
@@ -57,9 +57,9 @@ function targetsDetail(facts: EventStepFacts): StepDetail {
   const published = facts.assignment?.revisions.find((item) => item.revision === assigned.revision);
   const count = published ? `${published.targetCount} 台` : '数量未知';
   if (facts.assignment != null && targetHasUnpublishedChange(facts.assignment, assigned.revision)) {
-    return { state: 'attention', summary: `v${assigned.revision} · ${count} 生效中，有新改动` };
+    return { state: 'attention', summary: `${count} · 有未采用的改动` };
   }
-  return { state: 'done', summary: `v${assigned.revision} · ${count}` };
+  return { state: 'done', summary: count };
 }
 
 function targetHasUnpublishedChange(assignment: TargetAssignment, assignedRevision: number): boolean {

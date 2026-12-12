@@ -820,6 +820,17 @@ export async function hydrateCollaborators(domainId: string, uids: number[]): Pr
   );
 }
 
+function sameUidOrder(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === right.length && left.every((uid, index) => uid === right[index]);
+}
+
+export function applyHydratedCollaborators(current: DomainUserOption[], openedUids: readonly number[], hydrated: DomainUserOption[]): DomainUserOption[] {
+  const currentIds = current.map((user) => user._id);
+  if (sameUidOrder(currentIds, openedUids)) return hydrated;
+  const named = new Map(hydrated.map((user) => [user._id, user]));
+  return current.map((user) => named.get(user._id) ?? user);
+}
+
 export function collaboratorChipLabel(user: DomainUserOption): string {
   return user.displayName || user.uname || '协作者（名称不可用）';
 }
@@ -946,7 +957,7 @@ export function parseTargetPreview(value: unknown): TargetPreview {
   };
 }
 
-function sameSortedStrings(left: readonly string[], right: readonly string[]): boolean {
+export function sameSortedStrings(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) return false;
   const sortedLeft = [...left].sort();
   const sortedRight = [...right].sort();

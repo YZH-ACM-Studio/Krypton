@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Save, Upload, Users } from 'lucide-react';
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
+import { Check, Users } from 'lucide-react';
 import { ActionBar, type ActionBarTone } from '@/components/admin/action-bar';
 import { RevisionHistory, type RevisionHistoryRow } from '@/components/admin/revision-history';
 import { Alert } from '@/components/ui/alert';
@@ -15,9 +15,11 @@ import {
   endpointLocations,
   formatDate,
   latestTargetRevision,
+  parseAssignment,
   parseTargetPreview,
   postJson,
   publishedSeatAssignmentOptions,
+  sameSortedStrings,
   sameSources,
   SOURCE_LABELS,
   sourceSummary,
@@ -113,7 +115,7 @@ export function TargetStep({
   const initialSourceKind = (): SourceMode => {
     if (honorUrlSeat.current && requestedAssignmentId()) return 'examSeat';
     const saved = assignment?.draft.sources || [];
-    if (!saved.length) return 'endpoint';
+    if (!saved.length) return preparation?.assignment ? 'examSeat' : 'endpoint';
     if (saved.length !== 1) return 'existing';
     const [source] = saved;
     if (source.kind === 'endpoint') return 'endpoint';
@@ -124,7 +126,7 @@ export function TargetStep({
   const initialClassroomId = () => assignment?.draft.sources.find((source) => source.kind === 'classroom')?.ids[0] || '';
   const initialAssignmentId = () => {
     const requested = requestedAssignmentId();
-    if (requested) return requested;
+    if (honorUrlSeat.current && requested) return requested;
     const fromDraft = assignment?.draft.sources.find((source) => source.kind === 'examSeat')?.ids[0] || '';
     if (fromDraft) return fromDraft;
     const published = seatAssignmentOptions();
@@ -135,33 +137,14 @@ export function TargetStep({
   const [selectedEndpointIds, setSelectedEndpointIds] = useState<string[]>(draftEndpointIds);
   const [classroomId, setClassroomId] = useState(initialClassroomId);
   const [examSeatAssignmentId, setExamSeatAssignmentId] = useState(initialAssignmentId);
-  const bindingsLoaded = true;
-  const bindingError = null;
-  const [preview, setPreview] = useState<TargetPreview | null>(null);
-  const [busyAction, setBusyAction] = useState<'save' | 'preview' | 'publish' | 'assign' | null>(null);
+  const [resolved, setPreview] = useState<(TargetPreview & { revision: number }) | null>(null);
+  const [busyAction, setBusyAction] = useState<'save' | 'preview' | 'use' | null>(null);
   const busy = busyAction !== null;
   const [error, setError] = useState<string | null>(null);
-  const assignmentRef = useRef(assignment);
-  assignmentRef.current = assignment;
-  const revisionWaiters = useRef<Array<() => void>>([]);
-  // A preview response applies only while this generation is still current.
   const previewGeneration = useRef(0);
-  const busyGeneration = useRef(0);
-  const claimPreview = () => {
-    previewGeneration.current += 1;
-    return previewGeneration.current;
-  };
-  const claimBusy = (action: 'save' | 'preview' | 'publish' | 'assign') => {
-    busyGeneration.current += 1;
-    setBusyAction(action);
-    return busyGeneration.current;
-  };
-  const releaseBusy = (ticket: number) => {
-    if (busyGeneration.current !== ticket) return;
-    setBusyAction(null);
-  };
   const noteSourceEdited = () => {
     honorUrlSeat.current = false;
+    setError(null);
     previewGeneration.current += 1;
     setPreview(null);
   };
@@ -171,19 +154,15 @@ export function TargetStep({
     setClassroomId(initialClassroomId());
     setExamSeatAssignmentId(initialAssignmentId());
   }, [assignment?.revision, preparation?.assignment?.id, preparation?.assignment?.revision]);
-  useLayoutEffect(() => {
-    const waiters = revisionWaiters.current.splice(0);
-    for (const waiter of waiters) waiter();
-  }, [assignment?.revision]);
   const selectedEndpoints = selectedEndpointIds
     .map((endpointId) => boundEndpoints.find((item) => item.endpointId === endpointId))
     .filter((item): item is BoundEndpointOption => Boolean(item));
   const unresolvedEndpointIds =
-    bindingsLoaded && sourceKind === 'endpoint'
+    sourceKind === 'endpoint'
       ? selectedEndpointIds.filter((endpointId) => !boundEndpoints.some((item) => item.endpointId === endpointId))
       : [];
   const unresolvedError =
-    sourceKind === 'endpoint' && bindingsLoaded && !bindingError && unresolvedEndpointIds.length
+    unresolvedEndpointIds.length
       ? '无法解析指定终端的教室或座位'
       : null;
   const sources = (): SourceGroup[] => {
@@ -193,188 +172,115 @@ export function TargetStep({
     return selectedEndpointIds.length ? [{ kind: 'endpoint', ids: [...selectedEndpointIds] }] : [];
   };
   const savedSources = assignment?.draft.sources || [];
-  const targetDirty = JSON.stringify(sources()) !== JSON.stringify(savedSources);
-  const endpointDraftBlocked = sourceKind === 'endpoint' && (Boolean(bindingError) || unresolvedEndpointIds.length > 0);
-  const targetNotice = error || bindingError || unresolvedError;
+  const nextSources = sources();
+  const targetDirty = !sameSources(nextSources, savedSources);
   const locations = endpointLocations(boundEndpoints);
   const latest = latestTargetRevision(assignment);
-  const revisionAfterReload = (previous: number): Promise<number> => {
-    const immediate = assignmentRef.current?.revision || 0;
-    if (immediate !== previous) return Promise.resolve(immediate);
-    return new Promise((resolve) => {
-      let settled = false;
-      let timer = 0;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        const index = revisionWaiters.current.indexOf(finish);
-        if (index >= 0) revisionWaiters.current.splice(index, 1);
-        resolve(assignmentRef.current?.revision || 0);
-      };
-      revisionWaiters.current.push(finish);
-      timer = window.setTimeout(finish, 50);
-    });
-  };
-  const saveAndResolve = async () => {
-    const savedRevision = assignment?.revision || 0;
-    const savedGeneration = claimPreview();
-    const saveTicket = claimBusy('save');
+  const usingRevision = (revision: TargetRevision) =>
+    Boolean(assignment && config?.target?.id === assignment.assignmentId && config.target.revision === revision.revision);
+  const currentTarget = assignment?.revisions.find(usingRevision);
+  const preview = !targetDirty && resolved && resolved.revision === assignment?.revision ? resolved : null;
+  const before = new Set(currentTarget?.endpointIds);
+  const after = new Set(preview?.endpointIds);
+  // Published history can be newer than the selection for this exam.
+  const added = [...after].filter((id) => !before.has(id));
+  const removed = [...before].filter((id) => !after.has(id));
+  const targetPath = `/api/admin/exam-events/${eventId}/target-assignment`;
+  const previewTargets = async () => {
+    const generation = ++previewGeneration.current;
+    setBusyAction(targetDirty ? 'save' : 'preview');
     setError(null);
     setPreview(null);
-    const nextSources = sources();
     try {
-      await postJson(
-        `/api/admin/exam-events/${eventId}/target-assignment`,
-        { eventId, action: 'saveDraft', expectedRevision: savedRevision, sources: nextSources },
-        '保存目标来源失败',
-      );
-      const requested = requestedAssignmentId();
-      if (requested && !sourcesAreRequestedSeat(nextSources, requested)) dropExamSeatAssignmentQuery();
-      await reload();
+      let expectedRevision = assignment?.revision || 0;
+      if (targetDirty) {
+        const result = await postJson(targetPath, {
+          eventId, action: 'saveDraft', expectedRevision, sources: nextSources,
+        }, '保存目标来源失败');
+        const saved = parseAssignment(result.assignment);
+        if (!saved) throw new Error('未收到保存后的终端范围，请刷新核对。');
+        expectedRevision = saved.revision;
+        const requested = requestedAssignmentId();
+        if (requested && !sourcesAreRequestedSeat(nextSources, requested)) dropExamSeatAssignmentQuery();
+        await reload();
+        toast.success('目标来源已保存');
+        setBusyAction('preview');
+      }
+      const payload = await postJson(targetPath, { eventId, action: 'preview', expectedRevision }, '预览终端失败');
+      if (generation !== previewGeneration.current) return;
+      setPreview({ ...parseTargetPreview(payload.preview), revision: expectedRevision });
     } catch (cause) {
-      setError(failureMessage(cause, '保存目标来源失败'));
-      releaseBusy(saveTicket);
-      return;
+      if (generation === previewGeneration.current) setError(failureMessage(cause, '预览终端失败'));
+    } finally {
+      setBusyAction(null);
     }
-    toast.success('目标来源已保存');
-    if (previewGeneration.current !== savedGeneration) {
-      releaseBusy(saveTicket);
-      return;
-    }
-    const generation = claimPreview();
-    const previewTicket = claimBusy('preview');
-    const expectedRevision = await revisionAfterReload(savedRevision);
+  };
+  const useTargets = async (source: TargetAssignment, selection: TargetRevision | TargetPreview) => {
+    setBusyAction('use');
+    setError(null);
+    let progress = '';
+    let failure = '';
     try {
-      if (previewGeneration.current !== generation) return;
-      const payload = await postJson(
-        `/api/admin/exam-events/${eventId}/target-assignment`,
-        { eventId, action: 'preview', expectedRevision },
-        '预检目标失败',
-      );
-      if (previewGeneration.current !== generation) return;
-      setPreview(parseTargetPreview(payload.preview));
+      let revision: TargetRevision | null;
+      if ('previewFingerprint' in selection) {
+        const payload = await postJson(targetPath, {
+          eventId, action: 'publish', expectedRevision: source.revision, confirmationFingerprint: selection.previewFingerprint,
+        }, '确认终端范围失败');
+        const published = parseAssignment(payload.assignment);
+        revision = latestTargetRevision(published);
+        if (published?.assignmentId !== source.assignmentId || !revision || !sameSortedStrings(revision.endpointIds, selection.endpointIds)) {
+          throw new Error('返回的终端清单与预览不一致，请重新预览。');
+        }
+        progress = '终端清单已保存，请核对本次考试的选择。';
+      } else {
+        revision = selection;
+      }
+      await postJson(`/api/admin/exam-events/${eventId}/network-config`, {
+        eventId, action: 'assignTarget', expectedRevision: config?.revision || 0,
+        assignmentId: source.assignmentId, revision: revision.revision,
+      }, '设置考试终端失败');
+      progress = `本次考试已选择 ${revision.targetCount} 台终端`;
     } catch (cause) {
-      if (previewGeneration.current !== generation) return;
-      setError(failureMessage(cause, '预检目标失败'));
-    } finally {
-      releaseBusy(previewTicket);
+      failure = progress + failureMessage(cause, '设置考试终端失败');
     }
-  };
-  const previewTargets = async () => {
-    const generation = claimPreview();
-    const ticket = claimBusy('preview');
-    setError(null);
-    try {
-      const payload = await postJson(
-        `/api/admin/exam-events/${eventId}/target-assignment`,
-        { eventId, action: 'preview', expectedRevision: assignment?.revision || 0 },
-        '预检目标失败',
-      );
-      if (previewGeneration.current !== generation) return;
-      setPreview(parseTargetPreview(payload.preview));
-    } catch (cause) {
-      if (previewGeneration.current !== generation) return;
-      setError(failureMessage(cause, '预检目标失败'));
-    } finally {
-      releaseBusy(ticket);
+    setPreview(null);
+    if (progress) {
+      try {
+        await reload();
+      } catch (cause) {
+        failure = `${failure || progress}。刷新失败，请重新加载页面。${String(cause)}`;
+      }
     }
-  };
-  const publish = async () => {
-    if (!preview) return;
-    const confirmationFingerprint = preview.previewFingerprint;
-    const publishedRevision = (assignment?.latestPublishedRevision || 0) + 1;
-    claimPreview();
-    const ticket = claimBusy('publish');
-    setError(null);
-    try {
-      await postJson(
-        `/api/admin/exam-events/${eventId}/target-assignment`,
-        {
-          eventId,
-          action: 'publish',
-          expectedRevision: assignment?.revision || 0,
-          confirmationFingerprint,
-        },
-        '发布目标快照失败',
-      );
-      setPreview(null);
-      await reload();
-      toast.success(`已发布快照 v${publishedRevision}`);
-    } finally {
-      releaseBusy(ticket);
-    }
-  };
-  const assign = async (revision: TargetRevision) => {
-    if (!assignment) return;
-    claimPreview();
-    const ticket = claimBusy('assign');
-    setError(null);
-    try {
-      await postJson(
-        `/api/admin/exam-events/${eventId}/network-config`,
-        {
-          eventId,
-          action: 'assignTarget',
-          expectedRevision: config?.revision || 0,
-          assignmentId: assignment.assignmentId,
-          revision: revision.revision,
-        },
-        '分配目标失败',
-      );
-      await reload();
-      toast.success(`本活动目标已改为 v${revision.revision}`);
-    } finally {
-      releaseBusy(ticket);
-    }
-  };
-  const openPublish = () => {
-    if (!preview) return;
-    requestConfirm({
-      title: '发布目标终端快照？',
-      description: '发布时服务端会再次解析来源；只要来源或能力发生漂移就会拒绝。',
-      confirmLabel: '确认发布',
-      facts: [
-        { label: '目标草稿版本', value: `${assignment?.revision || 0} → ${(assignment?.revision || 0) + 1}` },
-        { label: '发布目标版本', value: `v${(assignment?.latestPublishedRevision || 0) + 1}` },
-        { label: '目标终端数', value: `${preview.targetCount} 台` },
-        { label: '新增终端', value: `${preview.addedEndpointIds.length} 台` },
-        { label: '移除终端', value: `${preview.removedEndpointIds.length} 台` },
-        { label: '分配影响', value: '不会自动启动或修改当前执行' },
-      ],
-      details: [
-        { label: '新增终端 ID', value: preview.addedEndpointIds.length ? preview.addedEndpointIds.join('、') : '无' },
-        { label: '移除终端 ID', value: preview.removedEndpointIds.length ? preview.removedEndpointIds.join('、') : '无' },
-      ],
-      run: publish,
-    });
+    setBusyAction(null);
+    if (failure) setError(failure);
+    else toast.success(progress);
   };
   const openAssign = (revision: TargetRevision) => {
+    if (!assignment) return;
     requestConfirm({
-      title: '分配此目标快照？',
-      description: '活动配置会固定引用这组终端；已存在的执行不会被改写。',
-      confirmLabel: '确认分配',
+      title: '本次考试使用这些终端？',
+      description: '按保存时的清单选择终端。正在运行的终端保持原设置。',
+      confirmLabel: '确认使用',
       facts: [
-        { label: '目标版本', value: `v${revision.revision}` },
-        { label: '目标终端数', value: revision.targetCount },
-        { label: '配置版本', value: `${config?.revision || 0} → ${(config?.revision || 0) + 1}` },
-        { label: '执行影响', value: '不会自动启动或热更新' },
+        { label: '来源', value: sourceSummary(revision.sources, classrooms) },
+        { label: '终端数量', value: `${revision.targetCount} 台` },
+        { label: '保存时间', value: formatDate(revision.publishedAt) },
       ],
-      run: () => assign(revision),
+      details: [{ label: '终端清单', value: revision.endpointIds.map((id) => endpointLocation(id, locations)).join('、') }],
+      run: () => useTargets(assignment, revision),
     });
   };
-  const resolveButton = (variant: 'primary' | 'secondary', label: '解析终端' | '重新解析') => (
+  const previewButton = (variant: 'primary' | 'secondary') => (
     <Button
       type="button"
       size="sm"
       variant={variant}
-      disabled={readOnly || busy || !assignment || targetDirty}
-      loading={busyAction === 'preview'}
-      title={targetDirty ? '请先保存来源，再解析服务端 canonical 草稿' : undefined}
+      disabled={busy || !nextSources.length || Boolean(unresolvedError)}
+      loading={busyAction === 'save' || busyAction === 'preview'}
       onClick={() => void previewTargets()}
     >
       <Users />
-      {label}
+      {targetDirty ? '保存并预览' : preview ? '重新预览' : '预览终端'}
     </Button>
   );
   const lockSourceFields = readOnly || busy;
@@ -392,73 +298,39 @@ export function TargetStep({
   let statusTone: ActionBarTone = 'neutral';
   let end: ReactNode = null;
   if (!readOnly) {
-    if (sources().length === 0 && !targetDirty) {
-      status = '尚未选择来源';
-    } else if (targetDirty) {
-      status = '有未保存修改';
-      statusTone = 'warning';
-      end = (
-        <Button
-          type="button"
-          size="sm"
-          variant="primary"
-          disabled={readOnly || busy || sourceKind === 'existing' || endpointDraftBlocked || (Boolean(assignment) && !targetDirty)}
-          loading={busyAction === 'save'}
-          onClick={() => void saveAndResolve()}
-        >
-          <Save />
-          保存并解析
-        </Button>
-      );
-    } else if (preview) {
-      status = '已解析，尚未发布';
-      statusTone = 'warning';
+    if (!nextSources.length) {
+      status = '请选择终端、教室或考试座位';
+    } else if (preview && assignment) {
+      status = '请核对终端范围';
       end = (
         <>
-          {resolveButton('secondary', '重新解析')}
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            disabled={busy}
-            loading={busyAction === 'publish'}
-            onClick={openPublish}
-          >
-            <Upload />
-            {`发布为快照 v${(assignment?.latestPublishedRevision || 0) + 1}…`}
+          {previewButton('secondary')}
+          <Button type="button" size="sm" variant="primary" disabled={busy} loading={busyAction === 'use'} onClick={() => void useTargets(assignment, preview)}>
+            <Check />
+            确认使用 {preview.targetCount} 台终端
           </Button>
         </>
       );
-    } else if (!latest || !assignment || !sameSources(assignment.draft.sources, latest.sources)) {
-      status = '草稿已保存，尚未解析';
+    } else if (targetDirty || !latest || !sameSources(savedSources, latest.sources)) {
+      status = targetDirty ? '有未保存修改' : '请预览本次考试的终端范围';
       statusTone = 'warning';
-      end = resolveButton('primary', '解析终端');
-    } else if (config?.target?.id !== assignment.assignmentId || config.target.revision !== latest.revision) {
-      status = `v${latest.revision} 已发布，本活动尚未使用`;
-      statusTone = 'warning';
+      end = previewButton('primary');
+    } else if (!usingRevision(latest)) {
+      status = '已有保存的终端清单';
       end = (
         <>
-          {resolveButton('secondary', '解析终端')}
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            disabled={busy}
-            loading={busyAction === 'assign'}
-            onClick={() => openAssign(latest)}
-          >
-            设为本活动目标…
+          {previewButton('secondary')}
+          <Button type="button" size="sm" variant="primary" disabled={busy} loading={busyAction === 'use'} onClick={() => openAssign(latest)}>
+            使用已保存的 {latest.targetCount} 台终端
           </Button>
         </>
       );
     } else {
-      status = `本活动正在使用 v${latest.revision}`;
+      status = `本次考试已选择 ${latest.targetCount} 台终端`;
       statusTone = 'success';
-      end = resolveButton('secondary', '解析终端');
+      end = previewButton('secondary');
     }
   }
-  const usingRevision = (revision: TargetRevision) =>
-    Boolean(assignment && config?.target?.id === assignment.assignmentId && config.target.revision === revision.revision);
   const historyRows: RevisionHistoryRow[] = assignment
     ? [...assignment.revisions]
       .sort((left, right) => right.revision - left.revision)
@@ -470,7 +342,7 @@ export function TargetStep({
           meta: `${formatDate(revision.publishedAt)} 发布 · 来源：${sourceSummary(revision.sources, classrooms)}`,
           current,
           action: current || readOnly ? undefined : (
-            <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => openAssign(revision)}>
+            <Button type="button" size="sm" variant="secondary" disabled={busy || targetDirty} onClick={() => openAssign(revision)}>
               改用此快照
             </Button>
           ),
@@ -502,13 +374,13 @@ export function TargetStep({
     <div id="target-assignment">
       <Panel
         title="目标终端"
-        description="保存动态来源后必须重新预览；发布只冻结显式 endpoint 快照。"
+        description="选择教室、指定终端或考试座位。确认名单后，只有启动时才会下发网络策略。"
         footer={<ActionBar status={status} statusTone={statusTone} end={end} />}
       >
         <div className="space-y-4">
-          <MutationNotice error={targetNotice} />
+          <MutationNotice error={error || unresolvedError} />
           {readOnly ? <Alert tone="neutral">活动已归档，目标快照仅供查看。</Alert> : null}
-          <FormField label="目标来源" hint="考试座位引用已发布 assignment；外部无名单考试继续使用教室或指定终端来源。">
+          <FormField label="目标来源" hint="已排座的考试可以直接选择座位分配。">
             <MiniTabs
               aria-label="目标来源"
               value={sourceKind}
@@ -542,7 +414,7 @@ export function TargetStep({
               </div>
             </FormField>
           ) : sourceKind === 'classroom' ? (
-            <FormField label="教室" htmlFor="target-classroom" hint="只列出当前活动学校下的已导入教室；发布时服务端重验当前 active bindings。">
+            <FormField label="教室" htmlFor="target-classroom" hint="预览时按教室当前的座位绑定列出终端。">
               <SimpleSelect
                 id="target-classroom"
                 ariaLabel="教室"
@@ -559,7 +431,7 @@ export function TargetStep({
             <FormField
               label="已发布分配"
               htmlFor="target-exam-seat-assignment"
-              hint="从座位工作台已发布的分配中选择；发布目标时服务端会重验 publication、布局和绑定。"
+              hint="按已发布的座位分配选择终端。"
             >
               <SimpleSelect
                 id="target-exam-seat-assignment"
@@ -581,7 +453,7 @@ export function TargetStep({
             <div className="rounded-md bg-surface-sunken p-3 text-sm">
               <p className="font-medium text-fg">现有来源保持不变</p>
               <p className="mt-1 text-fg-muted">
-                当前草稿包含多个来源组或旧的实体座位/用户组来源，本页不会把它们静默改写。可直接重新解析，或明确切换到上方支持的来源类型后保存。
+                可直接预览现有组合，也可以切换到其他来源重新选择。
               </p>
               <ul className="mt-2 list-inside list-disc font-mono text-xs text-fg-subtle">
                 {savedSources.map((source, index) => (
@@ -594,18 +466,24 @@ export function TargetStep({
           )}
           {preview ? (
             <div className="rounded-md bg-surface-sunken p-4">
-              <p className="font-medium text-fg">解析到 {preview.targetCount} 台终端</p>
+              <p className="font-medium text-fg">预览共 {preview.targetCount} 台终端</p>
               <p className="mt-1 text-xs text-fg-subtle">
-                新增 {preview.addedEndpointIds.length} · 移除 {preview.removedEndpointIds.length}
+                新增 {added.length} · 移除 {removed.length}
               </p>
+              <details className="mt-2 text-sm text-fg-muted">
+                <summary className="cursor-pointer">查看全部终端</summary>
+                <ul className="mt-2 max-h-60 overflow-y-auto">
+                  {preview.endpointIds.map((id) => <li key={id}><EndpointIdentity endpointId={id} locations={locations} /></li>)}
+                </ul>
+              </details>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 <div>
                   <p className="text-sm font-medium text-fg">新增</p>
-                  {previewColumn(preview.addedEndpointIds, locations, 'text-success-fg')}
+                  {previewColumn(added, locations, 'text-success-fg')}
                 </div>
                 <div>
                   <p className="text-sm font-medium text-fg">移除</p>
-                  {previewColumn(preview.removedEndpointIds, locations, 'text-danger-fg')}
+                  {previewColumn(removed, locations, 'text-danger-fg')}
                 </div>
               </div>
             </div>

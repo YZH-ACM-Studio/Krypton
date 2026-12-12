@@ -13,6 +13,7 @@ import type {
   NetworkConfig,
   NetworkExecution,
   NetworkUpdatePreview,
+  PolicyTemplate,
   ProjectionItem,
 } from '../../src/pages/exam-event/model.ts';
 
@@ -61,6 +62,7 @@ interface Posted {
 
 interface RunStepProps {
   event: ExamEventView;
+  templates: PolicyTemplate[];
   config: NetworkConfig | null;
   assignment: null;
   execution: NetworkExecution | null;
@@ -223,6 +225,7 @@ async function renderRun(overrides: Partial<RunStepProps> = {}): Promise<{ view:
   const RunStep = await loadRunStep();
   const props: RunStepProps = {
     event: EVENT,
+    templates: [],
     config: configFixture(),
     assignment: null,
     execution: null,
@@ -422,7 +425,7 @@ describe('exam event run step', () => {
       requestConfirm,
     });
 
-    expect(screen.getByText('配置已有新版本等待应用')).toBeInTheDocument();
+    expect(screen.getByText('考试设置已更改，等待应用')).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole('button', { name: '热更新策略' }));
     expect(capturePlan(requestConfirm).title).toBe('热更新网络策略？');
   });

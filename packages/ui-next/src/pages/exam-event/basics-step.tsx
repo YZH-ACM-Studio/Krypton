@@ -12,6 +12,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
 import {
+  applyHydratedCollaborators,
   collaboratorsFromUids,
   contestTitleFact,
   formatDate,
@@ -81,17 +82,6 @@ interface LinkedContestState {
 function contestForEvent(contestId: string | null, linked: LinkedContestState | null): { option: ContestOption | null; unavailable: boolean } {
   if (contestId && linked?.contestId === contestId) return { option: linked.option, unavailable: linked.unavailable };
   return { option: null, unavailable: false };
-}
-
-function sameUidOrder(left: readonly number[], right: readonly number[]): boolean {
-  return left.length === right.length && left.every((uid, index) => uid === right[index]);
-}
-
-function applyHydratedCollaborators(current: DomainUserOption[], openedUids: readonly number[], hydrated: DomainUserOption[]): DomainUserOption[] {
-  const currentIds = current.map((user) => user._id);
-  if (sameUidOrder(currentIds, openedUids)) return hydrated;
-  const named = new Map(hydrated.map((user) => [user._id, user]));
-  return current.map((user) => named.get(user._id) ?? user);
 }
 
 function contestValue(contestId: string | null, option: ContestOption | null, unavailable: boolean): ReactNode {
@@ -239,10 +229,10 @@ export function BasicsStep({
                 onClick={() => {
                   requestConfirm({
                     title: '计划此考试活动？',
-                    description: '计划后时间窗和关键关联会受到生命周期限制。服务端会重新校验 Contest 与权限。',
+                    description: '考试开始后，学校、关联比赛和考试时间将锁定。网络控制需要另行启动。',
                     confirmLabel: '确认计划',
                     facts: [
-                      { label: '活动版本', value: `${event.revision} → ${event.revision + 1}` },
+                      { label: '考试', value: event.title },
                       { label: '考试时段', value: `${formatDate(event.startAt)} → ${formatDate(event.endAt)}` },
                       { label: 'Contest', value: contestTitleFact(event.contestId, linkedContestView.option, linkedContestView.unavailable) },
                     ],

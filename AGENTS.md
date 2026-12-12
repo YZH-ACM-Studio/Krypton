@@ -145,6 +145,8 @@
 
 ## 考试网络策略与目标快照协议
 
+- 教师从考试基础设施新建活动时可选择「创建并计划」或只保存草稿。选比赛时带入名称和时间，保留教师手填值。策略页的「用于本次考试」按需保存、发布并选用，终端页确认预览清单后发布并选用。每步使用前一步实际返回的修订号或预览指纹，按教师看到的活动配置做并发校验。中途失败显示已完成的步骤，禁止自动重放。历史选择保留在详情中。计划和配置均不启动、热更新网络或派发预登录。
+
 - `exam.policyTemplates` 是学校范围内可复用的策略草稿容器；草稿可改，发布后的内嵌 revision 不可改。每个 revision 只保存 canonical 域名、IP/CIDR、端口与 fingerprint；发布与启动必须显式允许 Vigil 控制面 host/IP，隐式 service-only 许可只给 Endpoint Service，不能让学生 GUI、截图或 SRS 通。已填端口时还必须包含控制面端口和 `1935`。发布校验必须通过受信 resolver 取得本站 Endpoint Service 的实际控制面 host/port，并按终端相同的去重与端口展开语义把隐式 service-only 许可计入 4096 条规则上限。resolver 缺失或控制面无法解析时 fail closed。归档模板不得删除历史 revision，回滚只重新引用旧 revision，不生成反向 patch。
 - `exam.targetAssignments` 每个 ExamEvent 最多一份动态来源草稿。教室、endpoint、seat、考试座位和 userbind 用户组必须通过受信 resolver 在确认时重新解析；resolver 未注册、来源漂移、空目标、跨学校 endpoint、重复 endpoint，或缺少精确 `network.policy@1` 的 apply/status/stop 任一固定命令时一律 fail closed。发布只保存显式、排序后的 endpoint IDs、来源 fingerprint 和目标 fingerprint；后续组、座位或绑定变化不得改写旧 revision。
 - `exam.eventNetworkConfigs` 只保存当前活动引用的 policy revision 与 target revision。每次分配都重查 ExamEvent、学校、模板/目标归属和不可变 revision，并用 CAS 形成新的配置 revision；未来执行会话必须固定读取这两个引用，不能运行时回查动态来源。

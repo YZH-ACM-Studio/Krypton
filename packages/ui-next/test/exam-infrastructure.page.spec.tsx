@@ -292,11 +292,10 @@ describe('exam infrastructure workspace', () => {
 
     await user.click(await screen.findByRole('button', { name: '创建第一个活动' }));
     await user.type(screen.getByLabelText(/^活动名称/), '新建机房场');
-    await user.click(screen.getByLabelText(/^学校/));
-    await user.click(await screen.findByRole('option', { name: '计算机学院' }));
+    expect(screen.getByLabelText(/^学校/)).toHaveTextContent('计算机学院');
     fireEvent.change(screen.getByLabelText(/^开始时间/), { target: { value: '2026-08-20T09:00' } });
     fireEvent.change(screen.getByLabelText(/^硬截止时间/), { target: { value: '2026-08-20T12:00' } });
-    await user.click(screen.getByRole('button', { name: '创建活动' }));
+    await user.click(screen.getByRole('button', { name: '保存为草稿' }));
 
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]).toMatchObject({
@@ -307,6 +306,38 @@ describe('exam infrastructure workspace', () => {
     });
     expect(typeof posts[0].startAt).toBe('string');
     expect(typeof posts[0].endAt).toBe('string');
+  });
+
+  it('选择比赛后带入时间并保留老师填的名称，计划失败后直接打开已建活动', async () => {
+    const contest = { docId: '66b800000000000000000633', title: '秋季校赛', beginAt: EVENT.startAt, endAt: EVENT.endAt };
+    const posted: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('/contest?q=')) return json({ tdocs: [contest] });
+      if (init?.method === 'POST') {
+        posted.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        if (String(input).endsWith(EVENT.eventId)) return new Response('计划冲突', { status: 409 });
+        return json({ event: { ...EVENT, type: 'krypton', contestId: contest.docId, lifecycle: 'draft', status: 'draft', revision: 5 } });
+      }
+      return json({ events: [], schools: [{ schoolId: EVENT.schoolId, name: '计算机学院' }] });
+    }));
+    const user = userEvent.setup();
+    renderPage({ eventId: null });
+    await user.click(await screen.findByRole('button', { name: '创建第一个活动' }));
+    await user.type(screen.getByLabelText(/^活动名称/), '一号机房');
+    await user.click(screen.getByLabelText(/^考试类型/));
+    await user.click(await screen.findByRole('option', { name: 'Krypton 比赛' }));
+    expect(screen.queryByRole('button', { name: '创建并计划' })).not.toBeInTheDocument();
+    await user.click(within(screen.getByLabelText('Krypton 比赛')).getByRole('textbox'));
+    await user.keyboard('校赛');
+    await user.click(await screen.findByRole('button', { name: /秋季校赛/ }));
+    await user.click(screen.getByRole('button', { name: '创建并计划' }));
+    expect(await screen.findByRole('link', { name: '打开已创建的活动' })).toHaveAttribute('href', `/admin/exam-infrastructure/events/${EVENT.eventId}`);
+    expect(posted).toEqual([
+      { type: 'krypton', contestId: contest.docId, title: '一号机房', startAt: EVENT.startAt, endAt: EVENT.endAt,
+        schoolId: EVENT.schoolId, collaboratorUids: [] },
+      { action: 'schedule', expectedRevision: 5 },
+    ]);
+    expect(screen.queryByRole('button', { name: '创建并计划' })).not.toBeInTheDocument();
   });
 
   it('fails closed when contest search returns HTML instead of a contest list', async () => {
@@ -491,9 +522,9 @@ describe('exam infrastructure workspace', () => {
 
     expect(await screen.findByLabelText('目标来源')).toHaveTextContent('保留现有来源（只读）');
     expect(screen.getByText('现有来源保持不变')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '保存并解析' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
-    expect(await screen.findByText('解析到 2 台终端')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存并预览' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByText('预览共 2 台终端')).toBeInTheDocument();
     expect(posts).toEqual([{ eventId: EVENT.eventId, action: 'preview', expectedRevision: 4 }]);
   });
 
@@ -510,7 +541,7 @@ describe('exam infrastructure workspace', () => {
     expect(await screen.findByLabelText('目标来源')).toHaveTextContent('已发布考试座位分配');
     expect(screen.queryByLabelText('Assignment ID')).not.toBeInTheDocument();
     expect(screen.getByLabelText('已发布分配')).toHaveTextContent('已发布分配');
-    expect(screen.getByRole('button', { name: '保存并解析' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '保存并预览' })).toBeEnabled();
   });
 
   it('disables saving a specified-endpoint draft that cannot be resolved to a classroom seat', async () => {
@@ -538,7 +569,7 @@ describe('exam infrastructure workspace', () => {
     renderPage({ eventId: EVENT.eventId });
 
     expect(await screen.findByRole('alert')).toHaveTextContent('无法解析指定终端的教室或座位');
-    expect(screen.queryByRole('button', { name: '保存并解析' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存并预览' })).not.toBeInTheDocument();
     expect(screen.queryByText('missing-endpoint')).not.toBeInTheDocument();
   });
 
@@ -585,18 +616,18 @@ describe('exam infrastructure workspace', () => {
     const endpointPicker = await screen.findByLabelText('指定终端');
     expect(await within(endpointPicker).findByText('北实 201 机房 / A01')).toBeInTheDocument();
     expect(within(endpointPicker).queryByText('endpoint-001')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '解析终端' }));
-    expect(await screen.findByText('解析到 1 台终端')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '预览终端' }));
+    expect(await screen.findByText('预览共 1 台终端')).toBeInTheDocument();
     await user.click(within(endpointPicker).getByRole('textbox'));
     await user.click(await screen.findByRole('button', { name: /^北实 201 机房 \/ A02$/ }));
-    expect(screen.queryByText('解析到 1 台终端')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^发布为快照 v\d+…$/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('预览共 1 台终端')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^确认使用 .* 台终端$/ })).not.toBeInTheDocument();
     expect(screen.getByText('有未保存修改')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '重新解析' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重新预览' })).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([input, init]) => init?.method === 'POST' && !String(input).includes('/api/users'))).toHaveLength(1);
   });
 
-  it('shows target draft and published revision changes before publishing', async () => {
+  it('shows the terminal count and full list for direct confirmation without another dialog', async () => {
     const load = detailFetch(null, ['endpoint-001']);
     vi.stubGlobal(
       'fetch',
@@ -620,25 +651,12 @@ describe('exam infrastructure workspace', () => {
     setEventPanel('targets');
     renderPage({ eventId: EVENT.eventId });
 
-    await user.click(await screen.findByRole('button', { name: '解析终端' }));
-    const publishButton = await screen.findByRole('button', { name: /^发布为快照 v\d+…$/ });
-    await user.click(publishButton);
-    expect(screen.getByRole('dialog', { name: '发布目标终端快照？' })).toBeInTheDocument();
-    expect(screen.getByText('目标草稿版本')).toBeInTheDocument();
-    expect(screen.getByText('1 → 2')).toBeInTheDocument();
-    expect(screen.getByText('发布目标版本')).toBeInTheDocument();
-    expect(screen.getByText('v2')).toBeInTheDocument();
-    expect(screen.getByText('1 台')).toBeInTheDocument();
-    expect(screen.getByText('详细标识')).toBeInTheDocument();
-    expect(screen.getByText('新增终端 ID')).not.toBeVisible();
-    expect(screen.getByRole('button', { name: '取消' })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole('button', { name: '确认发布' })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole('button', { name: '关闭' })).toHaveFocus();
-    fireEvent.keyDown(document, { key: 'Escape' });
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '发布目标终端快照？' })).not.toBeInTheDocument());
-    expect(publishButton).toHaveFocus();
+    await user.click(await screen.findByRole('button', { name: '预览终端' }));
+    expect(await screen.findByRole('button', { name: '确认使用 1 台终端' })).toBeEnabled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    const list = screen.getByText('查看全部终端').closest('details');
+    await user.click(screen.getByText('查看全部终端'));
+    expect(list).toHaveTextContent('endpoint-001');
   });
 
   it('treats changing finite ports to all ports as a policy expansion', async () => {
@@ -656,10 +674,10 @@ describe('exam infrastructure workspace', () => {
     setEventPanel('policy');
     renderPage({ eventId: EVENT.eventId });
 
-    const publishButton = await screen.findByRole('button', { name: /^发布为 v\d+…$/ });
+    const publishButton = await screen.findByRole('button', { name: '用于本次考试' });
     await waitFor(() => expect(publishButton).toBeEnabled());
     await user.click(publishButton);
-    expect(screen.getByRole('dialog', { name: '发布不可变策略版本？' })).toHaveTextContent('放宽终端可访问范围');
+    expect(screen.getByRole('dialog', { name: '本次考试使用此策略？' })).toHaveTextContent('放宽终端可访问范围');
     expect(screen.getByText('端口：全部端口')).toBeInTheDocument();
   });
 
@@ -718,7 +736,7 @@ describe('exam infrastructure workspace', () => {
     await user.click(await screen.findByRole('button', { name: /协助教师/ }));
     expect(within(collaborator).getByText('协助教师')).toBeInTheDocument();
     expect(within(collaborator).queryByText('UID 3')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '创建策略' }));
+    await user.click(screen.getByRole('button', { name: '保存草稿' }));
 
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]).toMatchObject({
@@ -946,9 +964,9 @@ describe('exam infrastructure workspace', () => {
     expect(screen.getByText('活动已归档，策略版本仅供查看。')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '目标终端' }));
     expect(within(screen.getByLabelText('指定终端')).getByRole('textbox')).toBeDisabled();
-    expect(screen.queryByRole('button', { name: '保存并解析' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '解析终端' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '重新解析' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存并预览' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '预览终端' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重新预览' })).not.toBeInTheDocument();
     expect(screen.getByText('活动已归档，目标快照仅供查看。')).toBeInTheDocument();
   });
 
@@ -977,7 +995,7 @@ describe('exam infrastructure workspace', () => {
     expect(within(nav).getByRole('button', { name: '预检与执行' })).toBeInTheDocument();
     const user = userEvent.setup();
     await user.click(within(nav).getByRole('button', { name: '预检与执行' }));
-    expect(screen.getByText(/“已送达”不等于“已应用”/)).toBeInTheDocument();
+    expect(screen.getByText(/启动前检查终端是否就绪/)).toBeInTheDocument();
     expect(screen.getByText('网络配置尚未完成')).toBeInTheDocument();
   });
 
@@ -1276,7 +1294,7 @@ describe('exam infrastructure workspace', () => {
 
     const hotUpdate = await screen.findByRole('button', { name: '热更新策略' });
     expect(hotUpdate).toBeEnabled();
-    expect(screen.getByText('配置已有新版本等待应用')).toBeInTheDocument();
+    expect(screen.getByText('考试设置已更改，等待应用')).toBeInTheDocument();
     expect(screen.getByText('放宽')).toBeInTheDocument();
     await user.click(hotUpdate);
     const dialog = screen.getByRole('dialog', { name: '热更新网络策略？' });

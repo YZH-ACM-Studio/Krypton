@@ -372,14 +372,14 @@ describe('exam event step status', () => {
         draft: policyDraft({ hosts: ['a', 'b'], ips: [], ports: [80] }, 2),
       })],
     });
-    expectStep(changed.items, 'policy', 'attention', '考试策略 · v1 生效中，有新改动');
+    expectStep(changed.items, 'policy', 'attention', '考试策略 · 有未采用的改动');
 
     const matched = await inspect({
       event: eventRecord(),
       config: configRecord(ref(TEMPLATE_ID, 1), null),
       templates: [templateRecord()],
     });
-    expectStep(matched.items, 'policy', 'done', '考试策略 · v1 已生效');
+    expectStep(matched.items, 'policy', 'done', '考试策略 · 已选择');
   });
 
   it('marks policy attention when nothing is published or the config revision is stale', async () => {
@@ -388,7 +388,7 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 1), null),
       templates: [templateRecord({ latestPublishedRevision: null })],
     });
-    expectStep(unpublished.items, 'policy', 'attention', '考试策略 · v1 生效中，有新改动');
+    expectStep(unpublished.items, 'policy', 'attention', '考试策略 · 有未采用的改动');
 
     const stale = await inspect({
       event: eventRecord(),
@@ -398,7 +398,7 @@ describe('exam event step status', () => {
         latestPublishedRevision: 2,
       })],
     });
-    expectStep(stale.items, 'policy', 'attention', '考试策略 · v1 生效中，有新改动');
+    expectStep(stale.items, 'policy', 'attention', '考试策略 · 有未采用的改动');
   });
 
   it('uses the fallback policy name when the assigned template is absent', async () => {
@@ -407,7 +407,7 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 4), null),
       templates: [templateRecord({ templateId: OTHER_TEMPLATE_ID, name: '别的策略' })],
     });
-    expectStep(viewed.items, 'policy', 'done', '策略 · v4 已生效');
+    expectStep(viewed.items, 'policy', 'done', '策略 · 已选择');
   });
 
   it('describes the assigned target count and unpublished source changes', async () => {
@@ -416,21 +416,21 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 1)),
       assignment: assignmentRecord(),
     });
-    expectStep(matched.items, 'targets', 'done', 'v1 · 12 台');
+    expectStep(matched.items, 'targets', 'done', '12 台');
 
     const changed = await inspect({
       event: eventRecord(),
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 1)),
       assignment: assignmentRecord({ draft: assignmentDraft(['c1'], 'classroom') }),
     });
-    expectStep(changed.items, 'targets', 'attention', 'v1 · 12 台 生效中，有新改动');
+    expectStep(changed.items, 'targets', 'attention', '12 台 · 有未采用的改动');
 
     const unpublished = await inspect({
       event: eventRecord(),
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 1)),
       assignment: assignmentRecord({ latestPublishedRevision: null }),
     });
-    expectStep(unpublished.items, 'targets', 'attention', 'v1 · 12 台 生效中，有新改动');
+    expectStep(unpublished.items, 'targets', 'attention', '12 台 · 有未采用的改动');
 
     const stale = await inspect({
       event: eventRecord(),
@@ -440,20 +440,20 @@ describe('exam event step status', () => {
         latestPublishedRevision: 2,
       }),
     });
-    expectStep(stale.items, 'targets', 'attention', 'v1 · 5 台 生效中，有新改动');
+    expectStep(stale.items, 'targets', 'attention', '5 台 · 有未采用的改动');
 
     const unknownCount = await inspect({
       event: eventRecord(),
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 3)),
     });
-    expectStep(unknownCount.items, 'targets', 'done', 'v3 · 数量未知');
+    expectStep(unknownCount.items, 'targets', 'done', '数量未知');
 
     const unknownChanged = await inspect({
       event: eventRecord(),
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 6)),
       assignment: assignmentRecord({ revisions: [], latestPublishedRevision: null }),
     });
-    expectStep(unknownChanged.items, 'targets', 'attention', 'v6 · 数量未知 生效中，有新改动');
+    expectStep(unknownChanged.items, 'targets', 'attention', '数量未知 · 有未采用的改动');
   });
 
   it('marks an archived event done and interpolates other planned statuses', async () => {
@@ -493,7 +493,7 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 2), null),
       templates: [templateRecord()],
     });
-    expectStep(viewed.items, 'policy', 'attention', '考试策略 · v2 生效中，有新改动');
+    expectStep(viewed.items, 'policy', 'attention', '考试策略 · 有未采用的改动');
   });
 
   it('marks targets attention when the assigned revision is newer than the latest published snapshot', async () => {
@@ -502,7 +502,7 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 1), ref(ASSIGNMENT_ID, 2)),
       assignment: assignmentRecord(),
     });
-    expectStep(viewed.items, 'targets', 'attention', 'v2 · 数量未知 生效中，有新改动');
+    expectStep(viewed.items, 'targets', 'attention', '数量未知 · 有未采用的改动');
   });
 
   it('counts only applied projection items, ignoring other non-failed statuses', async () => {
@@ -526,7 +526,7 @@ describe('exam event step status', () => {
         revisions: [targetRevision(1, ['a', 'b'], 0)],
       }),
     });
-    expectStep(viewed.items, 'targets', 'done', 'v1 · 0 台');
+    expectStep(viewed.items, 'targets', 'done', '0 台');
   });
 
   it('defaults an archived event to the first missing step', async () => {
@@ -558,7 +558,7 @@ describe('exam event step status', () => {
       config: configRecord(ref(TEMPLATE_ID, 1), null),
       templates: [templateRecord({ name: '' })],
     });
-    expectStep(viewed.items, 'policy', 'done', ' · v1 已生效');
+    expectStep(viewed.items, 'policy', 'done', ' · 已选择');
   });
 
   it('passes design-gate for step-status.ts', () => {

@@ -429,10 +429,10 @@ describe('exam event detail shell', () => {
 
     await user.click(within(menu).getByRole('menuitem', { name: '归档活动\u2026' }));
     const dialog = await screen.findByRole('dialog', { name: '归档此活动？' });
-    expect(dialog).toHaveTextContent('归档是当前唯一移除路径，不会删除历史网络版本或执行事实。');
+    expect(dialog).toHaveTextContent('归档后活动只读，已保存的配置和执行记录会保留。');
     expect(within(dialog).getByText('校赛网络保障')).toBeInTheDocument();
     expect(within(dialog).getByText('待开始')).toBeInTheDocument();
-    expect(within(dialog).getByText('2 \u2192 3')).toBeInTheDocument();
+    expect(within(dialog).getByText('学校')).toBeInTheDocument();
     await user.click(within(dialog).getByRole('button', { name: '确认归档' }));
 
     await waitFor(() => {
@@ -450,8 +450,7 @@ describe('exam event detail shell', () => {
     const empty = await renderDetail();
     expect(await screen.findByRole('heading', { name: '考试准备' })).toBeInTheDocument();
     const emptyPanel = preparationPanel();
-    expect(ddText(emptyPanel, '名单 / 座位分配')).toBe('未发布');
-    expect(ddText(emptyPanel, '座位发布')).toBe('r0');
+    expect(ddText(emptyPanel, '座位分配')).toBe('未发布');
     expect(ddText(emptyPanel, '预登录批次')).toBe('尚未创建');
     expect(within(emptyPanel).getByRole('link', { name: '打开座位工作台' })).toHaveAttribute('href', SEATS_HREF);
     empty.unmount();
@@ -544,8 +543,7 @@ describe('exam event detail shell', () => {
     });
     await screen.findByRole('heading', { name: '考试准备' });
     const panel = preparationPanel();
-    expect(ddText(panel, '名单 / 座位分配')).toBe('r4 / r5');
-    expect(ddText(panel, '座位发布')).toBe('r3');
+    expect(ddText(panel, '座位分配')).toBe('已发布');
     expect(ddText(panel, '预登录批次')).toBe(`已派发 ${DOT} 98 张票据`);
 
     const details = await openRevisions();

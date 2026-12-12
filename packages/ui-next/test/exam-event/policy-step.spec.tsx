@@ -25,8 +25,7 @@ const POLICY_STEP_SOURCE = 'src/pages/exam-event/policy-step.tsx';
 const EVENT_ID = '66b800000000000000000601';
 const TEMPLATE_ID = '66b800000000000000000611';
 const OTHER_TEMPLATE_ID = '66b800000000000000000699';
-const PUBLISH_LABEL = '发布为 v2…';
-const ASSIGN_LABEL = '设为本活动策略…';
+const USE_LABEL = '用于本次考试';
 const ARCHIVE_LABEL = '归档模板…';
 
 interface PolicyStepProps {
@@ -166,6 +165,12 @@ function installFetch(): Posted[] {
       if (typeof init.body !== 'string') throw new TypeError('POST body must be a JSON string');
       posted.push({ url: String(input), body: postedBody(JSON.parse(init.body) as unknown) });
     }
+    if (posted.at(-1)?.body.action === 'publish') {
+      return json({ template: policyTemplateFixture({
+        latestPublishedRevision: 7,
+        revisions: [{ revision: 7, policy: { hosts: [], ips: [], ports: [] }, fingerprint: 'c'.repeat(64), publishedAt: '2026-08-11T02:00:00.000Z' }],
+      }) });
+    }
     return json({ template: policyTemplateFixture() });
   }));
   return posted;
@@ -248,19 +253,21 @@ afterEach(() => {
 });
 
 describe('exam event policy step', () => {
-  it('草稿不同于已发布版本时，唯一主按钮是发布，确认放宽为破坏性', async () => {
-    const { props } = await renderPolicy();
+  it('草稿放宽当前考试的访问范围时，使用前明确显示风险', async () => {
+    const { props } = await renderPolicy({ config: mustConfig(configRecord({
+      policy: { id: TEMPLATE_ID, revision: 1, fingerprint: 'a'.repeat(64) },
+    })) });
     const user = userEvent.setup();
-    const publish = screen.getByRole('button', { name: PUBLISH_LABEL });
+    const publish = screen.getByRole('button', { name: USE_LABEL });
 
-    expect(actionStatus()).toHaveTextContent('草稿已保存，尚未发布');
+    expect(actionStatus()).toHaveTextContent('本次考试尚未使用这些规则');
     expect(brandButtons()).toHaveLength(1);
     expect(brandButtons()[0]).toBe(publish);
     expect(publish.className).toContain('bg-brand');
     await user.click(publish);
     const plan = capturePlan(props.requestConfirm);
 
-    expect(plan.title).toBe('发布不可变策略版本？');
+    expect(plan.title).toBe('本次考试使用此策略？');
     expect(plan.tone).toBe('destructive');
   });
 
@@ -280,10 +287,10 @@ describe('exam event policy step', () => {
     });
     const user = userEvent.setup();
 
-    expect(actionStatus()).toHaveTextContent('v1 已发布，本活动尚未使用');
-    await user.click(screen.getByRole('button', { name: ASSIGN_LABEL }));
+    expect(actionStatus()).toHaveTextContent('本次考试尚未使用这些规则');
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
     const plan = capturePlan(requestConfirm);
-    expect(plan.title).toBe('分配此策略版本？');
+    expect(plan.title).toBe('本次考试使用此策略？');
     await plan.run();
 
     expect(posted).toEqual([
@@ -298,7 +305,7 @@ describe('exam event policy step', () => {
         },
       },
     ]);
-    expect(toast.success).toHaveBeenCalledWith('本活动策略已改为 v1');
+    expect(toast.success).toHaveBeenCalledWith('本次考试的网络策略已设置');
     expect(sequence).toEqual(['reload', 'toast']);
   });
 
@@ -310,7 +317,7 @@ describe('exam event policy step', () => {
       })),
     });
 
-    expect(actionStatus()).toHaveTextContent('本活动正在使用 v1');
+    expect(actionStatus()).toHaveTextContent('本次考试已使用此策略');
     expect(within(actionBar()).queryAllByRole('button')).toHaveLength(0);
   });
 
@@ -327,7 +334,7 @@ describe('exam event policy step', () => {
 
     expect(hosts).toHaveValue('');
     expect(screen.queryByText('有未保存修改')).not.toBeInTheDocument();
-    expect(actionStatus()).toHaveTextContent('草稿已保存，尚未发布');
+    expect(actionStatus()).toHaveTextContent('本次考试尚未使用这些规则');
   });
 
   it('保存草稿提交新域名，并在刷新后提示', async () => {
@@ -356,20 +363,20 @@ describe('exam event policy step', () => {
     const user = userEvent.setup();
     await chooseNewTemplate(user);
 
-    expect(actionStatus()).toHaveTextContent('新策略尚未创建');
+    expect(actionStatus()).toHaveTextContent('新建策略');
     const name = screen.getByLabelText(/^策略名称/);
     expect(name).toHaveValue('');
-    expect(screen.getByRole('button', { name: '创建策略' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存草稿' })).toBeDisabled();
     await user.type(name, '晚间策略');
-    expect(screen.getByRole('button', { name: '创建策略' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: '创建策略' }));
+    expect(screen.getByRole('button', { name: '保存草稿' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '保存草稿' }));
 
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toMatchObject({
       url: `/api/admin/exam-policy-templates?eventId=${encodeURIComponent(EVENT_ID)}`,
       body: { eventId: EVENT_ID, name: '晚间策略' },
     });
-    expect(toast.success).toHaveBeenCalledWith('策略模板已创建');
+    expect(toast.success).toHaveBeenCalledWith('草稿已保存');
     expect(sequence).toEqual(['reload', 'toast']);
   });
 
@@ -469,17 +476,67 @@ describe('exam event policy step', () => {
     await waitFor(() => expect(success).toHaveBeenCalledWith('草稿已保存'));
   });
 
-  it('发布确认执行后提示下一个已发布版本号', async () => {
+  it('确认一次即发布并选择服务端返回的策略版本', async () => {
     const reload = vi.fn<() => Promise<void>>(async () => {});
     const requestConfirm = vi.fn<(plan: ConfirmPlan) => void>();
     const { posted } = await renderPolicy({ reload, requestConfirm });
     const user = userEvent.setup();
     vi.spyOn(toast, 'success').mockImplementation(() => 'toast-id');
-    await user.click(screen.getByRole('button', { name: PUBLISH_LABEL }));
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
     await capturePlan(requestConfirm).run();
 
     expect(posted[0]?.body).toMatchObject({ action: 'publish', expectedRevision: 2 });
-    expect(toast.success).toHaveBeenCalledWith('已发布 v2');
+    expect(posted[1]?.body).toEqual({ eventId: EVENT_ID, action: 'assignPolicy', templateId: TEMPLATE_ID, revision: 7, expectedRevision: 2 });
+    expect(toast.success).toHaveBeenCalledWith('本次考试的网络策略已设置');
+  });
+
+  it('新策略从创建到使用只确认一次，沿用保存结果和活动各自的修订号', async () => {
+    const { posted, props } = await renderPolicy({ templates: [], config: null });
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/^策略名称/), '晚间策略');
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
+    expect(posted).toEqual([]);
+    await capturePlan(props.requestConfirm).run();
+    expect(posted.map((item) => item.body)).toEqual([
+      expect.objectContaining({ name: '晚间策略' }),
+      { eventId: EVENT_ID, templateId: TEMPLATE_ID, action: 'publish', expectedRevision: 2 },
+      { eventId: EVENT_ID, templateId: TEMPLATE_ID, action: 'assignPolicy', revision: 7, expectedRevision: 0 },
+    ]);
+    expect(props.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('修改后沿用保存结果，活动冲突时重读并说明策略已发布', async () => {
+    const { props } = await renderPolicy();
+    const saved = policyTemplateFixture({ name: '更新的名称', revision: 6 });
+    const published = { ...saved, latestPublishedRevision: 3, revisions: [
+      { revision: 3, policy: { hosts: [], ips: [], ports: [] }, fingerprint: 'c'.repeat(64), publishedAt: '2026-08-11T02:00:00Z' },
+    ] };
+    const send = vi.fn().mockResolvedValueOnce(json({ template: saved })).mockResolvedValueOnce(json({ template: published }))
+      .mockResolvedValueOnce(new Response('冲突', { status: 409 }));
+    vi.stubGlobal('fetch', send);
+    const success = vi.spyOn(toast, 'success');
+    const user = userEvent.setup();
+    await user.clear(screen.getByLabelText(/^策略名称/));
+    await user.type(screen.getByLabelText(/^策略名称/), '更新的名称');
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
+    await capturePlan(props.requestConfirm).run();
+    expect(send.mock.calls.map(([, init]) => JSON.parse(init.body))).toMatchObject([
+      { action: 'saveDraft', expectedRevision: 2, name: '更新的名称' },
+      { action: 'publish', expectedRevision: 6 },
+      { action: 'assignPolicy', expectedRevision: 2, revision: 3 },
+    ]);
+    expect(props.reload).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('alert')).toHaveTextContent('策略已发布。设置未完成');
+    expect(success).not.toHaveBeenCalled();
+  });
+
+  it('仅发布模板时不修改考试选择', async () => {
+    const { props, posted } = await renderPolicy();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '模板操作' }));
+    await user.click(await screen.findByRole('menuitem', { name: '仅发布策略…' }));
+    await capturePlan(props.requestConfirm).run();
+    expect(posted.map(({ body }) => body.action)).toEqual(['publish']);
   });
 
   it('草稿有最后修改时间时，版本历史摘要写出修改人和时间', async () => {
@@ -517,11 +574,11 @@ describe('exam event policy step', () => {
     }));
     const { props } = await renderPolicy({ templates: [template] });
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: PUBLISH_LABEL }));
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
     const plan = capturePlan(props.requestConfirm);
 
     expect(plan.tone).toBe('default');
-    expect(plan.description).toBe('发布只生成不可变版本，不会自动下发到终端。');
+    expect(plan.description).toBe('保存后用于本次考试，正在运行的终端保持原设置。');
   });
 
   it('本活动正在使用的历史版本不提供改用此版本', async () => {
@@ -577,7 +634,7 @@ describe('exam event policy step', () => {
     await chooseNewTemplate(user);
     await user.type(screen.getByLabelText(/^策略名称/), '晚间策略');
     await user.type(screen.getByLabelText('允许域名'), 'judge.example.edu');
-    await user.click(screen.getByRole('button', { name: '创建策略' }));
+    await user.click(screen.getByRole('button', { name: '保存草稿' }));
 
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]?.body).toMatchObject({
@@ -623,10 +680,10 @@ describe('exam event policy step', () => {
     await chooseNewTemplate(user);
     await user.type(screen.getByLabelText(/^策略名称/), '   ');
 
-    expect(screen.getByRole('button', { name: '创建策略' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存草稿' })).toBeDisabled();
   });
 
-  it('发布在刷新完成之后才提示已发布版本', async () => {
+  it('分配在刷新完成之后才提示成功', async () => {
     let finishReload = (): void => {};
     const reload = vi.fn<() => Promise<void>>(() => new Promise((done) => {
       finishReload = () => done();
@@ -635,14 +692,14 @@ describe('exam event policy step', () => {
     const requestConfirm = vi.fn<(plan: ConfirmPlan) => void>();
     await renderPolicy({ reload, requestConfirm });
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: PUBLISH_LABEL }));
+    await user.click(screen.getByRole('button', { name: USE_LABEL }));
     const running = capturePlan(requestConfirm).run();
 
     await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
     expect(success).not.toHaveBeenCalled();
     finishReload();
     await running;
-    await waitFor(() => expect(success).toHaveBeenCalledWith('已发布 v2'));
+    await waitFor(() => expect(success).toHaveBeenCalledWith('本次考试的网络策略已设置'));
   });
 
   it('同一屏最多一个主按钮', async () => {
@@ -651,7 +708,7 @@ describe('exam event policy step', () => {
 
     expect(brandButtons().length).toBeLessThanOrEqual(1);
     await user.type(screen.getByLabelText('允许域名'), 'a.example.edu');
-    expect(screen.getByRole('button', { name: '保存草稿' }).className).toContain('bg-brand');
+    expect(screen.getByRole('button', { name: USE_LABEL }).className).toContain('bg-brand');
     expect(screen.getByRole('button', { name: '放弃修改' }).className).not.toContain('bg-brand');
     expect(brandButtons().length).toBeLessThanOrEqual(1);
   });

@@ -32,6 +32,7 @@ import {
   type ConfirmPlan,
   type ExamEventView,
   type NetworkConfig,
+  type PolicyTemplate,
   type NetworkExecution,
   type NetworkUpdatePreview,
   type PreflightItem,
@@ -118,6 +119,7 @@ function reasonLabel(row: TerminalRow): string {
 function executionTechItems(execution: NetworkExecution): FactItem[] {
   const items: FactItem[] = [
     { label: '执行 ID', value: execution.executionId },
+    { label: '策略 / 目标', value: `v${execution.policyRef.revision} / v${execution.targetRef.revision}` },
     { label: '执行版本', value: String(execution.revision) },
     { label: '终端策略 revision', value: String(execution.networkPolicyRevision) },
     { label: '投影版本', value: execution.projection ? String(execution.projection.revision) : '—' },
@@ -250,6 +252,7 @@ function TerminalSection({
 
 export function RunStep({
   event,
+  templates,
   config,
   assignment,
   execution,
@@ -260,6 +263,7 @@ export function RunStep({
   requestConfirm,
 }: {
   event: ExamEventView;
+  templates: PolicyTemplate[];
   config: NetworkConfig | null;
   assignment: TargetAssignment | null;
   execution: NetworkExecution | null;
@@ -348,17 +352,17 @@ export function RunStep({
 
   if (!config?.policy || !config.target) {
     return (
-      <Panel title="预检与执行" description="“已送达”不等于“已应用”；此处只展示 Vigil 返回并由 OJ 持久化的逐机事实。">
+      <Panel title="预检与执行" description="启动前检查终端是否就绪。启动后，查看每台终端的实际应用结果。">
         <div className="space-y-4">
           {notices}
-          <EmptyState compact icon={<AlertTriangle />} title="网络配置尚未完成" description="先分配一个已发布策略版本和目标快照，再进行预检。" />
+          <EmptyState compact icon={<AlertTriangle />} title="网络配置尚未完成" description="请先选择本次考试的网络策略和目标终端。" />
         </div>
       </Panel>
     );
   }
 
-  const policy = config.policy;
-  const configTarget = config.target;
+  const policyName = (id: string) => templates.find((item) => item.templateId === id)?.name || '名称不可用';
+  const policy = policyName(config.policy.id);
   const startVariant = primaryAction === 'start' && !hotUpdatePrimary ? 'primary' : 'secondary';
   const retryVariant = primaryAction === 'retryFailed' && !hotUpdatePrimary ? 'primary' : 'secondary';
   const startButton = showStart ? (
@@ -374,11 +378,9 @@ export function RunStep({
           description: '命令会逐机持久化并派发。页面返回或传输成功不代表终端已经应用。',
           confirmLabel: '确认启动',
           facts: [
-            { label: '执行版本', value: `${execution?.revision || 0} → ${(execution?.revision || 0) + 1}` },
-            { label: '策略版本', value: `v${policy.revision}` },
+            { label: '策略', value: policy },
             { label: '目标终端数', value: publishedTarget?.targetCount ?? '未知' },
             { label: '硬截止', value: formatDate(event.endAt) },
-            { label: '目标变化', value: publishedTarget ? `${publishedTarget.endpointIds.length} 台固定快照` : '无法确认' },
             { label: '当前预检', value: preflightCountFact(visiblePreflight) },
             ...(canonicalUpdatePreview
               ? [
@@ -409,19 +411,12 @@ export function RunStep({
           title: execution.desiredState === 'active' ? '整批重新应用网络策略？' : '整批重新发送停止命令？',
           description:
             execution.desiredState === 'active'
-              ? '为保持同一目标快照的 revision 一致，系统会给全部目标终端发送更高策略 revision；不是只给失败终端补发。'
+              ? '将向全部目标终端重新下发策略，包括已成功的终端。'
               : '系统会给全部目标终端发送新的签名停止命令；已经确认释放的终端只更新精确停止证明，不会重新加锁。',
           confirmLabel: execution.desiredState === 'active' ? '确认整批重试' : '确认重新停止',
           tone: 'destructive',
           facts: [
-            { label: '执行版本', value: `${execution.revision} → ${execution.revision + 1}` },
-            {
-              label: '终端策略 revision',
-              value:
-                execution.desiredState === 'active'
-                  ? `${execution.networkPolicyRevision} → ${execution.networkPolicyRevision + 1}`
-                  : `${execution.networkPolicyRevision}（不变）`,
-            },
+            { label: '策略', value: policyName(execution.policyRef.id) },
             { label: '整批目标', value: `${execution.projection?.items.length ?? 0} 台` },
             { label: '当前失败终端', value: retryableFailures.map((item) => item.endpointId).join('、') },
             { label: '硬截止', value: formatDate(execution.hardEndAt) },
@@ -446,7 +441,7 @@ export function RunStep({
   const statusFacts: FactItem[] = execution
     ? [
         { label: '派发', value: dispatchStatusLabel(execution.operation.status) },
-        { label: '策略 / 目标', value: `v${execution.policyRef.revision} / v${execution.targetRef.revision}` },
+        { label: '策略', value: policyName(execution.policyRef.id) },
         { label: '硬截止', value: formatDate(execution.hardEndAt) },
         {
           label: '请求 → 回报',
@@ -454,14 +449,14 @@ export function RunStep({
         },
       ]
     : [
-        { label: '策略', value: `v${policy.revision}` },
-        { label: '目标', value: `v${configTarget.revision} · ${publishedTarget?.targetCount ?? '未知'} 台` },
+        { label: '策略', value: policy },
+        { label: '目标', value: `${publishedTarget?.targetCount ?? '未知'} 台` },
         { label: '硬截止', value: formatDate(event.endAt) },
         { label: '当前预检', value: preflightCountFact(visiblePreflight) },
       ];
 
   return (
-    <Panel title="预检与执行" description="“已送达”不等于“已应用”；此处只展示 Vigil 返回并由 OJ 持久化的逐机事实。">
+    <Panel title="预检与执行" description="启动前检查终端是否就绪。启动后，查看每台终端的实际应用结果。">
       <div className="space-y-4">
         {notices}
         <div className="rounded-md bg-surface-sunken p-4">
@@ -479,7 +474,7 @@ export function RunStep({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm font-medium text-fg">配置已有新版本等待应用</p>
+                  <p className="text-sm font-medium text-fg">考试设置已更改，等待应用</p>
                   <Badge
                     tone={updateTone === 'destructive' ? 'danger' : canonicalUpdatePreview.policyDiff.effect === 'tightening' ? 'info' : 'neutral'}
                     variant="outline"
@@ -488,7 +483,7 @@ export function RunStep({
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs leading-5 text-fg-subtle">
-                  策略 v{canonicalUpdatePreview.fromPolicyRef.revision} → v{canonicalUpdatePreview.toPolicyRef.revision} · 目标{' '}
+                  目标{' '}
                   {canonicalUpdatePreview.targetDiff.beforeCount} → {canonicalUpdatePreview.targetDiff.afterCount} 台
                 </p>
               </div>
@@ -508,7 +503,7 @@ export function RunStep({
                           : '目标快照不变；命令会逐机持久化，离线或失败终端不会被显示成已经更新。',
                       confirmLabel: updateIsRollback ? '确认回滚' : '确认热更新',
                       tone: updateTone,
-                      facts: [
+                      details: [
                         {
                           label: '执行版本',
                           value: `${canonicalUpdatePreview.executionRevision} → ${canonicalUpdatePreview.executionRevision + 1}`,
@@ -517,6 +512,8 @@ export function RunStep({
                           label: '终端策略 revision',
                           value: `${canonicalUpdatePreview.previousNetworkPolicyRevision} → ${canonicalUpdatePreview.expectedNetworkPolicyRevision}`,
                         },
+                      ],
+                      facts: [
                         ...policyDiffFacts(canonicalUpdatePreview.policyDiff),
                         { label: '影响终端', value: `${canonicalUpdatePreview.targetDiff.afterCount} 台` },
                         { label: '当前预检', value: preflightCountFact(visiblePreflight) },
@@ -593,8 +590,7 @@ export function RunStep({
                     confirmLabel: '确认停止',
                     tone: 'destructive',
                     facts: [
-                      { label: '执行版本', value: `${execution.revision} → ${execution.revision + 1}` },
-                      { label: '策略版本', value: `v${execution.networkPolicyRevision}` },
+                      { label: '策略', value: policyName(execution.policyRef.id) },
                       {
                         label: '目标终端数',
                         value: canonicalUpdatePreview?.targetDiff.beforeCount ?? execution.projection?.items.length ?? publishedTarget?.targetCount ?? '未知',

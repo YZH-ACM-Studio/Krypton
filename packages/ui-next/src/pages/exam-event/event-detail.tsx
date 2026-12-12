@@ -59,12 +59,6 @@ function schoolNameFor(schools: readonly SchoolView[], schoolId: string): string
   return schools.find((school) => school.schoolId === schoolId)?.name ?? '学校不可用';
 }
 
-function rosterSeatText(preparation: ExamPreparationSummary | null): string {
-  const assignment = preparation?.assignment;
-  if (!assignment) return '未发布';
-  return `r${assignment.roster.revision} / r${assignment.revision}`;
-}
-
 function preloginBatchText(batch: ExamPreparationSummary['batch']): string {
   if (!batch) return '尚未创建';
   const stateLabel = batch.state === 'dispatched' ? '已派发' : '派发中';
@@ -265,13 +259,13 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
   const openArchive = () => {
     runPlan({
       title: '归档此活动？',
-      description: '归档是当前唯一移除路径，不会删除历史网络版本或执行事实。',
+      description: '归档后活动只读，已保存的配置和执行记录会保留。',
       confirmLabel: '确认归档',
       tone: 'destructive',
       facts: [
         { label: '活动', value: event.title },
         { label: '当前状态', value: STATUS_LABELS[event.status] },
-        { label: '活动版本', value: `${event.revision} → ${event.revision + 1}` },
+        { label: '学校', value: schoolNameFor(schools, event.schoolId) },
       ],
       run: async () => {
         await postJson(
@@ -340,8 +334,7 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
             >
               <DescriptionList
                 items={[
-                  { term: '名单 / 座位分配', detail: rosterSeatText(preparation) },
-                  { term: '座位发布', detail: revisionValue(preparation?.publicationRevision) },
+                  { term: '座位分配', detail: preparation?.assignment ? '已发布' : '未发布' },
                   { term: '预登录批次', detail: preloginBatchText(preparation?.batch ?? null) },
                 ]}
               />
@@ -395,6 +388,7 @@ export function EventDetailPage({ eventId }: { eventId: string }): JSX.Element {
             ) : null}
             {panel === 'run' ? (
               <RunStep
+                templates={templates}
                 event={event}
                 config={config}
                 assignment={assignment}

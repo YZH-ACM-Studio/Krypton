@@ -380,10 +380,10 @@ describe('exam event basics step', () => {
     await userEvent.setup().click(planButton);
     const plan = capturePlan(props.requestConfirm);
     expect(plan.title).toBe('计划此考试活动？');
-    expect(plan.description).toBe('计划后时间窗和关键关联会受到生命周期限制。服务端会重新校验 Contest 与权限。');
+    expect(plan.description).toBe('考试开始后，学校、关联比赛和考试时间将锁定。网络控制需要另行启动。');
     expect(plan.confirmLabel).toBe('确认计划');
-    expect(plan.facts.map((fact) => fact.label)).toEqual(['活动版本', '考试时段', 'Contest']);
-    expect(plan.facts[0]?.value).toBe('2 → 3');
+    expect(plan.facts.map((fact) => fact.label)).toEqual(['考试', '考试时段', 'Contest']);
+    expect(plan.facts[0]?.value).toBe(EVENT.title);
     expect(plan.facts[1]?.value).toBe(`${formatDate(EVENT.startAt)} → ${formatDate(EVENT.endAt)}`);
     expect(plan.facts[2]?.value).toBe('纯外部考试');
     expect(plan.details).toBeUndefined();

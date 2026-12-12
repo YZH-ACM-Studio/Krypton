@@ -2,14 +2,13 @@ import { readStoredSetConfig, resolveSetPermissions, type SetConfig, type SetPer
 import type { Tdoc } from '../interface';
 import { localizedErrorText, ValidationError } from '../error';
 import { studentDirectory } from '../service/student-directory';
-import type { TeachActor } from './teach-permissions';
+import { canManageTeachContainer, type TeachActor } from './teach-permissions';
 
 export function isSetManager(tdoc: Tdoc, actor: TeachActor): boolean {
     return managesSet(tdoc, actor, readStoredSetConfig(tdoc));
 }
 
 function managesSet(tdoc: Tdoc, actor: TeachActor, config: SetConfig): boolean {
-    const { canManageTeachContainer } = require('./teach-permissions') as typeof import('./teach-permissions');
     return canManageTeachContainer(actor, config.purpose === 'homework' ? 'homework' : 'exam', tdoc);
 }
 

@@ -21,11 +21,12 @@ import {
     examAttemptScore,
     examPaperPidsForCompletion,
     isExamAttemptJudgePending,
+    isExamPaperWindowClosed,
     readExamPassScore,
 } from './exam-paper';
 import { courseCompleteFromSet } from './set-public-score';
 
-export const COURSE_EXAM_FINALIZE_GRACE_MS = 60_000;
+export { EXAM_PAPER_FINALIZE_GRACE_MS as COURSE_EXAM_FINALIZE_GRACE_MS } from './exam-paper';
 
 export type CourseExamCompletionLockKind = 'none' | 'open' | 'never_attended_closed' | 'closed_incomplete' | 'missing_contest';
 
@@ -106,7 +107,7 @@ export function isCourseExamEnded(endAt: unknown, now: Date): boolean {
 
 export function isCourseExamWindowClosed(endAt: unknown, now: Date): boolean {
     if (!isValidDate(endAt) || !isValidDate(now)) return false;
-    return now.getTime() > endAt.getTime() + COURSE_EXAM_FINALIZE_GRACE_MS;
+    return isExamPaperWindowClosed({ endAt }, null, now);
 }
 
 export function shouldSettleCourseExam(params: {

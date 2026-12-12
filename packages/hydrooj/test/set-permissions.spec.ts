@@ -5,7 +5,6 @@ import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } f
 import type { Tdoc } from '../src/interface';
 import type { TeachActor } from '../src/lib/teach-permissions';
 
-global.Hydro ||= { model: {} } as typeof global.Hydro;
 const groupId = new ObjectId('64b000000000000000000001');
 let groupIds: ObjectId[] = [];
 let lookups = 0;

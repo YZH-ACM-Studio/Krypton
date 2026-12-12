@@ -6,7 +6,7 @@ import { ContestNotFoundError, localizedErrorText, ValidationError } from '../er
 import type { Tdoc, TrainingDoc, TrainingNode } from '../interface';
 import * as contest from '../model/contest';
 import * as document from '../model/document';
-import type { TeachActor } from './teach-access';
+import { canManageTeachContainer, type TeachActor } from './teach-permissions';
 import { listCourseVideos, studentVisibleVideos } from './course-video';
 
 const logger = new Logger('course-exam');
@@ -23,7 +23,6 @@ export function supportsCourseExam(doc: { rule?: unknown; setConfig?: unknown })
 
 /** Management picker: only minimal metadata for published, manageable candidates. */
 export async function loadCourseExamOptions(domainId: string, actor: TeachActor, query: string) {
-    const { canManageTeachContainer } = require('./teach-access') as typeof import('./teach-access');
     const q = query.trim();
     if (q.length > 100) throw new ValidationError('q');
     const managed: Record<string, unknown>[] = [{ owner: actor._id }, { maintainer: actor._id }];
@@ -38,9 +37,8 @@ export async function loadCourseExamOptions(domainId: string, actor: TeachActor,
     const docs = await contest.getMulti(domainId, { $and: clauses }).sort({ _id: -1 }).limit(200).toArray();
     const options: Array<{ docId: string; title: string }> = [];
     for (const doc of docs) {
-        if (!supportsCourseExam(doc)) continue;
         const config = doc.setConfig === undefined ? null : readStoredSetConfig(doc);
-        if (config && config.publication !== 'published') continue;
+        if (config ? config.publication !== 'published' : doc.rule !== 'exam') continue;
         const type = config?.purpose === 'homework' ? 'homework' : 'exam';
         if (!canManageTeachContainer(actor, type, doc) || contest.isClientRequired(doc)
             || doc.assign?.length || !doc.pids?.length) continue;

@@ -1,6 +1,5 @@
-import { parseTeachType, type TeachType } from '@hydrooj/common';
+import { parseTeachType, PERM, PRIV, type TeachType } from '@hydrooj/common';
 import type { Tdoc, TrainingDoc } from '../interface';
-import { PERM, PRIV } from '../model/builtin';
 
 export interface TeachActor {
     _id: number;

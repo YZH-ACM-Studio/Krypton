@@ -109,10 +109,7 @@ let optionQuery: unknown;
 function loadCourseExamLib(): Record<string, any> {
     const Module = require('module');
     const originalLoad = Module._load;
-    const teachAccessPath = resolve(hydroojRoot, 'src/lib/teach-access.ts');
     Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-        if (parent?.filename === teachAccessPath && (request === '../model/contest' || request === '../model/training')) return {};
-        if (parent?.filename === teachAccessPath && request === '../model/builtin') return require('@hydrooj/common');
         if (parent?.filename === examPath) {
             if (request === '../error') {
                 return {
@@ -145,8 +142,6 @@ function loadCourseExamLib(): Record<string, any> {
         return originalLoad.call(this, request, parent, isMain);
     };
     try {
-        delete require.cache[teachAccessPath];
-        require(teachAccessPath);
         delete require.cache[examPath];
         return require(examPath);
     } finally {

@@ -81,14 +81,12 @@ describe('course exam settle-on-read', () => {
 
     it('shares the 60s finalize grace with PaperFinalizeHandler', () => {
         const paper = readHydrooj('src/handler/paper.ts');
-        const complete = readHydrooj('src/lib/course-exam-complete.ts');
-        expect(complete).to.include('export const COURSE_EXAM_FINALIZE_GRACE_MS = 60_000');
         expect(COURSE_EXAM_FINALIZE_GRACE_MS).to.equal(60_000);
-        expect(paper).to.include('isExamPaperWindowClosed');
-        expect(paper).not.to.include('const grace = 60 * 1000');
         const handlerStart = paper.indexOf('class PaperFinalizeHandler');
         const handler = paper.slice(handlerStart, paper.indexOf('private async closeVigilClientSession', handlerStart));
-        expect(handler).to.include('isExamPaperWindowClosed(this.tdoc, this.tsdoc');
+        expect(handler).to.include('const latest = await contest.getStatus(domainId, this.tid, this.user._id)');
+        expect(handler).to.include('const formal = formalPaperDoc(current)');
+        expect(handler).to.include('if (isExamPaperWindowClosed(formal, latest, new Date()))');
         expect(handler).not.to.include('finalizePaperForUser =');
     });
 });

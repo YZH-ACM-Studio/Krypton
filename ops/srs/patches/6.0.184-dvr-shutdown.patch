@@ -80,6 +80,11 @@
      virtual void stop();
 --- a/src/app/srs_app_dvr.cpp
 +++ b/src/app/srs_app_dvr.cpp
+@@ -945 +945 @@ srs_error_t SrsDvr::initialize(SrsOriginHub* h, SrsRequest* r)
+-    actived = srs_config_apply_filter(conf, r);
++    actived = r->app != "live-nodvr" && srs_config_apply_filter(conf, r);
+--- a/src/app/srs_app_dvr.cpp
++++ b/src/app/srs_app_dvr.cpp
 @@ -726,10 +726,11 @@
          return;
      }
@@ -122,7 +127,7 @@
 +            ++interrupted;
 +        }
 +    }
-+    srs_trace("Krypton DVR shutdown v1: interrupted %d RTMP connections", interrupted);
++    srs_trace("Krypton DVR shutdown v2: interrupted %d RTMP connections", interrupted);
 +
 +    // No new connections can enter: listeners are already closed. Wait for all
 +    // RTMP connections, including ones still in handshake/on_publish, to finish.

@@ -43,6 +43,11 @@ def main():
     parser.add_argument("--cameras", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=3)
     parser.add_argument(
+        "--app",
+        choices=["live-record", "live-manual", "live-nodvr"],
+        default="live-record",
+    )
+    parser.add_argument(
         "--mode",
         choices=["stop", "natural", "inflight", "rename-failure"],
         default="stop",
@@ -54,6 +59,13 @@ def main():
     assert 0 <= args.cameras <= args.screens <= 300 and args.screens > 0
     assert args.seconds >= 1 and args.delay_first_dvr >= 0 and args.timeout > 0
     assert args.mode != "inflight" or args.delay_first_dvr >= 3
+    recording = args.app != "live-nodvr"
+    if not recording and (
+        args.mode in ("inflight", "rename-failure")
+        or args.fail_first_dvr
+        or args.delay_first_dvr
+    ):
+        parser.error("DVR fault cases require a recording app")
     binary = args.binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="krypton-srs-shutdown-")).resolve()
     print("ARTIFACTS", root, flush=True)
@@ -149,6 +161,8 @@ def main():
     ]
     if args.fail_first_dvr:
         fixture_args.append("--fail-first-dvr")
+    if args.app != "live-record":
+        fixture_args.append("--no-contest-recording")
     srs = None
     try:
         vigil = spawn(fixture_args, "vigil.log")
@@ -170,10 +184,12 @@ def main():
         for old, new in replacements.items():
             assert old in config, f"config contract changed: {old}"
             config = config.replace(old, new)
-        (root / "srs.conf").write_text("query_latest_version off;\n" + config)
+        config = "query_latest_version off;\n" + config
+        config_path = root / "srs.conf"
+        config_path.write_text(config)
 
         def start_srs():
-            proc = spawn([binary, "-c", root / "srs.conf"], "srs-console.log")
+            proc = spawn([binary, "-c", config_path], "srs-console.log")
             version = wait_for(
                 lambda: ready(f"http://127.0.0.1:{api}/api/v1/versions", proc),
                 "SRS startup failed",
@@ -218,7 +234,7 @@ def main():
         # 25 real RTMP connections per ffmpeg process, without re-encoding.
         for offset in range(0, count, 25):
             outputs = "|".join(
-                f"[f=flv]rtmp://127.0.0.1:{rtmp}/live-record/{CID}_repro{i}_{kind}"
+                f"[f=flv]rtmp://127.0.0.1:{rtmp}/{args.app}/{CID}_repro{i}_{kind}"
                 for i, kind in streams[offset : offset + 25]
             )
             pubs.append(
@@ -247,22 +263,41 @@ def main():
             )
         recordings = root / "data/recordings"
 
-        def all_recording():
+        def all_publishing():
             assert all(p.poll() is None for p in pubs), "publisher exited before stop"
+            if not recording:
+                assert not any(recordings.iterdir()), "WATCH_ONLY_OPENED_DVR"
+                return len(completed("on_publish")) == count
             files = list(recordings.glob("*.tmp"))
             return len(files) == count and all(p.stat().st_size > 2048 for p in files)
 
-        wait_for(all_recording, "not all real RTMP streams reached DVR")
+        wait_for(all_publishing, "not all RTMP streams reached the expected state")
         time.sleep(args.seconds)
         assert len(completed("on_publish")) == count
+        if not recording:
+            assert not any(recordings.iterdir()), "WATCH_ONLY_OPENED_DVR"
+            # Reinitialize DVR for the active streams through a real config reload.
+            assert "dvr_duration    1800;" in config
+            config_path.write_text(
+                config.replace("dvr_duration    1800;", "dvr_duration    1801;")
+            )
+            srs.send_signal(signal.SIGHUP)
+            wait_for(
+                lambda: (root / "srs.log").read_text().count("dvr reload success")
+                == count,
+                "DVR reload did not reach every stream",
+            )
         # Leave an incomplete RTMP handshake and an HTTP-FLV viewer open at stop.
         pending = socket.create_connection(("127.0.0.1", rtmp), timeout=5)
         sockets.append(pending)
         viewer = http.open(
-            f"http://127.0.0.1:{web}/live-record/{CID}_repro0_screen.flv", timeout=5
+            f"http://127.0.0.1:{web}/{args.app}/{CID}_repro0_screen.flv", timeout=5
         )
         viewers.append(viewer)
         assert viewer.read(3) == b"FLV"
+        assert len(viewer.read(8192)) == 8192, "HTTP-FLV media missing"
+        if not recording:
+            assert not any(recordings.iterdir()), "WATCH_ONLY_OPENED_DVR_ON_RELOAD"
         if args.mode == "rename-failure":
             assert count == 1 and not args.fail_first_dvr
             tmp = next(recordings.glob("*.tmp"))
@@ -274,8 +309,13 @@ def main():
                 pub.wait(timeout=10)
             if args.mode == "natural":
                 wait_for(
-                    lambda: len(completed("on_dvr")) == count, "natural DVR missing"
+                    lambda: len(completed("on_unpublish")) == count,
+                    "natural unpublish missing",
                 )
+                if recording:
+                    wait_for(
+                        lambda: len(completed("on_dvr")) == count, "natural DVR missing"
+                    )
             else:
                 wait_for(
                     lambda: any(
@@ -298,8 +338,14 @@ def main():
         )
         # No post-exit grace sleep: all hooks must already have returned.
         dvr = completed("on_dvr")
+        assert all(e["app"] == args.app for e in events()), "HOOK_APP_MISMATCH"
         assert len(completed("on_unpublish")) == count, "UNPUBLISH_NOT_DRAINED"
-        expected_callbacks = count - (args.mode == "rename-failure")
+        expected_callbacks = count - (args.mode == "rename-failure") if recording else 0
+        if not recording:
+            assert not any(e["action"] == "on_dvr" for e in events()), (
+                "WATCH_ONLY_DVR_HOOK"
+            )
+            assert not any(recordings.iterdir()), "WATCH_ONLY_DVR_FILE"
         assert len(dvr) == expected_callbacks, "DVR_CALLBACK_NOT_DRAINED"
         assert all(e["at"] <= exited for e in dvr), (
             "callback completed after SRS exited"
@@ -468,6 +514,8 @@ def main():
             "version": "6.0.184",
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "mode": args.mode,
+            "app": args.app,
+            "http_flv": True,
             "screens": args.screens,
             "cameras": args.cameras,
             "delay_first_dvr": args.delay_first_dvr,

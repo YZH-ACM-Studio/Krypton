@@ -19,6 +19,7 @@ parser.add_argument("--server", type=Path, required=True)
 parser.add_argument("--case", type=Path, required=True)
 parser.add_argument("--port", type=int, required=True)
 parser.add_argument("--screens", type=int, required=True)
+parser.add_argument("--no-contest-recording", action="store_true")
 parser.add_argument("--delay-first-dvr", type=float, default=0)
 parser.add_argument("--fail-first-dvr", action="store_true")
 args = parser.parse_args()
@@ -57,7 +58,7 @@ with get_session() as db:
             title="Local SRS shutdown test",
             begin_at=now - timedelta(hours=1),
             end_at=now + timedelta(hours=1),
-            record_enabled=True,
+            record_enabled=not args.no_contest_recording,
             last_synced_at=now,
             source="local-test",
         )
@@ -96,7 +97,7 @@ async def observe(request: Request, call_next):
     if not request.url.path.startswith("/api/internal/srs/"):
         return await call_next(request)
     body = await request.json()
-    data = {key: body.get(key) for key in ("action", "stream", "file")}
+    data = {key: body.get(key) for key in ("action", "app", "stream", "file")}
     event({"phase": "started", **data})
     if body.get("action") == "on_dvr" and first_dvr:
         first_dvr = False

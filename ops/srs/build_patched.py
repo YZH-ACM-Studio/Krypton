@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned SRS DVR shutdown fix from an already downloaded release.
+"""Build the pinned SRS DVR capture and shutdown fixes from a local release.
 
 Requires Python 3.12+, compiler, make, patch, and SRS build prerequisites.
 No fetching, installing, copying into /opt, or service actions in this script.
@@ -61,7 +61,7 @@ def main():
     manifest = {
         "base_version": "6.0.184",
         "upstream_tag": "v6.0-r0",
-        "fix": "krypton-dvr-shutdown-v1",
+        "fix": "krypton-dvr-shutdown-v2",
         "archive_sha256": ARCHIVE_SHA256,
         "patch_sha256": digest(patch),
         "platform": platform.platform(),

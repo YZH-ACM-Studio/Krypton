@@ -1,4 +1,5 @@
 import {
+  isRecord,
   isPortraitArchetypeId,
   isPortraitAwardId,
   isPortraitKPreference,
@@ -67,10 +68,6 @@ export const ARCHETYPE_BADGE_TONES: Readonly<Record<PortraitArchetypeId, BadgeTo
   steady_explorer: 'neutral',
   warming_up: 'neutral',
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function invalid(path: string): never {
   throw new TypeError(`portrait_payload_invalid:${path}`);

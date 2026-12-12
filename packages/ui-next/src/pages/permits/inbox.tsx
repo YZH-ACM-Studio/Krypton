@@ -7,7 +7,7 @@
  * pending-first data/tag contribution panels, direct invitation roles, and
  * contest-level verification groups.
  */
-import { parseDate } from '@hydrooj/common';
+import { isRecord, parseDate } from '@hydrooj/common';
 import {
   Check,
   ChevronRight,
@@ -126,10 +126,6 @@ const ROLE_OPTIONS: { value: RoleFilter; label: string }[] = [
   { value: 'author', label: '出题人' },
   { value: 'maintainer', label: '维护者' },
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function asIdString(value: unknown, label: string): string {
   if (typeof value === 'string' && value.trim().length > 0) return value.trim();

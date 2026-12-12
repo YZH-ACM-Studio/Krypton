@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { TeachTab, TeachType } from '@hydrooj/common';
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -94,10 +95,6 @@ function messageOf(error: unknown, fallback: string): string {
 
 function invalidSeat(path: string): Error {
   return new Error(`机房座位数据无效（${path}）。`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readRecord(value: unknown, path: string): Record<string, unknown> {

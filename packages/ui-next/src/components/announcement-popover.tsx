@@ -4,6 +4,7 @@
  * Polls /api/announce/unread on mount for the count and the latest unread
  * announcements. The trigger stays in the topbar; Popover anchors the panel.
  */
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
 import { Megaphone, Pin } from 'lucide-react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
@@ -35,10 +36,6 @@ const CATEGORY_TONE: Record<string, BadgeTone> = {
 
 function categoryTone(color: string): BadgeTone {
   return CATEGORY_TONE[color] ?? 'neutral';
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readUnread(body: unknown): { count: number; docs: UnreadDoc[] } {

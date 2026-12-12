@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
 import { Pause, Play, Radio } from 'lucide-react';
 import type { ContestReplayFrame } from '@hydrooj/common';
@@ -20,17 +21,13 @@ function clockLabel(ms: number): string {
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, '0')).join(':');
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function finiteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
 function isReplay(value: unknown): value is ContestReplayFrame {
   if (
-    !object(value) ||
+    !isRecord(value) ||
     !Array.isArray(value.rows) ||
     !Array.isArray(value.pids) ||
     !value.pids.every(finiteNumber) ||
@@ -51,7 +48,7 @@ function isReplay(value: unknown): value is ContestReplayFrame {
   const columns = value.pids.length;
   return value.rows.every(
     (row: unknown) =>
-      object(row) &&
+      isRecord(row) &&
       finiteNumber(row.uid) &&
       typeof row.name === 'string' &&
       (row.source === 'official' || row.source === 'self' || row.source === 'virtual') &&
@@ -81,7 +78,7 @@ async function fetchFrame(path: string, at: number | undefined, signal: AbortSig
   );
   if (!response.ok) throw new Error(await readHydroResponseError(response, '读取重放榜单失败'));
   const data: unknown = await response.json();
-  if (!object(data) || !isReplay(data.replay)) throw new Error('榜单重放数据格式错误');
+  if (!isRecord(data) || !isReplay(data.replay)) throw new Error('榜单重放数据格式错误');
   return data.replay;
 }
 

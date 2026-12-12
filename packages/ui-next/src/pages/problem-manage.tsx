@@ -2,6 +2,7 @@
  * Problem management pages — config, files, solutions, statistics, import.
  */
 
+import { isRecord } from '@hydrooj/common';
 import { type FormEvent, useCallback, useState } from 'react';
 import {
   ArrowLeft,
@@ -594,10 +595,6 @@ export function ProblemFilesPage() {
 }
 
 /* ---------- Problem Solution ---------- */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function asSolutionId(value: unknown): string {
   if (typeof value === 'string' && value.trim()) return value.trim();

@@ -1,10 +1,7 @@
+import { isRecord } from '@hydrooj/common';
 import type { WsDraft } from './model';
 
 export const SAVE_HAS_NEW_EDITS = '本次答案已保存，后续修改尚未保存，请再次点击保存。';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /** Only the server's confirmed non-acceptance allows a failed operation to be discarded. */
 export function saveRejection(raw: Record<string, unknown>): string | null {

@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { SearchInput } from '@/components/ui/input';
@@ -42,10 +43,6 @@ export interface PracticeRosterProblem {
 }
 
 const UNGROUPED = '__ungrouped__';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export function readPracticeRosterExamMeta(value: unknown): PracticeRosterExamMeta | null {
   if (value === undefined || value === null) return null;

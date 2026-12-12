@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { ReactNode } from 'react';
 import { ArrowLeft, Boxes, CheckCircle2, CircleOff, FileText, Hash, LinkIcon, ListTree, Table2, Text } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -80,7 +81,7 @@ export function GenericPage() {
 
   const title = data.pdoc?.title || data.tdoc?.title || data.ddoc?.title || data.udoc?.uname || '';
   const entries = usefulEntries(data);
-  const metrics = entries.filter(([, value]) => isScalar(value) || Array.isArray(value) || isPlainObject(value)).slice(0, 6);
+  const metrics = entries.filter(([, value]) => isScalar(value) || Array.isArray(value) || isRecord(value)).slice(0, 6);
 
   return (
     <Page width="wide">
@@ -172,10 +173,6 @@ function labelFor(key: string) {
     .trim();
 }
 
-function isPlainObject(value: unknown): value is R {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function isScalar(value: unknown) {
   return value == null || ['string', 'number', 'boolean', 'bigint'].includes(typeof value);
 }
@@ -196,7 +193,7 @@ function isUrl(value: unknown) {
 function describeValue(value: unknown, locale: string): string {
   if (value == null || value === '') return '—';
   if (Array.isArray(value)) return `${value.length} 项`;
-  if (isPlainObject(value)) return `${Object.keys(value).length} 字段`;
+  if (isRecord(value)) return `${Object.keys(value).length} 字段`;
   if (typeof value === 'boolean') return value ? '启用' : '关闭';
   if (isDateLike(value)) return formatDateTime(value, locale);
   return String(value);
@@ -204,7 +201,7 @@ function describeValue(value: unknown, locale: string): string {
 
 function iconFor(value: unknown) {
   if (Array.isArray(value)) return Table2;
-  if (isPlainObject(value)) return ListTree;
+  if (isRecord(value)) return ListTree;
   if (typeof value === 'number' || typeof value === 'bigint') return Hash;
   if (typeof value === 'boolean') return value ? CheckCircle2 : CircleOff;
   if (isUrl(value)) return LinkIcon;
@@ -237,7 +234,7 @@ function DataSection({ name, value, locale }: { name: string; value: unknown; lo
 function ValueView({ value, locale, depth }: { value: unknown; locale: string; depth: number }): ReactNode {
   if (isScalar(value)) return <ScalarValue value={value} locale={locale} />;
   if (Array.isArray(value)) return <ArrayValue value={value} locale={locale} depth={depth} />;
-  if (isPlainObject(value)) return <ObjectValue value={value} locale={locale} depth={depth} />;
+  if (isRecord(value)) return <ObjectValue value={value} locale={locale} depth={depth} />;
   return <span className="text-sm text-fg-muted">{String(value)}</span>;
 }
 
@@ -263,7 +260,7 @@ function ArrayValue({ value, locale, depth }: { value: unknown[]; locale: string
     return <EmptyData label="暂无条目" />;
   }
 
-  if (value.every(isPlainObject)) {
+  if (value.every(isRecord)) {
     return <ObjectTable rows={value as RowDoc[]} locale={locale} depth={depth} />;
   }
 
@@ -283,7 +280,7 @@ function ObjectValue({ value, locale, depth }: { value: R; locale: string; depth
   const entries = usefulEntries(value);
   if (entries.length === 0) return <EmptyData label="无可显示字段" />;
 
-  const arrayEntries = entries.filter(([, item]) => Array.isArray(item) && item.every(isPlainObject));
+  const arrayEntries = entries.filter(([, item]) => Array.isArray(item) && item.every(isRecord));
   if (depth === 0 && arrayEntries.length === 1 && entries.length <= 3) {
     return <ObjectTable rows={arrayEntries[0][1] as RowDoc[]} locale={locale} depth={depth} />;
   }
@@ -297,7 +294,7 @@ function ObjectValue({ value, locale, depth }: { value: R; locale: string; depth
             <p className="truncate font-mono text-2xs text-fg-subtle">{key}</p>
           </div>
           <div className="min-w-0">
-            {isPlainObject(item) || Array.isArray(item) ? (
+            {isRecord(item) || Array.isArray(item) ? (
               depth >= 2 ? (
                 <span className="text-sm text-fg-muted">{describeValue(item, locale)}</span>
               ) : (
@@ -370,7 +367,7 @@ function ObjectTable({ rows, locale, depth }: { rows: RowDoc[]; locale: string; 
               {columns.map((column) => (
                 <TableCell
                   key={column}
-                  className={cn('max-w-xs', isPlainObject(row[column]) || Array.isArray(row[column]) ? 'text-fg-muted' : '')}
+                  className={cn('max-w-xs', isRecord(row[column]) || Array.isArray(row[column]) ? 'text-fg-muted' : '')}
                 >
                   <ValueView value={row[column]} locale={locale} depth={depth + 1} />
                 </TableCell>

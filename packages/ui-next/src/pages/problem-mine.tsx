@@ -4,6 +4,7 @@
  * 自己 own 的题：列表 + 建题入口。数据来自 ProblemMineHandler
  * （/problem/mine，只查 owner=自己）。勾选后批量共享到学校题库。
  */
+import { isRecord } from '@hydrooj/common';
 import { useRef, useState, useSyncExternalStore } from 'react';
 import { BookOpen, Eye, EyeOff, Pencil } from 'lucide-react';
 import { ProblemMineCreateAction } from '@/components/problem-mine-create-action';
@@ -53,10 +54,6 @@ interface MineRow {
   docId: number;
   label: string;
   shared: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function integerDocId(value: unknown): number {

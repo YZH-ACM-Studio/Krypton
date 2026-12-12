@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { BarSeriesOption, LineSeriesOption, PieSeriesOption, ScatterSeriesOption } from 'echarts/charts';
 import type { DataZoomComponentOption, GridComponentOption, LegendComponentOption, TooltipComponentOption } from 'echarts/components';
 import type { ComposeOption } from 'echarts/core';
@@ -73,10 +74,6 @@ export function readEchartTheme(): KryptonEchartTheme {
       tokens['--chart-6'],
     ],
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isUnknownArray(value: object): value is readonly unknown[] {

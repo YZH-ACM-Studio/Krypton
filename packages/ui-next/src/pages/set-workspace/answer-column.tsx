@@ -1,4 +1,4 @@
-import { isOnePerPageKind } from '@hydrooj/common';
+import { isRecord, isOnePerPageKind } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
 import {
   Braces,
@@ -93,10 +93,6 @@ function countsTowardProgress(flavor: WsFlavor, state: CellState): boolean {
       throw new TypeError(`unknown flavor ${String(unexpected)}`);
     }
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function compareCanonical(left: unknown, right: unknown): number {

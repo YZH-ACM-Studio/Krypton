@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { ChapterDraft } from '../types';
 import { readMindmapSnapshot, type KnowledgeMap, type MindmapNode } from '../../mindmap/types';
 import type { PlannedMove } from '../../mindmap/tree';
@@ -42,10 +43,6 @@ export const NEW_NODE_TOPIC = '新知识点';
 export const MAX_INCLUDED = 200;
 
 const INVALID_SNAPSHOT = '服务器返回的课程节点格式无效';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 function readCourseNode(value: unknown): CourseNodeView {
   if (!isRecord(value)) throw new Error(INVALID_SNAPSHOT);

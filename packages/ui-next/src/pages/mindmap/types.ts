@@ -1,3 +1,5 @@
+import { isRecord } from '@hydrooj/common';
+
 export interface MindmapNode {
   _id: string;
   mapId: string;
@@ -53,10 +55,6 @@ export interface MindmapSnapshot {
   nodes: MindmapNode[];
   config: KnowledgeMap | null;
   referenceCounts: Record<string, number>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function requiredText(record: Record<string, unknown>, key: string, invalid: string): string {

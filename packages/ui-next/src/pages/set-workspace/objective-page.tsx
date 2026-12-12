@@ -1,5 +1,5 @@
 import { Difficulty } from '@/components/ui/verdict';
-import { homeworkKindRevealsVerdict, type ProblemKind } from '@hydrooj/common';
+import { isRecord, homeworkKindRevealsVerdict, type ProblemKind } from '@hydrooj/common';
 import { Flag, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
@@ -152,22 +152,18 @@ function verifyObjectiveUrl(ws: SetWorkspace): string | null {
   return url;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isVerifyOutcome(value: unknown): value is VerifyOutcome {
   return value === 'correct' || value === 'partial' || value === 'wrong';
 }
 
 function parseVerifyGrade(body: Record<string, unknown>): ReadonlyMap<string, QuestionGrade> {
-  if (!isPlainRecord(body.results)) throw new TypeError(GRADE_SHAPE);
+  if (!isRecord(body.results)) throw new TypeError(GRADE_SHAPE);
   if (!Array.isArray(body.skipped) || body.skipped.some((item) => typeof item !== 'string')) {
     throw new TypeError(GRADE_SHAPE);
   }
   const results = new Map<string, QuestionGrade>();
   for (const [key, value] of Object.entries(body.results)) {
-    if (!isPlainRecord(value)) throw new TypeError(GRADE_SHAPE);
+    if (!isRecord(value)) throw new TypeError(GRADE_SHAPE);
     const { outcome, score } = value;
     if (!isVerifyOutcome(outcome) || typeof score !== 'number' || !Number.isFinite(score)) {
       throw new TypeError(GRADE_SHAPE);
@@ -206,7 +202,7 @@ function errorText(error: unknown): string {
 }
 
 function savedVersions(raw: unknown, pids: number[]): Map<number, number> {
-  if (!isPlainRecord(raw) || !isPlainRecord(raw.versions)) throw new TypeError(SAVE_SHAPE);
+  if (!isRecord(raw) || !isRecord(raw.versions)) throw new TypeError(SAVE_SHAPE);
   const expected = new Set(pids);
   const returned = new Set<number>();
   for (const list of [raw.changed, raw.unchanged]) {

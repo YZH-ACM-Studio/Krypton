@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { TEACHER_CAPABILITIES, type TeacherCapabilityKey } from '@hydrooj/common';
+import { isRecord, TEACHER_CAPABILITIES, type TeacherCapabilityKey } from '@hydrooj/common';
 import { Plus, SearchX, Users } from 'lucide-react';
 import { loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
 import { Alert } from '@/components/ui/alert';
@@ -101,10 +101,6 @@ type ActiveDialog =
 
 function invalid(path: string): never {
   throw new TypeError(`admin teachers payload is invalid at ${path}`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readText(value: unknown, path: string): string {

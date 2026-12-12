@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { Network } from 'lucide-react';
 import { type JSX, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -52,10 +53,6 @@ const EMPTY_TITLE = '这门课还没绑定课程节点';
 const EMPTY_DESCRIPTION = '选择课程节点并保存课程后，可以在这里编辑知识点，也可以用它生成章节。';
 const SAVE_BEFORE_EDIT = '保存课程后才能编辑新的课程节点。';
 const SEARCH_PLACEHOLDER = '搜索知识点';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readNodeId(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`${field} must be a node id`);

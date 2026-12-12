@@ -1,4 +1,4 @@
-import { homeworkKindRevealsVerdict, PROBLEM_KINDS, SET_CODE_POLICIES } from '@hydrooj/common';
+import { isRecord, homeworkKindRevealsVerdict, PROBLEM_KINDS, SET_CODE_POLICIES } from '@hydrooj/common';
 import type { ProblemKind, SetCodePolicy } from '@hydrooj/common';
 import type { ObjectiveClientQuestion } from '@/components/objective-answer-panel';
 import { formatMoment } from '@/pages/problem-sets/model';
@@ -268,10 +268,6 @@ const FLAG_CLASS = "relative after:pointer-events-none after:absolute after:top-
 
 function invalid(message: string): never {
   throw new TypeError(message);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function read(record: Record<string, unknown>, key: string, label = key): unknown {

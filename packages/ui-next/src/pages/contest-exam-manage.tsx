@@ -2,7 +2,7 @@
  * Exam /contest/:tid/management workspace and shared exam chrome.
  * ACM stays on ContestManagePage / ContestManagementChrome.
  */
-import { teachComposePath } from '@hydrooj/common';
+import { isRecord, teachComposePath } from '@hydrooj/common';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   ArrowLeft,
@@ -62,10 +62,6 @@ interface ExamManageData {
   files: ExamManageFile[];
   privateFiles: ExamManageFile[];
   pdict: Record<string, ExamScorePdictRow>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function readOwner(value: unknown): number | undefined {

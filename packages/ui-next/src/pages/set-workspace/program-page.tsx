@@ -1,4 +1,4 @@
-import { paperAward } from '@hydrooj/common';
+import { isRecord, paperAward } from '@hydrooj/common';
 import { rememberEndCode, acknowledgeEndCode, endCodeRequestId } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
 import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
@@ -99,10 +99,6 @@ interface PendingCodeDraft {
   generation: number;
   tid: string;
   pid: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function failureText(error: unknown, fallback: string): string {

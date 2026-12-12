@@ -1,5 +1,5 @@
 import { readPracticeScore } from '@/lib/scoreboard-practice';
-import { groupByPta, isOnePerPageKind, parseTeachType, ptaKindName } from '@hydrooj/common';
+import { isRecord, groupByPta, isOnePerPageKind, parseTeachType, ptaKindName } from '@hydrooj/common';
 import type { TeachType } from '@hydrooj/common';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
 import type { TeachParticipant, TeachParticipantsPayload } from './model';
@@ -137,10 +137,6 @@ const IDENTITY: GradeColumn[] = [
 
 function invalid(message: string): never {
   throw new TypeError(message);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function requireString(value: unknown, message: string): string {

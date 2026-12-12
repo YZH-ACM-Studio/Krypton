@@ -1,3 +1,5 @@
+import { isRecord } from '@hydrooj/common';
+
 export type StudentSetsTab = 'running' | 'upcoming' | 'practice' | 'ended';
 type SetPurpose = 'homework' | 'exam' | 'contest';
 export type ContestFlavor = 'paper' | 'acm' | 'ioi' | 'oi' | 'homework';
@@ -119,10 +121,6 @@ interface CivilTime {
 
 function invalid(message: string): never {
   throw new TypeError(message);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function pad(value: number): string {

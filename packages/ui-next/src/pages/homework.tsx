@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { Clock, Users } from 'lucide-react';
 import { MarkdownView } from '@/components/markdown-renderer';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
@@ -70,10 +71,6 @@ type HomeworkStartPresentation =
   | { kind: 'start'; minutes: number }
   | { kind: 'countdown'; endMs: number }
   | { kind: 'open' };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readDurationMinutes(value: unknown): number | null {
   if (value === null) return null;

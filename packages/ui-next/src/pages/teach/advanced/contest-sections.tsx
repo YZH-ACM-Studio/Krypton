@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import {
   Component,
   useEffect,
@@ -267,10 +268,6 @@ function AdvancedDirtySlot({ dirtyCount }: { dirtyCount: number }) {
 function messageOf(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim() !== '') return error.message;
   return fallback;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isOneOf<T extends string>(value: string, allowed: readonly T[]): value is T {

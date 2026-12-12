@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { Code, Download, Folder, MessageSquare, Printer, Star, Trophy, Users } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -32,10 +33,6 @@ function toolsFor(payload: TeachWorkbenchPayload): ToolItem[] {
     links.print ? { value: 'print', label: '打印服务', icon: Printer, endpoint: links.print } : null,
   ];
   return items.filter((item): item is ToolItem => item !== null);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readManagementData(value: unknown, id: string, tool: ContestTool) {

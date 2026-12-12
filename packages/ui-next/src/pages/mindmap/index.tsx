@@ -1,4 +1,5 @@
 /** Public mindmap. Course-node editing is the separate page at /mindmap/:id/edit. */
+import { isRecord } from '@hydrooj/common';
 import { ReactFlowProvider } from '@xyflow/react';
 import { Network, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -39,10 +40,6 @@ interface PublicMindmapPageData {
   course: string | null;
   courses: PublicCourseNode[];
   nodes: MindmapNode[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function readPublicCourse(value: unknown): PublicCourseNode {

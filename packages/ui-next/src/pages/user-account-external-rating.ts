@@ -1,6 +1,4 @@
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+import { isRecord } from '@hydrooj/common';
 
 /** Account settings inject `externalRatingBound`; only exact `true` is bound. */
 export function isBoundStudentFromPayload(data: unknown): boolean {

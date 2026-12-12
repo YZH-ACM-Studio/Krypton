@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowRight, Calendar, Compass, MessageSquare } from 'lucide-react';
 import { AnnouncementHomeBlock } from '@/components/announcement-home-block';
@@ -65,10 +66,6 @@ interface WeekEvent {
 }
 
 type Load<T> = { status: 'loading' } | { status: 'ready'; data: T } | { status: 'error'; message: string };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function visibleError(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim() !== '') return error.message;

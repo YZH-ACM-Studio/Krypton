@@ -1,3 +1,5 @@
+import { isRecord } from '@hydrooj/common';
+
 export type CourseExamGate = 'percent' | 'chapter' | 'all';
 
 export interface CourseExamBinding {
@@ -99,21 +101,17 @@ export function mergeCourseGroupOptions(groupOptions: readonly GroupRefView[], a
   return merged;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** Accept a hex string or Mongo extended-JSON `{ $oid }`. */
 export function readCourseExamDocumentId(value: unknown): string {
   if (typeof value === 'string' && value.trim()) return value.trim();
   if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
-  if (isPlainRecord(value) && typeof value.$oid === 'string' && value.$oid.trim()) return value.$oid.trim();
+  if (isRecord(value) && typeof value.$oid === 'string' && value.$oid.trim()) return value.$oid.trim();
   throw new TypeError('缺少有效 id');
 }
 
 export function readCourseExam(value: unknown): CourseExamBinding | null {
   if (value === undefined || value === null) return null;
-  if (!isPlainRecord(value)) throw new TypeError('courseExam must be an object');
+  if (!isRecord(value)) throw new TypeError('courseExam must be an object');
   const contestId = readCourseExamDocumentId(value.contestId);
   const gate = value.gate;
   if (gate !== 'percent' && gate !== 'chapter' && gate !== 'all') {
@@ -138,7 +136,7 @@ export function readCourseExam(value: unknown): CourseExamBinding | null {
 
 export function readCourseExamContest(value: unknown): CourseExamContestPreview | null {
   if (value === undefined || value === null) return null;
-  if (!isPlainRecord(value)) throw new TypeError('courseExamContest must be an object');
+  if (!isRecord(value)) throw new TypeError('courseExamContest must be an object');
   const docId = readCourseExamDocumentId(value.docId ?? value._id);
   const title = typeof value.title === 'string' && value.title.trim() ? value.title.trim() : '结业考试';
   const endAt = typeof value.endAt === 'string' && value.endAt.trim() ? value.endAt.trim() : undefined;
@@ -184,7 +182,7 @@ export function readCourseExamContest(value: unknown): CourseExamContestPreview 
 
 function readFormalRoundEntry(value: unknown): FormalCourseRoundEntry | undefined {
   if (value === undefined) return undefined;
-  if (!isPlainRecord(value) || typeof value.canEnter !== 'boolean' || typeof value.windowClosed !== 'boolean') {
+  if (!isRecord(value) || typeof value.canEnter !== 'boolean' || typeof value.windowClosed !== 'boolean') {
     throw new TypeError('courseExamContest.formalRoundEntry is invalid');
   }
   const { closesAt, nextStartUntil } = value;
@@ -343,7 +341,7 @@ function readMindmapNodeId(value: unknown, field: string): string {
 }
 
 function readCourseMindmapCourseNode(value: unknown): CourseMindmapCourseNode {
-  if (!isPlainRecord(value)) throw new TypeError('courseNode must be an object');
+  if (!isRecord(value)) throw new TypeError('courseNode must be an object');
   const visibility = value.visibility;
   if (visibility !== 'public' && visibility !== 'hidden') throw new TypeError('courseNode.visibility is invalid');
   const title = readMindmapText(value.title, 'courseNode.title');
@@ -356,7 +354,7 @@ function readCourseMindmapCourseNode(value: unknown): CourseMindmapCourseNode {
 }
 
 function readCourseMindmapNode(value: unknown, index: number): CourseMindmapNode {
-  if (!isPlainRecord(value)) throw new TypeError(`nodes[${index}] must be an object`);
+  if (!isRecord(value)) throw new TypeError(`nodes[${index}] must be an object`);
   const field = `nodes[${index}]`;
   let parentId: string | null;
   if (value.parentId === null) parentId = null;
@@ -378,7 +376,7 @@ function readCourseMindmapNode(value: unknown, index: number): CourseMindmapNode
 }
 
 function readCourseMindmapProblem(value: unknown, index: number): CourseMindmapProblem {
-  if (!isPlainRecord(value)) throw new TypeError(`problems[${index}] must be an object`);
+  if (!isRecord(value)) throw new TypeError(`problems[${index}] must be an object`);
   const field = `problems[${index}]`;
   const docId = value.docId;
   if (typeof docId !== 'number' || !Number.isSafeInteger(docId)) throw new TypeError(`${field}.docId is invalid`);
@@ -386,7 +384,7 @@ function readCourseMindmapProblem(value: unknown, index: number): CourseMindmapP
   const nodeIds = value.nodeIds.map((id, nodeIndex) => readMindmapNodeId(id, `${field}.nodeIds[${nodeIndex}]`));
   if (!Array.isArray(value.chapters)) throw new TypeError(`${field}.chapters must be an array`);
   const chapters = value.chapters.map((chapter, chapterIndex) => {
-    if (!isPlainRecord(chapter)) throw new TypeError(`${field}.chapters[${chapterIndex}] must be an object`);
+    if (!isRecord(chapter)) throw new TypeError(`${field}.chapters[${chapterIndex}] must be an object`);
     const id = chapter.id;
     if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new TypeError(`${field}.chapters[${chapterIndex}].id is invalid`);
     return { id, title: readMindmapText(chapter.title, `${field}.chapters[${chapterIndex}].title`) };
@@ -403,7 +401,7 @@ function readCourseMindmapProblem(value: unknown, index: number): CourseMindmapP
 
 /** Fail closed on the student mindmap payload from courseMindmapForView. */
 export function readCourseMindmapData(value: unknown): CourseMindmapData {
-  if (!isPlainRecord(value)) throw new TypeError('课程导图数据无效');
+  if (!isRecord(value)) throw new TypeError('课程导图数据无效');
   const courseNode = readCourseMindmapCourseNode(value.courseNode);
   if (!Array.isArray(value.nodes)) throw new TypeError('nodes must be an array');
   const nodes = value.nodes.map((node, index) => readCourseMindmapNode(node, index));

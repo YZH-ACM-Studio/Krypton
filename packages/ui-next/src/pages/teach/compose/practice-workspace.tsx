@@ -11,7 +11,7 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
-import { teachPath, type BasicObjectiveKind } from '@hydrooj/common';
+import { isRecord, teachPath, type BasicObjectiveKind } from '@hydrooj/common';
 import { ArrowLeft, PanelRightClose, PanelRightOpen, Undo2 } from 'lucide-react';
 import {
   useEffect,
@@ -61,10 +61,6 @@ type MobilePane = 'stages' | 'editor' | 'bank';
 interface DragPreviewCard {
   pid: string;
   title: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function stageIdFromQuery(): number | null {

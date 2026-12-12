@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -152,10 +153,6 @@ interface ConfirmAction {
 
 function invalid(path: string): never {
   throw new TypeError(`team_batch_student:${path}`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readString(value: unknown, path: string): string {

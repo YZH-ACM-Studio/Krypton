@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { BasicObjectiveKind } from '@hydrooj/common';
 import { DndContext } from '@dnd-kit/core';
 import {
@@ -997,8 +998,4 @@ function readOptionText(record: Record<string, unknown>, key: string, index: num
   const value = record[key];
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`知识点选项 ${index} 的 ${key} 无效`);
   return value;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

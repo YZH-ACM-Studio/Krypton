@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -23,10 +24,6 @@ export interface ProblemDataWriteGuardState {
   active?: ActiveContainer[];
   canOverride?: boolean;
   confirmationRequestIds?: Partial<Record<ProblemDataWriteOperation, string>>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function parseActiveContainers(value: unknown): ActiveContainer[] {

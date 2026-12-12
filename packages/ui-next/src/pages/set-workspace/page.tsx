@@ -1,6 +1,6 @@
 import { endSaveDue, saveEndCodeDrafts } from './end-save';
 import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
-import { isOnePerPageKind } from '@hydrooj/common';
+import { isRecord, isOnePerPageKind } from '@hydrooj/common';
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
@@ -59,10 +59,6 @@ interface ProgramFocus {
 }
 
 type ProblemFocus = ObjectiveFocus | ProgramFocus;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function pageRecord(raw: unknown): Record<string, unknown> {
   if (!isRecord(raw)) throw new TypeError('page data must be an object');

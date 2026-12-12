@@ -1,3 +1,5 @@
+import { isRecord } from '@hydrooj/common';
+
 /**
  * Student file-collection page payloads.
  *
@@ -78,10 +80,6 @@ export interface CollectDetailPayload {
 }
 
 export type CollectParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function parseRequestStatus(value: unknown): CollectRequestStatus | null {
   if (value === 'draft' || value === 'published' || value === 'closed' || value === 'archived') return value;

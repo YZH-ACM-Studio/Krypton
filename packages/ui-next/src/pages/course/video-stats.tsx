@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useMemo, useState } from 'react';
 import { ChevronDown, Download, Eye } from 'lucide-react';
 import { StatsGroupFilterForm, type StatsGroupChoice } from '@/components/stats-group-filter';
@@ -16,10 +17,6 @@ import { cn } from '@/lib/cn';
 import { useBootstrap } from '@/lib/bootstrap';
 import { coveragePercent } from '@/lib/course-video-watch';
 import { COURSE_TABS, courseTabHref } from './workbench/model';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 interface StatsVideo {
   id: string;

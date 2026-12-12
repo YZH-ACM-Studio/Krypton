@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useCallback, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import type { AntiAiMarkerClientMarker } from '@/lib/anti-ai-marker';
 
@@ -330,10 +331,6 @@ function observableCopyError(
 interface AtomicFormulaIndex {
   id: string;
   index: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function atomicFormula(element: Element): { source: string; indexes: AtomicFormulaIndex[] } {

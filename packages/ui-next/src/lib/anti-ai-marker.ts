@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { createRequestId } from '@/lib/request-id';
 
 export interface AntiAiMarkerDraft {
@@ -32,10 +33,6 @@ export interface AntiAiMarkerClientMarker {
 export interface AntiAiMarkerClientView {
   schemaVersion: 1;
   markers: AntiAiMarkerClientMarker[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function hasRequiredKeys(value: Record<string, unknown>, required: readonly string[]) {

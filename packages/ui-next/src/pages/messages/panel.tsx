@@ -2,6 +2,7 @@
  * /home/messages workbench — list + thread + composer wiring.
  */
 
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -24,10 +25,6 @@ import { NARROW_QUERY } from './viewport';
 export { NARROW_QUERY };
 
 const POLL_MS = 15_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readMessagesFromPayload(payload: unknown): unknown {
   if (!isRecord(payload)) return undefined;

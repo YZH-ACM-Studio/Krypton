@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import type { ActivityRankingPage } from '@hydrooj/common/activity-ranking';
@@ -81,10 +82,6 @@ const EXTERNAL_RATING_SITE_LABEL: Record<ExternalRatingSiteId, string> = {
   codeforces: 'CF',
   nowcoder: '牛客',
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readIncludedPublicRating(raw: unknown): { included: boolean; rating?: number } {
   if (raw === undefined) return { included: false };

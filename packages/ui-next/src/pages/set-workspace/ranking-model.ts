@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { readPracticeScore, type PracticeScore } from '@/lib/scoreboard-practice';
 import { scoreboardParticipantColumn, scoreboardRowMatches } from '@/lib/contest-exam-display';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
@@ -37,10 +38,6 @@ export interface RankingSummary {
   solved: string | null;
   penalty: string | null;
   score: string | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function parseTeam(value: unknown, path: string): BoardTeam | null {

@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import * as YAML from 'yaml';
 import { downloadZip, type ZipDownloadTarget } from './download-zip';
 import { readHydroResponseError } from './error-presenter';
@@ -65,10 +66,6 @@ function metadataYaml(pdoc: ProblemPackageDocument) {
     if (metadata[key] == null || metadata[key] === '') delete metadata[key];
   }
   return YAML.stringify(metadata);
-}
-
-function isRecord(value: unknown): value is JsonRecord {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function statementTargets(folder: string, content: string | JsonRecord | undefined): ZipDownloadTarget[] {

@@ -2,16 +2,13 @@
  * Topbar FolderInput icon + pending file-collect count.
  * Fetches GET /api/collect/pending and links to /collect.
  */
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
 import { FolderInput } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { coalesceCollectPending } from '@/lib/collect-pending';
 import { fetchHydroResponse } from '@/lib/error-presenter';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function parsePendingCount(body: unknown): number {
   if (!isRecord(body)) return 0;

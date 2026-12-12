@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { gradeCellValue, xlsxSheetName } from '@/lib/xlsx';
 import type { XlsxSheet } from '@/lib/xlsx';
 import { getJson, teachApi } from '@/pages/teach/api';
@@ -30,10 +31,6 @@ export interface ReadyGrades {
   groups: NamedGroup[];
   truncated: boolean;
   practice: PracticeGradeFacts | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** `parseTeachParticipants` drops P15 `problems`. Grades still need those facts. */

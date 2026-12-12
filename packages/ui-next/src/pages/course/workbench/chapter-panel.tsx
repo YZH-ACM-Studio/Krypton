@@ -15,7 +15,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { teachPath, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import { isRecord, teachPath, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { GripVertical, Layers, Trash2, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type JSX, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
@@ -144,10 +144,6 @@ function activityRows(ids: readonly string[], loaded: readonly LoadedActivity[])
 function activityLabel(type: TeachType): string {
   if (type === 'practice') return '练习';
   return ACTIVITY_LABEL[type];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function asRecord(value: unknown, label: string): Record<string, unknown> {

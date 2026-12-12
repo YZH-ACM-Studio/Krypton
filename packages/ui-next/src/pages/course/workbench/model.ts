@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import type { DomainUserOption } from '@/components/domain-user-search';
 import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, CourseFile, CourseRecord, GroupRefView, SectionDraft } from '../types';
 
@@ -64,10 +65,6 @@ export interface ChapterCounts {
   videos: number;
   problems: number;
   refs: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function draftText(value: unknown): string {

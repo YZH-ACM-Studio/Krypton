@@ -1,9 +1,6 @@
+import { isRecord } from '@hydrooj/common';
 import { FLAG_UNREAD } from './flags';
 import type { Conv, MessageDoc, MessageUser } from './types';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function parseUidKey(raw: string): number | null {
   if (!/^(?:0|[1-9]\d*)$/.test(raw)) return null;

@@ -1,3 +1,5 @@
+import { isRecord } from '@hydrooj/common';
+
 export interface PretestCaseResult {
   id?: number;
   status: number;
@@ -17,10 +19,6 @@ export interface PretestResult {
   stdout?: string;
   stderr?: string;
   error?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**

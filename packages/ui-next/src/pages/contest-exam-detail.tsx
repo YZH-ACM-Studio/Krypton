@@ -3,6 +3,7 @@
  * Same attend / exam-mode / scoreboard / manage routes as the old shared
  * contest detail page; ACM and homework stay on ContestDetailPage.
  */
+import { isRecord } from '@hydrooj/common';
 import type { DateInput } from '@hydrooj/common';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
@@ -75,10 +76,6 @@ interface ExamDetailData {
   postContestViewClosed: boolean;
   virtualAllowed: boolean;
   virtualAttemptStatus: string | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

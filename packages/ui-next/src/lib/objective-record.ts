@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { parse as parseYaml } from 'yaml';
 
 export const OBJECTIVE_RECORD_KINDS = ['single', 'multi', 'true_false', 'blank', 'subjective'] as const;
@@ -21,10 +22,6 @@ export interface ObjectiveAnswerRow {
   maxScore: number;
   correct: boolean | null;
   unanswered: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 export function isObjectiveRecordProblem(pdoc: { problemKind?: unknown; config?: unknown } | null | undefined): boolean {

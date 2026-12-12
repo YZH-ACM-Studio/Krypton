@@ -1,6 +1,6 @@
 import { practiceScoreText } from '@/lib/scoreboard-practice';
 import { isAcmWorkspace } from '@/pages/set-workspace/model';
-import { homeworkKindRevealsVerdict } from '@hydrooj/common';
+import { isRecord, homeworkKindRevealsVerdict } from '@hydrooj/common';
 import {
   useEffect, useId, useRef, useState, type FormEvent, type ReactNode,
 } from 'react';
@@ -51,10 +51,6 @@ interface Loaded<T> {
   status: 'loading' | 'ready' | 'error';
   value: T | null;
   message: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function failureText(error: unknown, fallback: string): string {

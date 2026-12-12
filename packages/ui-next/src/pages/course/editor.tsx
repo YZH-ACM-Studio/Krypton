@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { Eye, ListTree } from 'lucide-react';
 import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
@@ -42,10 +43,6 @@ import { CourseSettingsTab } from './workbench/settings-tab';
 import { CourseStudentsTab } from './workbench/students-tab';
 
 const CREATE_TARGET = '/teach/courses?new=1';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function invalid(path: string): never {
   throw new TypeError(`Invalid course editor payload: ${path}`);

@@ -2,6 +2,7 @@
  * Homepage right-column pending file-collect prompt.
  * Fetches GET /api/collect/pending and returns null when count is 0.
  */
+import { isRecord } from '@hydrooj/common';
 import { useEffect, useState } from 'react';
 import { DateTime } from '@/components/ui/datetime';
 import { Panel } from '@/components/ui/panel';
@@ -17,10 +18,6 @@ interface PendingCollectDoc {
 interface PendingCollectPayload {
   count: number;
   docs: PendingCollectDoc[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function parsePendingDoc(value: unknown): PendingCollectDoc | null {

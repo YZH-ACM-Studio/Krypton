@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import {
   ArrowLeft,
   ArrowRight,
@@ -61,10 +62,6 @@ interface CourseCollectRequest {
   dueAt: string;
   status: CourseCollectStatus;
   chapterId: number | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isCourseCollectStatus(value: unknown): value is CourseCollectStatus {

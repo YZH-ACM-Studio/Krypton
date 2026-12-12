@@ -7,6 +7,7 @@
  * current templateName from bootstrap.
  */
 
+import { isRecord } from '@hydrooj/common';
 import { type ReactNode, useState } from 'react';
 import {
   FolderOpen,
@@ -179,10 +180,6 @@ const EXTERNAL_RATING_ERROR_LABEL: Record<string, string> = {
   invalid_handle: '账号不合法',
   malformed: '返回数据无法解析',
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isExternalRatingSetting(setting: SettingDescriptor): boolean {
   return setting.family === 'setting_external_rating' || EXTERNAL_RATING_SETTING_KEY_SET.has(setting.key);

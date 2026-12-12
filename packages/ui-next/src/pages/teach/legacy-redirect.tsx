@@ -1,4 +1,4 @@
-import { teachPath, teachTypeOfContestRule } from '@hydrooj/common';
+import { isRecord, teachPath, teachTypeOfContestRule } from '@hydrooj/common';
 import { useEffect } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Spinner } from '@/components/ui/display';
@@ -19,10 +19,6 @@ const TEMPLATE_BY_PAGE = {
 } as const;
 
 type LegacyPageName = keyof typeof TEMPLATE_BY_PAGE;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isLegacyPageName(value: string): value is LegacyPageName {
   return Object.hasOwn(TEMPLATE_BY_PAGE, value);

@@ -5,6 +5,7 @@
  *   - xl split: completions + contests | meta + contacts + solutions
  *   - CF / 牛客 charts consume server `externalRatingHistory` only (no browser fetch)
  */
+import { isRecord } from '@hydrooj/common';
 import { useMemo, useState, type ReactNode } from 'react';
 import { getInstanceByDom } from 'echarts/core';
 import {
@@ -205,10 +206,6 @@ const EXTERNAL_RATING_ERROR_TEXT: Record<string, string> = {
   invalid_handle: '账号不合法',
   malformed: '返回数据无法解析',
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readProfileStatistics(value: unknown) {
   if (!isRecord(value)) throw new TypeError('user_profile_statistics_invalid');

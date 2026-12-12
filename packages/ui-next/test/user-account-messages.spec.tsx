@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { MessagesPanel, NARROW_QUERY } from '../src/pages/user-account';
@@ -220,6 +220,58 @@ describe('user account messages', () => {
     expect(form.get('operation')).toBe('send');
     expect(form.get('uid')).toBe('3');
     expect(form.get('content')).toBe('回车发送这条');
+  });
+
+  it.each([
+    { changed: true, switched: false },
+    { changed: false, switched: true },
+    { changed: true, switched: true },
+    { changed: false, switched: false },
+  ])('only clears the sent draft after a delayed reply (changed=$changed, switched=$switched)', async ({ changed, switched }) => {
+    const messages = twoConversations();
+    messages[4].messages[0] = { ...bobUnreadMessage, flag: 0 };
+    const reply = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.body instanceof FormData ? reply.promise : Response.json({ messages }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState({}, '', '/home/messages?target=3');
+    const view = renderPanel(messages);
+    const composer = screen.getByPlaceholderText(/输入消息/);
+    fireEvent.change(composer, { target: { value: '发给 Alice' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    expect(postFormData(fetchMock)).toHaveLength(1);
+    if (changed) fireEvent.change(composer, { target: { value: '给 Alice 的下一条' } });
+    if (switched) {
+      fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
+      fireEvent.change(composer, { target: { value: '给 Bob 的草稿' } });
+    }
+    await act(async () => reply.resolve(new Response('{}')));
+    if (switched) {
+      expect(composer).toHaveValue('给 Bob 的草稿');
+      fireEvent.click(screen.getByRole('button', { name: /Alice/ }));
+      expect(sessionStorage.getItem('krypton:messages:draft:4')).toBe('给 Bob 的草稿');
+    }
+    expect(composer).toHaveValue(changed ? '给 Alice 的下一条' : '');
+    view.unmount();
+    expect(sessionStorage.getItem('krypton:messages:draft:3')).toBe(changed ? '给 Alice 的下一条' : null);
+  });
+
+  it('keeps an edited draft even when its text matches the earlier send', async () => {
+    const reply = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(reply.promise).mockResolvedValueOnce(Response.json({ messages: twoConversations() })));
+    window.history.replaceState({}, '', '/home/messages?target=3');
+    sessionStorage.setItem('krypton:messages:draft:3', '刚才那条');
+    renderPanel(twoConversations());
+    const composer = screen.getByPlaceholderText(/输入消息/);
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    fireEvent.click(screen.getByTitle('引用'));
+    expect(composer).toHaveValue('刚才那条\n> @Alice 写道：\n> Alice 的线程消息\n\n');
+    fireEvent.change(composer, { target: { value: '刚才那条' } });
+    await act(async () => reply.resolve(new Response('{}')));
+    expect(composer).toHaveValue('刚才那条');
+    expect(sessionStorage.getItem('krypton:messages:draft:3')).toBe('刚才那条');
   });
 
   it('filters the conversation list by search name', () => {

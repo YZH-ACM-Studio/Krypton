@@ -3,7 +3,7 @@
  */
 
 import { isRecord } from '@hydrooj/common';
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -127,7 +127,11 @@ export function MessagesPanel(): JSX.Element {
   const seenRef = useRef(seen);
   seenRef.current = seen;
   const [readError, setReadError] = useState('');
-  const [draftContent, setDraftContent] = useState(() => (initial.selectedUid != null ? loadDraft(initial.selectedUid) : ''));
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const draftContent = useMemo(
+    () => (selectedUid == null ? '' : drafts[selectedUid] ?? loadDraft(selectedUid)),
+    [drafts, selectedUid],
+  );
   const [pendingDelete, setPendingDelete] = useState<MessageDoc | null>(null);
   const [sending, setSending] = useState(false);
   const [messageError, setMessageError] = useState('');
@@ -142,15 +146,12 @@ export function MessagesPanel(): JSX.Element {
   const stickToBottomRef = useRef(true);
   const conversationsRef = useRef(conversations);
   const selectedUidRef = useRef(selectedUid);
-  const draftContentRef = useRef(draftContent);
-  const previousSelectedUidRef = useRef<number | null>(selectedUid);
-  const sendingRef = useRef(false);
+  const pendingSend = useRef<{ uid: number; edited: boolean } | null>(null);
   const pendingDeleteRef = useRef<MessageDoc | null>(null);
   const isNarrowRef = useRef(isNarrow);
 
   conversationsRef.current = conversations;
   selectedUidRef.current = selectedUid;
-  draftContentRef.current = draftContent;
   pendingDeleteRef.current = pendingDelete;
   isNarrowRef.current = isNarrow;
 
@@ -171,14 +172,6 @@ export function MessagesPanel(): JSX.Element {
   }, [selectedUid]);
 
   useEffect(() => {
-    const previousUid = previousSelectedUidRef.current;
-    if (previousUid != null && previousUid !== selectedUid) {
-      saveDraft(previousUid, draftContentRef.current);
-    }
-    previousSelectedUidRef.current = selectedUid;
-    const nextDraft = selectedUid != null ? loadDraft(selectedUid) : '';
-    draftContentRef.current = nextDraft;
-    setDraftContent(nextDraft);
     stickToBottomRef.current = true;
     setShowJump(false);
     const opened = conversationsRef.current.find((conv) => conv.uid === selectedUid);
@@ -336,18 +329,11 @@ export function MessagesPanel(): JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  useEffect(
-    () => () => {
-      const uid = selectedUidRef.current;
-      if (uid != null) saveDraft(uid, draftContentRef.current);
-    },
-    [],
-  );
-
   const handleDraftChange = (value: string) => {
-    draftContentRef.current = value;
-    setDraftContent(value);
-    if (selectedUid != null) saveDraft(selectedUid, value);
+    if (selectedUid == null) return;
+    if (pendingSend.current?.uid === selectedUid) pendingSend.current.edited = true;
+    setDrafts((current) => ({ ...current, [selectedUid]: value }));
+    saveDraft(selectedUid, value);
   };
 
   const insertQuote = (message: MessageDoc) => {
@@ -358,12 +344,7 @@ export function MessagesPanel(): JSX.Element {
       .map((line) => `> ${line}`)
       .join('\n');
     const quote = `> @${uname} 写道：\n${body}\n\n`;
-    setDraftContent((current) => {
-      const next = current + (current && !current.endsWith('\n') ? '\n' : '') + quote;
-      draftContentRef.current = next;
-      saveDraft(activeConv.uid, next);
-      return next;
-    });
+    handleDraftChange(draftContent + (draftContent && !draftContent.endsWith('\n') ? '\n' : '') + quote);
     requestAnimationFrame(() => draftRef.current?.focus());
   };
 
@@ -383,18 +364,17 @@ export function MessagesPanel(): JSX.Element {
   };
 
   const sendMessage = async () => {
-    if (!activeConv || sendingRef.current) return;
-    const content = draftContentRef.current;
-    if (!content.trim()) return;
-    sendingRef.current = true;
+    if (!activeConv || pendingSend.current || !draftContent.trim()) return;
+    const sent = { uid: activeConv.uid, edited: false };
+    pendingSend.current = sent;
     setSending(true);
     setMessageError('');
     const fallback = '发送消息失败';
     try {
       const form = new FormData();
       form.append('operation', 'send');
-      form.append('uid', String(activeConv.uid));
-      form.append('content', content);
+      form.append('uid', String(sent.uid));
+      form.append('content', draftContent);
       const response = await fetchHydroResponse(
         '/home/messages',
         {
@@ -406,18 +386,21 @@ export function MessagesPanel(): JSX.Element {
         fallback,
       );
       if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
-      clearDraft(activeConv.uid);
-      draftContentRef.current = '';
-      setDraftContent('');
+      if (!sent.edited) {
+        if (loadDraft(sent.uid) === draftContent) clearDraft(sent.uid);
+        setDrafts((current) => ({ ...current, [sent.uid]: '' }));
+      }
       try {
         const fresh = await fetchMessageConversations();
         const merged = mergeConversations(conversationsRef.current, fresh);
         conversationsRef.current = merged;
         setConversations(merged);
         setRefreshError('');
+        if (selectedUidRef.current !== sent.uid) return;
         stickToBottomRef.current = true;
         setShowJump(false);
         window.requestAnimationFrame(() => {
+          if (selectedUidRef.current !== sent.uid) return;
           const viewport = viewportRef.current;
           if (!viewport) return;
           viewport.scrollTop = viewport.scrollHeight;
@@ -429,7 +412,7 @@ export function MessagesPanel(): JSX.Element {
     } catch (error) {
       setMessageError(error instanceof Error && error.message ? error.message : fallback);
     } finally {
-      sendingRef.current = false;
+      pendingSend.current = null;
       setSending(false);
     }
   };

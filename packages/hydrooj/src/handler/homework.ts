@@ -82,13 +82,6 @@ import { ContestCodeHandler, ContestFileDownloadHandler, ContestScoreboardHandle
 
 const logger = new Logger('homework');
 
-/** The authoritative-domain test stubs Logger with error() only. Production Logger always has info. */
-function logHomework(message: string, ...args: unknown[]) {
-    const sink: { info?: (format: string, ...parts: unknown[]) => void } = logger;
-    if (typeof sink.info !== 'function') return;
-    sink.info(message, ...args);
-}
-
 const HOMEWORK_KIND_LABEL: Readonly<Record<ProblemKind, string>> = Object.freeze({
     true_false: '判断题',
     single: '单选题',
@@ -1080,7 +1073,7 @@ class HomeworkDetailHandler extends Handler {
         if (wroteStart) {
             await contest.setStatus(authoritativeDomainId, this.tdoc.docId, this.user._id, { startAt: new Date() });
         }
-        logHomework(
+        logger.info(
             'Homework personal start domain=%s uid=%s tid=%s wroteStart=%s',
             authoritativeDomainId,
             this.user._id,
@@ -1217,7 +1210,7 @@ class HomeworkEditHandler extends Handler {
         if (plan.audit) await oplog.add({ type: 'set.paper-score-change', stage: 'confirmed', ...plan.audit, time: new Date() });
         await contest.edit(authoritativeDomainId, tid, patch, { confirmedPaperCorrection: Boolean(plan.audit) });
         if (needsRecalc) await contest.recalcConfiguredSet({ ...tdoc, ...patch }, plan.changedPids);
-        logHomework('Problem set paper updated domain=%s homework=%s actor=%d problems=%d', authoritativeDomainId, tid, this.user._id, pids.length);
+        logger.info('Problem set paper updated domain=%s homework=%s actor=%d problems=%d', authoritativeDomainId, tid, this.user._id, pids.length);
         this.response.body = { tid, revision: plan.revision };
     }
 
@@ -1456,7 +1449,7 @@ class HomeworkEditHandler extends Handler {
                 }
             }
         }
-        logHomework(
+        logger.info(
             'Homework save domain=%s uid=%s tid=%s problems=%d personalLimit=%s scores=%s',
             authoritativeDomainId,
             this.user._id,

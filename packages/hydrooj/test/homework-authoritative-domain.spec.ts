@@ -50,6 +50,7 @@ function cursor(rows: any[] = []) {
 
 const calls: Array<{ model: string; domainId: string }> = [];
 const contestAdds: any[][] = [];
+const infoLogs: unknown[][] = [];
 const courseAttaches: any[][] = [];
 const contestDeletes: any[][] = [];
 let currentHomework: any;
@@ -196,7 +197,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             Logger: class {
                 error() {}
 
-                info() {}
+                info(...args: unknown[]) {
+                    infoLogs.push(args);
+                }
 
                 warn() {}
             },
@@ -349,6 +352,7 @@ function makeHandler(HandlerClass: any, userOverrides: Record<string, unknown> =
 beforeEach(() => {
     calls.length = 0;
     contestAdds.length = 0;
+    infoLogs.length = 0;
     courseAttaches.length = 0;
     contestDeletes.length = 0;
     studentGroupIds = [];
@@ -664,6 +668,8 @@ describe('P3.7 course homework scope', () => {
         });
         expect(courseAttaches).to.deep.equal([]);
         expect(handler.response.redirect).to.equal('/target');
+        const saveLog = infoLogs.find(([message]) => String(message).startsWith('Homework save '));
+        expect(saveLog?.slice(1, 4)).to.deep.equal(['system', 42, homeworkId]);
     });
 
     it('deletes the newly created homework when chapter attachment loses the race', async () => {

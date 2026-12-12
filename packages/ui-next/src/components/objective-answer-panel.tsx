@@ -2,8 +2,8 @@
  * 客观题结构化作答面板（PLAN 2026-07 P3.2 Rev.11）。
  *
  * 数据源：`pdoc.config.questions`（服务端 parseConfig 生成的无答案题目
- * 描述符，见 hydrooj/src/lib/problem-config.ts clientQuestions）。渲染复用
- * paper-shell 的学生端组件；提交走现有 objective 提交链路——
+ * 描述符，见 hydrooj/src/lib/problem-config.ts clientQuestions）。
+ * 与题集工作台共用客观题输入组件，提交走现有 objective 提交链路。
  * POST {submitUrl} JSON `{lang:'_', code: <answers 的 YAML>}`，服务端
  * （handler/problem.ts ProblemSubmitHandler）对 objective 强制 lang='_'，
  * hydrojudge objective.ts 逐题比对判分。
@@ -15,7 +15,7 @@ import { RotateCcw, Send } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import * as YAML from 'yaml';
 import { MarkdownView } from '@/components/markdown-renderer';
-import { BlankRenderer, FillProgramRenderer, MultiChoiceRenderer, SingleChoiceRenderer } from '@/components/paper/paper-shell';
+import { BlankRenderer, FillProgramRenderer, MultiChoiceRenderer, SingleChoiceRenderer } from '@/components/objective-inputs';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';

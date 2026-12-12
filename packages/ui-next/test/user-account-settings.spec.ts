@@ -46,7 +46,6 @@ describe('account setting labels', () => {
 describe('account settings page source', () => {
   const page = readFileSync(resolve(import.meta.dirname, '../src/pages/user-account.tsx'), 'utf8');
   const profile = readFileSync(resolve(import.meta.dirname, '../src/pages/user.tsx'), 'utf8');
-  const paper = readFileSync(resolve(import.meta.dirname, '../src/pages/exam-mode/paper.tsx'), 'utf8');
 
   it('redesigns settings with MiniTabs and Chinese identity copy', () => {
     expect(page).to.include('MiniTabs');
@@ -69,11 +68,5 @@ describe('account settings page source', () => {
     expect(profile).not.to.include('udoc.studentId');
     expect(profile).not.to.include('udoc.school');
     expect(profile).not.to.include('udoc.realName');
-  });
-
-  it('exam paper overview reads examMode.student from userbind', () => {
-    expect(paper).to.include('data.examMode?.student');
-    expect(paper).not.to.include('ExamUser');
-    expect(paper).not.to.include('(bs.user as ExamUser).studentId');
   });
 });

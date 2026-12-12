@@ -81,6 +81,7 @@ interface ContestDoc {
     entryMode?: string;
     participationMode?: string;
     keepScoreboardHidden?: boolean;
+    examShowVerdict?: boolean;
     allowPostContestView?: boolean;
     allowPostContestPractice?: boolean;
     allowPostContestSubmit?: boolean;
@@ -99,6 +100,8 @@ interface ProblemDoc {
     additional_file: Array<{ name: string }>;
     hidden?: boolean;
     problemKind?: string;
+    reactions?: { up: number };
+    difficulty?: number;
 }
 
 interface UrlArgs {
@@ -115,7 +118,9 @@ interface WorkspaceView {
     description?: string;
     locked?: { reason: string } | null;
     paper?: { submitByKind?: boolean } | null;
-    action?: { canAttend?: boolean; canStart?: boolean; canSubmit?: boolean; invitationRequired?: boolean };
+    action?: { canAttend?: boolean; canStart?: boolean; canSubmit?: boolean; canFinalize?: boolean; invitationRequired?: boolean };
+    student?: { name: string; studentId: string | null };
+    announcements?: Array<{ content: string }>;
     urls?: Record<string, string | null>;
     groups?: Array<{ scoreEach?: number | null; items?: Array<{ pid?: number; title?: string; label?: string; score?: number; lastScore?: number | null }> }>;
     kind?: string;
@@ -147,7 +152,6 @@ interface PaperHandler {
     tsdoc: StatusDoc | null;
     tid: ObjectId;
     examPaperAdminPreview: boolean;
-    examPaperAllowPool: boolean;
     url: UrlFn;
     _prepare: (domainId: string, tid: ObjectId) => Promise<void>;
     get: (args: { domainId: string }) => Promise<void>;
@@ -198,9 +202,14 @@ let currentDoc: ContestDoc | null = null;
 let currentStatus: StatusDoc | null = null;
 let clientSession: ClientSession | null = null;
 let clarificationDocs: unknown[] = [];
+let clarificationViewer: number | undefined;
+let rankingReads = 0;
+let identityListReads = 0;
+let viewerIdentity: { realName: string; studentId: string } | Error | null = null;
+let paperDrafts: unknown[] = [];
 let attendCalls = 0;
 let problemGets = 0;
-let draftReads = 0;
+const draftOwners = new Set<number>();
 let storedRounds: RoundDoc[] = [];
 let storedAnswers: OfficialAnswer[] = [];
 let storedRecords: Array<{ pid: number; status: number }> = [];
@@ -500,9 +509,11 @@ const contestStub = {
         return emptyCursor();
     },
     getMultiStatus() {
-        return emptyCursor();
+        rankingReads++;
+        return emptyCursor([{ uid: 333, score: 85 }]);
     },
-    async getMultiClarification() {
+    async getMultiClarification(_domainId: string, _tid: ObjectId, viewer?: number) {
+        clarificationViewer = viewer;
         return clarificationDocs;
     },
     default: undefined as unknown,
@@ -624,10 +635,12 @@ const problemAccessStub = {
 function studentDirectory() {
     return {
         async findStudentByUserId() {
-            return null;
+            if (viewerIdentity instanceof Error) throw viewerIdentity;
+            return viewerIdentity;
         },
         async findStudentsByUserIds() {
-            return {};
+            identityListReads++;
+            return { 333: { realName: 'Other student', studentId: 'private-id' } };
         },
         async listUserGroups() {
             return [];
@@ -701,9 +714,9 @@ const paperHydroojStub = {
         },
     },
     PaperDraftModel: {
-        async getDraftsForUser() {
-            draftReads += 1;
-            return [];
+        async getDraftsForUser(_domainId: string, _tid: ObjectId, uid: number) {
+            draftOwners.add(uid);
+            return paperDrafts;
         },
         async getDraft() {
             return null;
@@ -972,7 +985,6 @@ function bindPaperRoute(
     handler.tsdoc = status;
     handler.tid = doc.docId;
     handler.examPaperAdminPreview = false;
-    handler.examPaperAllowPool = false;
     handler.url = handlerUrl;
     if (sessionId) handler.session = { sessionId };
     return handler;
@@ -1026,7 +1038,7 @@ async function checkWeightedClientPaper(configured: boolean) {
     const weight = configured ? 100 : 50;
     const doc = makeContest({ docId: tid, rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID],
         score: { [PROBLEM_PID]: weight }, ...(configured ? { setConfig: config } : {}) });
-    problemDocs.set(PROBLEM_PID, { ...statementProblem(), config: { type: 'default', subtasks: [
+    problemDocs.set(PROBLEM_PID, { ...statementProblem(), reactions: { up: 2 }, difficulty: 5, config: { type: 'default', subtasks: [
         { score: 4, cases: [{ input: '1.in', output: '1.out' }] },
         { score: 6, cases: [{ input: '2.in', output: '2.out' }] },
     ] } });
@@ -1050,10 +1062,12 @@ async function checkWeightedClientPaper(configured: boolean) {
     expect(workspace?.totals?.maxScore).to.equal(maximum);
     expect(workspace?.groups?.[0]?.scoreEach).to.equal(maximum);
     expect(workspace?.groups?.[0]?.items?.[0]?.score).to.equal(maximum);
-    if (!configured) {
-        expect(workspace?.groups?.[0]?.items?.[0]?.lastScore).to.equal(maximum);
-        expect(page.response.body.cells).to.deep.include({ pid: PROBLEM_PID, questionKey: null, kind: 'default', score: maximum });
-    }
+    if (!configured) expect(workspace?.groups?.[0]?.items?.[0]?.lastScore).to.equal(maximum);
+    expect(Object.keys(page.response.body).sort()).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+    const problems = page.response.body.workspaceProblems as Record<string, unknown>;
+    expect(problems).to.have.property(String(PROBLEM_PID));
+    expect(problems[PROBLEM_PID]).not.to.have.property('reactions');
+    expect(problems[PROBLEM_PID]).not.to.have.property('difficulty');
 }
 
 before(async () => {
@@ -1067,9 +1081,14 @@ beforeEach(() => {
     currentStatus = null;
     clientSession = null;
     clarificationDocs = [];
+    clarificationViewer = undefined;
+    rankingReads = 0;
+    identityListReads = 0;
+    viewerIdentity = null;
+    paperDrafts = [];
     attendCalls = 0;
     problemGets = 0;
-    draftReads = 0;
+    draftOwners.clear();
     storedRounds = [];
     storedAnswers = [];
     storedRecords = [];
@@ -1134,7 +1153,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(paperRoutePaths.paper_draft_list).to.equal('/paper/:tid/draft');
         await handler._prepare(DOMAIN, tid);
         expect(errorName(await settle(handler.get({ domainId: DOMAIN })))).to.equal('ValidationError');
-        expect(draftReads).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
         expect(handler.response.body).to.deep.equal({});
     });
 
@@ -1152,6 +1171,24 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(attendCalls).to.equal(0);
         const student = bindPaper(makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, null);
         expect(errorName(await settle(student._prepare(DOMAIN, tid)))).to.equal('ContestNotFoundError');
+    });
+
+    it('previews a configured team contest for a teacher without a team or a formal round', async () => {
+        const tid = new ObjectId();
+        const config = createDraftConfig('contest');
+        config.settings.codePolicy = 'acm';
+        const doc = makeContest({ docId: tid, rule: 'acm', ...runningWindow(), pids: [PROBLEM_PID],
+            setConfig: config, participationMode: 'team' });
+        const teacher = bindPaper(makeUser(doc.owner, [PERM.PERM_EDIT_CONTEST_SELF]), doc, null);
+        await teacher._prepare(DOMAIN, tid);
+        await teacher.get({ domainId: DOMAIN });
+        const ws = readWorkspace(teacher.response.body);
+        expect(ws?.mode).to.equal('preview');
+        expect(ws?.officialRound).to.equal(null);
+        expect(ws?.action?.canSubmit).to.equal(false);
+        expect(ws?.urls?.draftList).to.equal(`/contest/${tid}/round/answers`);
+        expect(teacher.response.body.workspaceProblems).to.have.keys(String(PROBLEM_PID));
+        expect(attendCalls).to.equal(0);
     });
 
     it('reports unconfigured times when a teacher opens a title-only paper draft', async () => {
@@ -1304,6 +1341,28 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(handler.response.body.tdoc).not.to.have.property('setConfig');
     });
 
+    it('loads only the problems issued to the current round when the paper changes during a request', async () => {
+        const tid = new ObjectId();
+        const priorPid = PROBLEM_PID + 1;
+        problemDocs.set(priorPid, { ...statementProblem(), docId: priorPid, pid: priorPid, title: 'Prior round only' });
+        const config: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };
+        const doc = makeContest({ docId: tid, rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID, priorPid], setConfig: config });
+        const previous: RoundDoc = {
+            _id: new ObjectId(), domainId: DOMAIN, tid, participantKey: `u:${CLIENT_UID}`, roundNo: 1,
+            state: 'open', startedAt: at(-30 * 60 * 1000), closedAt: null, paperPids: [priorPid], total: 0, passed: false,
+            detail: {}, scoreRevision: config.revision,
+        };
+        storedRounds = [previous];
+        const handler = bindPaper(makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, { attend: 1 });
+        await handler._prepare(DOMAIN, tid);
+        const next = { ...previous, _id: new ObjectId(), roundNo: 2, paperPids: [PROBLEM_PID] };
+        storedRounds = [{ ...previous, state: 'closed', closedAt: at(-60_000) }, next];
+        await handler.get({ domainId: DOMAIN });
+        expect(readWorkspace(handler.response.body)?.officialRound?.id).to.equal(next._id.toHexString());
+        expect(handler.response.body.workspaceProblems).to.have.keys(String(PROBLEM_PID));
+        expect(JSON.stringify(handler.response.body)).not.to.include('Prior round only');
+    });
+
     for (const configured of [false, true]) {
         it(`uses the weighted judge maximum for a legacy problem on the ${configured ? 'configured' : 'legacy'} client paper`,
             () => checkWeightedClientPaper(configured));
@@ -1404,6 +1463,57 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(workspace?.clarifications?.[0]?.subject, 'visible contest subject').to.equal('A. Sum');
     });
 
+    ['hidden', 'visible', 'preview'].forEach((view) => {
+        it(`keeps the legacy paper free of ranking data for the ${view} view`, async () => {
+            const tid = new ObjectId();
+            const doc = makeContest({
+                docId: tid, rule: 'exam', beginAt: at(-2 * HOUR), endAt: at(-HOUR),
+                pids: [PROBLEM_PID], keepScoreboardHidden: view === 'hidden', _code: 'invite-secret',
+            });
+            const preview = view === 'preview';
+            const user = preview ? makeUser(doc.owner, [PERM.PERM_EDIT_CONTEST_SELF]) : makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+            viewerIdentity = { realName: 'Viewer', studentId: 'viewer-id' };
+            const page = bindPaper(user, doc, preview ? null : { attend: 1, startAt: at(-2 * HOUR) });
+            await page._prepare(DOMAIN, tid);
+            await page.get({ domainId: DOMAIN });
+            const workspace = readWorkspace(page.response.body);
+            expect(workspace?.mode).to.equal(preview ? 'preview' : 'browser');
+            expect(workspace?.action?.canFinalize).to.equal(false);
+            expect(workspace?.urls?.ranking).to.equal(view === 'hidden' ? null : `/contest/${tid}/scoreboard`);
+            expect(workspace?.student).to.deep.equal({ name: 'Viewer', studentId: 'viewer-id' });
+            expect(rankingReads).to.equal(0);
+            expect(identityListReads).to.equal(0);
+            expect(Object.keys(page.response.body).sort()).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+            const payload = JSON.stringify(page.response.body);
+            for (const secret of ['Other student', 'private-id', 'invite-secret', SECRET_ANSWER]) expect(payload).not.to.include(secret);
+        });
+    });
+
+    it('propagates a failed viewer lookup separately from an unbound account', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID] });
+        const page = bindPaper(makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, attendedStatus());
+        await page._prepare(DOMAIN, tid);
+        viewerIdentity = new Error('directory unavailable');
+        expect(await settle(page.get({ domainId: DOMAIN }))).to.equal(viewerIdentity);
+    });
+
+    [false, true].forEach((showVerdict) => {
+        it(`returns legacy drafts with verdict visibility ${showVerdict} and no redundant record projection`, async () => {
+            const tid = new ObjectId();
+            const doc = makeContest({ docId: tid, rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID], examShowVerdict: showVerdict });
+            const saved = { pid: PROBLEM_PID, answers: { main: 'B' }, problemFingerprint: 'old' };
+            paperDrafts = [{ ...saved, judgeResult: { main: true } }];
+            const draft = bindPaperRoute('paper_draft_list', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, attendedStatus());
+            await draft._prepare(DOMAIN, tid);
+            await draft.get({ domainId: DOMAIN });
+            expect(draft.response.body).to.deep.equal({
+                drafts: showVerdict ? paperDrafts : [saved],
+                staleness: { [PROBLEM_PID]: true },
+            });
+        });
+    });
+
     it('numbers a paper clarification with the delivered PTA label', async () => {
         const tid = new ObjectId('64b00000000000000000a5f3');
         const doc = makeContest({
@@ -1420,10 +1530,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             content: '卷面题',
             createdAt: messageId.getTimestamp(),
             reply: [],
-        }];
+        }, { _id: new ObjectId(), owner: 0, content: '本场公告' }];
         const handler = bindPaper(makeUser(CLIENT_UID), doc, attendedStatus());
         await handler.get({ domainId: DOMAIN });
         const workspace = readWorkspace(handler.response.body);
+        expect(clarificationViewer).to.equal(CLIENT_UID);
+        expect(workspace?.announcements?.[0]?.content).to.equal('本场公告');
         expect(workspace?.groups?.[0]?.items?.[0]?.label, 'delivered paper label').to.equal('7-1');
         expect(workspace?.clarifications?.[0]?.subject, 'delivered paper subject').to.equal('7-1. Sum');
     });
@@ -1519,8 +1631,8 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const workspace = readWorkspace(handler.response.body);
         expect(workspace?.mode, 'bound paper mode').to.equal('client');
         expect(workspace?.urls, 'bound paper urls').to.deep.equal(paperClientUrls(tid.toHexString(), true));
-        expect(handler.response.body.pdict, 'paper pdict').to.be.an('object');
-        expect(handler.response.body.workspaceProblems, 'paper workspaceProblems').to.equal(handler.response.body.pdict);
+        expect(handler.response.body).not.to.have.property('pdict');
+        expect(handler.response.body.workspaceProblems, 'paper workspaceProblems').to.have.property(String(PROBLEM_PID));
         expect(handler.response.template, 'paper template').to.equal('exam_paper.html');
     });
 
@@ -1709,11 +1821,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const workspace = readWorkspace(handler.response.body);
         expect(workspace?.mode, 'client-only paper mode').to.equal('browser');
         expect(workspace?.locked?.reason, 'client-only paper lock').to.equal('client_only');
-        expect(handler.response.body.pdict, 'client-only paper pdict').to.deep.equal({});
+        expect(handler.response.body).not.to.have.property('pdict');
         expect(handler.response.body.workspaceProblems, 'client-only paper statements').to.deep.equal({});
-        expect(handler.response.body.cells, 'client-only paper cells').to.deep.equal([]);
+        expect(handler.response.body).not.to.have.property('cells');
         expect(attendCalls, 'client-only paper attend').to.equal(0);
         expect(problemGets, 'client-only paper problem reads').to.equal(0);
+        expect(draftOwners.size, 'client-only paper draft reads').to.equal(0);
 
         const draft = bindPaperRoute('paper_draft_list', user, doc, started);
         const draftThrown = await settle(draft._prepare(DOMAIN, tid));
@@ -1774,6 +1887,27 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(reviewThrown, `client finished after end (${errorName(reviewThrown)})`).to.equal(undefined);
     });
 
+    it('allows an administrator without domain edit permission to preview an upcoming legacy paper and read their own drafts', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'exam', beginAt: at(HOUR), endAt: at(3 * HOUR), pids: [PROBLEM_PID] });
+        const admin = makeUser(CLIENT_UID);
+        admin.hasPriv = (...wanted) => wanted.includes(PRIV.PRIV_EDIT_SYSTEM);
+        const page = bindPaper(admin, doc, null);
+        await page._prepare(DOMAIN, tid);
+        await page.get({ domainId: DOMAIN });
+        const ws = readWorkspace(page.response.body);
+        expect(ws?.mode).to.equal('preview');
+        expect(ws?.action?.canSubmit).to.equal(false);
+        expect(ws?.action?.canFinalize).to.equal(false);
+        expect(page.response.body.workspaceProblems).to.have.keys(String(PROBLEM_PID));
+        const draft = bindPaperRoute('paper_draft_list', admin, doc, null);
+        await draft._prepare(DOMAIN, tid);
+        await draft.get({ domainId: DOMAIN });
+        expect(draft.response.body).to.deep.equal({ drafts: [], staleness: {} });
+        expect([...draftOwners]).to.deep.equal([admin._id]);
+        expect(attendCalls).to.equal(0);
+    });
+
     it('shows an upcoming paper and still blocks the draft list', async () => {
         const tid = new ObjectId('64b00000000000000000a5e6');
         const doc = makeContest({
@@ -1791,11 +1925,13 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const workspace = readWorkspace(handler.response.body);
         expect(workspace?.phase, 'upcoming phase').to.equal('upcoming');
         expect(workspace?.locked?.reason, 'upcoming lock').to.equal('not_started');
-        expect(handler.response.body.pdict, 'upcoming pdict').to.deep.equal({});
+        expect(handler.response.body.workspaceProblems, 'upcoming statements').to.deep.equal({});
+        expect(handler.response.body.tdoc).to.have.property('pids').that.deep.equals([]);
 
         const draft = bindPaperRoute('paper_draft_list', user, doc, { attend: 0 });
         const draftThrown = await settle(draft._prepare(DOMAIN, tid).then(() => draft.get({ domainId: DOMAIN })));
         expect(errorName(draftThrown), 'upcoming draft list').to.equal('ContestNotLiveError');
+        expect(draftOwners.size).to.equal(0);
     });
 
     it('keeps a bound client on the ended acm workspace', async () => {
@@ -1872,9 +2008,9 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(thrown, `closed paper view (${errorName(thrown)})`).to.equal(undefined);
         const workspace = readWorkspace(handler.response.body);
         expect(workspace?.locked?.reason, 'closed paper lock').to.equal('view_closed');
-        expect(handler.response.body.pdict, 'closed paper pdict').to.deep.equal({});
+        expect(handler.response.body).not.to.have.property('pdict');
         expect(handler.response.body.workspaceProblems, 'closed paper statements').to.deep.equal({});
-        expect(handler.response.body.cells, 'closed paper cells').to.deep.equal([]);
+        expect(handler.response.body).not.to.have.property('cells');
     });
 
     it('opens in-place post-contest practice for attended configured contest students and keeps non-attendees read-only', async () => {

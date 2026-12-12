@@ -44,8 +44,7 @@ describe('P3.19 paper structured submit contract', () => {
         );
     });
 
-    it('separates canonical text and compile program-fill cells without objective main compatibility', () => {
-        expect(source).to.include("config.mode === 'compile' ? 'program_fill_compile' : 'program_fill_text'");
+    it('keeps structured code submissions separate from objective answer locking', () => {
         expect(source).to.include("if (!['single', 'multi', 'blank', 'fill_program', 'subjective'].includes(kind))");
         expect(source).not.to.include('validatePaperTextProgramFillSubmission');
         expect(source).not.to.include('preflightPaperTextProgramFillDrafts');

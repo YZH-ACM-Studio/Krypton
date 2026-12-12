@@ -8,6 +8,7 @@ import {
     parseStoredProblemReactionChoice,
     parseStoredProblemReactions,
 } from '../src/lib/problem-reaction';
+import { projectStudentPdict } from '../src/lib/student-pdict';
 
 function readSrc(relative: string) {
     return readFileSync(resolve(__dirname, '..', relative), 'utf8');
@@ -47,7 +48,10 @@ describe('programming problem reactions', () => {
         expect(handler).to.include('async postReaction');
         expect(handler).to.include('PRIV.PRIV_USER_PROFILE');
         expect(handler).to.include('this.tdoc || this.virtualAttempt || this.args.tid');
-        const paper = readSrc('src/handler/paper.ts');
-        expect(paper.match(/delete pdoc\.reactions/g)).to.have.length(2);
+        const problem = { docId: 5, config: { type: 'default' }, reactions: { up: 2 }, origStat: { nAccept: 3 } };
+        const student = projectStudentPdict({ 5: problem })[5];
+        expect(student).not.to.have.property('reactions');
+        expect(student).not.to.have.property('origStat');
+        expect(problem.reactions.up).to.equal(2);
     });
 });

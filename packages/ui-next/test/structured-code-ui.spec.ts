@@ -31,22 +31,15 @@ describe('p3.11 structured code UI contract', () => {
 
   it('renders sanitized region inputs without the private source in student pages', () => {
     const submit = read('packages/ui-next/src/pages/problem-submit.tsx');
-    const exam = read('packages/ui-next/src/pages/exam-mode/paper.tsx');
+    const exam = read('packages/ui-next/src/pages/set-workspace/program-page.tsx');
     const detail = read('packages/ui-next/src/pages/problem-detail.tsx');
     expect(submit).to.include('<StructuredRegionInputs');
-    expect(exam).to.include('<StructuredRegionInputs');
+    expect(exam).to.include('<WorkspaceStructuredBench');
     expect(submit).not.to.include('template.source');
     expect(exam).not.to.include('template.source');
     expect(exam).not.to.include('<RegionEditor');
-    expect(exam).to.include('regionContents: parseSavedRegionContents(pdict[d.pid], d.code)');
-    expect(exam).to.include("'program_fill_compile'");
-    expect(exam).to.include('if (!response.ok) throw new Error');
-    expect(exam).to.include('if (!Array.isArray(body?.drafts)) throw new Error');
-    expect(exam).to.include("useState<'loading' | 'ready' | 'error'>('loading')");
-    expect(exam).to.include('disabled={!inWindow || !draftReady}');
-    expect(exam).to.include('disabled={!canFinalize || !draftReady}');
-    expect(exam).to.include('服务端草稿尚未成功加载，禁止保存');
-    expect(exam).to.include('已阻止作答、保存和交卷');
+    expect(exam).to.include("parseStructuredRegionDraft(code, regionIds, item.kind === 'program_fill')");
+    expect(exam).to.include('config.template.surface.map(');
     expect(detail).to.include('!isObjective && !isStructuredAnswer');
     expect(detail).to.include('examSubmitHref || isStructuredAnswer || !ideOnlySubmit');
     expect(detail).to.include("ideOnlySubmit && isStructuredAnswer ? '作答' : '提交'");
@@ -191,18 +184,18 @@ describe('p3.21 shared structured-code workspace', () => {
     expect(workspace).not.to.include('sourceHash');
   });
 
-  it('shares the same safe region inputs across direct, contest, homework, exam, training, and course references', () => {
+  it('uses the public region surface for direct submissions and exam workspaces', () => {
     const submit = read('packages/ui-next/src/pages/problem-submit.tsx');
-    const exam = read('packages/ui-next/src/pages/exam-mode/paper.tsx');
+    const exam = read('packages/ui-next/src/pages/set-workspace/program-page.tsx');
     const inputs = read('packages/ui-next/src/components/structured-region-inputs.tsx');
     expect(submit).to.include('<StructuredRegionInputs');
     expect(submit).to.include('const tid = tdoc?.docId');
-    expect(exam).to.include('<StructuredRegionInputs');
+    expect(exam).to.include('<WorkspaceStructuredBench');
     expect(inputs).to.match(/segment\.title \|\| segment\.prompt \|\| `作答区 \$\{regionIndex \+ 1\}`/);
     expect(inputs).to.include('segment.description');
     expect(inputs).to.include('aria-label="连续代码作答区"');
     expect(submit).to.include('surface={surface}');
-    expect(exam).to.include('surface={pdoc.config.template.surface}');
+    expect(exam).to.include('surface={surface}');
     expect(submit).not.to.include('template.source');
     expect(exam).not.to.include('template.source');
   });
@@ -212,15 +205,11 @@ describe('p3.22 code implementation authoring and student contract', () => {
   it('uses the product name while preserving the internal function kind and routes', () => {
     const hub = read('packages/ui-next/src/pages/problem-create-hub.tsx');
     const bank = read('packages/ui-next/src/pages/problems.tsx');
-    const paper = read('packages/ui-next/src/components/paper/paper-shell.tsx');
     const workspace = read('packages/ui-next/src/pages/structured-code-editors.tsx');
     expect(hub).to.include('function: {');
     expect(hub).to.include("label: '代码实现题'");
     expect(hub).to.include('在公开代码骨架中完成函数、类或指定代码区域');
     expect(bank).to.include("function: '代码实现题'");
-    expect(paper).to.include("function: '代码实现题'");
-    expect(paper).to.include("function: '码'");
-    expect(paper).not.to.include("function: '函'");
     expect(workspace).to.include("kind: 'program_fill' | 'function'");
     expect(workspace).to.include('代码实现题');
   });
@@ -228,7 +217,7 @@ describe('p3.22 code implementation authoring and student contract', () => {
   it('renders every multi-line region as a real empty CodeMirror editor in the safe continuous surface', () => {
     const inputs = read('packages/ui-next/src/components/structured-region-inputs.tsx');
     const submit = read('packages/ui-next/src/pages/problem-submit.tsx');
-    const exam = read('packages/ui-next/src/pages/exam-mode/paper.tsx');
+    const exam = read('packages/ui-next/src/pages/set-workspace/program-page.tsx');
     expect(inputs).to.include('function StructuredRegionCodeEditor(');
     expect(inputs).to.include('new EditorView');
     expect(inputs).to.include('EditorState.readOnly.of(readOnly)');
@@ -236,7 +225,7 @@ describe('p3.22 code implementation authoring and student contract', () => {
     expect(inputs).to.include("value={values[segment.id] || ''}");
     expect(inputs).not.to.include('<textarea');
     expect(submit).to.include('lang={config.template?.lang || lang}');
-    expect(exam).to.include("lang={pdoc.config.template.lang || ''}");
+    expect(exam).to.include('lang={submitLang}');
   });
 
   it('keeps only optional title and description and makes source position the only order', () => {
@@ -267,7 +256,7 @@ describe('p3.23 program-fill authoring and student contract', () => {
   it('renders the server-safe continuous surface through the shared student component', () => {
     const inputs = read('packages/ui-next/src/components/structured-region-inputs.tsx');
     const submit = read('packages/ui-next/src/pages/problem-submit.tsx');
-    const exam = read('packages/ui-next/src/pages/exam-mode/paper.tsx');
+    const exam = read('packages/ui-next/src/pages/set-workspace/program-page.tsx');
     expect(inputs).to.include('structured code surface contains duplicate region ids');
     expect(inputs).to.include('aria-label="连续代码作答区"');
     expect(inputs).to.include("segment.type === 'code'");
@@ -276,7 +265,7 @@ describe('p3.23 program-fill authoring and student contract', () => {
     expect(inputs).to.include('index + (event.shiftKey ? -1 : 1)');
     expect(inputs).to.include('target.focus()');
     expect(submit).to.include('surface={surface}');
-    expect(exam).to.include('surface={pdoc.config.template.surface}');
+    expect(exam).to.include('surface={surface}');
     expect(submit).not.to.include('template.source');
     expect(exam).not.to.include('template.source');
   });
@@ -291,14 +280,14 @@ describe('p3.23 program-fill authoring and student contract', () => {
     expect(inputs).to.include("event.target.value.replace(/[\\r\\n]/g, '')");
   });
 
-  it('reuses the same student surface for direct, contest/OI/homework, exam, training, and course entry points', () => {
+  it('keeps direct and workspace submissions on their respective student surfaces', () => {
     const direct = read('packages/ui-next/src/pages/problem-submit.tsx');
-    const exam = read('packages/ui-next/src/pages/exam-mode/paper.tsx');
+    const exam = read('packages/ui-next/src/pages/set-workspace/program-page.tsx');
     const handler = read('packages/hydrooj/src/handler/problem.ts');
     const training = read('packages/ui-next/src/pages/training.tsx');
     const course = read('packages/ui-next/src/pages/course/detail.tsx');
     expect(direct).to.include('<StructuredRegionInputs');
-    expect(exam).to.include('<StructuredRegionInputs');
+    expect(exam).to.include('<WorkspaceStructuredBench');
     expect(handler).to.include("this.response.template = 'problem_submit.html'");
     expect(handler).to.include("'contest_detail_problem_submit'");
     expect(handler).to.include("'homework_detail_problem_submit'");

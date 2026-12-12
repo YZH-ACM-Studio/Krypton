@@ -1,4 +1,3 @@
-// A static import fails collection while src/pages/set-workspace/page.tsx is absent.
 import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -6,6 +5,8 @@ import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { formatMoment } from '../../src/pages/problem-sets/model.ts';
+import { PageResolver } from '../../src/pages/resolver.tsx';
+import { SetWorkspacePage } from '../../src/pages/set-workspace/page.tsx';
 import { sectionHref, type SetWorkspace, type WsGroup, type WsItem, type WsPaper, type WsUrls } from '../../src/pages/set-workspace/model.ts';
 
 const transport = vi.hoisted(() => ({
@@ -17,9 +18,6 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/pages/teach/api')>();
   return { ...actual, getJson: transport.getJson, postForm: transport.postForm };
 });
-
-const pageLoaders = import.meta.glob('../../src/pages/set-workspace/page.tsx');
-const PAGE_SOURCE = 'src/pages/set-workspace/page.tsx';
 
 const TID = '64b8000000000000000000a1';
 const NOW_ISO = '2026-10-18T06:00:00.000Z';
@@ -112,29 +110,6 @@ interface FormCall {
   path: string;
   body: URLSearchParams;
   fallback: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asPage(value: unknown): WorkspacePage {
-  expect(typeof value, 'SetWorkspacePage').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('SetWorkspacePage must be a function');
-  return value as WorkspacePage;
-}
-
-async function loadPage(): Promise<WorkspacePage> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${PAGE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PAGE_SOURCE} must be a module`);
-  return asPage(readField(imported, 'SetWorkspacePage'));
 }
 
 function overviewOf(kind: WorkspaceKind): string {
@@ -394,10 +369,11 @@ function locationAssign(): ReturnType<typeof vi.fn> {
   return assign as ReturnType<typeof vi.fn>;
 }
 
-function show(Page: WorkspacePage, data: Record<string, unknown>, search: string): void {
+function show(Page: WorkspacePage, data: Record<string, unknown>, search: string, templateName = 'set_workspace.html'): void {
   restoreLocation();
   restoreLocation = installLocation(search);
   const bootstrap = bootstrapFor(data);
+  bootstrap.page.templateName = templateName;
   window.__KRYPTON_BOOTSTRAP__ = bootstrap;
   render(
     <BootstrapProvider bootstrap={bootstrap}>
@@ -407,9 +383,8 @@ function show(Page: WorkspacePage, data: Record<string, unknown>, search: string
 }
 
 async function openAt(search: string, options: WorkspaceOptions = {}, extra: PageExtra = {}): Promise<SetWorkspace> {
-  const Page = await loadPage();
   const ws = workspace(options);
-  show(Page, pageData(ws, extra), search);
+  show(SetWorkspacePage, pageData(ws, extra), search);
   return ws;
 }
 
@@ -489,6 +464,7 @@ afterEach(() => {
   localStorage.clear();
   delete window.__KRYPTON_BOOTSTRAP__;
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe('set workspace page', () => {
@@ -695,30 +671,67 @@ describe('set workspace page', () => {
     expect(transport.getJson.mock.calls.some((call) => call[0] === HOMEWORK_DRAFT)).toBe(true);
   });
 
-  it('applies paper drafts from the draft list', async () => {
-    transport.getJson.mockImplementation(async (path: string) => {
-      if (path === PAPER_DRAFT) {
-        return {
-          drafts: [{ pid: SINGLE_PID, answers: { main: 'B' }, updatedAt: NOW_ISO }],
-          recordStatus: {},
-        };
-      }
-      return { drafts: [], rdocs: [] };
+  it('renders the exam route using only the workspace projection and numbers same-key questions by label', async () => {
+    const group = singleGroup();
+    group.items.push({ ...singleItem(), pid: 1003, label: '2-2' });
+    const ws = workspace({ kind: 'paper', groups: [group], mode: 'preview', canSubmit: false });
+    ws.student = { name: '名册姓名', studentId: 'bound-123' };
+    show(PageResolver, pageData(ws), '?section=problems&kind=single', 'exam_paper.html');
+    await waitFor(() => expect(document.getElementById('q-2-2')).toHaveTextContent('2-2'));
+    expect(document.getElementById('q-2-1')).toHaveTextContent('2-1');
+    expect(screen.getByText('名册姓名')).toBeInTheDocument();
+    expect(screen.getByText('bound-123')).toBeInTheDocument();
+    expect(screen.queryByText('第 main 题')).toBeNull();
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['forbidden', '你没有加载考试草稿的权限。'],
+    ['offline', '加载草稿失败。'],
+  ])('blocks submission until legacy paper drafts load and offers recovery on %s', async (cause, message) => {
+    const api = await vi.importActual<typeof import('@/pages/teach/api')>('@/pages/teach/api');
+    transport.getJson.mockImplementation(api.getJson);
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (cause === 'offline') throw new TypeError('Failed to fetch');
+      const error = { name: 'PermissionError', errorCode: 'PermissionError', status: 403, code: 403, params: ['加载考试草稿'], message };
+      return new Response(JSON.stringify({ error }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const ws = workspace({
+      kind: 'paper', phase: 'answering', startAt: STARTED_AT, draftList: PAPER_DRAFT, canFinalize: true, finalize: PAPER_FINALIZE,
     });
+    show(PageResolver, pageData(ws), '?section=problems&kind=single', 'exam_paper.html');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent('Failed to fetch');
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.getByRole('button', { name: '交卷' })).toBeDisabled();
+    fireEvent.click(within(alert).getByRole('button', { name: '刷新重试' }));
+    expect(window.location.reload).toHaveBeenCalledOnce();
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('enables hand-in once the legacy paper has restored its saved answers', async () => {
+    let finish!: (value: unknown) => void;
+    transport.getJson.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     await openAt('?section=problems&kind=single', {
       kind: 'paper',
       phase: 'answering',
       startAt: STARTED_AT,
       draftList: PAPER_DRAFT,
+      canFinalize: true,
+      finalize: PAPER_FINALIZE,
     });
 
-    await findCopy(KIND_SUMMARY);
-    await waitFor(() => {
-      const radio = document.querySelector('input[type="radio"][value="B"]');
-      expect(radio).toBeInstanceOf(HTMLInputElement);
-      if (!(radio instanceof HTMLInputElement)) throw new TypeError('missing saved choice');
-      expect(radio.checked).toBe(true);
+    const submit = screen.getByRole('button', { name: '交卷' });
+    expect(submit).toBeDisabled();
+    await act(async () => {
+      finish({ drafts: [{ pid: SINGLE_PID, answers: { main: 'B' }, updatedAt: NOW_ISO }] });
     });
+    await findCopy(KIND_SUMMARY);
+    expect(choiceInput('B')).toBeChecked();
+    expect(submit).toBeEnabled();
+    expect(transport.postForm).not.toHaveBeenCalled();
     expect(transport.getJson.mock.calls.some((call) => call[0] === PAPER_DRAFT)).toBe(true);
   });
 
@@ -886,11 +899,10 @@ describe('set workspace page', () => {
   });
 
   it('rejects a lang range that is not a map of strings', async () => {
-    const Page = await loadPage();
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       expect(() => {
-        show(Page, pageData(workspace(), { langRange: { 'py.py3': 1 } }), '?section=overview');
+        show(SetWorkspacePage, pageData(workspace(), { langRange: { 'py.py3': 1 } }), '?section=overview');
       }).toThrow(TypeError);
     } finally {
       consoleError.mockRestore();
@@ -980,7 +992,30 @@ describe('set workspace page', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('loads drafts for a preview paper that has not started', async () => {
+  it('previews a configured team contest without asking for an unissued round', async () => {
+    const ws = workspace({
+      kind: 'contest',
+      flavor: 'acm',
+      codePolicy: 'acm',
+      mode: 'preview',
+      phase: 'ready',
+      groups: [programGroup()],
+      officialRound: null,
+      draftList: `/contest/${TID}/round/answers`,
+      canSubmit: false,
+    });
+    transport.getJson.mockImplementation(async (path) => {
+      if (path === ws.urls.draftList) throw new Error('你还没有加入队伍。');
+      return { rdocs: [] };
+    });
+    show(PageResolver, pageData(ws), `?section=problems&q=${PROGRAM_PID}`, 'exam_paper.html');
+    expect(await screen.findByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+    expect(transport.getJson.mock.calls.map(([path]) => path)).not.toContain(ws.urls.draftList);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('loads drafts for a legacy preview paper that has not started', async () => {
     await openAt('?section=problems&kind=single', {
       kind: 'paper',
       phase: 'ready',

@@ -2,7 +2,7 @@ import { formalSetEnd, readStoredSetConfig } from '@hydrooj/common';
 import { createHash } from 'node:crypto';
 /**
  * Paper-mode HTTP routes — answer-sheet save/lock/submit/finalize for
- * `exam`-rule contests. Backs the ui-next `/exam-mode/:tid` UI.
+ * `exam`-rule contests and the shared `/paper/:tid` workspace.
  *
  * Auth: normal browser users require `PERM_ATTEND_CONTEST`; Vigil client
  * sessions may enter through the client-bound access gate even when the
@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
  */
 import yaml from 'js-yaml';
 import { ObjectId } from 'mongodb';
-import { effectiveProblemKind, examPaperQuotaTotal, gradeObjectiveAnswer, homeworkKindRevealsVerdict, PROBLEM_KINDS, teachTypeOfContestRule, type ProblemKind } from '@hydrooj/common';
+import { effectiveProblemKind, gradeObjectiveAnswer, teachTypeOfContestRule, type ProblemKind } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
     localizeErrorParameter,
@@ -42,6 +42,7 @@ import {
     ValidationError,
 } from 'hydrooj';
 import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundError, ContestNotLiveError, ContestTeamConflictError } from '../error';
+import type { Tdoc } from '../interface';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
@@ -59,6 +60,7 @@ import { decideContainerVisibility } from '../lib/container-visibility';
 import { assertCourseExamWatchGate } from '../lib/course-exam-gate';
 import { buildLatestContestProblemStatusByPid } from '../lib/contest-problem-status';
 import { buildSetWorkspace, scoreWorkspaceProblems, type DraftFacts, type SetWorkspace } from '../lib/set-workspace';
+import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { projectStudentPdict } from '../lib/student-pdict';
 import { buildExamModeRecordCodePayload } from '../lib/exam-mode-record';
 import {
@@ -73,12 +75,10 @@ import {
     isExamAttemptJudgePending,
     isExamAttemptPassed,
     isExamPaperDrawEnabled,
-    scaleByContestProblemScore,
     isExamPaperFinalized,
     isExamPaperInWindow,
     isExamPaperStarted,
     isExamPaperWindowClosed,
-    minProblemsToPass,
     normalizeExamPaperPids,
     parseFrozenExamPaperPids,
     readExamAttemptLimit,
@@ -202,13 +202,7 @@ bindContestWorkspacePaperBridge({
     codeLangRange: workspaceCodeLangRange,
 });
 
-/**
- * pdoc.config 统一解析（见 lib/problem-config.ts parseProblemConfigObject）。
- * 此前 `typeof pdoc.config === 'object'` 的判断对字符串永远为 false，
- * objective/structured-code 的 cells 构建与 finalize 分流在生产从未生效
- * （PLAN P3.2 修复）。完整对象含标准答案，**只许服务端用**；发给
- * 客户端一律经 clientProblemConfig 净化。
- */
+/** 解析后的配置含标准答案，只能在服务端使用。 */
 const parsedProblemConfig = parseProblemConfigObject;
 const logger = new Logger('paper');
 
@@ -262,15 +256,6 @@ function projectStudentExamPaperTdoc(tdoc: any, tsdoc: any, allowUnfrozenPool = 
         pids: started || allowUnfrozenPool ? examPaperPidsOrThrow(tdoc, tsdoc, allowUnfrozenPool) : [],
         endAt: examPaperPersonalEnd(tdoc, tsdoc),
     };
-}
-
-function examPaperOutline(tdoc: any): { questionCount: number; kinds: Array<{ kind: string; count: number }> } {
-    const quotas = readExamPaperQuotas(tdoc.examPaperQuotas);
-    if (quotas) {
-        const kinds = PROBLEM_KINDS.filter((kind) => (quotas[kind] || 0) > 0).map((kind) => ({ kind, count: quotas[kind] as number }));
-        return { questionCount: examPaperQuotaTotal(quotas), kinds };
-    }
-    return { questionCount: normalizeExamPaperPids(tdoc.pids).length, kinds: [] };
 }
 
 function assertPidInExamPaper(tdoc: any, tsdoc: any, pid: number) {
@@ -529,8 +514,7 @@ function isExamPaperAdminPreview(user: { own(doc: any): boolean; hasPerm(...perm
 }
 
 function assertPaperProblemsReadable(handler: PaperBaseHandler) {
-    const canManageContest = handler.user.own(handler.tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-    if (canManageContest) return;
+    if (handler.examPaperAdminPreview) return;
     if (contest.isNotStarted(handler.tdoc)) throw new ContestNotLiveError(handler.tid);
     if (!handler.tsdoc?.attend && !contest.isDone(handler.tdoc)) throw new ContestNotAttendedError(handler.tid);
 }
@@ -554,11 +538,10 @@ class PaperBaseHandler extends Handler {
     tdoc: any;
     tid: ObjectId;
     tsdoc: any;
-    examPaperAllowPool = false;
     examPaperAdminPreview = false;
     /** Browser GET of a client-required paper: locked workspace, no auto-attend, no problems. */
     clientOnlyView = false;
-    officialTeamId: ObjectId | null = null;
+    officialTeam: contestTeam.ContestTeamDoc | null = null;
 
     protected allowsClientOnlyView(): boolean {
         return false;
@@ -579,24 +562,18 @@ class PaperBaseHandler extends Handler {
             const access = await assertSetParticipation(this, this.tdoc, writing, this.allowsClientOnlyView());
             this.clientOnlyView = access.clientOnlyView;
             this.examPaperAdminPreview = canManageWorkspaceContainer(this.user, this.tdoc);
-            this.examPaperAllowPool = this.examPaperAdminPreview;
+            this.tsdoc = access.status;
             if (contest.getParticipationMode(this.tdoc) === 'team' && !this.examPaperAdminPreview) {
-                const team = await contestTeam.getTeamByMember(authoritativeDomainId, tid, this.user._id);
-                if (!team) throw new ValidationError('team');
-                this.officialTeamId = team.teamId;
+                this.officialTeam = await contestTeam.getTeamByMember(authoritativeDomainId, tid, this.user._id);
+                if (!this.officialTeam) throw new ValidationError('team');
             }
-            const round = this.examPaperAdminPreview ? null
-                : await readParticipantRound(authoritativeDomainId, tid, this.user._id, this.officialTeamId);
-            // A request-local adapter lets the legacy statement serializer use the canonical current paper.
-            this.tsdoc = { ...access.status, startAt: round?.startedAt, paperFinalizedAt: round?.closedAt ?? undefined,
-                examPaperPids: round?.paperPids, examAttemptsUsed: round?.roundNo ?? 0 };
             return;
         }
         if (this.tdoc.rule !== 'exam') {
             throw new ContestNotFoundError(authoritativeDomainId, tid);
         }
-        const paperManager = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
-        contest.requirePublishedForStudent(this.tdoc, paperManager);
+        const isAdminBypass = isExamPaperAdminPreview(this.user, this.tdoc);
+        contest.requirePublishedForStudent(this.tdoc, isAdminBypass);
         this.tsdoc = await contest.getStatus(authoritativeDomainId, tid, this.user._id);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
         if (!canUsePostContestPractice(this.tdoc, this.tsdoc)) {
@@ -605,8 +582,6 @@ class PaperBaseHandler extends Handler {
         // ── Krypton: client-required gate ────────────────────────────
         // Paper mode's _prepare is its own (it doesn't extend
         // ContestDetailBaseHandler), so we apply the same gate here.
-        const isAdminBypass = isExamPaperAdminPreview(this.user, this.tdoc);
-        this.examPaperAllowPool = isAdminBypass;
         this.examPaperAdminPreview = isAdminBypass;
         const hasAttendPerm = this.user.hasPerm(PERM.PERM_ATTEND_CONTEST);
         const vg = (global as any).Hydro?.model?.vigilguard;
@@ -667,12 +642,10 @@ class PaperBaseHandler extends Handler {
     }
 
     /** Resolve the contest's problem list to {pid, pdoc} map. */
-    async getProblemDict(): Promise<Record<number, any>> {
+    protected async getProblemDict(paperPids: number[]): Promise<Record<number, any>> {
         const authoritativeDomainId = String(this.domain?._id);
         const pdict: Record<number, any> = {};
         const configured = storedSetConfigOrNull(this.tdoc) !== null;
-        const paperPids = configured ? this.examPaperAllowPool ? this.tdoc.pids : this.tsdoc?.examPaperPids ?? []
-            : examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAllowPool);
         const failOnMissingPaper = configured || (isExamPaperDrawEnabled(this.tdoc) && isExamPaperStarted(this.tsdoc));
         await Promise.all(
             paperPids.map(async (pid) => {
@@ -683,28 +656,10 @@ class PaperBaseHandler extends Handler {
                     }
                     return;
                 }
-                // 考试上下文不得下发原赛通过率（难度提示）——public 投影会带上它。
-                delete pdoc.origStat;
-                delete pdoc.reactions;
-                // 统一解析为完整 config 对象（服务端内部用；含标准答案）。
-                // 客户端投影必须先对照原始 content 做 compile 校验，再 absolutize。
-                pdoc.config = parsedProblemConfig(pdoc);
-                pdict[pid] = pdoc;
+                pdict[pid] = { ...pdoc, config: parsedProblemConfig(pdoc) };
             }),
         );
         return pdict;
-    }
-
-    /**
-     * pdict 的客户端安全版：结构化题面换成 client view，config 换成净化子集。
-     * 原始 config 含 answers，任何 response.body 里的 pdict 必须走这里。
-     */
-    sanitizePdictForClient(pdict: Record<number, any>): Record<number, any> {
-        const projected = projectAndAbsolutizeStudentPdict(this, pdict, this.tdoc.docId);
-        if (!this.tdoc.setConfig || !readStoredSetConfig(this.tdoc).settings.experience?.showDifficulty) {
-            for (const pdoc of Object.values(projected)) delete pdoc.difficulty;
-        }
-        return projected;
     }
 
     isInWindow(): boolean {
@@ -776,23 +731,9 @@ async function resolveExamModeTeamContext(
     return contestTeam.buildExamModeTeamContext(team, handler.user._id, isAdminBypass);
 }
 
-/**
- * Resolve the student record for the current viewer, injected so the exam
- *  top bar can render `学号 + 姓名` next to the avatar.
- */
-async function resolveExamModeStudent(handler: any, domainId: string): Promise<{ studentId: string; realName: string } | null> {
-    const uid = handler?.user?._id;
-    if (!uid) return null;
-    try {
-        const rec = await studentDirectory().findStudentByUserId(domainId, uid);
-        if (!rec) return null;
-        return {
-            studentId: String(rec.studentId || ''),
-            realName: String(rec.realName || ''),
-        };
-    } catch {
-        return null;
-    }
+async function resolveExamModeStudent(handler: Handler, domainId: string) {
+    const rec = await studentDirectory().findStudentByUserId(domainId, handler.user._id);
+    return rec ? { studentId: rec.studentId, realName: rec.realName } : null;
 }
 
 async function decorateExamMode(
@@ -993,128 +934,30 @@ function workspaceStudentName(row: { realName?: string; studentId?: string } | n
     return { name: realName || uname || '', studentId };
 }
 
-// ─── GET /api/contests/:tid/paper ─────────────────────────────────────────
-
 class PaperLayoutHandler extends PaperBaseHandler {
     protected allowsClientOnlyView(): boolean {
         return this.request.method === 'get';
     }
 
-    async get({ domainId }: { domainId: string }) {
+    private renderWorkspace(tdoc: Tdoc, workspace: SetWorkspace, pdict: Record<number, Record<string, unknown>>) {
+        this.response.template = 'exam_paper.html';
+        this.response.body = setWorkspaceResponse(tdoc, {
+            workspace,
+            workspaceProblems: workspace.locked === null ? projectAndAbsolutizeStudentPdict(this, pdict, this.tid) : {},
+            langRange: workspaceCodeLangRange(),
+        });
+    }
+
+    async get() {
         if (storedSetConfigOrNull(this.tdoc)) return this.getConfigured();
+        const domainId = this.domain._id;
         const paperStarted = isExamPaperStarted(this.tsdoc);
         const paperFinalized = isExamPaperFinalized(this.tsdoc);
         const canViewPaper = (!this.clientOnlyView || contest.isDone(this.tdoc)) && (paperStarted || this.examPaperAdminPreview);
-        const pdict = canViewPaper ? await this.getProblemDict() : {};
-        // Build the cell map: each entry describes one answerable slot.
-        const cells: Array<{
-            pid: number;
-            questionKey: string | null;
-            kind: string;
-            score: number;
-            prompt?: string;
-        }> = [];
-        const paperPids = canViewPaper ? examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAllowPool) : [];
-        const failOnMissingPaper = isExamPaperDrawEnabled(this.tdoc) && isExamPaperStarted(this.tsdoc);
-        const rows = paperPids.flatMap((pid) => {
-            if (!pdict[pid]) {
-                if (failOnMissingPaper) {
-                    throw new ValidationError('examPaperPids', null, localizedErrorText`个人试卷缺失或损坏，不能进入`);
-                }
-                return [];
-            }
-            return [workspaceProblemInput(pid, pdict[pid])];
-        });
+        const paperPids = canViewPaper ? examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview) : [];
+        const pdict = await this.getProblemDict(paperPids);
+        const rows = paperPids.flatMap((pid) => pdict[pid] ? [workspaceProblemInput(pid, pdict[pid])] : []);
         const workspaceProblemRows = await scoreWorkspaceProblems(ProblemModel, this.domain._id, this.tdoc, rows);
-        for (const { pid, score } of workspaceProblemRows) {
-            const pdoc = pdict[pid];
-            const config = pdoc.config; // getProblemDict 已解析为完整对象
-            const type = config?.type || 'default';
-            if (type === 'objective') {
-                const kinds = questionKindMap(config?.answers);
-                for (const [key, kind] of Object.entries(kinds)) {
-                    const baseScore = Array.isArray(config.answers?.[key]) ? config.answers[key][1] : 0;
-                    const meta = Array.isArray(config.answers?.[key]) && config.answers[key].length >= 3 ? config.answers[key][2] : undefined;
-                    cells.push({
-                        pid,
-                        questionKey: key,
-                        kind,
-                        score: scaleByContestProblemScore(this.tdoc, pid, typeof baseScore === 'number' ? baseScore : 0),
-                        prompt: meta?.prompt,
-                    });
-                }
-            } else if (['program_fill', 'function'].includes(type)) {
-                const kind = effectiveProblemKind(pdoc);
-                cells.push({
-                    pid,
-                    questionKey: null,
-                    kind: kind === 'program_fill' ? (config.mode === 'compile' ? 'program_fill_compile' : 'program_fill_text') : 'function',
-                    score,
-                });
-            } else {
-                cells.push({
-                    pid,
-                    questionKey: null,
-                    kind: type === 'submit_answer' ? 'submit_answer' : 'default',
-                    score,
-                });
-            }
-        }
-
-        // Owner display name.
-        let ownerInfo: any = null;
-        try {
-            const owner = await UserModel.getById(domainId, this.tdoc.owner);
-            ownerInfo = owner ? { uid: owner._id, uname: owner.uname } : null;
-        } catch {}
-
-        // Broadcasts — clarification entries with owner=0 = admin broadcast.
-        let broadcasts: any[] = [];
-        let clarificationDocs: unknown[] = [];
-        try {
-            const tcdocs = await (contest as any).getMultiClarification(domainId, this.tid);
-            clarificationDocs = Array.isArray(tcdocs) ? tcdocs : [];
-            broadcasts = clarificationDocs
-                .filter((c: any) => c.owner === 0)
-                .map((c: any) => ({
-                    _id: c._id,
-                    content: c.content,
-                    createdAt: c._id?.getTimestamp?.() || new Date(),
-                    subject: c.subject,
-                }))
-                .sort((a: any, b: any) => (b.createdAt?.getTime?.() || 0) - (a.createdAt?.getTime?.() || 0));
-        } catch {
-            broadcasts = [];
-            clarificationDocs = [];
-        }
-
-        // Scoreboard (best-effort).
-        const allowRealtime = !!this.tdoc.realtimeScoreboard;
-        const showScoreboard = !this.isInWindow() || allowRealtime;
-        let scoreboard: Array<{ rank: number; uid: number; uname: string; realName?: string; studentId?: string; score: number }> = [];
-        if (showScoreboard) {
-            try {
-                const tsdocs = await (contest as any).getMultiStatus(domainId, { docId: this.tid }).sort({ score: -1 }).limit(100).toArray();
-                const uids = tsdocs.map((t: any) => t.uid);
-                const udict = uids.length > 0 ? await UserModel.getListForRender(domainId, uids, false).catch(() => ({})) : {};
-                const students = uids.length > 0 ? await studentDirectory().findStudentsByUserIds(domainId, uids) : {};
-                scoreboard = tsdocs.map((t: any, i: number) => {
-                    const u = (udict as any)[t.uid] || {};
-                    const student = students[String(t.uid)];
-                    return {
-                        rank: i + 1,
-                        uid: t.uid,
-                        uname: u.uname || `UID ${t.uid}`,
-                        realName: student?.realName,
-                        studentId: student?.studentId,
-                        score: t.score || 0,
-                    };
-                });
-            } catch {
-                scoreboard = [];
-            }
-        }
-
         const now = new Date();
         const mode: SetWorkspace['mode'] = await boundPaperClientSession(this)
             ? 'client'
@@ -1128,8 +971,9 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const postContestViewClosed = contest.isDone(this.tdoc, this.tsdoc)
             && !allowsPostContestView(this.tdoc)
             && !this.examPaperAdminPreview;
-        const draftFacts = paperDraftFacts(await PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id));
-        const messages = workspaceMessages(clarificationDocs, this.user._id, this.tdoc.rule, workspaceProblemRows);
+        const draftFacts = paperDraftFacts(canViewPaper ? await PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id) : []);
+        const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
+            this.user._id, this.tdoc.rule, workspaceProblemRows);
         const studentRow = await resolveExamModeStudent(this, domainId);
         const formal = formalPaperDoc(this.tdoc);
         const legacyFormalClosed = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
@@ -1181,60 +1025,10 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 virtualAvailable: false,
                 teamAcm: false,
                 submitByKind,
-                useRoundRoutes: storedSetConfigOrNull(this.tdoc) !== null,
             }),
         });
         workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        const statementsOpen = workspace.locked === null;
-        const studentPdict = statementsOpen ? this.sanitizePdictForClient(pdict) : {};
-        const visibleCells = statementsOpen ? cells : [];
-
-        this.response.template = 'exam_paper.html';
-        this.response.body = {
-            tdoc: projectStudentExamPaperTdoc(formal, this.tsdoc, this.examPaperAllowPool),
-            pdict: studentPdict,
-            workspaceProblems: studentPdict,
-            langRange: workspaceCodeLangRange(),
-            workspace,
-            cells: visibleCells,
-            now: Date.now(),
-            inWindow: this.isInWindow(),
-            paperStarted,
-            paperFinalized,
-            canStartPaper: !this.examPaperAdminPreview && !legacyFormalClosed && (
-                (!paperStarted && !paperFinalized && canStartExamPaper(formal, now))
-                || canRetakeExamPaper(formal, this.tsdoc, now)
-            ),
-            canViewPaper,
-            contestBeginAt: this.tdoc.beginAt,
-            contestEndAt: formal.endAt,
-            durationHours: typeof this.tdoc.duration === 'number' && this.tdoc.duration > 0 ? this.tdoc.duration : null,
-            paperOutline: examPaperOutline(this.tdoc),
-            canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(formal, this.tsdoc, now),
-            examShowVerdict: this.examPaperAdminPreview || examShowsVerdict(this.tdoc),
-            examPassScore: readExamPassScore(this.tdoc),
-            examAttemptLimit: readExamAttemptLimit(this.tdoc),
-            examAttemptsUsed: examAttemptsUsed(this.tsdoc),
-            examScore: examAttemptScore(this.tsdoc),
-            examJudging: paperFinalized && isExamAttemptJudgePending(this.tsdoc),
-            examPassed: isExamAttemptPassed(this.tdoc, this.tsdoc),
-            canRetake: canRetakeLegacy,
-            examMinProblemsToPass: (() => {
-                const pass = readExamPassScore(this.tdoc);
-                if (pass === null || !canViewPaper) return null;
-                if (!this.examPaperAdminPreview && !examShowsVerdict(this.tdoc)) return null;
-                return minProblemsToPass(pass, workspaceProblemRows.map(({ score }) => score));
-            })(),
-            paperPreview: this.examPaperAdminPreview,
-            owner: ownerInfo,
-            broadcasts,
-            scoreboard,
-            showScoreboard,
-            allowSubmitByKind: !!this.tdoc.allowSubmitByKind && !this.examPaperAdminPreview,
-            examMode: {
-                student: studentRow,
-            },
-        };
+        this.renderWorkspace({ ...formal, endAt: examPaperPersonalEnd(formal, this.tsdoc) }, workspace, pdict);
     }
 
     async getConfigured() {
@@ -1246,13 +1040,10 @@ class PaperLayoutHandler extends PaperBaseHandler {
             : await boundPaperClientSession(this) ? 'client' : 'browser';
         const postContestViewClosed = mode !== 'preview' && (this.clientOnlyView || (now >= this.tdoc.endAt && !allowsPostContestView(this.tdoc)));
         const official = mode === 'preview' || postContestViewClosed ? null
-            : await loadSetStudentState(this.tdoc, this.user._id, this.officialTeamId, now);
-        const pdict = postContestViewClosed ? {} : await this.getProblemDict();
+            : await loadSetStudentState(this.tdoc, this.user._id, this.officialTeam?.teamId, now);
         const pids: number[] = mode === 'preview' ? this.tdoc.pids : official?.pids ?? [];
-        const rows = pids.map((pid) => {
-            if (!pdict[pid]) throw new ValidationError('pid');
-            return workspaceProblemInput(pid, pdict[pid]);
-        });
+        const pdict = await this.getProblemDict(pids);
+        const rows = pids.map((pid) => workspaceProblemInput(pid, pdict[pid]));
         const problems = await scoreWorkspaceProblems(ProblemModel, domainId, this.tdoc, rows);
         const kind = config.purpose === 'exam' ? 'paper' : config.purpose;
         const canManage = canManageWorkspaceContainer(this.user, this.tdoc);
@@ -1261,7 +1052,6 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const canClarify = this.tsdoc?.attend === 1 && contest.isOngoing(this.tdoc);
         const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
             this.user._id, this.tdoc.rule, problems);
-        const team = this.officialTeamId ? await contestTeam.getTeamByMember(domainId, this.tid, this.user._id) : null;
         const practiceEligible = config.purpose === 'contest'
             && mode === 'browser'
             && official?.round != null
@@ -1274,41 +1064,31 @@ class PaperLayoutHandler extends PaperBaseHandler {
             postContestPracticeOpen: practiceEligible,
             postContestViewClosed,
             virtualAvailable: false, canClarify,
-            team: workspaceTeamOf(team, this.user._id),
+            team: workspaceTeamOf(this.officialTeam, this.user._id),
             announcements: messages.announcements, clarifications: messages.clarifications,
             student: workspaceStudentName(await resolveExamModeStudent(this, domainId), this.user.uname),
             urls: buildWorkspaceUrls(this.url.bind(this), {
                 mode, kind, tid: this.tid, uid: this.user._id, overview: 'paper_layout', canManage,
                 teachType: teachTypeOfContestRule(this.tdoc.rule), showScoreboard: showRanking, canClarify,
                 allowPrint: !!this.tdoc.allowPrint, canAttend: invitationRequired, practiceOpen: practiceEligible, virtualAvailable: false,
-                teamAcm: team !== null, submitByKind: false, useRoundRoutes: true,
+                teamAcm: this.officialTeam !== null, submitByKind: false, useRoundRoutes: true,
             }),
         });
         if (config.purpose !== 'contest') workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        const studentPdict = workspace.locked === null ? this.sanitizePdictForClient(pdict) : {};
-        this.response.template = 'exam_paper.html';
-        this.response.body = {
-            tdoc: { docId: this.tid, title: this.tdoc.title, content: this.tdoc.content,
-                rule: this.tdoc.rule, beginAt: this.tdoc.beginAt, endAt: this.tdoc.endAt, pids },
-            workspace, workspaceProblems: studentPdict, pdict: studentPdict, langRange: workspaceCodeLangRange(),
-            paperPreview: this.examPaperAdminPreview,
-        };
+        this.renderWorkspace(this.tdoc, workspace, pdict);
     }
 }
 
-// ─── GET /api/contests/:tid/paper/draft ───────────────────────────────────
-
 class PaperDraftListHandler extends PaperBaseHandler {
-    async get({ domainId }: { domainId: string }) {
+    async get() {
         if (storedSetConfigOrNull(this.tdoc)) {
             throw new ValidationError('round', null, localizedErrorText`请通过题目集作答页读取正式答案。`);
         }
         assertPaperProblemsReadable(this);
         assertExamPaperDraftReadable(this);
-        const drafts = await PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id);
-        const pdict = await this.getProblemDict();
+        const drafts = await PaperDraftModel.getDraftsForUser(this.domain._id, this.tid, this.user._id);
+        const pdict = await this.getProblemDict(examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview));
         const staleness: Record<string, boolean> = {};
-        const recordStatus: Record<string, string> = {};
         for (const draft of drafts) {
             const pdoc = pdict[draft.pid];
             if (!pdoc) continue;
@@ -1316,34 +1096,7 @@ class PaperDraftListHandler extends PaperBaseHandler {
             staleness[draft.pid] = currentFp !== draft.problemFingerprint;
         }
 
-        // Look up most recent record per (tid, uid, pid) for programming-style cells.
-        try {
-            const rdocs = await (record as any)
-                .getUserInProblemMulti(domainId, this.user._id, {
-                    tid: this.tid,
-                    hidden: false,
-                })
-                .sort({ _id: -1 })
-                .limit(200)
-                .toArray();
-            const journalFloor = this.tsdoc?.examJournalAfter;
-            const journalFloorHex = journalFloor instanceof ObjectId ? journalFloor.toHexString() : '';
-            for (const r of rdocs || []) {
-                const rid = r?._id;
-                if (journalFloorHex && rid instanceof ObjectId && rid.toHexString() <= journalFloorHex) continue;
-                if (!recordStatus[String(r.pid)]) {
-                    recordStatus[String(r.pid)] = String(r.status || '');
-                }
-            }
-        } catch {}
-
         const showVerdict = this.examPaperAdminPreview || examShowsVerdict(this.tdoc);
-        const visibleStatus: Record<string, string> = {};
-        for (const [pid, status] of Object.entries(recordStatus)) {
-            const pdoc = pdict[Number(pid)];
-            const revealed = pdoc ? homeworkKindRevealsVerdict(effectiveProblemKind(pdoc)) : false;
-            if (showVerdict || revealed) visibleStatus[pid] = status;
-        }
         this.response.body = {
             drafts: showVerdict ? drafts : drafts.map((draft) => {
                 if (draft.judgeResult == null) return draft;
@@ -1351,7 +1104,6 @@ class PaperDraftListHandler extends PaperBaseHandler {
                 return rest;
             }),
             staleness,
-            recordStatus: visibleStatus,
         };
     }
 }
@@ -1434,12 +1186,12 @@ class PaperLockKindHandler extends PaperBaseHandler {
                 localizedErrorText`This contest does not allow per-kind submission. Use finalize to submit.`,
             );
         }
-        const pdict = await this.getProblemDict();
+        const paperPids = examPaperPidsOrThrow(this.tdoc, this.tsdoc);
+        const pdict = await this.getProblemDict(paperPids);
         await PaperDraftModel.lockKindForUser(domainId, this.tid, this.user._id, kind as any);
 
         // Immediate grading for that kind across all objective problems.
         const aggregateResults: Record<string, Record<string, 'correct' | 'wrong' | 'partial'>> = {};
-        const paperPids = examPaperPidsOrThrow(this.tdoc, this.tsdoc);
         const drawEnabled = isExamPaperDrawEnabled(this.tdoc);
         for (const pid of paperPids) {
             const pdoc = pdict[pid];

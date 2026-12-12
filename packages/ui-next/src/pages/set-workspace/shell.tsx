@@ -40,7 +40,7 @@ export interface SetWorkspaceShellProps {
   section: SectionName;
   practicePid?: number;
   column: ReactNode;
-  onFinalize: () => void;
+  onFinalize?: () => void;
   onNavigate?: (href: string) => void;
   children: ReactNode;
 }
@@ -337,7 +337,7 @@ export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize
           </Badge>
           {timer ? <TimerBlock view={timer} now={now} /> : null}
           {ws.action.canFinalize ? (
-            <Button type="button" variant="primary" size="sm" onClick={onFinalize}>
+            <Button type="button" variant="primary" size="sm" disabled={!onFinalize} onClick={onFinalize}>
               交卷
             </Button>
           ) : null}

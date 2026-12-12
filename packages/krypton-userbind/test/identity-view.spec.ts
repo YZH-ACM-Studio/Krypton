@@ -94,7 +94,7 @@ describe('identity view wiring source', () => {
         expect(paper).to.include('const student = await resolveExamModeStudent(this, authoritativeDomainId)');
         expect(paper).to.include('...(student || {})');
         expect(paperLayout).to.include('resolveExamModeStudent(this, domainId)');
-        expect(paperLayout).to.include('findStudentsByUserIds(domainId, uids)');
+        expect(paperLayout).not.to.include('findStudentsByUserIds');
         expect(paperLayout).to.not.include('studentId: u.studentId');
         expect(paperLayout).to.not.include('realName: u.realName');
         expect(paper).to.not.include('(this.user as any).studentId');

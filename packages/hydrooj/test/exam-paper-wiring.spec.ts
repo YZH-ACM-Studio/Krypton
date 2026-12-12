@@ -166,11 +166,9 @@ describe('exam paper wiring', () => {
 
     it('paper.ts allows unfrozen pool only for admin preview', () => {
         const paper = readHydrooj('src/handler/paper.ts');
-        expect(paper).to.include('examPaperAllowPool');
+        expect(paper).to.include('examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview)');
         expect(paper).to.include('allowUnfrozenPool');
         expect(paper).to.include('isExamPaperWindowClosed');
-        expect(paper).to.include('canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(formal, this.tsdoc, now)');
-        expect(paper).to.include('examShowVerdict: this.examPaperAdminPreview || examShowsVerdict(this.tdoc)');
         expect(paper).to.include('canRetakeExamPaper');
         expect(paper).to.include('writeExamPaperRetakeStart');
         expect(paper).to.include('examJournalAfter');
@@ -183,7 +181,6 @@ describe('exam paper wiring', () => {
         const retake = extractFunction(paper, 'writeExamPaperRetakeStart');
         expect(retake.indexOf('contest.get(')).to.be.lessThan(retake.indexOf('drawExamPaperPids'));
         expect(retake).to.include('if (updated && isExamPaperStarted(updated)');
-        expect(paper).to.include('scaleByContestProblemScore(this.tdoc, pid');
         expect(readHydrooj('src/handler/paper.ts')).to.not.include('updateStatus(domainId, tid, uid, rid, 0)');
         expect(readHydrooj('src/model/contest.ts')).to.include('rebuildExamJournalFromRecords');
         expect(readHydrooj('src/model/contest.ts')).to.include('mergeExamJournalEntry');
@@ -191,11 +188,6 @@ describe('exam paper wiring', () => {
         expect(readHydrooj('src/handler/contest.ts')).to.include('async postSetScores');
         expect(readHydrooj('src/handler/contest.ts')).to.include('assignContestProblemScores');
         expect(readHydrooj('src/handler/contest.ts')).to.include("'tag', 'problemKind'");
-        const draftList = paper.slice(paper.indexOf('class PaperDraftListHandler'), paper.indexOf('class PaperDraftUpsertHandler'));
-        expect(draftList).to.include('homeworkKindRevealsVerdict(effectiveProblemKind(pdoc))');
-        expect(draftList, 'code verdicts stay visible while objective results obey the exam feedback gate')
-            .to.include('if (showVerdict || revealed) visibleStatus[pid] = status;');
-        expect(draftList).to.include('recordStatus: visibleStatus');
         expect(paper).to.include('judgeResults: showVerdict ? aggregateResults : {}');
         expect(paper).to.include('localizedErrorText`已经交卷`');
         expect(paper).to.include('localizedErrorText`预览考试不能交卷`');
@@ -250,11 +242,8 @@ describe('exam paper wiring', () => {
     it('exam-shell countdown consumes projected tdoc.endAt and paper UI does not reread the pool', () => {
         const shell = readRepo('packages/ui-next/src/components/layout/exam-shell.tsx');
         expect(shell).to.include('examShellClockIso(data.tdoc?.endAt)');
-        expect(readRepo('packages/ui-next/src/pages/exam-mode/paper.tsx')).to.include('/paper/$'.concat('{tid}/start'));
-        expect(readRepo('packages/ui-next/src/pages/exam-mode/paper.tsx')).not.to.include('examPaperQuotas');
+        expect(readRepo('packages/ui-next/src/pages/set-workspace/page.tsx')).not.to.include('examPaperQuotas');
         expect(readRepo('packages/ui-next/src/pages/exam-mode/workspace.tsx')).not.to.include('examPaper');
-        expect(readRepo('packages/ui-next/src/components/paper/sections.tsx')).to.include('contestEndAt || tdoc.endAt');
-        expect(readRepo('packages/ui-next/src/components/paper/sections.tsx')).not.to.include('examPaperQuotas');
     });
 
     it('drops stale exam journal rids after a retake floor', () => {
@@ -276,7 +265,7 @@ describe('exam paper wiring', () => {
         expect(paper).to.include('个人试卷缺失或损坏，不能进入');
         expect(paper).to.include('题型数量不足，不能开始考试');
         expect(paper).to.include('剩余时间不足，不能开始考试');
-        expect(paper).to.include('tdoc: projectStudentExamPaperTdoc');
+        expect(paper).to.include('tdoc = projectStudentExamPaperTdoc');
         expect(paper).to.include('const formal = formalPaperDoc(this.tdoc)');
         expect(paper).to.include('return isExamPaperInWindow(formal, this.tsdoc, now)');
         expect(readHydrooj('src/handler/problem.ts')).to.include('canAccessExamAwareContestProblem');

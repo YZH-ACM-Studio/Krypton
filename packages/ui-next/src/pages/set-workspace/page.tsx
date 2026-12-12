@@ -87,8 +87,7 @@ function parseLangRange(raw: unknown): Record<string, string> {
 }
 
 function shouldLoadDrafts(ws: SetWorkspace): boolean {
-  if (!ws.urls.draftList || ws.locked !== null) return false;
-  if (ws.officialRound === null && ws.mode !== 'preview') return false;
+  if (!ws.urls.draftList || ws.locked !== null || ws.officialRound === null) return false;
   if (ws.kind === 'paper' && ws.mode !== 'preview' && ws.window.startAt === null) return false;
   return true;
 }
@@ -515,6 +514,7 @@ export function SetWorkspacePage(): ReactElement {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, []);
   const draftUrl = shouldLoadDrafts(ws) ? ws.urls.draftList : null;
+  const waitingForDrafts = draftUrl !== null && !draftsLoaded;
 
   useEffect(() => {
     if (!draftUrl) return undefined;
@@ -684,7 +684,7 @@ export function SetWorkspacePage(): ReactElement {
         onAttend={startHomework}
       />
     );
-  } else if (draftUrl && !draftsLoaded) {
+  } else if (waitingForDrafts) {
     body = <LockScreen icon={PenLine} title={draftError ? '无法读取已保存答案' : '正在读取已保存答案'} />;
   } else if (!focus) {
     body = <LockScreen icon={PenLine} title="还没有题目" />;
@@ -709,7 +709,7 @@ export function SetWorkspacePage(): ReactElement {
       practicePid={practicePid}
       onNavigate={navigateProblem}
       column={columnProps && !collapsed ? <AnswerColumn {...columnProps} /> : null}
-      onFinalize={() => {
+      onFinalize={ws.paper && waitingForDrafts ? undefined : () => {
         const unsaved = objectiveAnswers.current?.hasUnsaved() ?? false;
         setFinalizeUnsaved(unsaved);
         setFinalizeError(unsaved ? UNSAVED_NOTE : null);
@@ -717,7 +717,11 @@ export function SetWorkspacePage(): ReactElement {
       }}
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {draftError ? <Alert tone="danger">{draftError}</Alert> : null}
+        {draftError ? (
+          <Alert tone="danger" action={<Button type="button" variant="secondary" size="sm" onClick={() => window.location.reload()}>刷新重试</Button>}>
+            {draftError}
+          </Alert>
+        ) : null}
         {!ws.practice && ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
           {endSaveState === 'saving' ? '正在保存截止前答案…' : endSaveState === 'saved' ? '截止前答案已保存，之后的修改请手动保存。' : endSaveState === 'failed' ? <Alert tone="danger" action={<Button size="sm" variant="secondary" disabled={!endSaveDue(ws, now)} onClick={() => { void saveBeforeEnd(); }}>重试</Button>}>{endSaveError}</Alert> : '已启用结束前保存：保持页面打开，截止前 30 秒保存届时未提交的答案。'}
         </div> : null}

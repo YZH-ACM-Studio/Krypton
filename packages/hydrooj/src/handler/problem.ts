@@ -144,6 +144,7 @@ import problem from '../model/problem';
 import { listSchoolBankDocIds } from '../model/problem-school-bank';
 import {
     classifyLegacyProgrammingTags,
+    type DraftTrainingChange,
     listKnowledgeMapsForProblemSelection,
     listKnowledgeMindmapOptions,
     listManagedMindmapOptions,
@@ -3431,6 +3432,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         const legacyProgramming = !managed && problemKind === 'programming';
         let structuredKnowledge: Awaited<ReturnType<typeof materializeKnowledgeMindmapTags>> | null = null;
         let managedKnowledge: Awaited<ReturnType<typeof materializeKnowledgeMindmapTags>> | null = null;
+        let draftPlacement: DraftTrainingChange | undefined;
         if (!managed && title === undefined) throw new ValidationError('title');
         if (managed) {
             const allowed = new Set([
@@ -3461,6 +3463,18 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 }
                 if (!problem.canAssignManagedAuthor(this.user)) {
                     throw new ValidationError('trainingId', null, localizedErrorText`当前角色不能绑定待挂训练`);
+                }
+                if (expectedStructureRevision == null) throw new ValidationError('expectedStructureRevision');
+                const selectedTraining = trainingId?.trim();
+                if (selectedTraining) {
+                    const selectedChapter = Number(chapterId);
+                    if (!Number.isSafeInteger(selectedChapter) || selectedChapter < 1) {
+                        throw new ValidationError('chapterId', null, localizedErrorText`训练章节编号无效`);
+                    }
+                    draftPlacement = { trainingId: selectedTraining, chapterId: selectedChapter };
+                } else {
+                    if (chapterId || !Object.hasOwn(body, 'trainingId')) throw new ValidationError('trainingId');
+                    draftPlacement = null;
                 }
             }
             const unknownFields = Object.keys(body).filter((field) => !allowed.has(field));
@@ -3695,35 +3709,6 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 throw new ValidationError('hidden', null, localizedErrorText`托管草稿必须从统一题库审核入口发布`);
             }
         }
-        const wantsDraftPlacement =
-            managed &&
-            this.pdoc.managedAuthoring?.metadataStatus === 'draft' &&
-            (Object.hasOwn(body, 'trainingId') || Object.hasOwn(body, 'chapterId'));
-        const applyManagedEditSideEffects = async (saved: ProblemDoc) => {
-            let next = saved;
-            if (wantsDraftPlacement) {
-                if (!Number.isSafeInteger(next.structureRevision) || next.structureRevision! < 1) {
-                    throw new Error(`Managed draft placement candidate ${domainId}/${this.pdoc.docId} is missing an exact structure revision`);
-                }
-                const parsedChapterId = chapterId === undefined || chapterId === '' ? undefined : Number(chapterId);
-                if (parsedChapterId !== undefined && !Number.isSafeInteger(parsedChapterId)) {
-                    throw new ValidationError('chapterId', null, localizedErrorText`训练章节编号无效`);
-                }
-                next = await problem.setManagedProgrammingPendingTrainingPlacement({
-                    domainId,
-                    docId: this.pdoc.docId,
-                    expectedStructureRevision: next.structureRevision,
-                    actor: this.user._id,
-                    user: this.user,
-                    trainingId,
-                    chapterId: parsedChapterId,
-                });
-            }
-            if (wantsConfirmedUnhide) {
-                next = await publishConfirmedManagedUnhide(this, { ...this.pdoc, ...next });
-            }
-            return next;
-        };
         if (structuredStatementSave) {
             if (!programmingStatementInput) throw new ValidationError('programmingStatement');
             let programmingStatement: unknown;
@@ -3739,12 +3724,13 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 user: this.user,
                 expectedStructureRevision,
                 programmingStatement,
+                draftPlacement,
                 activeContainerConfirmation: await consumeStatementConfirmation(),
                 ...(conversionFingerprint ? { conversionFingerprint } : {}),
                 ...(conversionUnclassified !== undefined ? { conversionUnclassified } : {}),
                 metadata: $update,
             });
-            pdoc = await applyManagedEditSideEffects(pdoc);
+            if (wantsConfirmedUnhide) pdoc = await publishConfirmedManagedUnhide(this, { ...this.pdoc, ...pdoc });
             const responsePid = pdoc.pid || pdoc.docId;
             this.response.body = {
                 ok: true,
@@ -3787,7 +3773,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         }
         if (editorProblemKind || structuredConfig || completeCodeEvaluationDraft) throw new ValidationError('problemKind');
         let pdoc = this.pdoc;
-        if (Object.keys($update).length || (!wantsConfirmedUnhide && !wantsDraftPlacement)) {
+        if (Object.keys($update).length || !wantsConfirmedUnhide) {
             pdoc = await problem.editAuthorized(
                 domainId,
                 this.pdoc.docId,
@@ -3796,11 +3782,12 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 {},
                 {
                     expectedStructureRevision,
+                    draftPlacement,
                     activeContainerConfirmation: await consumeStatementConfirmation(),
                 },
             );
         }
-        pdoc = await applyManagedEditSideEffects(pdoc);
+        if (wantsConfirmedUnhide) pdoc = await publishConfirmedManagedUnhide(this, { ...this.pdoc, ...pdoc });
         const responsePid = newPid || pdoc.docId;
         this.response.body = { ok: true, pid: responsePid, problemKind };
         this.response.redirect = this.url('problem_detail', { pid: responsePid });

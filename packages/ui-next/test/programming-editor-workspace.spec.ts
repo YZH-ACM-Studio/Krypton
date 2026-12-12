@@ -72,7 +72,6 @@ describe('p3.15 programming editor workspace correction', () => {
 
   it('restores a capability-gated collaboration view and the existing managed review service', () => {
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
-    const bank = read('packages/ui-next/src/pages/problems.tsx');
     expect(edit).to.include("new URLSearchParams(window.location.search).get('section')");
     expect(edit).to.include("requestedSection === 'collaboration' && collaborationEnabled");
     expect(edit).to.include('<PermitsPanel');
@@ -82,11 +81,6 @@ describe('p3.15 programming editor workspace correction', () => {
     expect(edit).to.include('{!isCreate && persistedStructureRevision != null ? (');
     expect(edit).to.include("if (!pdoc.problemKind) fd.set('expectedStructureRevision', String(persistedStructureRevision ?? 0))");
     expect(edit).not.to.include('pdoc.problemKind && persistedStructureRevision');
-    expect(bank).to.include('<ManagedPublishProtocolFields');
-    expect(bank).to.include('expectedStructureRevision={pdoc.structureRevision}');
-    expect(bank).to.match(
-      /\{pdoc\.managedAuthoring\?\.metadataStatus === 'draft' \? \(\s*<label[\s\S]*?name="finalHidden" value="true"[\s\S]*?审核后保持隐藏[\s\S]*?\) : null\}/,
-    );
     expect(edit).not.to.include('name="finalHidden"');
     expect(edit).to.include('const canEditTags = !isCreate && capabilities.canEditTags === true');
     expect(edit).to.include('{!isCreate && canEditTags ? (');

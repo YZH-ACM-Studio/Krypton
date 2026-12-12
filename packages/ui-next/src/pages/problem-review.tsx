@@ -1,6 +1,6 @@
-import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Eye, Pencil } from 'lucide-react';
-import { ManagedPublishProtocolFields } from '@/components/managed-programming-authority';
+import { ManagedPublicationForm } from '@/components/managed-programming-authority';
 import { ProblemBankNav } from '@/components/problem-bank-nav';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -12,7 +12,6 @@ import { MultiSelect } from '@/components/ui/multi-select';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Pagination } from '@/components/ui/pagination';
 import { SimpleSelect } from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
@@ -91,37 +90,6 @@ const REVIEW_STATUS_OPTIONS: Array<{ value: ReviewStatus; label: string; descrip
   { value: 'draft', label: '首次审核', description: '尚未确认正式元数据' },
   { value: 'confirmed', label: '重新公开', description: '已审核但当前隐藏' },
 ];
-const PUBLISH_CONFIRM_TITLE_ID = 'problem-review-publish-confirm-title';
-const DIALOG_FOCUSABLE_SELECTOR = [
-  'button:not([disabled])',
-  'a[href]',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',');
-
-function trapDialogFocus(event: ReactKeyboardEvent<HTMLDivElement>) {
-  if (event.key !== 'Tab') return;
-  const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR)).filter(
-    (element) => element.getClientRects().length > 0 && element.getAttribute('aria-hidden') !== 'true',
-  );
-  if (!focusable.length) {
-    event.preventDefault();
-    return;
-  }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  const active = document.activeElement;
-  if (event.shiftKey && (active === first || !event.currentTarget.contains(active))) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && (active === last || !event.currentTarget.contains(active))) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
 function buildUrl(baseUrl: string, values: Record<string, string | number>) {
   const query = new URLSearchParams();
   Object.entries(values).forEach(([key, value]) => {
@@ -391,51 +359,8 @@ export function ProblemReviewPage() {
   const pidNamespaces: PidNamespaceOption[] = data.pidNamespaces || [];
   const canCorrectPidNamespaces = !!data.canCorrectPidNamespaces;
   const pidNamespaceById = new Map(pidNamespaces.map((namespace) => [namespace.namespaceId, namespace]));
-  const [publishConfirm, setPublishConfirm] = useState<{
-    form: HTMLFormElement;
-    title: string;
-    pending: Array<{ uid: number; scope: 'data' | 'tag' }>;
-  } | null>(null);
-  const [publishError, setPublishError] = useState('');
-  const publishReturnFocusRef = useRef<HTMLElement | null>(null);
-
   if (!reviewUrl) throw new Error('Problem review URL is missing');
-  for (const [docId, pending] of Object.entries(pendingContributionsByDocId)) {
-    if (pending.length && !pendingContributionFingerprintByDocId[docId]) {
-      throw new Error(`Pending contribution fingerprint is missing for problem ${docId}`);
-    }
-  }
-
   const paginationBase = buildUrl(reviewUrl, { q: query, status });
-
-  function requestManagedPublish(event: FormEvent<HTMLFormElement>, title: string, pending: Array<{ uid: number; scope: 'data' | 'tag' }>) {
-    if (!pending.length) return;
-    const confirmation = event.currentTarget.elements.namedItem('pendingContributionsConfirmed') as HTMLInputElement | null;
-    if (confirmation?.value === 'true') return;
-    event.preventDefault();
-    publishReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setPublishError('');
-    setPublishConfirm({ form: event.currentTarget, title, pending });
-  }
-
-  function closePublishConfirm() {
-    setPublishConfirm(null);
-    window.requestAnimationFrame(() => publishReturnFocusRef.current?.focus());
-  }
-
-  function confirmManagedPublish() {
-    if (!publishConfirm) return;
-    const confirmation = publishConfirm.form.elements.namedItem('pendingContributionsConfirmed') as HTMLInputElement | null;
-    if (!confirmation) {
-      setPublishError('发布确认字段缺失，请刷新页面后重试');
-      setPublishConfirm(null);
-      return;
-    }
-    confirmation.value = 'true';
-    const form = publishConfirm.form;
-    setPublishConfirm(null);
-    form.requestSubmit();
-  }
 
   return (
     <Page width="wide">
@@ -490,10 +415,6 @@ export function ProblemReviewPage() {
           ) : null}
         </form>
       </section>
-
-      {publishError ? (
-        <Alert tone="danger">{publishError}</Alert>
-      ) : null}
 
       {pdocs.length ? (
         <ul className="flex flex-col gap-4">
@@ -611,53 +532,13 @@ export function ProblemReviewPage() {
                     </Alert>
                   ) : null}
 
-                  <form
-                    method="post"
+                  <ManagedPublicationForm
+                    pdoc={pdoc}
                     action={bs.urls.problems}
-                    className="grid grid-cols-1 gap-3 border-t border-line pt-4 md:grid-cols-2 md:items-end"
-                    onSubmit={(event) => requestManagedPublish(event, title, pending)}
-                  >
-                    <ManagedPublishProtocolFields docId={pdoc.docId} expectedStructureRevision={pdoc.structureRevision} />
-                    <input type="hidden" name="pendingContributionsConfirmed" value="false" />
-                    <input type="hidden" name="pendingContributionFingerprint" value={pendingContributionFingerprintByDocId[docId] || ''} />
-                    {metadataDraft ? (
-                      <label className="flex flex-col gap-1.5">
-                        <span className="text-xs font-medium text-fg-subtle">正式标题</span>
-                        <Input
-                          name="formalTitle"
-                          defaultValue={pdoc.managedAuthoring?.workingTitle || ''}
-                          required
-                        />
-                      </label>
-                    ) : (
-                      <div className="flex flex-col gap-1.5">
-                        <span className="text-xs font-medium text-fg-subtle">正式标题</span>
-                        <p className="text-sm font-medium text-fg">{pdoc.title || '未命名题目'}</p>
-                        <p className="text-xs text-fg-subtle">重新公开不会改正式标题。题库管理员请到题目编辑页更正。</p>
-                        <input type="hidden" name="formalTitle" value={pdoc.title || ''} />
-                      </div>
-                    )}
-                    <label className="flex flex-col gap-1.5">
-                      <span className="text-xs font-medium text-fg-subtle">难度</span>
-                      <SimpleSelect
-                        name="difficulty"
-                        defaultValue={String(pdoc.difficulty ?? 0)}
-                        options={difficultyOptions()}
-                      />
-                    </label>
-                    {metadataDraft ? (
-                      <label className="flex min-h-12 items-center gap-2 rounded-lg border border-line px-3 text-sm md:col-span-2">
-                        <Switch name="finalHidden" value="true" />
-                        <span className="min-w-0">
-                          <span className="block font-medium text-fg">审核后保持隐藏</span>
-                          <span className="block text-xs text-fg-subtle">确认元数据与训练归属，但暂不向普通用户公开。</span>
-                        </span>
-                      </label>
-                    ) : null}
-                    <Button type="submit" variant="soft" className="w-full sm:w-auto md:col-span-2 md:justify-self-end">
-                      {metadataDraft ? '确认并发布' : '重新公开'}
-                    </Button>
-                  </form>
+                    pending={pending}
+                    fingerprint={pendingContributionFingerprintByDocId[docId] || ''}
+                    users={contributionUdict}
+                  />
                 </article>
               </li>
             );
@@ -668,39 +549,6 @@ export function ProblemReviewPage() {
       )}
 
       <Pagination current={page} total={ppcount} baseUrl={paginationBase} />
-
-      <Dialog open={publishConfirm !== null} onOpenChange={(open) => !open && closePublishConfirm()}>
-        <DialogContent
-          size="md"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={PUBLISH_CONFIRM_TITLE_ID}
-          onKeyDown={trapDialogFocus}
-        >
-          <DialogHeader>
-            <DialogTitle id={PUBLISH_CONFIRM_TITLE_ID}>确认发布「{publishConfirm?.title || ''}」</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="flex flex-col gap-4">
-            <p className="text-sm text-fg-muted">下列协作任务仍未完成：</p>
-            <ul className="flex flex-col gap-1 rounded-lg border border-warning-line bg-warning-soft px-4 py-3 text-sm text-fg">
-              {(publishConfirm?.pending || []).map((item, index) => (
-                <li key={`${item.uid}:${item.scope}:${index}`}>
-                  {contributionUdict[item.uid]?.uname || `UID ${item.uid}`} · {item.scope === 'data' ? '数据贡献' : '标签贡献'}
-                </li>
-              ))}
-            </ul>
-            <p className="text-xs text-fg-subtle">继续发布不会完成、撤销或公开这些任务。</p>
-          </DialogBody>
-          <DialogFooter>
-            <Button type="button" variant="secondary" autoFocus onClick={closePublishConfirm}>
-              取消
-            </Button>
-            <Button type="button" variant="primary" onClick={confirmManagedPublish}>
-              确认发布
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </Page>
   );
 }

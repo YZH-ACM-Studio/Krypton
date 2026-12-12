@@ -79,7 +79,6 @@ const calls = {
     provider: [] as any[],
     permits: [] as any[],
     publish: [] as any[],
-    placements: [] as any[],
     random: [] as any[],
     refresh: [] as any[],
     recordAdd: [] as any[],
@@ -270,20 +269,6 @@ const problemStub = {
     async archiveProblem(...args: any[]) {
         calls.archive.push(args);
         return { domainId: args[0], docId: args[1], archivedAt: new Date() };
-    },
-    async setManagedProgrammingPendingTrainingPlacement(input: any) {
-        calls.placements.push(input);
-        return {
-            domainId: input.domainId,
-            docId: input.docId,
-            pid: `P${input.docId}`,
-            hidden: true,
-            authoringMode: 'managed',
-            structureRevision: input.expectedStructureRevision,
-            title: 'Formal title',
-            difficulty: 3,
-            managedAuthoring: { metadataStatus: 'draft' },
-        };
     },
     async publishManagedProgrammingProblem(input: any) {
         if (input.user?.admin !== true && input.user?.canReviewNamespaces !== true) {
@@ -3113,6 +3098,32 @@ describe('P2.13 managed programming edit boundary', () => {
         expect(handler.response.body.managedTrainingPlacements).to.deep.equal(managedTrainingPlacementResults);
     });
 
+    it('rejects a missing chapter before saving and retries the same structured draft revision once', async () => {
+        const handler = managedHandler();
+        handler.pdoc.statementFormat = 'structured-v1';
+        handler.user.admin = true;
+        const programmingStatement = JSON.stringify(structuredStatement);
+        const trainingId = '64b000000000000000000010';
+        const save = (chapterId: string) => {
+            handler.request.body = { programmingStatement, trainingId, chapterId, expectedStructureRevision: '2' };
+            return handler.post(
+                'system', 'P7', undefined, undefined, undefined, true, [], undefined, [], undefined, undefined,
+                2, '', '', false, false, undefined, programmingStatement, undefined, undefined, undefined, undefined, trainingId, chapterId,
+            );
+        };
+        expect(await captureFailure(() => save(''))).to.be.instanceOf(GenericError);
+        expect(calls.statementSaves).to.deep.equal([]);
+        expect(calls.edit).to.deep.equal([]);
+        await save('40');
+        expect(calls.statementSaves).to.have.lengthOf(1);
+        expect(calls.statementSaves[0]).to.deep.include({
+            expectedStructureRevision: 2,
+            draftPlacement: { trainingId, chapterId: 40 },
+            programmingStatement: structuredStatement,
+        });
+        expect(handler.response.body.structureRevision).to.equal(3);
+    });
+
     it('lets a bank administrator bind pending training on an existing hidden draft', async () => {
         const handler = managedHandler();
         handler.pdoc.statementFormat = 'legacy-import-v1';
@@ -3152,15 +3163,10 @@ describe('P2.13 managed programming edit boundary', () => {
         );
 
         expect(calls.edit[0][2]).to.deep.equal({ content: 'New statement', html: false });
-        expect(calls.edit[0][5]).to.include({ expectedStructureRevision: 2 });
-        expect(calls.placements).to.have.lengthOf(1);
-        expect(calls.placements[0]).to.deep.include({
-            domainId: 'system',
-            docId: 7,
-            expectedStructureRevision: calls.edit[0][5].expectedStructureRevision,
-            actor: 42,
-            trainingId: 'training-1',
-            chapterId: 40,
+        expect(calls.edit).to.have.lengthOf(1);
+        expect(calls.edit[0][5]).to.deep.include({
+            expectedStructureRevision: 2,
+            draftPlacement: { trainingId: 'training-1', chapterId: 40 },
         });
         expect(calls.publish).to.deep.equal([]);
     });
@@ -3207,7 +3213,6 @@ describe('P2.13 managed programming edit boundary', () => {
         );
         expect(error).to.be.instanceOf(GenericError);
         expect(calls.edit).to.deep.equal([]);
-        expect(calls.placements).to.deep.equal([]);
         expect(calls.publish).to.deep.equal([]);
     });
 
@@ -3225,7 +3230,6 @@ describe('P2.13 managed programming edit boundary', () => {
         );
         expect(error).to.be.instanceOf(GenericError);
         expect(calls.edit).to.deep.equal([]);
-        expect(calls.placements).to.deep.equal([]);
     });
 
     it('does not unhide an ordinary hidden problem when hidden is omitted', async () => {

@@ -27,6 +27,11 @@ require.cache[sourceTemplatesPath] = {
     exports: { listManagedSourceTemplates: async () => require('../src/model/managed-problem-source').MANAGED_SOURCE_TEMPLATES },
 } as NodeModule;
 const managedAuthoringExports = {
+    validateManagedTrainingPlacement: async (domainId: string, template: string, placement: { trainingId: string; chapterId: number } | null) => {
+        if (!placement) return undefined;
+        if (domainId !== 'system' || template !== 'self' || placement.chapterId !== 40) throw new Error('chapter missing');
+        return placement;
+    },
     materializeKnowledgeMindmapTags: async (input: unknown, options: { knowledgeMapId: unknown }) => {
         const nodeIds = Array.isArray(input) ? input : [];
         const tags = nodeIds.map(String).flatMap((nodeId) => (nodeId === 'node-new' ? ['动态规划'] : nodeId === 'node-old' ? ['计算几何'] : []));
@@ -876,6 +881,37 @@ describe('P2.13 managed programming authoring matrix', () => {
             requiredPidNamespaceGrant: 'manager',
         });
         expect(denied).to.equal(null);
+    });
+
+    it('updates pending placement, working title and statement in one guarded revision or leaves all unchanged', async () => {
+        liveProblem = {
+            ...managedPdoc(100), docType: TYPE_PROBLEM, problemKind: 'programming', structureRevision: 2,
+            sourceMeta: { template: 'self' }, aclMutationRevision: 3, aclMutationLocks: [], content: '旧题面',
+        };
+        const claim = await access.acquireProblemWriteClaim(makeUser('admin'), structuredClone(liveProblem), 'edit-draft', 'metadata-edit', {
+            capability: 'publish',
+        });
+        const commit = (chapterId: number) => access.commitProblemWriteClaimUpdate(
+            claim!,
+            { content: '新题面', title: '待审核 · 新标题', managedAuthoring: { ...liveProblem.managedAuthoring, workingTitle: '新标题' } },
+            {},
+            'metadata',
+            { expectedStructureRevision: 2, draftPlacement: { trainingId: 'training-1', chapterId } },
+        );
+        const initialWrites = guardedUpdateCalls.length;
+        expect((await captureFailure(() => commit(99)))?.message).to.equal('chapter missing');
+        expect(guardedUpdateCalls).to.have.length(initialWrites);
+        expect(liveProblem).to.include({ structureRevision: 2, content: '旧题面' });
+        await commit(40);
+        expect(guardedUpdateCalls).to.have.length(initialWrites + 1);
+        expect(liveProblem).to.include({ structureRevision: 3, content: '新题面' });
+        expect(liveProblem.managedAuthoring).to.deep.include({
+            workingTitle: '新标题', pendingTrainingPlacement: { trainingId: 'training-1', chapterId: 40 },
+        });
+        expect(await commit(40)).to.equal(null);
+        await access.commitProblemWriteClaimUpdate(claim!, {}, {}, 'content', { expectedStructureRevision: 3, draftPlacement: null });
+        expect(liveProblem.managedAuthoring).not.to.have.property('pendingTrainingPlacement');
+        expect(liveProblem.structureRevision).to.equal(4);
     });
 
     it('commits an unclassified draft working-title update under the author metadata claim', async () => {

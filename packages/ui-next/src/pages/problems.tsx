@@ -2,7 +2,7 @@ import { type FormEvent, useState } from 'react';
 import { Archive, CheckCircle2, Copy, Eye, EyeOff, LockKeyhole, Pencil, SlidersHorizontal, Users, XCircle } from 'lucide-react';
 import { effectiveProblemKind, type ProblemKind } from '@hydrooj/common';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
-import { ManagedPublishProtocolFields } from '@/components/managed-programming-authority';
+import { ManagedPublicationForm } from '@/components/managed-programming-authority';
 import { ProblemBankNav } from '@/components/problem-bank-nav';
 import { ProblemCreationActions } from '@/components/problem-creation-actions';
 import { Badge } from '@/components/ui/badge';
@@ -18,7 +18,6 @@ import { Page, PageHeader, Toolbar } from '@/components/ui/page';
 import { Pagination } from '@/components/ui/pagination';
 import { SimpleSelect } from '@/components/ui/select';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { Switch } from '@/components/ui/switch';
 import { Difficulty } from '@/components/ui/verdict';
 import { useContributionBatch } from '@/hooks/use-contribution-batch';
 import { useBootstrap } from '@/lib/bootstrap';
@@ -417,7 +416,6 @@ function ProblemManagedReview({
   pendingContributions,
   pendingFingerprint,
   contributionUdict,
-  onPublish,
 }: {
   pdoc: ProblemListDocument;
   managedSourceTemplates: ManagedSourceTemplateOption[];
@@ -425,9 +423,7 @@ function ProblemManagedReview({
   pendingContributions: Array<{ uid: number; scope: 'data' | 'tag' }>;
   pendingFingerprint: string;
   contributionUdict: Record<string, { _id: number; uname?: string }>;
-  onPublish: (event: FormEvent<HTMLFormElement>, title: string, pending: Array<{ uid: number; scope: 'data' | 'tag' }>) => void;
 }) {
-  const displayPid = String(pdoc.pid || pdoc.docId);
   const sourceTemplate = managedSourceTemplates.find((template) => template.id === pdoc.sourceMeta?.template);
   const sourceFields = managedSourceFieldViews(pdoc.sourceMeta, sourceTemplate);
   const pendingPlacement = pdoc.managedAuthoring?.pendingTrainingPlacement;
@@ -467,57 +463,12 @@ function ProblemManagedReview({
           </div>
         </div>
       ) : null}
-      <form
-        method="post"
-        className="grid gap-3 sm:grid-cols-2"
-        onSubmit={(event) => onPublish(event, pdoc.title || displayPid, pendingContributions)}
-      >
-        <ManagedPublishProtocolFields docId={pdoc.docId} expectedStructureRevision={pdoc.structureRevision} />
-        <input type="hidden" name="pendingContributionsConfirmed" value="false" />
-        <input type="hidden" name="pendingContributionFingerprint" value={pendingFingerprint} />
-        {pdoc.managedAuthoring?.metadataStatus === 'draft' ? (
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-fg-subtle">正式标题</span>
-            <Input
-              name="formalTitle"
-              defaultValue={pdoc.managedAuthoring?.workingTitle || ''}
-              required
-            />
-          </label>
-        ) : (
-          <div className="space-y-1.5">
-            <span className="text-xs font-medium text-fg-subtle">正式标题</span>
-            <p className="text-sm font-medium text-fg">{pdoc.title || '未命名题目'}</p>
-            <p className="text-xs text-fg-subtle">重新公开不会改正式标题。题库管理员请到题目编辑页更正。</p>
-            <input type="hidden" name="formalTitle" value={pdoc.title || ''} />
-          </div>
-        )}
-        <label className="space-y-1.5">
-          <span className="text-xs font-medium text-fg-subtle">难度</span>
-          <SimpleSelect
-            name="difficulty"
-            defaultValue={String(pdoc.difficulty ?? 0)}
-            options={Array.from({ length: 11 }, (_, value) => ({
-              value: String(value),
-              label: value === 0 ? '未设置' : String(value),
-            }))}
-          />
-        </label>
-        {pdoc.managedAuthoring?.metadataStatus === 'draft' ? (
-          <label className="flex min-h-10 items-center gap-2 rounded-lg border border-line px-3 text-sm sm:col-span-2">
-            <Switch name="finalHidden" value="true" />
-            <span>
-              <span className="block font-medium">审核后保持隐藏</span>
-              <span className="block text-xs text-fg-subtle">确认元数据与训练归属，但暂不向普通用户公开。</span>
-            </span>
-          </label>
-        ) : null}
-        <div className="sm:col-span-2 sm:justify-self-end">
-          <Button type="submit" variant="primary">
-            {pdoc.managedAuthoring?.metadataStatus === 'draft' ? '确认并发布' : '重新公开'}
-          </Button>
-        </div>
-      </form>
+      <ManagedPublicationForm
+        pdoc={pdoc}
+        pending={pendingContributions}
+        fingerprint={pendingFingerprint}
+        users={contributionUdict}
+      />
     </section>
   );
 }
@@ -567,11 +518,6 @@ export function ProblemsPage() {
   const contributions = useContributionBatch();
   const [batchMessage, setBatchMessage] = useState('');
   const [batchError, setBatchError] = useState('');
-  const [publishConfirm, setPublishConfirm] = useState<{
-    form: HTMLFormElement;
-    title: string;
-    pending: Array<{ uid: number; scope: 'data' | 'tag' }>;
-  } | null>(null);
   const filtersActive = Boolean(
     query ||
     filters.kind ||
@@ -689,27 +635,6 @@ export function ProblemsPage() {
     } finally {
       setBatchBusy(false);
     }
-  }
-
-  function requestManagedPublish(event: FormEvent<HTMLFormElement>, title: string, pending: Array<{ uid: number; scope: 'data' | 'tag' }>) {
-    const confirmation = event.currentTarget.elements.namedItem('pendingContributionsConfirmed') as HTMLInputElement | null;
-    if (confirmation?.value === 'true') return;
-    event.preventDefault();
-    setPublishConfirm({ form: event.currentTarget, title, pending });
-  }
-
-  function confirmManagedPublish() {
-    if (!publishConfirm) return;
-    const input = publishConfirm.form.elements.namedItem('pendingContributionsConfirmed') as HTMLInputElement | null;
-    if (!input) {
-      setBatchError('发布确认字段缺失，请刷新页面后重试');
-      setPublishConfirm(null);
-      return;
-    }
-    input.value = 'true';
-    const form = publishConfirm.form;
-    setPublishConfirm(null);
-    form.requestSubmit();
   }
 
   const showBankNav = !!data.canReviewManaged || !!data.canManagePidNamespaces;
@@ -931,7 +856,6 @@ export function ProblemsPage() {
                           pendingContributions={pendingContributions}
                           pendingFingerprint={pendingContributionFingerprintByDocId[docId] || ''}
                           contributionUdict={contributionUdict}
-                          onPublish={requestManagedPublish}
                         />
                       ) : null}
                     </div>
@@ -1182,38 +1106,6 @@ export function ProblemsPage() {
               </Button>
             </DialogFooter>
           </form>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={publishConfirm !== null} onOpenChange={(open) => !open && setPublishConfirm(null)}>
-        <DialogContent size="md" onClose={() => setPublishConfirm(null)}>
-          <DialogHeader>
-            <DialogTitle>确认发布题目</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
-            <p className="text-sm text-fg-muted text-pretty">确认发布「{publishConfirm?.title || '题目'}」？</p>
-            {publishConfirm?.pending.length ? (
-              <div className="rounded-lg border border-warning-line bg-warning-soft px-4 py-3 text-sm text-fg">
-                <p className="font-medium">下列协作任务仍未完成：</p>
-                <ul className="mt-2 space-y-1 text-xs">
-                  {publishConfirm.pending.map((item, index) => (
-                    <li key={`${item.uid}:${item.scope}:${index}`}>
-                      {contributionUdict[item.uid]?.uname || `UID ${item.uid}`} · {item.scope === 'data' ? '数据贡献' : '标签贡献'}
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-2 text-xs">继续发布不会完成、撤销或公开这些任务。</p>
-              </div>
-            ) : null}
-          </DialogBody>
-          <DialogFooter>
-            <Button type="button" variant="secondary" onClick={() => setPublishConfirm(null)}>
-              取消
-            </Button>
-            <Button type="button" variant="primary" onClick={confirmManagedPublish}>
-              确认发布
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </Page>

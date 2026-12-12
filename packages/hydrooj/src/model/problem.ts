@@ -154,6 +154,7 @@ import {
 } from './problem-lifecycle';
 import {
     canonicalizeManagedDraftMindmapPatch,
+    type DraftTrainingChange,
     ensureManagedProblemAuthoringIndexes,
     listKnowledgeMapsForProblemSelection,
     materializeKnowledgeMindmapTags,
@@ -965,6 +966,7 @@ export class ProblemModel {
     /** Internal fields exposed only after the stable editor ACL read. */
     static PROJECTION_MANAGED_EDITOR: Field[] = [
         ...ProblemModel.PROJECTION_PUBLIC,
+        'lockHidden',
         'sourceMeta',
         'pidNamespaceId',
         'pidNamespaceReview',
@@ -1694,86 +1696,6 @@ export class ProblemModel {
                     batchImportIdentity: input.expectedBatchImportIdentity,
                     trainingId: placement.trainingId,
                     chapterId: placement.chapterId,
-                    revision: input.expectedStructureRevision,
-                    result: 'success',
-                    time: new Date(),
-                } as any);
-                return updated as ProblemDoc;
-            },
-            { capability: 'publish' },
-        );
-    }
-
-    /** Bind or clear pending training on an existing hidden managed draft. Bank admin only. */
-    static async setManagedProgrammingPendingTrainingPlacement(input: {
-        domainId: string;
-        docId: number;
-        expectedStructureRevision: number;
-        actor: number;
-        user: ProblemAclUser;
-        trainingId?: string;
-        chapterId?: number;
-    }): Promise<ProblemDoc> {
-        assertStructureRevision(input.expectedStructureRevision);
-        if (input.user._id !== input.actor) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
-        if (!ProblemModel.canAssignManagedAuthor(input.user)) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
-        return ProblemModel.withAuthorizedWriteClaim(
-            input.domainId,
-            input.docId,
-            input.user,
-            'managed-draft-training-placement',
-            async (claim) => {
-                const pdoc = await document.coll.findOne({
-                    domainId: input.domainId,
-                    docType: document.TYPE_PROBLEM,
-                    docId: input.docId,
-                    problemKind: 'programming',
-                    authoringMode: 'managed',
-                    hidden: true,
-                    structureRevision: input.expectedStructureRevision,
-                    structureLockedAt: { $exists: false },
-                    'managedAuthoring.metadataStatus': 'draft',
-                    'aclWriteClaim.requestId': claim.requestId,
-                    'aclWriteClaim.actor': claim.actor,
-                    'aclWriteClaim.operation': claim.operation,
-                    'aclWriteClaim.capability': claim.capability,
-                    'aclWriteClaim.state': 'active',
-                });
-                if (!pdoc?.sourceMeta || !pdoc.managedAuthoring) {
-                    throw new ManagedProblemMetadataConflictError(localizedErrorText`托管草稿状态已变化`);
-                }
-                const placementInput = input.trainingId?.trim() ? { trainingId: input.trainingId.trim(), chapterId: input.chapterId } : undefined;
-                const placement = await validateManagedTrainingPlacement(input.domainId, pdoc.sourceMeta.template, placementInput);
-                const nextManagedAuthoring = { ...pdoc.managedAuthoring };
-                if (placement) nextManagedAuthoring.pendingTrainingPlacement = placement;
-                else delete nextManagedAuthoring.pendingTrainingPlacement;
-                const updated = await document.coll.findOneAndUpdate(
-                    {
-                        domainId: input.domainId,
-                        docType: document.TYPE_PROBLEM,
-                        docId: input.docId,
-                        hidden: true,
-                        structureRevision: input.expectedStructureRevision,
-                        structureLockedAt: { $exists: false },
-                        'managedAuthoring.metadataStatus': 'draft',
-                        'aclWriteClaim.requestId': claim.requestId,
-                        'aclWriteClaim.actor': claim.actor,
-                        'aclWriteClaim.operation': claim.operation,
-                        'aclWriteClaim.capability': claim.capability,
-                        'aclWriteClaim.state': 'active',
-                    },
-                    { $set: { managedAuthoring: nextManagedAuthoring } },
-                    { returnDocument: 'after' },
-                );
-                if (!updated) throw new ProblemStructureConflictError(input.docId);
-                await OplogModel.add({
-                    type: 'problem.managed.draft-placement',
-                    domainId: input.domainId,
-                    operator: input.actor,
-                    problemId: input.docId,
-                    trainingId: placement?.trainingId,
-                    chapterId: placement?.chapterId,
-                    cleared: !placement,
                     revision: input.expectedStructureRevision,
                     result: 'success',
                     time: new Date(),
@@ -3721,7 +3643,7 @@ export class ProblemModel {
         domainId: string,
         _id: number,
         $set: Partial<ProblemDoc>,
-        options: { expectedStructureRevision?: number; skipStructureGuard?: boolean; waitForObservers?: boolean } = {},
+        options: { expectedStructureRevision?: number; skipStructureGuard?: boolean; waitForObservers?: boolean; autoUnhide?: boolean } = {},
     ): Promise<ProblemDoc> {
         const delpid = $set.pid === '';
         const ddoc = await DomainModel.get(domainId);
@@ -3853,7 +3775,24 @@ export class ProblemModel {
             }
         }
         let result: ProblemDoc | null;
-        if (current.problemKind !== undefined && structuralPatch && !options.skipStructureGuard) {
+        if (options.autoUnhide) {
+            // A teacher may lock the problem while the contest worker is checking publication readiness.
+            if ($set.hidden !== false || Object.keys($set).length !== 1 || Object.keys($unset).length) throw new ValidationError('hidden');
+            result = await document.coll.findOneAndUpdate(
+                {
+                    domainId,
+                    docType: document.TYPE_PROBLEM,
+                    docId: _id,
+                    authoringMode: { $ne: 'managed' },
+                    lockHidden: { $ne: true },
+                    archivedAt: { $exists: false },
+                    structureRevision: current.structureRevision ?? { $exists: false },
+                },
+                { $set: { hidden: false } },
+                { returnDocument: 'after' },
+            );
+            if (!result) throw new ProblemStructureConflictError(_id);
+        } else if (current.problemKind !== undefined && structuralPatch && !options.skipStructureGuard) {
             const expectedRevision = options.expectedStructureRevision ?? current.structureRevision;
             assertStructureRevision(expectedRevision);
             parseProblemKind(current.problemKind);
@@ -4367,6 +4306,7 @@ export class ProblemModel {
             expectedStructureRevision?: number;
             expectedTag?: string[];
             requireExpectedStructureRevision?: boolean;
+            draftPlacement?: DraftTrainingChange;
             skipStructureGuard?: boolean;
             activeContainerConfirmation?: ProblemDataWriteConfirmation;
             user?: ProblemAclUser;
@@ -4617,8 +4557,8 @@ export class ProblemModel {
             delete $set.programmingStatement;
             delete $set.html;
         }
-        const structuralPatch = isStructuralPatch($set as any, $unset);
-        const submissionLockedPatch = isSubmissionLockedPatch($set as any, $unset);
+        const structuralPatch = options.draftPlacement !== undefined || isStructuralPatch($set as any, $unset);
+        const submissionLockedPatch = options.draftPlacement !== undefined || isSubmissionLockedPatch($set as any, $unset);
         const editorialPatch = isEditorialPatch($set as any, $unset);
         const allowHistoricalStructureLock =
             current.problemKind !== undefined && !options.skipStructureGuard && !submissionLockedPatch && (!structuralPatch || editorialPatch);
@@ -4672,6 +4612,7 @@ export class ProblemModel {
             }
             result = await commitProblemWriteClaimUpdate(claim, $set, $unset, managedGuard?.capability || claim.capability, {
                 expectedStructureRevision: expectedRevision,
+                draftPlacement: options.draftPlacement,
                 expectedTag: options.expectedTag,
                 allowHistoricalStructureLock,
             });
@@ -4722,6 +4663,7 @@ export class ProblemModel {
         user: ProblemAclUser;
         expectedStructureRevision: number;
         programmingStatement: unknown;
+        draftPlacement?: DraftTrainingChange;
         activeContainerConfirmation?: ProblemDataWriteConfirmation;
         conversionFingerprint?: string;
         conversionUnclassified?: string;
@@ -4800,6 +4742,7 @@ export class ProblemModel {
                 {},
                 {
                     expectedStructureRevision: input.expectedStructureRevision,
+                    draftPlacement: input.draftPlacement,
                     activeContainerConfirmation: input.activeContainerConfirmation,
                 },
             );
@@ -4850,12 +4793,19 @@ export class ProblemModel {
         requestedUnset: Record<string, unknown> = {},
         options: {
             expectedStructureRevision?: number;
+            draftPlacement?: DraftTrainingChange;
             expectedTag?: string[];
             activeContainerConfirmation?: ProblemDataWriteConfirmation;
         } = {},
     ): Promise<ProblemDoc> {
         const preliminary = await document.coll.findOne({ domainId, docType: document.TYPE_PROBLEM, docId: _id });
         if (!preliminary) throw new ProblemNotFoundError(domainId, _id);
+        const changesPlacement = options.draftPlacement !== undefined;
+        if (changesPlacement) {
+            if (!ProblemModel.canAssignManagedAuthor(user)) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
+            if (preliminary.authoringMode !== 'managed' || preliminary.problemKind !== 'programming') throw new ValidationError('trainingId');
+            assertStructureRevision(options.expectedStructureRevision);
+        }
         const legacyNamespaceEditAll =
             preliminary.authoringMode !== 'managed' &&
             !canMaintainProblemAccess(user, preliminary) &&
@@ -4958,14 +4908,17 @@ export class ProblemModel {
                 });
                 if (guard) {
                     const type = guard.publishes ? 'problem.managed.publish' : 'problem.managed.write';
+                    if (changesPlacement) guard.changedFields.push('managedAuthoring.pendingTrainingPlacement');
                     await OplogModel.add({
                         type,
                         domainId,
                         operator: user._id,
                         problemId: _id,
                         operation: 'metadata-edit',
-                        capability: guard.capability,
+                        capability: claim.capability,
                         changedFields: guard.changedFields,
+                        revision: result.structureRevision,
+                        ...(changesPlacement ? { pendingTrainingPlacement: result.managedAuthoring?.pendingTrainingPlacement ?? null } : {}),
                         result: 'success',
                         time: new Date(),
                     } as any);
@@ -4974,13 +4927,13 @@ export class ProblemModel {
                         domainId,
                         _id,
                         user._id,
-                        guard.capability,
+                        claim.capability,
                         guard.changedFields,
                     );
                 }
                 return result;
             },
-            { capability: initialGuard.capability },
+            { capability: changesPlacement ? 'publish' : initialGuard.capability },
         );
     }
 

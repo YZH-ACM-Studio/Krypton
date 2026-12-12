@@ -6,6 +6,7 @@ import {
     localizeError,
     localizeErrorParameter,
     localizedErrorText,
+    ManagedProblemMetadataConflictError,
     PermissionError,
     UserFacingError,
     ValidationError,
@@ -17,7 +18,7 @@ import { courseKindClause, isProblemSetKind } from '../lib/training-kind';
 import { PERM, PRIV } from './builtin';
 import { assertCodeEvaluationLifecyclePatch, assertProblemReadyForUse, CODE_EVALUATION_CANDIDATE_FILTER } from './code-evaluation-lifecycle';
 import * as document from './document';
-import { canonicalizeManagedDraftMindmapPatch } from './managed-problem-authoring';
+import { canonicalizeManagedDraftMindmapPatch, type DraftTrainingChange, validateManagedTrainingPlacement } from './managed-problem-authoring';
 import { managedProblemPatchCapability, managedProblemPatchStateFilter } from './managed-problem-patch';
 import {
     loadPidNamespaceAclForUser,
@@ -952,6 +953,7 @@ export async function commitProblemWriteClaimUpdate(
         expectedTag?: string[];
         expectedData?: ProblemFileListSnapshot;
         allowHistoricalStructureLock?: boolean;
+        draftPlacement?: DraftTrainingChange;
     } = {},
 ): Promise<ProblemDoc | null> {
     if (options.expectedStructureRevision !== undefined && options.expectedStructureRevisionAbsent) {
@@ -990,6 +992,7 @@ export async function commitProblemWriteClaimUpdate(
     const current = await document.coll.findOne(filter, {
         projection: {
             ...requestedProjectionRoots,
+            ...(options.draftPlacement !== undefined ? { sourceMeta: 1, archivedAt: 1 } : {}),
             domainId: 1,
             docId: 1,
             pid: 1,
@@ -1072,6 +1075,29 @@ export async function commitProblemWriteClaimUpdate(
     await canonicalizeStructuredKnowledgePatch(current, $set, $unset, claim, 'claim-commit', {
         allowMapChange: claim.operation === 'programming-tag-normalize',
     });
+    // Attach the validated chapter after checking the generic patch. Arbitrary managedAuthoring edits stay forbidden.
+    if (options.draftPlacement !== undefined) {
+        if (claim.capability !== 'publish' || claim.pidNamespaceGrant || claim.operation !== 'metadata-edit') {
+            throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
+        }
+        if (
+            options.expectedStructureRevision === undefined ||
+            current.authoringMode !== 'managed' ||
+            current.problemKind !== 'programming' ||
+            current.hidden !== true ||
+            current.managedAuthoring?.metadataStatus !== 'draft' ||
+            !current.sourceMeta ||
+            current.archivedAt
+        ) {
+            throw new ManagedProblemMetadataConflictError(localizedErrorText`托管草稿状态已变化`);
+        }
+        const placement = await validateManagedTrainingPlacement(claim.domainId, current.sourceMeta.template, options.draftPlacement);
+        const authoring = { ...($set.managedAuthoring ?? current.managedAuthoring) };
+        if (placement) authoring.pendingTrainingPlacement = placement;
+        else delete authoring.pendingTrainingPlacement;
+        $set = { ...$set, managedAuthoring: authoring };
+        filter = { ...filter, archivedAt: { $exists: false }, structureLockedAt: { $exists: false }, sourceMeta: current.sourceMeta };
+    }
     const update: any = {};
     if (Object.keys($set || {}).length) update.$set = $set;
     if (Object.keys($unset || {}).length) update.$unset = $unset;

@@ -82,6 +82,7 @@ let failFinalAudit = false;
 let failCorrectionAudit = false;
 let observerWork: (...args: any[]) => Promise<void> = async () => undefined;
 let beforeAddHook: ((...args: any[]) => unknown) | null = null;
+let lockBeforeReveal = false;
 let pendingContributionRows: any[] = [];
 let importedAuthorResult: any = null;
 
@@ -216,6 +217,8 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 },
                 async findOneAndUpdate(filter: any, update: any) {
                     documentUpdateCalls.push([filter, update]);
+                    if (lockBeforeReveal) currentDraft.lockHidden = true;
+                    if (filter.lockHidden?.$ne === true && currentDraft.lockHidden) return null;
                     currentDraft = { ...currentDraft, ...(update.$set || {}) };
                     return currentDraft;
                 },
@@ -299,6 +302,8 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === './problem-lifecycle') {
         return new Proxy(
             {
+                PROBLEM_STRUCTURAL_FIELDS: new Set(['content', 'programmingStatement', 'managedAuthoring']),
+                PROBLEM_SUBMISSION_LOCKED_FIELDS: new Set(['managedAuthoring']),
                 assertStructureRevision: (value: unknown) => {
                     if (!Number.isSafeInteger(value) || Number(value) < 1) throw new TestValidationError('revision');
                 },
@@ -432,6 +437,7 @@ beforeEach(() => {
     failCorrectionAudit = false;
     observerWork = async () => undefined;
     beforeAddHook = null;
+    lockBeforeReveal = false;
     pendingContributionRows = [];
     importedAuthorResult = null;
     (global as any).Hydro.model.permits = {
@@ -881,7 +887,7 @@ describe('managed programming publication service seam', () => {
         expect(result.state).to.equal('published');
     });
 
-    it('rejects a stale pending-task confirmation fingerprint', async () => {
+    it('rejects publication when a task is added while the confirmation is open', async () => {
         pendingContributionRows = [
             {
                 domainId: 'system',
@@ -894,9 +900,12 @@ describe('managed programming publication service seam', () => {
             },
         ];
 
+        const fingerprint = ProblemModel.pendingProblemContributionFingerprint(pendingContributionRows);
+        pendingContributionRows.push({ ...pendingContributionRows[0], uid: 43, scope: 'data', lastRequestId: 'another-assignment' });
+
         const failure = await (async () => {
             try {
-                await publish({ pendingContributionsConfirmed: true, pendingContributionFingerprint: 'stale' });
+                await publish({ pendingContributionsConfirmed: true, pendingContributionFingerprint: fingerprint });
                 return null;
             } catch (error) {
                 return error;
@@ -1032,6 +1041,24 @@ describe('managed programming publication service seam', () => {
 
         expect(failure).to.be.instanceOf(TestValidationError);
         expect(publicationCommits).to.deep.equal([]);
+    });
+
+    it('exposes the hidden lock to editors only', () => {
+        expect(ProblemModel.PROJECTION_MANAGED_EDITOR).to.include('lockHidden');
+        expect(ProblemModel.PROJECTION_PUBLIC).not.to.include('lockHidden');
+        expect(ProblemModel.PROJECTION_LIST).not.to.include('lockHidden');
+    });
+
+    it('keeps an ordinary problem hidden when a teacher locks it just before the reveal commits', async () => {
+        currentDraft = { ...draft, authoringMode: undefined, managedAuthoring: undefined, lockHidden: false };
+        lockBeforeReveal = true;
+        await rejects(ProblemModel.edit('system', 7, { hidden: false }, { autoUnhide: true }), TestStructureConflictError);
+        expect(currentDraft).to.include({ hidden: true, lockHidden: true });
+
+        lockBeforeReveal = false;
+        currentDraft.lockHidden = false;
+        const revealed = await ProblemModel.edit('system', 7, { hidden: false }, { autoUnhide: true });
+        expect(revealed).to.include({ hidden: false, structureRevision: 9 });
     });
 
     it('auto-reveals a confirmed contest problem without removing its first-submission lock', async () => {

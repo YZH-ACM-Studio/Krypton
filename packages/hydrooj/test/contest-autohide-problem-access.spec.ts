@@ -148,9 +148,11 @@ const problemStub = {
                 .map((doc) => [doc.docId, doc]),
         );
     },
-    async get(domainId: string, pid: number) {
+    async get(domainId: string, pid: number, projection?: string[]) {
         calls.modelDomains.push({ model: 'problem.get', domainId });
-        return problemDocs.get(pid) || null;
+        const problem = problemDocs.get(pid);
+        if (!problem) return null;
+        return Object.fromEntries((projection || problemStub.PROJECTION_PUBLIC).map((field) => [field, problem[field]]));
     },
     canMaintainProblem(user: any, pdoc: any) {
         calls.events.push(`maintain:${pdoc.docId}`);
@@ -1457,6 +1459,19 @@ describe('contest autoHide canonical maintenance', () => {
         expect(calls.events).to.deep.equal(['publish:11', 'publish:22']);
         expect(calls.contestEdits).to.deep.equal([]);
         expect(calls.problemEdits).to.deep.equal([]);
+    });
+
+    it('retains locked ordinary problems and only requests a guarded reveal after unlock', async () => {
+        problemDocs.set(11, { domainId: 'system', docId: 11, hidden: true, lockHidden: true });
+        allowCanonicalProblemEdit = true;
+        await contestModule.autoUnhideContestProblem('system', 'contest-1', 11);
+        expect(calls.problemEdits).to.deep.equal([]);
+        expect(problemDocs.get(11).hidden).to.equal(true);
+
+        problemDocs.get(11).lockHidden = false;
+        await contestModule.autoUnhideContestProblem('system', 'contest-1', 11);
+        expect(calls.problemEdits).to.deep.equal([['system', 11, { hidden: false }, { autoUnhide: true }]]);
+        expect(problemDocs.get(11).hidden).to.equal(false);
     });
 
     it('routes a confirmed managed contest problem through the canonical auto-reveal service', async () => {

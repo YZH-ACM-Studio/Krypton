@@ -1319,6 +1319,11 @@ export function ProblemEditPage() {
       return;
     }
     setSaveError('');
+    if (canAssignManagedTraining && selectedTrainingId && !selectedChapterId) {
+      setSaveError('请选择训练章节，或将待挂训练改为「暂不加入训练」。');
+      setSaveState('error');
+      return;
+    }
     if (tagSelectionDirty && editorRevisionKey === initialEditorKey && !dirtyState.hasChanges()) {
       await requestTagNormalizationPreview();
       return;
@@ -1387,10 +1392,8 @@ export function ProblemEditPage() {
         return;
       }
     }
-    // The hidden revision field is the structured-statement CAS token. A legacy
-    // metadata edit does not change the statement, so sending it would lock the
-    // title write to the statement revision.
-    if (!structuredSave && !statementChanged) fd.delete('expectedStructureRevision');
+    // Legacy drafts also need the revision when changing their pending training chapter.
+    if (!structuredSave && !statementChanged && !fd.has('trainingId')) fd.delete('expectedStructureRevision');
     const savedVersion = editVersion.current;
     if (!isCreate && statementChanged) {
       setSaveState('saving');

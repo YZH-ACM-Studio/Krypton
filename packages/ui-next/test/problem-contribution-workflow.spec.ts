@@ -14,7 +14,7 @@ describe('p2.25 contribution assignment and task UI', () => {
     const contributions = read('packages/ui-next/src/hooks/use-contribution-batch.ts');
     const inbox = read('packages/ui-next/src/pages/permits/inbox.tsx');
     const finallyGuardedSections = [
-      problems.slice(problems.indexOf('async function submitContributionBatch'), problems.indexOf('function requestManagedPublish')),
+      problems.slice(problems.indexOf('async function submitContributionBatch'), problems.indexOf('const showBankNav')),
       edit.slice(edit.indexOf('async function mutate'), edit.indexOf('\n\n  return (', edit.indexOf('async function mutate'))),
     ];
     const assign = edit.slice(edit.indexOf('async function assign'), edit.indexOf('async function mutate'));
@@ -44,7 +44,7 @@ describe('p2.25 contribution assignment and task UI', () => {
   it('surfaces contribution mutation errors inside active dialogs', () => {
     const problems = read('packages/ui-next/src/pages/problems.tsx');
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
-    const batchDialog = problems.slice(problems.indexOf('<Dialog open={batchOpen}'), problems.indexOf('<Dialog open={publishConfirm'));
+    const batchDialog = problems.slice(problems.indexOf('<Dialog open={batchOpen}'), problems.indexOf('</Dialog>', problems.indexOf('<Dialog open={batchOpen}')));
     const assignDialog = edit.slice(edit.indexOf('<Dialog open={assignOpen}'), edit.indexOf('<Dialog open={revokeTarget'));
     const revokeDialog = edit.slice(
       edit.indexOf('<Dialog open={revokeTarget'),
@@ -117,18 +117,12 @@ describe('p2.25 contribution assignment and task UI', () => {
     expect(source).to.include("fd.set('status', 'completed')");
   });
 
-  it('shows pending assignees and submits an explicit snapshot-bound publish confirmation', () => {
-    const source = read('packages/ui-next/src/pages/problems.tsx');
+  it('passes the pending assignment snapshot through the editor', () => {
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
     const authority = read('packages/ui-next/src/components/managed-programming-authority.tsx');
-    expect(source).to.include('pendingContributionsByDocId');
-    expect(source).to.include('pendingContributionFingerprintByDocId');
-    expect(source).to.include('name="pendingContributionsConfirmed" value="false"');
-    expect(source).to.include('<Dialog open={publishConfirm !== null}');
     expect(edit).to.include('pendingContributions={data.managedPendingContributions}');
     expect(edit).to.include('pendingContributionFingerprint={data.managedPendingContributionFingerprint}');
     expect(authority).to.include("payload.set('pendingContributionsConfirmed', String(pendingConfirmed))");
-    expect(authority).to.include('<Dialog open={pendingConfirmOpen}');
   });
 
   it('renders edit and archive from separate canonical capabilities', () => {

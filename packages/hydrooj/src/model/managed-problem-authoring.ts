@@ -75,6 +75,9 @@ export interface ManagedTrainingPlacement {
     chapterId: number;
 }
 
+/** Omitted keeps the current draft placement. Explicit null removes it. */
+export type DraftTrainingChange = { trainingId: string; chapterId: number } | null;
+
 export interface ManagedProblemTrainingPlacementView {
     trainingId: string;
     trainingTitle: string;

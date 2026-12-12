@@ -65,26 +65,11 @@ it('review workspace reuses publication protocol and keeps the queue deliberatel
   assert.match(review, /全部待处理/);
   assert.match(review, /首次审核/);
   assert.match(review, /重新公开/);
-  assert.match(review, /ManagedPublishProtocolFields/);
-  assert.match(review, /action=\{bs\.urls\.problems\}/);
-  assert.match(review, /pendingContributionsConfirmed/);
-  assert.match(review, /pendingContributionFingerprint/);
-  assert.match(review, /<Dialog/);
-  assert.match(review, /<DialogBody/);
-  assert.match(review, /role="dialog"/);
-  assert.match(review, /aria-modal="true"/);
-  assert.match(review, /aria-labelledby=\{PUBLISH_CONFIRM_TITLE_ID\}/);
-  assert.match(review, /onKeyDown=\{trapDialogFocus\}/);
-  assert.match(review, /publishReturnFocusRef/);
-  assert.match(review, /autoFocus/);
   assert.match(review, /<Pagination/);
   assert.match(review, /工作标题/);
   assert.match(review, /正式标题/);
   assert.match(review, /旧题号不会退回编号计数器。/);
   assert.doesNotMatch(review, /回收到 counter/);
-  assert.match(review, /重新公开不会改正式标题。题库管理员请到题目编辑页更正。/);
-  assert.match(review, /<input type="hidden" name="formalTitle" value=\{pdoc\.title \|\| ''\} \/>/);
-  assert.match(problems, /重新公开不会改正式标题。题库管理员请到题目编辑页更正。/);
   assert.match(review, /查看/);
   assert.match(review, /编辑/);
   assert.doesNotMatch(review, /批量通过|驳回理由|审核历史|领取任务/);
@@ -96,8 +81,6 @@ it('problem bank projection carries the exact structure revision required by pub
   const projection = problemModel.slice(projectionStart, projectionEnd);
   assert.notEqual(projectionStart, -1);
   assert.notEqual(projectionEnd, -1);
-  assert.match(problems, /expectedStructureRevision=\{pdoc\.structureRevision\}/);
-  assert.match(review, /expectedStructureRevision=\{pdoc\.structureRevision\}/);
   assert.match(projection, /'structureRevision'/);
 });
 
@@ -106,11 +89,6 @@ it('namespace review exposes only the approved metadata, return, visibility and 
   assert.match(review, /name="returnNote"/);
   assert.match(review, /保存审核信息/);
   assert.match(review, /退回修改/);
-  assert.match(review, /\{metadataDraft \? \(\s*<label[\s\S]*?name="finalHidden" value="true"[\s\S]*?审核后保持隐藏[\s\S]*?\) : null\}/);
-  assert.match(
-    problems,
-    /\{pdoc\.managedAuthoring\?\.metadataStatus === 'draft' \? \(\s*<label[\s\S]*?name="finalHidden" value="true"[\s\S]*?审核后保持隐藏[\s\S]*?\) : null\}/,
-  );
   assert.doesNotMatch(review, /生成 canonical 标签|未找到 canonical 出题人/);
   assert.match(review, /生成系统标签/);
   assert.match(review, /未找到出题人/);

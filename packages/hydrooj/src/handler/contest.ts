@@ -762,7 +762,7 @@ async function assertCanPublishAutoHiddenProblems(domainId: string, pids: number
 }
 
 export async function autoUnhideContestProblem(domainId: string, contestId: ObjectId | string, pid: number): Promise<void> {
-    const pdoc = await problem.get(domainId, pid);
+    const pdoc = await problem.get(domainId, pid, ['authoringMode', 'lockHidden']);
     if (!pdoc) {
         logger.warn('Contest auto-publish skipped missing problem domain=%s contest=%s pid=%d stage=unhide result=skipped', domainId, contestId, pid);
         return;
@@ -771,7 +771,7 @@ export async function autoUnhideContestProblem(domainId: string, contestId: Obje
         await problem.autoRevealConfirmedManagedProgrammingProblem({ domainId, docId: pid, contestId });
         return;
     }
-    if ((pdoc as any).lockHidden) {
+    if (pdoc.lockHidden) {
         logger.info(
             'Contest auto-publish retained explicitly locked problem domain=%s contest=%s pid=%d stage=unhide result=locked',
             domainId,
@@ -780,7 +780,7 @@ export async function autoUnhideContestProblem(domainId: string, contestId: Obje
         );
         return;
     }
-    await problem.edit(domainId, pid, { hidden: false });
+    await problem.edit(domainId, pid, { hidden: false }, { autoUnhide: true });
 }
 
 async function preparePaperAutoHide(domainId: string, tdoc: Tdoc, pids: number[], actor: Handler['user']) {

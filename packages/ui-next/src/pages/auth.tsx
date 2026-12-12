@@ -1,3 +1,5 @@
+import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, MailCheck, UserRound } from 'lucide-react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { FormField } from '@/components/ui/form';
@@ -14,151 +16,273 @@ interface AuthPageData {
   signingAuthLinks?: { login: string; register: string; lostpass: string; oauth: Record<string, string> };
 }
 
-function SigningReturnInput({ data }: { data: AuthPageData }) {
-  return data.signingReturn ? <input type="hidden" name="collectSign" value={data.signingReturn} /> : null;
+function useAuth() {
+  const { page, urls, domain } = useBootstrap();
+  const data = page.data as AuthPageData;
+  return {
+    data,
+    domain,
+    templateName: page.templateName,
+    login: data.signingAuthLinks?.login || urls.login,
+    register: data.signingAuthLinks?.register || urls.register,
+    lostpass: data.signingAuthLinks?.lostpass || '/lostpass',
+  };
 }
 
-function SigningAuthHint({ data }: { data: AuthPageData }) {
-  return data.signingReturn ? <Alert tone="info">登录 → 绑定身份 → 签署。完成后会自动返回知情书。</Alert> : null;
-}
-
-// 手机输入用 text-lg（--fs-lg = 16px）。1rem 等于根字号 --fs-md（14px），挡不住 iOS 聚焦放大。
-const AUTH_INPUT_CLASS = 'text-lg md:text-sm';
-
-// 结构测试按每个 return 的源码字面量检查，Page / PageHeader / Panel 必须写在函数体内。
-export function LoginPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-  const oauth = data.oauth;
+function PasswordField({ confirm, autoFocus, lostpass }: { confirm?: boolean; autoFocus?: boolean; lostpass?: string }) {
+  const [visible, setVisible] = useState(false);
+  const current = !!lostpass;
+  const name = confirm ? 'verifyPassword' : 'password';
+  const label = confirm ? '确认密码' : current ? '密码' : '新密码';
+  const VisibilityIcon = visible ? EyeOff : Eye;
 
   return (
-    <Page width="form">
-      <PageHeader title="登录 Krypton" description={bs.domain.name} />
-      <SigningAuthHint data={data} />
-      <Panel>
-        <form method="post" className="flex flex-col gap-5">
-            <SigningReturnInput data={data} />
-          <FormField label="用户名或邮箱" htmlFor="uname">
-            <Input id="uname" name="uname" autoComplete="username" autoFocus required size="lg" className={AUTH_INPUT_CLASS} />
-          </FormField>
-          <FormField label="密码" htmlFor="password">
-            <Input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              size="lg"
-              className={AUTH_INPUT_CLASS}
-            />
-          </FormField>
-          <Button type="submit" variant="primary" size="lg" className="w-full sm:w-auto">
-            登录
-          </Button>
-        </form>
-        <div className="mt-4 flex items-center justify-between text-sm">
-          <a href={data.signingAuthLinks?.register || bs.urls.register} className="text-brand-fg underline-offset-4 hover:underline">
-            注册账号
-          </a>
-          <a href={data.signingAuthLinks?.lostpass || '/lostpass'} className="text-fg-muted hover:text-brand-fg">
-            忘记密码?
-          </a>
+    <div className="relative">
+      <FormField label={label} htmlFor={name}>
+        <Input
+          id={name}
+          name={name}
+          type={visible ? 'text' : 'password'}
+          autoFocus={autoFocus}
+          autoComplete={current ? 'current-password' : 'new-password'}
+          placeholder={confirm ? '再次输入密码' : current ? '输入密码' : '设置新密码'}
+          required
+          size="lg"
+          leading={<LockKeyhole aria-hidden="true" />}
+          trailing={(
+            <Button
+              type="button"
+              variant="ghost"
+              iconOnly
+              className="-mr-2"
+              aria-label={`${visible ? '隐藏' : '显示'}${label}`}
+              aria-pressed={visible}
+              onClick={() => setVisible(!visible)}
+            >
+              <VisibilityIcon aria-hidden="true" />
+            </Button>
+          )}
+        />
+      </FormField>
+      {lostpass ? <a href={lostpass} className="absolute top-0 right-0 text-sm text-brand-fg">忘记密码？</a> : null}
+    </div>
+  );
+}
+
+function AccountField({ create = false }: { create?: boolean }) {
+  return (
+    <FormField label={create ? '用户名' : '账号'} htmlFor="uname">
+      <Input
+        id="uname"
+        name="uname"
+        autoComplete="username"
+        autoFocus
+        required
+        size="lg"
+        leading={<UserRound aria-hidden="true" />}
+        placeholder={create ? '设置你的用户名' : '用户名或邮箱'}
+      />
+    </FormField>
+  );
+}
+
+function EmailField() {
+  return (
+    <FormField label="邮箱" htmlFor="mail">
+      <Input
+        id="mail"
+        name="mail"
+        type="email"
+        autoComplete="email"
+        autoFocus
+        required
+        size="lg"
+        leading={<Mail aria-hidden="true" />}
+        placeholder="输入邮箱地址"
+      />
+    </FormField>
+  );
+}
+
+interface AuthFormProps {
+  title: string;
+  description: ReactNode;
+  submit: string;
+  children: ReactNode;
+  footer: ReactNode;
+  providers?: ReactNode;
+}
+
+function AuthForm({ title, description, submit, children, footer, providers }: AuthFormProps) {
+  const { data } = useAuth();
+  const [phase, setPhase] = useState<'idle' | 'pending' | 'loading'>('idle');
+  const pending = phase !== 'idle';
+
+  // Native POST navigation can restore the same form from the back-forward cache.
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(() => setPhase('loading'), 300);
+    const reset = () => setPhase('idle');
+    window.addEventListener('pageshow', reset);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pageshow', reset);
+    };
+  }, [pending]);
+
+  function submitForm(event: FormEvent<HTMLFormElement>) {
+    const { elements } = event.currentTarget;
+    const password = elements.namedItem('password');
+    const verify = elements.namedItem('verifyPassword');
+    if (verify instanceof HTMLInputElement && password instanceof HTMLInputElement && password.value !== verify.value) {
+      event.preventDefault();
+      verify.setCustomValidity('两次输入的密码不一致。');
+      verify.reportValidity();
+      return;
+    }
+    setPhase('pending');
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader title={title} description={description} />
+      {data.signingReturn ? <Alert tone="info">登录并绑定身份后，将返回知情书签署页。</Alert> : null}
+      <form
+        method="post"
+        className="flex flex-col gap-5 lg:mt-2"
+        onSubmit={submitForm}
+        onInput={(event) => {
+          if (pending) setPhase('idle');
+          const verify = event.currentTarget.elements.namedItem('verifyPassword');
+          if (verify instanceof HTMLInputElement) verify.setCustomValidity('');
+        }}
+      >
+        {data.signingReturn ? <input type="hidden" name="collectSign" value={data.signingReturn} /> : null}
+        {children}
+        <Button type="submit" variant="primary" size="lg" className="mt-1 w-full disabled:opacity-100" disabled={pending} loading={phase === 'loading'}>
+          {submit}
+          <ArrowRight aria-hidden="true" className="auth-arrow" />
+        </Button>
+      </form>
+      {providers}
+      <p className="text-center text-fg-muted">{footer}</p>
+    </div>
+  );
+}
+
+export function LoginPage() {
+  const { data, domain, register, lostpass } = useAuth();
+  return (
+    <AuthForm
+      title="欢迎回来"
+      description={domain.id === 'system' ? '登录你的 Krypton 账号' : <>登录到 <span className="break-all">{domain.name}</span></>}
+      submit="登录"
+      footer={<>还没有账号？ <a href={register} className="font-medium text-brand-fg">立即注册</a></>}
+      providers={data.oauth?.length ? (
+        <div className="flex flex-col gap-3">
+          <p className="text-center text-xs text-fg-subtle">其他登录方式</p>
+          {data.oauth.map((item) => (
+            <Button key={item.type} asChild variant="secondary" size="lg">
+              <a href={data.signingAuthLinks ? data.signingAuthLinks.oauth[item.type] : `/oauth/${item.type}/login`}>{item.name || item.type}</a>
+            </Button>
+          ))}
         </div>
-      </Panel>
-      {oauth && oauth.length > 0 ? (
-        <Panel title="第三方登录">
-          <div className="flex flex-wrap justify-center gap-2">
-            {oauth.map((item) => (
-              <Button key={item.type} asChild variant="secondary">
-                <a href={data.signingAuthLinks ? data.signingAuthLinks.oauth[item.type] : `/oauth/${item.type}/login`}>{item.name || item.type}</a>
-              </Button>
-            ))}
-          </div>
-        </Panel>
       ) : null}
-    </Page>
+    >
+      <AccountField />
+      <PasswordField lostpass={lostpass} />
+    </AuthForm>
   );
 }
 
 export function RegisterPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-  const tpl = bs.page.templateName;
+  const { data, login, domain, templateName } = useAuth();
+  const footer = <>已有账号？ <a href={login} className="font-medium text-brand-fg">去登录</a></>;
 
-  if (tpl === 'user_register_with_code.html') {
-    const mail = (bs.page.data as AuthPageData).mail || '';
+  if (templateName === 'user_register_with_code.html') {
     return (
-      <Page width="form">
-        <PageHeader title="完成注册" description={mail ? <span className="break-all">{mail}</span> : undefined} />
-        <SigningAuthHint data={data} />
-        <Panel>
-          <form method="post" className="flex flex-col gap-5">
-            <SigningReturnInput data={data} />
-            <FormField label="用户名" htmlFor="uname">
-              <Input
-                id="uname"
-                name="uname"
-                autoComplete="username"
-                autoFocus
-                required
-                placeholder="设置你的用户名"
-                size="lg"
-                className={AUTH_INPUT_CLASS}
-              />
-            </FormField>
-            <FormField label="密码" htmlFor="password">
-              <Input
-                id="password"
-                name="password"
-                type="password"
-                autoComplete="new-password"
-                required
-                size="lg"
-                className={AUTH_INPUT_CLASS}
-              />
-            </FormField>
-            <FormField label="确认密码" htmlFor="verifyPassword">
-              <Input
-                id="verifyPassword"
-                name="verifyPassword"
-                type="password"
-                autoComplete="new-password"
-                required
-                size="lg"
-                className={AUTH_INPUT_CLASS}
-              />
-            </FormField>
-            <Button type="submit" variant="primary" className="w-full sm:w-auto">
-              注册
-            </Button>
-          </form>
-        </Panel>
-      </Page>
+      <AuthForm
+        title="完成注册"
+        description={data.mail ? <span className="break-all">{data.mail}</span> : '设置你的用户名和密码。'}
+        submit="完成注册"
+        footer={footer}
+      >
+        <AccountField create />
+        <PasswordField />
+        <PasswordField confirm />
+      </AuthForm>
     );
   }
-
   return (
-    <Page width="form">
-      <PageHeader title="注册 Krypton" description={bs.domain.name} />
-      <SigningAuthHint data={data} />
-      <Panel>
-        <form method="post" className="flex flex-col gap-5">
-            <SigningReturnInput data={data} />
-          <FormField label="邮箱" htmlFor="mail">
-            <Input id="mail" name="mail" type="email" autoComplete="email" autoFocus required size="lg" className={AUTH_INPUT_CLASS} />
-          </FormField>
-          <Button type="submit" variant="primary" className="w-full sm:w-auto">
-            发送验证邮件
-          </Button>
-        </form>
-        <div className="mt-4 text-center text-sm">
-          <span className="text-fg-muted">已有账号？</span>{' '}
-          <a href={data.signingAuthLinks?.login || bs.urls.login} className="text-brand-fg underline-offset-4 hover:underline">
-            去登录
-          </a>
-        </div>
-      </Panel>
-    </Page>
+    <AuthForm
+      title="创建账号"
+      description={domain.id === 'system' ? '我们会向这个邮箱发送验证链接。' : <>使用邮箱注册 <span className="break-all">{domain.name}</span> 账号。</>}
+      submit="发送验证邮件"
+      footer={footer}
+    >
+      <EmailField />
+    </AuthForm>
+  );
+}
+
+export function LostPasswordPage() {
+  const { login } = useAuth();
+  return (
+    <AuthForm
+      title="找回密码"
+      description="输入注册时使用的邮箱。"
+      submit="发送重置邮件"
+      footer={<a href={login} className="text-brand-fg">返回登录</a>}
+    >
+      <EmailField />
+    </AuthForm>
+  );
+}
+
+function MailSent({ registration }: { registration: boolean }) {
+  const { data, login, register, lostpass } = useAuth();
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex size-12 items-center justify-center rounded-lg bg-brand-soft text-brand-fg">
+        <MailCheck className="auth-receipt size-6" aria-hidden="true" />
+      </div>
+      <PageHeader
+        title={registration ? '验证邮件已发送' : '重置邮件已发送'}
+        description={(
+          <>
+            {data.mail ? <>邮件已发送至 <strong className="break-all">{data.mail}</strong>。</> : null}
+            请打开邮件中的链接{registration ? '完成注册' : '重置密码'}。
+          </>
+        )}
+      />
+      <div className="flex items-center justify-center gap-5">
+        <a href={registration ? register : lostpass} className="text-brand-fg">更换邮箱</a>
+        <a href={login} className="text-brand-fg">返回登录</a>
+      </div>
+    </div>
+  );
+}
+
+export function RegisterMailSentPage() {
+  return <MailSent registration />;
+}
+
+export function LostPasswordMailSentPage() {
+  return <MailSent registration={false} />;
+}
+
+export function LostPasswordWithCodePage() {
+  const { data, login } = useAuth();
+  return (
+    <AuthForm
+      title="重置密码"
+      description={data.uname ? <>为 <span className="break-all">{data.uname}</span> 设置新密码。</> : '为你的账号设置新密码。'}
+      submit="重置密码"
+      footer={<a href={login} className="text-brand-fg">返回登录</a>}
+    >
+      <PasswordField autoFocus />
+      <PasswordField confirm />
+    </AuthForm>
   );
 }
 
@@ -179,126 +303,6 @@ export function LogoutPage() {
             </Button>
           </form>
         </div>
-      </Panel>
-    </Page>
-  );
-}
-
-export function LostPasswordPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-
-  return (
-    <Page width="form">
-      <PageHeader title="找回密码" description="输入你注册时使用的邮箱" />
-      <Panel>
-        <form method="post" className="flex flex-col gap-5">
-            <SigningReturnInput data={data} />
-          <FormField label="邮箱" htmlFor="mail">
-            <Input id="mail" name="mail" type="email" autoFocus required size="lg" className={AUTH_INPUT_CLASS} />
-          </FormField>
-          <Button type="submit" variant="primary" className="w-full sm:w-auto">
-            发送重置邮件
-          </Button>
-        </form>
-        <div className="mt-4 text-center text-sm">
-          <a href={data.signingAuthLinks?.login || bs.urls.login} className="text-brand-fg underline-offset-4 hover:underline">
-            返回登录
-          </a>
-        </div>
-      </Panel>
-    </Page>
-  );
-}
-
-export function RegisterMailSentPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-  const mail = (bs.page.data as AuthPageData).mail || '';
-
-  return (
-    <Page width="form">
-      <PageHeader title="验证邮件已发送" />
-      <Panel>
-        <Alert tone="info">
-          我们已向 <strong className="break-all">{mail}</strong> 发送了一封验证邮件，请查看你的收件箱并点击链接完成注册。
-        </Alert>
-        <div className="mt-4">
-          <Button asChild variant="secondary">
-            <a href={data.signingAuthLinks?.login || bs.urls.login}>返回登录</a>
-          </Button>
-        </div>
-      </Panel>
-    </Page>
-  );
-}
-
-export function LostPasswordMailSentPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-  const mail = (bs.page.data as AuthPageData).mail || '';
-
-  return (
-    <Page width="form">
-      <PageHeader title="重置邮件已发送" />
-      <Panel>
-        <Alert tone="info">
-          {mail ? (
-            <>
-              我们已向 <strong className="break-all">{mail}</strong> 发送了一封密码重置邮件，请查看收件箱并按邮件中的链接继续。
-            </>
-          ) : (
-            '如果邮箱匹配已有账号，我们会发送密码重置链接，请稍后查看收件箱。'
-          )}
-        </Alert>
-        <div className="mt-4">
-          <Button asChild variant="secondary">
-            <a href={data.signingAuthLinks?.login || bs.urls.login}>返回登录</a>
-          </Button>
-        </div>
-      </Panel>
-    </Page>
-  );
-}
-
-export function LostPasswordWithCodePage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as AuthPageData;
-  const uname = (bs.page.data as AuthPageData).uname || '';
-
-  return (
-    <Page width="form">
-      <PageHeader title="重置密码" description={uname ? `用户: ${uname}` : undefined} />
-      <Panel>
-        <form method="post" className="flex flex-col gap-5">
-            <SigningReturnInput data={data} />
-          <FormField label="新密码" htmlFor="password">
-            <Input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="new-password"
-              autoFocus
-              required
-              size="lg"
-              className={AUTH_INPUT_CLASS}
-            />
-          </FormField>
-          <FormField label="确认密码" htmlFor="verifyPassword">
-            <Input
-              id="verifyPassword"
-              name="verifyPassword"
-              type="password"
-              autoComplete="new-password"
-              required
-              size="lg"
-              className={AUTH_INPUT_CLASS}
-            />
-          </FormField>
-          <Button type="submit" variant="primary" className="w-full sm:w-auto">
-            重置密码
-          </Button>
-        </form>
       </Panel>
     </Page>
   );

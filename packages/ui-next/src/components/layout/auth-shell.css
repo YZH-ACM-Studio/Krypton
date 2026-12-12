@@ -1,0 +1,180 @@
+@reference '../../styles.css';
+
+.auth-shell {
+  --inset-x: 1.5rem;
+  --inset-y: max(1.5rem, env(safe-area-inset-top));
+  position: relative;
+  min-height: 100%;
+
+  @variant md {
+    --inset-x: clamp(1.5rem, 3.6vw, 4.25rem);
+    --inset-y: clamp(1.5rem, 4.6dvh, 3.5rem);
+    display: grid;
+    grid-template-columns: 46% minmax(0, 1fr);
+  }
+  @variant lg { grid-template-columns: 53% minmax(0, 1fr); }
+}
+
+.auth-landscape {
+  position: relative;
+  overflow: hidden;
+  height: clamp(10rem, 29svh, 18.75rem);
+  background: var(--brand-solid);
+  @variant short { height: clamp(6rem, 22svh, 11rem); }
+  @variant md { height: auto; }
+}
+
+/* The four pixel-art layers share a 740 × 500 grid. */
+.auth-sky, .auth-island, .auth-sky::after, .auth-island::before, .auth-island::after {
+  position: absolute;
+  inset: 0;
+  background-position: 50% 35%;
+  background-repeat: no-repeat;
+  background-size: cover;
+  image-rendering: pixelated;
+  pointer-events: none;
+  @variant md { background-position: center; }
+}
+
+.auth-sky { background-image: url('../../assets/auth/sky-day.webp'); }
+.auth-sky::after, .auth-island::before, .auth-island::after {
+  content: '';
+  transition: opacity var(--dur-4) var(--motion-ease-standard);
+}
+.auth-sky::after { background-image: url('../../assets/auth/sky-night.webp'); }
+.auth-island::before { background-image: url('../../assets/auth/academy-day.webp'); }
+.auth-island::after { background-image: url('../../assets/auth/academy-night.webp'); }
+
+/* Keep the tower and waterfall visible in a shallow landscape header. */
+.auth-island::before, .auth-island::after {
+  background-size: auto clamp(100%, 100vw * 500 / 740, 150%);
+  @variant md { background-size: auto min(100%, 100vw); }
+  @variant lg { background-size: cover; }
+}
+
+.auth-sky::after, .auth-island::after { opacity: 0; }
+.dark .auth-sky::after, .dark .auth-island::after { opacity: 1; }
+.dark .auth-island::before { opacity: 0; }
+
+.auth-brand {
+  --tint: var(--brand-solid-hover);
+  @variant dark { --tint: var(--scrim); }
+  position: absolute;
+  inset: 0 0 auto;
+  padding: var(--inset-y) var(--inset-x) 2rem;
+  background: linear-gradient(var(--tint), color-mix(in srgb, var(--tint) 82%, transparent) 54%, transparent);
+  @variant md { background: none; }
+}
+
+.auth-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--on-brand);
+  font-size: var(--fs-xl);
+  font-weight: 680;
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+  @variant lg { font-size: var(--fs-2xl); gap: 0.625rem; }
+}
+
+.auth-wordmark svg { width: 1.23em; height: 1.23em; stroke-width: 2.15; }
+.auth-theme {
+  position: absolute;
+  top: calc(var(--inset-y) - 0.25rem);
+  right: var(--inset-x);
+  @variant md { top: var(--inset-y); }
+}
+.auth-theme button {
+  color: var(--on-brand);
+  background: var(--scrim);
+  @variant md {
+    color: var(--fg-muted);
+    background: transparent;
+    &:hover { color: var(--fg); background: var(--surface-hover); }
+  }
+}
+.auth-theme svg { width: 1.2rem; height: 1.2rem; }
+
+.auth-content {
+  display: grid;
+  place-items: center;
+  padding: 2.25rem var(--inset-x) max(2rem, env(safe-area-inset-bottom));
+  @variant short { padding-block-start: 1.5rem; }
+  @variant md { padding: min(10svh, 5.75rem) 2.375rem min(12svh, 6.5rem); }
+  @variant lg { padding-inline: clamp(2.5rem, 5vw, 7.75rem); }
+}
+
+.auth-body {
+  width: min(100%, 25.625rem);
+  min-width: 0;
+  @variant lg { width: min(100%, 23.5rem); }
+}
+.auth-body [data-slot="page-header"] { padding: 0; border: 0; }
+.auth-body h1 {
+  font-size: var(--fs-2xl);
+  font-weight: 660;
+  line-height: 1.34;
+  @variant lg { font-size: var(--fs-3xl); }
+}
+.auth-body [data-slot="page-header"] p { font-size: var(--fs-md); margin-top: 0.5rem; }
+.auth-body [data-slot="input-shell"], .auth-body button[type="submit"] { height: 2.875rem; }
+.auth-body label { font-size: var(--fs-md); }
+.auth-body input {
+  font-size: var(--fs-lg);
+  @variant lg { font-size: var(--fs-md); }
+}
+.auth-body a:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 0.25rem; }
+
+.auth-shell button:active { @variant motion-reduce { scale: 1; } }
+.auth-shell button[aria-busy="true"] svg { @variant motion-reduce { animation: none; } }
+
+@variant motion-safe {
+  .auth-island { transition: transform var(--dur-4) var(--motion-ease-out); }
+  .auth-shell:has(form:focus-within) .auth-island { transform: translateY(-0.6%); }
+  .auth-body [data-slot="input-shell"]:focus-within > span:first-child svg {
+    color: var(--brand-fg);
+    animation: auth-focus var(--dur-3) var(--motion-ease-standard);
+  }
+  .auth-theme button:focus svg, .auth-body [aria-pressed]:focus svg {
+    animation: auth-toggle var(--dur-2) var(--motion-ease-out);
+  }
+  .auth-body button[type="submit"]:is(:hover, :focus-visible) .auth-arrow,
+  .auth-receipt path:last-child {
+    animation: auth-draw var(--dur-4) var(--motion-ease-out);
+  }
+  .auth-landscape::after {
+    content: '';
+    position: absolute;
+    left: 66%;
+    top: 15%;
+    width: 10%;
+    height: 2px;
+    opacity: 0;
+    background: linear-gradient(90deg, var(--on-brand), transparent);
+    pointer-events: none;
+  }
+  .auth-shell:has(input[autocomplete$="password"]:focus) .auth-landscape::after {
+    animation: auth-meteor var(--dur-4) linear;
+  }
+}
+
+@keyframes auth-focus {
+  0% { transform: scale(0.9); }
+  60% { transform: scale(1.08); }
+}
+
+@keyframes auth-toggle {
+  from { opacity: 0.4; transform: rotate(-18deg); }
+}
+
+@keyframes auth-draw {
+  from { stroke-dasharray: 24; stroke-dashoffset: 24; }
+  to { stroke-dasharray: 24; stroke-dashoffset: 0; }
+}
+
+@keyframes auth-meteor {
+  0% { opacity: 0; transform: rotate(-31deg) translateX(55%) scaleX(0.3); }
+  40% { opacity: 0.85; }
+  100% { opacity: 0; transform: rotate(-31deg) translateX(-120%); }
+}

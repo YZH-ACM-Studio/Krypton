@@ -28,14 +28,8 @@ const GENERIC = 'src/pages/generic.tsx';
 const TOKENS = 'src/design/tokens.css';
 const STYLES = 'src/styles.css';
 
-const AUTH_PAGES = [
-  'LoginPage',
-  'RegisterPage',
+const ACCOUNT_PAGES = [
   'LogoutPage',
-  'LostPasswordPage',
-  'RegisterMailSentPage',
-  'LostPasswordMailSentPage',
-  'LostPasswordWithCodePage',
   'UserDeletePendingPage',
   'ChangeMailSentPage',
 ] as const;
@@ -70,10 +64,6 @@ function returnChunks(body: string): string[] {
 function attrValue(tag: string, name: string): string {
   const match = new RegExp(`\\b${name}=(?:"([^"]*)"|'([^']*)'|\\{["']([^"']*)["']\\})`).exec(tag);
   return match?.[1] ?? match?.[2] ?? match?.[3] ?? '';
-}
-
-function classTokens(tag: string): string[] {
-  return attrValue(tag, 'className').split(/\s+/).filter((token) => token.length > 0);
 }
 
 function utilityFontPx(styles: string, tokens: string): Map<string, number> {
@@ -140,7 +130,7 @@ describe('s20 auth, error, sudo, redeem and small pages', () => {
     expectPageStructure(AUTH, {
       widths: ['form'],
       workspace: 'forbidden',
-      minPageHeaders: 9,
+      minPageHeaders: 5,
     });
   });
 
@@ -192,24 +182,12 @@ describe('s20 auth, error, sudo, redeem and small pages', () => {
     });
   });
 
-  it('auth 每个导出页面是 Page width=form、PageHeader 和 Panel，且不做全屏居中', () => {
-    assertShellForm(AUTH, AUTH_PAGES);
+  it('退出、注销等待和更换邮箱仍使用站内表单页', () => {
+    assertShellForm(AUTH, ACCOUNT_PAGES);
   });
 
   it('sudo 每个导出页面是 Page width=form、PageHeader 和 Panel，且不做全屏居中', () => {
     assertShellForm(SUDO, SUDO_PAGES);
-  });
-
-  it('登录主按钮是 primary 大按钮，窄屏撑满，sm 起按内容宽度', () => {
-    const body = functionBody(readSource(AUTH), 'LoginPage');
-    const matched = findOpenTags(body, 'Button').some((tag) => (
-      attrValue(tag.text, 'type') === 'submit'
-      && attrValue(tag.text, 'variant') === 'primary'
-      && attrValue(tag.text, 'size') === 'lg'
-      && classTokens(tag.text).includes('w-full')
-      && classTokens(tag.text).includes('sm:w-auto')
-    ));
-    expect(matched).toBe(true);
   });
 
   it('错误页用 Page width=form 包住带 AlertTriangle 的 EmptyState，且不做全屏居中', () => {

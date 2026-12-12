@@ -232,6 +232,17 @@ const AdminVigilOverviewPage = lazyPage(loadVigil, 'AdminVigilOverviewPage');
 const AboutPage = lazyPage(loadWiki, 'AboutPage');
 const WikiHelpPage = lazyPage(loadWiki, 'WikiHelpPage');
 
+export const AUTH_PAGES = {
+  'user_login.html': LoginPage,
+  'telegram_login.html': TelegramLoginPage,
+  'user_register.html': RegisterPage,
+  'user_register_with_code.html': RegisterPage,
+  'user_register_mail_sent.html': RegisterMailSentPage,
+  'user_lostpass.html': LostPasswordPage,
+  'user_lostpass_mail_sent.html': LostPasswordMailSentPage,
+  'user_lostpass_with_code.html': LostPasswordWithCodePage,
+};
+
 const PAGE_MAP: Record<string, PageComponent> = {
   // Home
   'main.html': KryptonHomePage,
@@ -326,15 +337,8 @@ const PAGE_MAP: Record<string, PageComponent> = {
   'blog_edit.html': BlogEditPage,
 
   // Auth
-  'user_login.html': LoginPage,
-  'telegram_login.html': TelegramLoginPage,
-  'user_register.html': RegisterPage,
-  'user_register_with_code.html': RegisterPage,
-  'user_register_mail_sent.html': RegisterMailSentPage,
+  ...AUTH_PAGES,
   'user_logout.html': LogoutPage,
-  'user_lostpass.html': LostPasswordPage,
-  'user_lostpass_mail_sent.html': LostPasswordMailSentPage,
-  'user_lostpass_with_code.html': LostPasswordWithCodePage,
   'user_sudo.html': SudoPage,
   'user_sudo_redirect.html': SudoRedirectPage,
   'user_delete_pending.html': UserDeletePendingPage,
@@ -487,12 +491,16 @@ export function preloadTemplate(templateName: string): void {
   void PRELOAD_BY_COMPONENT.get(component)?.();
 }
 
-export function PageResolver() {
+export function PageContent() {
   const bs = useBootstrap();
   const Component = PAGE_MAP[bs.page.templateName] || GenericPage;
+  return <Component />;
+}
+
+export function PageResolver() {
   return (
     <Suspense fallback={<div className="min-h-screen bg-bg" aria-busy="true" />}>
-      <Component />
+      <PageContent />
     </Suspense>
   );
 }

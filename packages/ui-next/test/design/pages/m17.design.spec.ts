@@ -131,17 +131,10 @@ describe('m17 redemption codes, real-name pass and plugin pages', () => {
     expect(quotedAttr(root, 'width', 'form')).toBe(true);
   });
 
-  it('telegram 登录页在应用壳内使用 Page width="form"，不做全屏居中', () => {
+  it('独立登录页承载 Telegram 授权组件和标题', () => {
     const body = functionBody(readSource(PLUGINS), 'TelegramLoginPage');
-    expect(body.length).toBeGreaterThan(0);
-    const root = returnedOpenTag(body);
-    expect(isTag(root, 'Page')).toBe(true);
-    expect(quotedAttr(root, 'width', 'form')).toBe(true);
-    expect(findOpenTags(body, 'Page').length).toBeGreaterThan(0);
-    expect(findOpenTags(body, 'h1').length).toBe(0);
-    expect(body).not.toMatch(/\bmin-h-dvh\b/);
-    expect(body).not.toMatch(/\bplace-items-center\b/);
-    expect(findOpenTags(body, 'Panel').length).toBeGreaterThan(0);
+    expect(findOpenTags(body, 'Page')).toHaveLength(0);
+    expect(body).toContain('id="telegram-login-widget"');
     expect(headerCarries(body, '使用 Telegram 登录')).toBe(true);
   });
 

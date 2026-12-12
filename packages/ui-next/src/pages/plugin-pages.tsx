@@ -134,13 +134,11 @@ export function TelegramLoginPage() {
   }, [botLogin]);
 
   return (
-    <Page width="form">
+    <div className="flex flex-col gap-6">
       <PageHeader title="使用 Telegram 登录" description="请在弹出的 Telegram 授权组件中确认身份。" />
-      <Panel>
-        <div id="telegram-login-widget" className="min-h-10 w-full min-w-0 overflow-x-auto" />
-        {!botLogin ? <p className="mt-4 text-sm text-danger-fg">Telegram Bot 尚未配置。</p> : null}
-      </Panel>
-    </Page>
+      <div id="telegram-login-widget" className="min-h-10 w-full min-w-0 overflow-x-auto" />
+      {!botLogin ? <p className="text-sm text-danger-fg">Telegram Bot 尚未配置。</p> : null}
+    </div>
   );
 }
 

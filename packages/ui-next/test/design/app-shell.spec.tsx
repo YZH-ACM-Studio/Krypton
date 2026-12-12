@@ -13,6 +13,7 @@ const SHELL_FILES = [
   'src/router.tsx',
   'src/main.tsx',
   'src/components/layout/sidebar.tsx',
+  'src/components/layout/auth-shell.tsx',
   'src/components/layout/footer.tsx',
 ] as const;
 const SIDEBAR_KEY = 'krypton:sidebar-collapsed';
@@ -123,10 +124,10 @@ function installFetch(): void {
   globalThis.fetch = fetchMock as typeof fetch;
 }
 
-async function renderShell(): Promise<void> {
+async function renderShell(bootstrap = shellBootstrap()): Promise<void> {
   await router.load();
   render(
-    <BootstrapProvider bootstrap={shellBootstrap()}>
+    <BootstrapProvider bootstrap={bootstrap}>
       <RouterProvider router={router} />
     </BootstrapProvider>,
   );
@@ -185,6 +186,101 @@ describe('app shell source', () => {
 
   it('is clean under design-gate --file', () => {
     expectGateClean([...SHELL_FILES]);
+  });
+});
+
+describe('independent account entry', () => {
+  async function openEntry(templateName: string, data: unknown = {}) {
+    installMatchMedia(1366);
+    const bs = shellBootstrap();
+    bs.user.signedIn = false;
+    bs.page = { templateName, data };
+    await renderShell(bs);
+    await screen.findByRole('link', { name: 'Krypton 首页' });
+  }
+
+  it.each([
+    ['user_login.html', '欢迎回来'],
+    ['user_register.html', '创建账号'],
+    ['user_register_with_code.html', '完成注册'],
+    ['user_register_mail_sent.html', '验证邮件已发送'],
+    ['user_lostpass.html', '找回密码'],
+    ['user_lostpass_mail_sent.html', '重置邮件已发送'],
+    ['user_lostpass_with_code.html', '重置密码'],
+    ['telegram_login.html', '使用 Telegram 登录'],
+  ])('renders %s without the main navigation', async (templateName, title) => {
+    await openEntry(templateName);
+    await screen.findByRole('heading', { name: title, level: 1 });
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+    expect(document.querySelector('aside, footer, [data-slot="page"]')).toBeNull();
+    expect(screen.getByRole('button', { name: '切换主题' })).toBeTruthy();
+  });
+
+  it('keeps native login fields, signing context and provider URLs with a fixed-width submit target', async () => {
+    const path = '/collect/sign/demo';
+    await openEntry('user_login.html', {
+      signingReturn: path,
+      signingAuthLinks: { login: '/sign/login', register: '/sign/register', lostpass: '/sign/reset', oauth: { example: '/sign/oauth' } },
+      oauth: [{ type: 'example', name: '校园账号' }],
+    });
+    const submit = await screen.findByRole('button', { name: '登录' });
+    expect(submit.dataset.variant).toBe('primary');
+    expect(submit.dataset.size).toBe('lg');
+    expect(classTokens(submit)).toContain('w-full');
+    expect(submit.getAttribute('type')).toBe('submit');
+    const form = submit.closest('form')!;
+    expect(form.method).toBe('post');
+    expect(form.hasAttribute('action')).toBe(false);
+    const password = screen.getByLabelText('密码');
+    expect(password.getAttribute('autocomplete')).toBe('current-password');
+    fireEvent.change(screen.getByLabelText('账号'), { target: { value: 'alice' } });
+    fireEvent.change(password, { target: { value: 'sample' } });
+    fireEvent.click(screen.getByRole('button', { name: '显示密码' }));
+    expect(password.getAttribute('type')).toBe('text');
+    fireEvent.click(screen.getByRole('button', { name: '隐藏密码' }));
+    expect(password.getAttribute('type')).toBe('password');
+    expect(Object.fromEntries(new FormData(form))).toEqual({ uname: 'alice', password: 'sample', collectSign: path });
+    expect(screen.getByText('立即注册').getAttribute('href')).toBe('/sign/register');
+    expect(screen.getByText('忘记密码？').getAttribute('href')).toBe('/sign/reset');
+    expect(screen.getByText('校园账号').getAttribute('href')).toBe('/sign/oauth');
+    fireEvent.submit(form);
+    expect(submit.hasAttribute('disabled')).toBe(true);
+    fireEvent(window, new Event('pageshow'));
+    expect(submit.hasAttribute('disabled')).toBe(false);
+    fireEvent.submit(form);
+    fireEvent.input(password, { target: { value: 'new sample' } });
+    expect(submit.hasAttribute('disabled')).toBe(false);
+  });
+
+  it.each(['user_register_with_code.html', 'user_lostpass_with_code.html'])('checks confirmation for %s and accepts corrections', async (templateName) => {
+    await openEntry(templateName, { mail: 'a@example.org', uname: 'alice' });
+    const first = await screen.findByLabelText('新密码');
+    const second = screen.getByLabelText<HTMLInputElement>('确认密码');
+    const form = second.form!;
+    expect(first.getAttribute('autocomplete')).toBe('new-password');
+    expect(second.name).toBe('verifyPassword');
+    fireEvent.input(first, { target: { value: 'example' } });
+    fireEvent.input(second, { target: { value: 'different' } });
+    expect(fireEvent.submit(form)).toBe(false);
+    expect(second.validationMessage).toContain('不一致');
+    fireEvent.input(first, { target: { value: 'different' } });
+    expect(second.validity.valid).toBe(true);
+    expect(fireEvent.submit(form)).toBe(true);
+  });
+
+  it('keeps a failed login inside the same independent screen', async () => {
+    const original = window.location.href;
+    window.history.replaceState(null, '', '/d/class/login');
+    try {
+      await openEntry('error.html', {
+        error: { name: 'LoginError', errorCode: 'LoginError', code: 403, status: 403, message: '密码有误。', params: [] },
+      });
+      await screen.findByRole('button', { name: '返回' });
+      expect(screen.getByText('密码有误。')).toBeTruthy();
+      expect(screen.queryByLabelText('打开菜单')).toBeNull();
+    } finally {
+      window.history.replaceState(null, '', original);
+    }
   });
 });
 

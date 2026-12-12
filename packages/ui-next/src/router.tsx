@@ -14,7 +14,7 @@ import {
   Swords,
   User,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { AnnouncementPopover } from '@/components/announcement-popover';
 import { ExamContestShell, examModeTidFromPath } from '@/components/layout/exam-shell';
 import { CollectPendingBadge } from '@/components/collect-pending-badge';
@@ -33,7 +33,11 @@ import { SimpleTooltip } from '@/components/ui/tooltip';
 import { useBootstrap } from '@/lib/bootstrap';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
-import { PageResolver } from '@/pages/resolver';
+import { AUTH_PAGES, PageContent, PageResolver } from '@/pages/resolver';
+
+const AuthShell = lazy(() => import('@/components/layout/auth-shell'));
+// A rejected form POST renders a shared error template at its original URL.
+const AUTH_PATH = /^\/(?:d\/[^/]+\/)?(?:login|(?:register|lostpass)(?:\/[^/]+)?|oauth\/[^/]+\/(?:login|callback))\/?$/;
 
 const SIDEBAR_KEY = 'krypton:sidebar-collapsed';
 const CHROME_HEIGHT_BEFORE_MEASURE_PX = 48;
@@ -233,12 +237,21 @@ function AppShell() {
   }
   // A failed exam-shell request still renders error.html. Keep that page
   // inside this contest. The main shell's home link must not be reachable.
-  const examTid = typeof window === 'undefined' ? null : examModeTidFromPath(window.location.pathname);
-  if (examTid && (bs.page.templateName === 'error.html' || bs.page.templateName === 'bsod.html')) {
+  const pathname = typeof window === 'undefined' ? '' : window.location.pathname;
+  const isError = bs.page.templateName === 'error.html' || bs.page.templateName === 'bsod.html';
+  const examTid = examModeTidFromPath(pathname);
+  if (examTid && isError) {
     return (
       <ExamContestShell>
         <PageResolver />
       </ExamContestShell>
+    );
+  }
+  if (Object.hasOwn(AUTH_PAGES, bs.page.templateName) || (isError && AUTH_PATH.test(pathname))) {
+    return (
+      <Suspense fallback={<div className="h-full bg-surface" aria-busy="true" />}>
+        <AuthShell><PageContent /></AuthShell>
+      </Suspense>
     );
   }
   return <DefaultAppShell />;

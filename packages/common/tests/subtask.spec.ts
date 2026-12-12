@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { readSubtasksFromFiles } from '../subtask';
+import { normalizeSubtasks, readSubtasksFromFiles } from '../subtask';
 
 interface Info {
     subtask: number;
@@ -38,6 +38,11 @@ describe('single case', () => {
     });
 });
 describe('subtask', () => {
+    it('keeps the full sum when an explicit case leaves a fractional remainder', () => {
+        const [task] = normalizeSubtasks([{ type: 'sum', score: 10, cases: [{ score: 2.5 }, {}, {}] }], (name) => name);
+        expect(task.cases.map((testcase) => testcase.score)).to.deep.equal([2.5, 3, 4.5]);
+    });
+
     it('1_1.in/1_1.out', () => {
         shouldFindTestcase(['1_1.in', '1_1.out'], { subtask: 1, id: 1 });
     });

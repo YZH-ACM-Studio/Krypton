@@ -77,11 +77,12 @@ const SubtaskMatcher: MatchRule[] = [
 ];
 
 function* getScore(totalScore: number, count: number) {
-    const base = Math.floor(totalScore / count);
-    const extra = count - (totalScore % count);
-    for (let i = 0; i < count; i++) {
-        if (i >= extra) yield base + 1;
-        else yield base;
+    let remaining = totalScore;
+    for (let left = count; left > 0; left--) {
+        // The last item also receives any fractional remainder from explicit scores.
+        const score = left === 1 ? remaining : Math.floor(remaining / left);
+        remaining -= score;
+        yield score;
     }
 }
 

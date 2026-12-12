@@ -1,6 +1,9 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CourseVideoPlayer } from '../../src/pages/course/video-player';
+import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap';
+import { CourseDetailPage } from '../../src/pages/course/detail';
+import { CourseVideoPlayer, type CourseVideoProgress } from '../../src/pages/course/video-player';
 import type { CourseStudentVideo } from '../../src/pages/course/types';
 
 const video: CourseStudentVideo = {
@@ -27,7 +30,11 @@ function mount(overrides: Partial<CourseStudentVideo> = {}) {
     requests.push(init.body);
     return respond(Number(init.body.get('position')));
   });
-  const view = render(<CourseVideoPlayer courseId="course" video={{ ...video, ...overrides }} />);
+  function Player() {
+    const [progress, setProgress] = useState<CourseVideoProgress>({ ...video, ...overrides });
+    return <CourseVideoPlayer courseId="course" video={{ ...video, ...overrides, ...progress }} onProgress={setProgress} />;
+  }
+  const view = render(<Player />);
   const player = view.container.querySelector('video')!;
   const tick = async (position: number) => {
     player.currentTime = position;
@@ -45,9 +52,106 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.history.replaceState(null, '', '/');
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+function mountReader(chapterDurationMs = video.durationMs) {
+  const unit = { pids: [], completedPids: [], content: '', progress: 0, doneCount: 0 };
+  const section = { ...unit, _id: 2, title: '练习小节', videos: [{ ...video, id: 'cv_section', durationMs: 18_000 }], totalCount: 1 };
+  const chapterVideo = { ...video, durationMs: chapterDurationMs };
+  const chapters = [
+    { ...unit, _id: 1, title: '第一章', videos: [chapterVideo], sections: [section], totalCount: 2, loosePids: [], tids: [] },
+    { ...unit, _id: 2, title: '第二章', videos: [], sections: [], totalCount: 0, loosePids: [], tids: [] },
+  ];
+  const bootstrap: KryptonBootstrap = {
+    appName: 'Krypton', siteName: 'Krypton', locale: 'zh_CN', theme: 'light', generatedAt: '2026-12-06T00:00:00Z',
+    user: { id: 7, name: 'student', signedIn: true } as KryptonBootstrap['user'],
+    domain: { id: 'classA', name: '班级', bulletin: '', avatar: '' }, urls: {} as KryptonBootstrap['urls'], udict: {},
+    page: { templateName: 'course_detail.html', data: {
+      tdoc: { docId: 'course', title: '数学', courseExam: { contestId: 'exam', gate: 'all' } },
+      courseExamContest: { docId: 'exam', title: '结业', formalRoundEntry: { canEnter: true, windowClosed: false, closesAt: null, nextStartUntil: null } },
+      chapters, canManage: false, view: 'overview', files: [],
+    } },
+  };
+  window.history.replaceState(null, '', '/d/classA/course/course');
+  const send = vi.fn<() => Promise<Response>>();
+  vi.stubGlobal('fetch', send);
+  const view = render(<BootstrapProvider bootstrap={bootstrap}><CourseDetailPage /></BootstrapProvider>);
+  const outline = within(screen.getByRole('navigation', { name: '章节目录' }));
+  const player = () => view.container.querySelector('video')!;
+  const end = async (position: number) => {
+    player().currentTime = position;
+    await act(async () => { fireEvent.ended(player()); });
+  };
+  return { send, outline, player, end };
+}
+
+describe('course reader progress', () => {
+  it('updates both chapter counters and exam eligibility only after the last confirmed video', async () => {
+    const { send, outline, end, player } = mountReader(12_000);
+    const ack = Promise.withResolvers<Response>();
+    send.mockResolvedValueOnce(Response.json({ lastPosition: 12, completed: true, coverageRatio: 1 }))
+      .mockReturnValueOnce(ack.promise)
+      .mockResolvedValueOnce(Response.json({ lastPosition: 18, completed: true, coverageRatio: 1 }));
+    expect(screen.getByText('还需看完 2 个视频')).toBeInTheDocument();
+    await end(12);
+    expect(screen.getByText('还需看完 1 个视频')).toBeInTheDocument();
+    expect(outline.getByRole('button', { name: /第一章/ })).toHaveTextContent('1/2');
+    expect(send).toHaveBeenCalledWith('/d/classA/course/course/video/cv_sample/progress', expect.anything());
+    fireEvent.click(outline.getByRole('button', { name: /练习小节/ }));
+    await end(16);
+    expect(screen.queryByRole('link', { name: '进入考试' })).not.toBeInTheDocument();
+    await act(async () => ack.resolve(Response.json({ lastPosition: 16, completed: true, coverageRatio: 16 / 18 })));
+    expect(screen.getByRole('link', { name: '进入考试' })).toHaveAttribute('href', '/d/classA/exam-mode/exam');
+    expect(outline.getByRole('button', { name: /练习小节/ })).toHaveTextContent('1/1');
+    await end(18);
+    expect(outline.getByRole('button', { name: /第一章/ })).toHaveTextContent('2/2');
+    fireEvent.click(outline.getByRole('button', { name: /第一章/ }));
+    expect(player().currentTime).toBe(12);
+  });
+
+  it('keeps the exam unlocked when an earlier player reports partial coverage after completion', async () => {
+    const { send, outline, end } = mountReader(12_000);
+    const earlier = Promise.withResolvers<Response>();
+    send.mockReturnValueOnce(earlier.promise)
+      .mockResolvedValueOnce(Response.json({ lastPosition: 18, completed: true, coverageRatio: 1 }))
+      .mockResolvedValueOnce(Response.json({ lastPosition: 12, completed: true, coverageRatio: 1 }));
+    await end(5);
+    fireEvent.click(outline.getByRole('button', { name: /练习小节/ }));
+    await end(18);
+    fireEvent.click(outline.getByRole('button', { name: /第一章/ }));
+    await end(12);
+    expect(screen.getByRole('link', { name: '进入考试' })).toBeInTheDocument();
+    await act(async () => earlier.resolve(Response.json({ lastPosition: 5, completed: false, coverageRatio: 5 / 12 })));
+    expect(screen.getByRole('link', { name: '进入考试' })).toBeInTheDocument();
+    expect(outline.getByRole('button', { name: /第一章/ })).toHaveTextContent('2/2');
+  });
+
+  it('retains a pending acknowledgment across chapters without accepting failed saves or seeking a playing video', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { send, outline, end, player } = mountReader();
+    const ack = Promise.withResolvers<Response>();
+    send.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(ack.promise)
+      .mockResolvedValueOnce(Response.json({ lastPosition: 16, completed: false, coverageRatio: 0.16 }));
+    await end(5);
+    expect(screen.getByText('还需看完 2 个视频')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('观看进度保存失败');
+    await end(10);
+    fireEvent.click(outline.getByRole('button', { name: /第二章/ }));
+    await act(async () => ack.resolve(Response.json({ lastPosition: 10, completed: false, coverageRatio: 0.1 })));
+    fireEvent.click(outline.getByRole('button', { name: /第一章/ }));
+    expect(player().currentTime).toBe(10);
+    player().currentTime = 16;
+    await act(async () => {
+      fireEvent.ended(player());
+      player().currentTime = 18;
+    });
+    expect(player().currentTime).toBe(18);
+    expect(screen.getByText(/已覆盖 16%/)).toBeInTheDocument();
+  });
 });
 
 describe('course video progress', () => {

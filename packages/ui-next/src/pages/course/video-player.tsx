@@ -2,6 +2,7 @@ import { isRecord } from '@hydrooj/common';
 import { useEffect, useRef, useState } from 'react';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import {
   clampPlaybackRate,
@@ -12,6 +13,13 @@ import {
   shouldBlockForwardSeek,
 } from '@/lib/course-video-watch';
 import type { CourseStudentVideo } from './types';
+
+export type CourseVideoProgress = Pick<CourseStudentVideo, 'id' | 'contentRevision' | 'lastPosition' | 'coverageRatio' | 'completed'>;
+
+interface PlaybackProps {
+  courseId: string;
+  onProgress: (saved: CourseVideoProgress) => void;
+}
 
 async function saveProgress(url: string, body: URLSearchParams) {
   const response = await fetchHydroResponse(url, {
@@ -35,21 +43,19 @@ async function saveProgress(url: string, body: URLSearchParams) {
 export function CourseVideoPlayer({
   courseId,
   video,
-}: {
-  courseId: string;
-  video: CourseStudentVideo;
-}) {
+  onProgress,
+}: PlaybackProps & { video: CourseStudentVideo }) {
   const ref = useRef<HTMLVideoElement | null>(null);
+  // The playlist mounts a new player for each video revision. Later acknowledgments must not seek the playing video.
+  const resumePosition = useRef(video.lastPosition);
   const [rate, setRate] = useState(1);
-  const [coverage, setCoverage] = useState(coveragePercent(video.coverageRatio));
-  const [completed, setCompleted] = useState(video.completed);
   const [error, setError] = useState('');
 
   useEffect(() => {
     const node = ref.current;
     if (!node) return undefined;
-    const url = `/course/${courseId}/video/${video.id}/progress`;
-    let lastLegal = video.lastPosition;
+    const url = domainPath(`/course/${courseId}/video/${video.id}/progress`);
+    let lastLegal = resumePosition.current;
     let visiblePosition = lastLegal;
     let from = lastLegal;
     let target = lastLegal;
@@ -78,9 +84,8 @@ export function CourseVideoPlayer({
           attempts = 0;
           try {
             const saved = await saveProgress(url, body);
+            onProgress({ id: video.id, contentRevision: video.contentRevision, ...saved });
             if (disposed) return;
-            setCoverage(coveragePercent(saved.coverageRatio));
-            setCompleted(saved.completed);
             if (!covered) continue;
             if (saved.lastPosition < covered[1]) {
               lastLegal = saved.lastPosition;
@@ -165,7 +170,7 @@ export function CourseVideoPlayer({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(timer);
     };
-  }, [courseId, video.id, video.contentRevision, video.lastPosition, video.durationMs]);
+  }, [courseId, video.id, video.contentRevision, video.durationMs, onProgress]);
 
   return (
     <Panel>
@@ -174,7 +179,7 @@ export function CourseVideoPlayer({
           <div className="min-w-0 flex-1">
             <h3 className="min-w-0 truncate text-sm font-semibold text-fg">{video.title}</h3>
             <p className="mt-0.5 text-xs text-fg-subtle">
-              {completed ? '已看完' : `已覆盖 ${coverage}%`}
+              {video.completed ? '已看完' : `已覆盖 ${coveragePercent(video.coverageRatio)}%`}
               <span className="ml-2">按播放规则看完，不是监考证明。</span>
             </p>
           </div>
@@ -195,7 +200,7 @@ export function CourseVideoPlayer({
         <video
           ref={ref}
           className="block aspect-video w-full min-w-0 rounded-lg bg-surface-sunken object-contain"
-          src={video.playUrl}
+          src={domainPath(video.playUrl)}
           controls
           controlsList="nodownload noplaybackrate"
           disablePictureInPicture
@@ -213,12 +218,12 @@ export function CourseVideoPlayer({
   );
 }
 
-export function CourseVideoPlaylist({ courseId, videos }: { courseId: string; videos: CourseStudentVideo[] }) {
+export function CourseVideoPlaylist({ courseId, videos, onProgress }: PlaybackProps & { videos: CourseStudentVideo[] }) {
   if (!videos.length) return null;
   return (
     <div className="flex flex-col gap-3">
       {videos.map((video) => (
-        <CourseVideoPlayer key={`${video.id}:${video.contentRevision}`} courseId={courseId} video={video} />
+        <CourseVideoPlayer key={`${video.id}:${video.contentRevision}`} courseId={courseId} video={video} onProgress={onProgress} />
       ))}
     </div>
   );

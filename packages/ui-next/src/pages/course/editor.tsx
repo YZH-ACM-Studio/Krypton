@@ -313,6 +313,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const course = data.tdoc;
   const title = course?.title ?? '';
   const [chapters, setChapters] = useState<ChapterDraft[]>(() => editorChapters(data.chapters));
+  const [groupIds, setGroupIds] = useState(() => new Set((course?.courseGroupIds || []).map(String)));
   const [tab, setTab] = useState<CourseTab>(panelTab);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -527,7 +528,13 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
             />
           </div>
         </div>
-        <CourseStudentsTab data={data} chapters={chapters} onDirty={markDirty} active={tab === 'students'} />
+        <CourseStudentsTab
+          data={data}
+          selectedIds={groupIds}
+          onSelectGroups={setGroupIds}
+          onDirty={markDirty}
+          active={tab === 'students'}
+        />
         {data.canManageOwnGroups ? (
           <div hidden={tab !== 'students'} className="max-w-3xl">
             <Button asChild variant="link" size="sm">
@@ -535,7 +542,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
             </Button>
           </div>
         ) : null}
-        <CourseExamTab data={data} chapters={chapters} onDirty={markDirty} active={tab === 'exam'} />
+        <CourseExamTab data={data} chapters={chapters} groupIds={groupIds} onDirty={markDirty} active={tab === 'exam'} />
         <CourseMindmapTab
           data={data}
           chapters={chapters}

@@ -114,18 +114,6 @@ describe('course exam UI source contracts', () => {
     expect(card).to.include('contest?.canRetake');
   });
 
-  it('settings hint names binding rejects without new fields or courseGroupIds', () => {
-    const settings = readUi('src/pages/course/course-exam-settings.tsx');
-    expect(settings).to.include('绑定会被拒绝：client_required 考试、比赛分配名单、空试卷、没有已确认视频，或考试范围未覆盖课程班级。');
-    expect(settings).not.to.include('courseGroupIds');
-    expect(settings).not.to.include('已证明看完');
-    expect([...settings.matchAll(/name="/g)]).to.have.lengthOf(4);
-    expect(settings).to.include('name="courseExamContestId"');
-    expect(settings).to.include('name="courseExamGate"');
-    expect(settings).to.include('name="courseExamPercent"');
-    expect(settings).to.include('name="courseExamChapterId"');
-  });
-
   it('quoted Chinese-comma catalog keys stay quoted for the remaining-video sentence', () => {
     expect(catalogSource).to.include("'还不能参加考试，还需看完 {0} 个视频'");
     expect(catalogSource).to.include("'还需看完 {0} 个视频'");

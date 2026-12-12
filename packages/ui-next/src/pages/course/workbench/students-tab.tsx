@@ -5,14 +5,14 @@ import { SwitchRow } from '../../teach/settings-kit';
 import {
   courseGroupOptionLabel,
   mergeCourseGroupOptions,
-  type ChapterDraft,
   type GroupRefView,
 } from '../types';
 import type { CourseEditorPageData } from './model';
 
 export interface CourseTabProps {
   data: CourseEditorPageData;
-  chapters: ChapterDraft[];
+  selectedIds: ReadonlySet<string>;
+  onSelectGroups: (ids: Set<string>) => void;
   onDirty: () => void;
   active: boolean;
 }
@@ -29,11 +29,8 @@ function sameGroupIds(current: ReadonlySet<string>, next: readonly string[]): bo
 }
 
 /** Class groups and the student-hidden switch, posted on the course editor form. */
-export function CourseStudentsTab({ data, onDirty, active }: CourseTabProps) {
+export function CourseStudentsTab({ data, selectedIds, onSelectGroups, onDirty, active }: CourseTabProps) {
   const course = data.tdoc ?? {};
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set((course.courseGroupIds || []).map(String)),
-  );
   const [courseHidden, setCourseHidden] = useState(course.courseHidden === true);
   assertCourseGroupPayload(data);
 
@@ -59,7 +56,7 @@ export function CourseStudentsTab({ data, onDirty, active }: CourseTabProps) {
           onChange={(next) => {
             const nextIds = next.map((group) => group._id);
             if (sameGroupIds(selectedIds, nextIds)) return;
-            setSelectedIds(new Set(nextIds));
+            onSelectGroups(new Set(nextIds));
             onDirty();
           }}
           getKey={(group) => group._id}

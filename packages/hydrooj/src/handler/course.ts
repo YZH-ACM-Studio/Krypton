@@ -884,10 +884,12 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
 
 class CourseExamOptionsHandler extends Handler {
     @param('q', Types.String, true)
-    async get(_domainId: string, q = '') {
+    @param('courseGroupIds', Types.CommaSeperatedArray, true)
+    async get(_domainId: string, q = '', courseGroupIds: string[] = []) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         this.response.template = null;
-        this.response.body = { tdocs: await loadCourseExamOptions(this.domain._id, this.user, q) };
+        const groupIds = parseGroupIdList('courseGroupIds', courseGroupIds);
+        this.response.body = { tdocs: await loadCourseExamOptions(this.domain._id, this.user, q, groupIds) };
     }
 }
 

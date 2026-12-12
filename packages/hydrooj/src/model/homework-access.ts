@@ -1,8 +1,8 @@
 import { Filter, ObjectId } from 'mongodb';
+import { PERM, PRIV } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, NotAssignedError } from '../error';
 import { Tdoc } from '../interface';
-import { PERM, PRIV } from './builtin';
 import { studentDirectory } from '../service/student-directory';
 
 const logger = new Logger('homework-access');
@@ -30,9 +30,12 @@ export function participantGroupObjectIds(groupIds: Set<string>): ObjectId[] {
     return Array.from(groupIds).map((groupId) => new ObjectId(groupId));
 }
 
+export function homeworkParticipantGroups(tdoc: Pick<Tdoc, 'participantScopeMode' | 'participantGroupIds'>): readonly ObjectId[] {
+    return tdoc.participantScopeMode === 'groups' ? tdoc.participantGroupIds || [] : [];
+}
+
 export function homeworkParticipantScopeAllows(tdoc: Tdoc, groupIds: Set<string>): boolean {
-    if (tdoc.participantScopeMode !== 'groups') return false;
-    return (tdoc.participantGroupIds || []).some((groupId) => groupIds.has(String(groupId)));
+    return homeworkParticipantGroups(tdoc).some((groupId) => groupIds.has(String(groupId)));
 }
 
 export async function assertHomeworkAccess(domainId: string, tdoc: Tdoc, user: any, audience: 'viewer' | 'participant' = 'viewer'): Promise<void> {

@@ -186,6 +186,37 @@ afterEach(() => {
 });
 
 describe('course editor shell', () => {
+  it('searches for eligible exams with the current unsaved class selection', async () => {
+    window.history.replaceState(null, '', '/d/classA/course/course-1/edit?tab=students');
+    const user = userEvent.setup();
+    const searches: URL[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(requestUrl(input), window.location.origin);
+      if (url.pathname === '/d/classA/course/exam-options') searches.push(url);
+      return jsonOk({ tdocs: [] });
+    });
+    const view = renderEditor(editData({
+      tdoc: { docId: 'course-1', title: '消防课程', courseGroupIds: [] },
+    }));
+    await user.click(screen.getByPlaceholderText('搜索班级'));
+    await user.click(screen.getByRole('button', { name: '一班（我的）' }));
+    await user.click(screen.getByRole('tab', { name: '结业考试' }));
+    await user.click(screen.getByPlaceholderText('搜索题目集标题'));
+    expect(await screen.findByText(/学生范围是否包含一班/)).toBeInTheDocument();
+    expect(searches).toHaveLength(1);
+    expect(searches[0].searchParams.get('courseGroupIds')).toBe('group-a');
+    const form = view.container.querySelector('form')!;
+    expect(new FormData(form).getAll('courseGroupIds')).toEqual(['group-a']);
+    await user.click(screen.getByRole('tab', { name: '学生与可见性' }));
+    await user.click(screen.getByRole('button', { name: '移除' }));
+    await user.click(screen.getByRole('tab', { name: '结业考试' }));
+    expect(screen.getByText(/全站可见的课程只能选择/)).toBeInTheDocument();
+    await user.click(screen.getByPlaceholderText('搜索题目集标题'));
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[1].searchParams.has('courseGroupIds')).toBe(false);
+    expect(new FormData(form).getAll('courseGroupIds')).toEqual(['']);
+  });
+
   it('shows the exam panel and keeps the chapter panel mounted when tab=exam', () => {
     window.history.replaceState(null, '', '/course/course-1/edit?tab=exam');
     renderEditor(editData());

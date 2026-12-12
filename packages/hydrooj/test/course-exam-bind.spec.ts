@@ -1,10 +1,15 @@
 import { expect } from 'chai';
+import { rejects } from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, PERM } from '@hydrooj/common';
 import { ERROR_MESSAGE_TRANSLATIONS, lookupErrorMessageTranslation } from '@hydrooj/framework';
+import type { Tdoc } from '../src/interface';
+import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
+import { assertHomeworkAccess } from '../src/model/homework-access';
+import { withStudentDirectory } from '../src/service/student-directory';
 
 const hydroojRoot = resolve(__dirname, '..');
 const repoRoot = resolve(hydroojRoot, '../..');
@@ -406,10 +411,14 @@ describe('resolveCourseExamForSave bind rejects', () => {
             docId: new ObjectId(), owner, title: purpose, rule: purpose, pids: [1], privateAnswer: 'hidden',
             setConfig: { ...createDraftConfig(purpose), publication: 'published' },
         });
-        const homework = candidate('homework');
+        const classA = new ObjectId();
+        const classB = new ObjectId();
+        const homework = { ...candidate('homework'), participantScopeMode: 'groups', participantGroupIds: [classA] };
         const exam = candidate('exam');
         const competition = candidate('contest');
-        stubOptions = [homework, exam, competition, candidate('exam', 10),
+        stubOptions = [homework, exam, competition, candidate('exam', 10), candidate('homework'),
+            { ...homework, docId: new ObjectId(), participantScopeMode: 'none' },
+            { ...homework, docId: new ObjectId(), participantGroupIds: [classB] },
             { ...candidate('homework'), setConfig: createDraftConfig('homework') },
             { ...candidate('contest'), entryMode: 'client_required' },
             { docId: new ObjectId(), owner: 9, title: 'old acm', rule: 'acm', pids: [1] }];
@@ -419,9 +428,14 @@ describe('resolveCourseExamForSave bind rejects', () => {
             hasPerm: (perm: bigint) => [PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_EDIT_CONTEST_SELF].includes(perm),
             hasPriv: () => false,
         };
-        expect(await examLib.loadCourseExamOptions('system', actor, 'title.*')).to.deep.equal(
+        expect(await examLib.loadCourseExamOptions('system', actor, 'title.*', [classA])).to.deep.equal(
             [homework, exam, competition].map((doc) => ({ docId: doc.docId.toHexString(), title: doc.title })),
         );
+        for (const groups of [[], [classA, classB]]) {
+            expect(await examLib.loadCourseExamOptions('system', actor, 'title.*', groups)).to.deep.equal(
+                [exam, competition].map((doc) => ({ docId: doc.docId.toHexString(), title: doc.title })),
+            );
+        }
         expect(optionQuery).to.deep.equal({ $and: [
             { $or: [{ 'setConfig.publication': 'published' }, { setConfig: { $exists: false }, rule: 'exam' }] },
             { $or: [{ owner: 9 }, { maintainer: 9 }] },
@@ -429,13 +443,45 @@ describe('resolveCourseExamForSave bind rejects', () => {
         ] });
     });
 
+    it('requires the same groups at binding and at the homework entrance', async () => {
+        const classA = new ObjectId();
+        const classB = new ObjectId();
+        const binding = parseFn({ contestId: '64a000000000000000000801', gate: 'all' });
+        const bind = (courseGroupIds: ObjectId[]) => resolveFn({ domainId: 'system', courseId: null, dag: dagWithConfirmed(), binding, courseGroupIds });
+        const homework = {
+            docId: binding.contestId, rule: 'homework', setConfig: { ...createDraftConfig('homework'), publication: 'published' },
+            entryMode: 'open', pids: [1], participantGroupIds: [classA],
+        };
+        stubBoundCourses = [];
+        for (const participantScopeMode of [undefined, 'none', 'schools']) {
+            stubContest = { ...homework, participantScopeMode };
+            await expectRejected(bind([classA]), '结业考试的参赛范围必须覆盖课程可见班级');
+            await expectRejected(bind([]), '全站可见的课程不能绑定限定范围的结业考试');
+        }
+        stubContest = { ...homework, participantScopeMode: 'groups', participantGroupIds: [] };
+        await expectRejected(bind([classA]), '结业考试的参赛范围必须覆盖课程可见班级');
+        const assigned = { ...homework, participantScopeMode: 'groups' };
+        stubContest = assigned;
+        await expectRejected(bind([classA, classB]), '结业考试的参赛范围必须覆盖课程可见班级');
+        expect(await bind([classA])).to.deep.equal(binding);
+        const directory = new InMemoryStudentDirectory({ students: [
+            studentRecord({ boundUserId: 7, groupIds: [classA] }),
+            studentRecord({ boundUserId: 8, groupIds: [classB] }),
+        ] });
+        await withStudentDirectory(directory, async () => {
+            await assertHomeworkAccess('system', assigned as Tdoc, { _id: 7 }, 'participant');
+            await rejects(assertHomeworkAccess('system', assigned as Tdoc, { _id: 8 }, 'participant'), { name: 'NotAssignedError' });
+        });
+    });
+
     it('accepts configured homework and contest presets while retaining scope and client checks', async () => {
         const binding = parseFn({ contestId: '64a000000000000000000801', gate: 'all' });
         for (const purpose of ['homework', 'contest'] as const) {
+            const courseGroupIds = purpose === 'homework' ? [new ObjectId()] : [];
             stubContest = { rule: purpose, setConfig: { ...createDraftConfig(purpose), publication: 'published' },
-                entryMode: 'open', pids: [1] };
+                entryMode: 'open', pids: [1], participantScopeMode: purpose === 'homework' ? 'groups' : 'none', participantGroupIds: courseGroupIds };
             stubBoundCourses = [];
-            expect(await resolveFn({ domainId: 'system', courseId: null, dag: dagWithConfirmed(), binding, courseGroupIds: [] }))
+            expect(await resolveFn({ domainId: 'system', courseId: null, dag: dagWithConfirmed(), binding, courseGroupIds }))
                 .to.deep.equal(binding);
             stubContest.entryMode = 'client_required';
             await expectRejected(resolveFn({ domainId: 'system', courseId: null, dag: dagWithConfirmed(), binding, courseGroupIds: [] }),

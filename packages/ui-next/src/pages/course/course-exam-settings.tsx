@@ -3,12 +3,14 @@ import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { SimpleSelect } from '@/components/ui/select';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { getJson } from '@/pages/teach/api';
 import {
+  courseGroupOptionLabel,
   readCourseExamDocumentId,
   type CourseExamBinding,
   type CourseExamContestPreview,
   type CourseExamGate,
+  type GroupRefView,
 } from './types';
 
 interface ExamOption {
@@ -25,12 +27,6 @@ function asTitle(value: unknown, fallback: string): string {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
 }
 
-async function readJson(path: string, fallback: string): Promise<Record<string, unknown>> {
-  const response = await fetchHydroResponse(path, { credentials: 'same-origin', headers: { Accept: 'application/json' } }, fallback);
-  if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
-  return asRecord(await response.json(), fallback);
-}
-
 function parseExamList(payload: Record<string, unknown>): ExamOption[] {
   if (!Array.isArray(payload.tdocs)) throw new TypeError('列表响应缺少 tdocs');
   return payload.tdocs.map((item) => {
@@ -40,8 +36,11 @@ function parseExamList(payload: Record<string, unknown>): ExamOption[] {
   });
 }
 
-async function searchExams(query: string): Promise<ExamOption[]> {
-  return parseExamList(await readJson(`/course/exam-options?q=${encodeURIComponent(query)}`, '搜索题目集失败'));
+async function searchExams(query: string, groups: readonly GroupRefView[]): Promise<ExamOption[]> {
+  const params = new URLSearchParams({ q: query });
+  if (groups.length) params.set('courseGroupIds', groups.map((group) => group._id).join(','));
+  const payload = await getJson(`/course/exam-options?${params}`, '搜索题目集失败');
+  return parseExamList(asRecord(payload, '题目集'));
 }
 
 function initialExamOptions(exam: CourseExamBinding | null, contest: CourseExamContestPreview | null): ExamOption[] {
@@ -58,11 +57,13 @@ function clampPercent(value: number): number {
 
 export function CourseExamSettings({
   chapters,
+  groups,
   initialExam,
   initialContest,
   onDirty,
 }: {
   chapters: Array<{ _id: number; title: string }>;
+  groups: readonly GroupRefView[];
   initialExam: CourseExamBinding | null;
   initialContest: CourseExamContestPreview | null;
   onDirty: () => void;
@@ -105,17 +106,23 @@ export function CourseExamSettings({
         <MultiSelect<ExamOption>
           value={selected}
           onChange={setExamSelection}
-          loadOptions={searchExams}
+          loadOptions={(query) => searchExams(query, groups)}
           getKey={(item) => item.id}
           getLabel={(item) => item.title}
           getDescription={() => '已发布题目集'}
           placeholder="搜索题目集标题"
-          emptyText="没有匹配的可用题目集"
+          emptyText={groups.length
+            ? `没有匹配的可用题目集。请检查题目集是否已发布，学生范围是否包含${groups.map((group) => courseGroupOptionLabel(group, false)).join('、')}。`
+            : '没有匹配的可用题目集'}
           maxItems={1}
           minHeight={44}
         />
-        <p className="text-xs text-fg-subtle">选择一份你管理的已发布题目集作为结业考试。不选则取消结业考试。</p>
-        <p className="text-xs text-fg-subtle">绑定会被拒绝：client_required 考试、比赛分配名单、空试卷、没有已确认视频，或考试范围未覆盖课程班级。</p>
+        <p className="text-xs text-fg-subtle">
+          {groups.length
+            ? '请选择面向全部课程班级的已发布题目集。作业须指定这些班级。'
+            : '全站可见的课程只能选择不限参赛范围的已发布考试或比赛。要使用作业，请先在「学生与可见性」指定班级。'}
+          设置观看门槛前，请先确认课程视频。清空选择可取消结业考试。
+        </p>
       </div>
 
       <input type="hidden" name="courseExamContestId" value={examId} />

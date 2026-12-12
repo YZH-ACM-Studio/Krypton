@@ -6,6 +6,7 @@ import { ContestNotFoundError, localizedErrorText, ValidationError } from '../er
 import type { Tdoc, TrainingDoc, TrainingNode } from '../interface';
 import * as contest from '../model/contest';
 import * as document from '../model/document';
+import { homeworkParticipantGroups } from '../model/homework-access';
 import { canManageTeachContainer, type TeachActor } from './teach-permissions';
 import { listCourseVideos, studentVisibleVideos } from './course-video';
 
@@ -22,7 +23,7 @@ export function supportsCourseExam(doc: { rule?: unknown; setConfig?: unknown })
 }
 
 /** Management picker: only minimal metadata for published, manageable candidates. */
-export async function loadCourseExamOptions(domainId: string, actor: TeachActor, query: string) {
+export async function loadCourseExamOptions(domainId: string, actor: TeachActor, query: string, courseGroupIds: readonly ObjectId[]) {
     const q = query.trim();
     if (q.length > 100) throw new ValidationError('q');
     const managed: Record<string, unknown>[] = [{ owner: actor._id }, { maintainer: actor._id }];
@@ -42,6 +43,7 @@ export async function loadCourseExamOptions(domainId: string, actor: TeachActor,
         const type = config?.purpose === 'homework' ? 'homework' : 'exam';
         if (!canManageTeachContainer(actor, type, doc) || contest.isClientRequired(doc)
             || doc.assign?.length || !doc.pids?.length) continue;
+        if (courseExamScopeRejection(courseGroupIds, doc, type === 'homework')) continue;
         options.push({ docId: doc.docId.toHexString(), title: doc.title });
         if (options.length === 40) break;
     }
@@ -177,8 +179,23 @@ function objectIdHex(value: ObjectId): string {
     return value.toHexString();
 }
 
+function courseExamScopeRejection(
+    courseGroupIds: readonly ObjectId[],
+    scope: Pick<Tdoc, 'participantScopeMode' | 'participantGroupIds'>,
+    isHomework: boolean,
+): CourseExamBindRejectReason | null {
+    const mode = scope.participantScopeMode;
+    if (!isHomework && mode !== 'schools' && mode !== 'groups') return null;
+    if (!courseGroupIds.length) return 'site_wide_scoped';
+    if (mode === 'schools') return 'scope_uncovered';
+    const groups = isHomework ? homeworkParticipantGroups(scope) : scope.participantGroupIds || [];
+    const allowed = new Set(groups.map(objectIdHex));
+    return courseGroupIds.every((id) => allowed.has(objectIdHex(id))) ? null : 'scope_uncovered';
+}
+
 /** Pure bind-time client / video / scope decision. Does not touch Mongo. */
 export function decideCourseExamBindConstraints(input: {
+    isHomework: boolean;
     isClientRequired: boolean;
     hasAssign: boolean;
     hasPids: boolean;
@@ -186,7 +203,7 @@ export function decideCourseExamBindConstraints(input: {
     gate: CourseExamGateKind;
     courseGroupIds: readonly ObjectId[];
     participantScopeMode?: Tdoc['participantScopeMode'];
-    participantGroupIds?: readonly ObjectId[];
+    participantGroupIds?: ObjectId[];
 }): CourseExamBindRejectReason | null {
     if (input.isClientRequired) return 'client_required';
     if (input.hasAssign) return 'assign_set';
@@ -194,16 +211,7 @@ export function decideCourseExamBindConstraints(input: {
     if (!input.studentVisibleCount) {
         return input.gate === 'chapter' ? 'no_chapter_confirmed_videos' : 'no_confirmed_videos';
     }
-    const courseGroupIds = input.courseGroupIds || [];
-    const mode = input.participantScopeMode;
-    if (mode !== 'schools' && mode !== 'groups') return null;
-    if (!courseGroupIds.length) return 'site_wide_scoped';
-    if (mode === 'schools') return 'scope_uncovered';
-    const allowed = new Set((input.participantGroupIds || []).map(objectIdHex));
-    for (const groupId of courseGroupIds) {
-        if (!allowed.has(objectIdHex(groupId))) return 'scope_uncovered';
-    }
-    return null;
+    return courseExamScopeRejection(input.courseGroupIds, input, input.isHomework);
 }
 
 function throwCourseExamBindReason(reason: CourseExamBindRejectReason): never {
@@ -300,6 +308,7 @@ export async function resolveCourseExamForSave(params: {
     const listed = listCourseVideos(params.dag || []);
     const scoped = binding.gate === 'chapter' ? listed.filter((item) => item.chapterId === binding.chapterId) : listed;
     const reason = decideCourseExamBindConstraints({
+        isHomework: tdoc.setConfig?.purpose === 'homework',
         isClientRequired: contest.isClientRequired(tdoc),
         hasAssign: Array.isArray(tdoc.assign) && tdoc.assign.length > 0,
         hasPids: Array.isArray(tdoc.pids) && tdoc.pids.some((pid) => typeof pid === 'number' && Number.isSafeInteger(pid)),

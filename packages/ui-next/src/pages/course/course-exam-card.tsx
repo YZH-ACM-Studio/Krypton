@@ -2,6 +2,7 @@ import { Lock, Trophy } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Panel } from '@/components/ui/panel';
+import { domainPath } from '@/lib/domain-path';
 import type { CourseChapter, CourseExamBinding, CourseExamContestPreview } from './types';
 import {
   canEnterCourseExam,
@@ -38,7 +39,7 @@ export function CourseExamCard({
   if (!exam || !contestId) return null;
 
   const title = contest?.title || '结业考试';
-  const href = `/exam-mode/${encodeURIComponent(contestId)}`;
+  const href = domainPath(`/exam-mode/${encodeURIComponent(contestId)}`);
   const state = computeCourseExamWatchState(collectCourseExamVideos(chapters, exam), exam);
   const listed = state.remainingVideos.slice(0, TITLE_LIMIT);
   const noOpenVideos = state.locked && state.remaining === 0 && state.remainingVideos.length === 0;

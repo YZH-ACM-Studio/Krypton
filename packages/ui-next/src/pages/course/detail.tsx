@@ -15,7 +15,7 @@ import {
   Trophy,
   Users,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { MarkdownView } from '@/components/markdown-renderer';
 import {
   PracticeRosterCard,
@@ -51,7 +51,7 @@ import {
 } from './types';
 import { CourseMark, CourseProgressRing, CourseSectionHeader } from './ui';
 import { CoursewareList } from './course-file-row';
-import { CourseVideoPlaylist } from './video-player';
+import { CourseVideoPlaylist, type CourseVideoProgress } from './video-player';
 
 const COURSE_COLLECT_STATUSES = ['draft', 'published', 'closed', 'archived'] as const;
 type CourseCollectStatus = (typeof COURSE_COLLECT_STATUSES)[number];
@@ -292,6 +292,25 @@ function ChapterPager({
   );
 }
 
+function recordVideoProgress(chapter: CourseChapter, sectionId: number | null, saved: CourseVideoProgress): CourseChapter {
+  const unit = sectionId === null ? chapter : chapter.sections.find((section) => section._id === sectionId);
+  if (!unit?.videos) return chapter;
+  const previous = unit.videos.find((item) => item.id === saved.id && item.contentRevision === saved.contentRevision);
+  if (!previous) return chapter;
+  // An older player can finish a request after the student has returned to this chapter.
+  if (saved.coverageRatio < previous.coverageRatio || saved.lastPosition < previous.lastPosition || (previous.completed && !saved.completed)) {
+    return chapter;
+  }
+  const videos = unit.videos.map((item) => (item === previous ? { ...item, ...saved } : item));
+  const count = ({ doneCount, totalCount }: Pick<CourseChapter, 'doneCount' | 'totalCount'>) => {
+    if (previous.completed || !saved.completed) return {};
+    return { doneCount: doneCount + 1, progress: Math.floor((100 * (doneCount + 1)) / totalCount) };
+  };
+  if (sectionId === null) return { ...chapter, ...count(chapter), videos };
+  const sections = chapter.sections.map((section) => (section === unit ? { ...section, ...count(section), videos } : section));
+  return { ...chapter, ...count(chapter), sections };
+}
+
 export function CourseDetailPage() {
   const bs = useBootstrap();
   const data = bs.page.data as {
@@ -325,11 +344,16 @@ export function CourseDetailPage() {
   };
   const course = data.tdoc || {};
   const tid = String(course.docId || course._id);
-  const chapters = data.chapters || [];
+  const [chapters, setChapters] = useState(data.chapters || []);
   const courseExam = readCourseExam(course.courseExam);
   const courseExamContest = readCourseExamContest(data.courseExamContest);
   const collectRequests = readCourseCollectRequests(data.collectRequests);
   const { activeId, activeSectionId, selectChapter, selectSection } = useChapterQuery(chapters);
+  const onVideoProgress = useCallback((saved: CourseVideoProgress) => {
+    setChapters((current) => current.map((chapter) => (
+      chapter._id === activeId ? recordVideoProgress(chapter, activeSectionId, saved) : chapter
+    )));
+  }, [activeId, activeSectionId]);
   const activeChapter = chapters.find((chapter) => chapter._id === activeId) || chapters[0];
   const chapterSections = activeChapter?.sections || [];
   const activeSection = chapterSections.find((section) => section._id === activeSectionId) || null;
@@ -604,7 +628,7 @@ export function CourseDetailPage() {
 
               {activeSection ? (
                 <>
-                  <CourseVideoPlaylist courseId={tid} videos={activeSection.videos || []} />
+                  <CourseVideoPlaylist courseId={tid} videos={activeSection.videos || []} onProgress={onVideoProgress} />
                   {data.canManage && !(activeSection.videos || []).length ? (
                     <Panel>
                       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -642,7 +666,7 @@ export function CourseDetailPage() {
                 </>
               ) : (
                 <>
-                  <CourseVideoPlaylist courseId={tid} videos={activeChapter.videos || []} />
+                  <CourseVideoPlaylist courseId={tid} videos={activeChapter.videos || []} onProgress={onVideoProgress} />
                   {(activeChapter.files || []).length ? (
                     <section aria-labelledby="chapter-files-title">
                       <Panel flush>

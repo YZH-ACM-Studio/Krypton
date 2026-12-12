@@ -1,19 +1,21 @@
 import { Panel } from '@/components/ui/panel';
 import { CourseExamSettings } from '../course-exam-settings';
-import { readCourseExam, readCourseExamContest, type ChapterDraft } from '../types';
+import { mergeCourseGroupOptions, readCourseExam, readCourseExamContest, type ChapterDraft } from '../types';
 import type { CourseEditorPageData } from './model';
 
 export interface CourseTabProps {
   data: CourseEditorPageData;
   chapters: ChapterDraft[];
+  groupIds: ReadonlySet<string>;
   onDirty: () => void;
   active: boolean;
 }
 
 /** Exam tab reuses the existing settings control and only replaces the outer panel. */
-export function CourseExamTab({ data, chapters, onDirty, active }: CourseTabProps) {
+export function CourseExamTab({ data, chapters, groupIds, onDirty, active }: CourseTabProps) {
   const courseExam = readCourseExam(data.tdoc?.courseExam);
   const courseExamContest = readCourseExamContest(data.courseExamContest);
+  const groups = mergeCourseGroupOptions(data.groupOptions, data.attachedGroups).filter((group) => groupIds.has(group._id));
 
   return (
     <div hidden={!active}>
@@ -24,6 +26,7 @@ export function CourseExamTab({ data, chapters, onDirty, active }: CourseTabProp
         <div className="flex flex-col gap-5">
           <CourseExamSettings
             chapters={chapters}
+            groups={groups}
             initialExam={courseExam}
             initialContest={courseExamContest}
             onDirty={onDirty}

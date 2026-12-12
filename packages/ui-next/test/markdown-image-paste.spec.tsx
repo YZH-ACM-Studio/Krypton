@@ -124,6 +124,7 @@ function problemEditBootstrap(statementFormat: 'legacy' | 'structured-v1'): Kryp
           docId: 1000,
           pid: 'P1000',
           title: '图片粘贴联调题',
+          ...(statementFormat === 'structured-v1' ? { problemKind: 'programming', structureRevision: 7 } : {}),
           content: '题面',
           hidden: true,
           statementFormat: statementFormat === 'structured-v1' ? 'structured-v1' : undefined,
@@ -155,8 +156,56 @@ function activeContestFetch() {
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({
+      ok: true, operation: 'upload_file', type: 'additional_file', filename: form.get('filename'), structureRevision: 8,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   });
+}
+
+function saveConflict() {
+  return Response.json({
+    error: {
+      name: 'ProblemStructureConflictError',
+      errorCode: 'ProblemStructureConflictError',
+      code: 409,
+      status: 409,
+      message: 'Other changes',
+      params: ['P1000'],
+    },
+  }, { status: 409 });
+}
+
+async function selectKnowledgePoint(previewRevision: number, editTitle = true) {
+  const bootstrap = problemEditBootstrap('structured-v1');
+  Object.assign(bootstrap.page.data as object, {
+    problemAuthoringCapabilities: { canEditContent: true, canEditDraftMetadata: true, canEditTags: true },
+    programmingTagState: { mode: 'converted', knowledgeMapId: 'map', sourceTags: [], selectedNodeIds: [] },
+    knowledgeMaps: [{ id: 'map', title: '课程', visibility: 'public' }],
+    programmingMindmapOptions: [{ id: 'n', mapId: 'map', mapTitle: '课程', label: '算法 / 递推', tags: ['递推'] }],
+  });
+  const calls: { step: string; body: URLSearchParams }[] = [];
+  vi.stubGlobal('fetch', async (url: RequestInfo | URL, init: RequestInit) => {
+    const step = String(url).endsWith('/tags/preview') ? 'preview' : String(url).endsWith('/tags/apply') ? 'apply' : 'save';
+    calls.push({ step, body: init.body as URLSearchParams });
+    if (step === 'preview') {
+ return Response.json({
+      ok: true,
+      structureRevision: previewRevision,
+      preview: {
+        knowledgeMapId: 'map', knowledgeMapTitle: '课程', selectedNodeIds: ['n'], sourceTags: [],
+        nextTags: ['递推'], addedTags: ['递推'], retainedTags: [], removedTags: ['旧标签'], fingerprint: 'reviewed',
+      },
+    });
+}
+    if (step === 'apply') return Response.json({ ok: true, programmingTagState: { mode: 'converted' }, structureRevision: 7 });
+    return saveConflict();
+  });
+  render(<BootstrapProvider bootstrap={bootstrap}><ProblemEditPage /></BootstrapProvider>);
+  if (editTitle) fireEvent.change(screen.getByLabelText('标题'), { target: { value: '修订标题' } });
+  fireEvent.focus(screen.getByPlaceholderText('按完整导图路径搜索，可多选'));
+  fireEvent.click(await screen.findByRole('button', { name: /算法 \/ 递推/ }));
+  fireEvent.click(screen.getAllByRole('button', { name: '保存修改' })[0]);
+  return calls;
 }
 
 describe('markdown image paste uploads', () => {
@@ -227,7 +276,7 @@ describe('markdown image paste uploads', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('removes the temporary upload marker when the image upload fails', async () => {
+  it('restores the selected text and displays the upload failure outside the statement', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -257,11 +306,14 @@ describe('markdown image paste uploads', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     render(<GuardedProblemStatementPaste />);
-    fireEvent.paste(screen.getByPlaceholderText(/在此输入 Markdown 内容/), {
+    const editor = screen.getByPlaceholderText(/在此输入 Markdown 内容/) as HTMLTextAreaElement;
+    editor.setSelectionRange(0, 2);
+    fireEvent.paste(editor, {
       clipboardData: imageClipboard(new File(['png'], 'clipboard.png', { type: 'image/png' })),
     });
 
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('存储服务拒绝了图片'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('存储服务拒绝了图片');
+    expect(screen.getByRole('status')).toHaveTextContent(/^题面$/);
     expect(screen.getByRole('status')).not.toHaveTextContent('uploading-');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -328,6 +380,73 @@ describe('markdown image paste uploads', () => {
     const uploadForm = fetchMock.mock.calls[1]?.[1]?.body as FormData;
     expect(uploadForm.get('operation')).toBe('upload_file');
     expect(uploadForm.get('activeContainerConfirmation')).toBe('paste-confirmation');
+  });
+
+  it.each([8, 9])('saves with only the next confirmed image revision (server returned %i)', async (structureRevision) => {
+    let finishUpload: () => void = () => undefined;
+    let filename = '';
+    const saves: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', async (_url: RequestInfo | URL, init: RequestInit) => {
+      if (init.body instanceof FormData) {
+        if (init.body.get('operation') === 'prepare_data_write') return Response.json({ ok: true, active: [], canOverride: false });
+        filename = String(init.body.get('filename'));
+        return new Promise<Response>((resolve) => {
+          finishUpload = () => resolve(Response.json({ ok: true, operation: 'upload_file', type: 'additional_file', filename, structureRevision }));
+        });
+      }
+      saves.push(init.body as URLSearchParams);
+      return saveConflict();
+    });
+    render(<BootstrapProvider bootstrap={problemEditBootstrap('structured-v1')}><ProblemEditPage /></BootstrapProvider>);
+    const editor = screen.getAllByPlaceholderText(/在此输入 Markdown 内容/)[0];
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'clipboard.png', { type: 'image/png' })) });
+    const save = screen.getAllByRole('button', { name: '保存修改' })[0];
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(filename).toMatch(/\.png$/);
+    finishUpload();
+    await waitFor(() => expect((editor as HTMLTextAreaElement).value).toContain(`file://${filename}`));
+    if (structureRevision === 8) {
+      expect(save).toBeEnabled();
+      fireEvent.click(save);
+      await waitFor(() => expect(saves).toHaveLength(1));
+      expect(saves[0].get('expectedStructureRevision')).toBe('8');
+      expect(saves[0].get('programmingStatement')).toContain(`file://${filename}`);
+    } else {
+      expect(save).toBeDisabled();
+      expect(saves).toHaveLength(0);
+    }
+    expect(await screen.findByRole('link', { name: '在新标签页核对题目' })).toHaveAttribute('target', '_blank');
+    expect((editor as HTMLTextAreaElement).value).toContain(`file://${filename}`);
+  });
+
+  it('confirms knowledge changes once before saving the edited problem and reports a partial save', async () => {
+    const calls = await selectKnowledgePoint(7);
+    expect(await screen.findByText('旧标签')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(calls.map(({ step }) => step)).toEqual(['preview']);
+    fireEvent.click(screen.getAllByRole('button', { name: '保存修改' })[0]);
+    fireEvent.click(await screen.findByRole('button', { name: '确认并保存全部修改' }));
+    expect(await screen.findByText(/知识标签已保存。题目已更新/)).toBeInTheDocument();
+    expect(calls.map(({ step }) => step)).toEqual(['preview', 'preview', 'apply', 'save']);
+    expect(calls[2].body.get('previewFingerprint')).toBe('reviewed');
+    expect(calls[3].body.get('title')).toBe('修订标题');
+    expect(calls[3].body.get('expectedStructureRevision')).toBe('7');
+    expect(screen.getByLabelText('标题')).toHaveValue('修订标题');
+  });
+
+  it('saves just the tags when the problem content is unchanged', async () => {
+    const calls = await selectKnowledgePoint(7, false);
+    fireEvent.click(await screen.findByRole('button', { name: '确认并保存标签' }));
+    expect(await screen.findByText('知识标签已保存')).toBeInTheDocument();
+    expect(calls.map(({ step }) => step)).toEqual(['preview', 'apply']);
+  });
+
+  it('stops before applying tags if another edit preceded the preview', async () => {
+    const calls = await selectKnowledgePoint(8);
+    expect(await screen.findByRole('link', { name: '在新标签页核对题目' })).toHaveAttribute('target', '_blank');
+    expect(screen.queryByRole('button', { name: '确认并保存全部修改' })).not.toBeInTheDocument();
+    expect(calls.map(({ step }) => step)).toEqual(['preview']);
+    expect(screen.getByLabelText('标题')).toHaveValue('修订标题');
   });
 
   it('does not send marker state or a structure revision when a legacy marker problem only changes metadata', async () => {

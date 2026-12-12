@@ -94,11 +94,11 @@ describe('p3.17 code evaluation draft workspace', () => {
 
   it('uses explicit save-draft and atomic completion actions with the latest upload revision', () => {
     const editor = read('packages/ui-next/src/pages/structured-code-editors.tsx');
-    expect(editor).to.include("formData.set('expectedStructureRevision', String(structureRevision))");
+    expect(editor).to.include("formData.set('expectedStructureRevision', String(structureRevision.current))");
     expect(editor).to.include("formData.set('completeCodeEvaluationDraft', 'true')");
     expect(editor).to.include('保存草稿');
     expect(editor).to.include('完成配置');
-    expect(editor).to.include('服务端未返回最新结构版本与文件清单');
+    expect(editor).to.include('没有收到测试文件清单');
     expect(editor).to.include('visibilityLockedReason=');
     expect(editor).to.include('structuredCodeCompletionIssues({');
     expect(editor).to.include('setCompletionIssues(issues)');
@@ -186,7 +186,7 @@ describe('p3.21 shared structured-code workspace', () => {
     expect(workspace).not.to.include('conflicted.add');
     expect(workspace).to.include('请删除后重新框选，系统不会猜测迁移');
     expect(workspace).not.to.include('disabled={saving || completionBlocked}');
-    expect(workspace).to.include('disabled={saving}');
+    expect(workspace).to.include('disabled={saveDisabled}');
     expect(workspace).not.to.include('sha256Text');
     expect(workspace).not.to.include('sourceHash');
   });

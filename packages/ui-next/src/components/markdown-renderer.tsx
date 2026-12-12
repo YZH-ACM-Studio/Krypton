@@ -392,6 +392,8 @@ export interface MarkdownEditorProps {
     makeUrl?: (filename: string) => string;
     /** Authorize this upload and return any operation-bound form fields. */
     authorize?: () => Promise<Record<string, string> | false>;
+    onUploading?: (active: boolean) => void;
+    onUploaded?: (response: Response, filename: string) => Promise<void>;
   };
   /** Resolve file:// attachments inside the live preview without changing the saved markdown. */
   previewFileUrl?: FileUrlResolver;
@@ -422,6 +424,7 @@ export function MarkdownEditor({
   const [activeLang, setActiveLang] = useState(() => pickInitialLang(initialLangs, preferredLang));
   const [source, setSource] = useState(() => initialLangs[activeLang] || '');
   const [preview, setPreview] = useState('');
+  const [uploadError, setUploadError] = useState('');
   const sourceRef = useRef(source);
   const externalValueRef = useRef(value);
   const antiAiMarkersRef = useRef(antiAiMarkers);
@@ -570,37 +573,30 @@ export function MarkdownEditor({
       const ta = e.currentTarget;
       const start = ta.selectionStart ?? sourceRef.current.length;
       const end = ta.selectionEnd ?? start;
-      let authorizationMeta: Record<string, string> = {};
-      if (pasteUpload.authorize) {
-        try {
-          const authorization = await pasteUpload.authorize();
-          if (authorization === false) return;
-          authorizationMeta = authorization;
-        } catch (error) {
-          console.error('Markdown image upload authorization failed', error);
-          return;
-        }
-      }
-
+      setUploadError('');
       const ext = imageExtension(file.type);
       const token = makeUploadToken();
       const filename = `${token}.${ext}`;
       const placeholder = `![image](uploading-${token})`;
-      const current = sourceRef.current;
-      commitSource(current.slice(0, start) + placeholder + current.slice(end));
-      requestAnimationFrame(() => {
-        ta.focus();
-        ta.selectionStart = ta.selectionEnd = start + placeholder.length;
-      });
-
-      const form = new FormData();
-      for (const [key, val] of Object.entries(pasteUpload.meta || {})) form.append(key, val);
-      for (const [key, val] of Object.entries(authorizationMeta)) form.set(key, val);
-      if (!form.has('operation')) form.append('operation', 'upload_file');
-      if (!form.has('filename')) form.append('filename', filename);
-      form.append('file', file, filename);
-
+      const original = sourceRef.current;
+      pasteUpload.onUploading?.(true);
       try {
+        const authorization = pasteUpload.authorize ? await pasteUpload.authorize() : undefined;
+        if (authorization === false) return;
+        if (original !== sourceRef.current) throw new Error('粘贴位置已变化，请在新位置重新粘贴图片。');
+        commitSource(original.slice(0, start) + placeholder + original.slice(end));
+        requestAnimationFrame(() => {
+          ta.focus();
+          ta.selectionStart = ta.selectionEnd = start + placeholder.length;
+        });
+
+        const form = new FormData();
+        for (const [key, val] of Object.entries(pasteUpload.meta || {})) form.append(key, val);
+        for (const [key, val] of Object.entries(authorization || {})) form.set(key, val);
+        if (!form.has('operation')) form.append('operation', 'upload_file');
+        if (!form.has('filename')) form.append('filename', filename);
+        form.append('file', file, filename);
+
         const res = await fetchHydroResponse(
           pasteUpload.endpoint,
           {
@@ -611,15 +607,16 @@ export function MarkdownEditor({
           },
           '图片上传失败',
         );
-        if (!res.ok) {
-          replaceInsertedText(placeholder, await readHydroResponseError(res, '图片上传失败'));
-          return;
-        }
+        if (!res.ok) throw new Error(await readHydroResponseError(res, '图片上传失败'));
+        await pasteUpload.onUploaded?.(res, filename);
         const url = pasteUpload.makeUrl ? pasteUpload.makeUrl(filename) : filename;
         replaceInsertedText(placeholder, `![image](${url})`);
       } catch (err) {
         console.error('Markdown image upload failed', err);
-        replaceInsertedText(placeholder, '图片上传失败');
+        replaceInsertedText(placeholder, original.slice(start, end));
+        setUploadError(err instanceof Error ? err.message : '图片上传失败');
+      } finally {
+        pasteUpload.onUploading?.(false);
       }
     },
     [commitSource, pasteUpload, replaceInsertedText],
@@ -627,6 +624,7 @@ export function MarkdownEditor({
 
   return (
     <div className={cn('space-y-2', className)}>
+      {uploadError ? <p role="alert" className="text-sm text-danger-fg">{uploadError}</p> : null}
       {isLocalized && name ? <input type="hidden" name={name} value={JSON.stringify(drafts)} readOnly /> : null}
       {/* Header bar */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

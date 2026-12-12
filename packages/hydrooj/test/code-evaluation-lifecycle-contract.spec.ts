@@ -120,7 +120,7 @@ describe('P3.17 code evaluation lifecycle wiring', () => {
         const uploadEnd = handler.indexOf('async postRenameFiles(', uploadStart);
         const upload = handler.slice(uploadStart, uploadEnd);
         expect(upload).to.include("['structureRevision', 'data']");
-        expect(upload).to.include('testdata: sortFiles(latest.data || [])');
+        expect(upload).to.include('includeTests ? { testdata: sortFiles(latest.data || []) }');
 
         const pushStart = model.indexOf('static push<');
         const incStart = model.indexOf('static inc(', pushStart);

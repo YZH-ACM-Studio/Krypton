@@ -75,7 +75,7 @@ export function useFormDirtyState(formRef: RefObject<HTMLFormElement | null>, re
     [],
   );
 
-  return { dirty, recompute, markClean, snapshot };
+  return { dirty, recompute, markClean, snapshot, hasChanges: () => snapshot() !== baselineRef.current };
 }
 
 export interface UnsavedChangesGuardCopy {

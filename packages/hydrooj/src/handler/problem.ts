@@ -3821,7 +3821,7 @@ export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
                 preview.addedTags,
                 preview.removedTags,
             );
-            this.response.body = { ok: true, preview: programmingTagPreviewResponse(preview) };
+            this.response.body = { ok: true, preview: programmingTagPreviewResponse(preview), structureRevision: live.structureRevision };
         } catch (error) {
             logProgrammingTagNormalizationRejected(this.pdoc, this.user._id, 'preview', knowledgeNodeIds, error);
             throw error;
@@ -4244,8 +4244,9 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             },
             { activeContainerConfirmation: resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
         );
-        if (type === 'testdata' && [PROGRAM_FILL_KIND, FUNCTION_KIND].includes(this.pdoc.problemKind as any)) {
-            const latest = await problem.get(domainId, this.pdoc.docId, ['structureRevision', 'data'] as any, true);
+        const includeTests = type === 'testdata' && (this.pdoc.problemKind === PROGRAM_FILL_KIND || this.pdoc.problemKind === FUNCTION_KIND);
+        if (includeTests || (type === 'additional_file' && this.pdoc.problemKind !== undefined)) {
+            const latest = await problem.get(domainId, this.pdoc.docId, includeTests ? ['structureRevision', 'data'] : ['structureRevision'], true);
             if (!latest) throw new ProblemNotFoundError(domainId, this.pdoc.docId);
             this.back({
                 ok: true,
@@ -4253,7 +4254,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                 type,
                 filename,
                 structureRevision: latest.structureRevision,
-                testdata: sortFiles(latest.data || []),
+                ...(includeTests ? { testdata: sortFiles(latest.data || []) } : {}),
             });
             return;
         }

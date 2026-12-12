@@ -1,8 +1,8 @@
 import { Archive, ArrowLeft, Save } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { PROBLEM_KIND_TO_SLUG } from '@hydrooj/common';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { type ProblemDataWriteGuardState, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
+import { type ProblemDataWriteGuardState, problemSaveError, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
   type KnowledgeMapOption,
@@ -17,8 +17,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { cn } from '@/lib/cn';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { readProblemSaveSuccess } from '@/lib/problem-save-response';
+import { saveProblemForm } from '@/lib/problem-save-response';
 
 interface SubjectiveProblemDocument extends StructuredProblemMetadataDocument {
   antiAiMarkers?: unknown;
@@ -49,7 +48,7 @@ export function SubjectiveProblemEditorPage() {
   const pid = String(pdoc.pid || pdoc.docId || '');
   const [instructions, setInstructions] = useState(String(data.structuredConfig?.main?.gradingInstructions || ''));
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<ReactNode>('');
   const persistedAntiAiMarkers = readAntiAiMarkerDrafts(pdoc.antiAiMarkers);
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const formRef = useRef<HTMLFormElement>(null);
@@ -86,21 +85,10 @@ export function SubjectiveProblemEditorPage() {
     setSaving(true);
     setError('');
     try {
-      const response = await fetchHydroResponse(form.action || window.location.pathname, {
-        method: 'POST',
-        body: new URLSearchParams(Array.from(formData, ([key, value]) => [key, String(value)])),
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        throw new Error(
-          await readHydroResponseError(response, response.status === 409 ? '题目已被其他操作修改，或正在比赛/考试中使用；请重新载入' : '保存失败'),
-        );
-      }
-      const { destination } = await readProblemSaveSuccess(response, PROBLEM_KIND_TO_SLUG.subjective);
+      const { destination } = await saveProblemForm(form, formData, PROBLEM_KIND_TO_SLUG.subjective);
       if (dirtyState.snapshot() !== submittedSnapshot) {
         console.warn('Subjective problem saved, but local form changed during request; navigation withheld', { destination });
-        setError('服务器已保存提交时的版本，但保存过程中检测到新的本地修改；为避免丢失，未自动跳转。');
+        setError('已保存提交时的内容，后续修改仍保留在本页。');
         setSaving(false);
         dirtyState.recompute();
         return;
@@ -109,8 +97,7 @@ export function SubjectiveProblemEditorPage() {
       navigationGuard.allowNavigation();
       window.location.assign(destination);
     } catch (caught) {
-      const message = (caught as { message?: unknown } | null)?.message;
-      setError(typeof message === 'string' && message ? message : '保存失败');
+      setError(problemSaveError(caught));
       setSaving(false);
     }
   };

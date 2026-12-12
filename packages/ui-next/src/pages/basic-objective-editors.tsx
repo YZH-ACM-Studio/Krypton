@@ -1,8 +1,8 @@
 import { Archive, ArrowLeft, CheckCircle2, CircleDot, ListChecks, Plus, Save, TextCursorInput, Trash2 } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { BASIC_OBJECTIVE_KIND, type BasicObjectiveKind } from '@hydrooj/common';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { type ProblemDataWriteGuardState, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
+import { type ProblemDataWriteGuardState, problemSaveError, useProblemDataWriteGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
   type KnowledgeMapOption,
@@ -20,8 +20,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { cn } from '@/lib/cn';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { readProblemSaveSuccess } from '@/lib/problem-save-response';
+import { saveProblemForm } from '@/lib/problem-save-response';
 
 interface ObjectiveProblemDocument extends StructuredProblemMetadataDocument {
   antiAiMarkers?: unknown;
@@ -89,7 +88,7 @@ function ObjectiveEditorShell({
   const Icon = meta.icon;
   const formRef = useRef<HTMLFormElement>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<ReactNode>('');
   const persistedAntiAiMarkers = readAntiAiMarkerDrafts(pdoc.antiAiMarkers);
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const locked = !!pdoc.structureLockedAt;
@@ -132,21 +131,10 @@ function ObjectiveEditorShell({
     if (typeof confirmation === 'string') formData.set('activeContainerConfirmation', confirmation);
     setSaving(true);
     try {
-      const response = await fetchHydroResponse(form.action || window.location.pathname, {
-        method: 'POST',
-        body: new URLSearchParams(Array.from(formData, ([key, value]) => [key, String(value)])),
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        throw new Error(
-          await readHydroResponseError(response, response.status === 409 ? '题目已被其他操作修改，或正在比赛/考试中使用；请重新载入' : '保存失败'),
-        );
-      }
-      const { destination } = await readProblemSaveSuccess(response, kind);
+      const { destination } = await saveProblemForm(form, formData, kind);
       if (dirtyState.snapshot() !== submittedSnapshot) {
         console.warn('Objective problem saved, but local form changed during request; navigation withheld', { destination });
-        setError('服务器已保存提交时的版本，但保存过程中检测到新的本地修改；为避免丢失，未自动跳转。');
+        setError('已保存提交时的内容，后续修改仍保留在本页。');
         setSaving(false);
         dirtyState.recompute();
         return;
@@ -155,8 +143,7 @@ function ObjectiveEditorShell({
       navigationGuard.allowNavigation();
       window.location.assign(destination);
     } catch (caught) {
-      const message = (caught as { message?: unknown } | null)?.message;
-      setError(typeof message === 'string' && message ? message : '保存失败');
+      setError(problemSaveError(caught));
       setSaving(false);
     }
   };

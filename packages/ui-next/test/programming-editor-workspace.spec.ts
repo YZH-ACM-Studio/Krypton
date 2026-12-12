@@ -53,7 +53,7 @@ describe('p3.15 programming editor workspace correction', () => {
     expect(shell).to.include('disabled: isCreate || !collaborationEnabled');
     expect(shell).to.include('取得真实题号后，评测配置、文件与协作功能会在完整工作区开放');
     expect(edit).to.include('if (isCreate) {');
-    expect(edit).to.include("readProblemSaveSuccess(editRes, 'programming')");
+    expect(edit).to.include("saveProblemForm(form, fd, 'programming')");
     expect(edit).to.include('window.location.assign(saved.destination)');
   });
 
@@ -189,7 +189,7 @@ describe('p3.15 programming editor workspace correction', () => {
 
     expect(edit).to.include("defaultValue={String(pdoc.difficulty || (managed && isCreate ? 1 : ''))}");
     expect(edit).to.include("if (isCreate) {\n      fd.delete('content');");
-    expect(edit).to.include("{isCreate ? '创建题目壳' : '题面正文'}");
+    expect(edit).to.include("{isCreate ? '创建题目' : '题面正文'}");
     expect(edit).to.match(/\{!isCreate\s*\?\s*\(\s*<div/);
     expect(edit).to.include('<ProgrammingStatementEditor');
     expect(edit).to.include("fd.set('programmingStatement', JSON.stringify(programmingStatement))");
@@ -213,7 +213,7 @@ describe('p3.15 programming editor workspace correction', () => {
       "if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');";
     expect(edit).to.include(titleDrop);
     expect(edit.indexOf('const fd = new FormData(form);')).to.be.lessThan(edit.indexOf(titleDrop));
-    expect(edit.indexOf(titleDrop)).to.be.lessThan(edit.indexOf('const editRes = await fetchHydroResponse('));
+    expect(edit.indexOf(titleDrop)).to.be.lessThan(edit.indexOf('const saved = await saveProblemForm('));
     expect(edit).to.include("title={(managed && managedMetadataDraft && pdoc.managedAuthoring?.workingTitle) || pdoc.title || '新建编程题'}");
   });
 
@@ -238,14 +238,14 @@ describe('p3.15 programming editor workspace correction', () => {
     expect(edit).to.include('useFormDirtyState(formRef, editorRevisionKey)');
     expect(edit).to.include('useUnsavedChangesGuard(');
     expect(edit).to.include(
-      "(canEditContent && (dirtyState.dirty || saveState === 'saving')) || tagSelectionDirty || tagOperationState === 'applying'",
+      "(canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying'",
     );
     expect(edit).to.include('const editVersion = useRef(0)');
     expect(edit).to.include('if (editVersion.current === savedVersion)');
     expect(edit).to.include('dirtyState.markClean()');
     expect(edit).to.include('navigationGuard.allowNavigation()');
     expect(edit).to.include("current === 'saving' ? current : 'dirty'");
-    expect(edit).to.include('readHydroResponseError(editRes');
+    expect(edit).to.include('problemSaveError(error)');
     expect(responseErrors).to.include('presentHydroErrorEnvelope');
     expect(responseErrors).not.to.match(/error\?\.message\s*\|\|\s*body\?\.message/);
     expect(edit).to.include('role="alert"');

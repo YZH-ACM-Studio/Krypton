@@ -37,7 +37,7 @@ describe('p3.9 dedicated basic objective editors', () => {
     expect(source).to.include('<fieldset\n            disabled={locked}');
     expect(source).to.include('disabled={locked}');
     expect(source).to.include('disabled={saving}');
-    expect(source).to.include('response.status === 409');
+    expect(source).to.include('await saveProblemForm(form, formData, kind)');
   });
 
   it('does not touch the exam-mode student DOM implementation', () => {

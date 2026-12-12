@@ -67,7 +67,8 @@ describe('p2.45 first-party error presentation contracts', () => {
 
     const markdown = source('packages/ui-next/src/components/markdown-renderer.tsx');
     expect(markdown).to.include("Accept: 'application/json'");
-    expect(markdown).to.include("replaceInsertedText(placeholder, '图片上传失败')");
+    expect(markdown).to.include('replaceInsertedText(placeholder, original.slice(start, end))');
+    expect(markdown).to.include('setUploadError(err instanceof Error ? err.message');
     expect(markdown).not.to.include('图片上传失败，请稍后重试。');
   });
 

@@ -81,7 +81,7 @@ describe('p2.17 programming tag normalization UI contract', () => {
     expect(edit).to.include("? '确认保存知识标签'");
     expect(edit).to.include('getLabel={(node) => node.label}');
     expect(edit).to.include('按完整导图路径搜索，可多选');
-    expect(edit).to.include('建议已预填选择器，但尚未写入数据库');
+    expect(edit).to.include('已填入建议，可在保存前调整');
   });
 
   it('uses server preview plus an explicit custom confirmation dialog for one atomic write', () => {
@@ -92,7 +92,7 @@ describe('p2.17 programming tag normalization UI contract', () => {
     expect(edit).to.include("intent: 'normalize'");
     expect(edit).to.include("confirmed: 'true'");
     expect(edit).to.include('previewFingerprint: tagPreview.fingerprint');
-    expect(edit).to.include('setPersistedStructureRevision(body.structureRevision)');
+    expect(edit).to.include('body.structureRevision !== persistedStructureRevision');
     expect(edit).to.include('value={String(persistedStructureRevision)}');
     expect(edit).to.include('<DialogTitle>');
     expect(edit).to.include('确认并保存标签');
@@ -110,10 +110,10 @@ describe('p2.17 programming tag normalization UI contract', () => {
   it('does not let ordinary save silently discard an unconfirmed node change', () => {
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
     expect(edit).to.include('if (tagSelectionDirty) {');
-    expect(edit).to.include('知识标签选择尚未确认');
+    expect(edit).to.include('await requestTagNormalizationPreview(submitContent)');
     expect(edit).to.include('setPersistedMindmapNodeIds(normalizedNodeIds)');
     expect(edit).to.include(
-      "(canEditContent && (dirtyState.dirty || saveState === 'saving')) || tagSelectionDirty || tagOperationState === 'applying'",
+      "(canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying'",
     );
   });
 });

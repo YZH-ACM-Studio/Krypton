@@ -619,6 +619,7 @@ export interface FileUploaderProps {
   accept?: string[];
   /** Called after each successful upload */
   onUploaded?: (filename: string, responseBody?: Record<string, unknown>) => void;
+  onUploading?: (active: boolean) => void;
   /** Called after the whole batch is done */
   onBatchComplete?: () => void;
   className?: string;
@@ -643,11 +644,14 @@ export function FileUploader({
   retryOnFailure = true,
   accept,
   onUploaded,
+  onUploading,
   onBatchComplete,
   className,
 }: FileUploaderProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [items, setItems] = useState<Pending[]>([]);
+  const uploading = items.some((item) => item.status === 'queued' || item.status === 'uploading');
+  useEffect(() => { onUploading?.(uploading); }, [onUploading, uploading]);
   const [dragOver, setDragOver] = useState(false);
   const [ingestError, setIngestError] = useState('');
 

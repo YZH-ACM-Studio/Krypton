@@ -1,3 +1,4 @@
+import { ProblemEditConflict } from '@/lib/problem-save-response';
 import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -212,4 +213,16 @@ export function useProblemDataWriteGuard(
   ) : null;
 
   return { active: active.length > 0, blocked, confirm, notice, dialog };
+}
+
+export function problemSaveError(cause: unknown) {
+  if (!(cause instanceof ProblemEditConflict)) return cause instanceof Error ? cause.message : '保存失败';
+  return (
+    <>
+      {cause.message}{' '}
+      <a className="font-medium underline" href={window.location.href} target="_blank" rel="noopener noreferrer">
+        在新标签页核对题目
+      </a>
+    </>
+  );
 }

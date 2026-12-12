@@ -92,7 +92,7 @@ describe('p3.16 structured metadata and unsaved-navigation contracts', () => {
 
     expect(guard).to.include('current !== baselineRef.current');
     expect(guard).to.include('baselineRef.current = current');
-    expect(guard).to.include('return { dirty, recompute, markClean, snapshot }');
+    expect(guard).to.include('hasChanges: () => snapshot() !== baselineRef.current');
     expect(config).to.include('const dirty = currentYaml !== savedYaml');
     expect(config).to.include('const submittedYaml = currentYaml');
     expect(config).to.include('setSavedYaml(submittedYaml)');
@@ -109,14 +109,16 @@ describe('p3.16 structured metadata and unsaved-navigation contracts', () => {
       read('packages/ui-next/src/pages/structured-code-editors.tsx'),
     ];
 
+    const save = read('packages/ui-next/src/lib/problem-save-response.ts');
+    const responseCheck = save.indexOf('if (!response.ok)');
+    expect(responseCheck).to.be.greaterThan(-1);
+    expect(save.indexOf('readProblemSaveSuccess(response', responseCheck)).to.be.greaterThan(responseCheck);
     for (const editor of editors) {
-      const responseCheck = editor.indexOf('if (!response.ok)');
-      const destinationCheck = editor.indexOf('readProblemSaveSuccess(response', responseCheck);
+      const destinationCheck = editor.indexOf('await saveProblemForm(form, formData,');
       const concurrentCheck = editor.indexOf('dirtyState.snapshot() !== submittedSnapshot', destinationCheck);
       const markClean = editor.indexOf('dirtyState.markClean()', concurrentCheck);
       const allowNavigation = editor.indexOf('navigationGuard.allowNavigation()', markClean);
-      expect(responseCheck).to.be.greaterThan(-1);
-      expect(destinationCheck).to.be.greaterThan(responseCheck);
+      expect(destinationCheck).to.be.greaterThan(-1);
       expect(concurrentCheck).to.be.greaterThan(destinationCheck);
       expect(markClean).to.be.greaterThan(concurrentCheck);
       expect(allowNavigation).to.be.greaterThan(markClean);

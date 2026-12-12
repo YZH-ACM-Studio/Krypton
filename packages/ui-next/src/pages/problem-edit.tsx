@@ -4,8 +4,8 @@
  */
 
 import { AlertCircle, Archive, ArrowRight, CheckCircle2, Download, Eye, EyeOff, Loader2, Lock, Save, Tag, Trash2 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { type ContentValue, MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
+import { type FormEvent, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { type ContentValue, MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
 import { ManagedProgrammingAuthorControl, ManagedProgrammingTrainingControl, ManagedReviewPanel } from '@/components/managed-programming-authority';
 import type { ManagedReviewPreview } from '@/components/managed-programming-authority';
@@ -20,6 +20,7 @@ import {
   prepareProblemDataWrite,
   type ProblemDataWriteGuardState,
   type ProblemDataWriteOperation,
+  problemSaveError,
   useProblemDataWriteGuard,
 } from '@/components/problem-data-write-guard';
 import { useFormDirtyState, useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
@@ -44,7 +45,7 @@ import { downloadProblemPackage } from '@/lib/problem-package';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { managedSourceFieldViews, managedSourceTagPreview } from '@/lib/managed-problem-source';
 import type { ManagedSourceMetaView, ManagedSourceTemplateOption, ManagedSourceTemplateConfig } from '@/lib/managed-problem-source';
-import { readProblemSaveSuccess } from '@/lib/problem-save-response';
+import { ProblemEditConflict, problemUploadRevision, readStatementImageUpload, saveProblemForm } from '@/lib/problem-save-response';
 import { requiresLegacyProgrammingTagNormalization, type ProgrammingTagState } from '@/lib/programming-tag-state';
 import { createRequestId } from '@/lib/request-id';
 
@@ -964,7 +965,7 @@ export function ProblemEditPage() {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
-  const [saveError, setSaveError] = useState('');
+  const [saveError, setSaveError] = useState<ReactNode>('');
   const formRef = useRef<HTMLFormElement>(null);
   const editVersion = useRef(0);
   const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
@@ -983,7 +984,31 @@ export function ProblemEditPage() {
   }, [statementAttachmentGuard.confirm]);
 
   const [persistedTags, setPersistedTags] = useState<string[]>(pdoc.tag || []);
-  const [persistedStructureRevision, setPersistedStructureRevision] = useState<number | undefined>(pdoc.structureRevision);
+  const [imageState, setImageState] = useState<{ revision?: number; error?: Error }>({ revision: pdoc.structureRevision });
+  const { revision: persistedStructureRevision, error: uploadConflict } = imageState;
+  const [pendingImages, setPendingImages] = useState(0);
+  useEffect(() => {
+    if (uploadConflict) console.error('Statement image upload could not advance the editor revision', { pid, cause: uploadConflict });
+  }, [pid, uploadConflict]);
+  const pasteUpload: MarkdownEditorProps['pasteUpload'] = filesBase ? {
+    endpoint: filesBase,
+    meta: { type: 'additional_file' },
+    makeUrl: (filename) => `file://${filename}`,
+    authorize: authorizeStatementImageUpload,
+    onUploading: (active) => setPendingImages((count) => count + (active ? 1 : -1)),
+    onUploaded: async (response, filename) => {
+      if (!pdoc.problemKind) return;
+      const revision = await readStatementImageUpload(response, filename);
+      setImageState((current) => {
+        if (current.error) return current;
+        try {
+          return { revision: problemUploadRevision(current.revision, revision) };
+        } catch (cause) {
+          return { ...current, error: cause instanceof Error ? cause : new Error(String(cause)) };
+        }
+      });
+    },
+  } : undefined;
   const [hiddenValue, setHiddenValue] = useState(isCreate || !!pdoc.hidden);
   const [lockHiddenValue, setLockHiddenValue] = useState(!!pdoc.lockHidden);
   const sourceTemplates: ManagedSourceTemplateConfig[] = data.managedSourceTemplates || [];
@@ -1028,10 +1053,9 @@ export function ProblemEditPage() {
     selectedMindmapNodeIds.length !== persistedMindmapNodeIds.length ||
     selectedMindmapNodeIds.some((nodeId, index) => nodeId !== persistedMindmapNodeIds[index]);
   const tagSelectionDirty = !isCreate && canEditTags && (knowledgeMapSelectionChanged || mindmapSelectionChanged);
-  const [tagPreview, setTagPreview] = useState<ProgrammingTagPreview | null>(null);
-  const [tagPreviewOpen, setTagPreviewOpen] = useState(false);
+  const [tagPreview, setTagPreview] = useState<(ProgrammingTagPreview & { saveProblem?: () => Promise<void> }) | null>(null);
   const [tagOperationState, setTagOperationState] = useState<'idle' | 'previewing' | 'applying' | 'saved' | 'error'>('idle');
-  const [tagOperationError, setTagOperationError] = useState('');
+  const [tagOperationError, setTagOperationError] = useState<ReactNode>('');
   const [selectedTrainingId, setSelectedTrainingId] = useState(String(pdoc.managedAuthoring?.pendingTrainingPlacement?.trainingId || ''));
   const [selectedChapterId, setSelectedChapterId] = useState(String(pdoc.managedAuthoring?.pendingTrainingPlacement?.chapterId || ''));
   const selectedTemplateDefinition = sourceTemplates.find((template) => template.id === sourceTemplate);
@@ -1061,9 +1085,11 @@ export function ProblemEditPage() {
     selectedChapterId,
   });
   const previousRevisionKey = useRef(editorRevisionKey);
+  const [initialEditorKey] = useState(editorRevisionKey);
   const dirtyState = useFormDirtyState(formRef, editorRevisionKey);
+  const contentDirty = dirtyState.dirty || editorRevisionKey !== initialEditorKey;
   const navigationGuard = useUnsavedChangesGuard(
-    (canEditContent && (dirtyState.dirty || saveState === 'saving')) || tagSelectionDirty || tagOperationState === 'applying',
+    (canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying',
   );
 
   const searchManagedAuthors = useCallback(
@@ -1103,10 +1129,10 @@ export function ProblemEditPage() {
   useEffect(() => {
     setSaveState((current) => {
       if (current === 'saving' || current === 'error') return current;
-      if (dirtyState.dirty) return 'dirty';
+      if (contentDirty || tagSelectionDirty) return 'dirty';
       return current === 'dirty' ? 'idle' : current;
     });
-  }, [dirtyState.dirty]);
+  }, [contentDirty, tagSelectionDirty]);
 
   const markDirty = useCallback(() => {
     editVersion.current += 1;
@@ -1158,7 +1184,7 @@ export function ProblemEditPage() {
     }
   }, [additionalFiles, draftContent, isCreate, pdoc, persistedTags, problemUrl, testdataFiles]);
 
-  const requestTagNormalizationPreview = async () => {
+  const requestTagNormalizationPreview = async (saveProblem?: () => Promise<void>) => {
     setTagOperationError('');
     if (!selectedKnowledgeMapId) {
       setTagOperationError('请先选择所属知识导图。');
@@ -1199,12 +1225,14 @@ export function ProblemEditPage() {
       ) {
         throw new Error('标签预览响应格式错误');
       }
-      setTagPreview(preview);
-      setTagPreviewOpen(true);
+      if (body.structureRevision !== persistedStructureRevision) {
+        throw new ProblemEditConflict('题目已更新，当前标签和题面修改仍保留。');
+      }
+      setTagPreview({ ...preview, saveProblem });
       setTagOperationState('idle');
     } catch (error) {
       console.error('Failed to preview programming tag normalization', error);
-      setTagOperationError(error instanceof Error ? error.message : '标签预览失败');
+      setTagOperationError(problemSaveError(error));
       setTagOperationState('error');
     }
   };
@@ -1244,7 +1272,6 @@ export function ProblemEditPage() {
       setPersistedTags([...tagPreview.nextTags]);
       setSelectedKnowledgeMapId(tagPreview.knowledgeMapId);
       setPersistedKnowledgeMapId(tagPreview.knowledgeMapId);
-      if (Number.isSafeInteger(body.structureRevision)) setPersistedStructureRevision(body.structureRevision);
       setSelectedMindmapNodes(normalizedNodes);
       setPersistedMindmapNodeIds(normalizedNodeIds);
       setProgrammingTagState({
@@ -1254,26 +1281,35 @@ export function ProblemEditPage() {
         sourceTags: [...tagPreview.sourceTags],
         selectedNodeIds: normalizedNodeIds,
       });
-      setTagPreviewOpen(false);
       setTagPreview(null);
       setTagOperationState('saved');
     } catch (error) {
       console.error('Failed to apply programming tag normalization', error);
-      setTagPreviewOpen(false);
       setTagPreview(null);
-      setTagOperationError(error instanceof Error ? error.message : '标签规范化失败');
+      setTagOperationError(error instanceof Error ? error.message : '保存知识标签失败');
       setTagOperationState('error');
+      return;
+    }
+    if (tagPreview.saveProblem) {
+      await tagPreview.saveProblem();
     }
   };
 
+  const saveDisabled = saveState === 'saving' || pendingImages > 0 || Boolean(uploadConflict)
+    || tagOperationState === 'previewing' || tagOperationState === 'applying' || (isCreate && !selectedTemplateDefinition);
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (saveDisabled || tagPreview) return;
     if (!canEditContent) {
       setSaveError('当前贡献范围不能修改题面或基础信息。');
       setSaveState('error');
       return;
     }
     setSaveError('');
+    if (tagSelectionDirty && editorRevisionKey === initialEditorKey && !dirtyState.hasChanges()) {
+      await requestTagNormalizationPreview();
+      return;
+    }
     const structuredSave = !isCreate && (structuredExisting || convertingLegacy);
     const contentText = typeof draftContent === 'string' ? draftContent : JSON.stringify(draftContent);
     if (!isCreate && !structuredSave && !contentText.trim()) {
@@ -1282,18 +1318,13 @@ export function ProblemEditPage() {
       setSaveState('error');
       return;
     }
-    if (tagSelectionDirty) {
-      const message = programmingTagNeedsNormalization
-        ? '知识标签选择尚未确认；请先在“标签与知识导图”中预览并确认规范化结果。'
-        : '知识标签选择尚未保存；请先在“标签与知识导图”中保存知识标签。';
-      setTagOperationError(message);
-      setTagOperationState('error');
-      setSaveError(message);
+    const form = e.currentTarget;
+    const fd = new FormData(form);
+    if (pidEditable && tagSelectionDirty && fd.get('pid') !== (typeof pid === 'string' ? pid : '')) {
+      setSaveError('保存知识点后题号将锁定。请先撤销知识点选择并保存新题号，再添加知识点。');
       setSaveState('error');
       return;
     }
-    const form = e.currentTarget;
-    const fd = new FormData(form);
     // Send the formal title only when it was edited, so a stale page never writes back an older title.
     if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');
     if (fd.get('hidden') !== null && fd.get('hidden') === String(!!pdoc.hidden)) fd.delete('hidden');
@@ -1354,48 +1385,35 @@ export function ProblemEditPage() {
       return;
     }
     if (typeof confirmation === 'string') fd.set('activeContainerConfirmation', confirmation);
-    setSaveState('saving');
     const savedVersion = editVersion.current;
-    try {
-      const editRes = await fetchHydroResponse(form.action || window.location.pathname, {
-        method: 'POST',
-        body: new URLSearchParams(Array.from(fd, ([key, value]) => [key, String(value)])),
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!editRes.ok) {
-        throw new Error(await readHydroResponseError(editRes, editRes.status === 409 ? '题目已被其他操作修改或锁定，请刷新后重试' : '保存失败'));
-      }
-      const saved = await readProblemSaveSuccess(editRes, 'programming');
-      if (isCreate) {
-        if (editVersion.current !== savedVersion) {
-          console.warn('Programming problem created, but local form changed during request; navigation withheld', {
-            destination: saved.destination,
-          });
-          setSaveError('服务器已创建提交时的版本，但保存过程中检测到新的本地修改；为避免丢失，未自动跳转。');
-          setSaveState('dirty');
-          dirtyState.recompute();
+    const submitContent = async () => {
+      setSaveState('saving');
+      try {
+        const saved = await saveProblemForm(form, fd, 'programming');
+        if (editVersion.current === savedVersion) {
+          dirtyState.markClean();
+          navigationGuard.allowNavigation();
+          setSaveState('saved');
+          window.location.assign(saved.destination);
           return;
         }
-        dirtyState.markClean();
-        navigationGuard.allowNavigation();
-        setSaveState('saved');
-        window.location.assign(saved.destination);
-        return;
-      }
-      if (editVersion.current === savedVersion) {
-        dirtyState.markClean();
-        navigationGuard.allowNavigation();
-        setSaveState('saved');
-        window.location.assign(saved.destination);
-      } else {
+        if (isCreate) {
+          console.warn('Programming problem created while the form changed', { destination: saved.destination });
+          setSaveError(<a href={saved.destination} className="underline">题目已创建，打开题目继续编辑</a>);
+        }
         setSaveState('dirty');
+        dirtyState.recompute();
+      } catch (error) {
+        console.error('Failed to save programming problem metadata', error);
+        setSaveError(<>{tagSelectionDirty ? '知识标签已保存。' : null}{problemSaveError(error)}</>);
+        setSaveState('error');
       }
-    } catch (error) {
-      console.error('Failed to save programming problem metadata', error);
-      setSaveError(error instanceof Error ? error.message : '保存失败');
-      setSaveState('error');
+    };
+    if (tagSelectionDirty) {
+      await requestTagNormalizationPreview(submitContent);
+      return;
     }
+    await submitContent();
   };
 
   const status = (
@@ -1424,7 +1442,7 @@ export function ProblemEditPage() {
           保存失败
         </>
       ) : null}
-      {saveState === 'idle' && !isCreate ? '已载入服务器版本' : null}
+      {pendingImages > 0 ? '正在上传题面图片…' : null}
     </span>
   );
 
@@ -1437,7 +1455,7 @@ export function ProblemEditPage() {
         </Button>
       ) : null}
       {canEditContent ? (
-        <Button variant="secondary" type="submit" form="programming-problem-form" size="sm" disabled={saveState === 'saving' || (isCreate && !selectedTemplateDefinition)}>
+        <Button variant="secondary" type="submit" form="programming-problem-form" size="sm" disabled={saveDisabled}>
           {saveState === 'saving' ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Save className="size-3.5" />}
           {isCreate ? '创建题目' : '保存修改'}
         </Button>
@@ -1466,7 +1484,7 @@ export function ProblemEditPage() {
       {showCollaboration ? (
         <div className="space-y-6">
           {canManageCollaborators ? <PermitsPanel pid={String(pid)} pdocId={pdoc.docId} /> : null}
-          {canManageContributions ? <ContributionsPanel pid={String(pid)} pdocId={pdoc.docId} structureRevision={pdoc.structureRevision} /> : null}
+          {canManageContributions ? <ContributionsPanel pid={String(pid)} pdocId={pdoc.docId} structureRevision={persistedStructureRevision} /> : null}
           {canReviewManaged ? (
             <ManagedReviewPanel
               pdoc={pdoc}
@@ -1486,6 +1504,7 @@ export function ProblemEditPage() {
           {downloadError ? (
             <Alert tone="danger">打包下载失败：{downloadError}</Alert>
           ) : null}
+          {uploadConflict ? <Alert tone="danger">{problemSaveError(uploadConflict)}</Alert> : null}
           {saveError ? (
             <Alert tone="danger">{saveError}</Alert>
           ) : null}
@@ -1503,7 +1522,7 @@ export function ProblemEditPage() {
             method="post"
             onSubmit={handleSave}
             onChange={canEditContent ? markDirty : undefined}
-            inert={saveState === 'saving'}
+            inert={saveState === 'saving' || tagOperationState === 'previewing' || tagOperationState === 'applying'}
             aria-busy={saveState === 'saving'}
             className="space-y-6"
           >
@@ -1624,7 +1643,7 @@ export function ProblemEditPage() {
                               <span className="text-xs text-fg-subtle">没有可唯一反推的旧标签</span>
                             )}
                           </div>
-                          <p className="mt-3 text-2xs leading-5 text-fg-subtle">建议已预填选择器，但尚未写入数据库。</p>
+                          <p className="mt-3 text-2xs leading-5 text-fg-subtle">已填入建议，可在保存前调整。</p>
                         </div>
                         <Alert tone="warning" title="映射歧义" className="min-w-0">
                           <div className="space-y-2">
@@ -1692,7 +1711,7 @@ export function ProblemEditPage() {
                           emptyText="没有可选的带标签节点"
                           disabled={!selectedKnowledgeMapId || !canEditTags || tagOperationState === 'previewing' || tagOperationState === 'applying'}
                         />
-                        <p className="text-xs text-fg-subtle">服务端会重新读取节点与祖先；这里不接受自由标签文本。</p>
+                        <p className="text-xs text-fg-subtle">保存题目时会一起确认知识标签。</p>
                       </div>
                     </div>
 
@@ -1702,7 +1721,7 @@ export function ProblemEditPage() {
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <span aria-live="polite" className="text-xs text-fg-subtle">
                         {tagOperationState === 'saved'
-                          ? '标签已按确认内容原子保存'
+                          ? '知识标签已保存'
                           : tagSelectionDirty
                             ? programmingTagNeedsNormalization
                               ? '节点选择尚未确认'
@@ -1716,8 +1735,9 @@ export function ProblemEditPage() {
                       <Button
                         type="button"
                         variant="secondary"
-                        onClick={requestTagNormalizationPreview}
+                        onClick={() => void requestTagNormalizationPreview()}
                         disabled={
+                          pendingImages > 0 || Boolean(uploadConflict) ||
                           !selectedMindmapNodes.length ||
                           !selectedKnowledgeMapId ||
                           tagOperationState === 'previewing' ||
@@ -2006,7 +2026,7 @@ export function ProblemEditPage() {
                       {canCorrectManagedPidNamespace ? (
                         <div className="flex items-start justify-end">
                           <ManagedNamespaceCorrection
-                            pdoc={pdoc}
+                            pdoc={{ ...pdoc, structureRevision: persistedStructureRevision }}
                             action={String(bs.urls.problems || '/p')}
                             namespaces={pidNamespaces}
                             sourceTemplates={sourceTemplates}
@@ -2106,13 +2126,13 @@ export function ProblemEditPage() {
 
               <div className="min-w-0">
                 <header className="px-5 py-4">
-                  <h3 className="text-sm font-semibold tracking-tight">{isCreate ? '创建题目壳' : '题面正文'}</h3>
+                  <h3 className="text-sm font-semibold tracking-tight">{isCreate ? '创建题目' : '题面正文'}</h3>
                   <p className="mt-1 text-sm text-fg-muted">
                     {isCreate
-                      ? '这一步只确认来源、标题、作者、导图和待挂训练；创建后再进入稳定题号对应的分区编辑器填写题面。'
+                      ? '创建后即可填写题面并上传数据。'
                       : canEditContent
-                        ? '结构化题面使用固定中文区块；旧题可继续按原 Markdown 勘误，也可主动单题转换。'
-                        : '当前贡献范围仅允许只读查看题面。'}
+                        ? '保存修改时会一起保存题面和基本信息。'
+                        : '当前权限仅可查看题面。'}
                   </p>
                 </header>
                 {!isCreate ? (
@@ -2120,7 +2140,7 @@ export function ProblemEditPage() {
                     {canEditContent && (structuredExisting || convertingLegacy) ? (
                       <div className="space-y-5">
                         {convertingLegacy ? (
-                          <Alert tone="warning" title="从旧 Markdown 显式转换">
+                          <Alert tone="warning" title="预览题面分区">
                             <p>
                               原题面保持只读；只有精确标准标题和连续 inputN/outputN 样例会自动归入区块。确认保存后不能切回自由 Markdown。
                             </p>
@@ -2162,10 +2182,9 @@ export function ProblemEditPage() {
                             setProgrammingStatement(next);
                             markDirty();
                           }}
-                          filesBase={filesBase}
+                          pasteUpload={pasteUpload}
                           problemUrl={problemUrl}
                           limitsPreview={statementLimitsPreview}
-                          authorizeImageUpload={authorizeStatementImageUpload}
                           antiAiMarkers={antiAiMarkers}
                           onAntiAiMarkersChange={(markers) => {
                             setAntiAiMarkers(markers);
@@ -2178,7 +2197,7 @@ export function ProblemEditPage() {
                         {legacyStatementPreview ? (
                           <Alert
                             tone="neutral"
-                            title="当前为旧版自由 Markdown 题面"
+                            title="Markdown 题面"
                             action={(
                               <Button
                                 type="button"
@@ -2195,7 +2214,7 @@ export function ProblemEditPage() {
                               </Button>
                             )}
                           >
-                            普通勘误不强制转换；需要固定分区时可主动转换一次。
+                            可以直接编辑。如需按描述、输入、输出和样例分区，可选择转换。
                           </Alert>
                         ) : null}
                         <MarkdownEditor
@@ -2206,16 +2225,7 @@ export function ProblemEditPage() {
                             markDirty();
                           }}
                           minHeight={440}
-                          pasteUpload={
-                            filesBase
-                              ? {
-                                  endpoint: filesBase,
-                                  meta: { type: 'additional_file' },
-                                  makeUrl: (filename) => `file://${filename}`,
-                                  authorize: authorizeStatementImageUpload,
-                                }
-                              : undefined
-                          }
+                          pasteUpload={pasteUpload}
                           previewFileUrl={(filename, original) => {
                             const queryIndex = original.indexOf('?');
                             const query = queryIndex >= 0 ? original.slice(queryIndex) : '';
@@ -2279,7 +2289,7 @@ export function ProblemEditPage() {
             {canEditContent ? (
               <footer className="flex flex-col gap-3 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">{status}</div>
-                <Button variant="primary" type="submit" className="w-full sm:w-auto" disabled={saveState === 'saving' || (isCreate && !selectedTemplateDefinition)}>
+                <Button variant="primary" type="submit" className="w-full sm:w-auto" disabled={saveDisabled}>
                   {saveState === 'saving' ? (
                     <Loader2 className="size-4 animate-spin motion-reduce:animate-none" />
                   ) : isCreate ? (
@@ -2351,18 +2361,17 @@ export function ProblemEditPage() {
         </div>
       )}
       <Dialog
-        open={tagPreviewOpen}
+        open={Boolean(tagPreview)}
         onOpenChange={(open) => {
           if (tagOperationState === 'applying') return;
-          setTagPreviewOpen(open);
           if (!open) setTagPreview(null);
         }}
       >
         <DialogContent size="xl">
           <DialogHeader>
             <DialogTitle>
-              {programmingTagNeedsNormalization
-                ? '确认规范化历史标签'
+              {tagPreview?.saveProblem ? '保存题目和知识标签' : programmingTagNeedsNormalization
+                ? '确认历史标签变更'
                 : programmingTagMode === 'unconverted'
                   ? '确认保存知识标签'
                   : '确认知识标签变更'}
@@ -2371,7 +2380,7 @@ export function ProblemEditPage() {
           {tagPreview ? (
             <DialogBody className="space-y-5">
               <p className="text-sm leading-6 text-fg-muted">
-                以下结果由服务器根据当前题目与实时导图计算。确认后会一次写入节点引用与完整派生标签；取消不会修改数据库。
+                {tagPreview.saveProblem ? '确认后先更新知识标签，再保存本页的题目修改。' : '请核对所选知识点和标签变化。'}
               </p>
               <div className="grid gap-3 rounded-lg border border-line bg-surface-sunken px-4 py-3 text-sm sm:grid-cols-[1fr_auto_1fr] sm:items-center">
                 <div>
@@ -2410,7 +2419,7 @@ export function ProblemEditPage() {
               </div>
               {tagPreview.removedTags.length ? (
                 <Alert tone="danger">
-                  确认后，上述“删除”标签不会保留为自由文本；如选择有误，请取消并重新选择完整路径节点。
+                  确认后将移除上方列出的标签。
                 </Alert>
               ) : null}
             </DialogBody>
@@ -2422,7 +2431,6 @@ export function ProblemEditPage() {
                   variant="secondary"
                   disabled={tagOperationState === 'applying'}
                   onClick={() => {
-                    setTagPreviewOpen(false);
                     setTagPreview(null);
                   }}
                 >
@@ -2430,7 +2438,7 @@ export function ProblemEditPage() {
                 </Button>
                 <Button variant="primary" type="button" disabled={tagOperationState === 'applying'} onClick={confirmTagNormalization}>
                   {tagOperationState === 'applying' ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
-                  确认并保存标签
+                  {tagPreview.saveProblem ? '确认并保存全部修改' : '确认并保存标签'}
                 </Button>
             </DialogFooter>
           ) : null}

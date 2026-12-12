@@ -1,8 +1,8 @@
 import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } from '@hydrooj/common';
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, PencilLine, Plus, Save, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { useProblemDataWriteGuard, type ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
+import { problemSaveError, useProblemDataWriteGuard, type ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
 import { StructuredRegionAuthorEditor, type AuthorLineRange, type AuthorLineSelection } from '@/components/structured-region-author-editor';
 import { StructuredRegionInputs } from '@/components/structured-region-inputs';
 import {
@@ -24,7 +24,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { readProblemSaveSuccess } from '@/lib/problem-save-response';
+import { problemUploadRevision, saveProblemForm } from '@/lib/problem-save-response';
 import {
   markOverlappingStructuredLineRangesInvalid,
   mergePublicRanges,
@@ -282,12 +282,15 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           .filter((file) => file.name)
       : [],
   );
-  const [structureRevision, setStructureRevision] = useState(Number(pdoc.structureRevision) || 1);
+  const structureRevision = useRef(pdoc.structureRevision);
+  const [uploadConflict, setUploadConflict] = useState<ReactNode>(null);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const saveDisabled = saving || uploading || Boolean(uploadConflict);
   const [saveAction, setSaveAction] = useState<'save' | 'complete'>('save');
   const [cloning, setCloning] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<ReactNode>('');
   const persistedAntiAiMarkers = readAntiAiMarkerDrafts(pdoc.antiAiMarkers);
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const [selection, setSelection] = useState<AuthorLineSelection | null>(null);
@@ -395,7 +398,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     }
   }, [publicRanges, regions, source, structureBlocked]);
   const dirtyState = useFormDirtyState(formRef, JSON.stringify({ structuredConfig, antiAiMarkers }));
-  const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || saving || cloning || deleting);
+  const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || uploading || saving || cloning || deleting);
   const statementGuard = useProblemDataWriteGuard(data.statementWriteGuard, 'statement');
   const localRegionCounter = useRef(0);
   const nextLocalKey = (prefix: string) => {
@@ -501,7 +504,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (saving || cloning || deleting) return;
+    if (saveDisabled || cloning || deleting) return;
     const form = event.currentTarget;
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
     const completing = submitter?.value === 'complete';
@@ -543,7 +546,10 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         formData.set('antiAiMarkers', JSON.stringify(serializeAntiAiMarkerInput(antiAiMarkers)));
       }
       if (!draftCreation) formData.set('structuredConfig', JSON.stringify(structuredConfig));
-      if (!isCreate) formData.set('expectedStructureRevision', String(structureRevision));
+      if (!isCreate) {
+        if (!structureRevision.current) throw new Error('缺少题目信息，请重新打开题目。');
+        formData.set('expectedStructureRevision', String(structureRevision.current));
+      }
       if (completing) formData.set('completeCodeEvaluationDraft', 'true');
       const statementChanged = !isCreate && (markerChanged || contentChanged);
       const confirmation = statementChanged ? await statementGuard.confirm('保存题面勘误', 'statement-edit') : true;
@@ -554,21 +560,10 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         return;
       }
       if (typeof confirmation === 'string') formData.set('activeContainerConfirmation', confirmation);
-      const response = await fetchHydroResponse(form.action || window.location.pathname, {
-        method: 'POST',
-        body: new URLSearchParams(formData as unknown as URLSearchParams),
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        throw new Error(
-          await readHydroResponseError(response, response.status === 409 ? '题目已被其他操作修改，或正在比赛/考试中使用；请重新载入' : '保存失败'),
-        );
-      }
-      const { destination } = await readProblemSaveSuccess(response, kind);
+      const { destination } = await saveProblemForm(form, formData, kind);
       if (dirtyState.snapshot() !== submittedSnapshot) {
         console.warn('Structured code problem saved, but local form changed during request; navigation withheld', { destination });
-        setError('服务器已保存提交时的版本，但保存过程中检测到新的本地修改；为避免丢失，未自动跳转。');
+        setError('已保存提交时的内容，后续修改仍保留在本页。');
         setSaving(false);
         setSaveAction('save');
         dirtyState.recompute();
@@ -578,24 +573,25 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       navigationGuard.allowNavigation();
       window.location.assign(destination);
     } catch (caught) {
-      setError((caught as { message?: string } | null)?.message || '保存失败');
+      setError(problemSaveError(caught));
       setSaving(false);
       setSaveAction('save');
     }
   };
 
   const acceptUploadedFile = (filename: string, responseBody?: Record<string, unknown>) => {
-    const revision = Number(responseBody?.structureRevision);
     const files = responseBody?.testdata;
-    if (!Number.isSafeInteger(revision) || revision < 1 || !Array.isArray(files)) {
-      console.error('Structured testdata upload response missing canonical file state', { filename, responseBody });
-      setError('文件已上传，但服务端未返回最新结构版本与文件清单；为避免覆盖并发修改，请重新载入。');
+    try {
+      if (!Array.isArray(files)) throw new Error('文件已上传，但没有收到测试文件清单，请重新打开题目核对。');
+      structureRevision.current = problemUploadRevision(structureRevision.current, responseBody?.structureRevision);
+    } catch (cause) {
+      console.error('Test file upload could not advance the editor revision', { pid, filename, cause });
+      setUploadConflict(problemSaveError(cause));
       return;
     }
     const canonicalFiles = files
       .map((file: TestdataFilePayload) => ({ name: String(file?.name || ''), size: Number(file?.size) || 0 }))
       .filter((file) => file.name);
-    setStructureRevision(revision);
     setTestdataFiles(canonicalFiles);
     setCases((current) => proposeCasePairs(current, canonicalFiles));
     setError('');
@@ -693,12 +689,12 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       {statementGuard.notice}
       {codeEvaluationDraft ? (
         <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
-          当前是隐藏的代码评测草稿。可以反复保存；“完成配置”会在一个服务端 CAS 中重查模板、区域、测试点与真实文件。
+          草稿仅供编辑。可随时保存，配置齐全后点「完成配置」即可。
         </p>
       ) : null}
-      {error ? (
+      {uploadConflict || error ? (
         <p role="alert" className="break-words border-y border-danger-line bg-danger-soft px-3 py-3 text-sm text-danger-fg">
-          {error}
+          {uploadConflict || error}
         </p>
       ) : null}
 
@@ -994,11 +990,10 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                       <div>
                         <h2 className="flex items-center gap-1.5 text-lg font-semibold">
                           <FileCode2 className="size-5" />
-                          真实测试数据
+                          测试数据
                         </h2>
-                        <p className="mt-1 text-sm text-fg-muted">先上传真实文件，再在紧邻区域映射输入与输出；失败不会创建默认映射。</p>
+                        <p className="mt-1 text-sm text-fg-muted">上传输入和输出文件后，在下方核对测试点配对。</p>
                       </div>
-                      <span className="text-xs text-fg-subtle">结构版本 {structureRevision}</span>
                     </div>
                     <FileUploader
                       endpoint={`/p/${encodeURIComponent(pid)}/files`}
@@ -1008,6 +1003,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                       maxFiles={null}
                       uploadConcurrency={1}
                       retryOnFailure={false}
+                      onUploading={setUploading}
                       onUploaded={acceptUploadedFile}
                     />
                     {testdataFiles.length ? (
@@ -1057,7 +1053,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                     <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-success-fg" />
                     <div>
                       <p className="text-sm font-semibold">本地检查已通过</p>
-                      <p className="mt-1 text-xs text-fg-subtle">点击完成后，服务端仍会重新校验结构版本、模板、知识标签和真实文件。</p>
+                      <p className="mt-1 text-xs text-fg-subtle">检查通过后即可完成配置，无需先保存草稿。</p>
                     </div>
                   </div>
                 )}
@@ -1146,6 +1142,13 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           <ArrowLeft className="size-4" />
           上一步
         </Button>
+        {uploading ? <span role="status" className="text-sm text-fg-muted">正在上传测试文件…</span> : null}
+        {codeEvaluationDraft && !locked && !draftCreation ? (
+          <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saveDisabled} className="w-full sm:w-auto">
+            <Save className="size-4" />
+            {saving && saveAction === 'save' ? '保存中…' : '保存草稿'}
+          </Button>
+        ) : null}
         {activeStageIndex < stages.length - 1 ? (
           <Button
             type="button"
@@ -1160,23 +1163,17 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
             <ArrowRight className="size-4" />
           </Button>
         ) : draftCreation ? (
-          <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saving} className="w-full sm:w-auto">
+          <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving ? '创建中…' : '创建草稿'}
           </Button>
         ) : codeEvaluationDraft && !locked ? (
-          <div className="flex w-full flex-col-reverse flex-wrap gap-2 sm:w-auto sm:flex-row">
-            <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saving} className="w-full sm:w-auto">
-              <Save className="size-4" />
-              {saving && saveAction === 'save' ? '保存中…' : '保存草稿'}
-            </Button>
-            <Button type="submit" form="structured-code-form" value="complete" variant="primary" disabled={saving} className="w-full sm:w-auto">
-              <CheckCircle2 className="size-4" />
-              {saving && saveAction === 'complete' ? '校验中…' : '完成配置'}
-            </Button>
-          </div>
+          <Button type="submit" form="structured-code-form" value="complete" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
+            <CheckCircle2 className="size-4" />
+            {saving && saveAction === 'complete' ? '校验中…' : '完成配置'}
+          </Button>
         ) : (
-          <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saving} className="w-full sm:w-auto">
+          <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving ? '保存中…' : '保存'}
           </Button>

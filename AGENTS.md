@@ -59,6 +59,7 @@
 
 ## 结构化编程题面协议
 
+- 教师在编程题编辑页点「保存修改」时，若同时调整了知识点，先展示标签增删，确认后依次保存标签和题目。标签单独保存不推进题面版本。题面图片和代码题测试文件上传各推进一次带题型的题目版本，编辑器只接续本次上传确认的连续版本。遇到并发修改时保留输入，供教师核对，不得用新版本号自动覆盖。
 - 网页新建的编程题使用 `statementFormat:'structured-v1'` 与 `programmingStatement` schema v1；canonical 固定为 `zh-CN` 的背景、描述、输入、输出、样例和总提示，区块顺序不可配置，时空限制只读取实际评测配置。
 - `programmingStatement` 是结构化题面的唯一写入源；`content` 只能由服务端 compiler 在同一次 revision/CAS 写入中生成。任何直接 content 写入、未知字段/schema、canonical 与投影不一致或校验钩子改写都必须 fail closed。
 - 草稿可保存 `undecided`；发布或加入正式容器前必须确认所有区块状态、非空描述、合法有序样例和有效时空限制。样例只接受服务端按数组顺序生成的严格 `inputN/outputN` 配对。

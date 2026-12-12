@@ -2700,6 +2700,18 @@ describe('P2.11 authoritative problem route domain', () => {
         expect(calls.renameFile[0][0]).to.equal('system');
     });
 
+    it('returns the post-upload revision without test files for statement images', async () => {
+        const handler = makeHandler(ProblemFilesHandler, {});
+        handler.pdoc = { domainId: 'system', docId: 7, problemKind: 'programming', structureRevision: 4 };
+        handler.request.files = { file: { filepath: '/tmp/image.png', originalFilename: 'image.png', size: 1 } };
+        let receipt: unknown;
+        handler.back = (body: unknown) => { receipt = body; };
+        getResults.push({ domainId: 'system', docId: 7, structureRevision: 6, data: [{ name: 'hidden.in' }] });
+        await handler.postUploadFile('forged', 'image.png', 'additional_file');
+        expect(calls.get.at(-1)).to.deep.equal(['system', 7, ['structureRevision'], true]);
+        expect(receipt).to.deep.equal({ ok: true, operation: 'upload_file', type: 'additional_file', filename: 'image.png', structureRevision: 6 });
+    });
+
     it('routes the complete legacy owner file mutation matrix through canonical content claims', async () => {
         const handler = makeHandler(ProblemFilesHandler, {});
         handler.pdoc = { domainId: 'system', docId: 7, owner: 42, data: [], additional_file: [] };
@@ -3866,6 +3878,7 @@ describe('P2.17 programming tag HTTP boundaries', () => {
         await preview.post('forged', 'P7', knowledgeMapId, ['node-1']);
 
         expect(calls.getCapabilityAuthorized.at(-1)?.slice(0, 4)).to.deep.equal(['system', 7, preview.user, 'tag']);
+        expect(preview.response.body.structureRevision).to.equal(4);
         expect(preview.response.body.preview).to.deep.include({
             selectedNodeIds: ['node-1'],
             fingerprint: 'preview-fingerprint',

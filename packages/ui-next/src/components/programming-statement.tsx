@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp, CheckCircle2, CircleDashed, Eye, FileText, Plus, Trash2 } from 'lucide-react';
 import { memo, type ReactNode, useMemo, useState } from 'react';
-import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
+import { MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { SampleCopyButton } from '@/components/sample-blocks';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -273,33 +273,23 @@ function EditorCard({
 export function ProgrammingStatementEditor({
   value,
   onChange,
-  filesBase,
+  pasteUpload,
   problemUrl,
   limitsPreview,
-  authorizeImageUpload,
   antiAiMarkers = [],
   onAntiAiMarkersChange,
 }: {
   value: ProgrammingStatementCanonical;
   onChange: (value: ProgrammingStatementCanonical) => void;
-  filesBase?: string;
+  pasteUpload?: MarkdownEditorProps['pasteUpload'];
   problemUrl: string;
   limitsPreview?: ReactNode;
-  authorizeImageUpload?: () => Promise<Record<string, string> | false>;
   antiAiMarkers?: AntiAiMarkerDraft[];
   onAntiAiMarkersChange?: (markers: AntiAiMarkerDraft[]) => void;
 }) {
   const [pendingAbsent, setPendingAbsent] = useState<TextSectionKey | 'examples' | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const summary = useMemo(() => completion(value), [value]);
-  const pasteUpload = filesBase
-    ? {
-        endpoint: filesBase,
-        meta: { type: 'additional_file' },
-        makeUrl: (filename: string) => `file://${filename}`,
-        authorize: authorizeImageUpload,
-      }
-    : undefined;
   const previewFileUrl = (filename: string, original: string) => {
     const queryIndex = original.indexOf('?');
     const query = queryIndex >= 0 ? original.slice(queryIndex) : '';

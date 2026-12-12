@@ -17,6 +17,14 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, presentHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
+import {
+  latestTargetRevision,
+  parseAssignment as parseTargetAssignment,
+  parseTargetPreview,
+  sameSortedStrings,
+  sourcesAreRequestedSeat,
+  type TargetAssignment,
+} from './exam-event/model';
 
 type AssignmentMode = 'random' | 'studentId';
 
@@ -371,21 +379,20 @@ interface PreloginBatch {
   updatedAt: string;
 }
 
-interface PreloginTargetDraft {
-  assignmentId: string;
-  revision: number;
-  sourceAssignmentId: string | null;
-  latestPublishedRevision: number | null;
-  latestPublishedSourceAssignmentId: string | null;
+function seatTarget(assignment: TargetAssignment | null, ref: RevisionRef | null, seatId?: string) {
+  if (!assignment || !ref || assignment.assignmentId !== ref.id || !seatId) return null;
+  return assignment.revisions.find((entry) =>
+    entry.revision === ref.revision && entry.targetFingerprint === ref.fingerprint && sourcesAreRequestedSeat(entry.sources, seatId),
+  ) || null;
 }
 
-interface PreloginTargetPreview {
-  publicationIdentity: string;
-  fingerprint: string;
-  targetCount: number;
-  endpointIds: string[];
-  addedEndpointIds: string[];
-  removedEndpointIds: string[];
+function readSeatTarget(value: unknown) {
+  const assignment = parseTargetAssignment(value);
+  if (assignment) {
+    objectId(assignment.assignmentId, '终端清单');
+    positiveInteger(assignment.revision, '终端清单');
+  }
+  return assignment;
 }
 
 interface PreloginPolicyOption {
@@ -1495,16 +1502,6 @@ function seatKeyFromSelectValue(value: string): string {
   return `${value.slice(0, separator)}\u0000${value.slice(separator + 2)}`;
 }
 
-type NetworkSetupStage = 'assign' | 'facts' | 'preview' | 'publish' | 'save';
-
-const networkSetupStageLabel: Record<NetworkSetupStage, string> = {
-  facts: '读取当前策略与目标事实',
-  save: '保存当前分配为目标',
-  preview: '重新解析目标',
-  publish: '发布目标快照',
-  assign: '分配到活动',
-};
-
 function StepFooter({ left, right, sticky }: { left?: ReactNode; right?: ReactNode; sticky?: boolean }) {
   return (
     <div
@@ -1713,9 +1710,10 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   const preloginBatchRef = useRef<PreloginBatch | null>(null);
   const preloginBatchGenerationRef = useRef(0);
   const [preloginBatchHistory, setPreloginBatchHistory] = useState<PreloginBatch[]>([]);
-  const [preloginTargetDraft, setPreloginTargetDraft] = useState<PreloginTargetDraft | null>(null);
-  const [preloginTargetPreview, setPreloginTargetPreview] = useState<PreloginTargetPreview | null>(null);
+  const [preloginTargetDraft, setPreloginTargetDraft] = useState<TargetAssignment | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<RevisionRef | null>(null);
   const [preloginTargetFactsFresh, setPreloginTargetFactsFresh] = useState(false);
+  const [readingNetwork, setReadingNetwork] = useState(false);
   const [preloginNetworkConfigRevision, setPreloginNetworkConfigRevision] = useState(0);
   const [preloginNetworkPolicyRef, setPreloginNetworkPolicyRef] = useState<RevisionRef | null>(null);
   const [preloginNetworkTargetRef, setPreloginNetworkTargetRef] = useState<RevisionRef | null>(null);
@@ -1727,10 +1725,8 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   const [pendingConfirmRequestId, setPendingConfirmRequestId] = useState<string | null>(() => new URL(window.location.href).searchParams.get('requestId'));
   const [holdLaunchAfterConfirm, setHoldLaunchAfterConfirm] = useState(() => Boolean(new URL(window.location.href).searchParams.get('requestId')));
   const [activeStep, setActiveStep] = useState<SeatPlanStepId | null>(readSeatPlanStepFromUrl);
-  const [networkSetupFailedAt, setNetworkSetupFailedAt] = useState<NetworkSetupStage | null>(null);
   const workspaceLoadGenerationRef = useRef(0);
   const preloginPublicationIdentityRef = useRef<string | null>(null);
-  const preloginNetworkConfigRevisionRef = useRef(0);
 
   const load = useCallback(async () => {
     const generation = ++workspaceLoadGenerationRef.current;
@@ -1831,7 +1827,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       setPreloginPreparation(null);
       setPreloginWorkflow(null);
       setPreloginFactsFresh(false);
-      setPreloginTargetPreview(null);
+      setPendingTarget(null);
       setPreloginTargetFactsFresh(false);
       setPreloginV2WriterEnabled(false);
       setPreloginWorkflowWriterEnabled(false);
@@ -2459,9 +2455,8 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     return { preparation, workflow };
   }, [eventId, path, publishedPreparationAssignment, workspace]);
 
-  const loadPreloginTargetDraft = useCallback(async (): Promise<PreloginTargetDraft | null> => {
+  const loadPreloginTargetDraft = useCallback(async () => {
     setPreloginTargetFactsFresh(false);
-    setPreloginTargetPreview(null);
     const [payload, configPayload, policyPayload] = await Promise.all([
       apiObject(`${path}/target-assignment`),
       apiObject(`${path}/network-config`),
@@ -2470,12 +2465,10 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     let policyRef: RevisionRef | null = null;
     let targetRef: RevisionRef | null = null;
     if (configPayload.config === null) {
-      preloginNetworkConfigRevisionRef.current = 0;
       setPreloginNetworkConfigRevision(0);
     } else {
       const config = record(configPayload.config, '预登录网络配置');
       const nextRevision = nonNegativeInteger(config.revision, '预登录网络配置');
-      preloginNetworkConfigRevisionRef.current = nextRevision;
       setPreloginNetworkConfigRevision(nextRevision);
       const parseConfigRef = (value: unknown, label: string): RevisionRef | null => {
         if (value === null) return null;
@@ -2508,7 +2501,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         });
       })
       .sort(
-        (left, right) => left.name.localeCompare(right.name) || left.revision - right.revision || left.templateId.localeCompare(right.templateId),
+        (left, right) => left.name.localeCompare(right.name) || left.templateId.localeCompare(right.templateId) || right.revision - left.revision,
       );
     setPreloginPolicyOptions(policyOptions);
     const assignedPolicyKey = policyRef ? `${policyRef.id}:${policyRef.revision}` : '';
@@ -2521,55 +2514,19 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
             ? `${policyOptions[0].templateId}:${policyOptions[0].revision}`
             : '',
     );
-    if (payload.assignment === null) {
-      setPreloginTargetDraft(null);
-      setPreloginTargetFactsFresh(true);
-      return null;
-    }
-    const assignment = record(payload.assignment, '预登录目标草稿');
-    const targetDraft = record(assignment.draft, '预登录目标草稿');
-    const sources = array(targetDraft.sources, '预登录目标草稿').map((sourceValue) => {
-      const source = record(sourceValue, '预登录目标草稿');
-      return { kind: text(source.kind, '预登录目标草稿'), ids: array(source.ids, '预登录目标草稿').map((id) => text(id, '预登录目标草稿')) };
-    });
-    const sourceAssignmentId = sources.length === 1 && sources[0].kind === 'examSeat' && sources[0].ids.length === 1 ? sources[0].ids[0] : null;
-    const revisions = array(assignment.revisions, '预登录目标版本');
-    const latestPublishedRevision =
-      assignment.latestPublishedRevision === null ? null : positiveInteger(assignment.latestPublishedRevision, '预登录目标草稿');
-    const latestPublished = latestPublishedRevision
-      ? revisions.find((value) => positiveInteger(record(value, '预登录目标版本').revision, '预登录目标版本') === latestPublishedRevision)
-      : null;
-    let latestPublishedSourceAssignmentId: string | null = null;
-    if (latestPublished) {
-      const publishedSources = array(record(latestPublished, '预登录目标版本').sources, '预登录目标版本').map((value) => {
-        const source = record(value, '预登录目标版本');
-        return { kind: text(source.kind, '预登录目标版本'), ids: array(source.ids, '预登录目标版本').map((id) => text(id, '预登录目标版本')) };
-      });
-      if (publishedSources.length === 1 && publishedSources[0].kind === 'examSeat' && publishedSources[0].ids.length === 1) {
-        latestPublishedSourceAssignmentId = publishedSources[0].ids[0];
-      }
-    }
-    const next = {
-      assignmentId: objectId(assignment.assignmentId, '预登录目标草稿'),
-      revision: positiveInteger(assignment.revision, '预登录目标草稿'),
-      sourceAssignmentId,
-      latestPublishedRevision,
-      latestPublishedSourceAssignmentId,
-    };
-    setPreloginTargetDraft(next);
+    setPreloginTargetDraft(readSeatTarget(payload.assignment));
     setPreloginTargetFactsFresh(true);
-    return next;
   }, [eventId, path]);
 
   const refreshPreloginTargetFacts = useCallback(async () => {
-    setPreloginReadBusy(true);
+    setReadingNetwork(true);
     setPreloginError(null);
     try {
       await loadPreloginTargetDraft();
     } catch (reason) {
       setPreloginError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setPreloginReadBusy(false);
+      setReadingNetwork(false);
     }
   }, [loadPreloginTargetDraft]);
 
@@ -2610,6 +2567,10 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     selectedPreloginPolicy,
   ]);
 
+  const assignedTarget = seatTarget(preloginTargetDraft, preloginNetworkTargetRef, publishedPreparationAssignment?.assignmentId);
+  const retryTarget = seatTarget(preloginTargetDraft, pendingTarget, publishedPreparationAssignment?.assignmentId);
+  const publishedTargetAlreadyAssigned = preloginTargetFactsFresh && Boolean(assignedTarget);
+
   const scheduleExamEvent = useCallback(async () => {
     if (
       !workspace ||
@@ -2618,7 +2579,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       !workspaceFresh ||
       !preloginTargetFactsFresh ||
       !preloginNetworkPolicyRef ||
-      !preloginNetworkTargetRef
+      !publishedTargetAlreadyAssigned
     ) {
       return;
     }
@@ -2644,7 +2605,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
   }, [
     path,
     preloginNetworkPolicyRef,
-    preloginNetworkTargetRef,
+    publishedTargetAlreadyAssigned,
     preloginTargetFactsFresh,
     publishedAssignmentUsesCanonicalRoster,
     refreshWorkspace,
@@ -2652,239 +2613,75 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     workspaceFresh,
   ]);
 
-  const savePublishedAssignmentAsTarget = useCallback(async () => {
-    if (!publishedPreparationAssignment || !publishedAssignmentUsesCanonicalRoster) return;
+  const configurePublishedAssignmentAsNetworkTarget = async () => {
+    if (!publishedPreparationAssignment || !publishedAssignmentUsesCanonicalRoster || !preloginTargetFactsFresh) return;
+    const seatId = publishedPreparationAssignment.assignmentId;
+    const targetPath = `${path}/target-assignment`;
     setPreloginBusy(true);
     setPreloginError(null);
+    let stage = '保存座位范围';
     try {
-      const current = preloginTargetFactsFresh ? preloginTargetDraft : await loadPreloginTargetDraft();
-      if (current?.sourceAssignmentId === publishedPreparationAssignment.assignmentId) return;
-      await post(`${path}/target-assignment`, {
-        action: 'saveDraft',
-        expectedRevision: current?.revision || 0,
-        sources: [{ kind: 'examSeat', ids: [publishedPreparationAssignment.assignmentId] }],
-      });
-      setPreloginTargetPreview(null);
-      await loadPreloginTargetDraft();
-    } catch (reason) {
-      setPreloginTargetPreview(null);
-      const operationError = reason instanceof Error ? reason.message : String(reason);
-      try {
-        await loadPreloginTargetDraft();
-        setPreloginError(`${operationError}；保存结果未知，已重读当前目标草稿，请核对后继续。`);
-      } catch (recoveryReason) {
-        const recoveryError = recoveryReason instanceof Error ? recoveryReason.message : String(recoveryReason);
-        setPreloginError(`${operationError}；保存结果未知且目标草稿重读失败：${recoveryError}`);
-      }
-    } finally {
-      setPreloginBusy(false);
-    }
-  }, [
-    loadPreloginTargetDraft,
-    path,
-    preloginTargetDraft,
-    preloginTargetFactsFresh,
-    publishedAssignmentUsesCanonicalRoster,
-    publishedPreparationAssignment,
-  ]);
-
-  const previewPreloginTarget = useCallback(async () => {
-    if (!publishedAssignmentUsesCanonicalRoster || !preloginTargetFactsFresh || !preloginTargetDraft || !currentPreloginPublicationIdentity) return;
-    setPreloginBusy(true);
-    setPreloginError(null);
-    setPreloginTargetPreview(null);
-    try {
-      const payload = await post(`${path}/target-assignment`, { action: 'preview', expectedRevision: preloginTargetDraft.revision });
-      const preview = record(payload.preview, '目标预览');
-      const endpointIds = array(preview.endpointIds, '目标预览').map((value) => text(value, '目标预览'));
-      setPreloginTargetPreview({
-        publicationIdentity: currentPreloginPublicationIdentity,
-        fingerprint: fingerprint(preview.previewFingerprint, '目标预览'),
-        targetCount: positiveInteger(preview.targetCount, '目标预览'),
-        endpointIds,
-        addedEndpointIds: array(preview.addedEndpointIds, '目标预览').map((value) => text(value, '目标预览')),
-        removedEndpointIds: array(preview.removedEndpointIds, '目标预览').map((value) => text(value, '目标预览')),
-      });
-    } catch (reason) {
-      const operationError = reason instanceof Error ? reason.message : String(reason);
-      const refreshed = await refreshWorkspace();
-      setPreloginError(
-        refreshed
-          ? `${operationError}；目标解析失败后已重读当前名单与发布分配，请按页面漂移明细处理后重试。`
-          : `${operationError}；目标解析失败且当前名单重读失败，请先使用“重读教室事实”。`,
-      );
-    } finally {
-      setPreloginBusy(false);
-    }
-  }, [
-    currentPreloginPublicationIdentity,
-    path,
-    preloginTargetDraft,
-    preloginTargetFactsFresh,
-    publishedAssignmentUsesCanonicalRoster,
-    refreshWorkspace,
-  ]);
-
-  const publishPreloginTarget = useCallback(async () => {
-    if (
-      !preloginTargetDraft ||
-      !publishedAssignmentUsesCanonicalRoster ||
-      !preloginTargetFactsFresh ||
-      !preloginTargetPreview ||
-      preloginTargetPreview.publicationIdentity !== currentPreloginPublicationIdentity
-    ) {
-      return;
-    }
-    setPreloginBusy(true);
-    setPreloginError(null);
-    setPreloginFactsFresh(false);
-    try {
-      await post(`${path}/target-assignment`, {
-        action: 'publish',
-        expectedRevision: preloginTargetDraft.revision,
-        confirmationFingerprint: preloginTargetPreview.fingerprint,
-      });
-      setPreloginTargetPreview(null);
-      await loadPreloginTargetDraft();
-    } catch (reason) {
-      setPreloginTargetPreview(null);
-      const operationError = reason instanceof Error ? reason.message : String(reason);
-      try {
-        await loadPreloginTargetDraft();
-        setPreloginError(`${operationError}；发布结果未知，已重读当前目标版本，请核对后继续。`);
-      } catch (recoveryReason) {
-        const recoveryError = recoveryReason instanceof Error ? recoveryReason.message : String(recoveryReason);
-        setPreloginError(`${operationError}；发布结果未知且目标版本重读失败：${recoveryError}`);
-      }
-    } finally {
-      setPreloginBusy(false);
-    }
-  }, [
-    currentPreloginPublicationIdentity,
-    loadPreloginTargetDraft,
-    path,
-    preloginTargetDraft,
-    preloginTargetFactsFresh,
-    preloginTargetPreview,
-    publishedAssignmentUsesCanonicalRoster,
-  ]);
-
-  const assignPreloginTarget = useCallback(async () => {
-    if (!publishedAssignmentUsesCanonicalRoster || !preloginTargetFactsFresh || !preloginTargetDraft?.latestPublishedRevision) return;
-    setPreloginBusy(true);
-    setPreloginError(null);
-    setPreloginFactsFresh(false);
-    try {
-      await post(`${path}/network-config`, {
-        action: 'assignTarget',
-        expectedRevision: preloginNetworkConfigRevision,
-        assignmentId: preloginTargetDraft.assignmentId,
-        revision: preloginTargetDraft.latestPublishedRevision,
-      });
-      await loadPreloginTargetDraft();
-    } catch (reason) {
-      const operationError = reason instanceof Error ? reason.message : String(reason);
-      try {
-        await loadPreloginTargetDraft();
-        setPreloginError(`${operationError}；分配结果未知，已重读当前网络配置，请核对后继续。`);
-      } catch (recoveryReason) {
-        const recoveryError = recoveryReason instanceof Error ? recoveryReason.message : String(recoveryReason);
-        setPreloginError(`${operationError}；分配结果未知且当前网络配置重读失败：${recoveryError}`);
-      }
-    } finally {
-      setPreloginBusy(false);
-    }
-  }, [
-    loadPreloginTargetDraft,
-    path,
-    preloginNetworkConfigRevision,
-    preloginTargetDraft,
-    preloginTargetFactsFresh,
-    publishedAssignmentUsesCanonicalRoster,
-  ]);
-
-  const configurePublishedAssignmentAsNetworkTarget = useCallback(async () => {
-    if (!publishedPreparationAssignment || !publishedAssignmentUsesCanonicalRoster) return;
-    setPreloginBusy(true);
-    setPreloginError(null);
-    setNetworkSetupFailedAt(null);
-    let stage: NetworkSetupStage = 'facts';
-    try {
-      const current = preloginTargetFactsFresh ? preloginTargetDraft : await loadPreloginTargetDraft();
-      stage = 'save';
-      // eslint-disable-next-line ts/no-shadow
-      let draft = current;
-      if (draft?.sourceAssignmentId !== publishedPreparationAssignment.assignmentId) {
-        await post(`${path}/target-assignment`, {
-          action: 'saveDraft',
-          expectedRevision: draft?.revision || 0,
-          sources: [{ kind: 'examSeat', ids: [publishedPreparationAssignment.assignmentId] }],
+      let assignment = preloginTargetDraft;
+      let target = retryTarget;
+      if (!target) {
+        if (!assignment || !sourcesAreRequestedSeat(assignment.draft.sources, seatId)) {
+          const saved = await post(targetPath, {
+            action: 'saveDraft',
+            expectedRevision: assignment?.revision || 0,
+            sources: [{ kind: 'examSeat', ids: [seatId] }],
+          });
+          assignment = readSeatTarget(saved.assignment);
+          if (!assignment || !sourcesAreRequestedSeat(assignment.draft.sources, seatId)) {
+            throw new Error('保存结果与已发布座位不一致。');
+          }
+        }
+        stage = '核对终端';
+        const result = await post(targetPath, { action: 'preview', expectedRevision: assignment.revision });
+        const preview = parseTargetPreview(result.preview);
+        if (!preview.endpointIds.length || preview.targetCount !== preview.endpointIds.length) {
+          throw new Error('终端数量与座位预览不一致或清单为空。');
+        }
+        stage = '保存终端清单';
+        const response = await post(targetPath, {
+          action: 'publish',
+          expectedRevision: assignment.revision,
+          confirmationFingerprint: fingerprint(preview.previewFingerprint, '终端预览'),
         });
-        setPreloginTargetPreview(null);
-        draft = await loadPreloginTargetDraft();
+        const published = readSeatTarget(response.assignment);
+        target = latestTargetRevision(published);
+        if (
+          published?.assignmentId !== assignment.assignmentId || !target || !sourcesAreRequestedSeat(target.sources, seatId)
+          || target.targetCount !== preview.targetCount || !sameSortedStrings(target.endpointIds, preview.endpointIds)
+        ) {
+          throw new Error('保存的终端清单与座位预览不一致。');
+        }
+        setPendingTarget({ id: assignment.assignmentId, revision: target.revision, fingerprint: target.targetFingerprint });
       }
-      if (!draft) throw new Error('目标草稿未形成');
-      if (!currentPreloginPublicationIdentity) throw new Error('当前没有可配置的已发布分配');
-      stage = 'preview';
-      const previewPayload = await post(`${path}/target-assignment`, { action: 'preview', expectedRevision: draft.revision });
-      const preview = record(previewPayload.preview, '目标预览');
-      const endpointIds = array(preview.endpointIds, '目标预览').map((value) => text(value, '目标预览'));
-      const previewState: PreloginTargetPreview = {
-        publicationIdentity: currentPreloginPublicationIdentity,
-        fingerprint: fingerprint(preview.previewFingerprint, '目标预览'),
-        targetCount: positiveInteger(preview.targetCount, '目标预览'),
-        endpointIds,
-        addedEndpointIds: array(preview.addedEndpointIds, '目标预览').map((value) => text(value, '目标预览')),
-        removedEndpointIds: array(preview.removedEndpointIds, '目标预览').map((value) => text(value, '目标预览')),
-      };
-      setPreloginTargetPreview(previewState);
-      stage = 'publish';
-      await post(`${path}/target-assignment`, {
-        action: 'publish',
-        expectedRevision: draft.revision,
-        confirmationFingerprint: previewState.fingerprint,
-      });
-      setPreloginTargetPreview(previewState);
-      draft = await loadPreloginTargetDraft();
-      if (!draft?.latestPublishedRevision) throw new Error('目标快照发布后未形成可分配版本');
-      stage = 'assign';
+      if (!assignment) throw new Error('缺少已保存的终端清单。');
+      stage = '设置本次考试终端';
       setPreloginFactsFresh(false);
       await post(`${path}/network-config`, {
         action: 'assignTarget',
-        expectedRevision: preloginNetworkConfigRevisionRef.current,
-        assignmentId: draft.assignmentId,
-        revision: draft.latestPublishedRevision,
+        expectedRevision: preloginNetworkConfigRevision,
+        assignmentId: assignment.assignmentId,
+        revision: target.revision,
       });
+      setPendingTarget(null);
+      stage = '刷新考试设置';
       await loadPreloginTargetDraft();
-      setPreloginTargetPreview(previewState);
     } catch (reason) {
-      setNetworkSetupFailedAt(stage);
-      const operationError = reason instanceof Error ? reason.message : String(reason);
+      const message = `${stage}失败。${reason instanceof Error ? reason.message : String(reason)}`;
       try {
         await loadPreloginTargetDraft();
         const refreshed = await refreshWorkspace();
-        setPreloginError(
-          refreshed
-            ? `${operationError}；已停在「${networkSetupStageLabel[stage]}」，已重读当前目标与名单事实，可用下方原步骤重试。`
-            : `${operationError}；已停在「${networkSetupStageLabel[stage]}」，目标已重读但名单重读失败，请先使用“重读教室事实”。`,
-        );
-      } catch (recoveryReason) {
-        const recoveryError = recoveryReason instanceof Error ? recoveryReason.message : String(recoveryReason);
-        setPreloginError(`${operationError}；已停在「${networkSetupStageLabel[stage]}」，目标重读失败：${recoveryError}`);
+        setPreloginError(refreshed ? message : `${message} 请刷新座位分配后再试。`);
+      } catch (recoveryError) {
+        setPreloginError(`${message} 刷新网络设置失败。${String(recoveryError)}`);
       }
     } finally {
       setPreloginBusy(false);
     }
-  }, [
-    currentPreloginPublicationIdentity,
-    loadPreloginTargetDraft,
-    path,
-    preloginTargetDraft,
-    preloginTargetFactsFresh,
-    publishedAssignmentUsesCanonicalRoster,
-    publishedPreparationAssignment,
-    refreshWorkspace,
-  ]);
+  };
 
   const preparePrelogin = useCallback(async () => {
     if (!publishedAssignmentUsesCanonicalRoster) return;
@@ -3221,11 +3018,6 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     latest.seatPlan.revision === latestPlan.revision &&
     latest.seatPlan.fingerprint === latestPlan.fingerprint,
   );
-  const publishedTargetAlreadyAssigned =
-    preloginTargetFactsFresh &&
-    preloginTargetDraft?.sourceAssignmentId === publishedPreparationAssignment?.assignmentId &&
-    preloginTargetDraft?.latestPublishedSourceAssignmentId === publishedPreparationAssignment?.assignmentId &&
-    Boolean(preloginNetworkTargetRef);
   const latestMatchesPublication = Boolean(
     latest &&
     publishedPreparationAssignment &&
@@ -3284,6 +3076,11 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       : workspace
         ? firstIncompleteStep
         : 'roster';
+  useEffect(() => {
+    if (displayStep === 'network' && currentPreloginPublicationIdentity && publishedAssignmentUsesCanonicalRoster) {
+      void refreshPreloginTargetFacts();
+    }
+  }, [displayStep, currentPreloginPublicationIdentity, publishedAssignmentUsesCanonicalRoster, refreshPreloginTargetFacts]);
   const goToStep = (step: SeatPlanStepId) => {
     if (step !== 'launch') setHoldLaunchAfterConfirm(false);
     setActiveStep(step);
@@ -3355,7 +3152,11 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     !latestPlanCurrent ||
     !planRoster;
   const publishDisabled = workspaceWriteBusy || dirty || !assignmentIsCurrentV2;
-  const networkMutationDisabled = preloginBusy || !workspaceFresh || !publishedAssignmentUsesCanonicalRoster;
+  const networkMutationDisabled = preloginBusy || readingNetwork || !preloginTargetFactsFresh || !workspaceFresh || !publishedAssignmentUsesCanonicalRoster;
+  const assignedPolicy = preloginPolicyOptions.find((option) =>
+    option.templateId === preloginNetworkPolicyRef?.id && option.revision === preloginNetworkPolicyRef.revision,
+  );
+  const visibleTarget = preloginTargetFactsFresh ? assignedTarget || retryTarget : null;
   const selectedPolicyAlreadyAssigned =
     selectedPreloginPolicy === (preloginNetworkPolicyRef ? `${preloginNetworkPolicyRef.id}:${preloginNetworkPolicyRef.revision}` : '');
   return (
@@ -3364,7 +3165,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       hideSidebar
       contentClassName="min-w-0 overflow-x-clip"
       title="考试座位分配"
-      description="名单、布局、终端绑定与分配 revision 均由服务端重新校验；页面不会自动生成或发布真实分配。"
+      description="核对参赛名单和教室，安排座位后配置考试终端。"
     >
       <div className="min-w-0 space-y-4 pb-10">
         <a href={`/admin/exam-infrastructure/events/${eventId}`} className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
@@ -4120,7 +3921,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                         }
                       }}
                     >
-                      <Upload className="size-4" /> {latestV2 ? `发布跨教室版本 ${latestV2.revision}` : '发布'}
+                      <Upload className="size-4" /> 发布座位分配
                     </Button>
                     {nextStepButton}
                   </>
@@ -4134,16 +3935,22 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
           <Panel className="overflow-visible" title="配置网络">
             <div className="space-y-4">
               <p className="rounded-md border border-info-line bg-info-soft p-3 text-sm text-info-fg">
-                建议在开赛前 10–15 分钟运行预检并启动网络；系统不会定时唤起、不会 Wake-on-LAN，也不会自动点击最后一步。
+                建议开赛前 10–15 分钟运行预检，再手动启动网络。
               </p>
               {!publishedAssignmentUsesCanonicalRoster ? (
                 <p className="rounded-md border border-warning-line bg-warning-soft p-2 text-sm text-warning-fg">
-                  当前发布分配使用历史 userbind 子名单，仅供审计；请发布基于 canonical 比赛名单的新分配后再配置终端、网络和预登录。
+                  当前座位来自历史子名单。请用比赛名单重新分配并发布座位，再配置网络和预登录。
                 </p>
               ) : null}
               <div className="flex flex-wrap gap-2 text-xs">
-                <Badge variant="outline">当前策略 {preloginNetworkPolicyRef ? `r${preloginNetworkPolicyRef.revision}` : '未分配'}</Badge>
-                <Badge variant="outline">当前目标 {preloginNetworkTargetRef ? `r${preloginNetworkTargetRef.revision}` : '未分配'}</Badge>
+                {preloginTargetFactsFresh ? (
+                  <>
+                    <Badge variant="outline">当前策略 {assignedPolicy?.name || (preloginNetworkPolicyRef ? '已设置' : '未设置')}</Badge>
+                    <Badge variant="outline">
+                      {assignedTarget ? `已按座位配置 ${assignedTarget.targetCount} 台终端` : preloginNetworkTargetRef ? '当前终端范围与已发布座位不一致' : '尚未配置终端'}
+                    </Badge>
+                  </>
+                ) : readingNetwork ? <span role="status">正在读取网络设置…</span> : null}
                 <Badge variant="outline">
                   活动 {workspace?.eventLifecycle === 'draft' ? '草稿' : workspace?.eventLifecycle === 'scheduled' ? '已计划' : '已归档'}
                 </Badge>
@@ -4151,16 +3958,18 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
               {preloginTargetFactsFresh && preloginPolicyOptions.length ? (
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
                   <label className="flex-1 text-sm">
-                    <span className="mb-1 block font-medium">已发布网络策略版本</span>
+                    <span className="mb-1 block font-medium">考试网络策略</span>
                     <SimpleSelect
                       id="seat-network-policy"
-                      ariaLabel="已发布网络策略版本"
+                      ariaLabel="考试网络策略"
                       value={selectedPreloginPolicy}
                       onValueChange={setSelectedPreloginPolicy}
                       placeholder="请选择策略"
-                      options={preloginPolicyOptions.map((option) => ({
+                      options={preloginPolicyOptions.map((option, index) => ({
                         value: `${option.templateId}:${option.revision}`,
-                        label: `${option.name} · r${option.revision}`,
+                        label: preloginPolicyOptions[index - 1]?.templateId === option.templateId
+                          ? `${option.name}（历史版本 ${option.revision}）`
+                          : option.name,
                       }))}
                     />
                   </label>
@@ -4170,75 +3979,23 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                     disabled={networkMutationDisabled || !selectedPreloginPolicy || selectedPolicyAlreadyAssigned}
                     onClick={() => void assignPreloginPolicy()}
                   >
-                    分配所选策略
+                    使用所选策略
                   </Button>
                 </div>
               ) : preloginTargetFactsFresh ? (
-                <p className="text-xs text-warning-fg">当前学校没有可选的已发布网络策略；请先在考试基础设施中发布策略版本。</p>
+                <a className="text-sm text-brand underline" href={`/admin/exam-infrastructure/events/${eventId}?panel=policy`}>
+                  前往考试活动设置网络策略
+                </a>
               ) : null}
-              {preloginTargetPreview ? (
-                <div className="rounded-md border border-line bg-bg p-3 text-sm">
-                  <p className="font-medium">即将发布 {preloginTargetPreview.targetCount} 台终端</p>
-                  <p className="mt-1 text-xs text-fg-subtle">
-                    新增 {preloginTargetPreview.addedEndpointIds.length} · 移除 {preloginTargetPreview.removedEndpointIds.length}
-                  </p>
-                  <details className="mt-2 text-xs">
-                    <summary className="cursor-pointer">查看完整 Endpoint 范围</summary>
-                    <ul className="mt-2 space-y-1 break-all font-mono">
-                      {preloginTargetPreview.endpointIds.map((endpointId) => (
-                        <li key={endpointId}>{endpointId}</li>
-                      ))}
-                    </ul>
-                  </details>
-                </div>
-              ) : null}
-              {networkSetupFailedAt ? (
-                <div className="space-y-2 rounded-md border border-danger-line bg-danger-soft p-3">
-                  <p className="text-sm text-danger-fg">配置停在：{networkSetupStageLabel[networkSetupFailedAt]}</p>
-                  <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="secondary" disabled={networkMutationDisabled} onClick={() => void savePublishedAssignmentAsTarget()}>
-                      保存当前分配为目标
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={
-                        networkMutationDisabled ||
-                        !preloginTargetFactsFresh ||
-                        preloginTargetDraft?.sourceAssignmentId !== publishedPreparationAssignment?.assignmentId
-                      }
-                      onClick={() => void previewPreloginTarget()}
-                    >
-                      重新解析目标
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={
-                        networkMutationDisabled ||
-                        !preloginTargetFactsFresh ||
-                        !preloginTargetPreview ||
-                        preloginTargetPreview.publicationIdentity !== currentPreloginPublicationIdentity
-                      }
-                      onClick={() => void publishPreloginTarget()}
-                    >
-                      发布目标快照
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={
-                        networkMutationDisabled ||
-                        !preloginTargetFactsFresh ||
-                        !preloginTargetDraft?.latestPublishedRevision ||
-                        preloginTargetDraft.latestPublishedSourceAssignmentId !== publishedPreparationAssignment?.assignmentId
-                      }
-                      onClick={() => void assignPreloginTarget()}
-                    >
-                      分配到活动
-                    </Button>
-                  </div>
-                </div>
+              {visibleTarget ? (
+                <details className="rounded-md border border-line bg-bg p-3 text-sm">
+                  <summary className="cursor-pointer font-medium">
+                    {assignedTarget ? '查看本次考试终端' : `已保存 ${visibleTarget.targetCount} 台终端，尚未用于本次考试，查看清单`}
+                  </summary>
+                  <ul className="mt-2 max-h-48 overflow-y-auto">
+                    {visibleTarget.endpointIds.map((endpointId) => <li key={endpointId}>{endpointId}</li>)}
+                  </ul>
+                </details>
               ) : null}
               {preloginError ? (
                 <TeacherSurfaceError
@@ -4250,11 +4007,11 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                 <Button
                   variant="primary"
                   disabled={
-                    networkMutationDisabled || !preloginTargetFactsFresh || !preloginNetworkPolicyRef || !preloginNetworkTargetRef
+                    networkMutationDisabled || !preloginNetworkPolicyRef || !publishedTargetAlreadyAssigned
                   }
                   onClick={() => void scheduleExamEvent()}
                 >
-                  <Play className="size-4" /> 将考试活动显式计划为待开始
+                  <Play className="size-4" /> 计划本次考试
                 </Button>
               ) : null}
               <StepFooter
@@ -4263,10 +4020,10 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                     {rereadButton}
                     <Button
                       variant="secondary"
-                      disabled={preloginBusy || preloginReadBusy || !workspaceFresh || !publishedAssignmentUsesCanonicalRoster}
+                      disabled={preloginBusy || readingNetwork || !workspaceFresh || !publishedAssignmentUsesCanonicalRoster}
                       onClick={() => void refreshPreloginTargetFacts()}
                     >
-                      <RefreshCw className="size-4" /> 读取当前策略与目标事实
+                      <RefreshCw className="size-4" /> 刷新网络设置
                     </Button>
                   </>
                 }
@@ -4283,7 +4040,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
                       }
                       onClick={() => void configurePublishedAssignmentAsNetworkTarget()}
                     >
-                      固定已发布分配为网络目标
+                      {publishedTargetAlreadyAssigned ? '已使用座位对应的终端' : retryTarget ? '使用已保存的终端清单' : '按已发布座位配置终端'}
                     </Button>
                     {nextStepButton}
                   </>
@@ -4297,7 +4054,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
           <Panel className="overflow-visible" title="终端预检">
             <div className="space-y-4">
               <p className="rounded-md border border-info-line bg-info-soft p-3 text-sm text-info-fg">
-                建议在开赛前 10–15 分钟运行预检并启动网络；系统不会定时唤起、不会 Wake-on-LAN，也不会自动点击最后一步。
+                建议开赛前 10–15 分钟运行预检，再手动启动网络。
               </p>
               {!publishedPreparationAssignment ? (
                 <div className="rounded-md border border-warning-line bg-warning-soft p-3 text-sm text-warning-fg">
@@ -4521,7 +4278,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
           <Panel className="overflow-visible" title="预启动终端">
             <div className="space-y-4">
               <p className="rounded-md border border-info-line bg-info-soft p-3 text-sm text-info-fg">
-                建议在开赛前 10–15 分钟运行预检并启动网络；系统不会定时唤起、不会 Wake-on-LAN，也不会自动点击最后一步。
+                建议开赛前 10–15 分钟运行预检，再手动启动网络。
               </p>
               <div className="flex flex-wrap gap-2">
                 {preloginBatch ? <Badge variant="outline">批次 r{preloginBatch.revision}</Badge> : null}

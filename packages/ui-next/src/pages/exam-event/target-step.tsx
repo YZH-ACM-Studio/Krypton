@@ -21,6 +21,7 @@ import {
   publishedSeatAssignmentOptions,
   sameSortedStrings,
   sameSources,
+  sourcesAreRequestedSeat,
   SOURCE_LABELS,
   sourceSummary,
   type BoundEndpointOption,
@@ -40,12 +41,6 @@ const PREVIEW_COLUMN_LIMIT = 20;
 
 function failureMessage(cause: unknown, fallback: string): string {
   return cause instanceof Error ? cause.message : fallback;
-}
-
-function sourcesAreRequestedSeat(next: readonly SourceGroup[], requested: string): boolean {
-  if (!requested || next.length !== 1) return false;
-  const [source] = next;
-  return source.kind === 'examSeat' && source.ids.length === 1 && source.ids[0] === requested;
 }
 
 function dropExamSeatAssignmentQuery(): void {

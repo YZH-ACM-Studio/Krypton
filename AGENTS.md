@@ -177,6 +177,7 @@
 
 ## 一键考试准备整合协议
 
+- 座位页进入「配置网络」时自动读取设置。只有活动实际引用的终端清单 ID、修订和指纹均匹配，且唯一来源为当前已发布座位时，才显示已按座位配置。按座位配置时沿用本次保存、预览和发布的返回值，以及教师操作时看到的活动配置版本。选用失败后可手动重试选用同一份已核对的清单。
 - P2.9 复用 `/admin/exam-infrastructure/events/:eventId/seats` 与现有 ExamEvent、名单、分配、网络执行、监测预检和预登录 canonical；不得新增第二套 workflow 集合、后台编排器、队列或自动发布。教师按显式步骤生成并发布座位分配、配置目标、启动网络、运行终端预检、确认预登录，只能精确重试当前投影中的失败项。
 - Krypton 预登录 workflow 必须由服务端从已发布 assignment 派生 endpoint，并同时固定 preparation fingerprint、当前 active network execution revision、policy/target 完整引用、硬截止、目标覆盖和 P2.8 hard readiness。预登录 endpoint 必须全部包含在冻结 target 中，网络执行必须在硬截止前对完整目标真实 `applied`；USB/进程/检测器 warning 只展示且不进入 drift fingerprint，离线、版本/能力不兼容、目标缺失或检测不可用属于硬错误。终端预检不得把 Service 处于 Session 0、学生 GUI 未启动时的 `foreground_interactive_session_required`，以及部分系统进程路径读不到（`process_path_partial_*`）当成展示 warning；进程快照失败、USB、禁用进程和其它检测器失败仍展示。
 - confirm 必须在 ExamEvent 轻量边界内重新计算并精确匹配 workflow fingerprint，之后把确认时的 execution/policy/target/window 引用写入既有 `exam.preloginBatches` canonical。已完成的同 requestId POST 只按持久批次身份读回，不因后来事实漂移重复投递或重复记录 mutation；不同 payload 复用 requestId 必须拒绝。批次列表和恢复必须显示当时固定引用，不能拿当前 config 冒充历史确认事实。

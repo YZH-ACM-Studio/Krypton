@@ -993,6 +993,12 @@ function compareSources(left: SourceGroup, right: SourceGroup): number {
   return 0;
 }
 
+export function sourcesAreRequestedSeat(next: readonly SourceGroup[], requested: string): boolean {
+  if (!requested || next.length !== 1) return false;
+  const [source] = next;
+  return source.kind === 'examSeat' && source.ids.length === 1 && source.ids[0] === requested;
+}
+
 export function sameSources(left: SourceGroup[], right: SourceGroup[]): boolean {
   if (left.length !== right.length) return false;
   const normalizedLeft = left.map(normalizedSource).sort(compareSources);

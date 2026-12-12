@@ -326,25 +326,32 @@ async function goToSeatPlanStep(user: ReturnType<typeof userEvent.setup>, label:
   await user.click(button);
 }
 
+function emptyNetworkResponse(url: string) {
+  if (url.endsWith('/target-assignment')) return json({ assignment: null });
+  if (url.endsWith('/network-config')) return json({ config: null });
+  if (url.startsWith('/api/admin/exam-policy-templates?')) return json({ templates: [] });
+  return null;
+}
+
 function assignedNetworkResponse(url: string, assignmentId = PUBLISHED_ASSIGNMENT.assignmentId): Response | null {
   if (url.endsWith('/target-assignment')) {
     const sources = [{ kind: 'examSeat', ids: [assignmentId] }];
     return json({
       assignment: {
-        assignmentId: '66b8000000000000000008d0',
-        revision: 2,
+        assignmentId: '66b800000000000000000852',
+        revision: 6,
         draft: { version: 1, sources },
         revisions: [
           {
-            revision: 1,
+            revision: 4,
             sources,
-            targetFingerprint: '9'.repeat(64),
+            targetFingerprint: '2'.repeat(64),
             endpointIds: ['endpoint-01', 'endpoint-02'],
             targetCount: 2,
             publishedAt: '2026-08-13T02:00:00.000Z',
           },
         ],
-        latestPublishedRevision: 1,
+        latestPublishedRevision: 4,
       },
     });
   }
@@ -380,7 +387,6 @@ async function openPreflightAfterAssignedNetwork(user: ReturnType<typeof userEve
     return;
   }
   await goToSeatPlanStep(user, '配置网络');
-  await user.click(await screen.findByRole('button', { name: /读取当前策略与目标事实/ }));
   await waitFor(() => expect(within(nav).getByRole('button', { name: '终端预检' })).toBeEnabled());
   await goToSeatPlanStep(user, '终端预检');
 }
@@ -690,6 +696,8 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(plans);
         if (url.endsWith('/seat-assignments')) return json(assignments);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+        const network = emptyNetworkResponse(url);
+        if (network) return network;
         throw new Error(`unexpected request: ${url}`);
       }),
     );
@@ -708,7 +716,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.getByRole('button', { name: new RegExp(`同名教室 · ${secondClassroomId} B-shared，朝向未设置`) })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '缩小座位图' })).toBeEnabled();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布跨教室版本 2' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeEnabled();
     await goToSeatPlanStep(user, '检查调整');
     await user.click(screen.getByRole('button', { name: '选择张三换位' }));
     expect(screen.getAllByRole('combobox', { name: /指定座位/ })).toHaveLength(1);
@@ -716,10 +724,10 @@ describe('p2.5 exam seat assignment workspace', () => {
     await user.click(screen.getByRole('checkbox', { name: '锁定张三' }));
     expect(screen.getByText('人工调整未保存')).toBeInTheDocument();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布跨教室版本 2' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '导出当前页面 CSV' })).toBeDisabled();
     await goToSeatPlanStep(user, '配置网络');
-    expect(screen.getByRole('button', { name: '固定已发布分配为网络目标' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '按已发布座位配置终端' })).toBeEnabled();
     await goToSeatPlanStep(user, '选择教室');
     expect(screen.getByRole('button', { name: '创建跨教室候选计划' })).toBeDisabled();
     await goToSeatPlanStep(user, '检查调整');
@@ -791,7 +799,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByRole('button', { name: '按学号分配' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '重新随机未锁定座位' })).not.toBeInTheDocument();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeDisabled();
     await goToSeatPlanStep(user, '生成分配');
     await chooseSelectOption(user, '跨教室分配策略', '优先隔开');
     await user.click(screen.getByRole('button', { name: '生成尽力型跨教室分配' }));
@@ -925,7 +933,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.getByRole('button', { name: '保留锁定项重新分配' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '保存跨教室人工调整' })).toBeEnabled();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布跨教室版本 2' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '导出当前页面 CSV' })).toBeDisabled();
     await goToSeatPlanStep(user, '冻结名单');
     expect(screen.getByRole('button', { name: '生成或刷新名单' })).toBeDisabled();
@@ -1127,7 +1135,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByRole('button', { name: /选择.*换位/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保留锁定项重新分配' })).toBeDisabled();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布跨教室版本 2' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeDisabled();
     await goToSeatPlanStep(user, '生成分配');
     expect(screen.getByText('当前候选计划冻结名单 r3 · 1 人（生成前请核对）')).toBeInTheDocument();
     await goToSeatPlanStep(user, '检查调整');
@@ -1208,9 +1216,9 @@ describe('p2.5 exam seat assignment workspace', () => {
     await goToSeatPlanStep(user, '检查调整');
     expect(screen.getByRole('button', { name: '保留锁定项重新分配' })).toBeDisabled();
     await goToSeatPlanStep(user, '发布分配');
-    expect(screen.getByRole('button', { name: '发布跨教室版本 2' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发布座位分配' })).toBeDisabled();
     await goToSeatPlanStep(user, '配置网络');
-    expect(screen.getByRole('button', { name: '固定已发布分配为网络目标' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '按已发布座位配置终端' })).toBeDisabled();
     expect(within(screen.getByRole('navigation', { name: '考试座位步骤' })).getByRole('button', { name: '终端预检' })).toBeDisabled();
   });
 
@@ -1249,8 +1257,8 @@ describe('p2.5 exam seat assignment workspace', () => {
     renderPage();
 
     await goToSeatPlanStep(user, '配置网络');
-    expect(await screen.findByRole('button', { name: '固定已发布分配为网络目标' })).toBeEnabled();
-    expect(screen.queryByText(/当前发布分配使用历史 userbind 子名单，仅供审计/)).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '已使用座位对应的终端' })).toBeDisabled();
+    expect(screen.queryByText(/当前座位来自历史子名单/)).not.toBeInTheDocument();
     await openPreflightAfterAssignedNetwork(user);
     expect(screen.getByRole('button', { name: '运行终端预检' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '运行终端预检' }));
@@ -1979,7 +1987,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     renderPageAtStep('preflight');
     await openPreflightAfterAssignedNetwork(user);
 
-    expect(await screen.findByText(/建议在开赛前 10–15 分钟/)).toBeInTheDocument();
+    expect(await screen.findByText(/建议开赛前 10–15 分钟/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '运行终端预检' }));
     expect(await screen.findByText(/跨教室预登录当前处于兼容读取阶段/)).toBeInTheDocument();
     expect(screen.getByText('北实 201 / seat-01')).toBeInTheDocument();
@@ -2034,6 +2042,8 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(fixture.planResponse);
         if (url.endsWith('/seat-assignments')) return json(assignmentResponse);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+        const network = emptyNetworkResponse(url);
+        if (network) return network;
         throw new Error(`unexpected request: ${url}`);
       }),
     );
@@ -2092,10 +2102,55 @@ describe('p2.5 exam seat assignment workspace', () => {
     expect(screen.queryByRole('button', { name: '一键预启动全部终端' })).not.toBeInTheDocument();
   });
 
-  it('builds and assigns the current published assignment target on the same page with the real config CAS revision', async () => {
+  it.each(['other list', 'other revision', 'other fingerprint', 'other seats', 'newer draft'])(
+    'uses the exact seat target selected by the exam with %s',
+    async (difference) => {
+      const writes: string[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST') writes.push(url);
+        if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
+        if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
+        if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+        const otherId = '66b800000000000000000854';
+        const response = assignedNetworkResponse(url, difference === 'other seats' ? otherId : PUBLISHED_ASSIGNMENT.assignmentId);
+        if (!response) throw new Error(`unexpected request: ${url}`);
+        if (url.endsWith('/network-config')) {
+          const { config } = await response.json();
+          if (difference === 'other list') config.target.id = otherId;
+          if (difference === 'other revision') config.target.revision = 3;
+          if (difference === 'other fingerprint') config.target.fingerprint = 'f'.repeat(64);
+          return json({ config });
+        }
+        if (url.endsWith('/target-assignment') && difference === 'newer draft') {
+          const { assignment } = await response.json();
+          const sources = [{ kind: 'examSeat', ids: [otherId] }];
+          assignment.revisions.push({ ...assignment.revisions[0], revision: 5, sources });
+          assignment.latestPublishedRevision = 5;
+          assignment.draft.sources = sources;
+          return json({ assignment });
+        }
+        return response;
+      });
+      renderPageAtStep('network');
+      if (difference === 'newer draft') {
+        expect(await screen.findByText('已按座位配置 2 台终端')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '终端预检' })).toBeEnabled();
+      } else {
+        expect(await screen.findByText('当前终端范围与已发布座位不一致')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '终端预检' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: '按已发布座位配置终端' })).toBeEnabled();
+      }
+      expect(writes).toEqual([]);
+    },
+  );
+
+  it.each(['success', 'conflict', 'empty preview', 'different endpoints'])('configures published seats with the displayed config revision (%s)', async (outcome) => {
     const targetAssignmentId = '66b8000000000000000008d0';
     const targetFingerprint = '9'.repeat(64);
     const sources = [{ kind: 'examSeat', ids: [PUBLISHED_ASSIGNMENT.assignmentId] }];
+    let assigned = false;
+    let rejected = false;
     let targetState: 'missing' | 'draft' | 'published' = 'missing';
     const posts: Array<{ body: Record<string, unknown>; url: string }> = [];
     const targetPayload = () => ({
@@ -2113,7 +2168,7 @@ describe('p2.5 exam seat assignment workspace', () => {
                         revision: 1,
                         sources,
                         targetFingerprint,
-                        endpointIds: ['endpoint-01', 'endpoint-02'],
+                        endpointIds: ['endpoint-01', outcome === 'different endpoints' ? 'endpoint-03' : 'endpoint-02'],
                         targetCount: 2,
                         publishedAt: '2026-08-13T02:00:00.000Z',
                       },
@@ -2137,8 +2192,8 @@ describe('p2.5 exam seat assignment workspace', () => {
             return json({
               preview: {
                 previewFingerprint: targetFingerprint,
-                endpointIds: ['endpoint-01', 'endpoint-02'],
-                targetCount: 2,
+                endpointIds: outcome === 'empty preview' ? [] : ['endpoint-01', 'endpoint-02'],
+                targetCount: outcome === 'empty preview' ? 0 : 2,
                 addedEndpointIds: ['endpoint-01', 'endpoint-02'],
                 removedEndpointIds: [],
               },
@@ -2148,7 +2203,14 @@ describe('p2.5 exam seat assignment workspace', () => {
             targetState = 'published';
             return json(targetPayload());
           }
-          if (url.endsWith('/network-config') && body.action === 'assignTarget') return json({ config: {} });
+          if (url.endsWith('/network-config') && body.action === 'assignTarget') {
+            if (outcome === 'conflict' && !rejected) {
+              rejected = true;
+              return hydroClientError(409, '考试设置已变更');
+            }
+            assigned = true;
+            return json({ config: {} });
+          }
           if (url.endsWith('/prelogin/prepare')) {
             return json({ preparation: preloginPreparation(), workflow: preloginWorkflow(), v2WriterEnabled: true, workflowWriterEnabled: true });
           }
@@ -2161,9 +2223,9 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/network-config')) {
           return json({
             config: {
-              revision: 5,
+              revision: targetState === 'missing' ? 5 : 6,
               policy: { id: '66b800000000000000000851', revision: 2, fingerprint: '1'.repeat(64) },
-              target: null,
+              target: assigned ? { id: targetAssignmentId, revision: 1, fingerprint: targetFingerprint } : null,
             },
           });
         }
@@ -2173,10 +2235,26 @@ describe('p2.5 exam seat assignment workspace', () => {
     const user = userEvent.setup();
     renderPageAtStep('network');
 
-    const configure = await screen.findByRole('button', { name: '固定已发布分配为网络目标' });
+    const configure = await screen.findByRole('button', { name: '按已发布座位配置终端' });
     await waitFor(() => expect(configure).toBeEnabled());
     await user.click(configure);
-    expect(await screen.findByText('即将发布 2 台终端')).toBeInTheDocument();
+    if (outcome === 'empty preview' || outcome === 'different endpoints') {
+      const empty = outcome === 'empty preview';
+      expect(await screen.findByText(empty ? /核对终端失败/ : /保存终端清单失败/)).toBeInTheDocument();
+      expect(posts.map(({ body }) => body.action)).toEqual(empty ? ['saveDraft', 'preview'] : ['saveDraft', 'preview', 'publish']);
+      expect(screen.getByRole('button', { name: '终端预检' })).toBeDisabled();
+      return;
+    }
+    if (outcome === 'conflict') {
+      const retry = await screen.findByRole('button', { name: '使用已保存的终端清单' });
+      await waitFor(() => expect(retry).toBeEnabled());
+      expect(posts.map(({ body }) => body.action)).toEqual(['saveDraft', 'preview', 'publish', 'assignTarget']);
+      await user.click(retry);
+      expect(posts.map(({ body }) => body.action)).toEqual(['saveDraft', 'preview', 'publish', 'assignTarget', 'assignTarget']);
+      expect(posts.at(-1)?.body).toMatchObject({ expectedRevision: 6, assignmentId: targetAssignmentId, revision: 1 });
+    }
+    expect(await screen.findByText('已按座位配置 2 台终端')).toBeInTheDocument();
+    await user.click(screen.getByText('查看本次考试终端'));
     expect(screen.getByText('endpoint-01')).toBeInTheDocument();
     expect(screen.getByText('endpoint-02')).toBeInTheDocument();
 
@@ -2287,11 +2365,11 @@ describe('p2.5 exam seat assignment workspace', () => {
     const user = userEvent.setup();
     renderPageAtStep('network');
 
-    await user.click(await screen.findByRole('button', { name: /读取当前策略与目标事实/ }));
-    await chooseSelectOption(user, '已发布网络策略版本', '严格封锁 · r3');
-    await user.click(screen.getByRole('button', { name: '分配所选策略' }));
-    await waitFor(() => expect(screen.getByText('当前策略 r3')).toBeInTheDocument());
-    await user.click(screen.getByRole('button', { name: /将考试活动显式计划为待开始/ }));
+    await screen.findByRole('combobox', { name: '考试网络策略' });
+    await chooseSelectOption(user, '考试网络策略', '严格封锁');
+    await user.click(screen.getByRole('button', { name: '使用所选策略' }));
+    await waitFor(() => expect(screen.getByText('当前策略 严格封锁')).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /计划本次考试/ }));
     await waitFor(() => expect(screen.getByText('活动 已计划')).toBeInTheDocument());
 
     expect(posts.find((entry) => entry.body.action === 'assignPolicy')?.body).toMatchObject({
@@ -3238,12 +3316,14 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
         if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
         if (url.endsWith('/prelogin-latest')) return json({ batch: null });
+        const network = emptyNetworkResponse(url);
+        if (network) return network;
         throw new Error(`unexpected request: ${url}`);
       }),
     );
     renderPageAtStep('launch');
 
-    expect(await screen.findByRole('button', { name: '固定已发布分配为网络目标' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '按已发布座位配置终端' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '一键预启动全部终端' })).not.toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: '考试座位步骤' });
     expect(within(nav).getByRole('button', { name: '配置网络' })).toHaveAttribute('aria-current', 'step');
@@ -3290,7 +3370,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const defaultView = renderPage();
-    expect(await screen.findByRole('button', { name: '发布跨教室版本 3' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '发布座位分配' })).toBeInTheDocument();
     let nav = screen.getByRole('navigation', { name: '考试座位步骤' });
     expect(within(nav).getByRole('button', { name: '发布分配' })).toHaveAttribute('aria-current', 'step');
     expect(within(nav).getByRole('button', { name: '预启动终端' })).toBeDisabled();
@@ -3299,7 +3379,7 @@ describe('p2.5 exam seat assignment workspace', () => {
     defaultView.unmount();
 
     renderPageAtStep('launch');
-    expect(await screen.findByRole('button', { name: '发布跨教室版本 3' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '发布座位分配' })).toBeInTheDocument();
     nav = screen.getByRole('navigation', { name: '考试座位步骤' });
     expect(within(nav).getByRole('button', { name: '发布分配' })).toHaveAttribute('aria-current', 'step');
     expect(within(nav).getByRole('button', { name: '预启动终端' })).toBeDisabled();
@@ -3352,12 +3432,14 @@ describe('p2.5 exam seat assignment workspace', () => {
         if (url.endsWith('/seat-plans')) return json(PLAN_RESPONSE);
         if (url.endsWith('/seat-assignments')) return json(PUBLISHED_ASSIGNMENT_RESPONSE);
         if (url.endsWith('/prelogin-latest')) return json({ batch: preloginBatch([{ status: 'applied', stage: 'page_ready' }]) });
+        const network = emptyNetworkResponse(url);
+        if (network) return network;
         throw new Error(`unexpected request: ${url}`);
       }),
     );
     renderPageAtStep('launch');
 
-    expect(await screen.findByRole('button', { name: '固定已发布分配为网络目标' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '按已发布座位配置终端' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '一键预启动全部终端' })).not.toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: '考试座位步骤' });
     expect(within(nav).getByRole('button', { name: '配置网络' })).toHaveAttribute('aria-current', 'step');
@@ -3378,11 +3460,9 @@ describe('p2.5 exam seat assignment workspace', () => {
         throw new Error(`unexpected request: ${url}`);
       }),
     );
-    const user = userEvent.setup();
     renderPageAtStep('launch');
 
-    expect(await screen.findByRole('button', { name: '固定已发布分配为网络目标' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /读取当前策略与目标事实/ }));
+    expect(await screen.findByRole('button', { name: '已使用座位对应的终端' })).toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: '考试座位步骤' });
     await waitFor(() => expect(within(nav).getByRole('button', { name: '终端预检' })).toBeEnabled());
     expect(within(nav).getByRole('button', { name: '预启动终端' })).toBeDisabled();

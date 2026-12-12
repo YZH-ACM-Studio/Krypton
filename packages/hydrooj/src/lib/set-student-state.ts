@@ -1,5 +1,5 @@
 import {
-    issuedPaperMaximum, planRoundEntry, readStoredSetConfig, selectRound,
+    planRoundEntry, readStoredSetConfig, scoreboardRoundMaximum, selectRound,
 } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
 import type { Tdoc } from '../interface';
@@ -98,7 +98,7 @@ export async function loadSetStudentState(tdoc: Tdoc, uid: number, teamId?: Obje
             officialResult: {
                 score: showScore ? selected.total : null,
                 ...(showScore && config.settings.codePolicy !== 'acm'
-                    ? { maxPoints: issuedPaperMaximum(tdoc, selected, (pid) => problemFacts.get(pid)?.rawMax) } : {}),
+                    ? { maxPoints: scoreboardRoundMaximum(tdoc, selected, (pid) => problemFacts.get(pid)?.rawMax) ?? null } : {}),
                 accepted: showScore ? selected.accept ?? 0 : null,
                 showScore,
             },

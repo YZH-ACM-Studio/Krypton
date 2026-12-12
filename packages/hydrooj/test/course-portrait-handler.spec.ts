@@ -707,6 +707,9 @@ function seedFixture() {
     const ongoingBegin = new Date(now - 86400_000);
     const ongoingEnd = new Date(now + 5 * 86400_000);
 
+    for (let pid = 1; pid <= 11; pid++) {
+        problemDocs.set(pid, { docId: pid, problemKind: 'programming', config: { type: 'default', maxScore: 100 } });
+    }
     contestsStore.set(docKey(DOMAIN_ID, hw1Id), {
         docId: hw1Id,
         domainId: DOMAIN_ID,
@@ -1331,6 +1334,13 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
                 },
             );
             roundDocs.push(
+                ...[1002, 1003, 1004].map((uid) => ({
+                    _id: new ObjectId(), domainId: DOMAIN_ID, tid: setHwId, participantKey: `u:${uid}`,
+                    roundNo: 1, state: 'closed', startedAt: setBegin, closedAt: setEnd, paperPids: [501, 502],
+                    total: uid === 1004 ? 30 : 70, passed: true, legacy: { scoreLocked: true },
+                    ...(uid === 1003 ? { maxPoints: 100 } : {}),
+                    ...(uid === 1004 ? { detail: { 501: { pid: 501, score: 30 } } } : {}),
+                })),
                 {
                     _id: new ObjectId(),
                     domainId: DOMAIN_ID,
@@ -1377,8 +1387,17 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const stu1010 = studentsAfter.find((s) => s.uid === 1010);
             expect(stu1001.rawMetrics.participatedRequiredCount).to.equal(1);
             expect(stu1001.rawMetrics.avgScoreRatio).to.be.closeTo(1, 1e-6);
+            expect(studentsAfter.find((s) => s.uid === 1002).rawMetrics).to.include({ participatedRequiredCount: 1, avgScoreRatio: null });
+            expect(studentsAfter.find((s) => s.uid === 1003).rawMetrics.avgScoreRatio).to.equal(0.7);
+            expect(studentsAfter.find((s) => s.uid === 1004).rawMetrics.avgScoreRatio).to.equal(null);
             expect(stu1010.rawMetrics.participatedRequiredCount).to.equal(0);
             expect(stu1010.lowActivity).to.equal(true);
+
+            const csv = instantiateHandler(CoursePortraitCsvHandler, teacherA);
+            await csv.get(DOMAIN_ID, courseId);
+            const rows: string[] = csv.response.body.split('\r\n');
+            expect(rows.find((row) => row.includes('acct_1002'))?.split(',')[7]).to.equal('');
+            expect(rows.find((row) => row.includes('acct_1003'))?.split(',')[7]).to.equal('70');
         });
     });
 });

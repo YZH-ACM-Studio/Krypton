@@ -55,7 +55,8 @@ export interface PortraitEngineSourceInput {
     endAt: Date;
     pids: readonly number[];
     submissions: readonly PortraitRawSubmission[];
-    scoresByUid: ReadonlyMap<number, number>;
+    /** A null ratio is a recorded score with no reliable maximum. */
+    scoresByUid: ReadonlyMap<number, number | null>;
     participatedUids: ReadonlySet<number>;
 }
 
@@ -202,7 +203,7 @@ interface ExtractedStudent {
     awards: PortraitAwardView[];
     hardRecoveredProblems: number;
     acCodeProblems: number;
-    optionalAvgScore: number;
+    optionalAvgScore: number | null;
 }
 
 function detectSpeedBurstForSource(submissions: readonly PortraitRawSubmission[]): {
@@ -293,7 +294,7 @@ function buildStudentAwards(student: Omit<ExtractedStudent, 'awards'>): Portrait
         });
     }
 
-    if (rawMetrics.optionalParticipatedCount >= 2 && optionalAvgScore >= 0.6) {
+    if (rawMetrics.optionalParticipatedCount >= 2 && optionalAvgScore !== null && optionalAvgScore >= 0.6) {
         candidates.push({
             priority: 90,
             award: {
@@ -355,6 +356,20 @@ function buildStudentAwards(student: Omit<ExtractedStudent, 'awards'>): Portrait
 
     candidates.sort((a, b) => b.priority - a.priority);
     return candidates.slice(0, 2).map((item) => item.award);
+}
+
+function scoreRatios(sources: readonly PortraitEngineSourceInput[], uid: number): number[] {
+    const ratios: number[] = [];
+    for (const source of sources) {
+        const ratio = source.scoresByUid.get(uid);
+        if (ratio !== null) ratios.push(clamp(ratio ?? 0, 0, 1));
+    }
+    return ratios;
+}
+
+function averageRatio(sources: readonly PortraitEngineSourceInput[], uid: number): number | null {
+    const ratios = scoreRatios(sources, uid);
+    return ratios.length ? ratios.reduce((sum, ratio) => sum + ratio, 0) / ratios.length : null;
 }
 
 function extractStudents(input: ComputeCoursePortraitInput): {
@@ -522,28 +537,11 @@ function extractStudents(input: ComputeCoursePortraitInput): {
         const closedRequiredCount = closedRequired.length;
         const participatedRequiredCount = participatedClosedReq.length;
 
-        let completionScore = 0;
-        let avgScoreRatio = 0;
-        if (closedRequiredCount > 0) {
-            const participationRate = participatedRequiredCount / closedRequiredCount;
-            let scoreSum = 0;
-            for (const s of closedRequired) {
-                scoreSum += clamp(s.scoresByUid.get(uid) ?? 0, 0, 1);
-            }
-            avgScoreRatio = scoreSum / closedRequiredCount;
-            completionScore = clamp(0.4 * participationRate + 0.6 * avgScoreRatio, 0, 1);
-        } else if (ongoingRequired.length > 0) {
-            const participatedOngoing = ongoingRequired.filter((s) => hasParticipatedIn(s));
-            if (participatedOngoing.length > 0) {
-                let scoreSum = 0;
-                for (const s of participatedOngoing) {
-                    scoreSum += clamp(s.scoresByUid.get(uid) ?? 0, 0, 1);
-                }
-                avgScoreRatio = scoreSum / participatedOngoing.length;
-                const ongoingPartRate = participatedOngoing.length / ongoingRequired.length;
-                completionScore = clamp(0.4 * ongoingPartRate + 0.6 * avgScoreRatio, 0, 1);
-            }
-        }
+        const gradedSources = closedRequiredCount ? closedRequired : ongoingRequired.filter(hasParticipatedIn);
+        const participationRate = closedRequiredCount ? participatedRequiredCount / closedRequiredCount
+            : ongoingRequired.length ? gradedSources.length / ongoingRequired.length : 0;
+        const avgScoreRatio = gradedSources.length ? averageRatio(gradedSources, uid) : 0;
+        const completionScore = avgScoreRatio === null ? participationRate : 0.4 * participationRate + 0.6 * avgScoreRatio;
 
         const responsiveness = firstProgressRatios.length > 0 ? clamp(1 - median(firstProgressRatios), 0, 1) : 0;
         const deadlineRushRatio = closedFormalSubmits > 0 ? clamp(closedRushSubmits / closedFormalSubmits, 0, 1) : 0;
@@ -565,20 +563,13 @@ function extractStudents(input: ComputeCoursePortraitInput): {
 
         const participatedOptional = optionalSources.filter((s) => hasParticipatedIn(s));
         const optionalParticipatedCount = participatedOptional.length;
-        const optionalAvgScore = optionalParticipatedCount > 0
-            ? participatedOptional.reduce((sum, s) => sum + clamp(s.scoresByUid.get(uid) ?? 0, 0, 1), 0) / optionalParticipatedCount
-            : 0;
+        const optionalAvgScore = averageRatio(participatedOptional, uid);
         const practiceScore = Math.min(practiceAcCount / 5, 1);
         const extension = optionalSources.length > 0
             ? clamp(0.65 * (optionalParticipatedCount / optionalSources.length) + 0.35 * practiceScore, 0, 1)
             : practiceScore;
 
-        const chronologicalParticipatedScores: number[] = [];
-        for (const s of sortedClosedRequired) {
-            if (hasParticipatedIn(s)) {
-                chronologicalParticipatedScores.push(clamp(s.scoresByUid.get(uid) ?? 0, 0, 1));
-            }
-        }
+        const chronologicalParticipatedScores = scoreRatios(sortedClosedRequired.filter(hasParticipatedIn), uid);
         const growthTrend = chronologicalParticipatedScores.length >= 3
             ? linearRegressionSlope(chronologicalParticipatedScores)
             : 0;
@@ -607,7 +598,7 @@ function extractStudents(input: ComputeCoursePortraitInput): {
         const rawMetrics: PortraitStudentRawMetrics = {
             closedRequiredCount,
             participatedRequiredCount,
-            avgScoreRatio: round4(avgScoreRatio),
+            avgScoreRatio: avgScoreRatio === null ? null : round4(avgScoreRatio),
             firstTryAcRate: round4(firstTryAcRate),
             recoveryAcRate: round4(recoveryAcRate),
             avgAttemptsPerProblem,

@@ -576,7 +576,7 @@ class CoursePortraitCsvHandler extends Handler {
                 awardText,
                 st.rawMetrics.participatedRequiredCount,
                 st.rawMetrics.closedRequiredCount,
-                pctNum(st.rawMetrics.avgScoreRatio),
+                st.rawMetrics.avgScoreRatio === null ? '' : pctNum(st.rawMetrics.avgScoreRatio),
                 pctNum(st.features.responsiveness),
                 pctNum(st.features.deadlineRush),
                 pctNum(st.features.nightOwl),

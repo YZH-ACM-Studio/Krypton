@@ -200,7 +200,7 @@ export interface SetWorkspaceInput {
     officialRound?: { id: string; roundNo: number; scoreLocked?: true; startedAt: Date; closedAt: Date | null } | null;
     canRetakeRound?: boolean;
     invitationRequired?: boolean;
-    officialResult?: { maxPoints?: number; score: number | null; accepted: number | null; showScore: boolean };
+    officialResult?: { maxPoints?: number | null; score: number | null; accepted: number | null; showScore: boolean };
     canAttend: boolean;
     canUnrank: boolean;
     canShowScoreboard: boolean;
@@ -763,6 +763,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     const showScore = config ? !config.settings.experience?.hideTotalScore && input.officialResult?.showScore === true : flavor === 'paper'
         ? (phase === 'ended' || phase === 'submitted') && verdictVisible && score !== null
         : !concealObjective || scoredProblems.length > 0;
+    const acmTotals = config ? config.settings.codePolicy === 'acm' : flavor === 'acm';
+    const selectedMaximum = input.officialResult?.maxPoints;
     return {
         ...(config ? { rules: {
             autoSaveBeforeEnd: !input.practice && !contestPostPractice && config.settings.experience?.autoSaveBeforeEnd === true,
@@ -785,7 +787,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         groups,
         totals: {
             problemCount: input.problems.length,
-            maxScore: (config ? config.settings.codePolicy === 'acm' : flavor === 'acm') ? null : input.officialResult?.maxPoints ?? roundPaperPoints(sumScores(scoredProblems)),
+            maxScore: acmTotals || selectedMaximum === null ? null : selectedMaximum ?? roundPaperPoints(sumScores(scoredProblems)),
             answered,
             score: config && !showScore ? null : score,
             accepted: config ? showScore ? input.officialResult?.accepted ?? null : null : flavor === 'acm'

@@ -70,6 +70,15 @@ describe('formal workspace and reload projection', () => {
         expect(state.answers[0].score).to.equal(100);
         expect(state.officialResult.score).to.equal(150);
     });
+    it('exposes an unknown maximum when a locked score exceeds its current scale', async () => {
+        tdoc.setConfig.settings.feedback.gradesReleased = true;
+        tdoc.setPoints = { 1: { rawMax: 20, points: 20 }, 2: { rawMax: 20, points: 20 } };
+        rows[0].legacy = { sourceRule: 'exam', sourceStatusId: new ObjectId(), missingRounds: 0, incompleteHistory: true, scoreLocked: true };
+        const { officialResult } = await loadState(tdoc, 7);
+        expect(officialResult).to.include({ score: 150, maxPoints: null });
+        rows[0].maxPoints = 200;
+        expect((await loadState(tdoc, 7)).officialResult.maxPoints).to.equal(200);
+    });
     it('does not report an empty manual judgment as correct', async () => {
         tdoc.setConfig.settings.feedback.gradesReleased = true;
         answers[0].judgeResult = {};

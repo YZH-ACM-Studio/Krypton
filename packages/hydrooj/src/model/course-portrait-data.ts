@@ -1,9 +1,8 @@
 import { ObjectId } from 'mongodb';
 import {
-    issuedPaperMaximum,
-    judgePointMaximum,
     paperProblemMaximum,
     readStoredSetConfig,
+    scoreboardRoundMaximum,
     selectRound,
     STATUS,
     type PortraitCandidateSource,
@@ -20,7 +19,7 @@ import type {
     PortraitRawSubmission,
 } from '../lib/course-portrait-engine';
 import { uniqueBoundUserIds } from '../lib/practice-roster';
-import { setProblemFact } from '../lib/set-problem-fact';
+import { loadPaperProblemFacts } from '../lib/set-paper-facts';
 import { canManageTeachContainer, type TeachActor } from '../lib/teach-permissions';
 import { PERM, PRIV } from './builtin';
 import * as contest from './contest';
@@ -90,6 +89,7 @@ interface StoredRoundLite extends StoredRound {
     tid: ObjectId;
     participantKey: string;
     legacy?: { scoreLocked?: boolean };
+    detail?: Record<number, { score: number }>;
 }
 
 interface StoredAnswerLite {
@@ -328,48 +328,16 @@ export async function listCandidatePortraitSources(
     return mapped;
 }
 
-async function loadRawMaxByPid(domainId: string, pids: readonly number[]): Promise<Map<number, number>> {
-    const uniquePids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))];
-    const map = new Map<number, number>();
-    if (uniquePids.length === 0 || typeof problem.getList !== 'function') return map;
-
-    const docs = await problem.getList(domainId, uniquePids, true, true, ['docId', 'config', 'problemKind'], true);
-    for (const pid of uniquePids) {
-        const doc = docs[pid];
-        if (!doc) continue;
-        try {
-            const fact = setProblemFact(doc);
-            const rawMax = judgePointMaximum(fact.kind, doc.config);
-            if (Number.isFinite(rawMax) && rawMax > 0) map.set(pid, rawMax);
-        } catch {
-            // Fall back to default 100 per problem when problem metadata is incomplete
-        }
-    }
-    return map;
-}
-
-function legacyMaxScore(cdoc: Tdoc, rawMaxByPid: ReadonlyMap<number, number>): number {
+function legacyMaxScore(cdoc: Tdoc, rawMaximum: (pid: number) => number | undefined): number {
     const pids = Array.isArray(cdoc.pids) ? cdoc.pids : [];
     if (cdoc.rule === 'acm') return Math.max(1, pids.length);
     if (pids.length === 0) return 100;
     let total = 0;
     for (const pid of pids) {
-        const raw = rawMaxByPid.get(pid) ?? 100;
+        const raw = rawMaximum(pid) ?? 100;
         total += paperProblemMaximum({ score: cdoc.score }, pid, raw);
     }
     return Math.max(1, total);
-}
-
-function setConfigMaxScore(cdoc: Tdoc, round: StoredRoundLite, rawMaxByPid: ReadonlyMap<number, number>): number {
-    try {
-        const maxPts = issuedPaperMaximum(cdoc, round, (pid) => rawMaxByPid.get(pid) ?? 100);
-        if (Number.isFinite(maxPts) && maxPts > 0) return maxPts;
-    } catch {
-        // Fallback if rawMax lookup unavailable
-    }
-    if (typeof round.maxPoints === 'number' && round.maxPoints > 0) return round.maxPoints;
-    const pids = Array.isArray(round.paperPids) && round.paperPids.length > 0 ? round.paperPids : (cdoc.pids || []);
-    return Math.max(1, pids.reduce((sum, pid) => sum + (rawMaxByPid.get(pid) ?? 100), 0));
 }
 
 export async function collectCoursePortraitData(params: {
@@ -710,13 +678,14 @@ export async function collectCoursePortraitData(params: {
             if (Array.isArray(r.paperPids)) allPidsForMax.push(...r.paperPids);
         }
     }
-    const rawMaxByPid = await loadRawMaxByPid(domainId, allPidsForMax);
+    const facts = await loadPaperProblemFacts(problem, domainId, [...new Set(allPidsForMax)]);
+    const rawMaximum = (pid: number) => facts.get(pid)?.rawMax;
 
     // Assemble PortraitEngineSourceInput[]
     const engineSources: PortraitEngineSourceInput[] = validDocs.map(({ item, cdoc }) => {
         const hex = cdoc.docId.toHexString();
         const submissions = subsByTid.get(hex) ?? [];
-        const scoresByUid = new Map<number, number>();
+        const scoresByUid = new Map<number, number | null>();
         const participatedUids = new Set<number>(submissions.map((s) => s.uid));
 
         if (cdoc.setConfig !== undefined) {
@@ -742,12 +711,12 @@ export async function collectCoursePortraitData(params: {
                     const maxAccept = Math.max(1, (chosen.paperPids?.length || cdoc.pids?.length || 1));
                     scoresByUid.set(uid, Math.max(0, Math.min(1, (chosen.accept || 0) / maxAccept)));
                 } else {
-                    const maxPts = setConfigMaxScore(cdoc, chosen, rawMaxByPid);
-                    scoresByUid.set(uid, Math.max(0, Math.min(1, (chosen.total || 0) / maxPts)));
+                    const maxPts = scoreboardRoundMaximum(cdoc, chosen, rawMaximum);
+                    scoresByUid.set(uid, maxPts ? Math.max(0, Math.min(1, chosen.total / maxPts)) : null);
                 }
             }
         } else {
-            const maxPts = legacyMaxScore(cdoc, rawMaxByPid);
+            const maxPts = legacyMaxScore(cdoc, rawMaximum);
             for (const st of legacyStatusByTid.get(hex) ?? []) {
                 const val = cdoc.rule === 'acm' ? (st.accept ?? 0) : (st.score ?? 0);
                 if (val > 0 || participatedUids.has(st.uid)) {

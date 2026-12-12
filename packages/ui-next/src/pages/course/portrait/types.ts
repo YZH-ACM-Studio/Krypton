@@ -124,7 +124,7 @@ function readRawMetrics(value: unknown, path: string): PortraitStudentRawMetrics
   return {
     closedRequiredCount: readSafeInt(value.closedRequiredCount, `${path}.closedRequiredCount`),
     participatedRequiredCount: readSafeInt(value.participatedRequiredCount, `${path}.participatedRequiredCount`),
-    avgScoreRatio: readFiniteNumber(value.avgScoreRatio, `${path}.avgScoreRatio`),
+    avgScoreRatio: value.avgScoreRatio === null ? null : readFiniteNumber(value.avgScoreRatio, `${path}.avgScoreRatio`),
     firstTryAcRate: readFiniteNumber(value.firstTryAcRate, `${path}.firstTryAcRate`),
     recoveryAcRate: readFiniteNumber(value.recoveryAcRate, `${path}.recoveryAcRate`),
     avgAttemptsPerProblem: readFiniteNumber(value.avgAttemptsPerProblem, `${path}.avgAttemptsPerProblem`),

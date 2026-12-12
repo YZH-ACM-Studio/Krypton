@@ -192,7 +192,8 @@ export interface PortraitAwardView {
 export interface PortraitStudentRawMetrics {
     closedRequiredCount: number;
     participatedRequiredCount: number;
-    avgScoreRatio: number;
+    /** Null when the selected papers have no comparable maximum. */
+    avgScoreRatio: number | null;
     firstTryAcRate: number;
     recoveryAcRate: number;
     avgAttemptsPerProblem: number;

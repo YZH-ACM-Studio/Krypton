@@ -1,5 +1,5 @@
 import {
-    comparePaperScores, issuedPaperMaximum, paperMaximum, pointsForIssuedRound, readStoredSetConfig, roundPersonalEnd, roundTotal, selectRound, STATUS,
+    comparePaperScores, issuedPaperMaximum, pointsForIssuedRound, readStoredSetConfig, roundPersonalEnd, roundTotal, scoreboardRoundMaximum, selectRound, STATUS,
     type CodeAttempt, type ContestReplayFrame, type OfficialAnswer, type SetProblemFact, type SetSettings,
 } from '@hydrooj/common';
 import { formatSeconds } from '@hydrooj/utils/lib/utils';
@@ -68,7 +68,7 @@ export interface ReplayRound {
 export interface ReplayPaper {
     pids: number[];
     weights: Map<number, number>;
-    facts: Map<number, SetProblemFact>;
+    facts: ReadonlyMap<number, SetProblemFact & { rawMax: number }>;
     codePids: Set<number>;
 }
 
@@ -186,7 +186,7 @@ export function setReplayScore(
                     ? acmCell(problem.score === 1, problem.wrongAttempts ?? 0, problem.elapsedSeconds ?? 0) : problem.score);
             }
         }
-        const maxPoints = tdoc.setPoints && !acm ? issuedPaperMaximum(tdoc, round, (pid) => tdoc.setPoints?.[pid]?.rawMax) : undefined;
+        const maxPoints = acm ? undefined : scoreboardRoundMaximum(tdoc, round, (pid) => paper.facts.get(pid)?.rawMax);
         return { ...round, maxPoints, state: closed ? 'closed' as const : 'open' as const, total, penaltySeconds, cells };
     });
     const selected = selectRound(settings, scored);
@@ -209,14 +209,18 @@ export function virtualReplayScore(tdoc: Tdoc, settings: SetSettings, attempt: V
         return visibleProblem(settings, fact, sourceCutoff, tdoc.endAt, closed && sourceClosed <= sourceCutoff ? sourceClosed : null)
             && visibleProblem(settings, fact, now, tdoc.endAt, closed ? sourceClosed : null);
     });
+    const maximum = snapshot.rule === 'acm' ? {} : {
+        maxPoints: issuedPaperMaximum(snapshot, { paperPids: snapshot.pids }, (pid) => paper.facts.get(pid)?.rawMax),
+    };
     if (!snapshot.judgedPids) {
         const doc = { ...tdoc, rule: snapshot.rule, pids, score: snapshot.score };
-        return legacyReplayScore(doc, { uid: attempt.uid, journal: attempt.journal }, startAt, startAt,
+        const result = legacyReplayScore(doc, { uid: attempt.uid, journal: attempt.journal }, startAt, startAt,
             clock, rule, paper.pids, false, new Date(stopped));
+        return { ...result, ...maximum };
     }
     const result = virtualSetTotal(snapshot, startAt, attempt.journal, Math.min(cutoff, stopped), pids);
     const cells = new Map(result.problems.map((problem) => [problem.pid, problem]));
-    return { ...(snapshot.setPoints ? { maxPoints: paperMaximum(snapshot.setPoints, snapshot.pids) } : {}), score: result.total, passed: 0, seconds: result.penaltySeconds, cells: paper.pids.map((pid) => {
+    return { ...maximum, score: result.total, passed: 0, seconds: result.penaltySeconds, cells: paper.pids.map((pid) => {
         const cell = cells.get(pid);
         if (!cell?.acceptedAt) return null;
         return snapshot.rule === 'acm' ? acmCell(cell.score === 1, cell.wrongAttempts ?? 0, cell.elapsedSeconds ?? 0) : cell.score;

@@ -149,6 +149,7 @@ export function buildDeterministicStudentHighlights(student: AnonymousStudentNar
                 break;
             }
             case 'completionScore': {
+                if (rawMetrics.avgScoreRatio === null) break;
                 if (rawMetrics.closedRequiredCount > 0) {
                     candidates.push({
                         key,
@@ -209,10 +210,11 @@ export function buildDeterministicStudentHighlights(student: AnonymousStudentNar
     const chosen = candidates.slice(0, HIGHLIGHT_MAX_ITEMS).map((item) => item.text);
 
     if (chosen.length < HIGHLIGHT_MAX_ITEMS) {
+        const ratio = rawMetrics.avgScoreRatio === null ? '' : `，平均得分率 ${pct(rawMetrics.avgScoreRatio)}`;
         const fallbacks = [
             rawMetrics.closedRequiredCount > 0
-                ? `已完成 ${rawMetrics.participatedRequiredCount}/${rawMetrics.closedRequiredCount} 份已截止必做作业，平均得分率 ${pct(rawMetrics.avgScoreRatio)}。`
-                : `累计提交 ${rawMetrics.totalSubmits} 次，当前作业平均得分率 ${pct(rawMetrics.avgScoreRatio)}。`,
+                ? `已参与 ${rawMetrics.participatedRequiredCount}/${rawMetrics.closedRequiredCount} 份已截止必做作业${ratio}。`
+                : `累计提交 ${rawMetrics.totalSubmits} 次${ratio}。`,
             `编程题一次通过率 ${pct(rawMetrics.firstTryAcRate)}，遇到波折后攻克率 ${pct(rawMetrics.recoveryAcRate)}。`,
             `动手响应度 ${pct(features.responsiveness)}，整体学习节奏与班级均值保持同步。`,
         ];

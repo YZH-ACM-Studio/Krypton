@@ -1679,6 +1679,16 @@ describe('configured problem-set workspace', () => {
         expect(buildSetWorkspace({ ...value, officialRound: { id: 'r', roundNo: 1, startedAt: at('09:00:00'), closedAt: null } }).action).to.include({ canFinalize: false, canSubmit: false });
     });
 
+    it('keeps the selected locked maximum unknown even when current problem scores are available', () => {
+        const { ws } = built({
+            kind: 'paper', tdoc: configured('paper'),
+            officialRound: { id: 'r', roundNo: 1, startedAt: at('09:30:00'), closedAt: at('09:45:00'), scoreLocked: true },
+            officialResult: { score: 70, maxPoints: null, accepted: null, showScore: true },
+            problems: [problem(1, 'programming', '代码', 20)],
+        });
+        expect(ws.totals).to.include({ score: 70, maxScore: null });
+    });
+
     it('takes selected-round totals and filters per-channel results instead of legacy journal scoring', () => {
         const tdoc = configured('paper');
         tdoc.setConfig.settings.feedback.objective = { when: 'immediate', reveal: 'score' };

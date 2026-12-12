@@ -1,15 +1,14 @@
 import { LRUCache } from 'lru-cache';
-import { effectiveProblemKind, readStoredSetConfig, type ContestReplayFrame, type SetProblemFact } from '@hydrooj/common';
+import { effectiveProblemKind, readStoredSetConfig, type ContestReplayFrame } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { Tdoc } from '../interface';
 import { localizedErrorText, ValidationError } from '../error';
-import { parseProblemConfigObject } from '../lib/problem-config';
+import { judgedProblemIds, loadPaperProblemFacts } from '../lib/set-paper-facts';
 import { canUseSetCapability } from '../lib/set-permissions';
-import { setProblemFact } from '../lib/set-problem-fact';
 import { buildVirtualContestSnapshot } from '../lib/virtual-contest';
 import {
     incompleteLegacyScore, legacyReplayScore, publicReplayRows, replayClock, replayOpponent, sameReplaySnapshot, setReplayScore, virtualReplayScore,
-    type LegacyReplayStatus, type ReplayEntry, type ReplayRound,
+    type LegacyReplayStatus, type ReplayEntry, type ReplayPaper, type ReplayRound,
 } from '../lib/virtual-contest-replay';
 import type { TeachActor } from '../lib/teach-permissions';
 import * as contest from './contest';
@@ -20,27 +19,33 @@ import { virtualContestService, type VirtualContestAttemptDoc } from './virtual-
 
 const logger = new Logger('contest-replay');
 
+async function loadReplayFacts(tdoc: Tdoc): Promise<ReplayPaper['facts']> {
+    const { domainId, pids } = tdoc;
+    const canReplay = (pid: number, kind: string) => kind !== 'subjective' || tdoc.setPoints?.[pid]?.excluded;
+    if (tdoc.setConfig) {
+        const facts = await loadPaperProblemFacts(problem, domainId, pids);
+        if ([...facts].every(([pid, fact]) => canReplay(pid, fact.kind))) return facts;
+    } else {
+        const problems = await problem.getMulti(domainId, { docId: { $in: pids } }, ['docId', 'problemKind']).toArray();
+        if (problems.length === new Set(pids).size && problems.every((doc) => canReplay(doc.docId, effectiveProblemKind(doc)))) return new Map();
+    }
+    throw new ValidationError('pid', null, localizedErrorText`比赛含缺失题目或主观题，无法重放榜单。`);
+}
+
 async function loadSource(tdoc: Tdoc) {
     const { domainId, docId: tid } = tdoc;
     const config = tdoc.setConfig && readStoredSetConfig(tdoc);
     const statuses = contest.getMultiStatus(domainId, { docId: tid });
-    const [official, rounds, problems] = await Promise.all([
+    const [official, rounds, facts] = await Promise.all([
         statuses.project<LegacyReplayStatus>(config ? { uid: 1, unrank: 1 } : {
             uid: 1, unrank: 1, startAt: 1, score: 1, accept: 1, time: 1, detail: 1,
             'journal.rid': 1, 'journal.pid': 1, 'journal.score': 1, 'journal.status': 1,
         }).toArray(),
         config ? loadReplayRounds(domainId, tid) : new Map<string, ReplayRound[]>(),
-        problem.getMulti(domainId, { docId: { $in: tdoc.pids } }, config ? ['docId', 'problemKind', 'config'] : ['docId', 'problemKind']).toArray(),
+        loadReplayFacts(tdoc),
     ]);
-    if (problems.length !== new Set(tdoc.pids).size
-        || problems.some((doc) => !tdoc.setPoints?.[doc.docId]?.excluded && effectiveProblemKind(doc) === 'subjective')) {
-        throw new ValidationError('pid', null, localizedErrorText`比赛含缺失题目或主观题，无法重放榜单。`);
-    }
-    const facts = new Map<number, SetProblemFact>(config ? problems.map((doc) => [
-        doc.docId, setProblemFact({ ...doc, config: parseProblemConfigObject(doc) }),
-    ] as const) : []);
     const incomplete = new Set(config ? [] : official.filter((row) => incompleteLegacyScore(tdoc, row, contest.RULES[tdoc.rule])).map((row) => row.uid));
-    return { official, rounds, facts, incomplete, codePids: new Set([...facts].filter(([, fact]) => fact.judged).map(([pid]) => pid)) };
+    return { official, rounds, facts, incomplete, codePids: judgedProblemIds(facts) };
 }
 
 // Seeking and following share short-lived official score inputs. Permissions, VP status and the time ceiling are read per request.

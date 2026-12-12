@@ -150,3 +150,17 @@ it('ranks the chosen paper by rate and keeps equal rates tied across different m
         ['1', 2, '72/90'], ['1', 3, '80/100'], ['1', 4, '1.36/1.7'], ['4', 1, '75/100'],
     ]);
 });
+
+it('ranks comparable papers by rate before historical totals with unknown maxima in every input order', () => {
+    const a = { uid: 3, uname: 'a', score: 60, maxPoints: 60, detail: {} };
+    const b = { uid: 2, uname: 'b', score: 90, maxPoints: 100, detail: {} };
+    const c = { uid: 1, uname: 'c', score: 70, detail: {} };
+    for (const rows of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+        const board = setScoreboardRows([], rows);
+        assert.deepEqual(board.slice(1).map(([rank, user, total]) => [rank.value, user.raw, total.value]), [
+            ['1', 3, '60/60'], ['2', 2, '90/100'], ['3', 1, '70'],
+        ]);
+    }
+    const tied = setScoreboardRows([], [c, { ...c, uid: 4 }, { ...c, uid: 5, score: 60 }, { ...a, score: 0 }]);
+    assert.deepEqual(tied.slice(1).map(([rank, user]) => [rank.value, user.raw]), [['1', 3], ['2', 1], ['2', 4], ['4', 5]]);
+});

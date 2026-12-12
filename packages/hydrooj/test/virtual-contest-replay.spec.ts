@@ -181,6 +181,7 @@ it('scores PTA answer revisions at each cutoff, keeps locked totals for the fina
     const final = await read(doc, mine, actor, undefined, time(vpStart, 35));
     assert.equal(row(final, 4).score, 79);
     assert.equal(row(final, 3).score, 150);
+    assert.ok(final.rows.every((entry) => entry.maxPoints === 150));
     const config = doc.setConfig!;
     doc.setConfig = parseSetConfig({ ...config, settings: { ...config.settings,
         experience: { ...SET_EXPERIENCE_DEFAULTS, hideTotalScore: true } } });
@@ -425,6 +426,32 @@ it('issues one comparable VP paper, authorizes only its questions and keeps the 
     assert.deepEqual(row(result, 77, 'virtual').cells, [null]);
     assert.ok(result.rows.every((entry) => entry.score === 60));
     assert.equal(row(result, 78, 'virtual'), undefined);
+});
+
+it('keeps the official denominator and rank in the final frame for locked and normal rounds', async () => {
+    const doc = contest('ioi', true);
+    doc.pids = [101];
+    doc.setPoints = { 101: { rawMax: 20, points: 20 } };
+    const mine = attempt(doc);
+    mine.status = 'ended';
+    mine.snapshot.judgedPids = [101];
+    mine.journal = [submission(vpStart, 1, 101, 20)];
+    await officials(doc, [{ uid: 3 }, { uid: 4 }, { uid: 5 }]);
+    const base = { domainId: 'test', tid: doc.docId, roundNo: 1, state: 'closed',
+        startedAt: start, closedAt: time(start, 145), paperPids: doc.pids, passed: true };
+    const frozen = { ...base, legacy: { scoreLocked: true }, total: 70, detail: { 101: { pid: 101, score: 70 } } };
+    const normal = { ...base, _id: new ObjectId(), participantKey: 'u:5', total: 20 };
+    await db.collection('contest.rounds').insertMany([
+        { ...frozen, participantKey: 'u:3' }, { ...frozen, participantKey: 'u:4', maxPoints: 100 }, normal,
+    ]);
+    await db.collection('record').insertOne({ _id: new ObjectId(), domainId: 'test', setRoundId: normal._id,
+        pid: 101, status: STATUS.STATUS_ACCEPTED, score: 20, judgeAt: time(start, 6), setAcceptedAt: time(start, 5) });
+    const frame = await read(doc, mine, actor, undefined, time(vpStart, 190));
+    assert.deepEqual(frame.rows.map((r) => [r.uid, r.score, r.maxPoints, r.rank]), [
+        [5, 20, 20, 1], [8, 20, 20, 1], [4, 70, 100, 3], [3, 70, undefined, 4],
+    ]);
+    assert.equal('maxPoints' in row(frame, 3), false);
+    assert.equal(await db.collection('contest.rounds').countDocuments({ tid: doc.docId, maxPoints: { $exists: true } }), 1);
 });
 
 it('settles and replays partial judge points on the issued paper scale after a withdrawal', async () => {

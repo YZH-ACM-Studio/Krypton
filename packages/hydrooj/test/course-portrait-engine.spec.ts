@@ -252,6 +252,26 @@ describe('course portrait offline ML engine & narrator', () => {
         expect(activeClustersAfter).to.deep.equal(activeClustersBefore);
     });
 
+    it('counts participation but excludes unknown historical scales from averages, trends and highlights', async () => {
+        const exercise = (tid: string, score: number | null) => makeSource({
+            tid, submissions: [codeSub(101, 1001, new Date('2026-11-01T02:00:00Z'), true, 200)],
+            scoresByUid: new Map([[101, score]]),
+        });
+        const compute = async (sources: PortraitEngineSourceInput[]) => (await computeCoursePortrait({
+            courseId: '6ac6f3ae0fd3a96e86193d46', courseTitle: '测试课', now: BASE_NOW, rosterSource: 'course_groups',
+            rosterUids: [101], sources, configRevision: 1, requestedK: 'auto',
+        })).students[0];
+        const unknown = exercise(TID_1, null);
+        const single = await compute([unknown]);
+        expect(single.rawMetrics).to.include({ participatedRequiredCount: 1, avgScoreRatio: null });
+        expect(single.highlights.join('')).not.to.contain('平均得分率');
+        const mixed = await compute([unknown, exercise(TID_2, 0.8), exercise(TID_3, 0.6)]);
+        expect(mixed.rawMetrics).to.include({ participatedRequiredCount: 3, avgScoreRatio: 0.7 });
+        expect(mixed.features.growthTrend).to.equal(0);
+        const absent = await compute([unknown, exercise(TID_2, 0.8), makeSource({ tid: TID_3 })]);
+        expect(absent.rawMetrics).to.include({ participatedRequiredCount: 2, avgScoreRatio: 0.4 });
+    });
+
     it('excludes ongoing homework from closedRequiredCount denominator and deadlineRush calculation', async () => {
         const closedSet = makeSource({
             tid: TID_1,

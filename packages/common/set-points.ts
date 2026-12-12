@@ -127,9 +127,11 @@ export function scoreboardRoundMaximum(
     return computed;
 }
 
-/** Compare the actual total, including sub-cent legacy scores, without rounding the rates. */
+/** Rank by rate, followed by papers without a comparable maximum ranked by raw total. */
 export function comparePaperScores(left: { score: number; maxPoints?: number }, right: { score: number; maxPoints?: number }): number {
-    if (!left.maxPoints || !right.maxPoints || left.maxPoints === right.maxPoints) return right.score - left.score;
+    if (!left.maxPoints) return right.maxPoints ? 1 : right.score - left.score;
+    if (!right.maxPoints) return -1;
+    if (left.maxPoints === right.maxPoints) return right.score - left.score;
     const a = right.score * left.maxPoints;
     const b = left.score * right.maxPoints;
     const difference = a - b;

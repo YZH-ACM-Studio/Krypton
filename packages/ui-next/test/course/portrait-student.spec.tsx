@@ -243,6 +243,19 @@ describe('course portrait student view', () => {
     expect(screen.getByText('全班学习风格分布与我的位置')).toBeTruthy();
   });
 
+  it('renders participation when all historical score ratios are unknown', async () => {
+    const me = makeStudentPortraitPayload().me!;
+    portraitPayload = makeStudentPortraitPayload({
+      me: { ...me, rawMetrics: { ...me.rawMetrics, avgScoreRatio: null }, highlights: ['已参与 3 份作业'] },
+    });
+    render(
+      <BootstrapProvider bootstrap={makeDetailBootstrap({ portraitPublished: true, view: 'portrait' })}>
+        <CourseDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(await screen.findByText('已参与 3 份作业')).toBeTruthy();
+  });
+
   it('shows gentle warming_up state for low-activity students and friendly notice when viewer is not in roster', async () => {
     portraitPayload = makeStudentPortraitPayload({
       myPointIndex: null,

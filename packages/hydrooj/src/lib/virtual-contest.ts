@@ -266,9 +266,11 @@ export function compareVirtualAttemptRank(
     for (const [key, direction] of Object.entries(sort || {})) {
         const leftValue = typeof left[key] === 'number' && Number.isFinite(left[key]) ? (left[key] as number) : 0;
         const rightValue = typeof right[key] === 'number' && Number.isFinite(right[key]) ? (right[key] as number) : 0;
-        if (key === 'score' && typeof left.maxPoints === 'number' && left.maxPoints > 0
-            && typeof right.maxPoints === 'number' && right.maxPoints > 0) {
-            const difference = comparePaperScores({ score: leftValue, maxPoints: left.maxPoints }, { score: rightValue, maxPoints: right.maxPoints });
+        if (key === 'score') {
+            const difference = comparePaperScores(
+                { score: leftValue, maxPoints: typeof left.maxPoints === 'number' ? left.maxPoints : undefined },
+                { score: rightValue, maxPoints: typeof right.maxPoints === 'number' ? right.maxPoints : undefined },
+            );
             if (difference) return direction < 0 ? difference : -difference;
             continue;
         }

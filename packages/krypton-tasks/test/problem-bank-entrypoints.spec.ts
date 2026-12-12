@@ -21,7 +21,6 @@ let tagValidationFailure: Error | null = null;
 let existingTask: any = null;
 const problemReads: unknown[][] = [];
 let problemFailure: Error | null = null;
-const counts: unknown[] = [];
 
 const ProblemModel = {
     assertProblemAclDomain(user: any, domainId: string) {
@@ -127,7 +126,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 canModifyTask: () => true,
             };
         }
-        if (request === './db') return { assignmentsColl: { countDocuments: async (query: unknown) => counts.push(query) } };
+        if (request === './db') return {};
         if (request === './model') return { taskModel };
         if (request === './presets') {
             return {
@@ -213,6 +212,7 @@ function task(graphValue: ReturnType<typeof graph>) {
     return {
         _id: new FakeObjectId(),
         graph: graphValue,
+        currentAssignments: 3,
         createdBy: 42,
         admissionMode: 'auto',
         quota: null,
@@ -278,7 +278,6 @@ beforeEach(() => {
     tagValidationFailure = null;
     existingTask = null;
     problemReads.length = 0;
-    counts.length = 0;
     problemFailure = null;
 });
 
@@ -291,15 +290,14 @@ describe('task detail reads', () => {
         return instance.response.body;
     }
 
-    it('loads problem labels once in graph order and counts non-cancelled assignments', async () => {
+    it('loads problem labels once in graph order and uses the task’s current assignment count', async () => {
         const body = await detail(42, 99, 7, 42);
         expect(problemReads).to.deep.equal([['school', { docId: { $in: [42, 99, 7] } }, ['docId', 'pid', 'title']]]);
         expect(body.paramRefs.problems).to.deep.equal([
             { docId: 42, pid: 'P42', title: '42' },
             { docId: 7, pid: 'P7', title: '7' },
         ]);
-        expect(counts).to.deep.equal([{ domainId: 'school', taskId: existingTask._id, status: { $ne: 'cancelled' } }]);
-        expect(body.assignmentCount).to.equal(1);
+        expect(body.assignmentCount).to.equal(3);
     });
 
     it('distinguishes an empty graph from a failed problem lookup', async () => {

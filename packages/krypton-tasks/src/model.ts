@@ -5,8 +5,8 @@
  * responsibility (handlers use `canModifyTask` from ./auth).
  *
  * Key behaviors:
- *   - `checkTaskCompletion` is the single entry point that turns raw checker
- *      results into stored progress + advances the assignment state machine.
+ *   - Automatic checks and teacher decisions both use `saveProgress` to
+ *      store results and advance the assignment state machine.
  *      Honors admin manual overrides (`result.overridden=true`).
  *   - `evaluateGraph` walks the task graph DFS — task complete iff *any*
  *      path from START to END has every internal task-node `done`.
@@ -21,11 +21,12 @@
  *   - Cancellation only CASes active, transition-free assignments; it cannot
  *      overwrite a concurrent admission or terminal confirmation.
  */
+import { isDeepStrictEqual } from 'node:util';
 import { localizeError, localizedErrorText, ForbiddenError, NotFoundError, ObjectId, PermissionError, ValidationError } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
 import { userBindModel } from '@hydrooj/krypton-userbind';
 import { assignmentsColl, auditColl, gpltScoreColl, settingsColl, stayEventsColl, tasksColl } from './db';
-import { runChecker, taskPointPresets } from './presets';
+import { isLivePreset, runChecker, taskPointPresets } from './presets';
 import type {
     AuditEventType,
     AuditLogDoc,
@@ -33,6 +34,7 @@ import type {
     GpltLevel,
     GpltScoreDoc,
     StayEventDoc,
+    StoredTask,
     TaskAssignmentTransition,
     TaskAssignmentTransitionOperation,
     TaskAssignmentDoc,
@@ -73,9 +75,28 @@ function assignmentTransitionError(reason: TaskAssignmentTransitionFailureReason
 
 // ============ Tasks CRUD ============
 
+// The single Hydro process orders claims, rule edits and progress writes per task.
+const taskWrites = new Map<string, Promise<void>>();
+const staleProgress = { $set: { progressUpdatedAt: null }, $inc: { progressRevision: 1 } };
+const progressRules = ['graph', 'isActive', 'countsAsStay', 'admissionMode', 'startDate', 'endDate'] as const;
+
+async function withTaskWrite<T>(domainId: string, taskId: ObjectId, write: () => Promise<T>): Promise<T> {
+    const key = `${domainId}:${taskId}`;
+    const previous = taskWrites.get(key);
+    const current = Promise.withResolvers<void>();
+    taskWrites.set(key, current.promise);
+    if (previous) await previous;
+    try {
+        return await write();
+    } finally {
+        current.resolve();
+        if (taskWrites.get(key) === current.promise) taskWrites.delete(key);
+    }
+}
+
 async function createTask(domainId: string, createdBy: number, task: Partial<TaskDoc>): Promise<ObjectId> {
     const now = new Date();
-    const doc: TaskDoc = {
+    const doc: StoredTask = {
         _id: new ObjectId(),
         domainId,
         title: task.title || '',
@@ -89,7 +110,6 @@ async function createTask(domainId: string, createdBy: number, task: Partial<Tas
         claimStartAt: task.claimStartAt || null,
         claimEndAt: task.claimEndAt || null,
         maxAssignments: task.maxAssignments || null,
-        currentAssignments: 0,
         countsAsStay: !!task.countsAsStay,
         admissionMode: task.admissionMode || 'auto',
         quota: typeof task.quota === 'number' ? task.quota : null,
@@ -101,8 +121,19 @@ async function createTask(domainId: string, createdBy: number, task: Partial<Tas
     return doc._id;
 }
 
-async function getTask(domainId: string, taskId: ObjectId): Promise<TaskDoc | null> {
+function readTask(domainId: string, taskId: ObjectId) {
     return tasksColl.findOne({ domainId, _id: taskId });
+}
+
+function countAssignments(domainId: string, taskId: ObjectId) {
+    return assignmentsColl.countDocuments({ domainId, taskId, status: { $ne: 'cancelled' } });
+}
+
+async function getTask(domainId: string, taskId: ObjectId): Promise<TaskDoc | null> {
+    const task = await readTask(domainId, taskId);
+    if (!task) return null;
+    const currentAssignments = await countAssignments(domainId, taskId);
+    return { ...task, currentAssignments };
 }
 
 async function listTasks(
@@ -121,23 +152,41 @@ async function listTasks(
             .toArray(),
         tasksColl.countDocuments(query),
     ]);
-    return { docs, count, page, pageSize };
+    const totals = docs.length ? await assignmentsColl.aggregate<{ _id: ObjectId; count: number }>([
+        { $match: { domainId, taskId: { $in: docs.map((task) => task._id) }, status: { $ne: 'cancelled' } } },
+        { $group: { _id: '$taskId', count: { $sum: 1 } } },
+    ]).toArray() : [];
+    const byTask = new Map(totals.map(({ _id, count: n }) => [_id.toHexString(), n]));
+    return {
+        docs: docs.map((task) => ({ ...task, currentAssignments: byTask.get(task._id.toHexString()) ?? 0 })),
+        count, page, pageSize,
+    };
 }
 
 async function updateTask(domainId: string, taskId: ObjectId, update: Partial<TaskDoc>): Promise<void> {
-    const { _id: _, ...rest } = update as any;
-    await tasksColl.updateOne({ domainId, _id: taskId }, { $set: { ...rest, updatedAt: new Date() } });
+    const { _id: _, currentAssignments: _count, ...rest } = update;
+    await withTaskWrite(domainId, taskId, async () => {
+        const task = await readTask(domainId, taskId);
+        if (!task) throw taskNotFound();
+        if (progressRules.some((key) => Object.hasOwn(rest, key) && !isDeepStrictEqual(task[key], rest[key]))) {
+            // Invalidate first so an interrupted edit cannot leave new rules with a valid old cache.
+            await assignmentsColl.updateMany({ domainId, taskId, status: 'pending' }, staleProgress);
+        }
+        await tasksColl.updateOne({ domainId, _id: taskId }, { $set: { ...rest, updatedAt: new Date() } });
+    });
 }
 
 async function deleteTask(domainId: string, taskId: ObjectId): Promise<void> {
-    await tasksColl.deleteOne({ domainId, _id: taskId });
-    await assignmentsColl.deleteMany({ domainId, taskId });
-    await auditColl.deleteMany({ domainId, taskId });
+    await withTaskWrite(domainId, taskId, async () => {
+        await tasksColl.deleteOne({ domainId, _id: taskId });
+        await assignmentsColl.deleteMany({ domainId, taskId });
+        await auditColl.deleteMany({ domainId, taskId });
+    });
 }
 
 async function cloneTask(domainId: string, sourceId: ObjectId, actorUid: number, graph: TaskGraph): Promise<ObjectId | null> {
     if (graph == null) throw new TypeError('cloneTask requires a normalized graph');
-    const src = await getTask(domainId, sourceId);
+    const src = await readTask(domainId, sourceId);
     if (!src) return null;
     return createTask(domainId, actorUid, {
         title: `${src.title} (副本)`,
@@ -159,7 +208,20 @@ async function cloneTask(domainId: string, sourceId: ObjectId, actorUid: number,
 
 // ============ Assignment lifecycle ============
 
-async function assignTask(domainId: string, taskId: ObjectId, userId: number, assignedBy: number, note = ''): Promise<ObjectId> {
+async function assignTask(
+    domainId: string, taskId: ObjectId, userId: number, assignedBy: number, note = '',
+    authorize?: (task: StoredTask) => void | Promise<void>,
+): Promise<ObjectId> {
+    return withTaskWrite(domainId, taskId, async () => {
+        const task = await readTask(domainId, taskId);
+        if (!task) throw taskNotFound();
+        await authorize?.(task);
+        return assignInsideTask(task, userId, assignedBy, note);
+    });
+}
+
+async function assignInsideTask(task: StoredTask, userId: number, assignedBy: number, note: string): Promise<ObjectId> {
+    const { domainId, _id: taskId } = task;
     const existing = await assignmentsColl.findOne({
         domainId,
         taskId,
@@ -173,9 +235,7 @@ async function assignTask(domainId: string, taskId: ObjectId, userId: number, as
         }
         return existing._id;
     }
-    const task = await getTask(domainId, taskId);
-    if (!task) throw taskNotFound();
-    if (task.maxAssignments && task.currentAssignments >= task.maxAssignments) {
+    if (task.maxAssignments && await countAssignments(domainId, taskId) >= task.maxAssignments) {
         throw new ValidationError('tid', null, localizedErrorText`该任务认领数已满`);
     }
     const doc: TaskAssignmentDoc = {
@@ -199,7 +259,6 @@ async function assignTask(domainId: string, taskId: ObjectId, userId: number, as
         confirmedBy: 0,
     };
     await assignmentsColl.insertOne(doc);
-    await tasksColl.updateOne({ _id: taskId }, { $inc: { currentAssignments: 1 } });
     return doc._id;
 }
 
@@ -211,7 +270,7 @@ async function cancelAssignment(domainId: string, assignmentId: ObjectId, actorU
     if (!['pending', 'qualified', 'admitted'].includes(a.status)) {
         throw new ValidationError('aid', null, localizedErrorText`该状态的任务无法取消`);
     }
-    const result = await assignmentsColl.updateOne(
+    const result = await withTaskWrite(domainId, a.taskId, () => assignmentsColl.updateOne(
         {
             _id: assignmentId,
             domainId,
@@ -222,9 +281,8 @@ async function cancelAssignment(domainId: string, assignmentId: ObjectId, actorU
             $or: [{ admissionTransition: null }, { 'admissionTransition.state': 'complete' }],
         },
         { $set: { status: 'cancelled' } },
-    );
+    ));
     if (result.matchedCount !== 1) throw new ValidationError('aid', null, localizedErrorText`任务状态已变化，请刷新后重试`);
-    await tasksColl.updateOne({ _id: a.taskId, domainId }, { $inc: { currentAssignments: -1 } });
 }
 
 async function getUserAssignments(domainId: string, userId: number, filter: any = {}): Promise<TaskAssignmentDoc[]> {
@@ -288,40 +346,106 @@ export function evaluateGraph(graph: TaskGraph, progress: Record<string, TaskPoi
 
 // ============ Completion check ============
 
-/**
- * Recompute progress for one assignment. Honors per-point admin overrides:
- * if a stored progress entry has `overridden=true`, the live checker is NOT
- * called for that node — the override is preserved.
- *
- * State transitions:
- *   - admissionMode='auto':  pending → completed when graph satisfies.
- *   - admissionMode='quota': pending → qualified when graph satisfies;
- *                             qualified/admitted/completed are admin-driven.
- *
- * Once an assignment is qualified, recompute is short-circuited (qualified
- * is monotone — see top-of-file note in ./types.ts).
- *
- * Skips recompute (returns cached) when the task is inactive — already-claimed
- * users keep their last snapshot.
- */
+// Read the rules after the assignment revision and outside any half-applied edit.
+// A later edit advances the same revision checked by saveProgress.
+async function readProgressTask({ domainId, taskId }: TaskAssignmentDoc) {
+    const task = await withTaskWrite(domainId, taskId, () => readTask(domainId, taskId));
+    if (!task) throw taskNotFound();
+    return task;
+}
+
+async function evaluatePoints(
+    task: StoredTask,
+    assignment: TaskAssignmentDoc,
+    liveOnly = false,
+    override?: { pointId: string; result: TaskPointResult },
+) {
+    const progress: Record<string, TaskPointResult> = {};
+    const reuseCache = liveOnly && !!assignment.progressUpdatedAt;
+    const context = {
+        userId: assignment.userId,
+        domainId: assignment.domainId,
+        startDate: task.startDate || undefined,
+        endDate: task.endDate || undefined,
+    };
+    for (const node of task.graph.nodes) {
+        if (node.type !== 'task') continue;
+        const stored = assignment.progress[node.id];
+        if (override?.pointId === node.id) progress[node.id] = override.result;
+        else if (stored?.overridden) progress[node.id] = stored;
+        else if (node.presetId) {
+            progress[node.id] = reuseCache && stored && !isLivePreset(node.presetId)
+                ? stored : await runChecker(node.presetId, context, node.params || {});
+        }
+    }
+    return progress;
+}
+
+// Slow checkers run outside the write boundary. Cancellation changes status,
+// while a rule edit, another check, teacher decision or score change advances the revision.
+async function saveProgress(
+    task: StoredTask,
+    assignment: TaskAssignmentDoc,
+    progress: Record<string, TaskPointResult>,
+    override?: { pointId: string; adminUid: number; reason: string },
+) {
+    const { _id, domainId, taskId, status } = assignment;
+    const conditionMet = evaluateGraph(task.graph, progress);
+    if (!override && assignment.progressUpdatedAt && (status !== 'pending' || !conditionMet) && isDeepStrictEqual(progress, assignment.progress)) {
+        return { conditionMet, progress };
+    }
+    const now = new Date();
+    const update: Partial<TaskAssignmentDoc> = { progress, progressUpdatedAt: now };
+    if (status === 'pending' && conditionMet) {
+        if (task.admissionMode === 'auto') {
+            update.status = 'completed';
+            update.completedAt = now;
+            update.confirmedAt = now;
+            update.confirmedBy = 0;
+            if (task.countsAsStay) update.pendingStayAward = true;
+        } else {
+            update.status = 'qualified';
+            update.qualifiedAt = now;
+        }
+    }
+    const result = await withTaskWrite(domainId, taskId, () => assignmentsColl.updateOne(
+        { _id, domainId, taskId, status, progressRevision: assignment.progressRevision ?? null },
+        { $set: update, $inc: { progressRevision: 1 } },
+    ));
+    if (result.matchedCount !== 1) {
+        if (override) throw new ValidationError('aid', null, localizedErrorText`任务状态已变化，请刷新后重试`);
+        const current = await getAssignment(domainId, _id);
+        if (!current) throw assignmentNotFound();
+        return {
+            conditionMet: current.status === 'completed'
+                || (current.status !== 'cancelled' && !!current.progressUpdatedAt && evaluateGraph(task.graph, current.progress)),
+            progress: current.progress,
+        };
+    }
+    if (override) {
+        await writeAudit({
+            ...override, domainId, assignmentId: _id, taskId, eventType: 'override',
+            before: assignment.progress[override.pointId] ?? null,
+            after: progress[override.pointId],
+        });
+    }
+    if (update.pendingStayAward) await finishStayAward({ ...assignment, ...update });
+    return { conditionMet, progress };
+}
+
 async function checkTaskCompletion(
     domainId: string,
     assignmentId: ObjectId,
-    opts: { force?: boolean } = {},
+    opts: { force?: boolean; liveOnly?: boolean } = {},
 ): Promise<{ conditionMet: boolean; progress: Record<string, TaskPointResult> }> {
     const a = await assignmentsColl.findOne({ _id: assignmentId, domainId });
     if (!a) throw assignmentNotFound();
-    const task = await getTask(domainId, a.taskId);
-    if (!task) throw taskNotFound();
-
-    // Terminal — never re-pull live data for completed assignments.
+    if (a.status === 'cancelled') return { conditionMet: false, progress: a.progress };
     if (a.status === 'completed') {
-        return { conditionMet: true, progress: a.progress || {} };
+        if (a.pendingStayAward) await finishStayAward(a);
+        return { conditionMet: true, progress: a.progress };
     }
-    // Quota-mode states (qualified / admitted) are admin-managed; checker
-    // doesn't move them backwards or forwards. We do still refresh `progress`
-    // for the stats display but skip status changes.
-    const isQuotaAdvancedState = task.admissionMode === 'quota' && (a.status === 'qualified' || a.status === 'admitted');
+    const task = await readProgressTask(a);
 
     // If task is inactive, freeze: return cached, no recompute (unless force).
     if (!task.isActive && !opts.force) {
@@ -331,59 +455,28 @@ async function checkTaskCompletion(
         };
     }
 
-    const progress: Record<string, TaskPointResult> = {};
-    for (const node of task.graph.nodes) {
-        if (node.type !== 'task' || !node.presetId) continue;
-        const stored = a.progress?.[node.id];
-        if (stored?.overridden) {
-            progress[node.id] = stored; // keep admin override
-            continue;
-        }
-        progress[node.id] = await runChecker(
-            node.presetId,
-            {
-                userId: a.userId,
-                domainId,
-                startDate: task.startDate || undefined,
-                endDate: task.endDate || undefined,
-            },
-            node.params || {},
-        );
-    }
-
-    const conditionMet = evaluateGraph(task.graph, progress);
-    const update: any = { progress, progressUpdatedAt: new Date() };
-
-    if (!isQuotaAdvancedState && a.status === 'pending' && conditionMet) {
-        if (task.admissionMode === 'auto') {
-            update.status = 'completed';
-            update.completedAt = new Date();
-            update.confirmedAt = new Date();
-            update.confirmedBy = 0; // 0 = system (auto mode)
-            await maybeAwardStayEvent(task.countsAsStay === true, a);
-        } else {
-            // quota: enter the candidate pool.
-            update.status = 'qualified';
-            update.qualifiedAt = new Date();
-        }
-    }
-
-    await assignmentsColl.updateOne({ _id: a._id }, { $set: update });
-    return { conditionMet, progress };
+    const progress = await evaluatePoints(task, a, opts.liveOnly);
+    return saveProgress(task, a, progress);
 }
 
-/**
- * Awards a stay event if the task is marked `countsAsStay`. Idempotent via
- * the `(domainId, userId, source)` unique index — duplicate inserts throw a
- * duplicate-key error which we swallow silently. Once awarded, never withdrawn.
- *
- * Note (v2): only called from `confirmAssignment` (admin-confirmed) or the
- * `auto` admission path inside `checkTaskCompletion`. Admit-without-confirm
- * does NOT award — by design, the two-stage flow gives admins a window to
- * revoke before any side-effect fires.
- */
-async function maybeAwardStayEvent(countsAsStay: boolean, assignment: TaskAssignmentDoc, occurredAt = new Date()): Promise<void> {
-    if (!countsAsStay) return;
+// Retry only awards requested at completion. A later change to task settings
+// or a deliberate removal of a delivered event cannot create a new award.
+async function finishStayAward(assignment: TaskAssignmentDoc) {
+    const { _id, domainId, completedAt } = assignment;
+    if (!completedAt) throw new Error(`Missing completion time for stay award domain=${domainId} assignment=${_id}`);
+    try {
+        await awardStayEvent(assignment, completedAt);
+        await assignmentsColl.updateOne(
+            { _id, domainId, status: 'completed', pendingStayAward: true },
+            { $unset: { pendingStayAward: '' } },
+        );
+    } catch (error) {
+        console.error('[krypton-tasks] Stay award pending', { domainId, assignmentId: _id }, error);
+        throw error;
+    }
+}
+
+async function awardStayEvent(assignment: TaskAssignmentDoc, occurredAt: Date): Promise<void> {
     const source = `task:${assignment._id.toHexString()}`;
     const doc: StayEventDoc = {
         _id: new ObjectId(),
@@ -394,12 +487,12 @@ async function maybeAwardStayEvent(countsAsStay: boolean, assignment: TaskAssign
         createdAt: occurredAt,
         createdBy: 0,
     };
-    try {
-        await stayEventsColl.insertOne(doc);
-    } catch (e: any) {
-        // Code 11000 = duplicate key. Anything else: re-throw.
-        if (e?.code !== 11000) throw e;
-    }
+    await stayEventsColl.updateOne(
+        { domainId: doc.domainId, userId: doc.userId, source },
+        { $setOnInsert: doc },
+        { upsert: true },
+    );
+    await markStayTasksStale(doc.domainId, doc.userId);
 }
 
 // ============ Admission state machine (quota mode) ============
@@ -520,8 +613,8 @@ async function transitionAlreadyCommitted(
 
 async function finishAdmissionTransition(assignment: TaskAssignmentDoc, transition: TaskAssignmentTransition): Promise<void> {
     const statuses = admissionTransitionStatuses(transition.operation);
-    if (transition.operation === 'confirm') {
-        await maybeAwardStayEvent(transition.countsAsStay, assignment, transition.startedAt);
+    if (transition.operation === 'confirm' && transition.countsAsStay) {
+        await awardStayEvent(assignment, transition.startedAt);
     }
     await writeAudit({
         id: transition.id,
@@ -596,7 +689,7 @@ async function runAdmissionTransition(
         return;
     }
 
-    const task = await getTask(domainId, taskId);
+    const task = await readTask(domainId, taskId);
     if (!task) throw assignmentTransitionError('task_not_found', '任务不存在');
     if (task.admissionMode !== 'quota') {
         const messages: Record<TaskAssignmentTransitionOperation, string> = {
@@ -671,15 +764,15 @@ async function overridePointCompletion(
     adminUid: number,
     reason: string,
     completed: boolean,
+    taskId: ObjectId,
 ): Promise<void> {
-    const a = await assignmentsColl.findOne({ _id: assignmentId, domainId });
+    const a = await assignmentsColl.findOne({ _id: assignmentId, domainId, taskId });
     if (!a) throw assignmentNotFound();
-    const task = await getTask(domainId, a.taskId);
-    if (!task) throw taskNotFound();
+    if (a.status === 'cancelled' || a.status === 'completed') throw new ValidationError('aid', null, localizedErrorText`任务状态已变化，请刷新后重试`);
+    const task = await readProgressTask(a);
     const node = task.graph.nodes.find((n) => n.id === pointId && n.type === 'task');
     if (!node) throw taskPointNotFound();
 
-    const before = a.progress?.[pointId] || null;
     const after: TaskPointResult = {
         completed,
         current: completed ? 1 : 0,
@@ -688,36 +781,8 @@ async function overridePointCompletion(
         overridden: true,
     };
 
-    const newProgress = { ...(a.progress || {}), [pointId]: after };
-    const conditionMet = evaluateGraph(task.graph, newProgress);
-    const update: any = { progress: newProgress, progressUpdatedAt: new Date() };
-
-    // Mirror the auto/quota state-machine from checkTaskCompletion.
-    if (a.status === 'pending' && conditionMet) {
-        if (task.admissionMode === 'auto') {
-            update.status = 'completed';
-            update.completedAt = new Date();
-            update.confirmedAt = new Date();
-            update.confirmedBy = 0;
-            await maybeAwardStayEvent(task.countsAsStay === true, a);
-        } else {
-            update.status = 'qualified';
-            update.qualifiedAt = new Date();
-        }
-    }
-    await assignmentsColl.updateOne({ _id: a._id }, { $set: update });
-
-    await writeAudit({
-        domainId,
-        assignmentId,
-        taskId: a.taskId,
-        eventType: 'override',
-        adminUid,
-        pointId,
-        reason,
-        before,
-        after,
-    });
+    const progress = await evaluatePoints(task, a, true, { pointId, result: after });
+    await saveProgress(task, a, progress, { pointId, adminUid, reason });
 }
 
 async function listAuditForTask(domainId: string, taskId: ObjectId, limit = 100): Promise<AuditLogDoc[]> {
@@ -762,7 +827,15 @@ async function setDomainSettings(domainId: string, update: Partial<DomainSetting
  * past the auto-recompute fence and stay frozen.
  */
 async function markUserAssignmentsStale(domainId: string, userId: number): Promise<void> {
-    await assignmentsColl.updateMany({ domainId, userId, status: 'pending' }, { $set: { progressUpdatedAt: null } });
+    await assignmentsColl.updateMany({ domainId, userId, status: 'pending' }, staleProgress);
+}
+
+async function markStayTasksStale(domainId: string, userId: number): Promise<void> {
+    const filter = { domainId, userId, status: 'pending' as const };
+    const pending = await assignmentsColl.distinct('taskId', filter);
+    if (!pending.length) return;
+    const affected = await tasksColl.distinct('_id', { domainId, _id: { $in: pending }, 'graph.nodes.presetId': 'stay_count_total' });
+    if (affected.length) await assignmentsColl.updateMany({ ...filter, taskId: { $in: affected } }, staleProgress);
 }
 
 // ============ Stay events (留校次数) ============
@@ -809,7 +882,7 @@ async function addManualStayEvent(
         createdAt: new Date(),
         createdBy: adminUid,
     });
-    await markUserAssignmentsStale(domainId, student.boundUserId);
+    await markStayTasksStale(domainId, student.boundUserId);
     return { ok: true, userId: student.boundUserId };
 }
 
@@ -827,7 +900,7 @@ async function countStayEvents(domainId: string, userId: number): Promise<number
 async function deleteStayEvent(domainId: string, id: ObjectId): Promise<void> {
     const doc = await stayEventsColl.findOne({ domainId, _id: id });
     await stayEventsColl.deleteOne({ domainId, _id: id });
-    if (doc?.userId) await markUserAssignmentsStale(domainId, doc.userId);
+    if (doc?.userId) await markStayTasksStale(domainId, doc.userId);
 }
 
 // ============ exported model ============

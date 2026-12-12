@@ -69,6 +69,12 @@ function matches(doc: Record<string, any>, query: Record<string, any>): boolean 
 }
 
 const assignmentsColl = {
+    async distinct(_key: string, query: Record<string, any>) {
+        return matches(assignment, query) ? [taskId] : [];
+    },
+    async countDocuments() {
+        return taskCurrentAssignments;
+    },
     async findOne(query: Record<string, any>) {
         if (!matches(assignment, query)) return null;
         const snapshot = { ...assignment };
@@ -113,7 +119,6 @@ const tasksColl = {
                 ],
             },
             maxAssignments: taskMaxAssignments,
-            currentAssignments: taskCurrentAssignments,
             ...(taskCountsAsStay === undefined ? {} : { countsAsStay: taskCountsAsStay }),
         };
     },
@@ -139,12 +144,10 @@ const auditColl = {
 };
 
 const stayEventsColl = {
-    async insertOne(doc: Record<string, any>) {
-        if (stayEvents.some((event) => event.domainId === doc.domainId && event.userId === doc.userId && event.source === doc.source)) {
-            throw Object.assign(new Error('duplicate stay event'), { code: 11000 });
-        }
-        stayEvents.push(doc);
-        return { acknowledged: true, insertedId: doc._id };
+    async updateOne(query: Record<string, any>, update: { $setOnInsert: Record<string, any> }, options: { upsert: boolean }) {
+        expect(options.upsert).to.equal(true);
+        if (!stayEvents.some((event) => matches(event, query))) stayEvents.push(update.$setOnInsert);
+        return { acknowledged: true };
     },
 };
 

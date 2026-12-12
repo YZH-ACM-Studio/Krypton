@@ -51,7 +51,7 @@ import {
     listAttachableGroups,
     parseGroupIdList,
 } from 'hydrooj';
-import type { LocalizedErrorText } from 'hydrooj';
+import type { Filter, LocalizedErrorText } from 'hydrooj';
 import { userBindModel } from '@hydrooj/krypton-userbind';
 import { canCreateTask, canManageAllTasks, canModifyTask } from './auth';
 import {
@@ -66,9 +66,9 @@ import {
 } from './cacc';
 import { assignmentsColl, caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl, tasksColl } from './db';
 import { taskModel, TaskAssignmentTransitionError } from './model';
-import { listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
+import { isLivePreset, listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
 import { buildTaskStatsCsv, defaultTaskGroupName } from './stats-export';
-import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, TaskAccess, TaskAssignmentDoc, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
+import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, StoredTask, TaskAccess, TaskAssignmentDoc, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
 import { emptyTaskGraph } from './types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -546,94 +546,130 @@ async function resolveTaskParamRefs(domainId: string, graph: TaskGraph) {
     };
 }
 
-async function visibleTasksForUser(
-    domainId: string,
-    user: { _id: number; hasPerm(p: bigint): boolean; hasPriv(p: number): boolean },
-): Promise<TaskDoc[]> {
-    const isAdmin = canManageAllTasks(user);
-    const baseFilter: any = isAdmin ? {} : { isActive: true };
-    const all = await taskModel.listTasks(domainId, baseFilter, 1, 500);
-    if (isAdmin) return all.docs;
-    // Filter by access.
-    const memberSchoolIds = new Set<string>();
-    const memberGroupIds = new Set<string>();
-    const student = await userBindModel.findStudentByUserId(domainId, user._id);
-    const enrollmentYear = student?.enrollmentYear ?? null;
+type TaskStudent = Awaited<ReturnType<typeof userBindModel.findStudentByUserId>>;
+type AssignmentSummary = Pick<TaskAssignmentDoc, 'status' | 'assignedAt'>;
+type TaskOrder = Pick<TaskDoc, '_id' | 'title' | 'claimStartAt' | 'claimEndAt' | 'isActive'>;
+
+function taskAudience(student: TaskStudent): Filter<StoredTask> {
+    const rules: Filter<StoredTask>[] = [{ 'access.type': 'public' }];
     if (student) {
-        memberSchoolIds.add(student.schoolId.toHexString());
-        for (const g of student.groupIds || []) memberGroupIds.add(g.toHexString());
+        rules.push({ 'access.type': 'school', 'access.targetId': student.schoolId });
+        if (student.groupIds.length) rules.push({ 'access.type': 'user_group', 'access.targetId': { $in: student.groupIds } });
+        if (student.enrollmentYear != null) rules.push({ 'access.type': 'grade', 'access.years': student.enrollmentYear });
     }
-    return all.docs.filter((t) => {
-        if (t.access.type === 'public') return true;
-        if (t.access.type === 'school') return memberSchoolIds.has(t.access.targetId.toHexString());
-        if (t.access.type === 'user_group') return memberGroupIds.has(t.access.targetId.toHexString());
-        if (t.access.type === 'grade') {
-            return enrollmentYear != null && t.access.years.includes(enrollmentYear);
-        }
-        return false;
-    });
+    return { $or: rules };
 }
 
-async function loadAssignmentMap(
-    domainId: string,
-    userId: number,
-): Promise<Record<string, { _id: ObjectId; status: string; canCancel: boolean; assignedAt: Date }>> {
-    const list = await taskModel.getUserAssignments(domainId, userId, { status: { $ne: 'cancelled' } });
-    const out: Record<string, any> = {};
-    for (const a of list) {
-        out[a.taskId.toHexString()] = {
-            _id: a._id,
-            status: a.status,
-            canCancel: a.canCancel,
-            assignedAt: a.assignedAt,
-        };
+async function matchesAudience(task: StoredTask, student: TaskStudent) {
+    if (task.access.type === 'public') return true;
+    return !!(await tasksColl.findOne({ domainId: task.domainId, _id: task._id, ...taskAudience(student) }, { projection: { _id: 1 } }));
+}
+
+function taskCenterRank(task: TaskOrder, assignment: AssignmentSummary | undefined, now: Date) {
+    if (assignment) return assignment.status === 'completed' ? 4 : 1;
+    if (!task.isActive) return 5;
+    if (task.claimStartAt && task.claimStartAt > now) return 2;
+    if (task.claimEndAt && task.claimEndAt < now) return 3;
+    return 0;
+}
+
+const TASK_PAGE_SIZE = 24;
+
+function taskSearch(q: string, tag: string, includeDescription: boolean): Filter<StoredTask> {
+    const filter: Filter<StoredTask> = {};
+    if (tag) filter.tags = tag;
+    if (q) {
+        const term = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        filter.$or = includeDescription ? [{ title: term }, { description: term }] : [{ title: term }];
     }
-    return out;
+    return filter;
+}
+
+// Sort lightweight headers across the visible catalogue. Only load graphs and participant counts for the requested page.
+async function taskCenterPage(domainId: string, uid: number, scope: Filter<StoredTask>, page: number, q: string, tag: string) {
+    const filter = { $and: [scope, taskSearch(q, tag, true)] };
+    const [headers, assignments, tags] = await Promise.all([
+        tasksColl.find({ domainId, ...filter })
+            .project<TaskOrder>({ title: 1, claimStartAt: 1, claimEndAt: 1, isActive: 1 }).sort({ _id: -1 }).toArray(),
+        assignmentsColl.find({ domainId, userId: uid, status: { $ne: 'cancelled' } })
+            .project<AssignmentSummary & { taskId: ObjectId }>({ _id: 0, taskId: 1, status: 1, assignedAt: 1 }).toArray(),
+        tasksColl.distinct('tags', { domainId, ...scope }),
+    ]);
+    const byTask = new Map(assignments.map(({ taskId, ...summary }) => [taskId.toHexString(), summary]));
+    const now = new Date();
+    const rank = (row: TaskOrder) => taskCenterRank(row, byTask.get(row._id.toHexString()), now);
+    const compareTitle = new Intl.Collator('zh-Hans-CN').compare;
+    headers.sort((a, b) => rank(a) - rank(b) || compareTitle(a.title, b.title));
+    const pageCount = Math.max(1, Math.ceil(headers.length / TASK_PAGE_SIZE));
+    const current = Math.min(pageCount, page);
+    const ids = headers.slice((current - 1) * TASK_PAGE_SIZE, current * TASK_PAGE_SIZE).map((row) => row._id);
+    const { docs } = await taskModel.listTasks(domainId, { ...filter, _id: { $in: ids } }, 1, TASK_PAGE_SIZE);
+    const order = new Map(ids.map((id, index) => [id.toHexString(), index]));
+    const tasks = docs.sort((a, b) => order.get(a._id.toHexString())! - order.get(b._id.toHexString())!);
+    const assignmentMap: Record<string, AssignmentSummary> = {};
+    for (const task of tasks) {
+        const key = task._id.toHexString();
+        const assignment = byTask.get(key);
+        if (assignment) assignmentMap[key] = assignment;
+    }
+    return { tasks, assignmentMap, tagOptions: tags.sort(), q, tag, page: current, pageCount, count: headers.length };
 }
 
 // ─── User-facing handlers ─────────────────────────────────────────────────
 
 class TaskCenterHandler extends Handler {
-    async get({ domainId }: { domainId: string }) {
+    @param('page', Types.PositiveInt, true)
+    @param('q', Types.String, true)
+    @param('tag', Types.String, true)
+    @param('showInactive', Types.Boolean, true)
+    async get({ domainId }: { domainId: string }, page = 1, q = '', tag = '', showInactive = false) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        const visible = await visibleTasksForUser(domainId, this.user as any);
-        const assignmentMap = await loadAssignmentMap(domainId, this.user._id);
+        const canManage = canManageAllTasks(this.user);
+        const scope = canManage ? {} : taskAudience(await userBindModel.findStudentByUserId(domainId, this.user._id));
+        const includeInactive = canManage && showInactive;
+        const visible = includeInactive ? scope : { ...scope, isActive: true };
+        const result = await taskCenterPage(domainId, this.user._id, visible, page, q.trim(), tag);
         this.response.template = 'tasks_center.html';
-        this.response.body = {
-            tasks: visible,
-            assignmentMap,
-            canManage: canManageAllTasks(this.user as any),
-        };
+        this.response.body = { ...result, canManage, showInactive: includeInactive };
     }
 }
 
-async function loadAssignmentsWithProgress(domainId: string, load: () => Promise<TaskAssignmentDoc[]>) {
+async function tasksForAssignments(domainId: string, assignments: TaskAssignmentDoc[]): Promise<Record<string, StoredTask>> {
+    if (!assignments.length) return {};
+    const ids = new Map(assignments.map(({ taskId }) => [taskId.toHexString(), taskId]));
+    const tasks = await tasksColl.find({ domainId, _id: { $in: [...ids.values()] } }).toArray();
+    return Object.fromEntries(tasks.map((task) => [task._id.toHexString(), task]));
+}
+
+async function loadAssignmentsWithProgress(domainId: string, load: () => Promise<TaskAssignmentDoc[]>, knownTask?: StoredTask) {
     const assignments = await load();
-    const unchecked = assignments.filter((a) => a.status === 'pending' && a.progressUpdatedAt === null);
-    if (!unchecked.length) return assignments;
-    for (const { _id } of unchecked) {
+    const tasks = knownTask ? { [knownTask._id.toHexString()]: knownTask } : await tasksForAssignments(domainId, assignments);
+    const unchecked = assignments.filter((a) => {
+        if (a.status === 'completed') return a.pendingStayAward;
+        if (a.status !== 'pending') return false;
+        if (a.progressUpdatedAt === null) return true;
+        const task = tasks[a.taskId.toHexString()];
+        return task?.isActive && task.graph.nodes.some((node) =>
+            node.type === 'task' && node.presetId && isLivePreset(node.presetId) && !a.progress[node.id]?.overridden,
+        );
+    });
+    for (const { _id, progressUpdatedAt } of unchecked) {
         try {
-            await taskModel.checkTaskCompletion(domainId, _id);
+            await taskModel.checkTaskCompletion(domainId, _id, { liveOnly: progressUpdatedAt !== null });
         } catch (error) {
             console.error('[krypton-tasks] Progress check failed', { domainId, assignmentId: _id }, error);
             throw error;
         }
     }
-    return load();
+    return { assignments: unchecked.length ? await load() : assignments, tasks };
 }
 
 class TaskMyHandler extends Handler {
     async get({ domainId }: { domainId: string }) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        const assignments = await loadAssignmentsWithProgress(domainId, () => taskModel.getUserAssignments(domainId, this.user._id));
-        const ids = new Map(assignments.map(({ taskId }) => [taskId.toHexString(), taskId]));
-        const tasks = ids.size ? await tasksColl.find({ domainId, _id: { $in: [...ids.values()] } }).toArray() : [];
+        const result = await loadAssignmentsWithProgress(domainId, () => taskModel.getUserAssignments(domainId, this.user._id));
         this.response.template = 'tasks_my.html';
-        this.response.body = {
-            assignments,
-            tasks: Object.fromEntries(tasks.map((task) => [task._id.toHexString(), task])),
-            canManage: canManageAllTasks(this.user as any),
-        };
+        this.response.body = { ...result, canManage: canManageAllTasks(this.user) };
     }
 }
 
@@ -650,17 +686,16 @@ class TaskDetailHandler extends Handler {
                 status: { $ne: 'cancelled' },
             })
             .then((rs) => rs[0]);
+        const myStudent = await userBindModel.findStudentByUserId(domainId, this.user._id);
+        if (!myAssignment && !canModifyTask(this.user, task) && (!task.isActive || !(await matchesAudience(task, myStudent)))) {
+            throw taskNotFound();
+        }
         let progress: any = {};
         if (myAssignment) {
             const r = await taskModel.checkTaskCompletion(domainId, myAssignment._id);
             progress = r.progress;
         }
-        const [creator, assignmentCount, paramRefs, myStudent] = await Promise.all([
-            UserModel.getById(domainId, task.createdBy),
-            assignmentsColl.countDocuments({ domainId, taskId: tid, status: { $ne: 'cancelled' } }),
-            resolveTaskParamRefs(domainId, task.graph),
-            userBindModel.findStudentByUserId(domainId, this.user._id),
-        ]);
+        const [creator, paramRefs] = await Promise.all([UserModel.getById(domainId, task.createdBy), resolveTaskParamRefs(domainId, task.graph)]);
         const selectedCanonicalTags = new Set(
             task.graph.nodes.flatMap((node) =>
                 node.type === 'task' && node.presetId === 'tag_ac_count' && typeof node.params?.tag === 'string' ? [node.params.tag] : [],
@@ -675,7 +710,7 @@ class TaskDetailHandler extends Handler {
             assignment: myAssignment ? await taskModel.getAssignment(domainId, myAssignment._id) : null,
             progress,
             creatorName: creator?.uname || '系统',
-            assignmentCount,
+            assignmentCount: task.currentAssignments,
             presets: presetSummaries(tagOptions),
             canManage: canModifyTask(this.user as any, task),
             userEnrollmentYear: myStudent?.enrollmentYear ?? null,
@@ -686,22 +721,16 @@ class TaskDetailHandler extends Handler {
     @param('tid', Types.ObjectId)
     async postClaim({ domainId }: { domainId: string }, tid: ObjectId) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        const task = await taskModel.getTask(domainId, tid);
-        if (!task) throw taskNotFound();
-        // Re-check visibility before allowing claim.
-        const visible = await visibleTasksForUser(domainId, this.user as any);
-        if (!visible.find((t) => t._id.equals(tid))) {
-            throw new ValidationError('tid', null, localizedErrorText`无权认领此任务`);
-        }
-        if (!task.isActive) throw new ValidationError('tid', null, localizedErrorText`任务已停用`);
-        const now = Date.now();
-        if (task.claimStartAt && task.claimStartAt.getTime() > now) {
-            throw new ValidationError('tid', null, localizedErrorText`未到认领时间`);
-        }
-        if (task.claimEndAt && task.claimEndAt.getTime() < now) {
-            throw new ValidationError('tid', null, localizedErrorText`认领已截止`);
-        }
-        await taskModel.assignTask(domainId, tid, this.user._id, 0);
+        await taskModel.assignTask(domainId, tid, this.user._id, 0, '', async (task) => {
+            if (!task.isActive) throw new ValidationError('tid', null, localizedErrorText`任务已停用`);
+            if (!canManageAllTasks(this.user) && task.access.type !== 'public') {
+                const student = await userBindModel.findStudentByUserId(domainId, this.user._id);
+                if (!(await matchesAudience(task, student))) throw new ValidationError('tid', null, localizedErrorText`无权认领此任务`);
+            }
+            const now = new Date();
+            if (task.claimStartAt && task.claimStartAt > now) throw new ValidationError('tid', null, localizedErrorText`未到认领时间`);
+            if (task.claimEndAt && task.claimEndAt < now) throw new ValidationError('tid', null, localizedErrorText`认领已截止`);
+        });
         await OplogModel.log(this, 'tasks.claim', { taskId: tid });
         this.response.redirect = this.url('tasks_my');
     }
@@ -736,18 +765,22 @@ export class AdminTasksListHandler extends Handler {
         assertCanCreateTasks(this.user);
     }
 
-    async get({ domainId }: { domainId: string }) {
-        const isAdmin = canManageAllTasks(this.user as any);
-        const filter = isAdmin ? {} : { createdBy: this.user._id };
-        const { docs } = await taskModel.listTasks(domainId, filter, 1, 200);
-        const allTags = new Set<string>();
-        for (const t of docs) for (const tag of t.tags) allTags.add(tag);
+    @param('page', Types.PositiveInt, true)
+    @param('q', Types.String, true)
+    @param('tag', Types.String, true)
+    async get({ domainId }: { domainId: string }, page = 1, q = '', tag = '') {
+        const canManage = canManageAllTasks(this.user);
+        const scope = canManage ? {} : { createdBy: this.user._id };
+        const filter = { ...scope, ...taskSearch(q.trim(), tag, false) };
+        const [{ docs, count }, tags] = await Promise.all([
+            taskModel.listTasks(domainId, filter, page, TASK_PAGE_SIZE),
+            tasksColl.distinct('tags', { domainId, ...scope }),
+        ]);
+        const pageCount = Math.max(1, Math.ceil(count / TASK_PAGE_SIZE));
+        const current = Math.min(page, pageCount);
+        const tasks = count && page > pageCount ? (await taskModel.listTasks(domainId, filter, current, TASK_PAGE_SIZE)).docs : docs;
         this.response.template = 'admin_tasks.html';
-        this.response.body = {
-            tasks: docs,
-            tagOptions: Array.from(allTags).sort(),
-            canManage: isAdmin,
-        };
+        this.response.body = { tasks, tagOptions: tags.sort(), canManage, q: q.trim(), tag, page: current, pageCount, count };
     }
 
     @param('tid', Types.ObjectId)
@@ -1050,7 +1083,7 @@ export class AdminTasksAssignHandler extends Handler {
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        await taskModel.overridePointCompletion(domainId, aid, pointId, this.user._id, reason || '', completed);
+        await taskModel.overridePointCompletion(domainId, aid, pointId, this.user._id, reason || '', completed, tid);
         await OplogModel.log(this, 'tasks.override', { aid, pointId, completed });
         this.response.redirect = this.url('admin_tasks_assign', { tid });
     }
@@ -1081,7 +1114,7 @@ class AdminTasksOverrideHandler extends Handler {
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        await taskModel.overridePointCompletion(domainId, aid, pointId, this.user._id, reason || '', completed);
+        await taskModel.overridePointCompletion(domainId, aid, pointId, this.user._id, reason || '', completed, tid);
         await OplogModel.log(this, 'tasks.override', { aid, pointId, completed });
         this.response.redirect = safeLocalRedirect(redirect, this.url('admin_tasks_stats', { tid }));
     }
@@ -1100,8 +1133,10 @@ export class AdminTasksStatsHandler extends Handler {
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        const fresh = await loadAssignmentsWithProgress(domainId, () =>
-            taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } }),
+        const { assignments: fresh } = await loadAssignmentsWithProgress(
+            domainId,
+            () => taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } }),
+            task,
         );
         const uids = fresh.map((a) => a.userId);
         const [udict, studentByUid] = await Promise.all([UserModel.getList(domainId, uids), userBindModel.findStudentsByUserIds(domainId, uids)]);
@@ -1410,6 +1445,43 @@ async function findStudentDoc(domainId: string, studentId: string) {
     return matches.length === 1 ? matches[0] : null;
 }
 
+type ScoreStudent = NonNullable<Awaited<ReturnType<typeof findStudentDoc>>>;
+type NumericExam = { level: PatLevel; year: number; season: PatSeason } | { level: GpltLevel; year: number } | { round: number };
+
+async function invalidateScoreProgress(domainId: string, student: ScoreStudent) {
+    if (student.boundUserId == null) return;
+    try {
+        await taskModel.markUserAssignmentsStale(domainId, student.boundUserId);
+    } catch (error) {
+        console.error('[krypton-tasks] Score changed but progress invalidation failed', { domainId, uid: student.boundUserId, studentDocId: student._id }, error);
+        throw error;
+    }
+}
+
+// A bulk import can stop partway through. Invalidate each saved row before processing the next one.
+async function saveNumericScore(domainId: string, student: ScoreStudent, actor: number, exam: NumericExam, score: number, rank?: number | null) {
+    const identity = { domainId, studentDocId: student._id };
+    const now = new Date();
+    const $set = { score, updatedAt: now, updatedBy: actor };
+    const $setOnInsert = { _id: new ObjectId(), createdAt: now, createdBy: actor };
+    if ('season' in exam) {
+        await patScoreColl.updateOne({ ...identity, ...exam }, { $set, $setOnInsert }, { upsert: true });
+    } else if ('round' in exam) {
+        await cspScoreColl.updateOne({ ...identity, ...exam }, { $set, $setOnInsert }, { upsert: true });
+    } else {
+        // Bulk imports supply no rank and preserve any rank entered by hand.
+        const changes = rank === undefined ? { $set, $setOnInsert: { ...$setOnInsert, rank: null } } : { $set: { ...$set, rank }, $setOnInsert };
+        await gpltScoreColl.updateOne({ ...identity, ...exam }, changes, { upsert: true });
+    }
+    await invalidateScoreProgress(domainId, student);
+}
+
+async function invalidateDeletedScore(domainId: string, removed: { studentDocId: ObjectId } | null) {
+    if (!removed) return;
+    const student = await userBindModel.getStudent(domainId, removed.studentDocId);
+    if (student) await invalidateScoreProgress(domainId, student);
+}
+
 function parseScoreImport(text: string, columns: string[]): { rows: Record<string, string>[]; errors: string[] } {
     const lines = text
         .split(/\r?\n/)
@@ -1509,20 +1581,13 @@ export class AdminScoresHandler extends Handler {
         if (!student) throw new ValidationError('studentId', null, localizedErrorText`学号 ${studentId}: 未找到学生档案`);
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxPatScore);
-        await patScoreColl.updateOne(
-            { domainId, studentDocId: student._id, level: level as PatLevel, year, season: season as PatSeason },
-            {
-                $set: { score: safe, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { level: level as PatLevel, year, season: season as PatSeason }, safe);
         this.response.redirect = this.url('admin_tasks_scores', { query: { tab: 'pat' } });
     }
 
     @param('id', Types.ObjectId)
     async postPatDelete({ domainId }: { domainId: string }, id: ObjectId) {
-        await patScoreColl.deleteOne({ domainId, _id: id });
+        await invalidateDeletedScore(domainId, await patScoreColl.findOneAndDelete({ domainId, _id: id }));
         this.response.body = { success: true };
     }
 
@@ -1557,14 +1622,7 @@ export class AdminScoresHandler extends Handler {
                 rowErrors.push(`学号 ${r.studentId}: 年份无效`);
                 continue;
             }
-            await patScoreColl.updateOne(
-                { domainId, studentDocId: student._id, level: r.level as PatLevel, year, season: r.season as PatSeason },
-                {
-                    $set: { score, updatedAt: new Date(), updatedBy: this.user._id },
-                    $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-                },
-                { upsert: true },
-            );
+            await saveNumericScore(domainId, student, this.user._id, { level: r.level as PatLevel, year, season: r.season as PatSeason }, score);
             imported++;
         }
         this.response.body = { success: true, imported, errors: rowErrors };
@@ -1582,20 +1640,13 @@ export class AdminScoresHandler extends Handler {
         if (!student) throw new ValidationError('studentId', null, localizedErrorText`学号 ${studentId}: 未找到学生档案`);
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxGpltScore);
-        await gpltScoreColl.updateOne(
-            { domainId, studentDocId: student._id, level: level as GpltLevel, year },
-            {
-                $set: { score: safe, rank: rank || null, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { level: level as GpltLevel, year }, safe, rank || null);
         this.response.redirect = this.url('admin_tasks_scores', { query: { tab: 'gplt' } });
     }
 
     @param('id', Types.ObjectId)
     async postGpltDelete({ domainId }: { domainId: string }, id: ObjectId) {
-        await gpltScoreColl.deleteOne({ domainId, _id: id });
+        await invalidateDeletedScore(domainId, await gpltScoreColl.findOneAndDelete({ domainId, _id: id }));
         this.response.body = { success: true };
     }
 
@@ -1626,15 +1677,7 @@ export class AdminScoresHandler extends Handler {
                 rowErrors.push(`学号 ${r.studentId}: 分数无效 (0-${settings.maxGpltScore})`);
                 continue;
             }
-            await gpltScoreColl.updateOne(
-                { domainId, studentDocId: student._id, level: r.level as GpltLevel, year },
-                {
-                    // rank is set only via single-entry; bulk import preserves any existing rank
-                    $set: { score, updatedAt: new Date(), updatedBy: this.user._id },
-                    $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id, rank: null },
-                },
-                { upsert: true },
-            );
+            await saveNumericScore(domainId, student, this.user._id, { level: r.level as GpltLevel, year }, score);
             imported++;
         }
         this.response.body = { success: true, imported, errors: rowErrors };
@@ -1650,20 +1693,13 @@ export class AdminScoresHandler extends Handler {
         if (!student) throw new ValidationError('studentId', null, localizedErrorText`学号 ${studentId}: 未找到学生档案`);
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxCspScore);
-        await cspScoreColl.updateOne(
-            { domainId, studentDocId: student._id, round },
-            {
-                $set: { score: safe, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { round }, safe);
         this.response.redirect = this.url('admin_tasks_scores', { query: { tab: 'csp' } });
     }
 
     @param('id', Types.ObjectId)
     async postCspDelete({ domainId }: { domainId: string }, id: ObjectId) {
-        await cspScoreColl.deleteOne({ domainId, _id: id });
+        await invalidateDeletedScore(domainId, await cspScoreColl.findOneAndDelete({ domainId, _id: id }));
         this.response.body = { success: true };
     }
 
@@ -1690,14 +1726,7 @@ export class AdminScoresHandler extends Handler {
                 rowErrors.push(`学号 ${r.studentId}: 分数无效 (0-${settings.maxCspScore})`);
                 continue;
             }
-            await cspScoreColl.updateOne(
-                { domainId, studentDocId: student._id, round },
-                {
-                    $set: { score, updatedAt: new Date(), updatedBy: this.user._id },
-                    $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-                },
-                { upsert: true },
-            );
+            await saveNumericScore(domainId, student, this.user._id, { round }, score);
             imported++;
         }
         this.response.body = { success: true, imported, errors: rowErrors };
@@ -1724,12 +1753,13 @@ export class AdminScoresHandler extends Handler {
             },
             { upsert: true },
         );
+        await invalidateScoreProgress(domainId, student);
         this.response.redirect = this.url('admin_tasks_scores', { query: { tab: 'cacc' } });
     }
 
     @param('id', Types.ObjectId)
     async postCaccDelete({ domainId }: { domainId: string }, id: ObjectId) {
-        await caccScoreColl.deleteOne({ domainId, _id: id });
+        await invalidateDeletedScore(domainId, await caccScoreColl.findOneAndDelete({ domainId, _id: id }));
         this.response.redirect = this.url('admin_tasks_scores', { query: { tab: 'cacc' } });
     }
 
@@ -1774,6 +1804,7 @@ export class AdminScoresHandler extends Handler {
             } else if (decision === 'upgrade') {
                 await caccScoreColl.updateOne({ _id: existing!._id }, { $set: { award, updatedAt: new Date(), updatedBy: this.user._id } });
             }
+            if (decision !== 'unchanged') await invalidateScoreProgress(domainId, student);
             imported++;
         }
         this.response.body = { success: true, imported, errors: rowErrors };
@@ -1946,14 +1977,7 @@ class ScoresApiHandler extends ScoresApiBase {
         }
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxGpltScore);
-        await gpltScoreColl.updateOne(
-            { domainId, studentDocId: student._id, level: level as GpltLevel, year },
-            {
-                $set: { score: safe, rank: rank || null, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { level: level as GpltLevel, year }, safe, rank || null);
         await OplogModel.log(this as any, 'scores.gplt.upsert', {
             worker: this.user.uname,
             studentId,
@@ -2016,14 +2040,7 @@ class PatScoresApiHandler extends ScoresApiBase {
         }
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxPatScore);
-        await patScoreColl.updateOne(
-            { domainId, studentDocId: student._id, level: level as PatLevel, year, season: season as PatSeason },
-            {
-                $set: { score: safe, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { level: level as PatLevel, year, season: season as PatSeason }, safe);
         await OplogModel.log(this as any, 'scores.pat.upsert', {
             worker: this.user.uname,
             studentId,
@@ -2071,14 +2088,7 @@ class CspScoresApiHandler extends ScoresApiBase {
         }
         const settings = await taskModel.getDomainSettings(domainId);
         const safe = clampScore(score, settings.maxCspScore);
-        await cspScoreColl.updateOne(
-            { domainId, studentDocId: student._id, round },
-            {
-                $set: { score: safe, updatedAt: new Date(), updatedBy: this.user._id },
-                $setOnInsert: { _id: new ObjectId(), createdAt: new Date(), createdBy: this.user._id },
-            },
-            { upsert: true },
-        );
+        await saveNumericScore(domainId, student, this.user._id, { round }, safe);
         await OplogModel.log(this as any, 'scores.csp.upsert', {
             worker: this.user.uname,
             studentId,

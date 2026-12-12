@@ -21,24 +21,22 @@ import {
   type LucideIcon,
   Network,
   RefreshCw,
-  Tag,
   Trophy,
   UserCheck,
   XCircle,
 } from 'lucide-react';
+import { TaskListFilters, TaskListPagination, type TaskListData } from '@/components/task-list-filters';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
 import { DateTime } from '@/components/ui/datetime';
 import { confirmFormSubmit } from '@/components/ui/dialog';
 import { Progress, Spinner } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
-import { SearchInput } from '@/components/ui/input';
-import { Page, PageHeader, Toolbar } from '@/components/ui/page';
+import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Panel } from '@/components/ui/panel';
 import { TaskGraphRenderer, type PresetSummary, type TaskGraph, type TaskGraphNode, type TaskPointResult } from '@/components/task-graph';
@@ -92,9 +90,7 @@ interface TaskAssignment {
 }
 
 interface AssignmentSummary {
-  _id: string;
-  status: string;
-  canCancel: boolean;
+  status: AssignmentStatus;
   assignedAt?: string | null;
 }
 
@@ -248,16 +244,6 @@ function claimStateFor(
       '认领不限时间'
     ),
   };
-}
-
-function taskCenterRank(task: TaskDoc, status: AssignmentStatus | 'not-claimed'): number {
-  const claim = claimStateFor(task, status !== 'not-claimed');
-  if (status === 'not-claimed' && claim.kind === 'open') return 0;
-  if (status === 'pending' || status === 'qualified' || status === 'admitted') return 1;
-  if (status === 'not-claimed' && claim.kind === 'upcoming') return 2;
-  if (status === 'not-claimed' && claim.kind === 'closed') return 3;
-  if (status === 'completed') return 4;
-  return 5;
 }
 
 function TaskTimeBlock({
@@ -545,40 +531,12 @@ function NodeParamSummary({ node, preset, task, refs }: { node: TaskGraphNode; p
 
 export function TaskCenterPage() {
   const bs = useBootstrap();
-  const data = bs.page.data as {
+  const data = bs.page.data as TaskListData & {
     tasks: TaskDoc[];
-    assignmentMap: Record<string, AssignmentSummary>;
-    canManage: boolean;
+    assignmentMap: Partial<Record<string, AssignmentSummary>>;
   };
-  const tasks = data.tasks || [];
+  const { tasks } = data;
   const now = useLiveNow(tasks.length > 0);
-  const allTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of tasks) for (const tag of t.tags || []) set.add(tag);
-    return Array.from(set).sort();
-  }, [tasks]);
-
-  const [query, setQuery] = useState('');
-  const [activeTag, setActiveTag] = useState<string | null>(null);
-  const [showInactive, setShowInactive] = useState(false);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return tasks
-      .filter((t) => {
-        if (!showInactive && !t.isActive) return false;
-        if (activeTag && !t.tags?.includes(activeTag)) return false;
-        if (q && !t.title.toLowerCase().includes(q) && !t.description.toLowerCase().includes(q)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        const aStatus = (data.assignmentMap[a._id]?.status as AssignmentStatus | undefined) || 'not-claimed';
-        const bStatus = (data.assignmentMap[b._id]?.status as AssignmentStatus | undefined) || 'not-claimed';
-        const rankDiff = taskCenterRank(a, aStatus) - taskCenterRank(b, bStatus);
-        if (rankDiff !== 0) return rankDiff;
-        return a.title.localeCompare(b.title, 'zh-Hans-CN');
-      });
-  }, [tasks, query, activeTag, showInactive, data.assignmentMap]);
 
   return (
     <Page width="wide">
@@ -605,47 +563,14 @@ export function TaskCenterPage() {
         }
       />
 
-      <Toolbar
-        end={
-          data.canManage ? (
-            <Checkbox checked={showInactive} onChange={(e) => setShowInactive(e.target.checked)} label="显示已停用" />
-          ) : undefined
-        }
-      >
-        <SearchInput
-          placeholder="搜索任务标题或描述…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          className="w-full sm:w-72"
-        />
-        {allTags.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Tag className="size-3.5 text-fg-subtle" />
-            <Button type="button" size="sm" variant={activeTag === null ? 'soft' : 'ghost'} onClick={() => setActiveTag(null)}>
-              全部
-            </Button>
-            {allTags.map((t) => (
-              <Button
-                key={t}
-                type="button"
-                size="sm"
-                variant={activeTag === t ? 'soft' : 'ghost'}
-                onClick={() => setActiveTag(t === activeTag ? null : t)}
-              >
-                {t}
-              </Button>
-            ))}
-          </div>
-        )}
-      </Toolbar>
-
-      {filtered.length === 0 ? (
-        <EmptyState icon={<ClipboardList />} title={tasks.length === 0 ? '当前没有可用的任务' : '没有匹配的任务'} compact />
+      <TaskListFilters data={data} />
+      {tasks.length === 0 ? (
+        <EmptyState icon={<ClipboardList />} title={data.q || data.tag ? '没有匹配的任务' : '当前没有可用的任务'} compact />
       ) : (
         <div className="grid w-full min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((task) => {
+          {tasks.map((task) => {
             const a = data.assignmentMap[task._id];
-            const status = ((a?.status as AssignmentStatus | undefined) || 'not-claimed') as AssignmentStatus | 'not-claimed';
+            const status = a?.status ?? 'not-claimed';
             const claimState = claimStateFor(task, status !== 'not-claimed');
             return (
               <Card
@@ -699,6 +624,7 @@ export function TaskCenterPage() {
           })}
         </div>
       )}
+      <TaskListPagination data={data} />
     </Page>
   );
 }

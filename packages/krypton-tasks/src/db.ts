@@ -5,9 +5,9 @@
  * other Hydro plugins like `userbind.students` and `vjudge.account`).
  */
 import { db } from 'hydrooj';
-import type { AuditLogDoc, CaccScoreDoc, CspScoreDoc, DomainSettingsDoc, GpltScoreDoc, PatScoreDoc, StayEventDoc, TaskAssignmentDoc, TaskDoc } from './types';
+import type { AuditLogDoc, CaccScoreDoc, CspScoreDoc, DomainSettingsDoc, GpltScoreDoc, PatScoreDoc, StayEventDoc, StoredTask, TaskAssignmentDoc } from './types';
 
-export const tasksColl = db.collection<TaskDoc>('tasks.tasks');
+export const tasksColl = db.collection<StoredTask>('tasks.tasks');
 export const assignmentsColl = db.collection<TaskAssignmentDoc>('tasks.assignments');
 export const auditColl = db.collection<AuditLogDoc>('tasks.audit');
 export const settingsColl = db.collection<DomainSettingsDoc>('tasks.settings');
@@ -19,9 +19,32 @@ export const stayEventsColl = db.collection<StayEventDoc>('tasks.stay_events');
 
 let indexesEnsured = false;
 
+// A distinct key order lets the new constraint coexist with the legacy non-unique index.
+async function ensureActiveAssignmentIndex() {
+    const name = 'unique_active_task_assignment';
+    const filter = { status: { $in: ['pending', 'qualified', 'admitted', 'completed'] } };
+    const exists = await assignmentsColl.indexExists(name).catch((error) => {
+        if (error.code === 26) return false; // New installation, collection not created yet.
+        throw error;
+    });
+    if (!exists) {
+        const conflict = await assignmentsColl.aggregate([
+            { $match: filter },
+            { $group: { _id: { domainId: '$domainId', taskId: '$taskId', userId: '$userId' }, count: { $sum: 1 } } },
+            { $match: { count: { $gt: 1 } } },
+            { $limit: 1 },
+        ]).next();
+        if (conflict) {
+            const { domainId, taskId, userId } = conflict._id;
+            throw new Error(`Duplicate active task assignments domain=${domainId} task=${taskId} uid=${userId} count=${conflict.count}`);
+        }
+    }
+    await assignmentsColl.createIndex({ domainId: 1, userId: 1, taskId: 1 }, { name, unique: true, partialFilterExpression: filter });
+}
+
 export async function ensureIndexes(): Promise<void> {
     if (indexesEnsured) return;
-    indexesEnsured = true;
+    await ensureActiveAssignmentIndex();
 
     // 2026-06-07: score collections were re-keyed userId → studentDocId. Drop
     // any surviving legacy index whose key includes `userId` — new docs carry no
@@ -55,19 +78,6 @@ export async function ensureIndexes(): Promise<void> {
 
         assignmentsColl.createIndex({ domainId: 1, userId: 1, status: 1 }),
         assignmentsColl.createIndex({ domainId: 1, taskId: 1, status: 1 }),
-        assignmentsColl.createIndex(
-            { domainId: 1, taskId: 1, userId: 1 },
-            // MongoDB partial indexes don't allow $ne / $not; list the allowed
-            // statuses explicitly via $in instead. All "active" statuses
-            // (everything except cancelled) participate in uniqueness so a
-            // user cannot accumulate two parallel claims of the same task
-            // — they must explicitly cancel first.
-            {
-                partialFilterExpression: {
-                    status: { $in: ['pending', 'qualified', 'admitted', 'completed'] },
-                },
-            },
-        ),
 
         auditColl.createIndex({ domainId: 1, assignmentId: 1, createdAt: -1 }),
         auditColl.createIndex({ domainId: 1, taskId: 1, createdAt: -1 }),
@@ -86,11 +96,10 @@ export async function ensureIndexes(): Promise<void> {
         caccScoreColl.createIndex({ domainId: 1, studentDocId: 1, year: 1, stage: 1 }, { unique: true }),
         caccScoreColl.createIndex({ domainId: 1, year: 1, stage: 1 }),
 
-        // Stay events: unique on source makes the auto-trigger idempotent —
-        // re-evaluating a completed task with countsAsStay=true tries to
-        // re-insert, mongo rejects with duplicate-key, model silently swallows.
+        // The same source key is used on every retry of an award.
         stayEventsColl.createIndex({ domainId: 1, userId: 1, source: 1 }, { unique: true }),
         stayEventsColl.createIndex({ domainId: 1, userId: 1 }),
         stayEventsColl.createIndex({ domainId: 1, year: 1 }),
     ]);
+    indexesEnsured = true;
 }

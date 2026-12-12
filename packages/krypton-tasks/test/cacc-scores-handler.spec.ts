@@ -39,7 +39,7 @@ const store: CaccDoc[] = [];
 const calls = {
     insertOne: 0,
     updateOne: 0,
-    deleteOne: 0,
+    invalidated: [] as [string, number][],
     lastUpdate: null as null | { filter: Record<string, unknown>; update: unknown; options?: { upsert?: boolean } },
     lastDelete: null as null | Record<string, unknown>,
     lastFind: null as null | FindCall,
@@ -105,13 +105,10 @@ const caccScoreColl = {
         }
         return { matchedCount: 0 };
     },
-    async deleteOne(filter: Record<string, unknown>) {
-        calls.deleteOne += 1;
+    async findOneAndDelete(filter: Record<string, unknown>) {
         calls.lastDelete = filter;
         const index = store.findIndex((doc) => matches(doc, filter));
-        if (index < 0) return { deletedCount: 0 };
-        store.splice(index, 1);
-        return { deletedCount: 1 };
+        return index < 0 ? null : store.splice(index, 1)[0];
     },
     find(filter: Record<string, unknown>) {
         const query = {
@@ -178,8 +175,8 @@ const param = () => () => undefined;
 
 const userBindModel = {
     async findStudentsByStudentId(_domainId: string, studentId: string) {
-        if (studentId === 'S1') return [{ _id: STUDENT_1 }];
-        if (studentId === 'S2') return [{ _id: STUDENT_2 }];
+        if (studentId === 'S1') return [{ _id: STUDENT_1, ...students.get(String(STUDENT_1)) }];
+        if (studentId === 'S2') return [{ _id: STUDENT_2, ...students.get(String(STUDENT_2)) }];
         if (studentId === 'DUP') return [{ _id: new ObjectId() }, { _id: new ObjectId() }];
         return [];
     },
@@ -189,6 +186,9 @@ const userBindModel = {
 };
 
 const taskModel = {
+    async markUserAssignmentsStale(domainId: string, uid: number) {
+        calls.invalidated.push([domainId, uid]);
+    },
     async getDomainSettings() {
         return { maxPatScore: 100, maxGpltScore: 290, maxCspScore: 500 };
     },
@@ -307,7 +307,7 @@ beforeEach(() => {
     insertError = null;
     calls.insertOne = 0;
     calls.updateOne = 0;
-    calls.deleteOne = 0;
+    calls.invalidated = [];
     calls.lastUpdate = null;
     calls.lastDelete = null;
     calls.lastFind = null;
@@ -318,6 +318,7 @@ describe('AdminScoresHandler CACC', () => {
     it('imports a new CACC award', async () => {
         const instance = await importRows('S1,2026,区域赛,二等奖');
 
+        expect(calls.invalidated).to.deep.equal([['system', 4]]);
         expect(instance.response.body).to.deep.equal({ success: true, imported: 1, errors: [] });
         const doc = onlyDoc();
         expect(doc.domainId).to.equal('system');
@@ -334,6 +335,7 @@ describe('AdminScoresHandler CACC', () => {
         const existing = seed({ award: 'third', createdBy: 1 });
         const instance = await importRows('S1,2026,区域赛,一等');
 
+        expect(calls.invalidated).to.deep.equal([['system', 4]]);
         expect(instance.response.body).to.deep.equal({ success: true, imported: 1, errors: [] });
         expect(store).to.have.length(1);
         expect(store[0]._id).to.equal(existing._id);
@@ -348,6 +350,7 @@ describe('AdminScoresHandler CACC', () => {
         seed({ award: 'second' });
         const instance = await importRows('S1,2026,regional,second');
 
+        expect(calls.invalidated).to.deep.equal([]);
         expect(instance.response.body).to.deep.equal({ success: true, imported: 1, errors: [] });
         expect(calls.insertOne).to.equal(0);
         expect(calls.updateOne).to.equal(0);
@@ -359,6 +362,7 @@ describe('AdminScoresHandler CACC', () => {
         seed({ award: 'first' });
         const instance = await importRows('S1,2026,区域赛,参赛');
 
+        expect(calls.invalidated).to.deep.equal([]);
         expect(instance.response.body).to.deep.equal({
             success: true,
             imported: 0,
@@ -472,6 +476,7 @@ describe('AdminScoresHandler CACC', () => {
     it('reports a row that does not have four fields', async () => {
         const instance = await importRows('S1,2026,区域赛\nS2,2024,final,参赛');
 
+        expect(calls.invalidated).to.deep.equal([]);
         expect(instance.response.body).to.deep.equal({
             success: true,
             imported: 1,
@@ -489,6 +494,7 @@ describe('AdminScoresHandler CACC', () => {
         const instance = createHandler();
         await instance.postCacc({ domainId: 'system' }, 'S1', 2026, 'regional', 'participant');
 
+        expect(calls.invalidated).to.deep.equal([['system', 4]]);
         expect(store).to.have.length(1);
         expect(store[0]._id).to.equal(existing._id);
         expect(store[0].award).to.equal('participant');
@@ -502,6 +508,7 @@ describe('AdminScoresHandler CACC', () => {
         await instance.postCacc({ domainId: 'system' }, 'S1', 2026, 'final', 'second');
 
         const doc = onlyDoc();
+        expect(calls.invalidated).to.deep.equal([['system', 4]]);
         expect(doc.domainId).to.equal('system');
         expect(String(doc.studentDocId)).to.equal(String(STUDENT_1));
         expect(doc.year).to.equal(2026);
@@ -569,6 +576,7 @@ describe('AdminScoresHandler CACC', () => {
 
         await instance.postCaccDelete({ domainId: 'system' }, sharedId);
 
+        expect(calls.invalidated).to.deep.equal([['system', 4]]);
         expect(calls.lastDelete).to.deep.equal({ domainId: 'system', _id: sharedId });
         expect(store.map((doc) => String(doc._id))).to.deep.equal([String(other._id), String(sibling._id)]);
         expect(store.map((doc) => doc.domainId)).to.deep.equal(['other', 'system']);

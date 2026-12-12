@@ -28,7 +28,6 @@ import {
   RefreshCw,
   Save,
   Settings,
-  Tag,
   Target,
   Trash2,
   UserCheck,
@@ -65,6 +64,7 @@ import {
   type TaskGraphNode,
   type TaskPointResult,
 } from '@/components/task-graph';
+import { TaskListFilters, TaskListPagination, type TaskListData } from '@/components/task-list-filters';
 import { TaskYearSetInput } from '@/components/task-year-set-input';
 
 // ─── Shared task-management workspace ─────────────────────────────────────
@@ -266,22 +266,7 @@ function WindowLine({ start, end, emptyText }: { start?: string | null; end?: st
 // ─── Admin Tasks List ────────────────────────────────────────────────────
 
 export function AdminTasksListPage() {
-  const data = useBootstrap().page.data as {
-    tasks: TaskDoc[];
-    tagOptions: string[];
-    canManage: boolean;
-  };
-  const [query, setQuery] = useState('');
-  const [activeTag, setActiveTag] = useState<string | null>(null);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return (data.tasks || []).filter((t) => {
-      if (activeTag && !t.tags.includes(activeTag)) return false;
-      if (q && !t.title.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [data.tasks, query, activeTag]);
+  const data = useBootstrap().page.data as TaskListData & { tasks: TaskDoc[] };
 
   return (
     <ModuleWorkspace
@@ -298,55 +283,14 @@ export function AdminTasksListPage() {
           </Button>
         </div>
       }
-      toolbar={
-        <>
-          <Input
-            aria-label="搜索任务标题"
-            placeholder="搜索任务标题…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="w-full min-w-0 lg:w-auto lg:max-w-sm lg:flex-1"
-          />
-          {data.tagOptions?.length > 0 ? (
-            <div className="flex w-full min-w-0 max-w-full items-start gap-1.5 lg:w-auto lg:flex-1" aria-label="按标签筛选">
-              <Tag className="mt-1.5 size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant={activeTag === null ? 'soft' : 'secondary'}
-                  size="sm"
-                  className="max-w-full min-w-0 shrink"
-                  onClick={() => setActiveTag(null)}
-                  aria-pressed={activeTag === null}
-                >
-                  全部
-                </Button>
-                {data.tagOptions.map((tag) => (
-                  <Button
-                    key={tag}
-                    type="button"
-                    variant={activeTag === tag ? 'soft' : 'secondary'}
-                    size="sm"
-                    className="max-w-full min-w-0 shrink"
-                    title={tag}
-                    onClick={() => setActiveTag(tag === activeTag ? null : tag)}
-                    aria-pressed={activeTag === tag}
-                  >
-                    <span className="min-w-0 truncate">{tag}</span>
-                  </Button>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </>
-      }
+      toolbar={<TaskListFilters data={data} admin />}
       toolbarLabel="搜索和筛选任务"
     >
       <Panel flush>
-        {filtered.length === 0 ? (
+        {data.tasks.length === 0 ? (
           <EmptyState
             compact
-            title={data.tasks.length === 0 ? '还没有任务，点击右上角"新建任务"开始创建' : '没有匹配的任务'}
+            title={data.q || data.tag ? '没有匹配的任务' : '还没有任务，点击右上角"新建任务"开始创建'}
           />
         ) : (
           <Table className="min-w-[70rem]">{/* ds-allow DS004: 任务列表七列至少 70rem，间距档没有这个宽度 */}
@@ -362,7 +306,7 @@ export function AdminTasksListPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.map((task) => {
+              {data.tasks.map((task) => {
                   const taskNodes = (task.graph?.nodes || []).filter((n) => n.type === 'task');
                   return (
                     <TableRow key={task._id}>
@@ -435,6 +379,7 @@ export function AdminTasksListPage() {
           </Table>
         )}
       </Panel>
+      <TaskListPagination data={data} />
     </ModuleWorkspace>
   );
 }

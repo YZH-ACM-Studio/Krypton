@@ -25,13 +25,10 @@ export { taskModel } from './src/model';
 export { presetSummaries, runChecker, taskPointPresets } from './src/presets';
 export * from './src/types';
 
-export function apply(ctx: Context) {
+export async function apply(ctx: Context) {
+    await ensureIndexes();
     applyHandlers(ctx);
     attachHooks(ctx);
-
-    ensureIndexes().catch((e) => {
-        console.error('[krypton-tasks] ensureIndexes failed:', e);
-    });
 
     ctx.inject(['migration'], (c) => {
         c.migration.registerChannel('tasks', migrationScripts);

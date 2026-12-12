@@ -108,7 +108,7 @@ export type TaskAccess =
 /** Per-task admission flow. See top-of-file doc. */
 export type AdmissionMode = 'auto' | 'quota';
 
-export interface TaskDoc {
+export interface StoredTask {
     _id: ObjectId;
     domainId: string;
     title: string;
@@ -125,12 +125,11 @@ export interface TaskDoc {
     claimStartAt: Date | null;
     claimEndAt: Date | null;
     maxAssignments: number | null;
-    currentAssignments: number;
     /**
      * If true, transitioning this task's assignment to `completed` inserts a
      * `tasks.stay_events` row for the user (`source = "task:<assignmentId>"`).
      * Idempotent via the unique index — re-running the checker won't double
-     * count. See ./model.ts: `maybeAwardStayEvent`.
+     * count. See ./model.ts: `awardStayEvent`.
      */
     countsAsStay?: boolean;
     /**
@@ -143,6 +142,11 @@ export interface TaskDoc {
     createdAt: Date;
     updatedAt: Date;
     createdBy: number;
+}
+
+export interface TaskDoc extends StoredTask {
+    /** Read projection of non-cancelled assignments. */
+    currentAssignments: number;
 }
 
 // ============ Assignments ============
@@ -205,6 +209,10 @@ export interface TaskAssignmentDoc {
     progress: Record<string, TaskPointResult>;
     /** Last time progress was recomputed (used for "stale" indicators). */
     progressUpdatedAt: Date | null;
+    /** Each check, override and invalidation supersedes older in-flight checks. */
+    progressRevision?: number;
+    /** Set with automatic completion and cleared after the stay event is durable. */
+    pendingStayAward?: true;
     /** Admin-set note shown to the user. */
     note: string;
 
@@ -426,7 +434,7 @@ export interface TaskPointPreset {
 
 declare module 'hydrooj' {
     interface Collections {
-        'tasks.tasks': TaskDoc;
+        'tasks.tasks': StoredTask;
         'tasks.assignments': TaskAssignmentDoc;
         'tasks.audit': AuditLogDoc;
         'tasks.settings': DomainSettingsDoc;

@@ -1026,6 +1026,25 @@ export const taskPointPresets: Record<string, TaskPointPreset> = Object.fromEntr
     [...basePresets, ...kryptonPresets, ...scorePresets].map((p) => [p.id, p]),
 );
 
+// Enrollment, class membership and changes to other participants' results can happen without a record event for this user.
+const livePresets = new Set([
+    contestParticipatePreset,
+    specificContestPreset,
+    contestRankPreset,
+    contestRankTopNPreset,
+    contestRankTopPercentPreset,
+    examFinalizedPreset,
+    groupMembershipPreset,
+    homeworkProgressPreset,
+    trainingProgressPreset,
+    enrollmentYearPreset,
+    boundToUserbindPreset,
+].map((preset) => preset.id));
+
+export function isLivePreset(presetId: string): boolean {
+    return livePresets.has(presetId);
+}
+
 /** Public summary (no checkers) — used by frontend to render the toolbox. */
 export function presetSummaries(tagOptions: CanonicalProblemTagOption[] = []): Array<Omit<TaskPointPreset, 'checker'>> {
     return Object.values(taskPointPresets).map((p) => ({

@@ -277,7 +277,7 @@ describe('historical rankboard person scope', () => {
     });
 
     for (const [label, invoke] of [
-        ['updatePerson', (id: any) => model.updatePerson(id, { employmentStatus: 'x' })],
+        ['updatePerson', (id: any) => model.updatePerson(id, { employmentStatus: 'x' }, 'unavailable')],
         ['deletePerson', (id: any) => model.deletePerson(id)],
         ['addAward', (id: any) => model.addAward(id, { type: 'ladder_team_gold' })],
         ['updateAwardAt', (id: any) => model.updateAwardAt(id, 0, { type: 'ladder_team_gold' })],
@@ -296,7 +296,7 @@ describe('historical rankboard person scope', () => {
     }
 
     it('keeps all person mutation helpers functional for a valid system person', async () => {
-        await model.updatePerson(systemPersonId, { employmentStatus: '系统' });
+        await model.updatePerson(systemPersonId, { employmentStatus: '系统' }, model.personEditVersion(people[0]));
         await model.deletePerson(systemPersonId);
         await model.addAward(systemPersonId, { type: 'ladder_team_gold' });
         await model.updateAwardAt(systemPersonId, 0, { type: 'ladder_team_gold' });

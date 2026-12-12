@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
-import { localizedErrorText, db, NotFoundError, ObjectId, UserModel } from 'hydrooj';
+import { Logger } from '@hydrooj/utils';
+import { localizedErrorText, db, NotFoundError, ObjectId, UserModel, ValidationError } from 'hydrooj';
 import { awardTypesColl, getConfig, importBatchesColl, peopleColl, seedAwardTypesIfEmpty, setConfig } from './db';
 import type { Award, AwardType, ImportBatch, LeaderboardRow, PersonRecord } from './types';
 
@@ -150,12 +151,24 @@ export async function createPerson(input: {
     return doc;
 }
 
+export function personEditVersion(person: PersonRecord) {
+    return createHash('sha256').update(JSON.stringify([person._id, person.awards, person.employmentStatus, person.college])).digest('hex');
+}
+
 export async function updatePerson(
     id: ObjectId | string,
     patch: Partial<Pick<PersonRecord, 'awards' | 'employmentStatus' | 'college'>>,
+    expectedVersion: string,
 ): Promise<void> {
     const person = await requireScopedPerson(id);
-    await peopleColl.updateOne({ _id: person._id, studentDocId: person.studentDocId }, { $set: { ...patch, updatedAt: new Date() } });
+    if (expectedVersion === personEditVersion(person)) {
+        const result = await peopleColl.updateOne(
+            { _id: person._id, studentDocId: person.studentDocId, awards: person.awards, updatedAt: person.updatedAt },
+            { $set: { ...patch, updatedAt: new Date() } },
+        );
+        if (result.matchedCount) return;
+    }
+    throw new ValidationError('awards', null, localizedErrorText`奖项列表已被修改，请刷新页面后重试`);
 }
 
 export async function deletePerson(id: ObjectId | string): Promise<void> {
@@ -165,10 +178,11 @@ export async function deletePerson(id: ObjectId | string): Promise<void> {
 
 export async function addAward(id: ObjectId | string, award: Award): Promise<void> {
     const person = await requireScopedPerson(id);
-    await peopleColl.updateOne(
+    const result = await peopleColl.updateOne(
         { _id: person._id, studentDocId: person.studentDocId },
         { $push: { awards: award } as any, $set: { updatedAt: new Date() } },
     );
+    if (!result.matchedCount) throw new NotFoundError(localizedErrorText`person`, String(id));
 }
 
 export async function updateAwardAt(id: ObjectId | string, index: number, award: Award): Promise<void> {
@@ -197,6 +211,7 @@ export interface BatchImportRow {
     teammates?: string[];
     /** 可选姓名列 — createMissing 自动建档时必需（PLAN §5）。 */
     realName?: string;
+    sourceLine?: number;
 }
 
 export interface BatchImportReport {
@@ -217,12 +232,33 @@ export interface BatchImportOptions {
 }
 
 function batchContentHash(rows: BatchImportRow[]): string {
-    // Normalized, order-sensitive hash — the same TSV re-pasted verbatim
-    // hits the same hash; reordering rows is treated as a different batch.
-    // realName 不参与（它只影响建档、不影响奖项内容——补姓名列重贴同一批
-    // 奖不应绕过幂等拒绝）。
-    const normalized = rows.map(({ realName, ...rest }) => rest);
+    // 既有批次按奖项内容和顺序判重，补姓名或调整空行仍是同一批。
+    const normalized = rows.map(({ realName, sourceLine, ...rest }) => rest);
     return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
+
+const batchLogger = new Logger('rankboard.import');
+// The single Hydro process owns active writes. A restart releases the guard,
+// leaving an unfinished reservation available for explicit rollback.
+const importing = new Map<string, { tsvHash: string; schoolId?: ObjectId }>();
+const rollingBack = new Set<string>();
+
+interface MatchedStudent {
+    _id: ObjectId;
+    studentId: string;
+    realName: string;
+}
+
+async function matchStudents(rows: BatchImportRow[], schoolId?: ObjectId) {
+    const matches = new Map<string, MatchedStudent | null>();
+    const students = await studentsColl.find<MatchedStudent>(
+        { domainId: RANKBOARD_DOMAIN, ...(schoolId && { schoolId }), studentId: { $in: [...new Set(rows.map((row) => row.studentId))] } },
+        { projection: { studentId: 1, realName: 1 } },
+    ).toArray();
+    for (const student of students) {
+        matches.set(student.studentId, matches.has(student.studentId) ? null : student);
+    }
+    return matches;
 }
 
 /**
@@ -237,7 +273,8 @@ function batchContentHash(rows: BatchImportRow[]): string {
  * created via userbind's importStudents (full validation reused) first.
  */
 export async function importAwardsBatch(rows: BatchImportRow[], actor: number, opts: BatchImportOptions = {}): Promise<BatchImportReport> {
-    const domainId = RANKBOARD_DOMAIN;
+    const { schoolId } = opts;
+    if (opts.createMissing && !schoolId) throw new ValidationError('schoolId', null, localizedErrorText`开启自动建档时必须选择学校`);
     const report: BatchImportReport = {
         ok: 0,
         notFound: [],
@@ -245,18 +282,36 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         errors: [],
         createdStudents: 0,
     };
-    const contentHash = batchContentHash(rows);
+    const tsvHash = batchContentHash(rows);
+    for (const active of importing.values()) {
+        if (active.tsvHash === tsvHash && (!schoolId || !active.schoolId || schoolId.equals(active.schoolId))) {
+            report.errors.push({ line: 0, reason: '相同内容正在导入，请稍后查看批次历史。' });
+            return report;
+        }
+    }
     const batchId = new ObjectId();
+    importing.set(String(batchId), { tsvHash, schoolId });
+    try {
+        return await writeImportBatch(rows, actor, opts, report, batchId, tsvHash);
+    } finally {
+        importing.delete(String(batchId));
+    }
+}
 
-    // 批次文档先落库（pending，okCount=0）再逐行导入：中途崩溃时已入库的
-    // 奖项仍带 batchId、批次可见可回滚，contentHash 也占位挡住重导。
-    // 配合 partial unique index，并发双提交同内容时第二个 insert 直接
-    // E11000，check-then-insert 的竞态窗口关闭。
-    const dup = await importBatchesColl.findOne({ contentHash, rolledBack: false });
+async function writeImportBatch(
+    rows: BatchImportRow[], actor: number, opts: BatchImportOptions, report: BatchImportReport, batchId: ObjectId, tsvHash: string,
+): Promise<BatchImportReport> {
+    const { schoolId } = opts;
+    const contentHash = schoolId ? createHash('sha256').update(`${schoolId}:${tsvHash}`).digest('hex') : tsvHash;
+    // Legacy and unscoped batches reserve the TSV across schools.
+    const dup = await importBatchesColl.findOne({
+        rolledBack: false,
+        $or: [{ contentHash: tsvHash }, schoolId ? { contentHash } : { tsvHash }],
+    });
     if (dup) {
         report.errors.push({
             line: 0,
-            reason: `相同内容的批次已于 ${dup.createdAt.toISOString().slice(0, 16)} 导入过（批次 ${dup._id}）；如需重新导入请先回滚该批次`,
+            reason: `相同内容的批次已于 ${dup.createdAt.toISOString().slice(0, 16)} 导入过（批次 ${dup._id}）。如需重新导入请先回滚该批次。`,
         });
         return report;
     }
@@ -269,6 +324,7 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         createdAt: new Date(),
         source: 'tsv',
         contentHash,
+        ...(schoolId && { schoolId, tsvHash }),
         rowCount: rows.length,
         okCount: 0,
         createdStudents: 0,
@@ -276,9 +332,9 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         rolledBack: false,
     };
     try {
-        await importBatchesColl.insertOne(batchDoc as any);
-    } catch (e: any) {
-        if (e?.code === 11000) {
+        await importBatchesColl.insertOne(batchDoc);
+    } catch (e) {
+        if (e instanceof Error && 'code' in e && e.code === 11000) {
             report.errors.push({ line: 0, reason: '相同内容的批次刚刚已被导入（并发提交），本次已跳过' });
             return report;
         }
@@ -286,38 +342,45 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
     }
 
     try {
-        // createMissing 预处理：把查不到档案且带姓名的行先批量建档，复用
-        // userbind 的 importStudents（校验/查重/自动绑定全在里面）。
-        if (opts.createMissing && opts.schoolId) {
-            const userbind = (global as any).Hydro?.model?.userbind;
-            if (userbind?.importStudents) {
-                const missing: Array<{ studentId: string; realName: string }> = [];
-                const seen = new Set<string>();
-                for (const row of rows) {
-                    if (!row.studentId || !row.realName || seen.has(row.studentId)) continue;
-                    seen.add(row.studentId);
-                    const exists = await studentsColl.findOne({ domainId, studentId: row.studentId });
-                    if (!exists) missing.push({ studentId: row.studentId, realName: row.realName.trim() });
+        let students = await matchStudents(rows, schoolId);
+        if (opts.createMissing && schoolId) {
+            const missing = new Map<string, string>();
+            for (const row of rows) {
+                if (row.studentId && row.realName && typeKeys.has(row.type) && !students.has(row.studentId) && !missing.has(row.studentId)) {
+                    missing.set(row.studentId, row.realName.trim());
                 }
-                if (missing.length > 0) {
-                    const r = await userbind.importStudents(domainId, opts.schoolId, missing, actor);
-                    report.createdStudents = r?.inserted ?? 0;
-                }
+            }
+            if (missing.size) {
+                const userbind = (global as any).Hydro?.model?.userbind;
+                if (!userbind?.importStudents) throw new Error('Rankboard import requires userbind.importStudents for automatic student creation');
+                const input = [...missing].map(([studentId, realName]) => ({ studentId, realName }));
+                const result = await userbind.importStudents(RANKBOARD_DOMAIN, schoolId, input, actor);
+                report.createdStudents = result.inserted;
+                students = await matchStudents(rows, schoolId);
             }
         }
 
         for (const [idx, row] of rows.entries()) {
+            const line = row.sourceLine ?? idx + 1;
             if (!row.studentId || !row.type) {
-                report.errors.push({ line: idx + 1, reason: 'missing studentId or type' });
+                report.errors.push({ line, reason: '缺少学号或奖项类型。' });
                 continue;
             }
             if (!typeKeys.has(row.type)) {
                 report.unknownType.push(row.type);
                 continue;
             }
-            const student = await studentsColl.findOne({ domainId, studentId: row.studentId });
+            const student = students.get(row.studentId);
+            if (student === null) {
+                report.errors.push({ line, reason: `学号 ${row.studentId} 对应多份档案，请按学校分别导入。` });
+                continue;
+            }
             if (!student) {
                 report.notFound.push(row.studentId);
+                continue;
+            }
+            if (row.realName && row.realName.trim() !== student.realName) {
+                report.errors.push({ line, reason: `学号 ${row.studentId} 的姓名与档案不一致，请核对学校和姓名。` });
                 continue;
             }
             const award: Award = {
@@ -341,10 +404,13 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
             report.ok++;
         }
     } catch (error) {
-        // Keep partially written batches available for rollback.
+        batchLogger.error('Import failed batch=%s actor=%d ok=%d created=%d error=%o', batchId, actor, report.ok, report.createdStudents, error);
+        // A write may have committed before the driver reported a failure.
         if (report.ok === 0 && report.createdStudents === 0) {
             try {
-                await importBatchesColl.deleteOne({ _id: batchId });
+                if (!await peopleColl.findOne({ 'awards.importBatchId': batchId }, { projection: { _id: 1 } })) {
+                    await importBatchesColl.deleteOne({ _id: batchId });
+                }
             } catch (cleanupError) {
                 throw new AggregateError([error, cleanupError], `Failed to import and release empty rankboard batch ${batchId}`);
             }
@@ -357,7 +423,7 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
         await importBatchesColl.deleteOne({ _id: batchId });
         return report;
     }
-    await importBatchesColl.updateOne(
+    const saved = await importBatchesColl.updateOne(
         { _id: batchId },
         {
             $set: {
@@ -372,13 +438,24 @@ export async function importAwardsBatch(rows: BatchImportRow[], actor: number, o
             },
         },
     );
+    if (saved.matchedCount !== 1) throw new Error(`Rankboard batch completion failed batch=${batchId}`);
+    batchLogger.info('Imported batch=%s actor=%d school=%s ok=%d rows=%d created=%d', batchId, actor, schoolId, report.ok, rows.length, report.createdStudents);
     report.batchId = String(batchId);
     return report;
 }
 
-/** 批次列表（审计视图），新→旧。 */
-export async function listImportBatches(limit = 50): Promise<ImportBatch[]> {
-    return await importBatchesColl.find({}).sort({ createdAt: -1 }).limit(limit).toArray();
+function batchStatus(batch: ImportBatch) {
+    const key = String(batch._id);
+    if (importing.has(key)) return 'importing';
+    if (rollingBack.has(key)) return 'rollingBack';
+    if (batch.rolledBack) return 'rolledBack';
+    // Successful runs with no effects release their reservation.
+    return batch.okCount || batch.createdStudents ? 'completed' : 'interrupted';
+}
+
+export async function listImportBatches(limit = 50) {
+    const rows = await importBatchesColl.find({}).sort({ createdAt: -1 }).limit(limit).toArray();
+    return rows.map((batch) => ({ ...batch, status: batchStatus(batch) }));
 }
 
 /**
@@ -387,9 +464,21 @@ export async function listImportBatches(limit = 50): Promise<ImportBatch[]> {
  * 保留不删（人工加入的空档案与之无法区分；空行不计分、admin 可手动删）。
  */
 export async function rollbackImportBatch(batchId: ObjectId, actor: number): Promise<{ pulled: number }> {
+    const key = String(batchId);
+    if (importing.has(key)) throw new ValidationError('batchId', null, localizedErrorText`批次正在导入，请在导入结束后再回滚。`);
+    if (rollingBack.has(key)) throw new ValidationError('batchId', null, localizedErrorText`批次正在回滚，请稍后查看结果。`);
+    rollingBack.add(key);
+    try {
+        return await rollbackFinishedBatch(batchId, actor);
+    } finally {
+        rollingBack.delete(key);
+    }
+}
+
+async function rollbackFinishedBatch(batchId: ObjectId, actor: number) {
     const batch = await importBatchesColl.findOne({ _id: batchId });
     if (!batch) throw new NotFoundError(localizedErrorText`ImportBatch`);
-    if (batch.rolledBackAt) return { pulled: 0 };
+    if (batch.rolledBack) return { pulled: 0 };
     const scopedPeople = await listScopedPeople({ 'awards.importBatchId': batchId });
     const scopedPersonIds = scopedPeople.map((person) => person._id);
     const res = scopedPersonIds.length
@@ -398,7 +487,12 @@ export async function rollbackImportBatch(batchId: ObjectId, actor: number): Pro
               { $pull: { awards: { importBatchId: batchId } } as any, $set: { updatedAt: new Date() } },
           )
         : { modifiedCount: 0 };
-    await importBatchesColl.updateOne({ _id: batchId }, { $set: { rolledBack: true, rolledBackAt: new Date(), rolledBackBy: actor } });
+    const saved = await importBatchesColl.updateOne(
+        { _id: batchId, rolledBack: false },
+        { $set: { rolledBack: true, rolledBackAt: new Date(), rolledBackBy: actor } },
+    );
+    if (saved.matchedCount !== 1) throw new Error(`Rankboard rollback audit failed batch=${batchId}`);
+    batchLogger.info('Rolled back batch=%s actor=%d people=%d', batchId, actor, res.modifiedCount);
     return { pulled: res.modifiedCount };
 }
 

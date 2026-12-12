@@ -41,6 +41,7 @@ import {
     listAwardTypes,
     listImportBatches,
     listLeaderboard,
+    personEditVersion,
     RANKBOARD_DOMAIN,
     rollbackImportBatch,
     setConfig,
@@ -182,7 +183,11 @@ class AdminRankBoardListHandler extends AdminBase {
             }));
         } else if (section === 'import') {
             const [batches, schools] = await Promise.all([listImportBatches(), schoolsColl.find({ domainId: RANKBOARD_DOMAIN }).toArray()]);
-            body.batches = batches.map((b) => ({ ...b, _id: String(b._id) }));
+            body.batches = batches.map((batch) => ({
+                ...batch,
+                _id: String(batch._id),
+                ...(batch.schoolId && { schoolId: String(batch.schoolId) }),
+            }));
             body.schools = schools.map((s: any) => ({ _id: String(s._id), name: s.name }));
         } else {
             body.config = await getConfig();
@@ -250,17 +255,13 @@ class AdminRankBoardListHandler extends AdminBase {
     @param('schoolId', Types.ObjectId, true)
     async postBatch(_ctx: any, batchTsv: string, createMissing?: boolean, schoolId?: ObjectId) {
         this.checkDataOp();
-        // Radix Select 的 required 不可靠，空值提交会让 createMissing
-        // 静默失效——显式报错（对抗性审查 #11）。
-        if (createMissing && !schoolId) throw new ValidationError('schoolId', null, localizedErrorText`开启自动建档时必须选择学校`);
         const rows: BatchImportRow[] = batchTsv
             .split('\n')
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .filter((line) => !line.startsWith('#'))
-            .map((line) => {
+            .flatMap((line, index) => {
+                if (!line.trim() || line.trimStart().startsWith('#')) return [];
                 const parts = line.split('\t');
                 return {
+                    sourceLine: index + 1,
                     studentId: (parts[0] || '').trim(),
                     type: (parts[1] || '').trim(),
                     contest: (parts[2] || '').trim() || undefined,
@@ -329,6 +330,7 @@ class AdminPersonDetailHandler extends AdminBase {
     async get(_ctx: any, id: ObjectId) {
         const person = await getPerson(id);
         if (!person) throw new NotFoundError(localizedErrorText`person`, String(id));
+        const expectedVersion = personEditVersion(person);
         // Overlay empty 天梯赛 scores from the store so the admin sees the
         // same numeric score as the public board; existing edits stay.
         await applyGpltStoreScores([person]);
@@ -337,6 +339,7 @@ class AdminPersonDetailHandler extends AdminBase {
         const types = await listAwardTypes({ includeHidden: true });
         this.response.template = 'admin_rankboard_person.html';
         this.response.body = {
+            expectedVersion,
             person: {
                 ...person,
                 _id: String(person._id),
@@ -357,10 +360,11 @@ class AdminPersonDetailHandler extends AdminBase {
     }
 
     @param('id', Types.ObjectId)
+    @param('expectedVersion', Types.String)
     @param('awards', Types.Content, true)
     @param('employmentStatus', Types.String, true)
     @param('college', Types.String, true)
-    async postSave(_ctx: any, id: ObjectId, awardsJson?: string, employmentStatus?: string, college?: string) {
+    async postSave(_ctx: any, id: ObjectId, expectedVersion: string, awardsJson?: string, employmentStatus?: string, college?: string) {
         this.checkDataOp();
         // JSON 往返会把 importBatchId 的 ObjectId 变成 string——存回前还原，
         // 否则批次回滚的 $pull 匹配不到这些奖项。
@@ -368,11 +372,7 @@ class AdminPersonDetailHandler extends AdminBase {
             ...a,
             ...(a.importBatchId ? { importBatchId: new ObjectId(a.importBatchId) } : {}),
         }));
-        await updatePerson(id, {
-            awards,
-            employmentStatus,
-            college: college?.trim() ?? '',
-        });
+        await updatePerson(id, { awards, employmentStatus, college: college?.trim() ?? '' }, expectedVersion);
         this.response.redirect = this.url('admin_rankboard_person', { id: String(id) });
     }
 }

@@ -22,6 +22,9 @@ const students = [
 ];
 
 const studentsColl = {
+    find() {
+        return { toArray: async () => students };
+    },
     async findOne(filter: any) {
         studentQueries.push(filter);
         return (
@@ -171,7 +174,7 @@ describe('rankboard batch reservations', () => {
     it('reports both the failed import and a failed release of its empty batch', async (t) => {
         const read = new Error('student read failed');
         const cleanup = new Error('release failed');
-        t.mock.method(studentsColl, 'findOne', async () => { throw read; });
+        t.mock.method(studentsColl, 'find', () => { throw read; });
         t.mock.method(dbStub.importBatchesColl, 'deleteOne', async () => { throw cleanup; });
         await assert.rejects(importAwardsBatch(rows, 42), (error) => {
             expect(error).to.be.instanceOf(AggregateError);

@@ -73,8 +73,11 @@ export interface ImportBatch {
     actor: number;
     createdAt: Date;
     source: 'tsv';
-    /** sha256 over the normalized row array. */
+    /** Unique per normalized TSV and selected school. */
     contentHash: string;
+    /** A school-scoped run also reserves the original TSV against unscoped retries. */
+    tsvHash?: string;
+    schoolId?: ObjectId;
     rowCount: number;
     okCount: number;
     /** 自动建档的学生数（createMissing 开启时）。 */

@@ -111,6 +111,7 @@ const schoolsColl = {
 
 const modelStub = {
     RANKBOARD_DOMAIN: 'system',
+    personEditVersion: () => 'opened-version',
     async addAward() {
         return undefined;
     },
@@ -181,8 +182,8 @@ const modelStub = {
     async updateAwardAt() {
         return undefined;
     },
-    async updatePerson(id: any, patch: any) {
-        calls.updatePerson.push({ id, patch });
+    async updatePerson(id: any, patch: any, expectedVersion: string) {
+        calls.updatePerson.push({ id, patch, expectedVersion });
     },
     async upsertAwardType(input: any) {
         calls.upsertAwardType.push(input);
@@ -517,19 +518,23 @@ describe('rankboard handler operation contract', () => {
     });
 
     it('postBatch parses TSV once and returns refreshed page data', async () => {
+        const schoolId = new ObjectId();
         const response = await dispatch(
             'admin_rankboard',
             {
                 operation: 'batch',
-                batchTsv: '20230001\ticpc_gold\tICPC 北京站\t2026-04\t12\t1\t队名\t队友甲,队友乙',
+                schoolId: String(schoolId),
+                batchTsv: '# 2026\n\n20230001\ticpc_gold\tICPC 北京站\t2026-04\t12\t1\t队名\t队友甲,队友乙',
             },
             makeUser('import'),
         );
 
         expect(response.status).to.equal(200);
         expect(calls.importAwardsBatch).to.have.lengthOf(1);
+        expect(calls.importAwardsBatch[0].options).to.deep.equal({ schoolId, createMissing: false });
         expect(calls.importAwardsBatch[0].rows).to.deep.equal([
             {
+                sourceLine: 3,
                 studentId: '20230001',
                 type: 'icpc_gold',
                 contest: 'ICPC 北京站',
@@ -595,6 +600,7 @@ describe('rankboard handler operation contract', () => {
             'admin_rankboard_person',
             {
                 operation: 'save',
+                expectedVersion: 'opened-version',
                 awards: JSON.stringify([{ type: 'icpc_gold', importBatchId: String(batchId) }]),
                 employmentStatus: '测试去向',
                 college: ' 计算机学院 ',
@@ -606,6 +612,7 @@ describe('rankboard handler operation contract', () => {
         expect(response.status).to.equal(200);
         expect(calls.updatePerson).to.have.lengthOf(1);
         expect(String(calls.updatePerson[0].id)).to.equal(String(personId));
+        expect(calls.updatePerson[0].expectedVersion).to.equal('opened-version');
         expect(calls.updatePerson[0].patch.employmentStatus).to.equal('测试去向');
         expect(calls.updatePerson[0].patch.college).to.equal('计算机学院');
         expect(calls.updatePerson[0].patch.awards[0].importBatchId).to.be.instanceOf(ObjectId);
@@ -630,7 +637,7 @@ describe('rankboard handler operation contract', () => {
             {},
         ],
         ['delete award type', 'admin_rankboard_awards', { operation: 'delete', key: 'x' }, {}],
-        ['save', 'admin_rankboard_person', { operation: 'save', awards: '[]' }, { id: String(personId) }],
+        ['save', 'admin_rankboard_person', { operation: 'save', awards: '[]', expectedVersion: 'opened-version' }, { id: String(personId) }],
     ];
 
     for (const [label, routeName, body, routeArgs] of unauthorizedCases) {
@@ -784,6 +791,7 @@ describe('rankboard management GET capability and section contract', () => {
         expect(response.body.canImport).to.equal(true);
         expect(response.body.canManage).to.equal(false);
         expect(response.body.person._id).to.equal(String(personId));
+        expect(response.body.expectedVersion).to.equal('opened-version');
         expect(response.body.student.schoolName).to.equal('计算机学院');
     });
 });

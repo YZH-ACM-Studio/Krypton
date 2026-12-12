@@ -388,14 +388,22 @@ interface BatchImportReport {
   batchId?: string;
 }
 
-/** 序列化后的导入批次行（`_id` / 时间戳在 bootstrap 数据中为字符串）。 */
+const batchStates = {
+  importing: { label: '导入中', tone: 'info' },
+  completed: { label: '生效中', tone: 'success' },
+  interrupted: { label: '导入中断', tone: 'warning' },
+  rollingBack: { label: '回滚中', tone: 'info' },
+  rolledBack: { label: '已回滚', tone: 'neutral' },
+} as const;
+
 interface ImportBatch {
   _id: string;
+  schoolId?: string;
   createdAt: string;
   okCount: number;
   rowCount: number;
-  createdStudents?: number;
-  rolledBackAt?: string;
+  createdStudents: number;
+  status: keyof typeof batchStates;
 }
 
 /** `/admin/rankboard/search` 返回的学生档案摘要。 */
@@ -546,10 +554,10 @@ export function AdminRankBoardListPage() {
           {data.report ? <ImportReport report={data.report} /> : null}
           <Panel title="导入说明">
             <p className="text-sm text-fg-muted">
-              使用 TSV 批量录入奖项；可选自动建立未匹配学生档案。每次提交都会形成可追踪、可回滚的独立批次。
+              使用 TSV 批量录入奖项。跨校学号重复时，请按学校分别导入。中断的批次可以回滚后重新导入。
             </p>
           </Panel>
-          <ImportBatchesSection batches={data.batches || []} />
+          <ImportBatchesSection batches={data.batches || []} schools={data.schools || []} />
         </>
       ) : null}
 
@@ -572,11 +580,10 @@ function ImportReport({ report }: { report: BatchImportReport }) {
         {report.notFound?.length > 0 && <p>学号未找到：{report.notFound.join(', ')}</p>}
         {report.unknownType?.length > 0 && <p>未知奖项类型：{Array.from(new Set(report.unknownType)).join(', ')}</p>}
         {report.errors?.length > 0 && (
-          <div>
-            <p><span className="tabular">{report.errors.length}</span> 行未导入：</p>
-            {report.errors.slice(0, 5).map((error, index) => (
-              <p key={index} className="pl-4 text-fg-subtle">
-                行 <span className="tabular">{error.line}</span>: {error.reason}
+          <div className="max-h-48 overflow-y-auto">
+            {report.errors.map((error, index) => (
+              <p key={index}>
+                {error.line > 0 ? `第 ${error.line} 行 ` : ''}{error.reason}
               </p>
             ))}
           </div>
@@ -590,7 +597,7 @@ function ImportReport({ report }: { report: BatchImportReport }) {
  * 导入批次审计列表（PLAN §6）：每次 TSV 导入一条记录，可一键回滚。
  * 批次历史和导入主任务同区呈现，危险操作贴近对应批次。
  */
-function ImportBatchesSection({ batches }: { batches: ImportBatch[] }) {
+function ImportBatchesSection({ batches, schools }: { batches: ImportBatch[]; schools: Array<{ _id: string; name: string }> }) {
   return (
     <Panel title="批次历史" flush={batches.length > 0}>
       {batches.length === 0 ? (
@@ -599,7 +606,8 @@ function ImportBatchesSection({ batches }: { batches: ImportBatch[] }) {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="pl-5">时间</TableHead>
+              <TableHead className="pl-5">时间 / 批次</TableHead>
+              <TableHead>匹配学校</TableHead>
               <TableHead className="w-24 text-right">成功/总行</TableHead>
               <TableHead className="w-20 text-right">建档</TableHead>
               <TableHead className="w-24 text-center">状态</TableHead>
@@ -607,38 +615,38 @@ function ImportBatchesSection({ batches }: { batches: ImportBatch[] }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {batches.map((batch) => (
-              <TableRow key={batch._id}>
-                <TableCell className="pl-5 font-mono text-xs tabular">{String(batch.createdAt).replace('T', ' ').slice(0, 16)}</TableCell>
-                <TableCell className="text-right font-mono text-xs tabular">
-                  {batch.okCount}/{batch.rowCount}
-                </TableCell>
-                <TableCell className="text-right font-mono text-xs tabular">{batch.createdStudents || 0}</TableCell>
-                <TableCell className="text-center">
-                  {batch.rolledBackAt ? (
-                    <Badge variant="outline" size="sm">
-                      已回滚
-                    </Badge>
-                  ) : (
-                    <Badge tone="success" size="sm">
-                      生效中
-                    </Badge>
-                  )}
-                </TableCell>
-                <TableCell className="pr-5 text-right">
-                  {!batch.rolledBackAt ? (
-                    <TableAction
-                      formAction="/admin/rankboard"
-                      hidden={{ operation: 'rollbackBatch', batchId: batch._id }}
-                      variant="destructive"
-                      confirm={`回滚该批次？将从所有人员移除该批次导入的 ${batch.okCount} 条奖项（自动建档的学生档案保留）。`}
-                    >
-                      回滚
-                    </TableAction>
-                  ) : null}
-                </TableCell>
-              </TableRow>
-            ))}
+            {batches.map((batch) => {
+              const state = batchStates[batch.status];
+              const hasReport = batch.okCount > 0 || batch.createdStudents > 0;
+              const scope = batch.schoolId ? schools.find((s) => s._id === batch.schoolId)?.name ?? batch.schoolId : '未指定';
+              return (
+                <TableRow key={batch._id}>
+                  <TableCell className="pl-5 font-mono text-xs tabular">
+                    {String(batch.createdAt).replace('T', ' ').slice(0, 16)} / {batch._id.slice(-6)}
+                  </TableCell>
+                  <TableCell>{scope}</TableCell>
+                  <TableCell className="text-right font-mono text-xs tabular">
+                    {hasReport ? batch.okCount : '—'}/{batch.rowCount}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs tabular">{hasReport ? batch.createdStudents : '—'}</TableCell>
+                  <TableCell className="text-center">
+                    <Badge tone={state.tone} size="sm">{state.label}</Badge>
+                  </TableCell>
+                  <TableCell className="pr-5 text-right">
+                    {batch.status === 'completed' || batch.status === 'interrupted' ? (
+                      <TableAction
+                        formAction="/admin/rankboard"
+                        hidden={{ operation: 'rollbackBatch', batchId: batch._id }}
+                        variant="destructive"
+                        confirm={`回滚批次 ${batch._id.slice(-6)}？将移除该批次已写入的奖项，保留自动建立的学生档案。`}
+                      >
+                        回滚
+                      </TableAction>
+                    ) : null}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       )}
@@ -728,7 +736,7 @@ function AddPersonDialog({ onClose }: { onClose: () => void }) {
 }
 
 function BatchImportDialog({ onClose, schools }: { onClose: () => void; schools: Array<{ _id: string; name: string }> }) {
-  const [createMissing, setCreateMissing] = useState(false);
+  const [schoolId, setSchoolId] = useState('');
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
       <DialogContent size="lg" onClose={onClose}>
@@ -741,7 +749,7 @@ function BatchImportDialog({ onClose, schools }: { onClose: () => void; schools:
             <div className="rounded-md bg-surface-sunken p-3 text-xs leading-relaxed text-fg-muted">
               <p className="mb-1 font-medium text-fg">每行一条记录，TAB 分隔，字段顺序：</p>
               <Code className="block max-w-full break-all">学号 ⇥ 奖项key ⇥ 比赛名 ⇥ 日期 ⇥ liveRank ⇥ schoolRank ⇥ 队名 ⇥ 队友(逗号) ⇥ 姓名(可选)</Code>
-              <p className="mt-2">空行和 # 开头的行会被跳过。每次导入记录为一个批次，可整批回滚；相同内容重复导入会被拒绝。</p>
+              <p className="mt-2">跳过空行和 # 开头的行。填写姓名时会与学生档案核对。</p>
             </div>
             <Textarea
               name="batchTsv"
@@ -752,26 +760,23 @@ function BatchImportDialog({ onClose, schools }: { onClose: () => void; schools:
               placeholder={'# 示例\n2023001\ticpc_gold\tICPC 北京站\t2025-04\t12\t1\t红蓝队\t张三,李四\t王五'}
             />
             <div className="space-y-2 rounded-md bg-surface-sunken p-3">
+              <FormField label="匹配学校" htmlFor="import-school">
+                <SimpleSelect
+                  id="import-school"
+                  name={schoolId ? 'schoolId' : undefined}
+                  value={schoolId}
+                  onValueChange={setSchoolId}
+                  options={[{ value: '', label: '全部学校（只匹配唯一学号）' }, ...schools.map((s) => ({ value: s._id, label: s.name }))]}
+                />
+              </FormField>
               <Checkbox
-                checked={createMissing}
-                onCheckedChange={setCreateMissing}
-                label="未匹配学号自动建档（需 TSV 带姓名列，毕业学长录奖用）"
+                key={schoolId}
+                name="createMissing"
+                value="true"
+                disabled={!schoolId}
+                label="为未匹配学号自动建档"
+                description="选择学校并填写姓名后，可为该校未匹配的学号建档。"
               />
-              {createMissing ? (
-                <>
-                  <input type="hidden" name="createMissing" value="true" />
-                  <SimpleSelect
-                    name="schoolId"
-                    required
-                    defaultValue=""
-                    placeholder="建档到哪个学校"
-                    options={[{ value: '', label: '— 选择学校 —' }, ...schools.map((s) => ({ value: s._id, label: s.name }))]}
-                  />
-                  <p className="text-2xs text-fg-subtle">
-                    带姓名且学号不存在的行会先在该学校建学生档案（9 位本科学号取前两位年份，10 位研究生学号取前四位年份），再录入奖项。默认关闭，防手滑污染学生库。
-                  </p>
-                </>
-              ) : null}
             </div>
           </DialogBody>
           <DialogFooter>
@@ -1028,6 +1033,7 @@ function AwardPhotoUpload({ onFile }: { onFile: (file: File) => void }) {
 export function AdminRankBoardPersonPage() {
   const bs = useBootstrap();
   const data = bs.page.data as {
+    expectedVersion: string;
     person: PersonRecord;
     student: { _id: string; studentId: string; realName: string; schoolName?: string } | null;
     types: AwardType[];
@@ -1071,6 +1077,7 @@ export function AdminRankBoardPersonPage() {
     >
       <form method="post" action={`/admin/rankboard/people/${data.person._id}`} className="space-y-4">
         <input type="hidden" name="operation" value="save" />
+        <input type="hidden" name="expectedVersion" value={data.expectedVersion} />
         <input type="hidden" name="awards" value={JSON.stringify(awards)} />
 
         <Panel title="基本">

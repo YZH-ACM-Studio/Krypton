@@ -9,7 +9,7 @@ import {
     type ProblemAclMutationLock,
     sameAclMutationIntent,
 } from './coordinator';
-import { ACTIVE_WRITE_CLAIM_RECOVERY_CONFIRMATION, type PermitRole, type ProblemWriteClaimMarker } from './types';
+import { ACTIVE_WRITE_CLAIM_RECOVERY_CONFIRMATION, type ContestPermitRole, type PermitRole, type ProblemWriteClaimMarker } from './types';
 
 export interface ProblemMaintainerMirror {
     domainId: string;
@@ -33,6 +33,7 @@ export type FenceProblemLockMismatchReason =
 export interface AclServiceRepository extends AclRepository {
     listSourcesForProblem(domainId: string, pid: number): Promise<PermitSource[]>;
     listSourcesForContest(domainId: string, sourceId: string, uid?: number): Promise<PermitSource[]>;
+    listAclMarkers(domainId: string, pids: number[], uids: number[]): Promise<ProblemAclMutationLock[]>;
     listCanonicalForUser(domainId: string, uid: number): Promise<CanonicalPermit[]>;
     listFencesForUser(domainId: string, uid: number): Promise<AclMutationFence[]>;
     listProblemAclMutationLocksForUser(domainId: string, uid: number): Promise<ProblemAclMutationLock[]>;
@@ -570,32 +571,88 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         return removed;
     }
 
+    // A source may already exist while its canonical row, mirror or final cleanup is pending.
+    // Resume only this contest's own upserts. Other requests still need their original intent.
+    async function resumeContestUpserts(domainId: string, contestId: string, pids: number[], uids: number[], requestId: string) {
+        const markers = new Map<string, ProblemAclMutationLock>();
+        if (!pids.length || !uids.length) return markers;
+        for (const marker of await repo.listAclMarkers(domainId, pids, uids)) {
+            markers.set(`${marker.pid}:${marker.uid}`, marker);
+        }
+        for (const [key, marker] of markers) {
+            const { intent } = marker;
+            if (
+                marker.requestId !== `${requestId}:upsert:${key}` ||
+                marker.writeClaimRequestId ||
+                intent.sourceType !== 'contest' ||
+                intent.sourceId !== contestId ||
+                !intent.role ||
+                intent.action === 'reconcile'
+            ) {
+                continue;
+            }
+            await grantContest(domainId, marker.pid, marker.uid, intent.role, intent.grantedBy, contestId, marker.requestId, intent.note);
+            markers.delete(key);
+        }
+        return markers;
+    }
+
+    async function inviteContestUser(
+        domainId: string,
+        contestId: string,
+        pids: number[],
+        uid: number,
+        role: ContestPermitRole,
+        grantedBy: number,
+        requestId: string,
+        note: string,
+    ) {
+        const uniquePids = [...new Set(pids)].sort((a, b) => a - b);
+        const pending = await resumeContestUpserts(domainId, contestId, uniquePids, [uid], `contest-edit:${domainId}:${contestId}`);
+        const sources = await repo.listSourcesForContest(domainId, contestId, uid);
+        const existing = new Map(sources.map((source) => [source.pid, source]));
+        for (const pid of uniquePids) {
+            const source = existing.get(pid);
+            const matches = source?.active && source.role === role && source.grantedBy === grantedBy && source.note === note;
+            if (matches && !pending.has(`${pid}:${uid}`)) continue;
+            await grantContest(domainId, pid, uid, role, grantedBy, contestId, `${requestId}:${pid}:${uid}`, note);
+        }
+        return uniquePids.length;
+    }
+
     async function syncContestPids(
         domainId: string,
         contestId: string,
         _oldPids: number[],
         newPids: number[],
-        users: Array<{ uid: number; role: PermitRole }>,
+        users: Array<{ uid: number; role?: ContestPermitRole }>,
         grantedBy: number,
         requestId: string,
     ): Promise<{ added: number; removed: number }> {
+        await resumeContestUpserts(
+            domainId,
+            contestId,
+            newPids,
+            users.map((user) => user.uid),
+            requestId,
+        );
         const existing = await repo.listSourcesForContest(domainId, contestId);
-        const desired = new Map<string, { pid: number; uid: number; role: PermitRole }>();
+        const maintainers = new Set(existing.filter((source) => source.role === 'maintainer').map((source) => source.uid));
+        const ordered = users.slice().sort((a, b) => a.uid - b.uid);
+        const desired = new Map<string, { pid: number; uid: number; role: ContestPermitRole }>();
         for (const pid of [...new Set(newPids)].sort((a, b) => a - b)) {
             const managed = await repo.isManagedProblem(domainId, pid);
-            for (const user of users.slice().sort((a, b) => a.uid - b.uid)) {
+            for (const user of ordered) {
                 // Contest roles may grant verification access to managed
                 // drafts, but must never create or propagate maintainer.
-                const role = managed && user.role === 'maintainer' ? 'verifier' : user.role;
+                const role = managed ? 'verifier' : (user.role ?? (maintainers.has(user.uid) ? 'maintainer' : 'verifier'));
                 desired.set(`${pid}:${user.uid}`, { pid, uid: user.uid, role });
             }
         }
         const toRemove = existing.filter((source) => !desired.has(`${source.pid}:${source.uid}`));
         const removed = await removeSources(toRemove, `${requestId}:remove`, grantedBy);
         let added = 0;
-        const existingByPair = new Map(
-            existing.filter((source) => !toRemove.includes(source)).map((source) => [`${source.pid}:${source.uid}`, source]),
-        );
+        const existingByPair = new Map(existing.map((source) => [`${source.pid}:${source.uid}`, source]));
         for (const target of desired.values()) {
             const current = existingByPair.get(`${target.pid}:${target.uid}`);
             if (current?.active === true && current.role === target.role) continue;
@@ -768,6 +825,7 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
     return {
         grantDirect,
         grantContest,
+        inviteContestUser,
         revokeSource,
         clearVerifiersForProblem,
         clearForProblem,

@@ -137,6 +137,12 @@ class MemoryServiceRepository implements AclServiceRepository {
             .filter((x) => x.domainId === domainId && x.sourceType === 'contest' && x.sourceId === sourceId && (uid === undefined || x.uid === uid));
     }
 
+    async listAclMarkers(domainId: string, pids: number[], uids: number[]) {
+        return [...this.fences.values(), ...this.problemLocks.values()].filter(
+            (marker) => marker.domainId === domainId && pids.includes(marker.pid) && uids.includes(marker.uid),
+        );
+    }
+
     async listCanonicalForUser(domainId: string, uid: number) {
         return [...this.canonical.values()].filter((x) => x.domainId === domainId && x.uid === uid && x.active);
     }
@@ -453,6 +459,85 @@ describe('ACL service', () => {
         expect(await repo.getCanonical(stalePair)).to.equal(null);
         expect(await repo.mirrorHas(stalePair)).to.equal(false);
         expect((await repo.getCanonical({ domainId: 'other', pid: 4, uid: 60 }))?.role).to.equal('maintainer');
+    });
+
+    it('resumes the interrupted invitation without granting completed problems again', async (t) => {
+        const write = t.mock.method(repo, 'applySource');
+        const second = { domainId: 'system', pid: 42, uid: 8 };
+        const invite = (pids: number[]) => service.inviteContestUser('system', 'c1', pids, 8, 'verifier', 7, 'invite', 'check samples');
+        await invite([41]);
+        repo.failOnceAt = 'clearFence';
+        const failure = await invite([41, 42]).catch((error) => error);
+        expect(failure.message).to.contain('injected clearFence failure');
+        expect((await service.loadUserAcl('system', 8)).fencedPids.has(42)).to.equal(true);
+        await invite([41, 42]);
+        expect(write.mock.calls.map((call) => call.arguments[0].pid)).to.deep.equal([41, 42]);
+        expect((await service.loadUserAcl('system', 8)).permitPids).to.deep.equal(new Set([41, 42]));
+        expect(await repo.getCanonical(second)).to.include({ role: 'verifier', grantedBy: 7, note: 'check samples', viaContest: 'c1' });
+        expect(await repo.getFence(second)).to.equal(null);
+        expect(await repo.getProblemAclMutationLock(second)).to.equal(null);
+    });
+
+    it('recovers an earlier contest hook grant before applying the administrator invitation', async () => {
+        const pair = { domainId: 'system', pid: 42, uid: 8 };
+        repo.failOnceAt = 'clearFence';
+        const failure = await service
+            .grantContest('system', 42, 8, 'verifier', 1, 'c1', 'contest-edit:system:c1:upsert:42:8')
+            .catch((error) => error);
+        expect(failure.message).to.contain('injected clearFence failure');
+        await service.inviteContestUser('system', 'c1', [42], 8, 'maintainer', 7, 'invite', 'review limits');
+        expect(await repo.getCanonical(pair)).to.include({ role: 'maintainer', grantedBy: 7, note: 'review limits', viaContest: 'c1' });
+        expect(await repo.mirrorHas(pair)).to.equal(true);
+        expect((await service.loadUserAcl('system', 8)).maintainedPids.has(42)).to.equal(true);
+        await service.inviteContestUser('system', 'c1', [42], 8, 'verifier', 7, 'update', 'read only');
+        expect(await repo.getCanonical(pair)).to.include({ role: 'verifier', grantedBy: 7, note: 'read only' });
+        expect(await repo.mirrorHas(pair)).to.equal(false);
+        await service.grantDirect('system', 42, 8, 'maintainer', 4, 'direct');
+        await service.revokeContestUser('system', 'c1', 8, 'remove', 7);
+        expect(await repo.getCanonical(pair)).to.include({ role: 'maintainer', grantedBy: 4, viaContest: null });
+        expect(await repo.listSourcesForContest('system', 'c1')).to.deep.equal([]);
+    });
+
+    it('retries a contest edit even when the role already matches and only the problem lock remains', async (t) => {
+        const pair = { domainId: 'system', pid: 42, uid: 8 };
+        const sync = () => service.syncContestPids('system', 'c1', [], [42], [{ uid: 8, role: 'verifier' }], 1, 'contest-edit:system:c1');
+        t.mock.method(
+            repo,
+            'clearProblemAclMutation',
+            async () => {
+                throw new Error('failed lock removal');
+            },
+            { times: 1 },
+        );
+        const failure = await sync().catch((error) => error);
+        expect(failure.message).to.contain('failed lock removal');
+        expect(await repo.getFence(pair)).to.equal(null);
+        expect(await repo.getProblemAclMutationLock(pair)).to.not.equal(null);
+        await sync();
+        expect(await repo.getProblemAclMutationLock(pair)).to.equal(null);
+        expect((await service.loadUserAcl('system', 8)).permitPids.has(42)).to.equal(true);
+    });
+
+    it('does not take over a pending grant from another source or request', async () => {
+        const pair = { domainId: 'system', pid: 42, uid: 8 };
+        await service.inviteContestUser('system', 'c1', [42], 8, 'verifier', 7, 'invite', '');
+        repo.failOnceAt = 'clearFence';
+        const failure = await service.grantDirect('system', 42, 8, 'maintainer', 4, 'other').catch((error) => error);
+        expect(failure.message).to.contain('injected clearFence failure');
+        const conflict = await service.inviteContestUser('system', 'c1', [42], 8, 'verifier', 7, 'invite', '').catch((error) => error);
+        expect(conflict.status).to.equal(409);
+        expect((await repo.getFence(pair))?.requestId).to.equal('other');
+        expect((await repo.getProblemAclMutationLock(pair))?.requestId).to.equal('other');
+    });
+
+    it('inherits an invited maintainer role only for newly added legacy problems', async () => {
+        await service.inviteContestUser('system', 'c1', [42], 8, 'maintainer', 7, 'invite', 'review limits');
+        repo.managedProblems.add('system:44');
+        await service.syncContestPids('system', 'c1', [], [42, 43, 44], [{ uid: 8 }], 1, 'contest-edit:system:c1');
+        const sources = await repo.listSourcesForContest('system', 'c1', 8);
+        expect(sources.find((row) => row.pid === 42)).to.include({ role: 'maintainer', grantedBy: 7, note: 'review limits' });
+        expect(sources.find((row) => row.pid === 43)?.role).to.equal('maintainer');
+        expect(sources.find((row) => row.pid === 44)?.role).to.equal('verifier');
     });
 
     it('contest sync reconciles the complete pid/user matrix without touching direct sources', async () => {

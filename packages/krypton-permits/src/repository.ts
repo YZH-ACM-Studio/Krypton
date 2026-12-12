@@ -330,6 +330,27 @@ export class MongoAclRepository implements AclServiceRepository {
         return (await permitSourcesColl.find(filter, this.options()).toArray()).map(sourceFromDoc);
     }
 
+    async listAclMarkers(domainId: string, pids: number[], uids: number[]): Promise<ProblemAclMutationLock[]> {
+        const [fences, problems] = await Promise.all([
+            aclMutationFencesColl.find({ domainId, pid: { $in: pids }, uid: { $in: uids } }, this.options()).toArray(),
+            documentColl
+                .find(
+                    { domainId, docType: TYPE_PROBLEM, docId: { $in: pids }, 'aclMutationLocks.uid': { $in: uids } },
+                    { ...this.options(), projection: { docId: 1, aclMutationLocks: 1 } },
+                )
+                .toArray(),
+        ]);
+        const targets = new Set(uids);
+        return [
+            ...fences.map(fenceFromDoc),
+            ...problems.flatMap((doc) =>
+                doc.aclMutationLocks
+                    .filter((lock: ProblemAclMutationLock) => targets.has(lock.uid))
+                    .map((lock: ProblemAclMutationLock) => problemLockFromDoc(domainId, doc.docId, lock)),
+            ),
+        ];
+    }
+
     async listCanonicalForUser(domainId: string, uid: number): Promise<CanonicalPermit[]> {
         const docs = await permitsColl.find({ domainId, uid, active: canonicalActiveFilter() }, this.options()).toArray();
         return docs.map(canonicalFromDoc);

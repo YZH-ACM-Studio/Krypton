@@ -46,11 +46,20 @@ export function attachHooks(ctx: Context) {
         });
     });
 
-    // Reconcile from persistent contest sources rather than an in-process
-    // before/edit snapshot, so process restarts and concurrent edits cannot
-    // lose pid synchronization.
-    ctx.on('contest/edit', async (tdoc) => {
+    ctx.on('contest/edit', async (tdoc, _domainId, _tid, _result, previous) => {
         if (!tdoc?._id || !tdoc.domainId) return;
+        // The invitation handler owns the grant, including its actor, role and note.
+        // Changing the problem list still requires a full source reconciliation.
+        const roster = previous?.verifiers || [];
+        if (
+            previous &&
+            tdoc.verifiers?.length === roster.length + 1 &&
+            roster.every((uid, i) => tdoc.verifiers[i] === uid) &&
+            previous.pids.length === tdoc.pids.length &&
+            previous.pids.every((pid, i) => tdoc.pids[i] === pid)
+        ) {
+            return;
+        }
         await permitsModel.syncContestCurrentPids(tdoc.domainId, tdoc._id, tdoc.pids || [], tdoc.verifiers || [], tdoc.owner || 0, {
             requestId: `contest-edit:${tdoc.domainId}:${tdoc._id.toHexString()}`,
         });

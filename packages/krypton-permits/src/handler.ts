@@ -39,6 +39,7 @@ import {
     ValidationError,
 } from 'hydrooj';
 import { hideAssignRestrictedContest as hideAssignRestrictedContestCore } from 'hydrooj/src/handler/contest';
+import { withContestEditBoundary } from 'hydrooj/src/lib/contest-edit-boundary';
 import MessageModel from 'hydrooj/src/model/message';
 import { permitsColl, permitSourcesColl } from './db';
 import { canonicalActiveFilter } from './legacy-canonical';
@@ -1137,52 +1138,47 @@ class ContestVerifierAddHandler extends Handler {
         if (!CONTEST_ROLES.includes(r)) {
             throw new ValidationError('role', null, localizedErrorText`role 必须是 verifier 或 maintainer`);
         }
-        const tdoc = await ContestModel.get(domainId, tid);
-        if (!tdoc) throw contestNotFound();
-        await hideAssignRestrictedContest(domainId, tdoc, this.user);
-        if (!canManageContestVerifiers(this.user, tdoc)) {
-            throw new PermissionError(localizedErrorText`无权管理此比赛的验题人`);
-        }
-        const target = await UserModel.getById(domainId, uid);
-        if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
-        if (uid === tdoc.owner) {
-            throw new ValidationError('uid', null, localizedErrorText`不能给比赛作者自己授权`);
-        }
-        if (r === 'maintainer') {
-            for (const pid of tdoc.pids || []) {
-                const pdoc = await ProblemModel.get(domainId, pid);
-                if (pdoc?.authoringMode === 'managed') {
-                    throw new ValidationError('role', null, localizedErrorText`托管题维护者必须由系统管理员逐题直接授予`);
+        const mutationId = deriveAclRequestId(requestId, 'contest-permit-grant', domainId, tid.toHexString(), uid, r);
+        const current = await withContestEditBoundary(domainId, tid, async () => {
+            let tdoc = await ContestModel.get(domainId, tid);
+            if (!tdoc) throw contestNotFound();
+            await hideAssignRestrictedContest(domainId, tdoc, this.user);
+            if (!canManageContestVerifiers(this.user, tdoc)) {
+                throw new PermissionError(localizedErrorText`无权管理此比赛的验题人`);
+            }
+            const target = await UserModel.getById(domainId, uid);
+            if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
+            if (uid === tdoc.owner) {
+                throw new ValidationError('uid', null, localizedErrorText`不能给比赛作者自己授权`);
+            }
+            if (r === 'maintainer') {
+                for (const pid of tdoc.pids || []) {
+                    const pdoc = await ProblemModel.get(domainId, pid);
+                    if (pdoc?.authoringMode === 'managed') {
+                        throw new ValidationError('role', null, localizedErrorText`托管题维护者必须由系统管理员逐题直接授予`);
+                    }
                 }
             }
-        }
-        const verifiers = tdoc.verifiers || [];
-        if (!verifiers.includes(uid)) {
-            // Add to contest verifier list + auto-include in assign so the
-            // user can also enter the contest page if it's restricted.
-            const newVerifiers = [...verifiers, uid];
-            const $set: any = { verifiers: newVerifiers };
-            const assign = tdoc.assign as any[];
-            if (Array.isArray(assign) && assign.length && !assign.includes(uid)) {
-                $set.assign = [...assign, uid];
+            const verifiers = tdoc.verifiers || [];
+            if (!verifiers.includes(uid)) {
+                // Add to contest verifier list + auto-include in assign so the
+                // user can also enter the contest page if it's restricted.
+                const newVerifiers = [...verifiers, uid];
+                const $set: any = { verifiers: newVerifiers };
+                const assign = tdoc.assign as any[];
+                if (Array.isArray(assign) && assign.length && !assign.includes(uid)) {
+                    $set.assign = [...assign, uid];
+                }
+                tdoc = await ContestModel.edit(domainId, tid, $set);
             }
-            await ContestModel.edit(domainId, tid, $set);
-        }
-        // Always re-run the persistent full-state sync. If ContestModel.edit
-        // committed but its hook failed, a retry skips the edit branch above;
-        // this call resumes the hook's stable requestId instead of colliding
-        // with an abandoned fence.
-        await permitsModel.syncContestCurrentPids(domainId, tid, tdoc.pids || [], [...new Set([...verifiers, uid])], this.user._id, {
-            requestId: `contest-edit:${domainId}:${tid.toHexString()}`,
+            await permitsModel.grantBulkViaContest(domainId, tdoc.pids, uid, r, this.user._id, tid, { requestId: mutationId, note });
+            return tdoc;
         });
-        // Bulk-grant on every contest problem.
-        const mutationId = deriveAclRequestId(requestId, 'contest-permit-grant', domainId, tid.toHexString(), uid, r);
-        await permitsModel.grantBulkViaContest(domainId, tdoc.pids || [], uid, r, this.user._id, tid, { requestId: mutationId, note });
         const link = `/contest/${tid.toHexString()}`;
         const roleZh = r === 'maintainer' ? '比赛维护者' : '验比赛人';
-        const problemCount = (tdoc.pids || []).length;
+        const problemCount = current.pids.length;
         const msg =
-            `[krypton] 你被 ${this.user.uname} 邀请成为比赛 ${tdoc.title} 的 ${roleZh}` +
+            `[krypton] 你被 ${this.user.uname} 邀请成为比赛 ${current.title} 的 ${roleZh}` +
             `（共 ${problemCount} 题）：${link}${note ? `\n附言：${note}` : ''}`;
         try {
             await MessageModel.send(this.user._id, uid, msg, MessageModel.FLAG_UNREAD);
@@ -1206,20 +1202,22 @@ class ContestVerifierRemoveHandler extends Handler {
     @param('requestId', Types.String, true)
     async post(args: { domainId?: unknown }, tid: ObjectId, uid: number, requestId: string | undefined) {
         const domainId = authoritativeDomainId(this, args);
-        const tdoc = await ContestModel.get(domainId, tid);
-        if (!tdoc) throw contestNotFound();
-        const isSelf = uid === this.user._id;
-        await hideAssignRestrictedContest(domainId, tdoc, this.user);
-        if (!isSelf && !canManageContestVerifiers(this.user, tdoc)) {
-            throw new PermissionError(localizedErrorText`无权移除该验题人`);
-        }
-        const verifiers = (tdoc.verifiers || []).filter((u) => u !== uid);
         const mutationId = deriveAclRequestId(requestId, 'contest-permit-revoke', domainId, tid.toHexString(), uid);
-        await permitsModel.revokeContestUser(domainId, tid, uid, {
-            requestId: mutationId,
-            actor: this.user._id,
+        await withContestEditBoundary(domainId, tid, async () => {
+            const tdoc = await ContestModel.get(domainId, tid);
+            if (!tdoc) throw contestNotFound();
+            const isSelf = uid === this.user._id;
+            await hideAssignRestrictedContest(domainId, tdoc, this.user);
+            if (!isSelf && !canManageContestVerifiers(this.user, tdoc)) {
+                throw new PermissionError(localizedErrorText`无权移除该验题人`);
+            }
+            const verifiers = (tdoc.verifiers || []).filter((u) => u !== uid);
+            await permitsModel.revokeContestUser(domainId, tid, uid, {
+                requestId: mutationId,
+                actor: this.user._id,
+            });
+            await ContestModel.edit(domainId, tid, { verifiers });
         });
-        await ContestModel.edit(domainId, tid, { verifiers });
         this.response.body = { success: true, requestId: mutationId };
     }
 }

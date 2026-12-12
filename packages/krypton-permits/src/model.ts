@@ -412,13 +412,16 @@ export async function grantBulkViaContest(
     viaContest: ObjectIdType,
     opts: { requestId?: string; note?: string } = {},
 ): Promise<number> {
-    const base = newRequestId('contest-grant', opts.requestId);
-    const contestId = viaContest.toHexString();
-    const uniquePids = [...new Set(pids)].sort((a, b) => a - b);
-    for (const pid of uniquePids) {
-        await aclService.grantContest(domainId, pid, uid, role, grantedBy, contestId, `${base}:${pid}:${uid}`, opts.note || '');
-    }
-    return uniquePids.length;
+    return aclService.inviteContestUser(
+        domainId,
+        viaContest.toHexString(),
+        pids,
+        uid,
+        role,
+        grantedBy,
+        newRequestId('contest-grant', opts.requestId),
+        opts.note || '',
+    );
 }
 
 export async function revokeContestUser(
@@ -473,19 +476,12 @@ export async function syncContestCurrentPids(
     grantedBy: number,
     opts: { requestId?: string } = {},
 ): Promise<{ added: number; removed: number }> {
-    const contestId = viaContest.toHexString();
-    const currentSources = await mongoAclRepository.listSourcesForContest(domainId, contestId);
-    const oldPids = [...new Set(currentSources.map((source) => source.pid))];
-    const users = [...new Set(verifiers)].map((uid) => ({
-        uid,
-        role: currentSources.some((source) => source.uid === uid && source.role === 'maintainer') ? ('maintainer' as const) : ('verifier' as const),
-    }));
     return aclService.syncContestPids(
         domainId,
-        contestId,
-        oldPids,
+        viaContest.toHexString(),
+        [],
         newPids,
-        users,
+        [...new Set(verifiers)].map((uid) => ({ uid })),
         grantedBy,
         newRequestId('contest-current-pid-sync', opts.requestId),
     );

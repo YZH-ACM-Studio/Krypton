@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
+import { withContestEditBoundary } from 'hydrooj/src/lib/contest-edit-boundary';
 
 const framework = require('../../../framework/framework');
 const Module = require('module');
@@ -125,7 +126,7 @@ const permitsModel = {
         if (failure) throw failure;
         return { active: true };
     },
-    async grantBulkViaContest() {
+    async grantBulkViaContest(..._args: unknown[]) {
         throw new Error('unexpected contest grant');
     },
     async listForProblem(...args: any[]) {
@@ -335,9 +336,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let applyHandlers: (ctx: any) => void;
+const hooks = new Map<string, (...args: unknown[]) => Promise<void>>();
 try {
     delete require.cache[handlerPath];
     ({ applyHandlers } = require(handlerPath));
+    require('../src/hooks').attachHooks({ on: (event: string, callback: (...args: unknown[]) => Promise<void>) => hooks.set(event, callback) });
 } finally {
     Module._load = originalLoad;
     if (previousDbCache) require.cache[dbPath] = previousDbCache;
@@ -414,6 +417,100 @@ beforeEach(() => {
     assignedIds.clear();
     grantFailures = [];
     userGetResults = [];
+});
+
+describe('contest verifier invitation', () => {
+    it('finishes an in-flight invitation before removing the same verifier', async (t) => {
+        const current = await hydroojStub.ContestModel.get();
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const access = new Set<number>();
+        const operations: string[] = [];
+        t.mock.method(hydroojStub.ContestModel, 'get', async () => ({ ...current }));
+        t.mock.method(hydroojStub.ContestModel, 'edit', async (_domainId, _tid, patch) => Object.assign(current, patch));
+        t.mock.method(permitsModel, 'grantBulkViaContest', async () => {
+            started.resolve();
+            await release.promise;
+            operations.push('grant');
+            access.add(42);
+        });
+        t.mock.method(permitsModel, 'revokeContestUser', async () => {
+            operations.push('revoke');
+            access.clear();
+        });
+        const invitation = makeHandler('contest_verifier_add').post({}, contestId, 8, 'verifier', '', 'invite');
+        await started.promise;
+        const removal = makeHandler('contest_verifier_remove').post({}, contestId, 8, 'remove');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        release.resolve();
+        await Promise.all([invitation, removal]);
+        expect(operations).to.deep.equal(['grant', 'revoke']);
+        expect(current.verifiers).to.deep.equal([]);
+        expect(access.size).to.equal(0);
+    });
+
+    it('reads the committed problem list after waiting for a concurrent contest edit', async (t) => {
+        const current = { ...await hydroojStub.ContestModel.get(), verifiers: [8] };
+        t.mock.method(hydroojStub.ContestModel, 'get', async () => ({ ...current }));
+        const grant = t.mock.method(permitsModel, 'grantBulkViaContest', async () => undefined);
+        const release = Promise.withResolvers<void>();
+        const edit = withContestEditBoundary('system', contestId, async () => {
+            await release.promise;
+            current.pids = [43];
+        });
+        const invitation = makeHandler('contest_verifier_add').post({}, contestId, 8, 'verifier', '', 'invite');
+        release.resolve();
+        await Promise.all([edit, invitation]);
+        expect(grant.mock.calls[0].arguments[1]).to.deep.equal([43]);
+    });
+
+    it('sends the requested grant once, with the inviter and note, then notifies after successful retry', async (t) => {
+        const current = { ...(await hydroojStub.ContestModel.get()), assign: [3] };
+        t.mock.method(hydroojStub.ContestModel, 'get', async () => current);
+        const edit = t.mock.method(hydroojStub.ContestModel, 'edit', async (domainId, tid, patch) => {
+            const previous = { ...current };
+            Object.assign(current, patch);
+            await hooks.get('contest/edit')!(current, domainId, tid, current, previous);
+            return current;
+        });
+        const sync = t.mock.method(permitsModel, 'syncContestCurrentPids', async () => undefined);
+        const grant = t.mock.method(permitsModel, 'grantBulkViaContest', async () => undefined);
+        const failure = new Error('interrupted grant');
+        grant.mock.mockImplementationOnce(async () => {
+            throw failure;
+        });
+        const handler = makeHandler('contest_verifier_add');
+        handler.user._id = 7;
+        handler.user.own = () => false;
+        const invite = () => handler.post({ domainId: 'system' }, contestId, 8, 'maintainer', 'check limits', 'invite-1');
+        expect(await capture(invite)).to.equal(failure);
+        expect(calls.message).to.deep.equal([]);
+        await invite();
+        expect(current.verifiers).to.deep.equal([8]);
+        expect(current.assign).to.deep.equal([3, 8]);
+        expect(edit.mock.callCount()).to.equal(1);
+        expect(sync.mock.callCount()).to.equal(0);
+        expect(grant.mock.callCount()).to.equal(2);
+        for (const call of grant.mock.calls) {
+            expect(call.arguments).to.deep.equal(['system', [42], 8, 'maintainer', 7, contestId, { requestId: 'invite-1', note: 'check limits' }]);
+        }
+        expect(calls.message).to.have.length(1);
+        expect(calls.message[0].slice(0, 2)).to.deep.equal([7, 8]);
+        expect(calls.message[0][2]).to.include('比赛维护者').and.include('check limits');
+        await hooks.get('contest/edit')!({ ...current, pids: [42, 43] }, 'system', contestId, null, current);
+        expect(sync.mock.callCount()).to.equal(1);
+    });
+
+    it('rejects a managed maintainer before changing the contest roster', async (t) => {
+        rawProblemResults = [{ ...pdoc, authoringMode: 'managed' }];
+        const edit = t.mock.method(hydroojStub.ContestModel, 'edit');
+        const grant = t.mock.method(permitsModel, 'grantBulkViaContest');
+        const handler = makeHandler('contest_verifier_add');
+        expect(await capture(() => handler.post({ domainId: 'system' }, contestId, 8, 'maintainer', '', undefined))).to.be.instanceOf(Error);
+        expect(edit.mock.callCount()).to.equal(0);
+        expect(grant.mock.callCount()).to.equal(0);
+        expect(calls.message).to.deep.equal([]);
+    });
 });
 
 describe('permit handler authoritative domain boundary', () => {

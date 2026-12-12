@@ -15,7 +15,8 @@ import {
     type CreateGroupFromBoundUsersResult,
 } from './group-export';
 import type { ListStudentsFilter } from './student-filter';
-import { escapeRegexLiteral, listStudentsFromCollection } from './student-filter';
+import { buildStudentsMongoFilter, escapeRegexLiteral, listStudentsFromCollection } from './student-filter';
+import { withStudentWrites } from './student-writes';
 import { loadExamRosterUserbindSnapshotWithDependencies } from './exam-roster-source';
 import type {
     BindingRequest,
@@ -130,7 +131,6 @@ function studentMatchKey(studentId: string, realName: string): string {
 async function autoBindStudentRecords(
     domainId: string,
     records: StudentRecord[],
-    extraGroupIds: ObjectId[] = [],
     options: { includeNoMatch?: boolean } = {},
 ): Promise<AutoBindResult> {
     const report: AutoBindResult = {
@@ -191,34 +191,34 @@ async function autoBindStudentRecords(
             continue;
         }
 
-        const studentUpdate: any = {
-            $set: { boundUserId: uid, boundAt: nowDate() },
-        };
-        if (extraGroupIds.length > 0) {
-            studentUpdate.$addToSet = { groupIds: { $each: extraGroupIds } };
-        }
-        const groupIds = Array.from(new Set([...record.groupIds.map((g) => g.toString()), ...extraGroupIds.map((g) => g.toString())])).map(
-            (s) => new ObjectId(s),
-        );
-        const userAddToSet: Record<string, any> = { parentSchoolId: record.schoolId as any };
-        if (groupIds.length > 0) userAddToSet.parentUserGroupId = { $each: groupIds as any[] };
-        await Promise.all([
-            studentsColl.updateOne({ domainId, _id: record._id }, studentUpdate),
-            UserModel.coll.updateOne(
-                { _id: uid },
-                {
-                    $set: {
-                        studentId: record.studentId,
-                        realName: record.realName,
-                        boundStudentRecordId: record._id,
-                    } as any,
-                    $addToSet: userAddToSet as any,
-                },
-            ),
-        ]);
-        report.autoBound++;
+        await withStudentWrites([record._id], async () => {
+            const current = await studentsColl.findOneAndUpdate(
+                { domainId, _id: record._id, schoolId: record.schoolId, studentId: record.studentId, realName: record.realName, boundUserId: null },
+                { $set: { boundUserId: uid, boundAt: nowDate() } },
+                { returnDocument: 'after' },
+            );
+            if (!current) {
+                report.autoBindSkipped.push({ studentId: record.studentId, reason: '学生记录或绑定已变更，请刷新后重试' });
+                return;
+            }
+            await writeBoundProfile(current, uid);
+            report.autoBound++;
+        });
     }
     return report;
+}
+
+export async function writeBoundProfile(record: StudentRecord, uid: number) {
+    await UserModel.coll.updateOne(
+        { _id: uid },
+        {
+            $set: { studentId: record.studentId, realName: record.realName, boundStudentRecordId: record._id },
+            $addToSet: {
+                parentSchoolId: record.schoolId,
+                ...(record.groupIds.length ? { parentUserGroupId: { $each: record.groupIds } } : {}),
+            },
+        },
+    );
 }
 
 // ─── Schools ──────────────────────────────────────────────────────────────
@@ -358,9 +358,7 @@ export async function createGroupFromBoundUsers(
         removeStudentMembership: async (targetDomainId, recordIds, groupId) => {
             await studentsColl.updateMany({ domainId: targetDomainId, _id: { $in: recordIds } }, { $pull: { groupIds: groupId } as any });
         },
-        removeUserMembership: async (userIds, groupId) => {
-            await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $pull: { parentUserGroupId: groupId as any } } as any);
-        },
+        removeUserMembership: removeBoundGroupMembership,
         deleteGroup: async (targetDomainId, groupId) => {
             const result = await userGroupsColl.deleteOne({ domainId: targetDomainId, _id: groupId });
             return result.deletedCount === 1;
@@ -698,6 +696,39 @@ export interface ImportGroupReport {
     autoBindSkipped: Array<{ studentId: string; reason: string }>;
 }
 
+async function attachGroupMembers(group: UserGroup, selected: Pick<StudentRecord, '_id' | 'studentId'>[]) {
+    const members: StudentRecord[] = [];
+    const failed: ImportGroupReport['failed'] = [];
+    if (!selected.length) return { members, failed, attached: 0, alreadyMember: 0 };
+
+    const ids = selected.map((row) => row._id);
+    return withStudentWrites(ids, async () => {
+        const filter = { domainId: group.domainId, _id: { $in: ids } };
+        const { matchedCount, modifiedCount } = await studentsColl.updateMany(
+            { ...filter, schoolId: group.schoolId },
+            { $addToSet: { groupIds: group._id } },
+        );
+
+        // Re-read membership and binding together so skipped rows never reach the account mirror.
+        const records = await studentsColl.find(filter).toArray();
+        const byId = new Map(records.map((row) => [row._id.toHexString(), row]));
+        for (const { _id, studentId } of selected) {
+            const row = byId.get(_id.toHexString());
+            if (!row) failed.push({ studentId, reason: '未找到学生记录' });
+            else if (!row.schoolId.equals(group.schoolId)) failed.push({ studentId, reason: '学生不属于该用户组所在学校' });
+            else if (row.groupIds.some((id) => id.equals(group._id))) members.push(row);
+        }
+        const uids = members.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
+        if (uids.length) {
+            await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: group._id } });
+        }
+        if (members.length !== matchedCount) {
+            throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
+        }
+        return { members, failed, attached: modifiedCount, alreadyMember: matchedCount - modifiedCount };
+    });
+}
+
 export async function importStudentsToGroup(
     domainId: string,
     groupId: ObjectId,
@@ -732,8 +763,7 @@ export async function importStudentsToGroup(
     const existingByStudentId = new Map(existingRecords.map((r) => [r.studentId, r]));
 
     const toCreate: StudentRecord[] = [];
-    const toAttach: ObjectId[] = [];
-    const autoBindCandidates: StudentRecord[] = [];
+    const toAttach: StudentRecord[] = [];
     const seen = new Set<string>();
 
     for (const row of rows) {
@@ -766,13 +796,7 @@ export async function importStudentsToGroup(
                 });
                 continue;
             }
-            if (existing.groupIds.some((g) => g.equals(groupId))) {
-                report.alreadyMember++;
-            } else {
-                toAttach.push(existing._id);
-                report.attached++;
-            }
-            autoBindCandidates.push(existing);
+            toAttach.push(existing);
         } else {
             toCreate.push({
                 _id: new ObjectId(),
@@ -791,20 +815,12 @@ export async function importStudentsToGroup(
         }
     }
 
-    if (toCreate.length > 0) {
-        await studentsColl.insertMany(toCreate);
-        autoBindCandidates.push(...toCreate);
-    }
-    if (toAttach.length > 0) {
-        await studentsColl.updateMany({ _id: { $in: toAttach } }, { $addToSet: { groupIds: groupId as any } });
-        // Mirror onto already-bound users so their parentUserGroupId reflects membership.
-        const bound = await studentsColl.find({ _id: { $in: toAttach }, boundUserId: { $ne: null } }, { projection: { boundUserId: 1 } }).toArray();
-        const uids = bound.map((d) => d.boundUserId!).filter(Boolean);
-        if (uids.length > 0) {
-            await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: groupId as any } });
-        }
-    }
-    const autoBindReport = await autoBindStudentRecords(domainId, autoBindCandidates, [groupId]);
+    if (toCreate.length > 0) await studentsColl.insertMany(toCreate);
+    const result = await attachGroupMembers(group, toAttach);
+    report.attached = result.attached;
+    report.alreadyMember = result.alreadyMember;
+    report.failed.push(...result.failed);
+    const autoBindReport = await autoBindStudentRecords(domainId, [...result.members, ...toCreate]);
     report.autoBound = autoBindReport.autoBound;
     report.alreadyBound = autoBindReport.alreadyBound;
     report.autoBindSkipped = autoBindReport.autoBindSkipped;
@@ -829,7 +845,7 @@ export async function retryAutoBindStudentsInGroup(domainId: string, groupId: Ob
             $or: [{ boundUserId: null }, { boundUserId: { $exists: false } }],
         } as any)
         .toArray();
-    const autoBindReport = await autoBindStudentRecords(domainId, records, [], { includeNoMatch: true });
+    const autoBindReport = await autoBindStudentRecords(domainId, records, { includeNoMatch: true });
     return {
         unboundScanned: records.length,
         alreadyBound: autoBindReport.alreadyBound,
@@ -840,6 +856,16 @@ export async function retryAutoBindStudentsInGroup(domainId: string, groupId: Ob
 
 export async function listStudents(domainId: string, filter: ListStudentsFilter = {}): Promise<{ docs: StudentRecord[]; total: number }> {
     return listStudentsFromCollection(studentsColl, domainId, filter);
+}
+
+export async function searchGroupCandidates(group: UserGroup, query: string): Promise<StudentRecord[]> {
+    if (!query.trim()) return [];
+    const filter = buildStudentsMongoFilter(group.domainId, { schoolId: group.schoolId, query });
+    return studentsColl
+        .find({ ...filter, groupIds: { $ne: group._id } })
+        .sort({ studentId: 1, _id: 1 })
+        .limit(50)
+        .toArray();
 }
 
 export async function getStudent(domainId: string, id: ObjectId): Promise<StudentRecord | null> {
@@ -961,9 +987,8 @@ export async function loadExamRosterUserbindSnapshot(domainId: string, schoolId:
 
 /**
  * Update mutable student fields. Admin-only. Pass `enrollmentYear: null`
- * explicitly to clear it; `undefined` leaves it unchanged. `realName` and
- * `groupIds` patches are also accepted — useful for typo fixes and class
- * reassignments.
+ * explicitly to clear it; `undefined` leaves it unchanged. Group changes go
+ * through the membership operations that update the bound account as well.
  */
 export async function updateStudent(
     domainId: string,
@@ -971,7 +996,6 @@ export async function updateStudent(
     patch: {
         realName?: string;
         enrollmentYear?: number | null;
-        groupIds?: ObjectId[];
     },
 ): Promise<void> {
     const $set: Partial<StudentRecord> = {};
@@ -990,9 +1014,6 @@ export async function updateStudent(
             throw new ValidationError('enrollmentYear', null, localizedErrorText`年份范围必须在 1900–2099`);
         }
         $set.enrollmentYear = patch.enrollmentYear;
-    }
-    if (patch.groupIds) {
-        $set.groupIds = patch.groupIds;
     }
     if (Object.keys($set).length === 0) return;
     await studentsColl.updateOne({ domainId, _id: id }, { $set });
@@ -1044,36 +1065,35 @@ export async function deleteTeacherCreatedStudent(
     await bindTokensColl.deleteMany({ domainId, kind: 'student', studentRecordId: recordId } as any);
 }
 
-export async function assignStudentsToGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<void> {
-    if (studentRecordIds.length === 0) return;
+export async function assignStudentsToGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<ImportGroupReport> {
     const group = await userGroupsColl.findOne({ domainId, _id: groupId });
     if (!group) throw new ValidationError('groupId', null, localizedErrorText`Group not found`);
     if (group.archivedAt) throw new ValidationError('groupId', null, localizedErrorText`该用户组已归档，无法添加成员`);
-    await studentsColl.updateMany(
-        { domainId, _id: { $in: studentRecordIds }, schoolId: group.schoolId },
-        { $addToSet: { groupIds: groupId } as any },
-    );
+    const selected = new Map(studentRecordIds.map((_id, i) => [_id.toHexString(), { _id, studentId: `第 ${i + 1} 项` }]));
+    const { members, ...result } = await attachGroupMembers(group, [...selected.values()]);
+    return {
+        ...result,
+        created: 0,
+        alreadyBound: members.filter((row) => typeof row.boundUserId === 'number').length,
+        autoBound: 0,
+        autoBindSkipped: [],
+    };
+}
 
-    // Mirror group membership onto bound users.
-    const bound = await studentsColl
-        .find({ domainId, _id: { $in: studentRecordIds }, boundUserId: { $ne: null } }, { projection: { boundUserId: 1 } })
-        .toArray();
-    const uids = bound.map((d) => d.boundUserId!).filter(Boolean);
-    if (uids.length > 0) {
-        await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: groupId } as any });
-    }
+async function removeBoundGroupMembership(uids: number[], groupId: ObjectId) {
+    if (!uids.length) return;
+    await UserModel.coll.updateMany({ _id: { $in: uids } }, { $pull: { parentUserGroupId: groupId } as any });
 }
 
 export async function removeStudentsFromGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<void> {
     if (studentRecordIds.length === 0) return;
-    const records = await studentsColl
-        .find({ domainId, _id: { $in: studentRecordIds }, groupIds: groupId }, { projection: { boundUserId: 1 } })
-        .toArray();
-    await studentsColl.updateMany({ domainId, _id: { $in: studentRecordIds } }, { $pull: { groupIds: groupId } as any });
-    const uids = records.map((d) => d.boundUserId!).filter(Boolean);
-    if (uids.length > 0) {
-        await UserModel.coll.updateMany({ _id: { $in: uids } }, { $pull: { parentUserGroupId: groupId } as any });
-    }
+    await withStudentWrites(studentRecordIds, async () => {
+        const filter = { domainId, _id: { $in: studentRecordIds } };
+        await studentsColl.updateMany(filter, { $pull: { groupIds: groupId } });
+        const records = await studentsColl.find(filter, { projection: { boundUserId: 1 } }).toArray();
+        const uids = records.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
+        await removeBoundGroupMembership(uids, groupId);
+    });
 }
 
 // ─── userBindModel facade ─────────────────────────────────────────────────
@@ -1116,6 +1136,7 @@ export const userBindModel = {
     retryAutoBindStudentsInGroup,
     searchBindableUsers,
     listStudents,
+    searchGroupCandidates,
     getStudent,
     findStudentByStudentId,
     findStudentsByStudentId,

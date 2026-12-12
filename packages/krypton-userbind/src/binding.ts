@@ -24,7 +24,8 @@ import RecordModel from 'hydrooj/src/model/record';
 import { randomBytes } from 'node:crypto';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
 import { notifyBindingRequest } from './binding-notification';
-import { deriveEnrollmentYear, userBindModel } from './model';
+import { deriveEnrollmentYear, userBindModel, writeBoundProfile } from './model';
+import { withStudentWrites } from './student-writes';
 import { resolveVigilTeamEligibility } from './vigil-team-eligibility';
 import type {
     BindToken,
@@ -199,6 +200,10 @@ export async function bindMatchedStudent(
     userId: number,
     extraGroupId?: ObjectId,
 ): Promise<{ studentRecord: StudentRecord; school: School }> {
+    return withStudentWrites([record._id], () => bindStudentRecord(record, userId, extraGroupId));
+}
+
+async function bindStudentRecord(record: StudentRecord, userId: number, extraGroupId?: ObjectId) {
     if (record.boundUserId && record.boundUserId !== userId) {
         throw new ValidationError('studentRecord', null, localizedErrorText`Already bound to another user`);
     }
@@ -225,11 +230,6 @@ export async function bindMatchedStudent(
     }
 
     const now = nowDate();
-    const groupIdsToAdd = [...record.groupIds];
-    if (extraGroupId && !groupIdsToAdd.some((g) => g.equals(extraGroupId))) {
-        groupIdsToAdd.push(extraGroupId);
-    }
-
     // CAS: only claim an unbound record or re-apply the same uid (idempotent self-bind).
     const casResult = await studentsColl.updateOne(
         { _id: record._id, $or: [{ boundUserId: null }, { boundUserId: userId }] },
@@ -238,31 +238,13 @@ export async function bindMatchedStudent(
             $addToSet: extraGroupId ? { groupIds: extraGroupId as any } : ({} as any),
         },
     );
-    if (casResult.matchedCount === 0) {
-        const latest = await studentsColl.findOne({ _id: record._id });
-        if (!latest) throw new NotFoundError(localizedErrorText`Student record`);
-        if (latest.boundUserId && latest.boundUserId !== userId) {
-            throw new ValidationError('studentRecord', null, localizedErrorText`Already bound to another user`);
-        }
+    const refreshed = await studentsColl.findOne({ _id: record._id });
+    if (!refreshed) throw new NotFoundError(localizedErrorText`Student record`);
+    if (casResult.matchedCount === 0 || refreshed.boundUserId !== userId) {
         throw new ValidationError('studentRecord', null, localizedErrorText`Already bound to another user`);
     }
-
-    await UserModel.coll.updateOne(
-        { _id: userId },
-        {
-            $set: {
-                studentId: record.studentId,
-                realName: record.realName,
-                boundStudentRecordId: record._id,
-            },
-            $addToSet: {
-                parentSchoolId: school._id,
-                ...(groupIdsToAdd.length > 0 ? { parentUserGroupId: { $each: groupIdsToAdd } as any } : {}),
-            } as any,
-        },
-    );
-    const refreshed = await studentsColl.findOne({ _id: record._id });
-    return { studentRecord: refreshed!, school };
+    await writeBoundProfile(refreshed, userId);
+    return { studentRecord: refreshed, school };
 }
 
 export interface UnbindStudentResult {
@@ -280,6 +262,10 @@ export async function unbindStudent(
     studentRecordId: ObjectId,
     expectedBoundUserId: number,
 ): Promise<UnbindStudentResult> {
+    return withStudentWrites([studentRecordId], () => unbindStudentRecord(domainId, studentRecordId, expectedBoundUserId));
+}
+
+async function unbindStudentRecord(domainId: string, studentRecordId: ObjectId, expectedBoundUserId: number) {
     if (!Number.isSafeInteger(expectedBoundUserId) || expectedBoundUserId <= 0) {
         throw new ValidationError('expectedBoundUserId', null, localizedErrorText`解绑时必须指定当前绑定的账号 UID`);
     }
@@ -452,13 +438,15 @@ export async function bindByRosterOnly(
  * (i.e. roster matched 'matched_self'.) Just adds the group to user + student.
  */
 export async function joinUserGroup(userId: number, studentRecord: StudentRecord, userGroupId: ObjectId): Promise<void> {
-    // 兜底防线：无论从哪条 claim/审批路径走到这里，归档组一律拒绝加人。
-    const group = await userGroupsColl.findOne({ _id: userGroupId });
-    if (group?.archivedAt) throw new ValidationError('userGroupId', null, localizedErrorText`该用户组已归档，无法加入`);
-    await Promise.all([
-        studentsColl.updateOne({ _id: studentRecord._id }, { $addToSet: { groupIds: userGroupId as any } }),
-        UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId as any } }),
-    ]);
+    await withStudentWrites([studentRecord._id], async () => {
+        const { domainId, schoolId, _id } = studentRecord;
+        const group = await userGroupsColl.findOne({ _id: userGroupId, domainId, schoolId });
+        if (!group) throw new ValidationError('userGroupId', null, localizedErrorText`用户组不存在`);
+        if (group.archivedAt) throw new ValidationError('userGroupId', null, localizedErrorText`该用户组已归档，无法加入`);
+        const result = await studentsColl.updateOne({ _id, domainId, schoolId, boundUserId: userId }, { $addToSet: { groupIds: userGroupId } });
+        if (!result.matchedCount) throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
+        await UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId } });
+    });
 }
 
 /**

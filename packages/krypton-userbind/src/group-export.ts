@@ -1,4 +1,5 @@
 import { localizeErrorParameter, localizedErrorText, ObjectId, SystemError, ValidationError } from 'hydrooj';
+import { acquireStudentWrites } from './student-writes';
 import type { StudentRecord, UserGroup } from './types';
 
 export interface BoundUserGroupTarget {
@@ -78,6 +79,7 @@ export async function createGroupFromBoundUsersWithDependencies(
     let matchedUsers: number | null = null;
     let finalStudentMembers: number | null = null;
     let finalUserMembers: number | null = null;
+    let release: (() => void) | undefined;
 
     const structuredLogContext = () => ({
         ...baseLogContext,
@@ -155,6 +157,7 @@ export async function createGroupFromBoundUsersWithDependencies(
         const recordIds = records.map((record) => record._id);
 
         stage = 'create_group';
+        release = await acquireStudentWrites(recordIds);
         plannedGroupId = new ObjectId();
         group = await dependencies.createGroup(domainId, schoolId, groupName, createdBy, plannedGroupId);
 
@@ -238,5 +241,7 @@ export async function createGroupFromBoundUsersWithDependencies(
             throw new SystemError('Task user group rollback failed', group._id.toHexString());
         }
         throw new SystemError('Task user group creation failed', group._id.toHexString(), stage);
+    } finally {
+        release?.();
     }
 }

@@ -125,12 +125,19 @@ class TeacherUserGroupDetailHandler extends Handler {
     async postAdd({ domainId }: { domainId: string }, groupId: ObjectId, studentRecordIds: string[]) {
         const actor = actorOf(this);
         const recordIds = recordObjectIds(domainId, actor._id, 'add', 'studentRecordIds', studentRecordIds);
-        await addToTeacherGroup(domainId, actor, groupId, recordIds);
+        const report = await addToTeacherGroup(domainId, actor, groupId, recordIds);
         await OplogModel.log(this, 'userbind.teacher_group.add', {
             uid: actor._id,
             groupId: groupId.toHexString(),
-            count: recordIds.length,
+            count: report.attached,
+            alreadyMember: report.alreadyMember,
+            failed: report.failed.length,
         });
+        if (report.failed.length) {
+            this.response.template = 'teacher_user_group_detail.html';
+            this.response.body = await buildTeacherGroupDetail(domainId, actor, groupId, '', report);
+            return;
+        }
         this.response.redirect = this.url('teacher_user_group_detail', { groupId });
     }
 

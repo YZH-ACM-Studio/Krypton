@@ -12,7 +12,7 @@ import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGro
 import { BindingRequiredError } from './errors';
 import { decideForceBind, isForceBindEnabled, shouldForceBindSubject, wantsForceBindHtml, type ForceBindSubject } from './force-bind';
 import { buildBoundStudentView, stripLegacyProfileIdentity } from './identity-view';
-import { userBindModel } from './model';
+import { userBindModel, type ImportGroupReport, type ParsedRosterRow } from './model';
 import type { ParsedStudentFilterQuery } from './student-filter';
 import { parseStudentFilterQuery } from './student-filter';
 import { parseAdminStudentFilters } from './student-filter-http';
@@ -390,8 +390,8 @@ export class AdminGroupsHandler extends UserbindAdminHandler {
         }
         // Optional initial members — by ObjectId list (from search-pick UI).
         if (initialMemberIds && initialMemberIds.length > 0) {
-            const ids = initialMemberIds.map((s) => new ObjectId(s));
-            await userBindModel.assignStudentsToGroup(domainId, group._id, ids);
+            const report = await assignGroupSelection(this, domainId, group._id, initialMemberIds);
+            if (report.failed.length) return showGroupImport(this, domainId, group._id, report);
         }
 
         this.response.redirect = this.url('admin_userbind_group_detail', { groupId: group._id });
@@ -431,6 +431,27 @@ export class AdminGroupsHandler extends UserbindAdminHandler {
 
 type GroupDetailTab = 'overview' | 'members' | 'add';
 
+async function assignGroupSelection(handler: Handler, domainId: string, groupId: ObjectId, studentIds: string[]) {
+    const ids = studentIds.map((s) => new ObjectId(s));
+    const report = await userBindModel.assignStudentsToGroup(domainId, groupId, ids);
+    await OplogModel.log(handler, 'userbind.student.import_group_pick', {
+        groupId,
+        picked: ids.length,
+        attached: report.attached,
+        alreadyMember: report.alreadyMember,
+        failed: report.failed.length,
+    });
+    return report;
+}
+
+async function showGroupImport(handler: Handler, domainId: string, groupId: ObjectId, report: ImportGroupReport, preflightInvalid: ParsedRosterRow[] = []) {
+    handler.response.template = 'admin_userbind_group_detail.html';
+    handler.response.body = await buildGroupDetailData(domainId, groupId, {
+        tab: 'add',
+        importReport: { kind: 'user_group', ...report, preflightInvalid },
+    });
+}
+
 function normalizeGroupDetailTab(tab?: string): GroupDetailTab {
     return tab === 'members' || tab === 'add' ? tab : 'overview';
 }
@@ -452,7 +473,8 @@ async function buildGroupDetailData(
     const membersLimit = 50;
     const page = Math.max(1, options.memberPage || 1);
     const membersSkip = (page - 1) * membersLimit;
-    const [{ docs: rawMembers, total: memberTotal }, groupTokens, school, unboundMemberCount, ownerNames] = await Promise.all([
+    const q = (options.query || '').trim();
+    const [{ docs: rawMembers, total: memberTotal }, groupTokens, school, unboundMemberCount, ownerNames, candidates] = await Promise.all([
         userBindModel.listStudents(domainId, {
             groupId,
             skip: membersSkip,
@@ -466,6 +488,7 @@ async function buildGroupDetailData(
             $or: [{ boundUserId: null }, { boundUserId: { $exists: false } }],
         } as any),
         loadUsernames(domainId, typeof group.ownerUid === 'number' ? [group.ownerUid] : []),
+        userBindModel.searchGroupCandidates(group, q),
     ]);
 
     const boundUids = Array.from(new Set(rawMembers.map((m) => m.boundUserId).filter((uid): uid is number => typeof uid === 'number')));
@@ -478,25 +501,6 @@ async function buildGroupDetailData(
         boundUser: m.boundUserId ? userByUid.get(m.boundUserId) || null : null,
     }));
 
-    // For search-pick: search students in the parent school not already in this group.
-    let searchResults: any[] = [];
-    const q = (options.query || '').trim();
-    if (q) {
-        const { docs: found } = await userBindModel.listStudents(domainId, {
-            schoolId: group.schoolId,
-            query: q,
-            limit: 50,
-        });
-        searchResults = found
-            .filter((r) => !r.groupIds.some((g) => g.equals(groupId)))
-            .map((r) => ({
-                _id: r._id,
-                studentId: r.studentId,
-                realName: r.realName,
-                boundUserId: r.boundUserId,
-            }));
-    }
-
     return {
         group: projectAdminGroup(group, ownerNames),
         members,
@@ -505,7 +509,7 @@ async function buildGroupDetailData(
         memberTotal,
         page,
         membersLimit,
-        searchResults,
+        searchResults: candidates.map(({ _id, studentId, realName, boundUserId }) => ({ _id, studentId, realName, boundUserId })),
         q,
         tab,
         unboundMemberCount,
@@ -530,8 +534,8 @@ export class AdminGroupDetailHandler extends UserbindAdminHandler {
     @param('groupId', Types.ObjectId)
     @param('studentIds', Types.CommaSeperatedArray)
     async postAssign({ domainId }: { domainId: string }, groupId: ObjectId, studentIds: string[]) {
-        const ids = studentIds.map((s) => new ObjectId(s));
-        await userBindModel.assignStudentsToGroup(domainId, groupId, ids);
+        const report = await assignGroupSelection(this, domainId, groupId, studentIds);
+        if (report.failed.length) return showGroupImport(this, domainId, groupId, report);
         this.response.redirect = `${this.url('admin_userbind_group_detail', { groupId })}?tab=members`;
     }
 
@@ -576,57 +580,28 @@ export class AdminGroupDetailHandler extends UserbindAdminHandler {
         });
     }
 
-    /**
-     * Handles both text-roster import AND search-pick import.
-     * If `text` is provided → parse + importStudentsToGroup.
-     * If `studentIds` array is provided → assignStudentsToGroup.
-     */
     @param('groupId', Types.ObjectId)
     @param('text', Types.Content, true)
     @param('studentIds', Types.CommaSeperatedArray, true)
     async postImportText({ domainId }: { domainId: string }, groupId: ObjectId, text?: string, studentIds?: string[]) {
-        let importReport: any = null;
-        let preflightInvalid: any[] = [];
-
         if (text && text.trim()) {
             const parsed = userBindModel.parseRosterText(text);
             const rows = parsed.filter((r) => r.status === 'ok').map((r) => ({ studentId: r.studentId, realName: r.realName }));
-            importReport = await userBindModel.importStudentsToGroup(domainId, groupId, rows, this.user._id);
-            importReport.kind = 'user_group';
-            preflightInvalid = parsed.filter((r) => r.status !== 'ok');
+            const importReport = await userBindModel.importStudentsToGroup(domainId, groupId, rows, this.user._id);
+            const preflightInvalid = parsed.filter((r) => r.status !== 'ok');
             await OplogModel.log(this, 'userbind.student.import_group_text', {
                 groupId,
                 attempted: parsed.length,
                 created: importReport.created,
                 attached: importReport.attached,
+                alreadyMember: importReport.alreadyMember,
+                failed: importReport.failed.length + preflightInvalid.length,
             });
-        } else if (studentIds && studentIds.length > 0) {
-            const ids = studentIds.map((s) => new ObjectId(s));
-            const picked = await studentsColl.find({ domainId, _id: { $in: ids } }, { projection: { boundUserId: 1 } }).toArray();
-            await userBindModel.assignStudentsToGroup(domainId, groupId, ids);
-            importReport = {
-                kind: 'user_group',
-                created: 0,
-                attached: ids.length,
-                alreadyMember: 0,
-                failed: [],
-                alreadyBound: picked.filter((p: any) => !!p.boundUserId).length,
-                autoBound: 0,
-                autoBindSkipped: [],
-            };
-            await OplogModel.log(this, 'userbind.student.import_group_pick', {
-                groupId,
-                picked: ids.length,
-            });
-        } else {
-            throw new ValidationError('input', null, localizedErrorText`请输入名单或选择学生`);
+            return showGroupImport(this, domainId, groupId, importReport, preflightInvalid);
         }
-
-        this.response.template = 'admin_userbind_group_detail.html';
-        this.response.body = await buildGroupDetailData(domainId, groupId, {
-            tab: 'add',
-            importReport: { ...importReport, preflightInvalid },
-        });
+        if (!studentIds?.length) throw new ValidationError('input', null, localizedErrorText`请输入名单或选择学生`);
+        const report = await assignGroupSelection(this, domainId, groupId, studentIds);
+        return showGroupImport(this, domainId, groupId, report);
     }
 
     @param('groupId', Types.ObjectId)

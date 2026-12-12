@@ -162,7 +162,7 @@ function matchesFilter(doc: Document, filter: Record<string, unknown>): boolean 
         const docValue = doc[key];
         if (isOperator(value)) {
             if ('$in' in value && !matchesIn(docValue, (value.$in as unknown[]) || [])) return false;
-            if ('$ne' in value && valuesEqual(docValue, value.$ne)) return false;
+            if ('$ne' in value && matchesIn(docValue, [value.$ne])) return false;
             if ('$regex' in value) {
                 const pattern = value.$regex instanceof RegExp ? value.$regex : new RegExp(String(value.$regex), String(value.$options || ''));
                 if (!pattern.test(String(docValue ?? ''))) return false;

@@ -19,6 +19,7 @@ import {
     listTeacherGroups,
     parseRosterText,
     removeStudentsFromGroup,
+    searchGroupCandidates,
     unarchiveUserGroup,
     updateUserGroup,
 } from './model';
@@ -176,16 +177,15 @@ export async function clearTeacherGroupMembers(domainId: string, actor: StaffSco
     return members.length;
 }
 
-export async function addToTeacherGroup(domainId: string, actor: StaffScopeActor, groupId: ObjectId, recordIds: ObjectId[]): Promise<void> {
+export async function addToTeacherGroup(domainId: string, actor: StaffScopeActor, groupId: ObjectId, recordIds: ObjectId[]): Promise<ImportGroupReport> {
     const group = await loadOwnedGroup(domainId, actor, groupId, 'add');
-    if (recordIds.length === 0) return;
-    // assignStudentsToGroup silently skips other schools, so reject the whole add first.
-    const found = await studentsColl.find({ domainId, _id: { $in: recordIds }, schoolId: group.schoolId }).toArray();
-    if (found.length !== recordIds.length) {
+    // Teachers may only submit a selection entirely within their own school's roster.
+    const found = await studentsColl.countDocuments({ domainId, _id: { $in: recordIds }, schoolId: group.schoolId });
+    if (found !== new Set(recordIds.map((id) => id.toHexString())).size) {
         warn(domainId, actor._id, 'add', 'student_school_mismatch');
         throw new ValidationError('studentRecordIds', null, localizedErrorText`部分学生不属于该用户组所在学校，请刷新后重试`);
     }
-    await assignStudentsToGroup(domainId, groupId, recordIds);
+    return assignStudentsToGroup(domainId, groupId, recordIds);
 }
 
 export async function removeFromTeacherGroup(domainId: string, actor: StaffScopeActor, groupId: ObjectId, recordIds: ObjectId[]): Promise<void> {
@@ -216,10 +216,7 @@ export async function deleteOwnStudent(domainId: string, actor: StaffScopeActor,
 
 export async function searchSchoolStudents(domainId: string, actor: StaffScopeActor, groupId: ObjectId, q: string): Promise<StudentRecord[]> {
     const group = await loadOwnedGroup(domainId, actor, groupId, 'search');
-    const query = q.trim();
-    if (!query) return [];
-    const page = await listStudents(domainId, { schoolId: group.schoolId, query, limit: 50 });
-    return page.docs.filter((student) => !student.groupIds.some((id) => id.equals(group._id)));
+    return searchGroupCandidates(group, q);
 }
 
 export async function buildTeacherGroupList(domainId: string, actor: StaffScopeActor): Promise<TeacherGroupListPayload> {
@@ -264,7 +261,7 @@ export async function buildTeacherGroupDetail(
         listSchools(domainId),
         listGroupMembers(domainId, groupId),
         listTeacherGroups(domainId, actor._id),
-        query ? searchSchoolStudents(domainId, actor, groupId, query) : Promise.resolve([]),
+        searchGroupCandidates(group, query),
     ]);
     const ownedIds = owned.map((item) => item._id);
     return {

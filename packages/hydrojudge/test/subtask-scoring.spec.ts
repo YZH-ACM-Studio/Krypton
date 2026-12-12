@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
-import { after, describe, it } from 'node:test';
+import { after, afterEach, describe, it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { trace } from '@opentelemetry/api';
 import { JudgeResultBody, STATUS, SubtaskConfig, SubtaskType } from '@hydrooj/common';
 import { FormatError } from '../src/error';
@@ -7,11 +8,12 @@ import type { Context } from '../src/judge/interface';
 
 const configPath = require.resolve('../src/config.ts');
 const previousConfig = require.cache[configPath];
+let parallelism = 2;
 require.cache[configPath] = {
     id: configPath,
     filename: configPath,
     loaded: true,
-    exports: { getConfig: (key: string) => key === 'singleTaskParallelism' ? 2 : 0 },
+    exports: { getConfig: (key: string) => key === 'singleTaskParallelism' ? parallelism : 0 },
 } as NodeModule;
 const { default: readCases } = require('../src/cases') as typeof import('../src/cases');
 const { runFlow } = require('../src/flow') as typeof import('../src/flow');
@@ -25,7 +27,7 @@ const load = (subtasks: SubtaskConfig[]) => readCases(__dirname, { subtasks }, {
     trusted: true, next() {}, isSelfSubmission: false, key: '', lang: 'cpp',
 });
 
-async function judge(subtasks: SubtaskConfig[], rejectCase?: number, hackRejudge?: string) {
+async function judge(subtasks: SubtaskConfig[], rejectCase?: number | ((id: number) => Promise<STATUS>), hackRejudge?: string) {
     let result: Partial<JudgeResultBody>;
     const ctx: Partial<Context> = {
         config: await load(subtasks),
@@ -39,16 +41,79 @@ async function judge(subtasks: SubtaskConfig[], rejectCase?: number, hackRejudge
     };
     await runFlow(ctx as Context, {
         compile: async () => undefined,
-        judgeCase: ({ id, score }) => async () => ({
-            id, time: 0, memory: 0, message: '',
-            status: id === rejectCase ? STATUS.STATUS_WRONG_ANSWER : STATUS.STATUS_ACCEPTED,
-            score: id === rejectCase ? 0 : score,
-        }),
+        judgeCase: ({ id, score }) => async () => {
+            const status = typeof rejectCase === 'function' ? await rejectCase(id)
+                : id === rejectCase ? STATUS.STATUS_WRONG_ANSWER : STATUS.STATUS_ACCEPTED;
+            return { id, time: 0, memory: 0, message: '', status, score: status === STATUS.STATUS_ACCEPTED ? score : 0 };
+        },
     });
     return result;
 }
 
 describe('subtask scoring', () => {
+    afterEach(() => { parallelism = 2; });
+
+    const maxTasks = [
+        { id: 1, score: 10, cases: [{ ...testcase, id: 1 }] },
+        { id: 2, score: 40, type: SubtaskType.max, cases: [{ ...testcase, id: 2 }, { ...testcase, id: 3 }] },
+        { id: 3, score: 50, if: [2], cases: [{ ...testcase, id: 4 }] },
+    ];
+
+    it('settles a max group and its dependants identically for skipped, early and late wrong answers', async () => {
+        for (const [concurrency, slow] of [[1, 0], [2, 1], [2, 2], [2, 3]]) {
+            parallelism = concurrency;
+            const started: number[] = [];
+            const result = await judge(maxTasks, async (id) => {
+                started.push(id);
+                if (id === slow || (slow === 3 && id === 2)) await setImmediate();
+                return id === 3 ? STATUS.STATUS_WRONG_ANSWER : STATUS.STATUS_ACCEPTED;
+            });
+            assert.equal(started.includes(3), slow === 2 || slow === 3);
+            assert.equal(result.status, STATUS.STATUS_ACCEPTED);
+            assert.equal(result.subtasks[2].status, STATUS.STATUS_ACCEPTED);
+            assert.equal(result.score, 100);
+        }
+    });
+
+    it('keeps max groups failed when no case passes or an in-flight checker reports a system error', async () => {
+        for (const failure of [STATUS.STATUS_WRONG_ANSWER, STATUS.STATUS_SYSTEM_ERROR]) {
+            const result = await judge(maxTasks, async (id) => {
+                if (id === 3) return failure;
+                if (id === 2) {
+                    await setImmediate();
+                    if (failure === STATUS.STATUS_WRONG_ANSWER) return failure;
+                }
+                return STATUS.STATUS_ACCEPTED;
+            });
+            assert.equal(result.status, failure);
+            assert.equal(result.subtasks[3], undefined);
+        }
+    });
+
+    it('only short-circuits max groups at the highest achievable case score, even for legacy budgets', async () => {
+        for (const [first, second, maximum] of [[40, 80, 80], [10, 20, 20], [20, undefined, 40], [undefined, 20, 40], [10, 40, 40]]) {
+            const tasks = [maxTasks[0], {
+                ...maxTasks[1], cases: [{ ...testcase, id: 2, score: first }, { ...testcase, id: 3, score: second }],
+            }, maxTasks[2]];
+            for (const slow of [1, 2]) {
+                const result = await judge(tasks, async (id) => {
+                    if (id === slow) await setImmediate();
+                    return STATUS.STATUS_ACCEPTED;
+                });
+                assert.equal(result.status, STATUS.STATUS_ACCEPTED);
+                assert.equal(result.subtasks[2].score, maximum);
+                assert.equal(result.score, 60 + maximum);
+            }
+        }
+        const tasks = [maxTasks[0], {
+            ...maxTasks[1], cases: [{ ...testcase, id: 2, score: 20 }, { ...testcase, id: 3 }],
+        }, maxTasks[2]];
+        const partial = await judge(tasks, 3);
+        assert.equal(partial.score, 30);
+        assert.equal(partial.status, STATUS.STATUS_WRONG_ANSWER);
+        assert.equal(partial.subtasks[3], undefined);
+    });
+
     it('reports duplicate ids as a format error before judging, including positional ids', async () => {
         for (const ids of [[1, 1], [2, undefined]]) {
             const tasks = ids.map((id, i) => ({ id, score: i ? 70 : 30, cases: [testcase] }));
@@ -115,5 +180,17 @@ describe('subtask scoring', () => {
         assert.equal(result.subtasks[1].score, 100);
         assert.equal(result.score, 100);
         assert.equal((await judge(tasks, 3)).score, 65.2);
+    });
+
+    it('preserves legacy case points and uses their sum as the actual group maximum', async () => {
+        for (const score of [undefined, 100]) {
+            for (const points of [10, 60]) {
+                const tasks = [{ type: SubtaskType.sum, score, cases: [1, 2].map((id) => ({ ...testcase, id, score: points })) }];
+                const config = await load(tasks);
+                assert.equal(config.subtasks[0].score, points * 2);
+                assert.equal((await judge(tasks)).score, points * 2);
+                assert.equal((await judge(tasks, 2)).score, points);
+            }
+        }
     });
 });

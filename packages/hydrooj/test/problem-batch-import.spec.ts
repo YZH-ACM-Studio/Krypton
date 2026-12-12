@@ -364,6 +364,8 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
 
             const invalidConfigs = [
                 shuffled([33, 33, 34]),
+                { ...config, subtasks: [{ ...config.subtasks[0], score: 8 }, config.subtasks[1]] },
+                { ...config, subtasks: [{ ...config.subtasks[0], type: 'max', score: 8 }, config.subtasks[1]] },
                 { ...config, subtasks: config.subtasks.map((task) => ({ ...task, id: 1 })) },
                 { ...config, subtasks: [{ ...config.subtasks[0], id: 2 }, config.subtasks[1]] },
                 { ...config, subtasks: [{ ...config.subtasks[0], if: [2] }, { ...config.subtasks[1], if: [1] }] },

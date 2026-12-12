@@ -89,7 +89,8 @@ import {
   serializeJudgeConfig,
   autoPair,
   classify,
-  validateConfig,
+  inspectJudgeConfig,
+  type ValidationIssue,
   parseTimeMS,
   parseMemoryMB,
   formatTime,
@@ -218,7 +219,7 @@ export function ProblemConfigEditor({
   const navigationGuard = useUnsavedChangesGuard(dirty || saving);
 
   // --- validation ---
-  const issues = useMemo(() => yamlError ? [] : validateConfig(config, fileSet), [config, fileSet, yamlError]);
+  const { issues, totalScore } = useMemo(() => inspectJudgeConfig(config, fileSet), [config, fileSet]);
   const requiresYaml = !!yamlError || issues.some((issue) => issue.requiresYaml);
   const activeMode = requiresYaml ? 'yaml' : viewMode;
   const errorCount = yamlError ? 1 : issues.filter((i) => i.level === 'error').length;
@@ -324,7 +325,7 @@ export function ProblemConfigEditor({
     if (cfg.subtasks && cfg.subtasks.length > 0) return cfg.subtasks;
     // Migrate from flat cases
     if (cfg.cases && cfg.cases.length > 0) {
-      return [{ id: 1, score: 100, type: 'min', cases: [...cfg.cases] }];
+      return [{ id: 1, score: totalScore, type: 'sum', cases: [...cfg.cases] }];
     }
     return [];
   };
@@ -333,7 +334,7 @@ export function ProblemConfigEditor({
     updateConfig((cfg) => {
       const existing = ensureSubtasks(cfg);
       const nextId = (existing.length ? Math.max(...existing.map((s) => s.id ?? 0)) : 0) + 1;
-      const newSt: JudgeSubtask = { id: nextId, score: 0, type: 'min', cases: [] };
+      const newSt: JudgeSubtask = { id: nextId, type: 'min', cases: [] };
       const newConfig: JudgeConfig = { ...cfg, subtasks: [...existing, newSt] };
       if (!cfg.subtasks?.length) delete newConfig.cases;
       return newConfig;
@@ -342,7 +343,7 @@ export function ProblemConfigEditor({
   const addSubtaskFromCases = (cases: JudgeCase[]) => {
     const existing = config.subtasks || [];
     const nextId = (existing.length ? Math.max(...existing.map((s) => s.id ?? 0)) : 0) + 1;
-    const newSt: JudgeSubtask = { id: nextId, score: 0, type: 'min', cases };
+    const newSt: JudgeSubtask = { id: nextId, type: 'sum', cases };
     updateConfig((cfg) => {
       const nextSubs = [...existing, newSt];
       const out: JudgeConfig = { ...cfg, subtasks: nextSubs };
@@ -431,12 +432,12 @@ export function ProblemConfigEditor({
           <Badge tone="danger" size="sm">
             YAML 解析错误：未应用最新编辑
           </Badge>
-        ) : (
-          <span className="text-2xs text-fg-subtle">两侧实时双向同步</span>
-        )}
+        ) : totalScore !== undefined ? (
+          <span className="text-2xs text-fg-subtle">{config.subtasks?.length ? '' : '按用例求和 · '}总分 {totalScore} 分</span>
+        ) : null}
       </div>
 
-      {issues.length > 0 ? <IssuesPanel issues={issues} /> : null}
+      {!yamlError && issues.length > 0 ? <IssuesPanel issues={issues} /> : null}
       {activeMode === 'yaml' ? (
         // ── YAML mode: full-width KryptonIDE simple editor on the raw text
         <Panel
@@ -551,7 +552,7 @@ function BasicConfigStrip({
   return (
     <Panel>
       <div className="flex flex-col gap-3">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Field label="题目类型">
             <SimpleSelect
               value={config.type}
@@ -566,25 +567,6 @@ function BasicConfigStrip({
           <Field label="内存限制">
             <MemoryInput value={config.memory} onChange={(v) => updateConfig((c) => ({ ...c, memory: v }))} placeholder="默认 256" size="md" />
           </Field>
-          {/* Global score mode only applies when there are NO subtasks —
-              each subtask carries its own `type`. Hiding it under that
-              condition removes a confusing always-visible global switch. */}
-          {!config.subtasks?.length && typeof config.score !== 'number' ? (
-            <Field label="扁平算分模式">
-              <SimpleSelect
-                value={config.score || ''}
-                onValueChange={(v) => updateConfig((c) => ({ ...c, score: (v || undefined) as ScoreMode | undefined }))}
-                size="sm"
-                ariaLabel="扁平算分模式"
-                options={[
-                  { value: '', label: '默认（min）' },
-                  { value: 'sum', label: 'sum 求和' },
-                  { value: 'min', label: 'min 最小值' },
-                  { value: 'max', label: 'max 最大值' },
-                ]}
-              />
-            </Field>
-          ) : null}
           <Field label="Checker">
             <SimpleSelect
               value={config.checker_type || 'default'}
@@ -1008,7 +990,7 @@ function MemoryInput({
 /*  Issues panel                                                      */
 /* ────────────────────────────────────────────────────────────────── */
 
-function IssuesPanel({ issues }: { issues: ReturnType<typeof validateConfig> }) {
+function IssuesPanel({ issues }: { issues: ValidationIssue[] }) {
   const errors = issues.filter((i) => i.level === 'error');
   const warnings = issues.filter((i) => i.level === 'warning');
   return (
@@ -1539,9 +1521,6 @@ function SubtasksColumn({
           新建
         </Button>
       </div>
-      {subtasks.length > 0 ? (
-        <p className="shrink-0 pb-2 text-2xs text-fg-subtle">总分 {subtasks.reduce((n, s) => n + (s.score || 0), 0)} 分</p>
-      ) : null}
       <ScrollArea
         viewportLayout="flex"
         className="min-h-0 flex-1"

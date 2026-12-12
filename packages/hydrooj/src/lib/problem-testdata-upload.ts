@@ -1,7 +1,7 @@
 import type { Readable } from 'stream';
 import fs from 'fs-extra';
 import yaml from 'js-yaml';
-import { assignSubtaskScores, isRecord, orderSubtasksByDependency, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
+import { assignCaseScores, assignSubtaskScores, isRecord, orderSubtasksByDependency, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import { isProblemConfigFilename } from './problem-config';
 
@@ -12,15 +12,9 @@ function isMissingUploadFile(error: unknown): boolean {
     return typeof message === 'string' && message.startsWith('ENOENT:');
 }
 
-/**
- * Guard against writing per-case `score` values that differ from `subtask.score`
- * inside bundled (`type: min`, or omitted type defaulting to `min`) subtasks.
- * HydroJudge scores `min` subtasks as `Math.min(subtask.score, ...caseScores)`,
- * so splitting subtask score across cases caps even 100% AC submissions at a
- * single case's score.
- */
+/** Check declared group scores against the same case allocation used at judging time. */
 export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void {
-    const subtasks = parsed.subtasks;
+    const subtasks = parsed.subtasks ?? (Array.isArray(parsed.cases) ? [{ type: 'sum', cases: parsed.cases }] : []);
     if (!Array.isArray(subtasks) || subtasks.length === 0) return;
 
     const inputs = subtasks.map((item: unknown, index) => {
@@ -50,9 +44,26 @@ export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void
     }
     for (const { item: subtask, label: subtaskLabel, score: effectiveScore } of scored) {
         const effectiveType = subtask.type === undefined || subtask.type === null || subtask.type === '' ? 'min' : subtask.type;
-        if (effectiveType !== 'min') continue;
         if (!Array.isArray(subtask.cases) || subtask.cases.length === 0) continue;
 
+        if (effectiveType === 'sum' || effectiveType === 'max') {
+            const cases = subtask.cases.map((entry: unknown, index: number) => {
+                const score = isRecord(entry) ? entry.score ?? 0 : undefined;
+                if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) {
+                    throw new ValidationError('config', null, localizedErrorText`子任务 ${subtaskLabel} 的测试点 #${index + 1} 分值必须是非负数`);
+                }
+                return { score };
+            });
+            const { maximum, matchesBudget } = assignCaseScores(effectiveType, effectiveScore, cases);
+            if (subtask.score && !matchesBudget) {
+                if (effectiveType === 'sum') {
+                    throw new ValidationError('config', null, localizedErrorText`子任务 ${subtaskLabel} 的测试点合计 ${maximum} 分，与设定的 ${effectiveScore} 分不符。请修改分值或留空子任务分数。`);
+                }
+                throw new ValidationError('config', null, localizedErrorText`子任务 ${subtaskLabel} 的最高测试点分值为 ${maximum} 分，与设定的 ${effectiveScore} 分不符。请修改分值或留空子任务分数。`);
+            }
+            continue;
+        }
+        if (effectiveType !== 'min') continue;
         for (let j = 0; j < subtask.cases.length; j++) {
             const rawCase = subtask.cases[j];
             if (!rawCase || typeof rawCase !== 'object' || Array.isArray(rawCase)) continue;

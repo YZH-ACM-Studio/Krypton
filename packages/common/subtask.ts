@@ -252,6 +252,16 @@ export function assignSubtaskScores<T extends { id?: unknown; score?: number }>(
     return ordered.map((task) => ({ ...task, score: task.score || (defaults.next().value as number) }));
 }
 
+/** Grade existing case weights. Only a missing case weight uses the assigned group budget. */
+export function assignCaseScores(type: string | undefined, score: number, cases: readonly { score?: number }[]) {
+    const defaults = getScore(score, cases);
+    const scores = cases.map((item) => item.score || (type === 'sum' ? (defaults.next().value as number) : score));
+    let maximum = score;
+    if (type === 'sum' && cases.length) maximum = scores.reduce(addJudgeScores, 0);
+    if (type === 'max' && cases.length) maximum = scores.reduce((a, b) => Math.max(a, b));
+    return { scores, maximum, matchesBudget: addJudgeScores(0, maximum) === addJudgeScores(0, score) };
+}
+
 export function normalizeSubtasks(
     subtasks: ParsedSubtask[],
     checkFile: (name: string, errMsg: string) => string,
@@ -263,18 +273,18 @@ export function normalizeSubtasks(
 ): NormalizedSubtask[] {
     return orderSubtasksByDependency(assignSubtaskScores(subtasks)).map((s) => {
         s.cases.sort((a, b) => a.id! - b.id!);
-        const { score } = s;
-        const caseScore = getScore(score, s.cases);
+        const { scores, maximum } = assignCaseScores(s.type, s.score, s.cases);
         return {
             if: [],
             ...s,
+            score: maximum,
             type: Object.hasOwn(s, 'type') ? s.type : 'min',
             time: parseTimeMS(s.time || time, !ignoreParseError) * timeRate,
             memory: parseMemoryMB(s.memory || memory, !ignoreParseError) * memoryRate,
             cases: s.cases.map((c, index) => ({
                 id: index + 1,
                 ...c,
-                score: c.score || (s.type === 'sum' ? (caseScore.next().value as number) : score),
+                score: scores[index],
                 time: parseTimeMS(c.time || s.time || time, !ignoreParseError) * timeRate,
                 memory: parseMemoryMB(c.memory || s.memory || memory, !ignoreParseError) * memoryRate,
                 input: c.input ? checkFile(c.input, 'Cannot find input file {0}.') : '/dev/null',

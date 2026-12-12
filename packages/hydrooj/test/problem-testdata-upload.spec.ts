@@ -71,6 +71,32 @@ describe('P3.13 problem testdata config boundary', () => {
         await upload([[2], [3], []]);
     });
 
+    it('checks explicit sum totals after allocating the missing points', async () => {
+        const upload = (points: unknown[], score?: number) => normalizeProblemTestdataUpload('config.yaml', Buffer.from(JSON.stringify({
+            subtasks: [{ id: 7, type: 'sum', score, cases: points.map((value) => ({ score: value })) }],
+        })));
+        await assert.rejects(upload([60, 60], 100), hasDetail('子任务 7 的测试点合计 120 分，与设定的 100 分不符'));
+        await assert.rejects(upload([10, 10], 100), hasDetail('子任务 7 的测试点合计 20 分，与设定的 100 分不符'));
+        await assert.rejects(upload([5.2, 5, undefined], 10.1), hasDetail('合计 10.2 分，与设定的 10.1 分不符'));
+        for (const score of [-1, '10']) await assert.rejects(upload([score]), hasDetail('测试点 #1 分值必须是非负数'));
+        await upload([2.3, undefined, undefined], 10.1);
+        await upload([0.1, 0.2], 0.3);
+        await upload([10, 10]);
+        await upload([60, 60], 0);
+    });
+
+    it('checks max groups against their highest case, with missing cases inheriting the group score', async () => {
+        const upload = (points: (number | undefined)[], score?: number) => normalizeProblemTestdataUpload('config.yaml', Buffer.from(JSON.stringify({
+            subtasks: [{ id: 7, type: 'max', score, cases: points.map((value) => ({ score: value })) }],
+        })));
+        await assert.rejects(upload([40, 80], 40), hasDetail('子任务 7 的最高测试点分值为 80 分，与设定的 40 分不符'));
+        await assert.rejects(upload([10, 20], 40), hasDetail('最高测试点分值为 20 分，与设定的 40 分不符'));
+        await upload([20, 40], 40);
+        await upload([20, undefined], 40);
+        await upload([40, 80]);
+        await upload([undefined, undefined]);
+    });
+
     it('agrees with judge scoring for out-of-order bundled subtasks, including the remainder', async () => {
         const input = (scores: number[], fixed?: number) => [3, 1, 2].map((id, index) => ({
             id, type: 'min' as const, score: id === 1 ? fixed : undefined,

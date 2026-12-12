@@ -15,6 +15,43 @@ const cases = [{ input: '1.in', output: '1.out', score: 90, hint: '检查边界'
 const source = { time: '1s', judge_extra_files: ['helper.h'], subtasks: [{ type: 'sum', cases }] };
 
 describe('评测配置编辑', () => {
+  it.each([40, 100])('旧 max 组标为 %i 分时保留原配置，修正组分后允许保存', (score) => {
+    const weighted = cases.map((item, index) => ({ ...item, score: index ? 80 : 40 }));
+    const initial = { subtasks: [{ type: 'max', score, cases: weighted }] };
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} />);
+    expect(screen.getByText(/最高测试点分值为 80 分/)).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('默认 1'), { target: { value: '2' } });
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
+    const text = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value;
+    expect(YAML.parse(text)).toEqual({ ...initial, time: '2s' });
+    fireEvent.click(screen.getByRole('tab', { name: '可视化' }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: '分数' }), { target: { value: '80' } });
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+    expect(screen.getByText('总分 80 分')).toBeInTheDocument();
+  });
+
+  it('平铺用例显示实际求和分值，转为分组时保留原有的分值与算法', () => {
+    const weighted = cases.map((item) => ({ ...item, score: 10 }));
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify({ cases: weighted, score: 'max' })} />);
+    expect(screen.queryByLabelText('扁平算分模式')).not.toBeInTheDocument();
+    expect(screen.getByText(/按用例求和.*总分 20 分/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '新建' }));
+    fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
+    const output = YAML.parse(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value);
+    expect(output.subtasks[0]).toMatchObject({ type: 'sum', score: 20, cases: weighted });
+  });
+
+  it('子任务分值与用例求和冲突时禁止保存，修正后按实际满分展示', () => {
+    const initial = { subtasks: [{ type: 'sum', score: 75, cases }] };
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} />);
+    expect(screen.getByText(/测试点合计 100 分，与设定的 75 分不符/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('spinbutton', { name: '分数' }), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+    expect(screen.getByText('总分 100 分')).toBeInTheDocument();
+  });
+
   it('旧扩展名配置只改时限，立即切到 YAML 并保存时保留原配分及附件', async () => {
     const fetch = vi.fn()
       .mockResolvedValueOnce(Response.json({ ok: true, active: [], canOverride: false }))

@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
+import { paperAward } from '@hydrooj/common';
 import { parseConfig } from '../src/lib/testdataConfig';
 
 describe('problem detail testcase count', () => {
@@ -47,6 +48,17 @@ describe('problem detail testcase count', () => {
     it('reports a decimal maximum in the same units as the judge', async () => {
         const subtasks = [1.1, 64.1, undefined].map((score) => ({ score, cases: [{ input: '1.in', output: '1.out' }] }));
         expect((await parseConfig({ subtasks }, [])).maxScore).to.equal(100);
+    });
+
+    it('uses the achievable maximum for flat, implicit and legacy mismatched sum groups', async () => {
+        for (const [points, expected] of [[[10, 10], 20], [[60, 60], 120], [[0.1, 0.2], 0.3]] as const) {
+            const cases = points.map((score, i) => ({ score, input: `${i}.in`, output: `${i}.out` }));
+            for (const config of [{ cases }, ...[undefined, 100].map((score) => ({ subtasks: [{ type: 'sum', score, cases }] }))]) {
+                const parsed = await parseConfig(JSON.stringify(config), []);
+                expect(parsed.maxScore).to.equal(expected);
+                expect(paperAward({ rawMax: parsed.maxScore, points: 20 }, expected)).to.equal(20);
+            }
+        }
     });
 
     it('keeps subtask scores when the input/output files are automatically paired', async () => {

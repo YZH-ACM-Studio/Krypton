@@ -686,14 +686,14 @@ export async function validateProblemBatchManifest(manifestPathInput: string): P
                 `${prefix}.testdata.config subtasks must contain explicit non-empty cases`,
                 'BATCH_IMPORT_CONFIG_INVALID',
             );
-            try {
-                assertValidSubtaskScoring(config);
-            } catch (error) {
-                throw new ProblemBatchImportError(`${prefix}.testdata.config has invalid subtask scoring`, 'BATCH_IMPORT_CONFIG_INVALID', undefined, {
-                    cause: error as Error,
-                });
-            }
             configuredCases = config.subtasks.flatMap((subtask: { cases: unknown[] }) => subtask.cases);
+        }
+        try {
+            assertValidSubtaskScoring(config);
+        } catch (error) {
+            throw new ProblemBatchImportError(`${prefix}.testdata.config has invalid subtask scoring`, 'BATCH_IMPORT_CONFIG_INVALID', undefined, {
+                cause: error as Error,
+            });
         }
         invariant(
             Array.isArray(configuredCases) &&

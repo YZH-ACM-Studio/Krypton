@@ -4,7 +4,7 @@ import yaml from 'js-yaml';
 import { omit } from 'lodash';
 import { ObjectId } from 'mongodb';
 import sanitize from 'sanitize-filename';
-import { JudgeMeta, JudgeResultBody, ProblemConfigFile, TestCase, truncateJudgeScore } from '@hydrooj/common';
+import { addJudgeScores, JudgeMeta, JudgeResultBody, ProblemConfigFile, TestCase, truncateJudgeScore } from '@hydrooj/common';
 import { sleep } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, BadRequestError, FileLimitExceededError, ForbiddenError, ProblemIsReferencedError, ValidationError } from '../error';
@@ -56,7 +56,10 @@ function processPayload(body: Partial<JudgeResultBody>) {
         $push.compilerTexts = body.compilerText;
     }
     if (body.status) $set.status = body.status;
-    if (Number.isFinite(body.score)) $set.score = truncateJudgeScore(body.score);
+    if (Number.isFinite(body.score)) {
+        // Paper scaling needs the same precision as the sum of the configured subtask maxima.
+        $set.score = body.subtasks && Object.keys(body.subtasks).length ? addJudgeScores(0, body.score) : truncateJudgeScore(body.score);
+    }
     if (Number.isFinite(body.time)) $set.time = body.time;
     if (Number.isFinite(body.memory)) $set.memory = body.memory;
     if (body.progress !== undefined) $set.progress = body.progress;

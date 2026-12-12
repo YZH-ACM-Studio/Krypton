@@ -10,6 +10,7 @@
 
 import {
   addJudgeScores,
+  assignCaseScores,
   assignSubtaskScores,
   isRecord,
   orderSubtasksByDependency,
@@ -68,7 +69,7 @@ export interface JudgeConfig {
   /** for checker_type='float' */
   float_relative?: number;
   float_absolute?: number;
-  /** Keep numeric scores in YAML when the form offers a score mode. */
+  /** Preserve existing YAML. Only subtask.type selects a scoring mode. */
   score?: ScoreMode | number;
   /** allowed languages (empty = all) */
   langs?: string[];
@@ -265,7 +266,10 @@ function normalizeCases(cases: unknown): JudgeCase[] {
     const { input, output, in: src, out: dest, id, score, time, memory, hint, videoUrl, ...other } = raw;
     const c: JudgeCase = { ...other, input: String(input ?? src ?? ''), output: String(output ?? dest ?? '') };
     if (typeof id === 'number') c.id = id;
-    if (typeof score === 'number') c.score = score;
+    if (score != null) {
+      if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) throw new TypeError(`第 ${index + 1} 个测试用例的分值必须是非负数`);
+      c.score = score;
+    }
     if (time != null) c.time = readLimit(time);
     if (memory != null) c.memory = readLimit(memory);
     if (typeof hint === 'string' && hint) c.hint = hint;
@@ -469,8 +473,9 @@ export interface ValidationIssue {
   subtaskId?: number;
 }
 
-export function validateConfig(config: JudgeConfig, fileSet: Set<string>): ValidationIssue[] {
+export function inspectJudgeConfig(config: JudgeConfig, fileSet: Set<string>): { issues: ValidationIssue[]; totalScore?: number } {
   const issues: ValidationIssue[] = [];
+  let totalScore: number | undefined;
 
   const checkCases = (cases: JudgeCase[], stid?: number) => {
     for (const c of cases) {
@@ -489,7 +494,7 @@ export function validateConfig(config: JudgeConfig, fileSet: Set<string>): Valid
     }
     let subtasks;
     try {
-      subtasks = orderSubtasksByDependency(assignSubtaskScores(config.subtasks));
+      subtasks = orderSubtasksByDependency(assignSubtaskScores(config.subtasks.map((st) => ({ ...st, declaredScore: st.score }))));
     } catch (error) {
       if (error instanceof SubtaskDependencyError) {
         const { reason, subtaskId, requiredId } = error;
@@ -498,27 +503,36 @@ export function validateConfig(config: JudgeConfig, fileSet: Set<string>): Valid
           unknown: `子任务 ${subtaskId} 依赖的子任务 ${requiredId} 不存在`,
           invalid: `子任务 ${subtaskId} 的依赖必须是整数编号列表`,
         }[reason];
-        return [{ level: 'error', message, subtaskId }];
+        return { issues: [{ level: 'error', message, subtaskId }] };
       }
       if (!(error instanceof SubtaskIdError)) throw error;
       const message = error.duplicateId === undefined
         ? `第 ${error.position} 个子任务的编号必须是安全整数`
         : `子任务编号 ${error.duplicateId} 重复，请在原始 YAML 中修改编号。`;
-      return [{ level: 'error', message, requiresYaml: true }];
+      return { issues: [{ level: 'error', message, requiresYaml: true }] };
     }
-    let totalScore = 0;
+    totalScore = 0;
     for (const st of subtasks) {
       if (st.cases.length === 0) {
         issues.push({ level: 'warning', message: `Subtask ${st.id ?? '?'} 没有测试用例`, subtaskId: st.id });
       }
       checkCases(st.cases, st.id);
-      totalScore = addJudgeScores(totalScore, st.score);
+      const { maximum, matchesBudget } = assignCaseScores(st.type, st.score, st.cases);
+      if (st.declaredScore && !matchesBudget) {
+        issues.push({
+          level: 'error',
+          message: `${st.type === 'max' ? '最高测试点分值为' : '测试点合计'} ${maximum} 分，与设定的 ${st.score} 分不符。请修改分值或留空子任务分数。`,
+          subtaskId: st.id,
+        });
+      }
+      totalScore = addJudgeScores(totalScore, maximum);
     }
     if (totalScore > 0 && totalScore !== 100) {
       issues.push({ level: 'warning', message: `总分为 ${totalScore}，不是 100` });
     }
   } else if (config.cases && config.cases.length > 0) {
     checkCases(config.cases);
+    totalScore = assignCaseScores('sum', 100, config.cases).maximum;
   } else if (config.type === 'default' || !config.type) {
     issues.push({ level: 'warning', message: '尚未配置测试用例' });
   }
@@ -533,7 +547,7 @@ export function validateConfig(config: JudgeConfig, fileSet: Set<string>): Valid
     issues.push({ level: 'error', message: '通信题需要 user 与 manager 文件' });
   }
 
-  return issues;
+  return { issues, totalScore };
 }
 
 /* ────────────────────────────────────────────────────────────────── */

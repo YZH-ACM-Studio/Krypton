@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { dirname } from 'node:path';
 import { it, type TestContext } from 'node:test';
 import { ObjectId } from 'mongodb';
-import { STATUS } from '@hydrooj/common';
+import { paperAward, STATUS, SubtaskType } from '@hydrooj/common';
 import { sleep } from '@hydrooj/utils';
 import type { Task } from '../src/interface';
+import { parseConfig } from '../src/lib/testdataConfig';
 
 const Module = require('node:module');
 const original = Module._load;
@@ -182,7 +183,7 @@ for (const reset of [false, true]) {
     });
 }
 
-it('truncates scores to cents without dropping exact decimal cents', async (t) => {
+it('keeps legacy cent truncation for results without subtask scores', async (t) => {
     const handler = connection();
     const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
     for (const score of [0.29, 0.299]) {
@@ -192,6 +193,27 @@ it('truncates scores to cents without dropping exact decimal cents', async (t) =
         await result;
     }
     assert.deepEqual(post.mock.calls.map((call) => call.arguments[0].score), [0.29, 0.29]);
+});
+
+it('stores subtask totals at the same precision as the judge maximum before paper scaling', async (t) => {
+    const handler = connection();
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    for (const [first, second, maximum] of [[0.111, 0.222, 0.333], [0.001, 0.002, 0.003], [1e-13, 2e-13, 3e-13]]) {
+        const cases = [first, second].map((score, id) => ({ score, input: `${id}.in`, output: `${id}.out` }));
+        const { maxScore } = await parseConfig({ subtasks: [{ type: SubtaskType.sum, cases }] }, []);
+        assert.equal(maxScore, maximum);
+        for (const score of [first, maximum]) {
+            const task = job();
+            const result = handler.newTask(task);
+            const status = score === maximum ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER;
+            const subtasks = { 1: { type: SubtaskType.sum, status, score } };
+            await handler.message({ key: 'end', rid: String(task.rid), status, score, subtasks });
+            await result;
+            const stored = post.mock.calls.at(-1).arguments[0].score;
+            assert.equal(stored, score);
+            assert.equal(paperAward({ rawMax: maxScore, points: 20 }, stored), score === maximum ? 20 : 6.67);
+        }
+    }
 });
 
 for (const stage of ['progress', 'end', 'postJudge']) {

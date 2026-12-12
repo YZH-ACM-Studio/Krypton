@@ -30,6 +30,7 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
             subtask,
             status: 0,
             score: subtask.type === 'min' ? subtask.score : 0,
+            maxAccepted: false,
         };
         const cases = [];
         for (const cid in subtask.cases) {
@@ -39,7 +40,7 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
                     const res =
                         ctx.errored ||
                         (subtask.type === 'min' && ctxSubtask.score === 0) ||
-                        (subtask.type === 'max' && ctxSubtask.score === subtask.score) ||
+                        ctxSubtask.maxAccepted ||
                         subtask.if?.some((id) => ctx.failed[id])
                             ? {
                                   id: subtask.cases[cid].id,
@@ -59,7 +60,9 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
                     if (res?.status !== STATUS.STATUS_CANCELED) {
                         ctxSubtask.score = Score[ctxSubtask.subtask.type](ctxSubtask.score, res.score);
                         ctxSubtask.status = Math.max(ctxSubtask.status, res.status);
-                        if (ctxSubtask.status > STATUS.STATUS_ACCEPTED) ctx.failed[subtask.id] = true;
+                        if (subtask.type === 'max') {
+                            ctxSubtask.maxAccepted ||= res.status === STATUS.STATUS_ACCEPTED && res.score === subtask.score;
+                        } else if (ctxSubtask.status > STATUS.STATUS_ACCEPTED) ctx.failed[subtask.id] = true;
                         ctx.total_time += res.time;
                         ctx.total_memory = Math.max(ctx.total_memory, res.memory);
                     }
@@ -74,6 +77,12 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
         } catch (e) {
             ctx.errored = true;
             throw e;
+        }
+        if (subtask.type === 'max') {
+            // Only settle dependency failure once all in-flight cases have finished.
+            // A full pass supersedes a contestant error, never a judge or checker error.
+            if (ctxSubtask.maxAccepted && ctxSubtask.status <= STATUS.STATUS_RUNTIME_ERROR) ctxSubtask.status = STATUS.STATUS_ACCEPTED;
+            if (ctxSubtask.status > STATUS.STATUS_ACCEPTED) ctx.failed[subtask.id] = true;
         }
         return {
             type: ctxSubtask.subtask.type,

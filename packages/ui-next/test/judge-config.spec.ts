@@ -10,6 +10,7 @@ import {
   flattenCases,
   formatMemory,
   formatTime,
+  inspectJudgeConfig,
   joinMemory,
   joinTime,
   parseJudgeConfig,
@@ -18,12 +19,12 @@ import {
   serializeJudgeConfig,
   splitMemory,
   splitTime,
-  validateConfig,
 } from '../src/lib/judge-config';
 
 const CASE_1: JudgeCase = { input: '1.in', output: '1.out' };
 const CASE_2: JudgeCase = { input: '2.in', output: '2.out' };
 const FILES_12 = new Set(['1.in', '1.out', '2.in', '2.out']);
+const validateConfig = (config: JudgeConfig, files: Set<string>) => inspectJudgeConfig(config, files).issues;
 
 describe('parseTimeMS', () => {
   it('returns null for nullish, empty, and whitespace-only input', () => {
@@ -595,6 +596,14 @@ describe('autoPair', () => {
 });
 
 describe('validateConfig', () => {
+  it('keeps decimal case weights and allocates the remainder for the same total as the judge', () => {
+    const cases = [{ ...CASE_1, score: 2.3 }, CASE_2];
+    expect(inspectJudgeConfig({ type: 'default', cases }, FILES_12).totalScore).toBe(100);
+    const subtasks = [{ type: 'sum' as const, score: 10.1, cases }, { score: 89.9, cases: [CASE_2] }];
+    expect(inspectJudgeConfig({ type: 'default', subtasks }, FILES_12)).toEqual({ issues: [], totalScore: 100 });
+    expect(parseJudgeConfig('cases: [{input: 1.in, output: 1.out, score: -1}]').error).toContain('非负数');
+  });
+
   it('accepts a flat config whose files all exist', () => {
     expect(validateConfig({ type: 'default', cases: [CASE_1, CASE_2] }, FILES_12)).to.deep.equal([]);
   });

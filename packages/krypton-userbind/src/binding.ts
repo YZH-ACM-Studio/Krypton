@@ -19,7 +19,7 @@
  */
 import type { Filter } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ObjectId, ValidationError, UserModel, NotFoundError } from 'hydrooj';
+import { DocumentModel, localizedErrorText, ObjectId, ValidationError, UserModel, NotFoundError } from 'hydrooj';
 import RecordModel from 'hydrooj/src/model/record';
 import { randomBytes } from 'node:crypto';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
@@ -538,6 +538,9 @@ export async function submitBindingRequest(
         );
     }
 
+    if (opts.claimTempUserId != null) {
+        await requireClaimCandidate(domainId, studentIdInput, realNameInput, opts.claimTempUserId);
+    }
     const doc: BindingRequest = {
         _id: new ObjectId(),
         domainId,
@@ -596,6 +599,10 @@ export async function approveBindingRequest(requestId: ObjectId, reviewerUid: nu
         throw new ValidationError('status', null, localizedErrorText`Request is already ${req.status}`);
     }
 
+    if (req.claimTempUserId != null) {
+        await requireClaimCandidate(req.domainId, req.studentIdInput, req.realNameInput, req.claimTempUserId, req.userId);
+    }
+
     // Locate or create the student record.
     let record = await studentsColl.findOne({
         domainId: req.domainId,
@@ -635,7 +642,7 @@ export async function approveBindingRequest(requestId: ObjectId, reviewerUid: nu
     // Special path: claim temp user — instead of binding the requester user,
     // we transfer ownership of the temp uid's data to the requester. We delegate
     // to userBindModel.claimTemporaryAccount.
-    if (req.claimTempUserId) {
+    if (req.claimTempUserId != null) {
         await userBindModel.claimTemporaryAccount(req.claimTempUserId, req.userId);
     } else {
         // Bind record to the requesting user, auto-join targetUserGroupId if set.
@@ -918,33 +925,49 @@ export async function claimTemporaryAccount(tempUid: number, realUid: number): P
     return { recordsTransferred: transfer.modifiedCount };
 }
 
-/**
- * Find candidate temp users that match the given studentId+realName.
- * Used by the 2-step claim form.
- */
-export async function findClaimCandidates(
-    domainId: string,
-    studentIdInput: string,
-    realNameInput: string,
-): Promise<Array<{ uid: number; uname: string; createdAt: Date; schoolId: ObjectId | null }>> {
-    const sid = (studentIdInput || '').trim();
-    const name = (realNameInput || '').trim();
-    if (!sid || !name) return [];
-    // Temporary users are stored in UserModel with isTemporary=true; their studentId/realName
-    // are populated by Vigil at temp-account creation time.
+// Vigil stores the approved identity on the temporary user and the domain on the contest.
+async function matchingTemporaryUsers(domainId: string, studentId: string, realName: string, tempUid?: number, retryUid?: number) {
+    const recipient = retryUid === undefined ? null : { $in: [null, retryUid] };
     const users = await UserModel.coll
-        .find({
-            isTemporary: true,
-            studentId: sid,
-            realName: name,
-        } as any)
-        .limit(20)
+        .find(
+            {
+                ...(tempUid === undefined ? {} : { _id: tempUid }),
+                isTemporary: true,
+                tempStudentIdInput: studentId,
+                tempRealNameInput: realName,
+                claimedBy: recipient,
+                pendingClaimUid: recipient,
+            },
+            { projection: { uname: 1, regat: 1, tempContestId: 1, parentSchoolId: 1 } },
+        )
         .toArray();
-    return users.map((u: any) => ({
-        uid: u._id,
-        uname: u.uname,
-        createdAt: u._rtime || new Date(0),
-        schoolId: Array.isArray(u.parentSchoolId) && u.parentSchoolId[0] ? u.parentSchoolId[0] : null,
+    if (!users.length) return [];
+    const contestIds = users.map((user) => {
+        if (typeof user.tempContestId !== 'string' || !ObjectId.isValid(user.tempContestId)) {
+            throw new Error(`Invalid Vigil contest reference for temporary user ${user._id}`);
+        }
+        return new ObjectId(user.tempContestId);
+    });
+    const ids = await DocumentModel.coll.distinct('docId', { domainId, docType: DocumentModel.TYPE_CONTEST, docId: { $in: contestIds } });
+    const inDomain = new Set(ids.map(String));
+    return users.filter((user) => inDomain.has(user.tempContestId.toLowerCase()));
+}
+
+async function requireClaimCandidate(domainId: string, studentId: string, realName: string, tempUid: number, retryUid?: number) {
+    const users = await matchingTemporaryUsers(domainId, studentId, realName, tempUid, retryUid);
+    if (!users.length) throw new ValidationError('tempUserId', null, localizedErrorText`临时账号与申请信息不匹配或已被认领`);
+}
+
+export async function findClaimCandidates(domainId: string, studentIdInput: string, realNameInput: string) {
+    const sid = studentIdInput.trim();
+    const name = realNameInput.trim();
+    if (!sid || !name) return [];
+    const users = await matchingTemporaryUsers(domainId, sid, name);
+    return users.slice(0, 20).map((user) => ({
+        uid: user._id,
+        uname: user.uname,
+        createdAt: user.regat,
+        schoolId: user.parentSchoolId?.[0] ?? null,
     }));
 }
 

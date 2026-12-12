@@ -1,7 +1,7 @@
 import type { Readable } from 'stream';
 import fs from 'fs-extra';
 import yaml from 'js-yaml';
-import { assignSubtaskScores, isRecord } from '@hydrooj/common';
+import { assignSubtaskScores, isRecord, orderSubtasksByDependency, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import { isProblemConfigFilename } from './problem-config';
 
@@ -30,10 +30,25 @@ export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void
         if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) {
             throw new ValidationError('config', null, localizedErrorText`子任务 ${label} 的分值必须是非负数`);
         }
-        return { id: Number(item.id), score, label, item };
+        return { id: item.id, if: item.if, score, label, item };
     });
 
-    for (const { item: subtask, label: subtaskLabel, score: effectiveScore } of assignSubtaskScores(inputs)) {
+    let scored: typeof inputs;
+    try {
+        scored = orderSubtasksByDependency(assignSubtaskScores(inputs));
+    } catch (error) {
+        if (error instanceof SubtaskDependencyError) {
+            if (error.reason === 'invalid') throw new ValidationError('config', null, localizedErrorText`子任务 ${error.subtaskId} 的依赖必须是整数编号列表`);
+            if (error.reason === 'unknown') throw new ValidationError('config', null, localizedErrorText`子任务 ${error.subtaskId} 依赖未定义的子任务 ${error.requiredId}`);
+            throw new ValidationError('config', null, localizedErrorText`子任务 ${error.subtaskId} 存在循环依赖`);
+        }
+        if (!(error instanceof SubtaskIdError)) throw error;
+        if (error.duplicateId === undefined) {
+            throw new ValidationError('config', null, localizedErrorText`子任务 #${error.position} 的编号必须是安全整数`);
+        }
+        throw new ValidationError('config', null, localizedErrorText`子任务 #${error.position} 的编号 ${error.duplicateId} 重复`);
+    }
+    for (const { item: subtask, label: subtaskLabel, score: effectiveScore } of scored) {
         const effectiveType = subtask.type === undefined || subtask.type === null || subtask.type === '' ? 'min' : subtask.type;
         if (effectiveType !== 'min') continue;
         if (!Array.isArray(subtask.cases) || subtask.cases.length === 0) continue;

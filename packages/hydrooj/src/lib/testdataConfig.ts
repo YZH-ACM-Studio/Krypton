@@ -1,5 +1,5 @@
 import { load } from 'js-yaml';
-import { normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles } from '@hydrooj/common';
+import { addJudgeScores, normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles } from '@hydrooj/common';
 import { readYamlCases } from '@hydrooj/common/cases';
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import type { ProblemConfig } from '../interface';
@@ -9,7 +9,7 @@ export async function parseConfig(config: string | ProblemConfigFile = {}, files
     const cfg: ProblemConfigFile =
         typeof config === 'string' ? await readYamlCases(load(config) as Record<string, any>) : await readYamlCases(config);
     const result: ProblemConfig = {
-        count: Object.keys(cfg.answers || {}).length || Math.sum((cfg.subtasks || []).map((s) => s.cases.length)),
+        count: Object.keys(cfg.answers || {}).length || Math.sum((cfg.subtasks || []).map((s) => s.cases?.length ?? 0)),
         memoryMin: Number.MAX_SAFE_INTEGER,
         memoryMax: 0,
         timeMin: Number.MAX_SAFE_INTEGER,
@@ -50,10 +50,11 @@ export async function parseConfig(config: string | ProblemConfigFile = {}, files
         result.template = client.template;
         if (result.type === 'program_fill') result.mode = client.mode;
     }
-    result.count ||= Math.sum(readSubtasksFromFiles(files, cfg).map((i) => i.cases.length));
-    const normalizedSubtasks = cfg.subtasks?.length ? normalizeSubtasks((cfg.subtasks as any) || [], (i) => i, cfg.time, cfg.memory) : [];
+    const subtasks = result.count ? cfg.subtasks || [] : readSubtasksFromFiles(files, cfg);
+    result.count ||= Math.sum(subtasks.map((i) => i.cases.length));
+    const normalizedSubtasks = normalizeSubtasks(subtasks as any, (i) => i, cfg.time, cfg.memory);
     if (normalizedSubtasks.length) {
-        result.maxScore = Math.sum(normalizedSubtasks.map((subtask) => subtask.score));
+        result.maxScore = normalizedSubtasks.reduce((sum, subtask) => addJudgeScores(sum, subtask.score), 0);
         for (const subtask of normalizedSubtasks) {
             result.memoryMax = Math.max(result.memoryMax, ...subtask.cases.map((i) => parseMemoryMB(i.memory)));
             result.memoryMin = Math.min(result.memoryMin, ...subtask.cases.map((i) => parseMemoryMB(i.memory)));

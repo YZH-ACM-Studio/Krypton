@@ -1,4 +1,6 @@
 import { INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
+import { extractZip } from '@hydrooj/utils/lib/utils';
+import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
 import { legacyImportSourceMeta } from '../src/model/managed-problem-source';
 import { expect } from 'chai';
 import { localizeError, localizeErrorParameter, localizedErrorText, UserFacingError, ValidationError } from '@hydrooj/framework';
@@ -102,12 +104,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         return {
             parseProblemKind: (value: unknown) => value,
             ProblemConfigFile: class {},
-            ProblemType: {},
         };
     }
     if (request === '@hydrooj/utils/lib/utils') {
         return {
-            extractZip: () => undefined,
+            extractZip,
             Logger: class {
                 error(...args: any[]) {
                     logs.push(['error', ...args]);
@@ -148,6 +149,8 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         };
     }
     if (request === '../lib/programming-statement' || request === '../lib/problem-testdata-upload') return originalLoad.call(this, request, parent, isMain);
+    if (request === '../lib/problem-testdata-files') return originalLoad.call(this, request, parent, isMain);
+    if (request === './setting') return { langs: { cc: {}, py: {} } };
     if (request === '../service/bus') {
         return {
             __esModule: true,
@@ -560,6 +563,93 @@ describe('managed programming creation boundary', () => {
         await writeFile(join(data, 'config.yml'), 'type: objective\n');
         await rejects(load, (error) => error instanceof UserFacingError && error.params[0] instanceof ValidationError);
         expect(create.mock.callCount()).to.equal(2);
+    });
+
+    it('rejects duplicate extraction targets before inspecting a Hydro ZIP', async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'krypton-import-zip-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const file = join(directory, 'problem.zip');
+        const zip = new ZipWriter(new BlobWriter('application/zip'));
+        await zip.add('problem.yaml', new TextReader('title: Test\n'));
+        await zip.add('testdata/1.in', new TextReader('1'));
+        await zip.add('testdata/./1.in', new TextReader('2'));
+        await writeFile(file, Buffer.from(await (await zip.close()).arrayBuffer()));
+        t.mock.method(ProblemModel, 'resolveProgrammingKnowledgeMap', async () => ({ mapId: draft.knowledgeMapId }));
+        const create = t.mock.method(ProblemModel, 'createManagedProgrammingDraft', async () => ({ docId: 101, pid: 'P5001' }));
+        await rejects(ProblemModel.import('system', file, {
+            actorUser: { _id: 2, hasPerm: () => false, hasPriv: () => true },
+            knowledgeMapId: draft.knowledgeMapId,
+        }), TestValidationError);
+        expect(create.mock.callCount()).to.equal(0);
+    });
+
+    it('rejects colliding testdata and attachment destinations before creating the Hydro draft', async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'krypton-import-collision-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        await writeFile(join(directory, 'problem.yaml'), 'title: Test\n');
+        t.mock.method(ProblemModel, 'resolveProgrammingKnowledgeMap', async () => ({ mapId: draft.knowledgeMapId }));
+        const create = t.mock.method(ProblemModel, 'createManagedProgrammingDraft', async () => ({ docId: 101, pid: 'P5001' }));
+        const load = () => ProblemModel.import('system', directory, {
+            actorUser: { _id: 2, hasPerm: () => false, hasPriv: () => true },
+            knowledgeMapId: draft.knowledgeMapId,
+        });
+        for (const [a, b] of [['testdata', 'include'], ['data/sample', 'data/secret'], ['additional_file', 'statement']]) {
+            for (const dir of [a, b]) {
+                await mkdir(join(directory, dir), { recursive: true });
+                await writeFile(join(directory, dir, '1.in'), dir);
+            }
+            await rejects(load, (error) => {
+                if (!(error instanceof UserFacingError) || !(error.params[0] instanceof ValidationError)) return false;
+                const detail = error.params[0];
+                expect(detail.params[2]).to.include(`${a}/1.in`).and.to.include(`${b}/1.in`);
+                return true;
+            });
+            for (const dir of [a, b]) await rm(join(directory, dir), { recursive: true });
+        }
+        expect(create.mock.callCount()).to.equal(0);
+    });
+
+    it('preserves declared validator entries and infers only a unique compilable source', async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'krypton-import-validator-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const data = join(directory, 'testdata');
+        await mkdir(data);
+        await writeFile(join(directory, 'problem.yaml'), 'title: Test\n');
+        t.mock.method(ProblemModel, 'resolveProgrammingKnowledgeMap', async () => ({ mapId: draft.knowledgeMapId }));
+        const create = t.mock.method(ProblemModel, 'createManagedProgrammingDraft', async () => ({ docId: 101, pid: 'P5001' }));
+        t.mock.method(ProblemModel, 'withAuthorizedDataWriteClaim', async (_domain, _pid, _actor, _operation, work) => work({}));
+        let config: Record<string, unknown>;
+        t.mock.method(ProblemModel, 'addTestdataWithClaim', async (_claim, name: string, content: Buffer) => {
+            if (name === 'config.yaml') config = yaml.load(content.toString()) as Record<string, unknown>;
+        });
+        const load = () => ProblemModel.import('system', directory, {
+            actorUser: { _id: 2, hasPerm: () => false, hasPriv: () => true },
+            knowledgeMapId: draft.knowledgeMapId,
+        });
+        for (const role of ['checker', 'interactor']) {
+            const folder = join(directory, 'output_validators', role);
+            await mkdir(folder, { recursive: true });
+            await writeFile(join(folder, 'entry.cpp'), 'int main() {}');
+            await writeFile(join(folder, 'zhelper.h'), 'int helper();');
+            await load();
+            expect(config[role]).to.equal('entry.cpp');
+            expect(config[role === 'checker' ? 'checker_type' : 'type']).to.equal(role === 'checker' ? 'testlib' : 'interactive');
+            expect(config.judge_extra_files).to.include('zhelper.h');
+            await writeFile(join(folder, 'second.cpp'), 'int main() {}');
+            await rejects(load, (error) => error instanceof UserFacingError && error.params[0] instanceof ValidationError);
+            await writeFile(join(data, 'config.yml'), `${role}: missing.cpp\n`);
+            await rejects(load, (error) => error instanceof UserFacingError && error.params[0] instanceof ValidationError);
+            await writeFile(join(folder, 'check.src'), 'int main() {}');
+            await writeFile(join(data, 'config.yml'), `${role}: { file: check.src, lang: cc }\n`);
+            await load();
+            expect(config[role]).to.deep.equal({ file: 'check.src', lang: 'cc' });
+            await writeFile(join(data, 'config.yml'), `${role}: entry.cpp\n`);
+            await load();
+            expect(config[role]).to.equal('entry.cpp');
+            await rm(join(data, 'config.yml'));
+            await rm(folder, { recursive: true });
+        }
+        expect(create.mock.callCount()).to.equal(6);
     });
 
     it('imports a real Hydro fixture through the managed-draft creation boundary', async () => {

@@ -1,6 +1,6 @@
 import path from 'path';
-import { convertIniConfig, LangConfig, normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles } from '@hydrooj/common';
-import { readYamlCases } from '@hydrooj/common/cases';
+import { convertIniConfig, LangConfig, normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
+import { readYamlCases, selectProblemConfigFilename } from '@hydrooj/common/cases';
 import { changeErrorType, fs, yaml } from '@hydrooj/utils';
 import { getConfig } from './config';
 import { FormatError, SystemError } from './error';
@@ -25,8 +25,7 @@ function isValidConfig(config) {
     }
 }
 
-async function collectFiles(folder: string) {
-    const files = await fs.readdir(folder);
+async function collectFiles(folder: string, files: string[]) {
     await Promise.all(
         ['input', 'output'].map(async (t) => {
             if (await fs.pathExists(path.resolve(folder, t))) {
@@ -49,8 +48,8 @@ interface Args {
 
 export default async function readCases(folder: string, cfg: ProblemConfigFile = {}, args: Args): Promise<ParsedConfig> {
     const iniConfig = path.resolve(folder, 'config.ini');
-    const yamlConfig = path.resolve(folder, 'config.yaml');
-    const ymlConfig = path.resolve(folder, 'config.yml');
+    const files = await fs.readdir(folder);
+    const yamlConfig = selectProblemConfigFilename(files, (names) => new FormatError('Multiple testdata configurations: {0}', [names.join(', ')]));
     const config: Record<string, any> = {
         checker_type: 'default',
         count: 0,
@@ -60,10 +59,8 @@ export default async function readCases(folder: string, cfg: ProblemConfigFile =
         ...cfg,
     };
     try {
-        if (fs.existsSync(yamlConfig)) {
-            Object.assign(config, yaml.load(await fs.readFile(yamlConfig, 'utf-8')));
-        } else if (fs.existsSync(ymlConfig)) {
-            Object.assign(config, yaml.load(await fs.readFile(ymlConfig, 'utf-8')));
+        if (yamlConfig) {
+            Object.assign(config, yaml.load(await fs.readFile(path.resolve(folder, yamlConfig), 'utf-8')));
         } else if (fs.existsSync(iniConfig)) {
             Object.assign(config, convertIniConfig(await fs.readFile(iniConfig, 'utf-8')));
         }
@@ -76,20 +73,26 @@ export default async function readCases(folder: string, cfg: ProblemConfigFile =
     const result = await readYamlCases(config, checkFile).catch((e) => {
         throw changeErrorType(e, FormatError);
     });
-    result.count = Object.keys(result.answers || {}).length || Math.sum((result.subtasks || []).map((s) => s.cases.length));
+    result.count = Object.keys(result.answers || {}).length || Math.sum((result.subtasks || []).map((s) => s.cases?.length ?? 0));
     if (!result.count) {
         try {
-            result.subtasks = readSubtasksFromFiles(await collectFiles(folder), cfg);
+            result.subtasks = readSubtasksFromFiles(await collectFiles(folder, files), result);
             result.count = Math.sum(result.subtasks.map((i) => i.cases.length));
             if (args.isSelfSubmission) args.next?.({ message: { message: 'Found {0} testcases.', params: [result.count] } });
         } catch (e) {
+            if (e instanceof SubtaskIdError) throw changeErrorType(e, FormatError);
             throw new SystemError('Cannot parse testdata.', [e.message, ...(e.params || [])]);
         }
     }
     if (result.detail === true) result.detail = 'full';
     else if (result.detail === false) result.detail = 'case';
     else result.detail ||= 'full';
-    result.subtasks = normalizeSubtasks(result.subtasks || [], checkFile, config.time, config.memory, false, timeRate, memoryRate);
+    try {
+        result.subtasks = normalizeSubtasks(result.subtasks || [], checkFile, config.time, config.memory, false, timeRate, memoryRate);
+    } catch (error) {
+        if (error instanceof SubtaskIdError || error instanceof SubtaskDependencyError) throw changeErrorType(error, FormatError);
+        throw error;
+    }
     if (result.key && args.key !== result.key) throw new FormatError('Incorrect secret key');
     if (!result.key && !args.trusted) isValidConfig(result);
     return result;

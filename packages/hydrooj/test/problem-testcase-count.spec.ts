@@ -43,4 +43,16 @@ describe('problem detail testcase count', () => {
 
         expect(parsed.maxScore).to.equal(15);
     });
+
+    it('reports a decimal maximum in the same units as the judge', async () => {
+        const subtasks = [1.1, 64.1, undefined].map((score) => ({ score, cases: [{ input: '1.in', output: '1.out' }] }));
+        expect((await parseConfig({ subtasks }, [])).maxScore).to.equal(100);
+    });
+
+    it('keeps subtask scores when the input/output files are automatically paired', async () => {
+        const config = { subtasks: [{ id: 2, score: 11 }, { id: 1, score: 6 }] };
+        const parsed = await parseConfig(config, ['1_1.in', '1_1.out', '2_1.in', '2_1.out']);
+        expect(parsed.count).to.equal(2);
+        expect(parsed.maxScore).to.equal(17);
+    });
 });

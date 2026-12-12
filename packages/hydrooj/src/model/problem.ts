@@ -9,7 +9,7 @@ import fs from 'fs-extra';
 import yaml from 'js-yaml';
 import { cloneDeep, isEqual, keyBy, pick } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { effectiveProblemKind, parseProblemKind, ProblemConfigFile, type ProblemKind, ProblemType } from '@hydrooj/common';
+import { effectiveProblemKind, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
 import { extractZip, Logger, size, streamToBuffer } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
 import {
@@ -51,6 +51,13 @@ import {
     type ProblemReaction,
 } from '../lib/problem-reaction';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
+import {
+    applyImportedValidator,
+    assertDistinctFileTargets,
+    assertProblemFileRename,
+    testdataConfigName,
+    testdataUploadName,
+} from '../lib/problem-testdata-files';
 import { normalizeProblemTestdataUpload, readProblemTestdataConfig } from '../lib/problem-testdata-upload';
 import { problemWritePreflightFailure } from '../lib/problem-write-preflight';
 import { syncUnstartedSetRawMaxForProblem } from '../lib/set-points-sync';
@@ -166,6 +173,7 @@ import {
     canonicalizeStructuredKnowledgePatch,
     DEDICATED_STRUCTURED_PROBLEM_KINDS,
 } from './structured-problem-metadata';
+import { langs } from './setting';
 import SystemModel from './system';
 import UserModel from './user';
 
@@ -565,6 +573,13 @@ function normalizedConfigMirror(name: string, value: Readable | Buffer | string,
         throw new TypeError(`normalized problem config must be buffered before claimed ${operation}: ${name}`);
     }
     return value.toString();
+}
+
+async function readStoredTestdataConfig(domainId: string, pid: number, files: ProblemDoc['data'], removed: string[] = []) {
+    const name = testdataConfigName(files.filter((file) => !removed.includes(file.name)));
+    if (!name) return '';
+    const source = await storage.get(`problem/${domainId}/${pid}/testdata/${name}`);
+    return (await readProblemTestdataConfig(source)).content.toString();
 }
 
 function publishesProblemPatch($set: Record<string, unknown>, $unset: Record<string, unknown> = {}): boolean {
@@ -4289,7 +4304,7 @@ export class ProblemModel {
         pid: number,
         testdata = false,
         testdataNames: string[] = [],
-    ): Promise<ProblemDoc | null> {
+    ): Promise<ProblemDoc> {
         const pdoc = await document.coll.findOne(
             {
                 domainId,
@@ -4304,7 +4319,7 @@ export class ProblemModel {
                     problemKind: 1,
                     codeEvaluationStatus: 1,
                     config: 1,
-                    data: 1,
+                    [testdata ? 'data' : 'additional_file']: 1,
                     structureLockedAt: 1,
                     archivedAt: 1,
                     authoringMode: 1,
@@ -4316,7 +4331,7 @@ export class ProblemModel {
             logger.error('Raw managed problem file write rejected domain=%s pid=%d names=%o', domainId, pid, testdataNames);
             throw new ValidationError('authoringMode', null, localizedErrorText`托管题文件必须使用授权写入口`);
         }
-        if (pdoc.problemKind === undefined) return null;
+        if (pdoc.problemKind === undefined) return pdoc as ProblemDoc;
         const problemKind = parseProblemKind(pdoc.problemKind);
         if (testdata && problemKind !== 'programming' && !structuredProblemUsesTestdata(problemKind, pdoc.config)) {
             throw new ValidationError('problemKind', null, localizedErrorText`结构化题不接受 testdata/config.yaml 文件写入`);
@@ -5279,9 +5294,10 @@ export class ProblemModel {
     static async addTestdata(domainId: string, pid: number, name: string, f: Readable | Buffer | string, operator = 1) {
         name = name.trim();
         if (!name) throw new ValidationError('name');
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, [name]);
-        if (revisionManaged) {
-            assertCodeEvaluationFileMutationWithTrace(revisionManaged, { type: 'upload', filename: name }, { actor: operator, stage: 'file-upload' });
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, [name]);
+        name = testdataUploadName(current.data || [], name);
+        if (current.problemKind !== undefined) {
+            assertCodeEvaluationFileMutationWithTrace(current, { type: 'upload', filename: name }, { actor: operator, stage: 'file-upload' });
         }
         f = await normalizeProblemTestdataUpload(name, f);
         const [[, fileinfo]] = await Promise.all([
@@ -5297,15 +5313,17 @@ export class ProblemModel {
         await waitForProblemTestdataObservers({ domainId, pid, actor: operator, operation: 'upload', mode: 'direct', files: [name] }, async () => {
             await parallelAllSettled('problem/addTestdata', domainId, pid, name, payload);
         });
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     static async renameTestdata(domainId: string, pid: number, file: string, newName: string, operator = 1) {
+        newName = newName.trim();
         if (file === newName) return;
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, [file, newName]);
-        if (revisionManaged) {
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, [file, newName]);
+        assertProblemFileRename(current.data || [], [file], [newName], 'testdata');
+        if (current.problemKind !== undefined) {
             assertCodeEvaluationFileMutationWithTrace(
-                revisionManaged,
+                current,
                 { type: 'rename', filename: file, newFilename: newName },
                 { actor: operator, stage: 'file-rename' },
             );
@@ -5314,8 +5332,6 @@ export class ProblemModel {
             const source = await storage.get(`problem/${domainId}/${pid}/testdata/${file}`);
             await normalizeProblemTestdataUpload(newName, source);
         }
-        const [, sdoc] = await document.getSub(domainId, document.TYPE_PROBLEM, pid, 'data', newName);
-        if (sdoc) await ProblemModel.delTestdata(domainId, pid, newName);
         const payload = { _id: newName, name: newName, lastModified: new Date() };
         await Promise.all([
             storage.rename(`problem/${domainId}/${pid}/testdata/${file}`, `problem/${domainId}/${pid}/testdata/${newName}`, operator),
@@ -5327,15 +5343,15 @@ export class ProblemModel {
                 await parallelAllSettled('problem/renameTestdata', domainId, pid, file, newName);
             },
         );
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     static async delTestdata(domainId: string, pid: number, name: string | string[], operator = 1) {
         const names = name instanceof Array ? name : [name];
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, names);
-        if (revisionManaged) {
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, names);
+        if (current.problemKind !== undefined) {
             assertCodeEvaluationFileMutationWithTrace(
-                revisionManaged,
+                current,
                 { type: 'delete', filenames: names },
                 { actor: operator, stage: 'file-delete' },
             );
@@ -5350,11 +5366,11 @@ export class ProblemModel {
         await waitForProblemTestdataObservers({ domainId, pid, actor: operator, operation: 'delete', mode: 'direct', files: names }, async () => {
             await parallelAllSettled('problem/delTestdata', domainId, pid, names);
         });
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     static async addAdditionalFile(domainId: string, pid: number, name: string, f: Readable | Buffer | string, operator = 1, skipUpload = false) {
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid);
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid);
         name = name.trim();
         const [[, fileinfo]] = await Promise.all([
             document.getSub(domainId, document.TYPE_PROBLEM, pid, 'additional_file', name),
@@ -5365,25 +5381,25 @@ export class ProblemModel {
         if (!fileinfo) await ProblemModel.push(domainId, pid, 'additional_file', { _id: name, ...payload });
         else await document.setSub(domainId, document.TYPE_PROBLEM, pid, 'additional_file', name, payload);
         await bus.emit('problem/addAdditionalFile', domainId, pid, name, payload);
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     static async renameAdditionalFile(domainId: string, pid: number, file: string, newName: string, operator = 1) {
+        newName = newName.trim();
         if (file === newName) return;
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid);
-        const [, sdoc] = await document.getSub(domainId, document.TYPE_PROBLEM, pid, 'additional_file', newName);
-        if (sdoc) await ProblemModel.delAdditionalFile(domainId, pid, newName);
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid);
+        assertProblemFileRename(current.additional_file || [], [file], [newName], 'additional_file');
         const payload = { _id: newName, name: newName, lastModified: new Date() };
         await Promise.all([
             storage.rename(`problem/${domainId}/${pid}/additional_file/${file}`, `problem/${domainId}/${pid}/additional_file/${newName}`, operator),
             document.setSub(domainId, document.TYPE_PROBLEM, pid, 'additional_file', file, payload),
         ]);
         await bus.emit('problem/renameAdditionalFile', domainId, pid, file, newName);
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     static async delAdditionalFile(domainId: string, pid: number, name: MaybeArray<string>, operator = 1) {
-        const revisionManaged = await ProblemModel.assertDirectStructureWritable(domainId, pid);
+        const current = await ProblemModel.assertDirectStructureWritable(domainId, pid);
         const names = name instanceof Array ? name : [name];
         await Promise.all([
             storage.del(
@@ -5393,7 +5409,7 @@ export class ProblemModel {
             ProblemModel.pull(domainId, pid, 'additional_file', names),
         ]);
         await bus.emit('problem/delAdditionalFile', domainId, pid, names);
-        if (revisionManaged) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
+        if (current.problemKind !== undefined) await ProblemModel.bumpDirectStructureRevision(domainId, pid);
     }
 
     private static async getClaimedProblemFiles(
@@ -5506,6 +5522,7 @@ export class ProblemModel {
         if (!name) throw new ValidationError('name');
         const claimed = await ProblemModel.getClaimedProblemFiles(claim, 'data', [name]);
         const state = claimed.doc;
+        name = testdataUploadName(state.data, name);
         assertCodeEvaluationFileMutationWithTrace(state, { type: 'upload', filename: name }, { actor: claim.actor, stage: 'file-upload' });
         const current = state.data;
         f = await normalizeProblemTestdataUpload(name, f);
@@ -5536,6 +5553,7 @@ export class ProblemModel {
 
     static async renameTestdataWithClaim(claim: ProblemWriteClaim, file: string, newName: string, operator = 1) {
         ProblemModel.assertClaimedTestdataWriteClaim(claim, 'rename');
+        newName = newName.trim();
         if (file === newName) return;
         const claimed = await ProblemModel.getClaimedProblemFiles(claim, 'data', [file, newName]);
         const state = claimed.doc;
@@ -5545,23 +5563,21 @@ export class ProblemModel {
             { actor: claim.actor, stage: 'file-rename' },
         );
         const current = state.data;
+        assertProblemFileRename(current, [file], [newName], 'testdata');
         let configMirror: string | undefined;
         if (isProblemConfigFilename(newName)) {
             const source = await storage.get(`problem/${claim.domainId}/${claim.pid}/testdata/${file}`);
             const normalized = await normalizeProblemTestdataUpload(newName, source);
             configMirror = normalizedConfigMirror(newName, normalized, 'rename');
-        } else if (isProblemConfigFilename(file)) configMirror = '';
-        if (current.some((item) => item.name === newName)) {
-            await storage.del([`problem/${claim.domainId}/${claim.pid}/testdata/${newName}`], operator);
+        } else if (isProblemConfigFilename(file)) {
+            configMirror = await readStoredTestdataConfig(claim.domainId, claim.pid, current, [file]);
         }
         await storage.rename(
             `problem/${claim.domainId}/${claim.pid}/testdata/${file}`,
             `problem/${claim.domainId}/${claim.pid}/testdata/${newName}`,
             operator,
         );
-        const next = current
-            .filter((item) => item.name !== newName)
-            .map((item) => (item.name === file ? { ...item, _id: newName, name: newName, lastModified: new Date() } : item));
+        const next = current.map((item) => (item.name === file ? { ...item, _id: newName, name: newName, lastModified: new Date() } : item));
         await ProblemModel.commitClaimedTestdataState(claim, state, next, 'rename', claimed.snapshot, configMirror);
         await waitForProblemTestdataObservers(
             {
@@ -5586,6 +5602,9 @@ export class ProblemModel {
         const state = claimed.doc;
         assertCodeEvaluationFileMutationWithTrace(state, { type: 'delete', filenames: names }, { actor: claim.actor, stage: 'file-delete' });
         const current = state.data;
+        const configMirror = names.some(isProblemConfigFilename)
+            ? await readStoredTestdataConfig(claim.domainId, claim.pid, current, names)
+            : undefined;
         await storage.del(
             names.map((item) => `problem/${claim.domainId}/${claim.pid}/testdata/${item}`),
             operator,
@@ -5596,7 +5615,7 @@ export class ProblemModel {
             current.filter((item) => !names.includes(item.name)),
             'delete',
             claimed.snapshot,
-            names.some(isProblemConfigFilename) ? '' : undefined,
+            configMirror,
         );
         await waitForProblemTestdataObservers(
             {
@@ -5631,19 +5650,16 @@ export class ProblemModel {
     }
 
     static async renameAdditionalFileWithClaim(claim: ProblemWriteClaim, file: string, newName: string, operator = 1) {
+        newName = newName.trim();
         if (file === newName) return;
         const current = (await ProblemModel.getClaimedProblemFiles(claim, 'additional_file')).doc.additional_file;
-        if (current.some((item) => item.name === newName)) {
-            await storage.del([`problem/${claim.domainId}/${claim.pid}/additional_file/${newName}`], operator);
-        }
+        assertProblemFileRename(current, [file], [newName], 'additional_file');
         await storage.rename(
             `problem/${claim.domainId}/${claim.pid}/additional_file/${file}`,
             `problem/${claim.domainId}/${claim.pid}/additional_file/${newName}`,
             operator,
         );
-        const next = current
-            .filter((item) => item.name !== newName)
-            .map((item) => (item.name === file ? { ...item, _id: newName, name: newName, lastModified: new Date() } : item));
+        const next = current.map((item) => (item.name === file ? { ...item, _id: newName, name: newName, lastModified: new Date() } : item));
         if (!(await commitProblemWriteClaimUpdate(claim, { additional_file: next } as any, {}, 'data'))) {
             throw new Error(`problem write claim ownership lost after additional-file rename: ${claim.requestId}`);
         }
@@ -5861,7 +5877,9 @@ export class ProblemModel {
                     throw localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message);
                 }
                 delSource = true;
-                await extractZip(entries, tmpdir);
+                await extractZip(entries, tmpdir, {
+                    duplicateError: (name) => new ValidationError('zip', null, localizedErrorText`目标文件名已存在：${name}`),
+                });
             } else if (fs.statSync(filepath).isDirectory()) {
                 tmpdir = filepath;
             } else {
@@ -5948,9 +5966,10 @@ export class ProblemModel {
                     const additionalFileUploads: Array<{ name: string; source: string }> = [];
                     let configPath: string | undefined;
                     const addTestdata = (name: string, source: string) => {
+                        name = name.trim();
                         if (!isProblemConfigFilename(name)) {
                             testdataUploads.push({ name, source });
-                            return;
+                            return name;
                         }
                         if (configPath) throw new ValidationError('config', null, localizedErrorText`题包中有多个测试数据配置文件，请只保留一份 config.yaml 或 config.yml`);
                         configPath = source;
@@ -5968,25 +5987,28 @@ export class ProblemModel {
                             addTestdata(filename, source);
                         }
                     }
-                    const validators: ProblemConfigFile = {};
+                    const validators = new Map<'checker' | 'interactor', string[]>();
                     for (const [entry, location] of await getFiles('output_validators')) {
                         if (!entry.isDirectory()) continue;
+                        const names: string[] = [];
                         for (const filename of await fs.readdir(location)) {
-                            if (filename === 'testlib.h') continue;
-                            addTestdata(filename, path.join(location, filename));
-                            if (isProblemConfigFilename(filename)) continue;
-                            if (entry.name === 'checker') {
-                                validators.checker_type = 'testlib';
-                                validators.checker = filename;
-                            } else if (entry.name === 'interactor') {
-                                validators.type = ProblemType.Interactive;
-                                validators.interactor = filename;
-                            }
+                            if (filename.trim() === 'testlib.h') continue;
+                            const name = addTestdata(filename, path.join(location, filename));
+                            if (name) names.push(name);
                         }
+                        if (names.length && (entry.name === 'checker' || entry.name === 'interactor')) validators.set(entry.name, names);
+                    }
+                    for (const [entry, location] of await getFiles('additional_file', 'attachments', 'statement', 'problem_statement')) {
+                        if (entry.isFile()) additionalFileUploads.push({ name: entry.name, source: location });
+                    }
+                    const root = path.join(tmpdir, i);
+                    for (const uploads of [testdataUploads, additionalFileUploads]) {
+                        assertDistinctFileTargets(uploads.map(({ name, source }) => ({ name, source: path.relative(root, source) })));
                     }
                     const originalConfig = configPath ? await readProblemTestdataConfig(configPath) : null;
-                    const config: ProblemConfigFile = { ...originalConfig?.config, ...validators };
-                    let configChanged = Object.keys(validators).length > 0;
+                    const config: ProblemConfigFile = { ...originalConfig?.config };
+                    for (const [role, names] of validators) applyImportedValidator(config, role, names, testdataUploads, langs);
+                    let configChanged = validators.size > 0;
                     if (await fs.exists(path.join(tmpdir, i, 'domjudge-problem.ini'))) {
                         const djConfig = ((await fs.readFile(path.join(tmpdir, i, 'domjudge-problem.ini'), 'utf-8')) as string)
                             .split('\n')
@@ -6005,15 +6027,13 @@ export class ProblemModel {
                         config.memory = (pdoc as any).limits.memory ? `${(pdoc as any).limits.memory}m` : config.memory || undefined;
                         configChanged = true;
                     }
-                    for (const [entry, location] of await getFiles('additional_file', 'attachments', 'statement', 'problem_statement')) {
-                        if (entry.isFile()) additionalFileUploads.push({ name: entry.name, source: location });
-                    }
                     for (const [entry] of await getFiles('attachments', 'include')) {
-                        if (!entry.isFile() || isProblemConfigFilename(entry.name)) continue;
+                        const name = entry.name.trim();
+                        if (!entry.isFile() || isProblemConfigFilename(name)) continue;
                         config.user_extra_files ||= [];
-                        config.user_extra_files = Array.from(new Set(config.user_extra_files.concat(entry.name)));
+                        config.user_extra_files = Array.from(new Set(config.user_extra_files.concat(name)));
                         config.judge_extra_files ||= [];
-                        config.judge_extra_files = Array.from(new Set(config.judge_extra_files.concat(entry.name)));
+                        config.judge_extra_files = Array.from(new Set(config.judge_extra_files.concat(name)));
                         configChanged = true;
                     }
                     const configContent = configChanged ? Buffer.from(yaml.dump(config)) : originalConfig?.content;
@@ -6198,58 +6218,34 @@ async function assertConfigTestdataEventAllowed(domainId: string, docId: number)
             docType: document.TYPE_PROBLEM,
             docId,
         },
-        { projection: { problemKind: 1 } },
+        { projection: { problemKind: 1, 'data.name': 1 } },
     );
     if (!pdoc) throw new ProblemNotFoundError(domainId, docId);
     if (pdoc.problemKind !== undefined && parseProblemKind(pdoc.problemKind) !== 'programming') {
         throw new ValidationError('name', null, localizedErrorText`结构化题配置不通过 testdata 文件修改`);
     }
+    return pdoc.data || [];
+}
+
+async function syncTestdataConfig(domainId: string, docId: number, claim?: ProblemWriteClaim) {
+    const files = await assertConfigTestdataEventAllowed(domainId, docId);
+    // Claimed writes have already committed the config and file list together.
+    if (claim) return syncUnstartedSetRawMaxForProblem(domainId, docId);
+    const config = await readStoredTestdataConfig(domainId, docId, files);
+    await ProblemModel.edit(domainId, docId, { config }, { skipStructureGuard: true });
 }
 
 export async function apply(ctx: Context) {
     await ensureManagedProblemAuthoringIndexes();
     await ensurePidNamespaceIndexes();
     ctx.on('problem/addTestdata', async (domainId, docId, name, _payload, claim?: ProblemWriteClaim) => {
-        if (!isProblemConfigFilename(name)) return;
-        await assertConfigTestdataEventAllowed(domainId, docId);
-        // Claimed writes commit testdata metadata and the config mirror in one
-        // Mongo mutation before observers run. Re-entering generic edit guards
-        // here would incorrectly reclassify this data write as content.
-        if (claim) {
-            await syncUnstartedSetRawMaxForProblem(domainId, docId);
-            return;
-        }
-        const buf = await storage.get(`problem/${domainId}/${docId}/testdata/${name}`);
-        const update = { config: (await streamToBuffer(buf)).toString() };
-        await ProblemModel.edit(domainId, docId, update, { skipStructureGuard: true });
+        if (isProblemConfigFilename(name)) await syncTestdataConfig(domainId, docId, claim);
     });
     ctx.on('problem/delTestdata', async (domainId, docId, names, claim?: ProblemWriteClaim) => {
-        if (!names.some(isProblemConfigFilename)) return;
-        await assertConfigTestdataEventAllowed(domainId, docId);
-        if (claim) {
-            await syncUnstartedSetRawMaxForProblem(domainId, docId);
-            return;
-        }
-        await ProblemModel.edit(domainId, docId, { config: '' }, { skipStructureGuard: true });
+        if (names.some(isProblemConfigFilename)) await syncTestdataConfig(domainId, docId, claim);
     });
     ctx.on('problem/renameTestdata', async (domainId, docId, file, newName, claim?: ProblemWriteClaim) => {
-        if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) {
-            await assertConfigTestdataEventAllowed(domainId, docId);
-        }
-        if (claim) {
-            if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) {
-                await syncUnstartedSetRawMaxForProblem(domainId, docId);
-            }
-            return;
-        }
-        if (isProblemConfigFilename(file)) {
-            await ProblemModel.edit(domainId, docId, { config: '' }, { skipStructureGuard: true });
-        }
-        if (isProblemConfigFilename(newName)) {
-            const buf = await storage.get(`problem/${domainId}/${docId}/testdata/${newName}`);
-            const update = { config: (await streamToBuffer(buf)).toString() };
-            await ProblemModel.edit(domainId, docId, update, { skipStructureGuard: true });
-        }
+        if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) await syncTestdataConfig(domainId, docId, claim);
     });
 }
 

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import * as YAML from 'yaml';
 import type { JudgeCase, JudgeConfig } from '../src/lib/judge-config';
 import {
   assignSequentialIds,
@@ -165,10 +166,12 @@ describe('splitTime', () => {
     expect(splitTime(' 0.5 S ')).to.deep.equal({ value: '0.5', unit: 's' });
   });
 
-  it('defaults bare numbers to seconds, unlike parseTimeMS which assumes ms', () => {
-    // Documented asymmetry: '250' means 250ms to parseTimeMS but the picker
-    // shows it as 250 seconds.
-    expect(splitTime('250')).to.deep.equal({ value: '250', unit: 's' });
+  it('uses the same units as the judge for YAML numbers and unqualified strings', () => {
+    expect(splitTime('250')).to.deep.equal({ value: '250', unit: 'ms' });
+    expect(splitTime(10.5)).to.deep.equal({ value: '10.5', unit: 'ms' });
+    expect(splitTime('10.5')).to.deep.equal({ value: '10.5', unit: 's' });
+    expect(parseTimeMS(10.5)).toBe(10.5);
+    expect(splitMemory(0)).toEqual({ value: '0', unit: 'm' });
   });
 
   it('rejects long-form units accepted by parseTimeMS', () => {
@@ -228,10 +231,8 @@ describe('parseJudgeConfig', () => {
     expect(parseJudgeConfig('   \n  ').config).to.deep.equal({ type: 'default' });
   });
 
-  it('returns an empty config for non-object yaml documents', () => {
-    expect(parseJudgeConfig('null').config).to.deep.equal({ type: 'default' });
-    expect(parseJudgeConfig('just a string').config).to.deep.equal({ type: 'default' });
-    expect(parseJudgeConfig('42').config).to.deep.equal({ type: 'default' });
+  it.each(['null', 'just a string', '42', '[]'])('reports a non-object YAML document (%s)', (source) => {
+    expect(parseJudgeConfig(source).error).toContain('YAML 对象');
   });
 
   it('reports a parse error and an empty config for malformed yaml', () => {
@@ -241,11 +242,11 @@ describe('parseJudgeConfig', () => {
     expect(result.error!.length).to.be.greaterThan(0);
   });
 
-  it('parses scalar fields and coerces numeric time and memory to strings', () => {
+  it('preserves the type of numeric limits', () => {
     const { config } = parseJudgeConfig('time: 1000\nmemory: 256\nchecker: chk.cc\nchecker_type: testlib\n');
     expect(config.type).to.equal('default');
-    expect(config.time).to.equal('1000');
-    expect(config.memory).to.equal('256');
+    expect(config.time).to.equal(1000);
+    expect(config.memory).to.equal(256);
     expect(config.checker).to.equal('chk.cc');
     expect(config.checker_type).to.equal('testlib');
   });
@@ -278,11 +279,11 @@ describe('parseJudgeConfig', () => {
     expect(config.memory_limit_rate).to.equal(undefined);
   });
 
-  it('normalizes cases, honoring the in/out aliases and coercing values to strings', () => {
+  it('normalizes case filenames while retaining numeric limits', () => {
     const { config } = parseJudgeConfig('cases:\n  - in: 1.in\n    out: 1.out\n  - input: 2\n    output: 2.out\n    time: 500\n');
     expect(config.cases).to.deep.equal([
       { input: '1.in', output: '1.out' },
-      { input: '2', output: '2.out', time: '500' },
+      { input: '2', output: '2.out', time: 500 },
     ]);
   });
 
@@ -291,12 +292,12 @@ describe('parseJudgeConfig', () => {
     expect(config.cases).to.deep.equal([{ input: 'a.in', output: '' }]);
   });
 
-  it('drops case entries that are not objects or have neither input nor output', () => {
-    const { config } = parseJudgeConfig('cases:\n  - loose string\n  - {}\n  - hint: orphan hint\n  - input: 1.in\n    output: 1.out\n');
-    expect(config.cases).to.deep.equal([{ input: '1.in', output: '1.out' }]);
+  it('reports a malformed case instead of silently deleting it', () => {
+    const { error } = parseJudgeConfig('cases:\n  - loose string\n  - input: 1.in\n    output: 1.out\n');
+    expect(error).toContain('第 1 个测试用例');
   });
 
-  it('parses hint and video metadata with boolean coercion', () => {
+  it('preserves visibility flags without boolean coercion', () => {
     const { config } = parseJudgeConfig(
       'cases:\n  - input: 1.in\n    output: 1.out\n    hint: careful\n    hintPublic: 1\n    videoUrl: https://v.example\n    videoPublic: false\n',
     );
@@ -305,7 +306,7 @@ describe('parseJudgeConfig', () => {
         input: '1.in',
         output: '1.out',
         hint: 'careful',
-        hintPublic: true,
+        hintPublic: 1,
         videoUrl: 'https://v.example',
         videoPublic: false,
       },
@@ -325,9 +326,9 @@ describe('parseJudgeConfig', () => {
     expect(config.subtasks!.map((s) => s.id)).to.deep.equal([1, 9, 3]);
   });
 
-  it('falls back to a positional id when the declared id is not a number', () => {
-    const { config } = parseJudgeConfig('subtasks:\n  - id: "7"\n    cases: []\n');
-    expect(config.subtasks![0].id).to.equal(1);
+  it.each(['"7"', 'null', '1.2'])('rejects invalid explicit ids (%s) without assigning another id', (id) => {
+    const { error } = parseJudgeConfig(`subtasks:\n  - id: ${id}\n    cases: []\n`);
+    expect(error).toContain('编号');
   });
 
   it('keeps only known subtask score modes and numeric scores', () => {
@@ -340,9 +341,8 @@ describe('parseJudgeConfig', () => {
     expect(config.subtasks![1].type).to.equal(undefined);
   });
 
-  it('coerces subtask dependency lists to finite numbers', () => {
-    const { config } = parseJudgeConfig('subtasks:\n  - if: [1, "2", bad]\n    cases: []\n');
-    expect(config.subtasks![0].if).to.deep.equal([1, 2]);
+  it.each(['[1, "2"]', '[1, bad]', '1', 'null'])('rejects malformed dependency lists (%s)', (value) => {
+    expect(parseJudgeConfig(`subtasks:\n  - if: ${value}\n    cases: []\n`).error).toContain('依赖必须是整数编号列表');
   });
 
   it('defaults a subtask without a cases list to an empty array', () => {
@@ -366,7 +366,7 @@ describe('serializeJudgeConfig', () => {
     expect(serializeJudgeConfig({ type: 'objective' })).to.equal('type: objective\n');
   });
 
-  it('prefers subtasks over cases when both are set', () => {
+  it('keeps ungrouped cases while grouping and blocks saving until they are assigned', () => {
     const config: JudgeConfig = {
       type: 'default',
       cases: [CASE_1],
@@ -374,7 +374,8 @@ describe('serializeJudgeConfig', () => {
     };
     const { config: back } = parseJudgeConfig(serializeJudgeConfig(config));
     expect(back.subtasks).to.deep.equal([{ id: 1, cases: [{ input: '2.in', output: '2.out' }] }]);
-    expect(back.cases).to.equal(undefined);
+    expect(back.cases).to.deep.equal([CASE_1]);
+    expect(validateConfig(back, FILES_12)).toMatchObject([{ level: 'error', message: expect.stringContaining('未分组') }]);
   });
 
   it('fills missing subtask ids from the position, not the next free id', () => {
@@ -391,13 +392,52 @@ describe('serializeJudgeConfig', () => {
     expect(out).to.equal('type: default\n');
   });
 
-  it('omits falsy per-case extras but keeps an explicit videoPublic false', () => {
+  it('omits blank per-case strings but keeps explicit visibility flags', () => {
     const config: JudgeConfig = {
       type: 'default',
       cases: [{ input: '1.in', output: '1.out', time: '', hint: '', hintPublic: false, videoPublic: false }],
     };
     const { config: back } = parseJudgeConfig(serializeJudgeConfig(config));
-    expect(back.cases).to.deep.equal([{ input: '1.in', output: '1.out', videoPublic: false }]);
+    expect(back.cases).to.deep.equal([{ input: '1.in', output: '1.out', hintPublic: false, videoPublic: false }]);
+  });
+
+  it('retains case points, ids and judge dependencies across limit changes and edits to one case', () => {
+    const input = {
+      time: '1s',
+      detail: 'case',
+      judge_extra_files: ['helper.h'],
+      user_extra_files: ['lib.h'],
+      checker_type: 'testlib',
+      checker: { lang: 'cc', file: 'checker.cpp' },
+      subtasks: [{
+        id: 1, type: 'sum', score: 100,
+        cases: [{ ...CASE_1, id: 2, score: 90, hintPublic: false }, { ...CASE_2, id: 1, score: 10 }],
+      }],
+    };
+    const source = `# original\n${YAML.stringify(input)}`;
+    const { config } = parseJudgeConfig(source);
+    expect(config.subtasks?.[0].cases.map((c) => c.score)).toEqual([90, 10]);
+    expect(YAML.parse(serializeJudgeConfig(config))).toEqual(input);
+    const limit = serializeJudgeConfig({ ...config, time: '2s' }, { preserveSource: source });
+    expect(YAML.parse(limit)).toEqual({ ...input, time: '2s' });
+    expect(limit).toContain('# original');
+    const reloaded = parseJudgeConfig(limit).config;
+    reloaded.subtasks![0].cases[1].hint = 'check boundaries';
+    const edited = serializeJudgeConfig(reloaded, { preserveSource: limit });
+    const expected = structuredClone(input);
+    Object.assign(expected.subtasks[0].cases[1], { hint: 'check boundaries' });
+    expect(YAML.parse(edited)).toEqual({ ...expected, time: '2s' });
+    expect(parseJudgeConfig(edited).config).toEqual(reloaded);
+  });
+
+  it('keeps flat case scores attached to the right input after reordering', () => {
+    const cases = [{ ...CASE_1, score: 90.5 }, { ...CASE_2, score: 9.5 }];
+    const source = YAML.stringify({ cases, score: 100, validator: 'validate.cpp' });
+    const config = parseJudgeConfig(source).config;
+    config.cases!.reverse();
+    expect(YAML.parse(serializeJudgeConfig(config, { preserveSource: source }))).toEqual({
+      cases: [...cases].reverse(), score: 100, validator: 'validate.cpp',
+    });
   });
 
   it('round-trips a full config through serialize and parse', () => {
@@ -455,18 +495,17 @@ describe('serializeJudgeConfig', () => {
     expect(out).to.not.include('memory');
   });
 
-  it('discards comments when the case structure changes', () => {
+  it('keeps top-level comments when the case structure changes', () => {
     const source = '# judge tuned by hand\ntime: 1s\ncases:\n  - input: 1.in\n    output: 1.out\n';
     const { config } = parseJudgeConfig(source);
     const out = serializeJudgeConfig({ ...config, cases: [...config.cases!, CASE_2] }, { preserveSource: source });
-    expect(out).to.not.include('#');
+    expect(out).to.include('# judge tuned by hand');
     const { config: back } = parseJudgeConfig(out);
     expect(back.cases).to.deep.equal([CASE_1, CASE_2]);
   });
 
-  it('falls back to full serialization when preserveSource is not a mapping', () => {
-    const out = serializeJudgeConfig({ type: 'default', time: '3s' }, { preserveSource: 'just a plain scalar' });
-    expect(out).to.equal('time: 3s\n');
+  it('reports invalid source documents instead of replacing their contents', () => {
+    expect(() => serializeJudgeConfig({ type: 'default', time: '3s' }, { preserveSource: 'just a plain scalar' })).toThrow();
   });
 });
 
@@ -560,6 +599,16 @@ describe('validateConfig', () => {
     expect(validateConfig({ type: 'default', cases: [CASE_1, CASE_2] }, FILES_12)).to.deep.equal([]);
   });
 
+  it('accepts the judge placeholder for a case without an output file', () => {
+    expect(validateConfig({ type: 'default', cases: [{ ...CASE_1, output: '/dev/null' }] }, FILES_12)).toEqual([]);
+  });
+
+  it('computes missing scores and fractional sums using the judge rules', () => {
+    const subtasks = [{ id: 4, score: 1.1, cases: [CASE_1] }, { score: 64.1, cases: [CASE_2] }, { cases: [CASE_1] }];
+    expect(validateConfig({ type: 'default', subtasks }, FILES_12)).toEqual([]);
+    expect(subtasks[2]).toEqual({ cases: [CASE_1] });
+  });
+
   it('flags missing input and output files as errors', () => {
     const issues = validateConfig({ type: 'default', cases: [{ input: 'a.in', output: 'a.out' }] }, new Set(['a.in']));
     expect(issues).to.deep.equal([{ level: 'error', message: '输出文件不存在: a.out', subtaskId: undefined }]);
@@ -580,12 +629,12 @@ describe('validateConfig', () => {
     expect(issues.every((i) => i.level === 'error')).to.equal(true);
   });
 
-  it('warns about duplicate subtask ids', () => {
+  it.each([[1, 1], [2, undefined]])('rejects duplicate effective ids (%s, %s)', (first, second) => {
     const issues = validateConfig(
-      { type: 'default', subtasks: [{ id: 1, cases: [CASE_1] }, { id: 1, cases: [CASE_2] }] },
+      { type: 'default', subtasks: [{ id: first, cases: [CASE_1] }, { id: second, cases: [CASE_2] }] },
       FILES_12,
     );
-    expect(issues).to.deep.equal([{ level: 'warning', message: '重复的 subtask id: 1' }]);
+    expect(issues).toMatchObject([{ level: 'error', message: expect.stringContaining(`子任务编号 ${first} 重复`) }]);
   });
 
   it('warns about a subtask with no cases', () => {
@@ -618,7 +667,7 @@ describe('validateConfig', () => {
       { type: 'default', subtasks: [{ id: 1, if: [99], cases: [CASE_1] }] },
       FILES_12,
     );
-    expect(issues).to.deep.equal([{ level: 'error', message: 'Subtask 1 依赖未知 subtask 99', subtaskId: 1 }]);
+    expect(issues).to.deep.equal([{ level: 'error', message: '子任务 1 依赖的子任务 99 不存在', subtaskId: 1 }]);
   });
 
   it('detects a self-dependency as a cycle', () => {
@@ -626,7 +675,7 @@ describe('validateConfig', () => {
       { type: 'default', subtasks: [{ id: 1, if: [1], cases: [CASE_1] }] },
       FILES_12,
     );
-    expect(issues).to.deep.equal([{ level: 'error', message: 'Subtask 依赖存在循环' }]);
+    expect(issues).to.deep.equal([{ level: 'error', message: '子任务 1 存在循环依赖', subtaskId: 1 }]);
   });
 
   it('detects a two-node dependency cycle', () => {
@@ -634,7 +683,7 @@ describe('validateConfig', () => {
       { type: 'default', subtasks: [{ id: 1, if: [2], cases: [CASE_1] }, { id: 2, if: [1], cases: [CASE_2] }] },
       FILES_12,
     );
-    expect(issues).to.deep.equal([{ level: 'error', message: 'Subtask 依赖存在循环' }]);
+    expect(issues).to.deep.equal([{ level: 'error', message: '子任务 1 存在循环依赖', subtaskId: 1 }]);
   });
 
   it('accepts an acyclic dependency chain', () => {

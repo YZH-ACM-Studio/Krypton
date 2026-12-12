@@ -76,10 +76,26 @@ const SubtaskMatcher: MatchRule[] = [
     },
 ];
 
+// Keep 13 decimal places for 100 points. Larger scores need a smaller
+// multiplier to keep scaled values within 15 significant decimal digits.
+function scoreScale(total: number) {
+    let scale = 1e13;
+    while (scale > 100 && Math.abs(total) * scale > 1e15) scale /= 10;
+    return scale;
+}
+
+export function addJudgeScores(a: number, b: number) {
+    const scale = scoreScale(a + b);
+    return (Math.round(a * scale) + Math.round(b * scale)) / scale;
+}
+
+export function truncateJudgeScore(score: number) {
+    const scale = scoreScale(score);
+    return Math.floor(Math.round(score * scale) / (scale / 100)) / 100;
+}
+
 function* getScore(total: number, items: readonly { score?: number }[]) {
-    // Use the finest decimal unit that keeps 100 points within Number.MAX_SAFE_INTEGER.
-    // This makes 100 - 21.1 - 39 match an explicit 39.9 exactly.
-    const scale = 1e13;
+    const scale = scoreScale(total);
     let remaining = Math.round(total * scale);
     let count = 0;
     for (const { score } of items) {
@@ -125,9 +141,64 @@ interface ReadSubtasksConfig {
     time?: number | string;
 }
 
+export class SubtaskIdError extends TypeError {
+    constructor(public position: number, public duplicateId?: number) {
+        super(duplicateId === undefined
+            ? `Invalid subtask id at position ${position}, expected an integer.`
+            : `Duplicate subtask id ${duplicateId} at position ${position}.`);
+    }
+}
+
+export class SubtaskDependencyError extends TypeError {
+    constructor(public subtaskId: number, public reason: 'invalid' | 'unknown' | 'cycle', public requiredId?: number) {
+        super({
+            invalid: `Subtask ${subtaskId} dependencies must be a list of integer ids.`,
+            unknown: `Subtask ${subtaskId} depends on unknown subtask ${requiredId}.`,
+            cycle: `Cyclic dependency at subtask ${subtaskId}.`,
+        }[reason]);
+    }
+}
+
+/** Allocate scores in id order first, then settle every prerequisite before its dependants. */
+export function orderSubtasksByDependency<T extends { id: number; if?: unknown }>(tasks: readonly T[]): T[] {
+    const byId = new Map(tasks.map((task) => [task.id, task]));
+    const visiting = new Set<number>();
+    const done = new Set<number>();
+    const ordered: T[] = [];
+    function visit(task: T) {
+        if (done.has(task.id)) return;
+        if (visiting.has(task.id)) throw new SubtaskDependencyError(task.id, 'cycle');
+        visiting.add(task.id);
+        const required = task.if === undefined ? [] : task.if;
+        if (!Array.isArray(required) || !required.every(Number.isSafeInteger)) throw new SubtaskDependencyError(task.id, 'invalid');
+        for (const id of required) {
+            const dependency = byId.get(id);
+            if (!dependency) throw new SubtaskDependencyError(task.id, 'unknown', id);
+            visit(dependency);
+        }
+        visiting.delete(task.id);
+        done.add(task.id);
+        ordered.push(task);
+    }
+    for (const task of tasks) visit(task);
+    return ordered;
+}
+
+function numberSubtasks<T extends { id?: unknown }>(subtasks: readonly T[]) {
+    const seen = new Set<number>();
+    return subtasks.map((task, index) => {
+        const position = index + 1;
+        const id = task.id === undefined ? position : task.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new SubtaskIdError(position);
+        if (seen.has(id)) throw new SubtaskIdError(position, id);
+        seen.add(id);
+        return { ...task, id };
+    });
+}
+
 export function readSubtasksFromFiles(files: string[], config: ReadSubtasksConfig) {
     const subtask: Record<number, ParsedSubtaskInput> = {};
-    for (const s of config.subtasks || []) if (s.id && Number.isSafeInteger(s.id)) subtask[s.id] = s;
+    for (const s of numberSubtasks(config.subtasks || [])) subtask[s.id] = s;
     for (const file of files) {
         let match = false;
         for (const rule of SubtaskMatcher) {
@@ -175,8 +246,8 @@ export interface NormalizedSubtask extends Required<ParsedSubtask> {
 }
 
 /** Assign the remainder in judge order without changing the source manifest's case order. */
-export function assignSubtaskScores<T extends { id?: number; score?: number }>(subtasks: readonly T[]) {
-    const ordered = [...subtasks].sort((a, b) => a.id! - b.id!);
+export function assignSubtaskScores<T extends { id?: unknown; score?: number }>(subtasks: readonly T[]) {
+    const ordered = numberSubtasks(subtasks).sort((a, b) => a.id - b.id);
     const defaults = getScore(100, ordered);
     return ordered.map((task) => ({ ...task, score: task.score || (defaults.next().value as number) }));
 }
@@ -190,12 +261,11 @@ export function normalizeSubtasks(
     timeRate = 1,
     memoryRate = 1,
 ): NormalizedSubtask[] {
-    return assignSubtaskScores(subtasks).map((s, id) => {
+    return orderSubtasksByDependency(assignSubtaskScores(subtasks)).map((s) => {
         s.cases.sort((a, b) => a.id! - b.id!);
         const { score } = s;
         const caseScore = getScore(score, s.cases);
         return {
-            id: id + 1,
             if: [],
             ...s,
             type: Object.hasOwn(s, 'type') ? s.type : 'min',

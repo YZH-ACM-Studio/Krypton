@@ -1,3 +1,4 @@
+import { isProblemConfigFilename } from '@hydrooj/common/cases';
 import { isPlainObject } from '@hydrooj/common/object-guards';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -466,7 +467,7 @@ function normalizeManifest(raw: unknown): ProblemBatchManifest {
         invariant(Array.isArray(candidate.testdata.files), `${field}.testdata.files must be an array`);
         const files = candidate.testdata.files.map((name, fileIndex) => safeFilename(name, `${field}.testdata.files[${fileIndex}]`));
         invariant(new Set(files).size === files.length, `${field}.testdata.files contains duplicates`);
-        invariant(!files.includes('config.yaml'), `${field}.testdata.files cannot use reserved name config.yaml`);
+        invariant(!files.some(isProblemConfigFilename), `${field}.testdata.files cannot use reserved name config.yaml or config.yml`);
         invariant(Array.isArray(candidate.testdata.cases) && candidate.testdata.cases.length > 0, `${field}.testdata.cases must be non-empty`);
         const cases = candidate.testdata.cases.map((testcase, caseIndex) => {
             invariant(isPlainObject(testcase), `${field}.testdata.cases[${caseIndex}] must be an object`);
@@ -651,7 +652,6 @@ export async function validateProblemBatchManifest(manifestPathInput: string): P
         const configPath = await resolveBatchPath(rootDir, entry.testdata.config, `${prefix}.testdata.config`);
         const configFile = {
             ...(await inspectFile(configPath, `${prefix}.testdata.config`, false)),
-            // Hydro's observer only treats this canonical storage name as judge configuration.
             name: 'config.yaml',
         };
         let config: any;

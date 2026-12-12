@@ -2,6 +2,7 @@ import { readStoredSetConfig } from '@hydrooj/common';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
 import { createReadStream } from 'fs';
+import { basename } from 'path';
 import { PassThrough, Readable, Writable } from 'stream';
 import { Entry, ZipReader } from '@zip.js/zip.js';
 import { readFile } from 'fs-extra';
@@ -88,6 +89,7 @@ import {
 import { contestViewerClass, loadTeacherContainerScope, teacherContestFilter, teacherSeesContest } from '../lib/container-visibility';
 import { examShowsVerdict, isExamPaperDrawEnabled, projectStudentContestTdoc, resolveExamPaperPids } from '../lib/exam-paper';
 import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigObject, parseStructuredRegionSubmission } from '../lib/problem-config';
+import { assertDistinctFileTargets, assertProblemFileRename, testdataConfigName } from '../lib/problem-testdata-files';
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { buildPracticeBar } from '../lib/practice-bar';
@@ -4076,21 +4078,22 @@ export class ProblemConfigHandler extends ProblemManageHandler {
         this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
         this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
-        const configFile = (this.pdoc.data || []).filter((i) => i.name.toLowerCase() === 'config.yaml');
+        const configFile = testdataConfigName(this.pdoc.data || []);
         this.response.body.config = '';
-        if (configFile.length > 0) {
+        if (configFile) {
             try {
                 this.response.body.config = (
-                    await streamToBuffer(await storage.get(`problem/${this.pdoc.domainId}/${this.pdoc.docId}/testdata/${configFile[0].name}`))
+                    await streamToBuffer(await storage.get(`problem/${this.pdoc.domainId}/${this.pdoc.docId}/testdata/${configFile}`))
                 ).toString();
             } catch (error) {
                 logger.error(
                     'Problem config read failed domain=%s pid=%d file=%s error=%o',
                     this.pdoc.domainId,
                     this.pdoc.docId,
-                    configFile[0].name,
+                    configFile,
                     error,
                 );
+                throw error;
             }
         }
         this.response.template = 'problem_config.html';
@@ -4179,7 +4182,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         }
         const file = this.request.files.file;
         if (!file) throw new ValidationError('file');
-        filename ||= file.originalFilename || randomstring(16);
+        filename = (filename || file.originalFilename || randomstring(16)).trim();
         if (type === 'testdata' && this.pdoc.problemKind !== undefined && this.pdoc.problemKind !== 'programming') {
             if (isProblemConfigFilename(filename)) {
                 throw new ValidationError('filename', null, localizedErrorText`结构化题配置不通过 testdata 文件修改`);
@@ -4201,14 +4204,23 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                 if (!entry.filename || entry.directory === true) continue;
                 files.push({
                     type,
-                    name: sanitize(entry.filename),
+                    name: sanitize(basename(entry.filename.replaceAll('\\', '/'))).trim(),
+                    source: entry.filename,
                     size: entry.uncompressedSize,
                     data: () => {
                         const pass = new PassThrough();
-                        entry.getData(Writable.toWeb(pass));
+                        entry.getData(Writable.toWeb(pass)).catch((error) => pass.destroy(error));
                         return pass;
                     },
                 });
+            }
+            assertDistinctFileTargets(files);
+            const config = testdataConfigName(files);
+            if (config) {
+                testdataConfigName(this.pdoc.data || []);
+                // Validate and persist the sole configuration before writing other archive entries.
+                const index = files.findIndex((entry) => entry.name === config);
+                files.unshift(...files.splice(index, 1));
             }
         } else {
             files.push({
@@ -4271,8 +4283,15 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
     @post('newNames', Types.ArrayOf(Types.Filename))
     @post('type', Types.Range(['testdata', 'additional_file']), true)
     @post('activeContainerConfirmation', Types.String, true)
-    async postRenameFiles(_domainId: string, files: string[], newNames: string[], type = 'testdata', activeContainerConfirmation?: string) {
+    async postRenameFiles(
+        _domainId: string,
+        files: string[],
+        newNames: string[],
+        type: 'testdata' | 'additional_file' = 'testdata',
+        activeContainerConfirmation?: string,
+    ) {
         const domainId = this.pdoc.domainId;
+        newNames = newNames.map((name) => name.trim());
         if (type === 'testdata' && !allowsStructuredTestdata(this.pdoc)) {
             throw new ValidationError('type', null, localizedErrorText`此结构化题不接受 testdata 文件写入`);
         }
@@ -4285,6 +4304,8 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             throw new ValidationError('newNames');
         }
         if (files.length !== newNames.length) throw new ValidationError('files', 'newNames');
+        const existing = type === 'testdata' ? this.pdoc.data : this.pdoc.additional_file;
+        assertProblemFileRename(existing || [], files, newNames, type);
         await problem.withAuthorizedDataWriteClaim(
             domainId,
             this.pdoc.docId,

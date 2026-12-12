@@ -1,6 +1,25 @@
 import { findFileSync, parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { CompilableSource, ProblemConfigFile } from './types';
 
+export function isProblemConfigFilename(name: string): boolean {
+    return /^config\.ya?ml$/i.test(name);
+}
+
+export function selectProblemConfigFilename(names: readonly string[], conflict: (names: string[]) => Error): string | undefined {
+    const configs = names.filter(isProblemConfigFilename);
+    if (configs.length > 1) throw conflict(configs);
+    return configs[0];
+}
+
+export function builtinCheckerPath(name: string) {
+    return name.includes('.') ? null : findFileSync(`@hydrooj/hydrojudge/vendor/testlib/checkers/${name}.cpp`, false);
+}
+
+export function sourceLanguageIds(file: string): string[] {
+    const parts = file.replace('@', '.').split('.');
+    return parts.slice(1).map((_, i) => parts.slice(i + 1).join('.')).reverse();
+}
+
 // eslint-disable-next-line ts/no-unused-vars
 export async function readYamlCases(cfg: ProblemConfigFile = {}, checkFile = (s: CompilableSource, errMsg: string) => s) {
     const config: any = {
@@ -10,7 +29,7 @@ export async function readYamlCases(cfg: ProblemConfigFile = {}, checkFile = (s:
     };
     const checkFileWithLang = (s: CompilableSource, errMsg: string) => {
         if (typeof s === 'string') return { lang: 'auto', file: checkFile(s, errMsg) };
-        return { lang: s.lang, file: checkFile(s.file, errMsg) };
+        return { lang: s.lang || 'auto', file: checkFile(s.file, errMsg) };
     };
     if (cfg.type === 'objective') {
         if (cfg.checker || cfg.interactor || cfg.validator) {
@@ -18,14 +37,9 @@ export async function readYamlCases(cfg: ProblemConfigFile = {}, checkFile = (s:
         }
     } else {
         if (cfg.checker) {
-            const [name, lang] = typeof cfg.checker === 'string' ? [cfg.checker, 'auto'] : [cfg.checker.file, cfg.checker.lang || 'auto'];
-            if (!name.includes('.')) {
-                config.checker = {
-                    lang,
-                    file: findFileSync(`@hydrooj/hydrojudge/vendor/testlib/checkers/${name}.cpp`, false),
-                };
-            }
-            config.checker ||= checkFileWithLang(name, 'Cannot find checker {0}.');
+            const checker = typeof cfg.checker === 'string' ? { file: cfg.checker, lang: 'auto' } : cfg.checker;
+            const builtin = builtinCheckerPath(checker.file);
+            config.checker = builtin ? { lang: checker.lang || 'auto', file: builtin } : checkFileWithLang(checker, 'Cannot find checker {0}.');
         }
         if (cfg.interactor) config.interactor = checkFileWithLang(cfg.interactor, 'Cannot find interactor {0}.');
         if (cfg.manager) config.manager = checkFileWithLang(cfg.manager, 'Cannot find Manager {0}.');

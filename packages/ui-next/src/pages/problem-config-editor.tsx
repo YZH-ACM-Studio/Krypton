@@ -4,16 +4,15 @@
  * Layout: Files / Cases / Subtasks kanban.
  * Workflow: Files → pair into Cases → assign Cases to Subtasks → set scoring & deps.
  *
- * Bidirectional sync: structured form ⇄ raw YAML. Form edits regenerate
- * the YAML (losing comments on structural changes). YAML edits, when
- * valid, push state back into the form.
+ * The form and raw editor share a draft. Form edits update changed
+ * fields in the source YAML. Invalid YAML remains editable as text.
  *
  * Responsive: the programming-editor sidebar at lg makes window-width
  * 3-column layouts fake. Files and Cases share MiniTabs beside Subtasks.
  * Mobile is a read-only notice; use the YAML tab to edit.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -80,6 +79,7 @@ import '@/lib/bootstrap';
 import '@/lib/format';
 import {
   JudgeConfig,
+  JudgeProgram,
   JudgeCase,
   JudgeSubtask,
   ProblemType,
@@ -157,18 +157,16 @@ export function ProblemConfigEditor({
   // tree strictly typed.
   const files = looseFiles as ProblemFileEntry[];
   // --- state ---
-  const [yamlText, setYamlText] = useState(initialYaml);
-  const initialParse = useMemo(() => parseJudgeConfig(initialYaml), [initialYaml]);
-  const initialSubmittedYaml = initialParse.error ? initialYaml : serializeJudgeConfig(initialParse.config, { preserveSource: initialYaml });
-  const [config, setConfig] = useState<JudgeConfig>(initialParse.config);
-  const [yamlError, setYamlError] = useState<string | undefined>(initialParse.error);
+  const initialSubmittedYaml = initialYaml.trim() ? initialYaml : 'type: default\n';
+  const [{ config, yaml: currentYaml, error: yamlError }, setDraft] = useState(() => ({
+    ...parseJudgeConfig(initialSubmittedYaml), yaml: initialSubmittedYaml,
+  }));
   const [viewMode, setViewMode] = useState<'visual' | 'yaml'>('visual');
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [saveError, setSaveError] = useState('');
   const [savedYaml, setSavedYaml] = useState(initialSubmittedYaml);
   const [draggedItem, setDraggedItem] = useState<DraggedItem | null>(null);
-  const lastSource = useRef<'form' | 'yaml'>(initialParse.error ? 'yaml' : 'form');
   const editVersion = useRef(0);
   const [mobileTab, setMobileTab] = useState<'files' | 'cases' | 'subtasks'>('files');
   // File being edited in the modal — null = closed.
@@ -181,7 +179,6 @@ export function ProblemConfigEditor({
 
   // --- file pool with classification ---
   const fileSet = useMemo(() => new Set(files.map((f) => f.name)), [files]);
-  const fileNames = useMemo(() => files.map((f) => f.name), [files]);
 
   // --- referenced files (used by some case / subtask) ---
   const usedInPairs = useMemo(() => {
@@ -195,62 +192,53 @@ export function ProblemConfigEditor({
     if (config.subtasks) for (const s of config.subtasks) pushCases(s.cases);
     if (config.cases) pushCases(config.cases);
     return used;
-  }, [config]);
+  }, [config.cases, config.subtasks]);
+  const newPairs = useMemo(() => autoPair([...fileSet].filter((name) => !usedInPairs.has(name))).pairs, [fileSet, usedInPairs]);
 
-  // --- form → yaml sync (debounced) ---
-  useEffect(() => {
-    if (lastSource.current !== 'form') return;
-    const t = setTimeout(() => {
-      const next = serializeJudgeConfig(config, { preserveSource: yamlText });
-      if (next !== yamlText) setYamlText(next);
-    }, 200);
-    return () => clearTimeout(t);
-  }, [config]);
-
-  // --- yaml → form sync (debounced) ---
   const onYamlChange = useCallback((next: string) => {
-    lastSource.current = 'yaml';
     editVersion.current += 1;
     setSaveError('');
     setSaveMsg(null);
-    setYamlText(next);
+    setViewMode('yaml');
     const parsed = parseJudgeConfig(next);
-    if (parsed.error) {
-      setYamlError(parsed.error);
-    } else {
-      setYamlError(undefined);
-      setConfig(parsed.config);
-    }
+    setDraft({ ...parsed, yaml: next, error: next.trim() ? parsed.error : '请填写评测配置。' });
   }, []);
 
   const updateConfig = useCallback((mut: (c: JudgeConfig) => JudgeConfig) => {
-    lastSource.current = 'form';
     editVersion.current += 1;
     setSaveError('');
     setSaveMsg(null);
-    setConfig((c) => mut(c));
+    setDraft((previous) => {
+      const next = mut(previous.config);
+      return { config: next, yaml: serializeJudgeConfig(next, { preserveSource: previous.yaml }) };
+    });
   }, []);
 
-  const currentYaml = lastSource.current === 'form' ? serializeJudgeConfig(config, { preserveSource: yamlText }) : yamlText;
   const dirty = currentYaml !== savedYaml;
   const navigationGuard = useUnsavedChangesGuard(dirty || saving);
 
   // --- validation ---
-  const issues = useMemo(() => validateConfig(config, fileSet), [config, fileSet]);
-  const errorCount = issues.filter((i) => i.level === 'error').length;
+  const issues = useMemo(() => yamlError ? [] : validateConfig(config, fileSet), [config, fileSet, yamlError]);
+  const requiresYaml = !!yamlError || issues.some((issue) => issue.requiresYaml);
+  const activeMode = requiresYaml ? 'yaml' : viewMode;
+  const errorCount = yamlError ? 1 : issues.filter((i) => i.level === 'error').length;
   const warnCount = issues.filter((i) => i.level === 'warning').length;
 
   // --- save ---
   const handleSave = useCallback(async () => {
-    const confirmation = await dataGuard.confirm('保存评测配置', 'files-upload');
-    if (!confirmation) return;
+    if (saving || errorCount) return;
     const savedVersion = editVersion.current;
     const submittedYaml = currentYaml;
+    const confirmation = await dataGuard.confirm('保存评测配置', 'files-upload');
+    if (!confirmation) return;
+    if (editVersion.current !== savedVersion) {
+      setSaveError('确认期间评测配置已更改，请核对后重新保存。');
+      return;
+    }
     setSaving(true);
     setSaveError('');
     setSaveMsg(null);
     try {
-      if (submittedYaml !== yamlText) setYamlText(submittedYaml);
       const formData = new FormData();
       formData.append('operation', 'upload_file');
       formData.append('type', 'testdata');
@@ -273,7 +261,7 @@ export function ProblemConfigEditor({
     } finally {
       setSaving(false);
     }
-  }, [currentYaml, dataGuard, problemUrl, yamlText]);
+  }, [currentYaml, dataGuard, problemUrl, saving, errorCount]);
 
   // --- drag handlers ---
   // Activation distance was 4px — that's so small that even an accidental
@@ -347,7 +335,7 @@ export function ProblemConfigEditor({
       const nextId = (existing.length ? Math.max(...existing.map((s) => s.id ?? 0)) : 0) + 1;
       const newSt: JudgeSubtask = { id: nextId, score: 0, type: 'min', cases: [] };
       const newConfig: JudgeConfig = { ...cfg, subtasks: [...existing, newSt] };
-      if (cfg.cases) delete newConfig.cases;
+      if (!cfg.subtasks?.length) delete newConfig.cases;
       return newConfig;
     });
   };
@@ -359,7 +347,7 @@ export function ProblemConfigEditor({
       const nextSubs = [...existing, newSt];
       const out: JudgeConfig = { ...cfg, subtasks: nextSubs };
       if (cfg.cases) {
-        out.cases = cfg.cases.filter((c) => !cases.some((cc) => cc.input === c.input && cc.output === c.output));
+        out.cases = cfg.cases.filter((c) => !cases.includes(c));
         if (out.cases.length === 0) delete out.cases;
       }
       return out;
@@ -412,7 +400,7 @@ export function ProblemConfigEditor({
               OK
             </Badge>
           )}
-          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving}>
+          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving || errorCount > 0}>
             <Save />
             {saving ? '保存中…' : dirty ? '保存修改' : '保存'}
           </Button>
@@ -432,10 +420,10 @@ export function ProblemConfigEditor({
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <MiniTabs
           size="sm"
-          value={viewMode}
+          value={activeMode}
           onValueChange={(v) => setViewMode(v as 'visual' | 'yaml')}
           items={[
-            { value: 'visual', label: '可视化' },
+            { value: 'visual', label: '可视化', disabled: requiresYaml },
             { value: 'yaml', label: '原始 YAML' },
           ]}
         />
@@ -448,7 +436,8 @@ export function ProblemConfigEditor({
         )}
       </div>
 
-      {viewMode === 'yaml' ? (
+      {issues.length > 0 ? <IssuesPanel issues={issues} /> : null}
+      {activeMode === 'yaml' ? (
         // ── YAML mode: full-width KryptonIDE simple editor on the raw text
         <Panel
           as="div"
@@ -462,7 +451,7 @@ export function ProblemConfigEditor({
               mode="simple"
               langs={[]}
               defaultLang="yaml"
-              value={yamlText}
+              value={currentYaml}
               onValueChange={onYamlChange}
               minHeight={420}
               className="h-full rounded-none border-0"
@@ -482,13 +471,6 @@ export function ProblemConfigEditor({
               <p>可切到「原始 YAML」标签直接编辑。</p>
             </div>
           </Panel>
-
-          {/* Issues panel */}
-          {issues.length > 0 ? (
-            <div className="shrink-0">
-              <IssuesPanel issues={issues} />
-            </div>
-          ) : null}
 
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={onDragStart} onDragEnd={onDragEnd}>
             <div className="hidden min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] gap-3 sm:grid">
@@ -519,10 +501,9 @@ export function ProblemConfigEditor({
                       removeCase={removeCase}
                       updateCase={updateCase}
                       addSubtaskFromCases={addSubtaskFromCases}
-                      autoPairAll={() => {
-                        const result = autoPair(fileNames);
-                        updateConfig((cfg) => ({ ...cfg, cases: result.pairs, subtasks: undefined }));
-                      }}
+                      autoPairUnused={newPairs.length
+                        ? () => updateConfig((cfg) => ({ ...cfg, cases: [...(cfg.cases || []), ...newPairs] }))
+                        : undefined}
                     />
                   )}
                 </div>
@@ -588,7 +569,7 @@ function BasicConfigStrip({
           {/* Global score mode only applies when there are NO subtasks —
               each subtask carries its own `type`. Hiding it under that
               condition removes a confusing always-visible global switch. */}
-          {!config.subtasks || config.subtasks.length <= 0 ? (
+          {!config.subtasks?.length && typeof config.score !== 'number' ? (
             <Field label="扁平算分模式">
               <SimpleSelect
                 value={config.score || ''}
@@ -916,11 +897,11 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-function FilePicker({ value, files, onChange }: { value: string; files: ProblemFileEntry[]; onChange: (v: string) => void }) {
+function FilePicker({ value, files, onChange }: { value: JudgeProgram; files: ProblemFileEntry[]; onChange: (v: JudgeProgram) => void }) {
   return (
     <SimpleSelect
-      value={value}
-      onValueChange={onChange}
+      value={typeof value === 'string' ? value : value.file}
+      onValueChange={(file) => onChange(file && typeof value !== 'string' ? { ...value, file } : file)}
       size="sm"
       placeholder="— 选择文件 —"
       options={[{ value: '', label: '— 选择文件 —' }, ...files.map((f) => ({ value: f.name, label: f.name }))]}
@@ -941,7 +922,7 @@ function DurationInput({
   size = 'sm',
   disabled,
 }: {
-  value?: string;
+  value?: string | number;
   onChange: (next: string | undefined) => void;
   placeholder?: string;
   className?: string;
@@ -986,7 +967,7 @@ function MemoryInput({
   size = 'sm',
   disabled,
 }: {
-  value?: string;
+  value?: string | number;
   onChange: (next: string | undefined) => void;
   placeholder?: string;
   className?: string;
@@ -1255,7 +1236,7 @@ function CasesColumn({
   removeCase,
   updateCase,
   addSubtaskFromCases,
-  autoPairAll,
+  autoPairUnused,
 }: {
   config: JudgeConfig;
   fileSet: Set<string>;
@@ -1263,7 +1244,7 @@ function CasesColumn({
   removeCase: (idx: number, stid?: number) => void;
   updateCase: (idx: number, patch: Partial<JudgeCase>, stid?: number) => void;
   addSubtaskFromCases: (cases: JudgeCase[]) => void;
-  autoPairAll: () => void;
+  autoPairUnused?: () => void;
 }) {
   const flatCases = config.cases || [];
   const hasSubtasks = (config.subtasks?.length || 0) > 0;
@@ -1301,7 +1282,14 @@ function CasesColumn({
       }
       actions={
         <>
-          <Button type="button" size="sm" variant="secondary" onClick={autoPairAll} title="按命名自动配对所有文件">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={autoPairUnused}
+            disabled={!autoPairUnused}
+            title={autoPairUnused ? '只配对未使用的文件' : '没有可配对的未使用文件'}
+          >
             自动配对
           </Button>
           <Button type="button" size="sm" variant="secondary" onClick={() => addCase({ input: '', output: '' })}>
@@ -1340,7 +1328,7 @@ function CasesColumn({
             so that cases dragged back from a subtask don't vanish into thin air. */}
         {hasSubtasks ? (
           <div className="rounded-md border border-dashed border-line bg-surface-sunken p-3 text-center text-2xs text-fg-subtle">
-            已使用 Subtask 分组。拖文件到右侧测试点；从测试点拖回的用例会暂存在下方"未分组"区。
+            自动配对的新用例会放在下方的「未分组」区。拖到右侧测试点后即可保存。
           </div>
         ) : null}
         {!hasSubtasks && flatCases.length === 0 ? (
@@ -1396,8 +1384,8 @@ function CaseRow({
     id: `case:${stid ?? 'flat'}:${idx}`,
     data: { kind: 'case', case: c, fromStid: stid, fromIdx: idx } satisfies DraggedItem,
   });
-  const inputMissing = c.input && !fileSet.has(c.input);
-  const outputMissing = c.output && !fileSet.has(c.output);
+  const inputMissing = c.input && c.input !== '/dev/null' && !fileSet.has(c.input);
+  const outputMissing = c.output && c.output !== '/dev/null' && !fileSet.has(c.output);
 
   // Two drop slots: input + output
   const { setNodeRef: dropInputRef, isOver: overInput } = useDroppable({
@@ -1494,7 +1482,7 @@ function CaseRow({
             />
           </label>
           <label className="flex items-center gap-1.5 sm:col-span-2">
-            <Switch checked={!!c.hintPublic} onChange={() => onUpdate({ hintPublic: !c.hintPublic })} />
+            <Switch checked={c.hintPublic === true} onChange={(e) => onUpdate({ hintPublic: e.target.checked })} />
             <span className="text-2xs text-fg-subtle">提示对学生可见。函数题和编程题提交后就能看到；其它题型在比赛结束前不显示。</span>
           </label>
           <label className="space-y-1 sm:col-span-2">
@@ -1508,7 +1496,7 @@ function CaseRow({
             />
           </label>
           <label className="flex items-center gap-1.5 sm:col-span-2">
-            <Switch checked={c.videoPublic ?? !!c.hintPublic} onChange={() => onUpdate({ videoPublic: !(c.videoPublic ?? !!c.hintPublic) })} />
+            <Switch checked={(c.videoPublic ?? c.hintPublic) === true} onChange={(e) => onUpdate({ videoPublic: e.target.checked })} />
             <span className="text-2xs text-fg-subtle">视频对外公开（未单独设置时跟随提示的公开状态）</span>
           </label>
         </div>
@@ -1639,8 +1627,9 @@ function SubtaskEditor({
           <Input
             type="number"
             size="sm"
+            step="any"
             value={subtask.score ?? ''}
-            onChange={(e) => onUpdate({ score: e.target.value === '' ? undefined : Number.parseInt(e.target.value, 10) })}
+            onChange={(e) => onUpdate({ score: e.target.value === '' ? undefined : e.target.valueAsNumber })}
             placeholder="分数"
             aria-label="分数"
             className="w-16 shrink-0"

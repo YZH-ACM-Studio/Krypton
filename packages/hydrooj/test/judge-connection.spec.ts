@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
-import { it } from 'node:test';
+import { dirname } from 'node:path';
+import { it, type TestContext } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { STATUS } from '@hydrooj/common';
+import { sleep } from '@hydrooj/utils';
 import type { Task } from '../src/interface';
 
 const Module = require('node:module');
 const original = Module._load;
 const judgePath = require.resolve('../src/handler/judge');
+const clock = { sleep };
 const failures: unknown[][] = [];
 const records = {
-    async update(_domain: string, _id: ObjectId, fields: object) { return { _id, ...fields }; },
+    async update(_domain: string, _id: ObjectId, fields: object, _push?: object, _unset?: object, _inc?: object, _opts?: { onlyIfUnjudged?: boolean }) {
+        return { _id, ...fields };
+    },
     async reset() { return {}; },
 };
 const queue = {
@@ -23,6 +28,7 @@ let judge: typeof import('../src/handler/judge');
 try {
     Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
         if (parent?.filename !== judgePath) return original.call(this, request, parent, isMain);
+        if (request === '@hydrooj/utils') return clock;
         if (request === '../model/builtin') return { STATUS };
         if (request === '../model/record') return records;
         if (request === '../model/task') return queue;
@@ -56,6 +62,137 @@ function connection() {
 function job(): Task {
     return { _id: new ObjectId(), priority: 0, type: 'judge', rid: new ObjectId(), domainId: 'test' };
 }
+
+function recordWrites(t: TestContext) {
+    const state: { status?: number; score?: number; judgeAt?: Date } = {};
+    const writes = t.mock.method(records, 'update', async (...args: Parameters<typeof records.update>) => {
+        const [, _id, fields, , , , options] = args;
+        if (options?.onlyIfUnjudged && state.judgeAt) return null;
+        Object.assign(state, fields);
+        return { _id, ...state };
+    });
+    return { state, writes };
+}
+
+for (const reset of [false, true]) {
+    it(`checks the stored result on timeout during postJudge (teacher reset=${reset})`, { timeout: 2000 }, async (t) => {
+        t.mock.method(clock, 'sleep', async () => {});
+        const { state } = recordWrites(t);
+        const handler = connection();
+        const task = job();
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+        post.mock.mockImplementationOnce(async () => {
+            started.resolve();
+            await release.promise;
+        });
+        const first = handler.newTask(task);
+        await handler.message({ key: 'end', rid: String(task.rid), status: STATUS.STATUS_ACCEPTED, score: 100 });
+        await started.promise;
+        try {
+            const judged = state.judgeAt;
+            if (reset) Object.assign(state, { judgeAt: null, status: STATUS.STATUS_WAITING, score: 0 });
+            await handler.newTask({ ...job(), rid: task.rid });
+            assert.equal(state.status, reset ? STATUS.STATUS_SYSTEM_ERROR : STATUS.STATUS_ACCEPTED);
+            assert.equal(state.score, reset ? 0 : 100);
+            assert.ok(state.judgeAt);
+            if (!reset) assert.equal(state.judgeAt, judged);
+            assert.equal(post.mock.callCount(), reset ? 2 : 1);
+        } finally {
+            release.resolve();
+            await first;
+        }
+        assert.deepEqual(Object.keys(handler.tasks), []);
+    });
+}
+
+it('lets a queued terminal write finish without racing it with a timeout', { timeout: 2000 }, async (t) => {
+    t.mock.method(clock, 'sleep', async () => {});
+    const handler = connection();
+    const task = job();
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const { state, writes } = recordWrites(t);
+    const release = Promise.withResolvers<void>();
+    writes.mock.mockImplementationOnce(async () => {
+        await release.promise;
+        return null;
+    });
+    const first = handler.newTask(task);
+    await handler.message({ key: 'end', rid: String(task.rid), status: STATUS.STATUS_ACCEPTED, score: 100 });
+    try {
+        await handler.newTask({ ...job(), rid: task.rid });
+        assert.equal(post.mock.callCount(), 0);
+    } finally {
+        release.resolve();
+        await first;
+    }
+    assert.equal(post.mock.callCount(), 1);
+    assert.equal(state.status, STATUS.STATUS_ACCEPTED);
+    assert.equal(state.score, 100);
+});
+
+it('drains delayed progress and end after timing out a run that never finished', { timeout: 2000 }, async (t) => {
+    t.mock.method(clock, 'sleep', async () => {});
+    const handler = connection();
+    const task = job();
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const { state } = recordWrites(t);
+    const first = handler.newTask(task);
+    await handler.newTask({ ...job(), rid: task.rid });
+    await handler.message({ key: 'next', rid: String(task.rid), status: STATUS.STATUS_JUDGING });
+    await handler.message({ key: 'end', rid: String(task.rid), status: STATUS.STATUS_ACCEPTED, score: 100 });
+    await first;
+    assert.equal(state.status, STATUS.STATUS_SYSTEM_ERROR);
+    assert.equal(state.score, 0);
+    assert.equal(post.mock.callCount(), 1);
+    assert.deepEqual(Object.keys(handler.tasks), []);
+});
+
+it('keeps the practice run identifier on a timed out replacement task', { timeout: 2000 }, async (t) => {
+    t.mock.method(clock, 'sleep', async () => {});
+    const handler = connection();
+    const task = job();
+    const write = t.mock.method(records, 'update', async () => null);
+    const first = handler.newTask({ ...task, setPractice: { run: 'first' } });
+    await handler.newTask({ ...job(), rid: task.rid, setPractice: { run: 'second' } });
+    assert.deepEqual(write.mock.calls.at(-1)?.arguments[6], { judgeRun: 'second', onlyIfUnjudged: true });
+    await handler.message({ key: 'end', rid: String(task.rid), nop: true });
+    await first;
+});
+
+for (const reset of [false, true]) {
+    it(`only marks an unjudged record when the failed run never sends end (reset=${reset})`, { timeout: 2000 }, async (t) => {
+        t.mock.method(clock, 'sleep', async () => {});
+        const handler = connection();
+        const task = job();
+        const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+        const { state, writes } = recordWrites(t);
+        writes.mock.mockImplementationOnce(async () => { throw new Error('write failed'); });
+        await assert.rejects(handler.newTask(task), /write failed/);
+        assert.ok(state.judgeAt);
+        if (reset) Object.assign(state, { judgeAt: null, status: STATUS.STATUS_WAITING, score: 45 });
+        const judged = state.judgeAt;
+        await handler.newTask({ ...job(), rid: task.rid });
+        assert.equal(state.status, STATUS.STATUS_SYSTEM_ERROR);
+        assert.equal(state.score, 0);
+        assert.ok(state.judgeAt);
+        if (!reset) assert.equal(state.judgeAt, judged);
+        assert.equal(post.mock.callCount(), reset ? 2 : 1);
+    });
+}
+
+it('truncates scores to cents without dropping exact decimal cents', async (t) => {
+    const handler = connection();
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    for (const score of [0.29, 0.299]) {
+        const task = job();
+        const result = handler.newTask(task);
+        await handler.message({ key: 'end', rid: String(task.rid), status: STATUS.STATUS_WRONG_ANSWER, score });
+        await result;
+    }
+    assert.deepEqual(post.mock.calls.map((call) => call.arguments[0].score), [0.29, 0.29]);
+});
 
 for (const stage of ['progress', 'end', 'postJudge']) {
     it(`releases the connection slot after failure in ${stage} and accepts the next task`, { timeout: 2000 }, async (t) => {
@@ -146,4 +283,109 @@ it('does not requeue or regrade a terminal message during disconnect', { timeout
     await Promise.all([handler.message(message), handler.message(message), handler.cleanup(), pending]);
     assert.equal(post.mock.callCount(), 1);
     assert.equal(reset.mock.callCount(), 0);
+});
+
+// Load the built-in host and run real objective submissions without starting a sandbox.
+interface BuiltinConsumer {
+    handle: (task: Task) => Promise<void>;
+    destroyOnError: boolean;
+}
+async function builtinConsumers() {
+    const path = require.resolve('../../hydrojudge/src/hosts/builtin');
+    const sourceDir = dirname(dirname(path));
+    const consumers = new Map<string, BuiltinConsumer>();
+    const runtime = {
+        JudgeResultCallbackContext: judge.JudgeResultCallbackContext,
+        RecordModel: {
+            async get() {
+                return {
+                    source: 'test/1', lang: '_', code: 'main: C', meta: {}, data: [],
+                    config: { type: 'objective', answers: { main: ['C', 100, { kind: 'single', choices: ['A', 'B', 'C'] }] } },
+                };
+            },
+        },
+        TaskModel: {
+            consume({ type }: Task, handle: BuiltinConsumer['handle'], destroyOnError = true) {
+                consumers.set(type, { handle, destroyOnError });
+            },
+        },
+        db: { collection: () => ({ updateOne: async () => undefined }) },
+    };
+    let host;
+    try {
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename.startsWith(sourceDir)) {
+                if (request === 'hydrooj') return runtime;
+                if (request.endsWith('/config')) return { getConfig: (key: string) => key === 'parallelism' ? 1 : undefined };
+            }
+            if (parent?.filename === path) {
+                if (request === '@hydrooj/utils') return { fs: { ensureDir: async () => undefined } };
+                if (request === '@hydrooj/utils/lib/sysinfo') return { async get() { return { mid: 'test' }; } };
+                if (request === 'hydrooj/src/model/setting' || request === '../tracing') return {};
+                if (request === '../info') return { compilerVersions: async () => ({}), stackSize: async () => 0 };
+            }
+            return original.call(this, request, parent, isMain);
+        };
+        host = require(path);
+    } finally {
+        Module._load = original;
+        delete require.cache[path];
+    }
+    await host.apply({ inject() {}, on() {}, broadcast() {}, effect(register: () => void) { register(); } });
+    return consumers;
+}
+
+for (const stage of ['next', 'end', 'postJudge']) {
+    it(`finishes built-in writes and keeps accepting tasks after a failure in ${stage}`, { timeout: 2000 }, async (t) => {
+        const consumers = await builtinConsumers();
+        const { handle } = consumers.get('judge')!;
+        const { state, writes } = recordWrites(t);
+        const failure = new Error(stage);
+        const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+        if (stage === 'postJudge') post.mock.mockImplementationOnce(async () => { throw failure; });
+        else writes.mock.mockImplementationOnce(async () => { throw failure; }, stage === 'next' ? 1 : 2);
+        const task = job();
+        await assert.rejects(handle(task), failure);
+        assert.equal(state.status, stage === 'postJudge' ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_SYSTEM_ERROR);
+        assert.equal(state.score, stage === 'postJudge' ? 100 : 0);
+        assert.equal(post.mock.callCount(), 1);
+        assert.ok(failures.some((args) => args.includes(String(task.rid)) && args.includes(stage) && args.includes(failure)));
+        assert.equal(consumers.get('judge')?.destroyOnError, false);
+        assert.equal(consumers.get('generate')?.destroyOnError, false);
+        await handle(job());
+        assert.equal(post.mock.callCount(), 2);
+        assert.equal(state.status, STATUS.STATUS_ACCEPTED);
+    });
+}
+
+it('holds the built-in slot until postJudge finishes', { timeout: 2000 }, async (t) => {
+    const { handle } = (await builtinConsumers()).get('judge')!;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {
+        started.resolve();
+        await release.promise;
+    });
+    let finished = false;
+    const result = handle(job()).then(() => { finished = true; });
+    await started.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    try {
+        assert.equal(finished, false);
+    } finally {
+        release.resolve();
+        await result;
+    }
+});
+
+it('finishes a built-in no-op rejudge without counting the score again', { timeout: 2000 }, async (t) => {
+    const { handle } = (await builtinConsumers()).get('judge')!;
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const { JudgeTask } = require('../../hydrojudge/src/task');
+    t.mock.method(JudgeTask.prototype, 'doSubmission', async function rejudge(this: InstanceType<typeof JudgeTask>) {
+        this.next({ status: STATUS.STATUS_ACCEPTED });
+        this.end({ nop: true });
+    });
+    await handle(job());
+    assert.equal(post.mock.callCount(), 0);
 });

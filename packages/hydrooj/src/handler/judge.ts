@@ -4,7 +4,7 @@ import yaml from 'js-yaml';
 import { omit } from 'lodash';
 import { ObjectId } from 'mongodb';
 import sanitize from 'sanitize-filename';
-import { JudgeMeta, JudgeResultBody, ProblemConfigFile, TestCase } from '@hydrooj/common';
+import { JudgeMeta, JudgeResultBody, ProblemConfigFile, TestCase, truncateJudgeScore } from '@hydrooj/common';
 import { sleep } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, BadRequestError, FileLimitExceededError, ForbiddenError, ProblemIsReferencedError, ValidationError } from '../error';
@@ -56,7 +56,7 @@ function processPayload(body: Partial<JudgeResultBody>) {
         $push.compilerTexts = body.compilerText;
     }
     if (body.status) $set.status = body.status;
-    if (Number.isFinite(body.score)) $set.score = Math.floor(body.score * 100) / 100;
+    if (Number.isFinite(body.score)) $set.score = truncateJudgeScore(body.score);
     if (Number.isFinite(body.time)) $set.time = body.time;
     if (Number.isFinite(body.memory)) $set.memory = body.memory;
     if (body.progress !== undefined) $set.progress = body.progress;
@@ -85,7 +85,7 @@ export class JudgeResultCallbackContext {
         public readonly task: Omit<Task, '_id'> & { type: string },
     ) {
         this.meta = (task.meta as JudgeMeta) || {};
-        // Built-in reporters may consume only individual writes. Remote connections await the entire task.
+        // Individual writes can fail before the consumer awaits completion.
         this.completion.promise.catch((error) => {
             logger.error('Judge callback failed domain=%s rid=%s stage=%s error=%o', task.domainId, String(task.rid), this.stage, error);
         });
@@ -183,6 +183,10 @@ export class JudgeResultCallbackContext {
         return !this.closing;
     }
 
+    get writingEnd() {
+        return this.closing && this.stage !== 'postJudge';
+    }
+
     async markWriteFailed() {
         if (this.stage !== 'next' && this.stage !== 'end') return;
         this.closing = true;
@@ -237,9 +241,9 @@ export class JudgeResultCallbackContext {
         }
     }
 
-    end(body?: Partial<JudgeResultBody>) {
+    end(body?: Partial<JudgeResultBody>, onlyIfUnjudged = false) {
         return this.enqueue('end', async () => {
-            this.completion.resolve(body ? await this._end(body) : null);
+            this.completion.resolve(body ? await this._end(body, onlyIfUnjudged) : null);
         });
     }
 
@@ -375,7 +379,16 @@ export class JudgeConnectionHandler extends ConnectionHandler {
         const context = new JudgeResultCallbackContext(this.ctx, t);
         for (let i = 0; !this.disconnected && (this.tasks[rid] || this.draining.has(rid)); i++) {
             if (i === 300) {
-                await context.end({ message: 'Wait for previous judge timeout', status: STATUS.STATUS_SYSTEM_ERROR });
+                const previous = this.tasks[rid];
+                const sameRun = previous && previous.task.setPractice?.run === t.setPractice?.run;
+                logger.error('Judge dispatch timed out domain=%s rid=%s draining=%s awaitingEnd=%s',
+                    t.domainId, rid, this.draining.has(rid), previous?.awaitingEnd);
+                // Never race a queued end. During postJudge a teacher may already have reset the record.
+                if (sameRun && previous.writingEnd) return;
+                const drain = sameRun && previous.awaitingEnd;
+                if (drain) this.draining.add(rid);
+                const reporter = drain ? previous : context;
+                await reporter.end({ message: 'Wait for previous judge timeout', status: STATUS.STATUS_SYSTEM_ERROR, score: 0 }, true);
                 return;
             }
             await sleep(1000);

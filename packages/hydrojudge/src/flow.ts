@@ -1,5 +1,5 @@
 import Queue from 'p-queue';
-import { JudgeResultBody, NormalizedCase, NormalizedSubtask, STATUS } from '@hydrooj/common';
+import { addJudgeScores, JudgeResultBody, NormalizedCase, NormalizedSubtask, STATUS } from '@hydrooj/common';
 import { getConfig } from './config';
 import { FormatError } from './error';
 import { Context, ContextSubTask } from './judge/interface';
@@ -10,12 +10,20 @@ interface Task {
 }
 
 const Score = {
-    sum: (a: number, b: number) => a + b,
+    sum: addJudgeScores,
     max: Math.max,
     min: Math.min,
 };
 
-function judgeSubtask(subtask: NormalizedSubtask, sid: string, judgeCase: Task['judgeCase']) {
+// Normalization puts prerequisites first. A failed group keeps its own
+// partial credit, while every group that depends on it is excluded.
+function propagateDependencyFailure(ctx: Context, subtask: NormalizedSubtask) {
+    if (!subtask.if?.some((id) => ctx.failed[id])) return false;
+    ctx.failed[subtask.id] = true;
+    return true;
+}
+
+function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) {
     return async (ctx: Context) => {
         subtask.type ||= 'min';
         const ctxSubtask = {
@@ -32,7 +40,7 @@ function judgeSubtask(subtask: NormalizedSubtask, sid: string, judgeCase: Task['
                         ctx.errored ||
                         (subtask.type === 'min' && ctxSubtask.score === 0) ||
                         (subtask.type === 'max' && ctxSubtask.score === subtask.score) ||
-                        (subtask.if || []).filter((i) => ctx.failed[i]).length
+                        subtask.if?.some((id) => ctx.failed[id])
                             ? {
                                   id: subtask.cases[cid].id,
                                   status: STATUS.STATUS_CANCELED,
@@ -51,7 +59,7 @@ function judgeSubtask(subtask: NormalizedSubtask, sid: string, judgeCase: Task['
                     if (res?.status !== STATUS.STATUS_CANCELED) {
                         ctxSubtask.score = Score[ctxSubtask.subtask.type](ctxSubtask.score, res.score);
                         ctxSubtask.status = Math.max(ctxSubtask.status, res.status);
-                        if (ctxSubtask.status > STATUS.STATUS_ACCEPTED) ctx.failed[sid] = true;
+                        if (ctxSubtask.status > STATUS.STATUS_ACCEPTED) ctx.failed[subtask.id] = true;
                         ctx.total_time += res.time;
                         ctx.total_memory = Math.max(ctx.total_memory, res.memory);
                     }
@@ -67,7 +75,6 @@ function judgeSubtask(subtask: NormalizedSubtask, sid: string, judgeCase: Task['
             ctx.errored = true;
             throw e;
         }
-        ctx.total_status = Math.max(ctx.total_status, ctxSubtask.status);
         return {
             type: ctxSubtask.subtask.type,
             score: ctxSubtask.score,
@@ -78,6 +85,8 @@ function judgeSubtask(subtask: NormalizedSubtask, sid: string, judgeCase: Task['
 
 export const runFlow = async (ctx: Context, task: Task) => {
     if (!ctx.config.subtasks.length) throw new FormatError('Problem data not found.');
+    const empty = ctx.config.subtasks.find((subtask) => !subtask.cases.length);
+    if (empty) throw new FormatError('Subtask {0} has no test cases.', [empty.id]);
     ctx.next({ status: STATUS.STATUS_COMPILING });
     await task.compile();
     ctx.next({ status: STATUS.STATUS_JUDGING, progress: 0 });
@@ -99,34 +108,25 @@ export const runFlow = async (ctx: Context, task: Task) => {
         const res = await runner(ctx, ctxSubtask, runner);
         if (res) ctx.next({ case: res });
         if (res?.status !== STATUS.STATUS_ACCEPTED) {
-            const totalScore = Math.sum(ctx.config.subtasks.map((i) => i.score));
-            ctx.end({
-                status: STATUS.STATUS_HACKED,
-                score: totalScore - subtask.score,
-            });
+            ctx.failed[subtask.id] = true;
+            for (const item of ctx.config.subtasks) {
+                if (item === subtask || propagateDependencyFailure(ctx, item)) continue;
+                ctx.total_score = addJudgeScores(ctx.total_score, item.score);
+            }
+            ctx.end({ status: STATUS.STATUS_HACKED, score: ctx.total_score });
         } else {
             ctx.next({ status: STATUS.STATUS_ACCEPTED });
             ctx.end({ nop: true });
         }
     } else {
+        const results = await Promise.all(ctx.config.subtasks.map((value) => judgeSubtask(value, task.judgeCase)(ctx)));
         const infos = {};
-        await Promise.all(
-            Object.entries(ctx.config.subtasks).map(async ([key, value]) => {
-                const sid = value.id?.toString() || key;
-                infos[sid] = await judgeSubtask(value, sid, task.judgeCase)(ctx);
-            }),
-        );
-        for (const [key, value] of Object.entries(ctx.config.subtasks)) {
-            let effective = true;
-            const sid = value.id?.toString() || key;
-            for (const required of value.if || []) {
-                if (ctx.failed[required.toString()]) effective = false;
-            }
-            if (effective) ctx.total_score += infos[sid].score;
-            else {
-                ctx.failed[sid] = true;
-                delete infos[sid];
-            }
+        for (const [index, value] of ctx.config.subtasks.entries()) {
+            if (propagateDependencyFailure(ctx, value)) continue;
+            const result = results[index];
+            infos[value.id] = result;
+            ctx.total_score = addJudgeScores(ctx.total_score, result.score);
+            ctx.total_status = Math.max(ctx.total_status, result.status);
         }
         ctx.end({
             status: ctx.total_status,

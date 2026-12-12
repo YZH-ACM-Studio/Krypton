@@ -1,6 +1,7 @@
 import { basename, join } from 'path';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase } from '@hydrooj/common';
+import { sourceLanguageIds } from '@hydrooj/common/cases';
 import { findFileSync, fs } from '@hydrooj/utils';
 import readCases from './cases';
 import checkers from './checkers';
@@ -285,12 +286,9 @@ export class JudgeTask {
         if (!file.startsWith('/')) file = join(this.folder, file);
         let lang;
         if (langId === 'auto') {
-            const s = file.replace('@', '.').split('.');
-            langId = s.pop();
-            while (s.length) {
+            for (langId of sourceLanguageIds(file)) {
                 lang = this.session.getLang(langId, false);
                 if (lang) break;
-                langId = `${s.pop()}.${langId}`;
             }
         } else lang = this.session.getLang(langId, false);
         if (!lang) throw new FormatError(`Unknown ${type} language.`);

@@ -18,14 +18,13 @@ import { langs } from 'hydrooj/src/model/setting';
 import { getConfig } from '../config';
 import { SystemError } from '../error';
 import { compilerVersions, stackSize } from '../info';
-import { Session } from '../interface';
-import { Context } from '../judge/interface';
+import { JudgeRequest, Session } from '../interface';
 import logger from '../log';
 import { versionCheck } from '../sandbox';
 import { JudgeTask } from '../task';
 import { initTracing } from '../tracing';
 
-const session: Session = {
+const session: Omit<Session, 'getReporter'> = {
     config: { detail: getConfig('detail') },
     async fetchFile(namespace, files) {
         if (namespace === null) {
@@ -39,13 +38,6 @@ const session: Session = {
             await StorageModel.get(`problem/${namespace}/testdata/${key}`, target);
         }
         return null;
-    },
-    getReporter(t: Context) {
-        const reporter = new JudgeResultCallbackContext(app, t.request);
-        return {
-            next: (a) => reporter.next(a),
-            end: (a) => reporter.end(a),
-        };
     },
     getLang(lang: string, doThrow = true) {
         if (SettingModel.langs[lang]) return SettingModel.langs[lang];
@@ -79,7 +71,22 @@ export async function apply(ctx: HydroContext) {
             logger.debug('Record not found: %o', t);
             return;
         }
-        await new JudgeTask(session, JSON.parse(JSON.stringify(Object.assign(rdoc, t)))).handle().catch(logger.error);
+        const request: JudgeRequest = JSON.parse(JSON.stringify({ ...rdoc, ...t }));
+        const reporter = new JudgeResultCallbackContext(ctx, request);
+        const job = new JudgeTask({
+            ...session,
+            getReporter: () => ({
+                next: (body) => { reporter.next(body); },
+                end: (body) => { reporter.end(body.nop ? undefined : body); },
+            }),
+        }, request);
+        await job.handle();
+        try {
+            await reporter;
+        } catch (error) {
+            await reporter.markWriteFailed();
+            throw error;
+        }
     };
     const parallelism = getConfig('parallelism');
     async function collectInfo() {
@@ -88,7 +95,7 @@ export async function apply(ctx: HydroContext) {
         await coll.updateOne({ mid: info.mid, type: 'server' }, { $set: { compilers, stackSize: size } }, { upsert: true });
     }
     ctx.effect(() => {
-        const taskConsumer = TaskModel.consume({ type: 'judge' }, handle, true, parallelism);
+        const taskConsumer = TaskModel.consume({ type: 'judge' }, handle, false, parallelism);
         collectInfo();
         const dispose = ctx.on('system/setting', () => {
             taskConsumer.setConcurrency(getConfig('parallelism'));
@@ -100,7 +107,7 @@ export async function apply(ctx: HydroContext) {
         };
     });
     ctx.effect(() => {
-        const generateConsumer = TaskModel.consume({ type: 'generate' }, handle);
+        const generateConsumer = TaskModel.consume({ type: 'generate' }, handle, false);
         return () => generateConsumer.destroy();
     });
     collectInfo();

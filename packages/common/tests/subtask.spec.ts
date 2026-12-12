@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { normalizeSubtasks, readSubtasksFromFiles } from '../subtask';
+import { addJudgeScores, normalizeSubtasks, readSubtasksFromFiles, truncateJudgeScore } from '../subtask';
 
 interface Info {
     subtask: number;
@@ -38,6 +38,34 @@ describe('single case', () => {
     });
 });
 describe('subtask', () => {
+    it('assigns missing ids from the original position before sorting and distributing scores', () => {
+        const tasks = [3, undefined, 1].map((id) => ({ id, type: 'min' as const, cases: [] }));
+        const parts = normalizeSubtasks(tasks, (name) => name);
+        expect(parts.map(({ id, score }) => [id, score])).to.deep.equal([[1, 33], [2, 33], [3, 34]]);
+        expect(tasks.map(({ id }) => id)).to.deep.equal([3, undefined, 1]);
+    });
+
+    it('allocates the remainder by id before ordering groups for dependency settlement', () => {
+        const tasks = [[2], [3], []].map((required) => ({ type: 'min' as const, if: required, cases: [] }));
+        const parts = normalizeSubtasks(tasks, (name) => name);
+        expect(parts.map(({ id, score }) => [id, score])).to.deep.equal([[3, 34], [2, 33], [1, 33]]);
+    });
+
+    it('rejects duplicate ids before they can overwrite a subtask in the automatic file mapping', () => {
+        const subtasks = [{ id: 2 }, {}];
+        expect(() => readSubtasksFromFiles(['2_1.in', '2_1.out'], { subtasks })).to.throw(/duplicate subtask id 2/i);
+    });
+
+    it('truncates in decimal units without rounding a true sub-cent score up', () => {
+        expect([0.29, 0.299, 0.2899999999999, 99.99999999999999].map(truncateJudgeScore)).to.deep.equal([0.29, 0.29, 0.28, 100]);
+    });
+
+    it('keeps exact cents when the configured maximum exceeds 100', () => {
+        expect(addJudgeScores(256.16, 0)).to.equal(256.16);
+        expect(truncateJudgeScore(512.06)).to.equal(512.06);
+        expect(truncateJudgeScore(512.069)).to.equal(512.06);
+    });
+
     it('keeps the full sum when an explicit case leaves a fractional remainder', () => {
         const [task] = normalizeSubtasks([{ type: 'sum', score: 10, cases: [{ score: 2.5 }, {}, {}] }], (name) => name);
         expect(task.cases.map((testcase) => testcase.score)).to.deep.equal([2.5, 3, 4.5]);

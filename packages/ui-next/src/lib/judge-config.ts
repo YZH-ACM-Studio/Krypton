@@ -4,36 +4,47 @@
  *
  * Hydro's judge config supports both a flat `cases` list and grouped
  * `subtasks`, plus per-case time/memory overrides, dependency `if`,
- * checker/interactor configuration, and language whitelists. This module
- * models all of that as structured state, with a best-effort round-trip
- * to YAML.
+ * checker/interactor configuration, and language whitelists. Preserve
+ * fields the form does not edit, including data attached to a moved case.
  */
 
+import {
+  addJudgeScores,
+  assignSubtaskScores,
+  isRecord,
+  orderSubtasksByDependency,
+  ProblemType as HydroProblemType,
+  SubtaskDependencyError,
+  SubtaskIdError,
+} from '@hydrooj/common';
 import * as YAML from 'yaml';
 
 /* ────────────────────────────────────────────────────────────────── */
 /*  Types                                                             */
 /* ────────────────────────────────────────────────────────────────── */
 
-export type ProblemType = 'default' | 'objective' | 'submit_answer' | 'interactive' | 'communication' | 'program_fill' | 'function';
+export type ProblemType = `${HydroProblemType}`;
 
 export type CheckerType = 'default' | 'strict' | 'float' | 'lemon' | 'syzoj' | 'testlib' | 'custom';
 
 export type ScoreMode = 'sum' | 'min' | 'max';
+export type JudgeProgram = string | { file: string; lang?: string };
 
 export interface JudgeCase {
+  id?: number;
+  score?: number;
   input: string;
   output: string;
-  time?: string;
-  memory?: string;
+  time?: string | number;
+  memory?: string | number;
   /** PTA-style hint shown next to this case in the record (judge) detail. */
   hint?: string;
-  /** Author intent: may students see this hint (practice / after contest). */
-  hintPublic?: boolean;
+  /** Keep the YAML value unchanged. Only boolean true grants visibility. */
+  hintPublic?: unknown;
   /** Per-test-point explainer video link, shown next to the hint. */
   videoUrl?: string;
   /** Author intent for the video link; absent = follow hintPublic. */
-  videoPublic?: boolean;
+  videoPublic?: unknown;
 }
 
 export interface JudgeSubtask {
@@ -41,8 +52,8 @@ export interface JudgeSubtask {
   id?: number;
   score?: number;
   type?: ScoreMode;
-  time?: string;
-  memory?: string;
+  time?: string | number;
+  memory?: string | number;
   /** dependency: ids of subtasks that must pass first */
   if?: number[];
   cases: JudgeCase[];
@@ -50,22 +61,22 @@ export interface JudgeSubtask {
 
 export interface JudgeConfig {
   type: ProblemType;
-  time?: string;
-  memory?: string;
-  checker?: string;
+  time?: string | number;
+  memory?: string | number;
+  checker?: JudgeProgram;
   checker_type?: CheckerType | string;
   /** for checker_type='float' */
   float_relative?: number;
   float_absolute?: number;
-  /** default score aggregation when no subtasks defined */
-  score?: ScoreMode;
+  /** Keep numeric scores in YAML when the form offers a score mode. */
+  score?: ScoreMode | number;
   /** allowed languages (empty = all) */
   langs?: string[];
 
   // Interactive / communication
-  interactor?: string;
-  user?: string;
-  manager?: string;
+  interactor?: JudgeProgram;
+  user?: JudgeProgram;
+  manager?: JudgeProgram;
 
   // Submit answer
   filename?: string;
@@ -78,7 +89,7 @@ export interface JudgeConfig {
   time_limit_rate?: Record<string, number>;
   memory_limit_rate?: Record<string, number>;
 
-  // The actual problem data — only ONE of cases/subtasks is used by hydrojudge.
+  // Both may be present while grouping cases. Save only one of the two forms.
   cases?: JudgeCase[];
   subtasks?: JudgeSubtask[];
 }
@@ -88,8 +99,9 @@ export interface JudgeConfig {
 /* ────────────────────────────────────────────────────────────────── */
 
 /** Parse a hydro time string ('1s', '1500ms', '0.5s') → milliseconds, or null. */
-export function parseTimeMS(input: string | undefined | null): number | null {
+export function parseTimeMS(input: string | number | undefined | null): number | null {
   if (input == null) return null;
+  if (typeof input === 'number') return Number.isFinite(input) ? input : null;
   const s = String(input).trim().toLowerCase();
   if (!s) return null;
   // Allow bare numbers; default unit ms
@@ -103,7 +115,7 @@ export function parseTimeMS(input: string | undefined | null): number | null {
 }
 
 /** Parse a hydro memory string ('256m', '512k', '1g') → megabytes (float), or null. */
-export function parseMemoryMB(input: string | undefined | null): number | null {
+export function parseMemoryMB(input: string | number | undefined | null): number | null {
   if (input == null) return null;
   const s = String(input).trim().toLowerCase();
   if (!s) return null;
@@ -142,17 +154,19 @@ export function formatMemory(mb: number | null | undefined, preferUnit?: 'k' | '
  * Split a Hydro time string into `{ value: number, unit: 'ms' | 's' }`
  * for the dual-input picker. Empty/invalid → `{ value: '', unit: 's' }`.
  */
-export function splitTime(input: string | undefined | null): { value: string; unit: 'ms' | 's' } {
+export function splitTime(input: string | number | undefined | null): { value: string; unit: 'ms' | 's' } {
+  if (typeof input === 'number') return { value: String(input), unit: 'ms' };
   if (!input) return { value: '', unit: 's' };
   const s = String(input).trim().toLowerCase();
   const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(ms|s)?$/);
   if (!m) return { value: '', unit: 's' };
-  const unit = (m[2] === 'ms' ? 'ms' : 's') as 'ms' | 's';
+  const unit = m[2] === 'ms' || (!m[2] && Number.isSafeInteger(Number(m[1]))) ? 'ms' : 's';
   return { value: m[1], unit };
 }
 
 /** Split a Hydro memory string into `{ value, unit: 'k'|'m'|'g' }`. */
-export function splitMemory(input: string | undefined | null): { value: string; unit: 'k' | 'm' | 'g' } {
+export function splitMemory(input: string | number | undefined | null): { value: string; unit: 'k' | 'm' | 'g' } {
+  if (typeof input === 'number') return { value: String(input), unit: 'm' };
   if (!input) return { value: '', unit: 'm' };
   const s = String(input).trim().toLowerCase();
   const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*([bkmg]|kb|mb|gb)?$/);
@@ -175,130 +189,105 @@ export function joinMemory(value: string, unit: 'k' | 'm' | 'g'): string | undef
 /*  Parsing                                                           */
 /* ────────────────────────────────────────────────────────────────── */
 
-/**
- * Untrusted shapes produced by `YAML.parse` before normalization. Scalar
- * fields the code forwards verbatim are typed optimistically (the runtime
- * tolerates any truthy value there); everything else stays `unknown` and is
- * narrowed/coerced at the use site.
- */
-interface RawJudgeCase {
-  input?: unknown;
-  in?: unknown;
-  output?: unknown;
-  out?: unknown;
-  time?: unknown;
-  memory?: unknown;
-  hint?: unknown;
-  hintPublic?: unknown;
-  videoUrl?: unknown;
-  videoPublic?: unknown;
-}
-
-interface RawJudgeSubtask {
-  id?: unknown;
-  score?: unknown;
-  type?: ScoreMode;
-  time?: unknown;
-  memory?: unknown;
-  if?: unknown;
-  cases?: unknown;
-}
-
-interface RawJudgeConfig {
-  type?: unknown;
-  time?: unknown;
-  memory?: unknown;
-  checker?: string;
-  checker_type?: CheckerType | string;
-  score?: ScoreMode;
-  langs?: unknown;
-  interactor?: string;
-  user?: string;
-  manager?: string;
-  filename?: string;
-  float_relative?: unknown;
-  float_absolute?: unknown;
-  time_limit_rate?: unknown;
-  memory_limit_rate?: unknown;
-  cases?: unknown;
-  subtasks?: unknown;
-}
-
 export function parseJudgeConfig(yaml: string): { config: JudgeConfig; error?: string } {
-  if (!yaml.trim()) {
-    return { config: emptyConfig() };
-  }
+  if (!yaml.trim()) return { config: emptyConfig() };
   try {
-    const raw: RawJudgeConfig | null | undefined = YAML.parse(yaml);
-    if (!raw || typeof raw !== 'object') return { config: emptyConfig() };
-    const config: JudgeConfig = {
-      type: (raw.type || 'default') as ProblemType,
-      time: typeof raw.time === 'string' ? raw.time : raw.time != null ? String(raw.time) : undefined,
-      memory: typeof raw.memory === 'string' ? raw.memory : raw.memory != null ? String(raw.memory) : undefined,
-      checker: raw.checker || undefined,
-      checker_type: raw.checker_type || undefined,
-      score: raw.score && ['sum', 'min', 'max'].includes(raw.score) ? raw.score : undefined,
-      langs: Array.isArray(raw.langs) ? raw.langs.map(String) : undefined,
-      interactor: raw.interactor || undefined,
-      user: raw.user || undefined,
-      manager: raw.manager || undefined,
-      filename: raw.filename || undefined,
-    };
-    if (typeof raw.float_relative === 'number') config.float_relative = raw.float_relative;
-    if (typeof raw.float_absolute === 'number') config.float_absolute = raw.float_absolute;
-    if (raw.time_limit_rate && typeof raw.time_limit_rate === 'object') {
-      const map: Record<string, number> = {};
-      for (const [k, v] of Object.entries(raw.time_limit_rate)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > 0) map[k] = n;
-      }
-      if (Object.keys(map).length) config.time_limit_rate = map;
-    }
-    if (raw.memory_limit_rate && typeof raw.memory_limit_rate === 'object') {
-      const map: Record<string, number> = {};
-      for (const [k, v] of Object.entries(raw.memory_limit_rate)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > 0) map[k] = n;
-      }
-      if (Object.keys(map).length) config.memory_limit_rate = map;
-    }
-    if (Array.isArray(raw.cases)) config.cases = raw.cases.map(normalizeCase).filter(Boolean) as JudgeCase[];
-    if (Array.isArray(raw.subtasks)) {
-      config.subtasks = raw.subtasks.map((s: RawJudgeSubtask | null, i: number) => normalizeSubtask(s, i + 1)).filter(Boolean) as JudgeSubtask[];
-    }
-    return { config };
-  } catch (err) {
-    return { config: emptyConfig(), error: (err as Error | undefined)?.message || String(err) };
+    return { config: normalizeConfig(YAML.parse(yaml)) };
+  } catch (error) {
+    return { config: emptyConfig(), error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-function normalizeCase(raw: RawJudgeCase | null | undefined): JudgeCase | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const input = raw.input || raw.in || '';
-  const output = raw.output || raw.out || '';
-  if (!input && !output) return null;
-  const c: JudgeCase = { input: String(input), output: String(output) };
-  if (raw.time != null) c.time = String(raw.time);
-  if (raw.memory != null) c.memory = String(raw.memory);
-  if (typeof raw.hint === 'string' && raw.hint) c.hint = raw.hint;
-  if (raw.hintPublic != null) c.hintPublic = !!raw.hintPublic;
-  if (typeof raw.videoUrl === 'string' && raw.videoUrl) c.videoUrl = raw.videoUrl;
-  if (raw.videoPublic != null) c.videoPublic = !!raw.videoPublic;
-  return c;
+function readProgram(value: unknown, key: string): JudgeProgram | undefined {
+  if (value == null || value === '') return undefined;
+  if (typeof value === 'string') return value;
+  if (isRecord(value) && typeof value.file === 'string' && (value.lang === undefined || typeof value.lang === 'string')) {
+    return { ...value, file: value.file, lang: value.lang };
+  }
+  throw new TypeError(`${key} 必须是文件名或含 file 的配置对象`);
 }
 
-function normalizeSubtask(raw: RawJudgeSubtask | null | undefined, fallbackId: number): JudgeSubtask | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const cases = Array.isArray(raw.cases) ? (raw.cases.map(normalizeCase).filter(Boolean) as JudgeCase[]) : [];
-  const out: JudgeSubtask = {
-    id: typeof raw.id === 'number' ? raw.id : fallbackId,
-    cases,
+function rates(value: unknown): Record<string, number> | undefined {
+  if (!isRecord(value)) return undefined;
+  const entries = Object.entries(value).map(([key, v]) => [key, Number(v)] as const).filter(([, v]) => Number.isFinite(v) && v > 0);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function scoreMode(value: unknown): ScoreMode | undefined {
+  return value === 'sum' || value === 'min' || value === 'max' ? value : undefined;
+}
+
+function readLimit(value: unknown): string | number {
+  if (typeof value === 'string' || typeof value === 'number') return value;
+  throw new TypeError('时间和内存限制必须是数值或带单位的字符串');
+}
+
+function normalizeConfig(raw: unknown): JudgeConfig {
+  if (!isRecord(raw)) throw new TypeError('评测配置必须是 YAML 对象');
+  const {
+    type: rawType = HydroProblemType.Default, time, memory, checker, checker_type, score, langs, interactor, user, manager, filename,
+    float_relative, float_absolute, time_limit_rate, memory_limit_rate, cases, subtasks, ...other
+  } = raw;
+  const type = Object.values(HydroProblemType).find((value) => value === rawType);
+  if (!type) throw new TypeError('无法识别评测配置中的题目类型');
+  const config: JudgeConfig = {
+    ...other,
+    type,
+    time: time == null ? undefined : readLimit(time),
+    memory: memory == null ? undefined : readLimit(memory),
+    checker: readProgram(checker, 'checker'),
+    checker_type: typeof checker_type === 'string' ? checker_type : undefined,
+    score: typeof score === 'number' ? score : scoreMode(score),
+    langs: Array.isArray(langs) ? langs.map(String) : undefined,
+    interactor: readProgram(interactor, 'interactor'),
+    user: readProgram(user, 'user'),
+    manager: readProgram(manager, 'manager'),
+    filename: typeof filename === 'string' ? filename : undefined,
   };
-  if (typeof raw.score === 'number') out.score = raw.score;
-  if (raw.type && ['min', 'sum', 'max'].includes(raw.type)) out.type = raw.type;
-  if (raw.time != null) out.time = String(raw.time);
-  if (raw.memory != null) out.memory = String(raw.memory);
-  if (Array.isArray(raw.if)) out.if = raw.if.map(Number).filter(Number.isFinite);
+  if (typeof float_relative === 'number') config.float_relative = float_relative;
+  if (typeof float_absolute === 'number') config.float_absolute = float_absolute;
+  const timeRates = rates(time_limit_rate);
+  const memoryRates = rates(memory_limit_rate);
+  if (timeRates) config.time_limit_rate = timeRates;
+  if (memoryRates) config.memory_limit_rate = memoryRates;
+  if (cases !== undefined) config.cases = normalizeCases(cases);
+  if (subtasks !== undefined) {
+    if (!Array.isArray(subtasks)) throw new TypeError('subtasks 必须是数组');
+    config.subtasks = subtasks.map(normalizeSubtask);
+  }
+  return config;
+}
+
+function normalizeCases(cases: unknown): JudgeCase[] {
+  if (!Array.isArray(cases)) throw new TypeError('cases 必须是数组');
+  return cases.map((raw: unknown, index) => {
+    if (!isRecord(raw)) throw new TypeError(`第 ${index + 1} 个测试用例必须是对象`);
+    const { input, output, in: src, out: dest, id, score, time, memory, hint, videoUrl, ...other } = raw;
+    const c: JudgeCase = { ...other, input: String(input ?? src ?? ''), output: String(output ?? dest ?? '') };
+    if (typeof id === 'number') c.id = id;
+    if (typeof score === 'number') c.score = score;
+    if (time != null) c.time = readLimit(time);
+    if (memory != null) c.memory = readLimit(memory);
+    if (typeof hint === 'string' && hint) c.hint = hint;
+    if (typeof videoUrl === 'string' && videoUrl) c.videoUrl = videoUrl;
+    return c;
+  });
+}
+
+function normalizeSubtask(raw: unknown, index: number): JudgeSubtask {
+  if (!isRecord(raw)) throw new TypeError(`第 ${index + 1} 个子任务必须是对象`);
+  const { id = index + 1, score, type, time, memory, if: deps, cases = [], ...other } = raw;
+  if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new TypeError(`第 ${index + 1} 个子任务的编号必须是安全整数`);
+  const out: JudgeSubtask = { ...other, id, cases: normalizeCases(cases) };
+  if (typeof score === 'number') out.score = score;
+  const mode = scoreMode(type);
+  if (mode) out.type = mode;
+  if (time != null) out.time = readLimit(time);
+  if (memory != null) out.memory = readLimit(memory);
+  if (deps !== undefined) {
+    if (!Array.isArray(deps) || !deps.every(Number.isSafeInteger)) throw new TypeError(`子任务 ${id} 的依赖必须是整数编号列表`);
+    out.if = deps;
+  }
   return out;
 }
 
@@ -310,100 +299,44 @@ export function emptyConfig(): JudgeConfig {
 /*  Serializing                                                       */
 /* ────────────────────────────────────────────────────────────────── */
 
-export function serializeJudgeConfig(config: JudgeConfig, opts?: { preserveSource?: string }): string {
-  const obj: Record<string, unknown> = {};
-  if (config.type && config.type !== 'default') obj.type = config.type;
-  if (config.time) obj.time = config.time;
-  if (config.memory) obj.memory = config.memory;
-  if (config.score) obj.score = config.score;
-  if (config.checker_type) obj.checker_type = config.checker_type;
-  if (config.checker) obj.checker = config.checker;
-  if (typeof config.float_relative === 'number') obj.float_relative = config.float_relative;
-  if (typeof config.float_absolute === 'number') obj.float_absolute = config.float_absolute;
-  if (config.interactor) obj.interactor = config.interactor;
-  if (config.user) obj.user = config.user;
-  if (config.manager) obj.manager = config.manager;
-  if (config.filename) obj.filename = config.filename;
-  if (config.langs && config.langs.length > 0) obj.langs = config.langs;
-  if (config.time_limit_rate && Object.keys(config.time_limit_rate).length > 0) {
-    obj.time_limit_rate = config.time_limit_rate;
-  }
-  if (config.memory_limit_rate && Object.keys(config.memory_limit_rate).length > 0) {
-    obj.memory_limit_rate = config.memory_limit_rate;
-  }
-
-  if (config.subtasks && config.subtasks.length > 0) {
-    obj.subtasks = config.subtasks.map((s, i) => {
-      const out: Record<string, unknown> = { id: s.id ?? i + 1 };
-      if (typeof s.score === 'number') out.score = s.score;
-      if (s.type) out.type = s.type;
-      if (s.time) out.time = s.time;
-      if (s.memory) out.memory = s.memory;
-      if (s.if && s.if.length > 0) out.if = s.if;
-      out.cases = s.cases.map(caseToObj);
-      return out;
-    });
-  } else if (config.cases && config.cases.length > 0) {
-    obj.cases = config.cases.map(caseToObj);
-  }
-
-  // Default type='default' is implicit; only emit when non-default for terseness.
-  if (Object.keys(obj).length === 0) obj.type = config.type;
-
-  // If we have an original yaml source and only top-level scalars changed,
-  // try a partial rewrite to keep comments. For structural changes (cases /
-  // subtasks rewritten) we fall through to full serialization.
-  if (opts?.preserveSource) {
-    try {
-      const doc = YAML.parseDocument(opts.preserveSource);
-      const oldTop: Record<string, unknown> = doc.toJS() || {};
-      const structuralChange =
-        JSON.stringify(oldTop.cases || []) !== JSON.stringify(obj.cases || []) ||
-        JSON.stringify(oldTop.subtasks || []) !== JSON.stringify(obj.subtasks || []);
-      if (!structuralChange) {
-        // Update only scalar fields in-place; preserve comments.
-        const scalarKeys = [
-          'type',
-          'time',
-          'memory',
-          'score',
-          'checker',
-          'checker_type',
-          'float_relative',
-          'float_absolute',
-          'interactor',
-          'user',
-          'manager',
-          'filename',
-          'langs',
-          'time_limit_rate',
-          'memory_limit_rate',
-        ];
-        for (const k of scalarKeys) {
-          if (obj[k] !== undefined && oldTop[k] !== obj[k]) {
-            doc.set(k, obj[k]);
-          } else if (obj[k] === undefined && oldTop[k] !== undefined) {
-            doc.delete(k);
-          }
-        }
-        return doc.toString();
-      }
-    } catch {
-      /* fall through to full serialize */
-    }
-  }
-  return YAML.stringify(obj, { lineWidth: 0 });
+function caseFields(c: JudgeCase) {
+  const row = { ...c };
+  if (row.time === '') delete row.time;
+  if (row.memory === '') delete row.memory;
+  if (!row.hint) delete row.hint;
+  if (!row.videoUrl) delete row.videoUrl;
+  return row;
 }
 
-function caseToObj(c: JudgeCase): Record<string, unknown> {
-  const o: Record<string, unknown> = { input: c.input, output: c.output };
-  if (c.time) o.time = c.time;
-  if (c.memory) o.memory = c.memory;
-  if (c.hint) o.hint = c.hint;
-  if (c.hintPublic) o.hintPublic = true;
-  if (c.videoUrl) o.videoUrl = c.videoUrl;
-  if (c.videoPublic != null) o.videoPublic = c.videoPublic;
-  return o;
+function configFields(config: JudgeConfig): Record<string, unknown> {
+  const { type, cases, subtasks, langs, time_limit_rate, memory_limit_rate, ...other } = config;
+  const obj: Record<string, unknown> = { ...other };
+  for (const key of Object.keys(obj)) if (obj[key] === undefined) delete obj[key];
+  if (type !== 'default') obj.type = type;
+  if (langs?.length) obj.langs = langs;
+  if (time_limit_rate && Object.keys(time_limit_rate).length) obj.time_limit_rate = time_limit_rate;
+  if (memory_limit_rate && Object.keys(memory_limit_rate).length) obj.memory_limit_rate = memory_limit_rate;
+  if (cases?.length) obj.cases = cases.map(caseFields);
+  if (subtasks?.length) obj.subtasks = assignSequentialIds(subtasks).map((s) => ({ ...s, cases: s.cases.map(caseFields) }));
+  return obj;
+}
+
+export function serializeJudgeConfig(config: JudgeConfig, opts?: { preserveSource?: string }): string {
+  const fields = configFields(config);
+  if (!opts?.preserveSource?.trim()) {
+    return YAML.stringify(Object.keys(fields).length ? fields : emptyConfig(), { lineWidth: 0 });
+  }
+
+  // Compare the form projections so implied defaults and untouched YAML nodes keep their original representation.
+  const doc = YAML.parseDocument(opts.preserveSource);
+  if (doc.errors.length) throw doc.errors[0];
+  const before = configFields(normalizeConfig(doc.toJS()));
+  for (const key of new Set([...Object.keys(before), ...Object.keys(fields)])) {
+    if (JSON.stringify(before[key]) === JSON.stringify(fields[key])) continue;
+    if (Object.hasOwn(fields, key)) doc.set(key, fields[key]);
+    else doc.delete(key);
+  }
+  return doc.toString();
 }
 
 /* ────────────────────────────────────────────────────────────────── */
@@ -531,6 +464,7 @@ function naturalStemCompare(a: string, b: string): number {
 export interface ValidationIssue {
   level: 'error' | 'warning' | 'info';
   message: string;
+  requiresYaml?: boolean;
   /** which subtask id is affected (optional) */
   subtaskId?: number;
 }
@@ -538,50 +472,47 @@ export interface ValidationIssue {
 export function validateConfig(config: JudgeConfig, fileSet: Set<string>): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
-  const referencedFiles = new Set<string>();
-  if (config.checker) referencedFiles.add(config.checker);
-  if (config.interactor) referencedFiles.add(config.interactor);
-  if (config.user) referencedFiles.add(config.user);
-  if (config.manager) referencedFiles.add(config.manager);
-
   const checkCases = (cases: JudgeCase[], stid?: number) => {
     for (const c of cases) {
-      if (c.input && !fileSet.has(c.input)) {
+      if (c.input && c.input !== '/dev/null' && !fileSet.has(c.input)) {
         issues.push({ level: 'error', message: `输入文件不存在: ${c.input}`, subtaskId: stid });
       }
-      if (c.output && !fileSet.has(c.output)) {
+      if (c.output && c.output !== '/dev/null' && !fileSet.has(c.output)) {
         issues.push({ level: 'error', message: `输出文件不存在: ${c.output}`, subtaskId: stid });
       }
-      if (c.input) referencedFiles.add(c.input);
-      if (c.output) referencedFiles.add(c.output);
     }
   };
 
   if (config.subtasks && config.subtasks.length > 0) {
-    let totalScore = 0;
-    const ids = new Set<number>();
-    for (const st of config.subtasks) {
-      if (st.id != null) {
-        if (ids.has(st.id)) issues.push({ level: 'warning', message: `重复的 subtask id: ${st.id}` });
-        ids.add(st.id);
+    if (config.cases?.length) {
+      issues.push({ level: 'error', message: '还有未分组的用例，请将它们加入子任务或移除后保存。' });
+    }
+    let subtasks;
+    try {
+      subtasks = orderSubtasksByDependency(assignSubtaskScores(config.subtasks));
+    } catch (error) {
+      if (error instanceof SubtaskDependencyError) {
+        const { reason, subtaskId, requiredId } = error;
+        const message = {
+          cycle: `子任务 ${subtaskId} 存在循环依赖`,
+          unknown: `子任务 ${subtaskId} 依赖的子任务 ${requiredId} 不存在`,
+          invalid: `子任务 ${subtaskId} 的依赖必须是整数编号列表`,
+        }[reason];
+        return [{ level: 'error', message, subtaskId }];
       }
+      if (!(error instanceof SubtaskIdError)) throw error;
+      const message = error.duplicateId === undefined
+        ? `第 ${error.position} 个子任务的编号必须是安全整数`
+        : `子任务编号 ${error.duplicateId} 重复，请在原始 YAML 中修改编号。`;
+      return [{ level: 'error', message, requiresYaml: true }];
+    }
+    let totalScore = 0;
+    for (const st of subtasks) {
       if (st.cases.length === 0) {
         issues.push({ level: 'warning', message: `Subtask ${st.id ?? '?'} 没有测试用例`, subtaskId: st.id });
       }
       checkCases(st.cases, st.id);
-      if (typeof st.score === 'number') totalScore += st.score;
-    }
-    // Cycle / unknown dep detection
-    for (const st of config.subtasks) {
-      if (!st.if) continue;
-      for (const dep of st.if) {
-        if (!ids.has(dep)) {
-          issues.push({ level: 'error', message: `Subtask ${st.id} 依赖未知 subtask ${dep}`, subtaskId: st.id });
-        }
-      }
-    }
-    if (config.subtasks.length > 0 && hasCycle(config.subtasks)) {
-      issues.push({ level: 'error', message: 'Subtask 依赖存在循环' });
+      totalScore = addJudgeScores(totalScore, st.score);
     }
     if (totalScore > 0 && totalScore !== 100) {
       issues.push({ level: 'warning', message: `总分为 ${totalScore}，不是 100` });
@@ -605,36 +536,11 @@ export function validateConfig(config: JudgeConfig, fileSet: Set<string>): Valid
   return issues;
 }
 
-function hasCycle(subtasks: JudgeSubtask[]): boolean {
-  const byId = new Map<number, JudgeSubtask>();
-  for (const s of subtasks) if (s.id != null) byId.set(s.id, s);
-  const WHITE = 0;
-  const GRAY = 1;
-  const BLACK = 2;
-  const color = new Map<number, number>();
-  for (const id of byId.keys()) color.set(id, WHITE);
-  function dfs(id: number): boolean {
-    color.set(id, GRAY);
-    const node = byId.get(id);
-    for (const dep of node?.if || []) {
-      const c = color.get(dep);
-      if (c === GRAY) return true;
-      if (c === WHITE && dfs(dep)) return true;
-    }
-    color.set(id, BLACK);
-    return false;
-  }
-  for (const id of byId.keys()) {
-    if (color.get(id) === WHITE && dfs(id)) return true;
-  }
-  return false;
-}
-
 /* ────────────────────────────────────────────────────────────────── */
 /*  Manipulation helpers                                              */
 /* ────────────────────────────────────────────────────────────────── */
 
-export function assignSequentialIds(subtasks: JudgeSubtask[]): JudgeSubtask[] {
+export function assignSequentialIds(subtasks: JudgeSubtask[]) {
   return subtasks.map((s, i) => ({ ...s, id: s.id ?? i + 1 }));
 }
 

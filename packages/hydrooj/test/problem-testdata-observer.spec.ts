@@ -71,6 +71,7 @@ const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === problemPath) {
         if (request === '../service/bus') return originalLoad.call(this, request, parent, isMain);
+        if (request === '../lib/problem-testdata-files') return originalLoad.call(this, request, parent, isMain);
         if (request === './document') return documentStub;
         if (request === './storage') return storageStub;
         if (request === '../lib/problem-testdata-upload') {
@@ -98,7 +99,7 @@ try {
     Module._load = originalLoad;
 }
 
-ProblemModel.assertDirectStructureWritable = async () => null;
+ProblemModel.assertDirectStructureWritable = async () => ({ data: [] });
 ProblemModel.assertClaimedTestdataWriteClaim = () => undefined;
 ProblemModel.getClaimedProblemFiles = async () => ({
     doc: {

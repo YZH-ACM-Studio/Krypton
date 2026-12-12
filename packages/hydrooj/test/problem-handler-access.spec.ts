@@ -1,6 +1,11 @@
 import { INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
+import { isProblemConfigFilename } from '@hydrooj/common/cases';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { localizeError, localizeErrorParameter, localizedErrorText, param as realParam, Types as realTypes } from '@hydrooj/framework';
@@ -849,7 +854,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === '../lib/problem-config') {
         return {
             getProblemConfigErrorText: () => undefined,
-            isProblemConfigFilename: (name: string) => name.toLowerCase() === 'config.yaml',
+            isProblemConfigFilename,
             parseProblemConfigObject: (pdoc: any) => (pdoc?.config && typeof pdoc.config === 'object' ? pdoc.config : null),
             parseStructuredRegionSubmission: (kind: string, template: any, rawCode: string) => {
                 const parsed = JSON.parse(rawCode);
@@ -3932,6 +3937,62 @@ describe('P2.17 programming tag HTTP boundaries', () => {
 });
 
 describe('P3.15 files workspace capability contract', () => {
+    it('reads the only config spelling, rejects ambiguous files and propagates storage failures', async (t) => {
+        const handler = makeHandler(ProblemConfigHandler, { canEditData: true });
+        const pdoc = { domainId: 'system', docId: 7, owner: 42, data: [{ name: 'Config.YML' }], additional_file: [] };
+        handler.pdoc = pdoc;
+        maintainableResults = [pdoc, { ...pdoc, data: [...pdoc.data, { name: 'config.yaml' }] }, pdoc];
+        const read = t.mock.method(storageStub, 'get', async () => Readable.from([Buffer.from('time: 2s\n')]));
+        await handler.get();
+        expect(handler.response.body.config).to.equal('time: 2s\n');
+        expect(read.mock.calls[0].arguments[0]).to.equal('problem/system/7/testdata/Config.YML');
+        expect(await captureFailure(() => handler.get())).to.be.instanceOf(GenericError);
+        expect(read.mock.callCount()).to.equal(1);
+        const failure = new Error('storage unavailable');
+        read.mock.mockImplementation(async () => { throw failure; });
+        expect(await captureFailure(() => handler.get())).to.equal(failure);
+    });
+
+    it('rejects conflicting config names and flattened targets before writing any ZIP or rename entry', async (t) => {
+        const handler = makeHandler(ProblemFilesHandler, { hasPriv: () => true });
+        handler.pdoc = { domainId: 'system', docId: 7, owner: 42, data: [], additional_file: [] };
+        const directory = await mkdtemp(resolve(tmpdir(), 'krypton-testdata-zip-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const filepath = resolve(directory, 'data.zip');
+        const prepareZip = async (names: string[]) => {
+            const zip = new ZipWriter(new BlobWriter('application/zip'));
+            for (const name of names) await zip.add(name, new TextReader('time: 2s\n'));
+            const content = await zip.close();
+            await writeFile(filepath, Buffer.from(await content.arrayBuffer()));
+            handler.request.files = { file: { filepath, originalFilename: 'data.zip', size: content.size } };
+        };
+        for (const names of [['1.in', 'config.yml', 'data/Config.YAML'], ['sample/1.in', 'secret/1.in']]) {
+            await prepareZip(names);
+            expect(await captureFailure(() => handler.postUploadFile('system', 'data.zip', 'testdata'))).to.be.instanceOf(GenericError);
+        }
+        expect(await captureFailure(() => handler.postRenameFiles('system', ['a', 'b'], ['config.yml', 'Config.YAML'], 'testdata')))
+            .to.be.instanceOf(GenericError);
+        for (const type of ['testdata', 'additional_file']) {
+            expect(await captureFailure(() => handler.postRenameFiles('system', ['config.yaml', 'old.txt'], ['old.txt', 'older.txt'], type)))
+                .to.be.instanceOf(GenericError);
+        }
+        await prepareZip(['tests/1.in', 'tests/Config.YML']);
+        handler.pdoc.data = [{ name: 'config.yaml' }, { name: 'config.yml' }];
+        expect(await captureFailure(() => handler.postUploadFile('system', 'data.zip', 'testdata'))).to.be.instanceOf(GenericError);
+        expect(calls.renameFile).to.deep.equal([]);
+        expect(calls.claims).to.deep.equal([]);
+        handler.pdoc.data = [];
+        const uploads: string[] = [];
+        t.mock.method(problemStub, 'addTestdataWithClaim', async (_claim, name: string, source: Readable) => {
+            let body = '';
+            for await (const chunk of source) body += chunk;
+            expect(body).to.equal('time: 2s\n');
+            uploads.push(name);
+        });
+        await handler.postUploadFile('system', 'data.zip', 'testdata');
+        expect(uploads).to.deep.equal(['Config.YML', '1.in']);
+    });
+
     it('does not expose raw anti-AI marker anchors to a data-only contributor', async () => {
         const pdoc = {
             domainId: 'system',

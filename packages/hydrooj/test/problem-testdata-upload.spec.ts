@@ -46,6 +46,31 @@ describe('P3.13 problem testdata config boundary', () => {
         await assert.rejects(normalizeProblemTestdataUpload('config.yaml', Buffer.from('default')), hasDetail('配置 YAML 必须是对象'));
     });
 
+    it('validates unique effective subtask ids across explicit and positional numbers', async () => {
+        const upload = (ids: unknown[]) => normalizeProblemTestdataUpload('config.yml', Buffer.from(JSON.stringify({
+            subtasks: ids.map((id) => ({ id, type: 'sum', cases: [] })),
+        })));
+        await assert.rejects(upload([1, 1]), hasDetail('子任务 #2 的编号 1 重复'));
+        await assert.rejects(upload([2, undefined]), hasDetail('子任务 #2 的编号 2 重复'));
+        for (const id of [1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+            await assert.rejects(upload([id]), hasDetail('子任务 #1 的编号必须是安全整数'));
+        }
+        await upload([3, undefined, 1]);
+    });
+
+    it('checks the dependency graph using effective ids before storing a config', async () => {
+        const upload = (deps: unknown[]) => normalizeProblemTestdataUpload('config.yaml', Buffer.from(JSON.stringify({
+            subtasks: deps.map((required) => ({ if: required, cases: [] })),
+        })));
+        await assert.rejects(upload([[1]]), hasDetail('子任务 1 存在循环依赖'));
+        await assert.rejects(upload([[2], [3], [1]]), hasDetail('循环依赖'));
+        await assert.rejects(upload([[2]]), hasDetail('子任务 1 依赖未定义的子任务 2'));
+        for (const value of [null, '2', [1.5], ['2']]) {
+            await assert.rejects(upload([value, []]), hasDetail('子任务 1 的依赖必须是整数编号列表'));
+        }
+        await upload([[2], [3], []]);
+    });
+
     it('agrees with judge scoring for out-of-order bundled subtasks, including the remainder', async () => {
         const input = (scores: number[], fixed?: number) => [3, 1, 2].map((id, index) => ({
             id, type: 'min' as const, score: id === 1 ? fixed : undefined,

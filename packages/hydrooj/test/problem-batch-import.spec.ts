@@ -364,6 +364,9 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
 
             const invalidConfigs = [
                 shuffled([33, 33, 34]),
+                { ...config, subtasks: config.subtasks.map((task) => ({ ...task, id: 1 })) },
+                { ...config, subtasks: [{ ...config.subtasks[0], id: 2 }, config.subtasks[1]] },
+                { ...config, subtasks: [{ ...config.subtasks[0], if: [2] }, { ...config.subtasks[1], if: [1] }] },
                 { ...config, cases },
                 { ...config, subtasks: [{ type: 'sum', cases: [] }] },
                 { ...config, subtasks: [{ type: 'sum', cases: cases.slice(1) }] },
@@ -550,6 +553,7 @@ int main(int argc, char* argv[]) {
             ['PID fields', (manifest: any) => (manifest.problems[0].pid = 'NK9999'), 'unsupported fields'],
             ['path traversal', (manifest: any) => (manifest.problems[0].statement = '../statement.md'), 'escapes the batch directory'],
             ['missing asset', (manifest: any) => (manifest.problems[0].assets[0].source = 'missing.png'), 'is missing'],
+            ['reserved config alias', (manifest: any) => (manifest.problems[0].testdata.files[0] = 'Config.YML'), 'reserved name config.yaml'],
             [
                 'reserved config filename',
                 (manifest: any) => {

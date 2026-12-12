@@ -313,6 +313,7 @@ export function sanitizePath(pathname: string) {
 
 export interface ExtractZipConfig {
     overwrite?: boolean;
+    duplicateError?: (name: string) => Error;
     strip?: boolean;
     signal?: AbortSignal;
     parseError?: (err: Error) => Error;
@@ -338,7 +339,10 @@ export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: 
             await fs.mkdir(d, { recursive: true });
             continue;
         }
-        if (fs.existsSync(d) && !overwrite) continue;
+        if (fs.existsSync(d) && !overwrite) {
+            if (config.duplicateError) throw config.duplicateError(name);
+            continue;
+        }
         const dir = path.dirname(d);
         if (!fs.existsSync(dir)) await fs.mkdir(dir, { recursive: true });
         const content = await entry.getData(Writable.toWeb(fs.createWriteStream(d)), { signal });

@@ -15,6 +15,8 @@ import {
 } from '@hydrooj/common';
 import { localizedErrorText, type LocalizedErrorText } from '../error';
 
+export { isProblemConfigFilename } from '@hydrooj/common/cases';
+
 const localizedProblemConfigErrors = new WeakMap<Error, LocalizedErrorText>();
 
 function problemConfigError(message: LocalizedErrorText, options?: ErrorOptions): Error {
@@ -62,10 +64,6 @@ export function parsePracticeConfigObject(pdoc: { config?: unknown } | null | un
     if (parsed && !Array.isArray(parsed)) return parsed;
     if (pdoc.config == null || (typeof pdoc.config === 'string' && !pdoc.config.trim())) return {};
     return null;
-}
-
-export function isProblemConfigFilename(name: string): boolean {
-    return /^config\.ya?ml$/i.test(name);
 }
 
 /** Pull `(stdAns, score, meta?)` out of an AnswerEntry regardless of arity. */

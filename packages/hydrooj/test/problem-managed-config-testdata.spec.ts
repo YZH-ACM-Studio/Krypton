@@ -1,6 +1,8 @@
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
 import { Readable } from 'node:stream';
+import { rejects } from 'node:assert/strict';
+import { ValidationError } from '@hydrooj/framework';
 
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: {}, ui: {} };
@@ -131,6 +133,7 @@ const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === problemPath) {
         if (request === '../service/bus') return originalLoad.call(this, request, parent, isMain);
+        if (request === '../lib/problem-testdata-files') return originalLoad.call(this, request, parent, isMain);
         if (request === './document') return documentStub;
         if (request === './storage') return storageStub;
         if (request === './problem-access') return accessStub;
@@ -144,6 +147,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         }
         if (request === '../lib/problem-testdata-upload') {
             return {
+                readProblemTestdataConfig: async (value: unknown) => ({ content: await toBuffer(value) }),
                 normalizeProblemTestdataUpload: async (name: string, value: unknown) => (/^config\.ya?ml$/i.test(name) ? toBuffer(value) : value),
             };
         }
@@ -210,6 +214,87 @@ beforeEach(async () => {
 });
 
 describe('managed config testdata consistency', () => {
+    it('treats all YAML spelling variants as one physical config including existing noncanonical files', async () => {
+        await ProblemModel.addTestdataWithClaim(claim, 'Config.YML', Buffer.from('time: 1s\n'), 2);
+        expect([...stored.keys()]).to.deep.equal([configPath]);
+        await ProblemModel.addTestdataWithClaim(claim, 'config.yml', Buffer.from('time: 2s\n'), 2);
+        expect([...stored.keys()]).to.deep.equal([configPath]);
+        expect(stored.get(configPath)?.toString()).to.equal(current.config).and.to.equal('time: 2s\n');
+        const rename = { ...claim, operation: 'files-rename' };
+        current.aclWriteClaim = rename;
+        await ProblemModel.renameTestdataWithClaim(rename, 'config.yaml', 'Config.YML', 2);
+        current.aclWriteClaim = claim;
+        await ProblemModel.addTestdataWithClaim(claim, 'config.yaml', Buffer.from('time: 3s\n'), 2);
+        const legacy = configPath.replace('config.yaml', 'Config.YML');
+        expect([...stored.keys()]).to.deep.equal([legacy]);
+        expect(stored.get(legacy)?.toString()).to.equal(current.config).and.to.equal('time: 3s\n');
+        expect(current.data.map(({ name }) => name)).to.deep.equal(['Config.YML']);
+    });
+
+    it('rejects a second config on rename and keeps the old mirror and both files intact', async () => {
+        await ProblemModel.addTestdataWithClaim(claim, 'config.yaml', Buffer.from('time: 1s\n'), 2);
+        await ProblemModel.addTestdataWithClaim(claim, 'second.txt', Buffer.from('time: 2s\n'), 2);
+        const rename = { ...claim, operation: 'files-rename' };
+        current.aclWriteClaim = rename;
+        for (const target of ['config.yml', 'CONFIG.YAML', 'config.yaml']) {
+            await rejects(ProblemModel.renameTestdataWithClaim(rename, 'second.txt', target, 2), ValidationError);
+        }
+        await rejects(ProblemModel.renameTestdataWithClaim(rename, 'config.yaml', 'second.txt', 2), ValidationError);
+        expect(stored.get(configPath)?.toString()).to.equal(current.config).and.to.equal('time: 1s\n');
+        expect(stored.size).to.equal(2);
+        expect(current.data.map(({ name }) => name)).to.deep.equal(['config.yaml', 'second.txt']);
+    });
+
+    it('updates a single historical YAML file through the legacy model and rejects a conflicting rename', async (t) => {
+        delete current.authoringMode;
+        delete current.problemKind;
+        current.data = [{ name: 'Config.YML', _id: 'Config.YML', size: 9 }];
+        t.mock.method(ProblemModel, 'edit', async (_domain, _pid, { config }) => { current.config = config; });
+        await ProblemModel.addTestdata('system', 3050, 'config.yaml', Buffer.from('time: 4s\n'), 2);
+        expect([...stored.keys()]).to.deep.equal([configPath.replace('config.yaml', 'Config.YML')]);
+        expect(current.config).to.equal('time: 4s\n');
+        await rejects(ProblemModel.renameTestdata('system', 3050, 'other.txt', 'config.yaml', 2), ValidationError);
+        expect(stored.size).to.equal(1);
+    });
+
+    it('keeps both files when renaming onto an existing test or attachment through either model entry', async () => {
+        const rename = { ...claim, operation: 'files-rename' };
+        current.aclWriteClaim = rename;
+        const originals = ['config.yaml', 'old.txt'].map((name) => ({ name, _id: name, size: 9 }));
+        current.data = structuredClone(originals);
+        current.additional_file = structuredClone(originals);
+        for (const folder of ['testdata', 'additional_file']) {
+            stored.set(`problem/system/3050/${folder}/config.yaml`, Buffer.from('time: 1s\n'));
+            stored.set(`problem/system/3050/${folder}/old.txt`, Buffer.from('time: 2s\n'));
+        }
+        const before = new Map(stored);
+        await rejects(ProblemModel.renameTestdataWithClaim(rename, 'config.yaml', 'old.txt'), ValidationError);
+        await rejects(ProblemModel.renameAdditionalFileWithClaim(rename, 'config.yaml', 'old.txt'), ValidationError);
+        delete current.authoringMode;
+        delete current.problemKind;
+        await rejects(ProblemModel.renameTestdata('system', 3050, 'config.yaml', 'old.txt'), ValidationError);
+        await rejects(ProblemModel.renameAdditionalFile('system', 3050, 'config.yaml', 'old.txt'), ValidationError);
+        expect(current.data).to.deep.equal(originals);
+        expect(current.additional_file).to.deep.equal(originals);
+        expect(stored).to.deep.equal(before);
+    });
+
+    ['rename', 'delete'].forEach((operation) => {
+        it(`rejects an ambiguous config upload and restores the surviving mirror on explicit ${operation}`, async () => {
+            stored.set(configPath, Buffer.from('time: 1s\n'));
+            stored.set(configPath.replace('.yaml', '.yml'), Buffer.from('time: 2s\n'));
+            current.data = ['config.yaml', 'config.yml'].map((name) => ({ _id: name, name, size: 9 }));
+            current.config = 'time: 2s\n';
+            await rejects(ProblemModel.addTestdataWithClaim(claim, 'config.yaml', Buffer.from('time: 3s\n')), ValidationError);
+            expect(stored.get(configPath)?.toString()).to.equal('time: 1s\n');
+            current.aclWriteClaim = { ...claim, operation: `files-${operation}` };
+            if (operation === 'rename') await ProblemModel.renameTestdataWithClaim(current.aclWriteClaim, 'config.yml', 'saved.txt');
+            else await ProblemModel.delTestdataWithClaim(current.aclWriteClaim, 'config.yml');
+            expect(current.config).to.equal('time: 1s\n');
+            expect(current.data.filter(({ name }) => name.startsWith('config')).map(({ name }) => name)).to.deep.equal(['config.yaml']);
+        });
+    });
+
     it('commits config.yaml metadata and the config mirror under one data claim', async () => {
         const yaml = 'type: default\n';
 

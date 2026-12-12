@@ -152,6 +152,7 @@ interface ProblemRead {
     domainId: string;
     projections: unknown[];
     query: unknown;
+    returned?: number;
 }
 
 interface AclCall {
@@ -222,9 +223,14 @@ function readPath(row: Record<string, unknown>, path: string): { found: boolean;
 }
 
 function valueEquals(actual: unknown, expected: unknown): boolean {
+    if (Array.isArray(actual)) {
+        if (Array.isArray(expected)) {
+            return actual.length === expected.length && actual.every((item, index) => valueEquals(item, expected[index]));
+        }
+        return actual.some((item) => valueEquals(item, expected));
+    }
     if (expected instanceof RegExp) {
         const pattern = new RegExp(expected.source, expected.flags);
-        if (Array.isArray(actual)) return actual.some((item) => typeof item === 'string' && pattern.test(item));
         return typeof actual === 'string' && pattern.test(actual);
     }
     if (expected === null || expected === undefined) return actual === null || actual === undefined;
@@ -233,12 +239,6 @@ function valueEquals(actual: unknown, expected: unknown): boolean {
     }
     if (expected instanceof Date || actual instanceof Date) {
         return expected instanceof Date && actual instanceof Date && expected.getTime() === actual.getTime();
-    }
-    if (Array.isArray(actual)) {
-        if (Array.isArray(expected)) {
-            return actual.length === expected.length && actual.every((item, index) => valueEquals(item, expected[index]));
-        }
-        return actual.some((item) => valueEquals(item, expected));
     }
     return Object.is(actual, expected);
 }
@@ -386,7 +386,9 @@ function cursor(rows: Record<string, unknown>[], read: ProblemRead) {
             const sorted = rows.map((row) => cloneRow(row));
             if (sortSpec) sorted.sort((left, right) => compareRows(left, right, sortSpec as Record<string, unknown>));
             const end = limited === null ? sorted.length : skipped + limited;
-            return sorted.slice(skipped, end);
+            const page = sorted.slice(skipped, end);
+            read.returned = page.length;
+            return page;
         },
         async next() {
             const page = await api.toArray();
@@ -1289,6 +1291,40 @@ describe('teach bank', () => {
             const error = await rejectionOf(() => invoke(routeName, teacher(), { type: 'quiz' }, params));
             expect(error instanceof ValidationError).to.equal(true);
         }
+    });
+
+    it('pages the selected subtree at the database across all three membership sources', async () => {
+        const mapId = new ObjectId();
+        const course = new ObjectId().toHexString();
+        const other = new ObjectId().toHexString();
+        const parent = new ObjectId().toHexString();
+        const child = new ObjectId();
+        sources.push(
+            {
+                ...source(course, '算法', [node(parent, '树', 0, null), node(child.toHexString(), '二叉树', 0, parent, [3, 31])]),
+                mapId: mapId.toHexString(),
+                rootNodeId: course,
+            },
+            { ...source(other, '数学', []), mapId: mapId.toHexString(), rootNodeId: other },
+        );
+        problems.push(
+            problem(1, { knowledgeMapId: mapId, knowledgeNodeIds: [child] }),
+            problem(2, { knowledgeMapId: mapId, managedAuthoring: { selectedMindmapNodeIds: [child] } }),
+            problem(3),
+        );
+        for (let id = 4; id <= 101; id++) {
+            problems.push(problem(id, { knowledgeMapId: mapId, knowledgeNodeIds: [new ObjectId(id <= 31 ? parent : other)] }));
+        }
+
+        const query = { type: 'exam', course, node: parent };
+        const first = await bank(teacher(), query);
+        expect(first.total).to.equal(31);
+        expect(docIds(first)).to.deep.equal(Array.from({ length: 30 }, (_, i) => 31 - i));
+        expect(problemReads.find((read) => read.op === 'getMulti')?.returned).to.equal(30);
+        const second = await bank(teacher(), { ...query, page: '2' });
+        expect(second.total).to.equal(31);
+        expect(docIds(second)).to.deep.equal([1]);
+        expect(problemReads.find((read) => read.op === 'getMulti')?.returned).to.equal(1);
     });
 
     it('pages thirty problems at a time by descending docId', async () => {

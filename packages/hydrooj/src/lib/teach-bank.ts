@@ -494,32 +494,17 @@ function courseScope(source: IndexedSource, nodeId: string): { ids: string[]; pi
     return { ids: node.selfAndDescendants, pins: node.pins };
 }
 
-function matchesCourseNode(hit: ProblemHit, source: IndexedSource, nodeId: string): boolean {
-    const direct = directNodeIds(hit, source);
-    if (direct.size === 0) return false;
-    if (nodeId === 'all' || nodeId.toLowerCase() === source.rootNodeId) return true;
-    const node = source.byId.get(nodeId.toLowerCase());
-    return node !== undefined && node.selfAndDescendants.some((id) => direct.has(id));
-}
-
 function courseMembershipFilter(source: IndexedSource, nodeId: string): Filter<ProblemDoc> {
     const scope = courseScope(source, nodeId);
     const objectIds = scope.ids.map((id) => new ObjectId(id));
-    const clauses: Filter<ProblemDoc>[] = [
-        {
-            knowledgeMapId: new ObjectId(source.mapId),
-            $or: [
-                { knowledgeNodeIds: { $in: objectIds } },
-                { 'managedAuthoring.selectedMindmapNodeIds': { $in: objectIds } },
-            ],
-        },
-        // The bank harness compares an ObjectId with $in before it walks array elements,
-        // so the clause above does not return canonical selections there. The whole map
-        // is included and matchesCourseNode applies the same subtree rule.
-        { knowledgeMapId: new ObjectId(source.mapId) },
-    ];
-    if (scope.pins.length) clauses.push({ docId: { $in: scope.pins } });
-    return { $or: clauses };
+    const selected: Filter<ProblemDoc> = {
+        knowledgeMapId: new ObjectId(source.mapId),
+        $or: [
+            { knowledgeNodeIds: { $in: objectIds } },
+            { 'managedAuthoring.selectedMindmapNodeIds': { $in: objectIds } },
+        ],
+    };
+    return scope.pins.length ? { $or: [selected, { docId: { $in: scope.pins } }] } : selected;
 }
 
 function listFilter(actor: ProblemAclUser, query: BankQuery, course: IndexedSource | null): Filter<ProblemDoc> {
@@ -703,22 +688,12 @@ export async function teachBankPage(domainId: string, actor: ProblemAclUser, arg
     const course = query.course === 'all' ? null : findCourse(sources, query.course);
     const filter = listFilter(actor, query, course);
     const skip = (query.page - 1) * PAGE_SIZE;
-    if (!course) {
-        const [docs, total] = await Promise.all([
-            problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).skip(skip).limit(PAGE_SIZE).toArray(),
-            problem.count(domainId, filter),
-        ]);
-        const names = await ownerNames(domainId, docs);
-        return bankPage(query, readTotal(total), docs, actor, sources, names);
-    }
-    // Node id $in cannot be the sole predicate: the read-only harness compares an ObjectId
-    // before array elements, so canonical selections would disappear. Keep the map-scoped
-    // read, then apply the subtree rule before paging.
-    const docs = await problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).toArray();
-    const matched = docs.filter((doc) => matchesCourseNode(hitOf(doc), course, query.node));
-    const pageDocs = matched.slice(skip, skip + PAGE_SIZE);
-    const names = await ownerNames(domainId, pageDocs);
-    return bankPage(query, matched.length, pageDocs, actor, sources, names);
+    const [docs, total] = await Promise.all([
+        problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).skip(skip).limit(PAGE_SIZE).toArray(),
+        problem.count(domainId, filter),
+    ]);
+    const names = await ownerNames(domainId, docs);
+    return bankPage(query, readTotal(total), docs, actor, sources, names);
 }
 
 export async function teachBankPreview(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPreview> {

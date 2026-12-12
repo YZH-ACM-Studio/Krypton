@@ -40,7 +40,7 @@ export async function loadSetStudentState(tdoc: Tdoc, uid: number, teamId?: Obje
         const permissions = await permissionsFor(config);
         const rounds = await settleParticipantRounds(tdoc.domainId, tdoc.docId, uid, teamId, now);
         const round = rounds.find((entry) => entry.state === 'open') ?? rounds[rounds.length - 1] ?? null;
-        const selected = selectRound(config.settings, rounds) as RoundDoc | null;
+        const selected = selectRound(config.settings, rounds);
         const pids = [...new Set([...(round?.paperPids ?? []), ...(selected?.paperPids ?? [])])];
         const problemFacts = await loadPaperProblemFacts(ProblemModel, tdoc.domainId, pids);
         const visibility = (source: RoundDoc, pid: number) => {

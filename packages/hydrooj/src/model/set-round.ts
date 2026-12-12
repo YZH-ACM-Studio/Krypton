@@ -8,7 +8,7 @@ import {
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
-import { LocalizedErrorText, ValidationError } from '../error';
+import { LocalizedErrorText, localizedErrorText, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer } from '../lib/set-answer-grading';
@@ -255,23 +255,30 @@ async function settleInside(domainId: string, tid: ObjectId, key: string, settin
     return { existing, changed };
 }
 
-export async function settleParticipantRounds(domainId: string, tid: ObjectId, uid: number, contestTeamId?: ObjectId | null, now = new Date()): Promise<RoundDoc[]> {
+/** Read the settings, settle pending work and select the result under the same participant boundary. */
+export async function settleParticipant(domainId: string, tid: ObjectId, uid: number,
+    { contestTeamId, now = new Date(), requirePublished = false }: { contestTeamId?: ObjectId | null; now?: Date; requirePublished?: boolean } = {}) {
     const key = participantKey(uid, contestTeamId);
     return withSetParticipantBoundary(domainId, tid, key, async () => {
         const tdoc = await contest.get(domainId, tid);
         const config = readStoredSetConfig(tdoc);
+        if (requirePublished && config.publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);
         const { existing, changed } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
         const refresh = existing.filter((round) => !round.legacy?.scoreLocked
             && (round.scoreDirty || round.scoreRevision !== config.revision));
         await refreshScores(domainId, tdoc.score, config, refresh, tdoc.setPoints);
+        const chosen = selectRound(config.settings, existing);
+        const projection = setParticipantProjection(chosen, config.revision);
         if (changed || refresh.length || existing.some((round) => round.statusDirty)) {
-            const selected = selectRound(config.settings, existing) as RoundDoc | null;
-            await contest.persistSetParticipantStatus(domainId, tid, uid, contestTeamId, setParticipantProjection(selected, config.revision));
-            await acknowledgeParticipantStatus(domainId, tid, uid, contestTeamId);
+            await contest.persistSetParticipantStatus(domainId, tid, uid, contestTeamId, projection);
             for (const round of existing) round.statusDirty = false;
         }
-        return existing;
+        return { tdoc, config, rounds: existing, chosen, projection };
     });
+}
+
+export async function settleParticipantRounds(domainId: string, tid: ObjectId, uid: number, contestTeamId?: ObjectId | null, now = new Date()) {
+    return (await settleParticipant(domainId, tid, uid, { contestTeamId, now })).rounds;
 }
 
 /** Clear only after the selected projection has reached its persistent participant status. */
@@ -284,16 +291,6 @@ export async function acknowledgeParticipantStatus(domainId: string, tid: Object
             const result = await rounds.updateOne({ domainId, tid, _id: round._id, statusDirty: true }, { $set: { statusDirty: false } });
             if (result.matchedCount !== 1) deny('set_round_conflict');
         }
-    });
-}
-
-/** Reuse settled round totals; only interrupted writes and stale score revisions read judging facts. */
-export async function readSettledParticipantStatus(domainId: string, tid: ObjectId, uid: number,
-    contestTeamId?: ObjectId | null, now = new Date()): Promise<SetParticipantProjection> {
-    return withSetParticipantBoundary(domainId, tid, participantKey(uid, contestTeamId), async () => {
-        const config = readStoredSetConfig(await contest.get(domainId, tid));
-        const existing = await settleParticipantRounds(domainId, tid, uid, contestTeamId, now);
-        return setParticipantProjection(selectRound(config.settings, existing) as RoundDoc | null, config.revision);
     });
 }
 
@@ -581,8 +578,7 @@ export async function projectParticipantStatus(domainId: string, tid: ObjectId, 
             throw new Error('set_round_legacy_score_locked');
         }
         await refreshScores(domainId, tdoc.score, config, refresh, tdoc.setPoints);
-        const selected = selectRound(config.settings, existing);
-        const chosen = selected ? existing.find((round) => round.roundNo === selected.roundNo) ?? null : null;
+        const chosen = selectRound(config.settings, existing);
         const projection = setParticipantProjection(chosen, config.revision);
         logger.info('problem set score projected domain=%s tid=%s key=%s round=%s total=%s', domainId, tid.toHexString(), key,
             String(chosen?.roundNo ?? 'none'), String(projection.score));
@@ -591,9 +587,7 @@ export async function projectParticipantStatus(domainId: string, tid: ObjectId, 
 }
 
 export async function chosenRound(domainId: string, tid: ObjectId, key: string, settings: SetSettings): Promise<RoundDoc | null> {
-    const existing = await listRounds(domainId, tid, key);
-    const selected = selectRound(settings, existing);
-    return selected ? existing.find((round) => round.roundNo === selected.roundNo) ?? null : null;
+    return selectRound(settings, await listRounds(domainId, tid, key));
 }
 
 export interface SetScoreReadOptions {

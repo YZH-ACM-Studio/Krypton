@@ -89,6 +89,7 @@ const tid = new ObjectId();
 const baseTime = new Date();
 let config = createDraftConfig('homework');
 let contestDoc: Document;
+let contestReads = 0;
 const problems = new Map<number, Document>();
 const problemReads: number[] = [];
 let failManual = false;
@@ -112,8 +113,10 @@ stub('../src/model/contest.ts', { persistSetParticipantStatus: async (_domain: s
         throw new Error('status interrupted');
     }
     persisted.push(clone(projection));
+    await model.acknowledgeParticipantStatus(_domain, _tid, _uid, _teamId);
 },
 get: async (domain: string, contestId: ObjectId) => {
+    contestReads++;
     assert.equal(domain, domainId);
     assert.ok(contestId.equals(tid));
     return clone(contestDoc);
@@ -157,6 +160,8 @@ stub('../src/model/record.ts', { __esModule: true, default: {
     },
 } });
 const model = require('../src/model/set-round.ts') as typeof import('../src/model/set-round');
+stub('../src/model/contest-team.ts', {});
+const { loadFormalCourseExamState } = require('../src/lib/course-exam-set.ts') as typeof import('../src/lib/course-exam-set');
 after(() => {
     for (const [id, previous] of original) {
         if (previous) require.cache[id] = previous;
@@ -173,6 +178,7 @@ beforeEach(() => {
         collection.beforeFindOne = undefined;
     }
     config = createDraftConfig('homework');
+    contestReads = 0;
     config.publication = 'published';
     config.settings.retake.extra = 3;
     config.settings.earlyHandIn = true;
@@ -258,6 +264,30 @@ it('settles a personal deadline and rejects a stale save or code binding', async
     await assert.rejects(model.bindCodeSubmitToRound(domainId, tid, 1, 2, undefined, baseTime));
 });
 
+it('settles a course result once and acknowledges only the persisted round status', async () => {
+    config.purpose = 'exam';
+    const finished = round(1, 'closed');
+    finished.total = 80;
+    finished.statusDirty = true;
+    config.settings.retake.passScore = 60;
+    const state = await loadFormalCourseExamState(domainId, tid, 1, baseTime);
+    assert.equal(state.complete, true);
+    assert.equal(state.chosen?.total, state.projection.score);
+    assert.equal(finished.statusDirty, false);
+    assert.equal(persisted.length, 1);
+    assert.equal(contestReads, 1);
+    assert.equal(coll('contest.answerOperations').reads.length, 1);
+    assert.equal(coll('contest.rounds').reads.filter((filter) => filter.statusDirty).length, 1);
+});
+
+it('rejects a course draft before settling an expired round', async () => {
+    const open = round();
+    config.publication = 'draft';
+    await assert.rejects(loadFormalCourseExamState(domainId, tid, 1, contestDoc.endAt), { name: 'ValidationError' });
+    assert.equal(open.state, 'open');
+    assert.equal(coll('contest.rounds').reads.length, 0);
+});
+
 it('settle resumes an interrupted accepted operation and synchronizes answer, round and selected status', async () => {
     const opened = round();
     const request = save(opened);
@@ -275,7 +305,7 @@ it('settle resumes an interrupted accepted operation and synchronizes answer, ro
     assert.equal(persisted.at(-1)?.score, 150);
     assert.equal(persisted.at(-1)?.detail[3].score, 50);
     coll('record').reads = [];
-    assert.equal((await model.readSettledParticipantStatus(domainId, tid, 1)).score, 150);
+    assert.equal((await model.settleParticipant(domainId, tid, 1)).projection.score, 150);
     assert.equal(coll('record').reads.length, 0);
 });
 
@@ -285,10 +315,10 @@ it('repairs an accepted Record and later judge result whose status projection wa
     const accepted = { _id: new ObjectId(), domainId, setRoundId: opened._id, pid: 2, score: 0,
         status: STATUS.STATUS_WAITING, judgeAt: null, setAcceptedAt: baseTime };
     coll('record').docs.push(accepted);
-    assert.equal((await model.readSettledParticipantStatus(domainId, tid, 1)).setJudgePending, true);
+    assert.equal((await model.settleParticipant(domainId, tid, 1)).projection.setJudgePending, true);
     await model.markRoundScoreDirty(domainId, tid, opened._id);
     Object.assign(accepted, { status: STATUS.STATUS_ACCEPTED, score: 100, judgeAt: baseTime });
-    const judged = await model.readSettledParticipantStatus(domainId, tid, 1);
+    const judged = (await model.settleParticipant(domainId, tid, 1)).projection;
     assert.equal(judged.score, 100);
     assert.equal(judged.setJudgePending, false);
     assert.equal(persisted.at(-1)?.score, 100);
@@ -299,10 +329,10 @@ it('repairs a completed manual Record when the answer projection was interrupted
     problems.set(1, subjectiveProblem());
     const opened = round(1, 'open', [1]);
     await model.saveOfficialKind({ ...save(opened), kind: 'subjective' });
-    await model.readSettledParticipantStatus(domainId, tid, 1);
+    await model.settleParticipant(domainId, tid, 1);
     await model.markRoundScoreDirty(domainId, tid, opened._id);
     Object.assign(coll('record').docs[0], { score: 80, status: STATUS.STATUS_WRONG_ANSWER, judgeAt: baseTime });
-    const state = await model.readSettledParticipantStatus(domainId, tid, 1);
+    const state = (await model.settleParticipant(domainId, tid, 1)).projection;
     assert.equal((await model.getOfficialAnswers(domainId, opened))[0].rawScore, 80);
     assert.equal(state.score, 80);
     assert.equal(state.setJudgePending, false);

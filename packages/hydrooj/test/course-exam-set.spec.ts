@@ -57,8 +57,8 @@ function loadModule(): typeof import('../src/lib/course-exam-set') {
             if (request === '../model/set-round') {
                 return {
                     participantKey: (uid: number, team?: ObjectId | null) => team ? `t:${team.toHexString()}` : `u:${uid}`,
-                    acknowledgeParticipantStatus: async () => undefined,
-                    settleParticipantRounds: async (_domain: string, _tid: ObjectId, _uid: number, _team: ObjectId | null, at: Date) => {
+                    settleParticipantRounds: async () => rounds,
+                    settleParticipant: async (_domain: string, _tid: ObjectId, _uid: number, { now: at }: { now: Date }) => {
                         for (const item of rounds) {
                             const deadline = roundPersonalEnd(config.settings, endAt, item.startedAt);
                             if (item.state === 'open' && at >= deadline) {
@@ -66,7 +66,8 @@ function loadModule(): typeof import('../src/lib/course-exam-set') {
                                 item.closedAt = deadline;
                             }
                         }
-                        return rounds;
+                        const chosen = selectRound(config.settings, rounds);
+                        return { tdoc: doc(), config, rounds, chosen, projection: setParticipantProjection(chosen, config.revision) };
                     },
                     handInRound: async (item: RoundDoc, settings: typeof config.settings, at: Date, finalEnd: Date) => {
                         if (item.state === 'closed') return;
@@ -77,19 +78,7 @@ function loadModule(): typeof import('../src/lib/course-exam-set') {
                     },
                     projectParticipantStatus: async () => {
                         projectionCalls++;
-                        const selected = selectRound(config.settings, rounds);
-                        return setParticipantProjection(selected ? rounds.find((item) => item.roundNo === selected.roundNo)! : null, config.revision);
-                    },
-                    readSettledParticipantStatus: async (_domain: string, _tid: ObjectId, _uid: number, _team: ObjectId | null, at: Date) => {
-                        for (const item of rounds) {
-                            const deadline = roundPersonalEnd(config.settings, endAt, item.startedAt);
-                            if (item.state === 'open' && at >= deadline) {
-                                item.state = 'closed';
-                                item.closedAt = deadline;
-                            }
-                        }
-                        const selected = selectRound(config.settings, rounds);
-                        return setParticipantProjection(selected ? rounds.find((item) => item.roundNo === selected.roundNo)! : null, config.revision);
+                        return setParticipantProjection(selectRound(config.settings, rounds), config.revision);
                     },
                 };
             }

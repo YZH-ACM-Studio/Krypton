@@ -1,4 +1,5 @@
 import { parseMemoryMB, parseTimeMS, sortFiles } from '@hydrooj/utils/lib/common';
+import type { TestCaseConfig } from './types';
 
 export function convertIniConfig(ini: string) {
     const f = ini.split('\n');
@@ -153,7 +154,7 @@ export function readSubtasksFromFiles(files: string[], config: ReadSubtasksConfi
     return Object.values(subtask) as ParsedSubtask[];
 }
 
-export interface NormalizedCase extends Required<ParsedCase> {
+export interface NormalizedCase extends Required<ParsedCase>, Pick<TestCaseConfig, 'hint' | 'hintPublic' | 'videoUrl' | 'videoPublic'> {
     time: number;
     memory: number;
 }

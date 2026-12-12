@@ -1,6 +1,5 @@
-import { readStoredSetConfig } from '@hydrooj/common';
 import { omit, pick, throttle } from 'lodash';
-import { effectiveProblemKind, homeworkKindRevealsVerdict, normalizeSubtasks, type ProblemConfigFile } from '@hydrooj/common';
+import { effectiveProblemKind, homeworkKindRevealsVerdict, isRecord, normalizeSubtasks, readStoredSetConfig, type ProblemConfigFile } from '@hydrooj/common';
 import { readYamlCases } from '@hydrooj/common/cases';
 import { load as loadYaml } from 'js-yaml';
 import { Filter, ObjectId } from 'mongodb';
@@ -223,6 +222,31 @@ async function readRecordContextProblem(
         readContainer: () => problem.get(domainId, pid, [...projection], rawConfig),
     });
     return stripUnrequestedStableViewFields(pdoc, projection);
+}
+
+type TestHints = Record<string, { hint?: string; videoUrl?: string }>;
+
+/** Use the judge's IDs even when subtasks or cases have been reordered. */
+async function publicTestHints(raw: unknown): Promise<TestHints> {
+    const config = typeof raw === 'string' ? loadYaml(raw) : raw;
+    if (config == null) return {};
+    if (!isRecord(config)) throw new TypeError('Expected a problem configuration object');
+    if (config.cases == null && config.subtasks == null) return {};
+    const { subtasks, time, memory } = await readYamlCases(config);
+    const hints: TestHints = {};
+    for (const task of normalizeSubtasks(subtasks ?? [], (file) => file, time, memory, true)) {
+        for (const item of task.cases) {
+            const hint = item.hintPublic === true && item.hint;
+            const videoUrl = (item.videoPublic ?? item.hintPublic) === true && item.videoUrl;
+            if (hint || videoUrl) {
+                hints[`${task.id}-${item.id}`] = {
+                    ...(hint ? { hint } : {}),
+                    ...(videoUrl ? { videoUrl } : {}),
+                };
+            }
+        }
+    }
+    return hints;
 }
 
 async function getCurrentTeamForRecord(domainId: string, rdoc: RecordDoc, uid: number): Promise<contestTeam.ContestTeamDoc | null> {
@@ -749,7 +773,6 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         if (rev && allRevs[rev.toString()]) {
             rdoc = { ...rdoc, ...omit(await record.collHistory.findOne({ _id: rev }), ['_id']), progress: null };
         }
-        let canViewDetail = true;
         if (isVerifyRecord(rdoc.contest)) {
             assertVerifyRecordVisible(rdoc, this.user, false);
         } else if (rdoc.contest?.toString().startsWith('0'.repeat(23))) {
@@ -766,7 +789,6 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             canView ||=
                 (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true)) && (teamContestRecord ? this.teamRecordAccess : rdoc.uid === this.user._id);
             if (!canView) throw new PermissionError(rid);
-            canViewDetail = canView;
             this.args.tid = this.tdoc.docId;
             if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
                 rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
@@ -848,71 +870,22 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             rdoc.files = {};
             rdoc.compilerTexts = [];
         } else if (download) return await this.download();
-        // PTA-style per-test-point hints. Visibility is enforced HERE (server
-        // side), never trusted to the client: a hint is exposed only when its
-        // author flag `hintPublic` is set AND the record is NOT being viewed
-        // inside a contest that is not yet done for THIS viewer (passing tsdoc
-        // covers per-attendee duration windows — revealed only after the
-        // contest ends). parseConfig() strips per-case fields, so re-load the
-        // raw config and run it through the SAME readYamlCases + normalizeSubtasks
-        // the judge uses, so the (subtaskId, caseId) keys line up EXACTLY with
-        // the record's testCases (positional flattening mis-maps under parallel
-        // judging + subtask/case id sorting). Keyed `${subtaskId}-${caseId}`.
-        // NOTE(MVP): does not yet block the "open the same problem from the bank
-        // while attending an ongoing contest that contains it" bypass — left as
-        // a follow-up; the practice problem is normally contest-hidden anyway.
-        const testHints: Record<string, { hint?: string; videoUrl?: string }> = {};
-        const canViewProblem = !this.tdoc?.setConfig || await canUseSetCapability(this.tdoc, this.user, 'view');
-        let hintsWithVerdict = false;
-        if (pdoc && pdoc.problemKind !== null) {
+        const virtualAttemptOpen = this.virtualAttempt ? isVirtualAttemptOpen(this.virtualAttempt) : false;
+        const formalCases = !isNonContestSentinel(rdoc.contest) || isVerifyRecord(rdoc.contest);
+        const kind = effectiveProblemKind(pdoc);
+        const immediateVerdict = homeworkKindRevealsVerdict(kind);
+        let testHints: TestHints = {};
+        if (formalCases && !this.contestPretestRecordAccess && !virtualAttemptOpen
+            && (!this.tdoc || immediateVerdict || contest.isDone(this.tdoc, this.tsdoc))
+            && (!this.tdoc?.setConfig || (rdoc.testCases?.length > 0 && await canUseSetCapability(this.tdoc, this.user, 'view')))) {
+            const raw = await readRecordContextProblem(
+                rdoc.domainId, this.user, problemViewContext, rdoc.pid, ['domainId', 'docId', 'config'], true,
+            );
             try {
-                hintsWithVerdict = homeworkKindRevealsVerdict(effectiveProblemKind(pdoc));
+                testHints = await publicTestHints(raw?.config);
             } catch (error) {
-                if (!(error instanceof TypeError)) throw error;
+                throw new Error(`record_hint_config_invalid domain=${rdoc.domainId} pid=${rdoc.pid} rid=${rid}`, { cause: error });
             }
-        }
-        try {
-            const inActiveContest = this.tdoc ? !contest.isDone(this.tdoc, this.tsdoc) : false;
-            const virtualAttemptOpen = this.virtualAttempt ? isVirtualAttemptOpen(this.virtualAttempt) : false;
-            // Public hints follow the test points. Function and programming show
-            // those points as soon as they are judged, so their hints do too.
-            const formalCases = !isNonContestSentinel(rdoc.contest) || isVerifyRecord(rdoc.contest);
-            if (canViewDetail && canViewProblem && !this.contestPretestRecordAccess && formalCases
-                && (!this.tdoc?.setConfig || rdoc.testCases?.length > 0)
-                && (!inActiveContest || hintsWithVerdict) && !virtualAttemptOpen) {
-                const rawPdoc = await readRecordContextProblem(
-                    rdoc.domainId,
-                    this.user,
-                    problemViewContext,
-                    rdoc.pid,
-                    ['domainId', 'docId', 'config'],
-                    true,
-                );
-                const rawCfg = rawPdoc?.config;
-                const cfgObj: any = typeof rawCfg === 'string' ? loadYaml(rawCfg) : rawCfg;
-                if (cfgObj && typeof cfgObj === 'object') {
-                    const parsed: any = await readYamlCases(cfgObj);
-                    const normalized = normalizeSubtasks(parsed.subtasks || [], (s: string) => s, parsed.time, parsed.memory, true);
-                    for (const st of normalized) {
-                        for (const c of (st.cases || []) as any[]) {
-                            if (!c) continue;
-                            // Hint and video have independent publish flags;
-                            // videoPublic falls back to hintPublic when unset
-                            // so pre-existing configs keep their behavior.
-                            const showHint = c.hintPublic && c.hint;
-                            const showVideo = (c.videoPublic ?? c.hintPublic) && c.videoUrl;
-                            if (showHint || showVideo) {
-                                testHints[`${st.id}-${c.id}`] = {
-                                    ...(showHint ? { hint: c.hint } : {}),
-                                    ...(showVideo ? { videoUrl: c.videoUrl } : {}),
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        } catch {
-            /* malformed config → no hints, never break the page */
         }
         let recordStudent: { studentId: string; realName: string } | null = null;
         if (this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && rdoc.uid > 1) {
@@ -926,21 +899,19 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             }
         }
         this.response.template = 'record_detail.html';
-        if (this.tdoc && pdoc && concealHomeworkObjectiveFromStudent(this.tdoc, canManageTeachContainer(this.user, 'homework', this.tdoc))
-            && !homeworkKindRevealsVerdict(effectiveProblemKind(pdoc))) {
+        if (this.tdoc && !immediateVerdict && concealHomeworkObjectiveFromStudent(this.tdoc, canManageTeachContainer(this.user, 'homework', this.tdoc))) {
             rdoc = concealObjectiveRecord(rdoc);
         }
-        if (this.tdoc && pdoc && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
-            rdoc = projectLiveExamRecord(this.tdoc, rdoc, effectiveProblemKind(pdoc));
+        if (this.tdoc && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+            rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind);
         }
         const responseRdoc = formatRecordJudgeMessages(omit(rdoc, ['scoreCancellation']), this.translate.bind(this));
         const recordScoreAction = this.user.hasPerm(PERM.PERM_REJUDGE) ? await getRecordScoreAction(rdoc, true) : null;
         const virtualRecords = !!rdoc.virtualAttemptId;
-        const virtualAttemptOpen = this.virtualAttempt ? isVirtualAttemptOpen(this.virtualAttempt) : false;
         const responseBody = {
             udoc,
             recordStudent,
-            rdoc: canViewDetail ? responseRdoc : pick(responseRdoc, ['_id', 'lang', 'code']),
+            rdoc: responseRdoc,
             pdoc: await projectRecordProblem(this.tdoc, this.user, pdoc),
             tdoc: this.tdoc
                 ? await projectCurrentSetTdoc(
@@ -961,8 +932,6 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             // a human-readable label (e.g. "C++ 17"). RecordsMain already
             // ships this; mirror it here for the detail page.
             langs,
-            // Per-test-point hints to render next to each case (already
-            // visibility-filtered above). Keyed by 1-based case order.
             testHints,
             ...(this.user.hasPerm(PERM.PERM_REJUDGE) ? { recordScoreAction } : {}),
             canRejudgeVirtual: Boolean(rdoc.virtualAttemptId && this.tdoc && canManageVirtualContest(this.user, this.tdoc)),

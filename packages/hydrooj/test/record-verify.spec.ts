@@ -138,6 +138,8 @@ const contestGets: unknown[][] = [];
 let problemConfig: { type: string } = { type: 'default' };
 let currentRecord: Record<string, unknown> = {};
 let viewableProblemAvailable = true;
+let rawConfigFailure: Error | null = null;
+let rawConfigReads = 0;
 
 const hiddenProblem: {
     domainId: string;
@@ -472,8 +474,12 @@ const problemStub = {
     PROJECTION_LIST: ['domainId', 'docId', 'pid', 'title', 'hidden', 'config', 'problemKind'],
     PROJECTION_PUBLIC: ['domainId', 'docId', 'pid', 'title', 'hidden', 'config', 'problemKind'],
     PROJECTION_CONTEST_LIST: ['domainId', 'docId', 'pid', 'title'],
-    async get() {
-        return hiddenProblem;
+    async get(_domainId: string, _pid: number, _projection: unknown, raw: boolean) {
+        if (raw) {
+            rawConfigReads++;
+            if (rawConfigFailure) throw rawConfigFailure;
+        }
+        return { ...hiddenProblem };
     },
     getMulti() {
         return cursor([hiddenProblem]);
@@ -856,6 +862,8 @@ beforeEach(() => {
     contestGets.length = 0;
     problemConfig = { type: 'default' };
     viewableProblemAvailable = true;
+    rawConfigFailure = null;
+    rawConfigReads = 0;
     hiddenProblem.problemKind = 'function';
     hiddenProblem.config = {
         type: 'function',
@@ -1009,7 +1017,43 @@ describe('verify record detail access', () => {
             if (!contest) handler.contestPretestRecordAccess = true;
             await handler.get('d', currentRecord._id, false);
             expect(handler.response.body.testHints).to.deep.equal({});
+            expect(rawConfigReads).to.equal(0);
         }
+    });
+
+    it('propagates a failed hint lookup instead of reporting no public hints', async () => {
+        const handler = makeHandler(recordHandlerModule.RecordDetailHandler, makeUser(42, () => false, () => false));
+        await handler.prepare('d', currentRecord._id, false);
+        rawConfigFailure = new Error('problem read failed');
+        expect(await catchError(() => handler.get('d', currentRecord._id, false))).to.equal(rawConfigFailure);
+    });
+
+    it('identifies the problem and record when parsing hint configuration fails', async () => {
+        hiddenProblem.config = 'cases: [';
+        const handler = makeHandler(recordHandlerModule.RecordDetailHandler, makeUser(42, () => false, () => false));
+        await handler.prepare('d', currentRecord._id, false);
+        const error = await catchError(() => handler.get('d', currentRecord._id, false));
+        expect(error).to.have.property('message', `record_hint_config_invalid domain=d pid=7 rid=${currentRecord._id}`);
+        expect(error).to.have.property('cause').that.is.instanceOf(Error);
+    });
+
+    it('projects hints and videos by judge ID with independent visibility flags', async () => {
+        hiddenProblem.config = {
+            subtasks: [{ id: 7, cases: [
+                { id: 4, hint: 'hidden', hintPublic: false, videoUrl: 'video-only', videoPublic: true },
+                { id: 2, hint: 'visible', hintPublic: true, videoUrl: 'hidden', videoPublic: false },
+                { id: 6, hintPublic: true, videoUrl: 'inherited' },
+                { id: 8, hint: 'hidden', hintPublic: 'false', videoUrl: 'hidden', videoPublic: 'false' },
+            ] }],
+        };
+        const handler = makeHandler(recordHandlerModule.RecordDetailHandler, makeUser(42, () => false, () => false));
+        await handler.prepare('d', currentRecord._id, false);
+        await handler.get('d', currentRecord._id, false);
+        expect(handler.response.body.testHints).to.deep.equal({
+            '7-2': { hint: 'visible' },
+            '7-4': { videoUrl: 'video-only' },
+            '7-6': { videoUrl: 'inherited' },
+        });
     });
 
     it('shows the submitter test points, compiler output, and public hints without loading a contest', async () => {

@@ -1,6 +1,7 @@
 import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { localizeError, localizedErrorText, PermissionError, ValidationError, type LocalizedErrorText } from '../error';
+import { teachDomainId } from '../lib/teach-route';
 import type { TrainingDoc } from '../interface';
 import {
     canCreateCourse,
@@ -28,12 +29,6 @@ function invalid(field: string, detail: LocalizedErrorText): never {
 function argsOf(raw: unknown): Record<string, unknown> {
     if (!isRecord(raw)) invalid('query', localizedErrorText`查询参数无效。`);
     return raw;
-}
-
-function domainIdOf(handler: Handler): string {
-    const domainId = handler.domain?._id;
-    if (typeof domainId !== 'string' || !domainId) invalid('domainId', localizedErrorText`域无效。`);
-    return domainId;
 }
 
 function actorOf(handler: Handler): TeachCourseActor {
@@ -90,7 +85,7 @@ class TeachCoursesHandler extends Handler {
         const scope = readTeachCourseScope(args.scope);
         const q = readTeachCourseQuery(args.q);
         const actor = actorOf(this);
-        const domainId = domainIdOf(this);
+        const domainId = teachDomainId(this);
         const canSeeAll = canSeeAllCourses(actor);
         const canCreate = canCreateCourse(actor);
         if (scope === 'all' && !canSeeAll) throw localizeError(new PermissionError(), '你不能查看全部课程。');

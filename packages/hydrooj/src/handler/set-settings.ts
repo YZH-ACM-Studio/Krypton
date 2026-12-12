@@ -1,8 +1,9 @@
-import { isRecord, assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, parseTeachType, setConfigMessage, type TeachType } from '@hydrooj/common';
+import { isRecord, assertSetPublishable, currentDeadlineTerms, deadlineMode, parseSetConfig, readDeadlineTerms, setConfigMessage } from '@hydrooj/common';
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
-import { localizeError, LocalizedErrorText, NotFoundError, ValidationError } from '../error';
+import { LocalizedErrorText, ValidationError } from '../error';
+import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import { deadlineAfterSwitch, legacyDeadlineSettings, planLegacyDeadline, parseSetBasicInfo, planSetSettingsUpdate, postedSetContestOptions, setBasicInfo, setContestOptions } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -25,24 +26,6 @@ function chineseError(message: string): LocalizedErrorText {
     const strings = [message] as unknown as TemplateStringsArray;
     Object.defineProperty(strings, 'raw', { value: [message] });
     return new LocalizedErrorText(strings, []);
-}
-
-function teachMissing(): never {
-    throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
-function parseType(value: string): TeachType {
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') teachMissing();
-        throw error;
-    }
-}
-
-function parseId(value: string): ObjectId {
-    if (!/^[0-9a-f]{24}$/i.test(value)) teachMissing();
-    return new ObjectId(value);
 }
 
 function rejectSettings(error: unknown): never {
@@ -79,13 +62,11 @@ function storedConfig(doc: unknown): unknown {
 class SetSettingsHandler extends Handler {
     async load(typeRaw: string, idRaw: string) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        const domainId = this.domain?._id;
-        if (typeof domainId !== 'string' || !domainId) throw new ValidationError('domainId', null, chineseError('域无效。'));
-        const type = parseType(typeRaw);
+        const domainId = teachDomainId(this);
+        const type = teachRouteType(typeRaw);
         if (type === 'practice') throw new ValidationError('type', null, chineseError('练习不能在这里改设置。'));
-        const id = parseId(idRaw);
-        await assertTeachManage(domainId, this.user, type, id);
-        const tdoc = await contest.get(domainId, id);
+        const id = teachRouteId(idRaw);
+        const tdoc = await assertTeachManage(domainId, this.user, type, id) as Tdoc;
         return { domainId, type, id, tdoc };
     }
 
@@ -121,7 +102,7 @@ class SetSettingsHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
     async post(_domainId: string, typeRaw: string, idRaw: string) {
-        const tid = parseId(idRaw);
+        const tid = teachRouteId(idRaw);
         return withContestEditBoundary(this.domain._id, tid, () => withContestTeamBoundary(this.domain._id, tid, () => this.saveSettings(typeRaw, idRaw)));
     }
 

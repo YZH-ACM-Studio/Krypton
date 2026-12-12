@@ -3,21 +3,17 @@ import { ObjectId } from 'mongodb';
 import {
     ContestNotFoundError,
     localizeError,
-    NotFoundError,
     PermissionError,
     TrainingNotFoundError,
 } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import * as contest from '../model/contest';
 import * as training from '../model/training';
+import { teachMissing } from './teach-route';
 import { isProblemSetKind } from './training-kind';
 
 import { canManageTeachContainer, type TeachActor, type TeachDoc } from './teach-permissions';
 export { canCreateTeachType, canManageTeachContainer, type TeachActor, type TeachDoc, teachRoleOf } from './teach-permissions';
-
-function teachMissing(): never {
-    throw localizeError(new NotFoundError(), '题目集不存在');
-}
 
 function isNamedError(error: unknown, name: string): boolean {
     return error instanceof Error && error.name === name;

@@ -53,7 +53,7 @@ function isListed(list: readonly string[], value: unknown): value is string {
     return typeof value === 'string' && list.includes(value);
 }
 
-function isTeachType(value: unknown): value is TeachType {
+export function isTeachType(value: unknown): value is TeachType {
     return isListed(TEACH_TYPES, value);
 }
 

@@ -1,6 +1,7 @@
 import { ObjectId } from 'mongodb';
-import { isRecord, parseTeachType, type TeachType } from '@hydrooj/common';
-import { localizeError, localizedErrorText, NotFoundError, ValidationError, type LocalizedErrorText } from '../error';
+import { isRecord, isTeachType, type TeachType } from '@hydrooj/common';
+import { localizedErrorText, ValidationError, type LocalizedErrorText } from '../error';
+import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import { buildTeachNewPayload, loadTeachCopySource, recordTeachProvenance } from '../lib/teach-copy';
 import type { TeachActor } from '../lib/teach-access';
 import { PRIV } from '../model/builtin';
@@ -10,19 +11,9 @@ function invalid(field: string, text: LocalizedErrorText): never {
     throw new ValidationError(field, null, text);
 }
 
-function missingContainer(): never {
-    throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
 function argsOf(raw: unknown): Record<string, unknown> {
     if (!isRecord(raw)) invalid('query', localizedErrorText`请求参数无效。`);
     return raw;
-}
-
-function domainIdOf(handler: Handler): string {
-    const domainId = handler.domain?._id;
-    if (typeof domainId !== 'string' || !domainId) invalid('domainId', localizedErrorText`域无效。`);
-    return domainId;
 }
 
 function actorOf(handler: Handler): TeachActor {
@@ -33,29 +24,9 @@ function actorOf(handler: Handler): TeachActor {
     return actor;
 }
 
-function routeType(value: unknown): TeachType {
-    if (typeof value !== 'string') missingContainer();
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') missingContainer();
-        throw error;
-    }
-}
-
-function routeId(value: unknown): ObjectId {
-    if (typeof value !== 'string' || !/^[0-9a-f]{24}$/i.test(value)) missingContainer();
-    return new ObjectId(value);
-}
-
 function postedType(value: unknown): TeachType {
-    if (typeof value !== 'string') invalid('sourceType', localizedErrorText`来源题目集的类型无效。`);
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') invalid('sourceType', localizedErrorText`来源题目集的类型无效。`);
-        throw error;
-    }
+    if (!isTeachType(value)) invalid('sourceType', localizedErrorText`来源题目集的类型无效。`);
+    return value;
 }
 
 function postedId(value: unknown): ObjectId {
@@ -66,7 +37,7 @@ function postedId(value: unknown): ObjectId {
 class TeachNewHandler extends Handler {
     async get(raw: unknown) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
-        this.response.body = await buildTeachNewPayload(domainIdOf(this), actorOf(this), argsOf(raw));
+        this.response.body = await buildTeachNewPayload(teachDomainId(this), actorOf(this), argsOf(raw));
         this.response.template = 'teach_new.html';
     }
 }
@@ -75,7 +46,7 @@ class TeachCopyableHandler extends Handler {
     async get(raw: unknown) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const args = argsOf(raw);
-        this.response.body = await loadTeachCopySource(domainIdOf(this), actorOf(this), routeType(args.type), routeId(args.id));
+        this.response.body = await loadTeachCopySource(teachDomainId(this), actorOf(this), teachRouteType(args.type), teachRouteId(args.id));
     }
 }
 
@@ -84,10 +55,10 @@ class TeachProvenanceHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const args = argsOf(raw);
         await recordTeachProvenance(
-            domainIdOf(this),
+            teachDomainId(this),
             actorOf(this),
-            routeType(args.type),
-            routeId(args.id),
+            teachRouteType(args.type),
+            teachRouteId(args.id),
             postedType(args.sourceType),
             postedId(args.sourceId),
         );

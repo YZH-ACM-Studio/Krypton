@@ -1,14 +1,14 @@
-import { ObjectId } from 'mongodb';
+import type { ObjectId } from 'mongodb';
 import {
     isRecord,
-    parseTeachType,
     publishDraftConfig,
     SET_CREATE_TEXT,
     setAudienceConfirmed,
     setConfigMessage,
     type TeachType,
 } from '@hydrooj/common';
-import { localizeError, localizedErrorText, NotFoundError, ValidationError } from '../error';
+import { localizedErrorText, ValidationError } from '../error';
+import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import type { Tdoc } from '../interface';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
@@ -17,39 +17,13 @@ import { buildTeachComposePayload, buildTeachWorkbenchPayload } from '../lib/tea
 import * as contest from '../model/contest';
 import { Handler, param, Types } from '../service/server';
 
-function teachMissing(): never {
-    throw localizeError(new NotFoundError(), '题目集不存在');
-}
-
-function parseType(value: string): TeachType {
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') teachMissing();
-        throw error;
-    }
-}
-
-function parseId(value: string): ObjectId {
-    if (!/^[0-9a-f]{24}$/i.test(value)) teachMissing();
-    return new ObjectId(value);
-}
-
-function authoritativeDomainId(handler: Handler): string {
-    const domainId = handler.domain?._id;
-    if (typeof domainId !== 'string' || !domainId) {
-        throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
-    }
-    return domainId;
-}
-
 class TeachWorkbenchHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
     async get(_domainId: string, typeRaw: string, idRaw: string) {
-        const domainId = authoritativeDomainId(this);
-        const type = parseType(typeRaw);
-        const id = parseId(idRaw);
+        const domainId = teachDomainId(this);
+        const type = teachRouteType(typeRaw);
+        const id = teachRouteId(idRaw);
         const doc = await assertTeachManage(domainId, this.user, type, id);
         this.response.body = await buildTeachWorkbenchPayload(domainId, this.user, type, doc);
         this.response.template = 'teach_workbench.html';
@@ -60,9 +34,9 @@ class TeachPublishHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
     async post(_domainId: string, typeRaw: string, idRaw: string) {
-        const domainId = authoritativeDomainId(this);
-        const type = parseType(typeRaw);
-        const id = parseId(idRaw);
+        const domainId = teachDomainId(this);
+        const type = teachRouteType(typeRaw);
+        const id = teachRouteId(idRaw);
         return withContestEditBoundary(domainId, id, () => this.publish(domainId, type, id));
     }
 
@@ -103,9 +77,9 @@ class TeachComposeHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
     async get(_domainId: string, typeRaw: string, idRaw: string) {
-        const domainId = authoritativeDomainId(this);
-        const type = parseType(typeRaw);
-        const id = parseId(idRaw);
+        const domainId = teachDomainId(this);
+        const type = teachRouteType(typeRaw);
+        const id = teachRouteId(idRaw);
         const doc = await assertTeachManage(domainId, this.user, type, id);
         this.response.body = await buildTeachComposePayload(domainId, this.user, type, doc);
         this.response.template = 'teach_compose.html';

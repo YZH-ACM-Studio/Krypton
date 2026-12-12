@@ -12,6 +12,7 @@ import {
     TrainingNotFoundError,
     ValidationError,
 } from '../error';
+import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { buildTeachPaperExport } from '../lib/teach-paper-export';
 import { isProblemSetKind } from '../lib/training-kind';
@@ -117,29 +118,6 @@ async function assertTeachManage(domainId: string, actor: TeachActor, type: Teac
     return doc;
 }
 
-function authoritativeDomainId(handler: Handler & { domain?: { _id?: unknown } }): string {
-    const domainId = handler.domain?._id;
-    if (typeof domainId !== 'string' || !domainId) {
-        throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
-    }
-    return domainId;
-}
-
-function parseType(value: unknown): TeachType {
-    if (typeof value !== 'string') teachMissing();
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') teachMissing();
-        throw error;
-    }
-}
-
-function parseId(value: unknown): ObjectId {
-    if (typeof value !== 'string' || !/^[0-9a-f]{24}$/i.test(value)) teachMissing();
-    return new ObjectId(value);
-}
-
 function readAnswers(raw: unknown): boolean {
     if (raw === undefined || raw === null || raw === '' || raw === false || raw === 0 || raw === '0') return false;
     if (raw === true || raw === 1 || raw === '1') return true;
@@ -148,10 +126,10 @@ function readAnswers(raw: unknown): boolean {
 
 class TeachPaperHandler extends Handler {
     async get(raw: unknown) {
-        const domainId = authoritativeDomainId(this);
+        const domainId = teachDomainId(this);
         if (!isRecord(raw)) throw new ValidationError('query', null, localizedErrorText`查询参数无效。`);
-        const type = parseType(raw.type);
-        const id = parseId(raw.id);
+        const type = teachRouteType(raw.type);
+        const id = teachRouteId(raw.id);
         const answers = readAnswers(raw.answers);
         const actor = this.user as TeachActor;
         const doc = await assertTeachManage(domainId, actor, type, id);

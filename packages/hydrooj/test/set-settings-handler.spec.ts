@@ -43,7 +43,7 @@ Module._load = function load(request, parent, isMain) {
         Types: { String: {} },
     };
 }
-    if (request === '../lib/teach-access') return { assertTeachManage: async () => undefined };
+    if (request === '../lib/teach-access') return { assertTeachManage: async () => current };
     if (request === '../lib/user-group-attach') {
  return { listAttachableGroups: async () => [], describeGroupRefs: async () => [], assertGroupsAttachable: async (...args: unknown[]) => {
  groupChecks.push(args);
@@ -58,7 +58,6 @@ Module._load = function load(request, parent, isMain) {
 }
     if (request === '../model/contest') {
  return {
-        get: async () => current,
         edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>) => {
             writes.push(patch);
             current = { ...current, ...patch };

@@ -14,6 +14,7 @@ import {
     TrainingNotFoundError,
     ValidationError,
 } from '../error';
+import { teachRouteId, teachRouteType } from '../lib/teach-route';
 import {
     getProblemConfigErrorText,
     parseProblemConfigObject,
@@ -132,21 +133,6 @@ function actorOf(handler: Handler): TeachActor {
 function readRaw(raw: unknown): Record<string, unknown> {
     if (!isRecord(raw)) throw new ValidationError('query', null, localizedErrorText`请求参数无效。`);
     return raw;
-}
-
-function parseType(value: unknown): TeachType {
-    if (typeof value !== 'string') teachMissing();
-    try {
-        return parseTeachType(value);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'teach_type_invalid') teachMissing();
-        throw error;
-    }
-}
-
-function parseId(value: unknown): ObjectId {
-    if (typeof value !== 'string' || !/^[0-9a-f]{24}$/i.test(value)) teachMissing();
-    return new ObjectId(value);
 }
 
 function parsePid(value: unknown): number {
@@ -353,8 +339,8 @@ async function runObjective(handler: Handler, attempt: Attempt, raw: Record<stri
         throw new PermissionError();
     }
     const actor = actorOf(handler);
-    const type = parseType(raw.type);
-    const id = parseId(raw.id);
+    const type = teachRouteType(raw.type);
+    const id = teachRouteId(raw.id);
     const pid = parsePid(raw.pid);
     attempt.type = type;
     attempt.id = id.toHexString();
@@ -379,8 +365,8 @@ async function runSubmit(handler: Handler, attempt: Attempt, raw: Record<string,
         throw new PermissionError();
     }
     const actor = actorOf(handler);
-    const type = parseType(raw.type);
-    const id = parseId(raw.id);
+    const type = teachRouteType(raw.type);
+    const id = teachRouteId(raw.id);
     const pid = parsePid(raw.pid);
     attempt.type = type;
     attempt.id = id.toHexString();

@@ -31,7 +31,6 @@ export class InvalidHydroErrorEnvelopeError extends TypeError {
     }
 }
 
-const RESIDUAL_PLACEHOLDER = /\{\d+\}/;
 const NESTED_KEY = /^(?:0|[1-9]\d*)$/;
 
 function requiredString(source: Record<string, unknown>, field: string, path: string): string {
@@ -53,9 +52,6 @@ function requiredStatus(source: Record<string, unknown>, field: 'code' | 'status
 export function parseHydroErrorPayload(value: unknown, path = 'error'): HydroClientErrorPayload {
     if (!isRecord(value)) throw new InvalidHydroErrorEnvelopeError(`${path} must be an object`);
     const message = requiredString(value, 'message', path);
-    if (RESIDUAL_PLACEHOLDER.test(message)) {
-        throw new InvalidHydroErrorEnvelopeError(`${path}.message contains an unresolved placeholder`);
-    }
     const name = requiredString(value, 'name', path);
     const errorCode = requiredString(value, 'errorCode', path);
     const code = requiredStatus(value, 'code', path);

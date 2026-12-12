@@ -64,7 +64,7 @@ describe('p2.45 first-party error presentation contracts', () => {
     await expect(readProblemSubmission(Response.json({ error }, { status: 400 }))).rejects.toMatchObject({ message: error.message });
 
     const report = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const invalid = Response.json({ error: { ...error, message: 'invalid {0}' } }, { status: 400 });
+    const invalid = Response.json({ error: { ...error, message: null } }, { status: 400 });
     await expect(readProblemSubmission(invalid)).rejects.toThrow(/^提交失败：服务器返回了无法解析的错误响应。错误编号：ui-/);
     expect(report).toHaveBeenCalledWith(expect.stringContaining('Invalid Hydro error response'), expect.objectContaining({ status: 400 }));
   });

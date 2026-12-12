@@ -34,11 +34,17 @@ describe('Hydro client error envelope', () => {
         expect(parseHydroErrorPayload(payload).message).to.equal('字段 content 校验失败。');
     });
 
-    it('rejects guessed legacy shapes and residual placeholders', () => {
+    it('preserves braces from user content in the server message and its nested explanation', () => {
+        const detail = { ...payload.nested[0], params: ['user{1}'], message: '账号 user{1} 已存在。' };
+        const error = { ...payload, message: '字段校验失败。账号 user{1} 已存在。', nested: { 0: detail } };
+        expect(parseHydroErrorEnvelope({ error })).to.deep.equal(error);
+    });
+
+    it('rejects guessed legacy shapes and malformed fields', () => {
         const invalid = [
             { error: '请求失败' },
             { message: '请求失败' },
-            { error: { ...payload, message: '字段 {0} 校验失败。' } },
+            { error: { ...payload, message: '  ' } },
             { error: { ...payload, msg: '请求失败', message: undefined } },
             { error: { ...payload, params: 'content' } },
             { error: { ...payload, nested: { child: payload } } },

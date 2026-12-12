@@ -62,7 +62,14 @@ describe('ui-next error presenter', () => {
     expect(presentHydroErrorPayload(canonicalError, '请求失败', deterministicOptions)).toBe('字段 content 校验失败。');
   });
 
-  it('fails malformed plaintext and residual placeholders closed with a visible trace ID', async () => {
+  it('displays braces inserted by the server as part of a user name', async () => {
+    const error = { ...canonicalError, params: ['user{1}'], message: '账号 user{1} 已存在。' };
+    await expect(readHydroResponseError(Response.json({ error }, { status: 400 }), '保存失败', deterministicOptions))
+      .resolves.toBe('账号 user{1} 已存在。');
+    expect(presentHydroErrorPayload(error, '保存失败', deterministicOptions)).toBe('账号 user{1} 已存在。');
+  });
+
+  it('reports malformed plaintext and invalid message types with a visible trace ID', async () => {
     const report = vi.fn();
     const options = { ...deterministicOptions, report };
 
@@ -75,7 +82,7 @@ describe('ui-next error presenter', () => {
           JSON.stringify({
             error: {
               ...canonicalError,
-              message: 'Field {0} validation failed.',
+              message: ['missing field'],
             },
           }),
           { status: 400 },

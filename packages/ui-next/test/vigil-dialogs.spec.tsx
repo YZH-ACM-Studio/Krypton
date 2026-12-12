@@ -524,6 +524,41 @@ describe('the SendMessageDialog', () => {
     });
   });
 
+  it('retries only missed dispatches with the original message and closes when all are reached', async () => {
+    const user = userEvent.setup();
+    const sendCommand = makeSendCommand({ pushed: 1, result: null });
+    sendCommand.mockResolvedValueOnce({ pushed: 2, result: null, retryCommandIds: ['unreached'] });
+    const onOpenChange = vi.fn();
+    render(<SendMessageDialog open onOpenChange={onOpenChange} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
+    await user.type(bodyBox(), '还有十分钟');
+    await user.click(screen.getByRole('button', { name: '发送给全员 3 人' }));
+    const retry = await screen.findByRole('button', { name: '仅重试未推送的 1 人' });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(bodyBox()).toBeDisabled();
+    await user.click(retry);
+    expect(sendCommand).toHaveBeenNthCalledWith(2, {
+      retryCommandIds: ['unreached'],
+      command: 'show_message',
+      payload: { severity: 'info', title: '', body: '还有十分钟' },
+      reason: undefined,
+    });
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+
+  it('preserves the text and blocks a second click after a lost response', async () => {
+    const user = userEvent.setup();
+    const sendCommand = makeSendCommand({ pushed: 0, result: null, unconfirmed: true });
+    render(<SendMessageDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
+    await user.type(bodyBox(), '还有十分钟');
+    await user.click(screen.getByRole('button', { name: '发送给全员 3 人' }));
+    expect(await screen.findByText(/推送结果未知/)).toBeInTheDocument();
+    expect(bodyBox()).toHaveValue('还有十分钟');
+    const submit = screen.getByRole('button', { name: '发送给全员 3 人' });
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+  });
+
   it('requires the explicit acknowledgement before a critical group send', async () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand({ pushed: 30, result: null });

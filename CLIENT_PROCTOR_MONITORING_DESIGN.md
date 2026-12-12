@@ -976,9 +976,11 @@ private:
 
 ### 8.8 发送结果和执行回执
 
-- 单发携带 `targetMachineId` 和所选学生的 `expectedSessionId`。本场最新会话已结束、缺失或与所选会话不符时，服务端返回 409。页面要求重新选择学生。已结束的会话仍可查看录像。
-- `POST /api/admin/vigil/proctor/commands` 返回 `command_ids`、`targets` 和 `pushed`。前两个数组按下标配对，`pushed` 列出实际推送到的机器。群发结果展示已推送与未推送人数。
-- 单发在请求开始时监听本场、本机的回执。收到 HTTP 响应后用命令 ID 配对，包含提前到达的回执。未推送时提示离线，已推送的命令最多再等 5 秒。只有 `ok` 才提示已完成，超时单独提示。锁屏和解锁状态在原会话收到成功回执后更新。
+- 单发必须同时携带 `targetMachineId` 和所选学生的 `expectedSessionId`，缺一返回 400。显式群发列表 `targetMachineIds` 至少有两台不同的终端。本场最新会话已结束、缺失或与所选会话不符时，服务端返回 409，页面要求重新选择学生。已结束的会话仍可查看录像。
+- `POST /api/admin/vigil/proctor/commands` 返回的 `command_ids` 与 `targets` 按下标配对。`pushed`、`offline`、`failed` 和 `unknown` 分别列出已推送、客户端不可达、发送前失败和写入结果未知的终端。每台终端只在其中一个列表出现。单台异常不阻断后续投递。
+- 群发只允许补发 `offline` 和 `failed` 的消息。弹窗保留原内容，补发时用 `retryCommandIds` 代替原受众。服务端复核比赛、原命令、内容和当前学生会话，跳过已离场或换人的会话并返回 `skipped` 人数。全部会话已失效时返回 409。每条未推送命令仅可直接补发一次，补发仍失败时用新编号继续重试。
+- 终端写入超时或中断时，保留待确认的审计记录，收到迟到回执后再更新。监考页未收到有效的发送响应时提醒核对监考记录，并停止补发。
+- 单发在请求开始时监听本场、本机的回执。收到 HTTP 响应后用命令 ID 配对，包含提前到达的回执。已推送的命令最多再等 5 秒。只有 `ok` 才提示已完成，超时单独提示。命令结果、监考审计和原活动会话的锁屏状态在同一次数据库写入中提交，提交后才通知监考页。重复回执不重复通知。
 
 ### 8.9 分页 + 排序 + 筛选
 
@@ -1023,7 +1025,7 @@ UINext 从 OJ 的 `/api/admin/vigil/dashboard-token` 取得地址和令牌，在
 
 | 消息 | 范围 | 页面处理 |
 | --- | --- | --- |
-| `student_status_update` | 本场全部机器 | 更新状态和心跳。缺少 `eventCount` 时保留原异常数 |
+| `student_status_update` | 本场全部机器 | 按机器和 `examSessionId` 更新未结束的当前会话。忽略旧会话，缺会话 ID 时重查名单。缺少 `eventCount` 时保留原异常数 |
 | `command_result` | 本场全部机器 | 按比赛、机器和命令 ID 关联回执 |
 | `screenshot_added` | 当前页 | 更新缩略图和时间 |
 | `event_added` | 当前页 | 刷新打开的学生详情。异常事件合并重查名单，按服务端去重结果展示 |
@@ -1229,11 +1231,12 @@ screenshotTimer_->setInterval(nextDelay);
 | Method | Path                                                       | 用途                                    |
 | ------ | ---------------------------------------------------------- | --------------------------------------- |
 | POST   | `/api/admin/vigil/proctor/commands`                        | 发命令（含群发）                        |
-| GET    | `/api/admin/vigil/contests/:cid/students`                  | 学生卡片墙数据（分页）                  |
-| GET    | `/api/admin/vigil/contests/:cid/students/:mid/screenshots` | 学生截图列表                            |
-| GET    | `/api/admin/vigil/contests/:cid/students/:mid/events`      | 学生行为日志                            |
-| GET    | `/api/admin/vigil/contests/:cid/recordings`                | 录屏 mp4 索引                           |
-| GET    | `/api/admin/vigil/contests/:cid/audit`                     | 操作审计                                |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/students`                  | 学生卡片墙数据（分页）                  |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/students/:mid/screenshots` | 学生截图列表                            |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/events`            | 按最后发生时间和事件 ID 倒序读取全场事件，含登录前监测。下一页同时带入上一页末项的 `beforeLastTs` 和 `beforeId` |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/students/:mid/events`      | 学生行为日志                            |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/recordings`                | 录屏 mp4 索引                           |
+| GET    | `/api/admin/vigil/proctor/contests/:cid/audit`                     | 操作审计                                |
 | GET    | `/api/admin/vigil/screenshots/:sid/file`                   | 截图文件（鉴权后 redirect 到本地 path） |
 | WS     | `/api/ws/dashboard`                                        | 全局审批与比赛分页订阅                  |
 

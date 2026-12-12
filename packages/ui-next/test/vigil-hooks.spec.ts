@@ -203,7 +203,7 @@ function stubCommandFetch(response: () => Response) {
 
 describe('useProctorCommands', () => {
   const receipt = { type: 'command_result', contestId: 'c1', commandId: 'cmd-1', machineId: 'm1', result: 'ok' } as const;
-  const response = { command_ids: ['cmd-1'], targets: ['m1'], pushed: ['m1'] };
+  const response = { command_ids: ['cmd-1'], targets: ['m1'], pushed: ['m1'], offline: [], failed: [], unknown: [], skipped: 0 };
 
   beforeEach(() => {
     invalidateVigilTokenCache();
@@ -269,7 +269,7 @@ describe('useProctorCommands', () => {
 
   it('reports an offline target immediately without waiting for a WS result', async () => {
     const error = vi.spyOn(toast, 'error');
-    stubCommandFetch(() => jsonResponse({ ...response, pushed: [] }));
+    stubCommandFetch(() => jsonResponse({ ...response, pushed: [], offline: ['m1'] }));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
     const outcome = await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
     expect(outcome.pushed).toBe(0);
@@ -277,11 +277,24 @@ describe('useProctorCommands', () => {
     expect(error).toHaveBeenCalledWith('发送消息失败', expect.objectContaining({ description: '学生客户端离线' }));
   });
 
+  it('distinguishes a dispatch error from an offline client or failed execution', async () => {
+    const error = vi.spyOn(toast, 'error');
+    stubCommandFetch(() => jsonResponse({ ...response, pushed: [], failed: ['m1'] }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
+    expect(outcome.pushed).toBe(0);
+    expect(outcome.result?.result).toBe('error');
+    expect(error).toHaveBeenCalledWith('发送消息失败', expect.objectContaining({ description: expect.stringContaining('投递失败') }));
+  });
+
   it.each([
     { commandId: 'cmd-1', accepted: 1 },
     { ...response, command_ids: [] },
     { ...response, pushed: ['m2'] },
     { ...response, targets: ['m2'], pushed: ['m2'] },
+    { ...response, failed: ['m1'] },
+    { ...response, pushed: [], offline: ['m2'] },
+    { ...response, pushed: [] },
   ])('rejects an invalid dispatch response %j', async (body) => {
     stubCommandFetch(() => jsonResponse(body));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
@@ -305,13 +318,13 @@ describe('useProctorCommands', () => {
   it('reports partial delivery using the pushed subset of the actual targets', async () => {
     const info = vi.spyOn(toast, 'info');
     const fn = stubCommandFetch(() => jsonResponse({
-      command_ids: ['cmd-1', 'cmd-2', 'cmd-3'], targets: ['m1', 'm2', 'm3'], pushed: ['m2'],
+      command_ids: ['cmd-1', 'cmd-2', 'cmd-3'], targets: ['m1', 'm2', 'm3'], pushed: ['m2'], offline: ['m3'], failed: ['m1'], unknown: [], skipped: 0,
     }));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
     const outcome = await result.current.sendCommand({ audienceFilter: 'all', command: 'show_message', payload: { body: 'hi' } });
-    expect(outcome).toEqual({ pushed: 1, result: null });
-    expect(info).toHaveBeenCalledWith('发送消息部分推送', expect.objectContaining({ description: '已推送 1 人，未推送 2 人' }));
+    expect(outcome).toEqual({ pushed: 1, result: null, retryCommandIds: ['cmd-1', 'cmd-3'], unconfirmed: false });
+    expect(info).toHaveBeenCalledWith('发送消息部分推送', expect.objectContaining({ description: '已推送 1 人，离线 1 人，投递失败 1 人' }));
 
     const commandCall = fn.mock.calls.find(([url]) => String(url) === COMMANDS_URL)!;
     expect(JSON.parse(String(commandCall[1]?.body))).to.deep.equal({
@@ -328,11 +341,45 @@ describe('useProctorCommands', () => {
     { pushed: [], targets: [], level: 'error', title: '发送消息未推送' },
   ] as const)('reports group dispatch outcomes without claiming client execution %j', async ({ pushed, targets, level, title }) => {
     const notify = vi.spyOn(toast, level);
-    stubCommandFetch(() => jsonResponse({ command_ids: targets.map(() => 'cmd-1'), targets, pushed }));
+    const offline = !pushed.length ? targets : [];
+    stubCommandFetch(() => jsonResponse({ ...response, command_ids: targets.map(() => 'cmd-1'), targets, pushed, offline }));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
     const outcome = await result.current.sendCommand({ audienceFilter: 'online', command: 'show_message' });
-    expect(outcome).toEqual({ pushed: pushed.length, result: null });
+    expect(outcome).toEqual({ pushed: pushed.length, result: null, ...(offline.length ? { retryCommandIds: ['cmd-1'], unconfirmed: false } : {}) });
     expect(notify).toHaveBeenCalledWith(title, expect.anything());
+  });
+
+  it('reports uncertain delivery and session changes without retrying either', async () => {
+    const info = vi.spyOn(toast, 'info');
+    stubCommandFetch(() => jsonResponse({
+      command_ids: ['cmd-b', 'cmd-c', 'cmd-d'], targets: ['b', 'c', 'd'],
+      pushed: ['b'], unknown: ['c'], offline: ['d'], failed: [], skipped: 1,
+    }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ retryCommandIds: ['a0', 'b0', 'c0', 'd0'], command: 'show_message' });
+    expect(outcome).toEqual({ pushed: 1, result: null, retryCommandIds: ['cmd-d'], unconfirmed: true });
+    expect(info).toHaveBeenCalledWith('发送消息部分推送', expect.objectContaining({
+      description: expect.stringMatching(/结果未知 1 人.*会话变更跳过 1 人/),
+    }));
+  });
+
+  it('accepts an execution result arriving after an uncertain socket write', async () => {
+    stubCommandFetch(() => jsonResponse({ ...response, pushed: [], unknown: ['m1'] }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const pending = result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', command: 'show_message' });
+    await flushAsync();
+    notifyCommandResult(receipt);
+    expect(await pending).toEqual({ pushed: 1, result: receipt });
+  });
+
+  it('marks a lost POST response as uncertain without sending a second request', async () => {
+    const error = vi.spyOn(toast, 'error');
+    const fetchSpy = stubCommandFetch(() => { throw new TypeError('socket closed'); });
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({ audienceFilter: 'all', command: 'show_message' });
+    expect(outcome).toEqual({ pushed: 0, result: null, unconfirmed: true });
+    expect(error).toHaveBeenCalledWith('发送消息结果未知', expect.objectContaining({ description: expect.stringContaining('请勿重复发送') }));
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url) === COMMANDS_URL)).toHaveLength(1);
   });
 
   it('rethrows http failures from the command endpoint', async () => {

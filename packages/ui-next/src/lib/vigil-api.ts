@@ -81,7 +81,7 @@ function stripHtml(s: string): string {
     .slice(0, 200);
 }
 
-class VigilHttpError extends Error {
+export class VigilHttpError extends Error {
   constructor(method: string, path: string, readonly status: number, readonly detail: string) {
     super(`Vigil ${method} ${path}: ${status} ${detail.slice(0, 200)}`);
   }
@@ -151,7 +151,7 @@ export interface VigilClient {
 export interface VigilEvent {
   event_id: string;
   client_id: string;
-  exam_session_id?: string;
+  exam_session_id: string | null;
   category: string;
   severity: string;
   message: string;
@@ -193,6 +193,23 @@ export async function fetchEvents(params: Record<string, string> = {}): Promise<
   const qs = new URLSearchParams(params).toString();
   return await vigilFetch<VigilEvent[]>(`/api/events${qs ? `?${qs}` : ''}`);
 }
+
+export type VigilEventCursor = Pick<VigilEvent, 'event_id' | 'last_seen_at'>;
+
+export async function listContestEvents(contestId: string, before?: VigilEventCursor) {
+  const pageSize = 100;
+  const query = new URLSearchParams({ limit: String(pageSize + 1) });
+  if (before) {
+    query.set('beforeId', before.event_id);
+    query.set('beforeLastTs', before.last_seen_at);
+  }
+  const rows = await vigilFetch<VigilEvent[]>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/events?${query}`);
+  const items = rows.slice(0, pageSize);
+  const last = items.at(-1);
+  const next = rows.length > pageSize && last ? { event_id: last.event_id, last_seen_at: last.last_seen_at } : undefined;
+  return { items, next };
+}
+
 export async function fetchApprovals(contestId?: string, includeResolved = true): Promise<VigilApproval[]> {
   const page = (status: 'pending' | 'resolved', beforeId?: string) => {
     const query = new URLSearchParams({ status });
@@ -227,8 +244,9 @@ export async function rejectRequest(id: string, reason: string, reviewerOjUserId
     body: JSON.stringify({ reason, reviewerOjUserId }),
   });
 }
-export async function fetchExamSessions(): Promise<VigilExamSession[]> {
-  return await vigilFetch<VigilExamSession[]>('/api/exam-sessions');
+export async function fetchExamSessions(contestId?: string): Promise<VigilExamSession[]> {
+  const query = contestId === undefined ? '' : `?oj_contest_id=${encodeURIComponent(contestId)}`;
+  return await vigilFetch<VigilExamSession[]>(`/api/exam-sessions${query}`);
 }
 export async function invalidateExamSession(sessionId: string, reason: string, proctorOjUserId?: number): Promise<unknown> {
   return await vigilFetch(`/api/exam-sessions/${encodeURIComponent(sessionId)}/invalidate`, {
@@ -240,12 +258,6 @@ export async function resetStudentFinishSession(sessionId: string, proctorOjUser
   return await vigilFetch('/api/proctor/reset-student-finish', {
     method: 'POST',
     body: JSON.stringify({ sessionId, proctorOjUserId }),
-  });
-}
-export async function sendProctorCommand(machineId: string, command: string, payload: Record<string, unknown> = {}): Promise<unknown> {
-  return await vigilFetch(`/api/clients/${machineId}/commands`, {
-    method: 'POST',
-    body: JSON.stringify({ command, payload }),
   });
 }
 
@@ -516,6 +528,7 @@ export type ProctorCommand = {
   | { targetMachineId: string; expectedSessionId: string; audienceFilter?: never }
   | { audienceFilter: 'all' | 'online' | 'anomaly'; targetMachineId?: never }
   | { targetMachineIds: string[]; targetMachineId?: never; audienceFilter?: never }
+  | { retryCommandIds: string[]; targetMachineId?: never; audienceFilter?: never }
 );
 
 export type ProctorCommandRequest = ProctorCommand & { contestId: string };
@@ -526,6 +539,10 @@ export interface ProctorCommandResponse {
   targets: string[];
   /** Machine IDs reached by the server. Execution results arrive over WebSocket. */
   pushed: string[];
+  offline: string[];
+  failed: string[];
+  unknown: string[];
+  skipped: number;
 }
 
 function isIdList(value: unknown): value is string[] {
@@ -539,15 +556,24 @@ export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise
     body: JSON.stringify(body),
   });
   if (!isRecord(response)) throw new TypeError('监考命令响应格式错误');
-  const { command_ids: ids, targets, pushed } = response;
-  if (!isIdList(ids) || !isIdList(targets) || !isIdList(pushed) || ids.length !== targets.length) {
+  const { command_ids: ids, targets, pushed, offline, failed, unknown: uncertain, skipped } = response;
+  if (!isIdList(ids) || !isIdList(targets) || ids.length !== targets.length) {
     throw new TypeError('监考命令响应中的命令编号与目标列表无效');
   }
-  const targetIds = new Set(targets);
-  if ((body.targetMachineId && (targets.length !== 1 || targets[0] !== body.targetMachineId)) || pushed.some((id) => !targetIds.has(id))) {
+  if (!isIdList(pushed) || !isIdList(offline) || !isIdList(failed) || !isIdList(uncertain)) {
+    throw new TypeError('监考命令响应缺少推送结果');
+  }
+  const expected = 'retryCommandIds' in body ? body.retryCommandIds.length : targets.length;
+  const pending = new Set(targets);
+  if (
+    typeof skipped !== 'number' || skipped < 0 || targets.length + skipped !== expected ||
+    (body.targetMachineId && (targets.length !== 1 || targets[0] !== body.targetMachineId)) ||
+    [...pushed, ...offline, ...failed, ...uncertain].some((id) => !pending.delete(id)) ||
+    pending.size
+  ) {
     throw new TypeError('监考命令响应中的推送对象与目标不一致');
   }
-  return { command_ids: ids, targets, pushed };
+  return { command_ids: ids, targets, pushed, offline, failed, unknown: uncertain, skipped };
 }
 
 export interface ListStudentsParams {

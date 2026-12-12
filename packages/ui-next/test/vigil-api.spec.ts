@@ -8,11 +8,13 @@ import {
   executeRecordingDelete,
   fetchApprovals,
   fetchClients,
+  fetchExamSessions,
   getCachedVigilBaseUrl,
   invalidateExamSession,
   invalidateVigilTokenCache,
   isVigilAnomalySeverity,
   listContestAudit,
+  listContestEvents,
   listContestStudents,
   prepareBrowserDownload,
   previewRecordingDelete,
@@ -212,6 +214,31 @@ describe('vigilFetch request/response handling', () => {
 });
 
 describe('payload shaping', () => {
+  it('requests only the given contest and preserves timestamp ties on event page boundaries', async () => {
+    const stamp = '2026-01-01T09:10:01.123456';
+    const rows = Array.from({ length: 101 }, (_, i) => ({ event_id: String(200 - i), last_seen_at: stamp }));
+    const fn = stubVigilFetch((url) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === '/api/exam-sessions') {
+        expect(searchParams.get('oj_contest_id')).toBe('a/b');
+        return mockResponse({ json: [] });
+      }
+      expect(pathname).toBe('/api/admin/vigil/proctor/contests/a%2Fb/events');
+      expect(searchParams.get('limit')).toBe('101');
+      if (!searchParams.has('beforeId')) return mockResponse({ json: rows });
+      expect(searchParams.get('beforeId')).toBe('101');
+      expect(searchParams.get('beforeLastTs')).toBe(stamp);
+      return mockResponse({ json: rows.slice(100) });
+    });
+    await fetchExamSessions('a/b');
+    const page = await listContestEvents('a/b');
+    expect(page.items).toHaveLength(100);
+    const last = await listContestEvents('a/b', page.next);
+    expect(last.next).toBeUndefined();
+    expect(last.items).toEqual(rows.slice(100));
+    expect(fn).toHaveBeenCalledTimes(4);
+  });
+
   it('loads all pending approvals for the selected contest before recent decisions', async () => {
     const first = Array.from({ length: 200 }, (_, i) => ({ id: `request-${i}`, status: 'pending' }));
     const fn = stubVigilFetch((url) => {

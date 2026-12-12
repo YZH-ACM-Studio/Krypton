@@ -62,12 +62,15 @@ import {
   fetchExamSessions,
   invalidateExamSession,
   rejectRequest,
+  VigilHttpError,
   VigilOfflineError,
   type VigilApproval,
   type VigilClient,
   resetStudentFinishSession,
   type VigilEvent,
+  type VigilEventCursor,
   type VigilExamSession,
+  listContestEvents,
   listContestStudents,
   listContestRecordings,
   recordingPlaybackUrl,
@@ -857,11 +860,11 @@ const CARD_WALL_GRID_CLASS = 'grid w-full min-w-0 gap-3 sm:grid-cols-2 lg:grid-c
 
 function updateStudentCard(
   current: VigilStudentListResponse | null,
-  machineId: string,
+  matches: (card: VigilStudentCardData) => boolean,
   update: (card: VigilStudentCardData) => VigilStudentCardData,
 ): VigilStudentListResponse | null {
   if (!current) return null;
-  const index = current.items.findIndex((item) => item.machineId === machineId);
+  const index = current.items.findIndex(matches);
   if (index < 0) return current;
   const items = [...current.items];
   const before = items[index];
@@ -1040,8 +1043,14 @@ export function AdminVigilExamDetailPage() {
     if (!('contestId' in msg) || msg.contestId !== examId) return;
 
     if (msg.type === 'student_status_update') {
-      if (!machineIdsOnPage.includes(msg.machineId) || statusFilter.size || sortKey === 'status_priority') queueStudentsReload();
-      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+      if (!msg.examSessionId || !machineIdsOnPage.includes(msg.machineId)) {
+        queueStudentsReload();
+        return;
+      }
+      const matchesSession = (card: VigilStudentCardData) =>
+        card.machineId === msg.machineId && card.examSessionId === msg.examSessionId && card.status !== 'ended';
+      if (statusFilter.size || sortKey === 'status_priority') queueStudentsReload();
+      setStudentResp((prev) => updateStudentCard(prev, matchesSession, (card) => ({
         ...card,
         status: msg.status,
         lastHeartbeat: msg.lastHeartbeat ?? card.lastHeartbeat,
@@ -1050,7 +1059,7 @@ export function AdminVigilExamDetailPage() {
         lockedBy: msg.status === 'locked' ? msg.lockedBy ?? card.lockedBy : null,
       })));
     } else if (msg.type === 'screenshot_added') {
-      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+      setStudentResp((prev) => updateStudentCard(prev, (item) => item.machineId === msg.machineId, (card) => ({
         ...card,
         recentScreenshotUrl: msg.thumbUrl || card.recentScreenshotUrl,
         recentScreenshotAt: msg.ts,
@@ -1060,7 +1069,7 @@ export function AdminVigilExamDetailPage() {
       // One stored event can produce several notifications.
       if (isVigilAnomalySeverity(msg.severity)) queueStudentsReload();
     } else if (msg.type === 'stream_status_change') {
-      setStudentResp((prev) => updateStudentCard(prev, msg.machineId, (card) => ({
+      setStudentResp((prev) => updateStudentCard(prev, (item) => item.machineId === msg.machineId, (card) => ({
         ...card,
         streamState: { ...card.streamState, [msg.streamType]: msg.status },
       })));
@@ -1085,17 +1094,12 @@ export function AdminVigilExamDetailPage() {
 
   const examApprovals = useMemo(() => (approvalsQ.data || []).filter((a) => a.oj_contest_id === examId), [approvalsQ.data, examId]);
   const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
-  const loadExamSessions = async () => (await fetchExamSessions()).filter((session) => session.oj_contest_id === examId);
-  const sessionsQ = useVigilData(loadExamSessions, [examId], secondary === 'sessions');
-  const eventsQ = useVigilData(async () => {
-    const [sessions, events] = await Promise.all([loadExamSessions(), fetchEvents({ limit: '500' })]);
-    const sessionIds = new Set(sessions.map((session) => session.id));
-    return events.filter((event) => event.exam_session_id && sessionIds.has(event.exam_session_id));
-  }, [examId], secondary === 'events');
+  const sessionsQ = useVigilData(() => fetchExamSessions(examId), [examId], secondary === 'sessions');
   const recordingsQ = useVigilData(() => listContestRecordings(examId), [examId], secondary === 'recordings');
   const onSessionChanged = () => {
     sessionsQ.retry();
     approvalsQ.retry();
+    setReloadVer((v) => v + 1);
   };
   const retryStudents = () => setReloadVer((v) => v + 1);
 
@@ -1352,19 +1356,7 @@ export function AdminVigilExamDetailPage() {
               <ApprovalsTable approvals={examApprovals} onChanged={approvalsQ.retry} />
             </VigilQueryBody>
           )}
-          {secondary === 'events' && (
-            <VigilQueryBody
-              query={eventsQ}
-              failureTitle="事件加载失败"
-              skeletonRows={6}
-              skeletonCols={6}
-              isEmpty={!eventsQ.data?.length}
-              emptyMessage="此考试暂无风险事件。"
-              emptyIcon={Activity}
-            >
-              <EventTable events={eventsQ.data ?? []} />
-            </VigilQueryBody>
-          )}
+          {secondary === 'events' && <ContestEvents key={examId} examId={examId} />}
           {secondary === 'recordings' && (
             <VigilQueryBody
               query={recordingsQ}
@@ -1507,6 +1499,10 @@ function statusBadgeLabel(s: VigilStudentStatus): string {
 
 /* ─── Shared tables ─────────────────────────────────────────────────── */
 
+function isFinishPending(session: VigilExamSession) {
+  return session.status === 'active' && session.close_reason === 'student_finish_pending';
+}
+
 function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: VigilExamSession[]; proctorOjUserId?: number; onChanged: () => void }) {
   const [invalidateTarget, setInvalidateTarget] = useState<VigilExamSession | null>(null);
   const [resetTarget, setResetTarget] = useState<VigilExamSession | null>(null);
@@ -1522,7 +1518,13 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
       setInvalidateTarget(null);
       onChanged();
     } catch (e) {
-      setActionError(e instanceof Error && e.message ? e.message : '作废会话失败');
+      if (e instanceof VigilHttpError && e.status === 409) {
+        setInvalidateTarget(null);
+        setActionError(e.detail);
+        onChanged();
+      } else {
+        setActionError(e instanceof Error && e.message ? e.message : '作废会话失败');
+      }
     } finally {
       setBusy(false);
     }
@@ -1569,7 +1571,8 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
                 )}
               </TableCell>
               <TableCell>
-                {s.status === 'active' && <Badge tone="success" size="sm">进行中</Badge>}
+                {isFinishPending(s) && <Badge size="sm">等待主动结束确认</Badge>}
+                {s.status === 'active' && !isFinishPending(s) && <Badge tone="success" size="sm">进行中</Badge>}
                 {s.status === 'closed' && <Badge size="sm">已结束</Badge>}
                 {s.status === 'transferred' && <Badge variant="outline" size="sm">已转移</Badge>}
                 {s.status === 'force_closed' && <Badge tone="danger" size="sm">强制关闭</Badge>}
@@ -1581,7 +1584,8 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
               </TableCell>
               <TableCell className="text-xs text-fg-subtle">{s.closed_at ? <VigilDateTime value={s.closed_at} /> : '—'}</TableCell>
               <TableCell className="text-right">
-                {s.status === 'active' && (
+                {isFinishPending(s) && <span className="text-xs text-fg-subtle">若未收到确认，请让学生在客户端重试</span>}
+                {s.status === 'active' && !isFinishPending(s) && (
                   <Button
                     size="sm"
                     variant="danger-soft"
@@ -1965,6 +1969,52 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </>
+  );
+}
+
+function ContestEvents({ examId }: { examId: string }) {
+  const [cursors, setCursors] = useState<VigilEventCursor[]>([]);
+  const before = cursors.at(-1);
+  const query = useVigilData(async () => ({ before, ...await listContestEvents(examId, before) }), [examId, before]);
+  const data = query.data?.before === before ? query.data : null;
+  const next = data?.next;
+  return (
+    <>
+      <VigilQueryBody
+        query={{ ...query, data }}
+        failureTitle="事件加载失败"
+        skeletonRows={6}
+        skeletonCols={6}
+        isEmpty={!data?.items.length}
+        emptyMessage="此考试暂无风险事件。"
+        emptyIcon={Activity}
+      >
+        <EventTable events={data?.items ?? []} />
+      </VigilQueryBody>
+      {before || next ? (
+        <div className="flex items-center justify-end gap-2 p-3">
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label="上一页事件"
+            disabled={!before || query.loading}
+            onClick={() => setCursors(cursors.slice(0, -1))}
+          >
+            <ChevronLeft />上一页
+          </Button>
+          <span className="text-xs text-fg-muted tabular">第 {cursors.length + 1} 页</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label="下一页事件"
+            disabled={!next || query.loading}
+            onClick={() => next && setCursors([...cursors, next])}
+          >
+            下一页<ChevronRight />
+          </Button>
+        </div>
+      ) : null}
     </>
   );
 }

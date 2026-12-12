@@ -10,7 +10,7 @@
  *   - { type: 'client_event', event: {...} }
  *
  * Phase 1 monitoring extensions (CLIENT_PROCTOR_MONITORING_DESIGN §9.2):
- *   - { type: 'student_status_update', contestId, machineId, status, ... }
+ *   - { type: 'student_status_update', contestId, machineId, examSessionId, status, ... }
  *   - { type: 'screenshot_added', contestId, machineId, screenshotId, eventId?, ts, thumbUrl }
  *   - { type: 'event_added', contestId, machineId, eventId, severity, type, summary, ts }
  *   - { type: 'command_result', contestId, commandId, machineId, result, errorMessage? }
@@ -71,6 +71,7 @@ export interface StudentStatusUpdateMsg {
   type: 'student_status_update';
   contestId: string;
   machineId: string;
+  examSessionId: string;
   status: VigilStudentStatus;
   lastHeartbeat?: string | null;
   eventCount?: number;

@@ -30,6 +30,8 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
   const [body, setBody] = useState('');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const [retryCommandIds, setRetryCommandIds] = useState<string[]>([]);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [confirmCritical, setConfirmCritical] = useState(false);
 
   useEffect(() => {
@@ -40,26 +42,31 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
     setBody('');
     setReason('');
     setBusy(false);
+    setRetryCommandIds([]);
+    setUnconfirmed(false);
     setConfirmCritical(false);
   }, [open, student?.examSessionId]);
 
   const audienceLabel = (key: Audience) => audienceCounts ? `${AUDIENCES[key]} ${audienceCounts[key]} 人` : AUDIENCES[key];
   const isCriticalGroup = severity === 'critical' && !student;
-  const hasRecipients = student ? student.status !== 'ended' : audienceCounts != null && audienceCounts[audience] > 0;
-  const canSend = !busy && body.trim().length > 0 && hasRecipients && (!isCriticalGroup || confirmCritical);
+  const retrying = retryCommandIds.length > 0;
+  const hasRecipients = student ? student.status !== 'ended' : retrying || (audienceCounts != null && audienceCounts[audience] > 0);
+  const canSend = !busy && (!unconfirmed || retrying) && body.trim().length > 0 && hasRecipients && (!isCriticalGroup || confirmCritical);
 
   const submit = async () => {
     if (!canSend) return;
     setBusy(true);
     try {
-      const target = student ? proctorTarget(student) : { audienceFilter: audience };
-      const { pushed, result } = await sendCommand({
+      const target = student ? proctorTarget(student) : retrying ? { retryCommandIds } : { audienceFilter: audience };
+      const { pushed, result, retryCommandIds: missed = [], unconfirmed: uncertain } = await sendCommand({
         ...target,
         command: 'show_message',
         payload: { severity, title: title.trim(), body: body.trim() },
         reason: reason.trim() || undefined,
       });
-      if (pushed && (!result || result.result === 'ok')) onOpenChange(false);
+      setRetryCommandIds(missed);
+      if (uncertain || result?.result === 'timeout') setUnconfirmed(true);
+      else if (!unconfirmed && !missed.length && pushed && (!result || result.result === 'ok')) onOpenChange(false);
     } catch {
       // useProctorCommands already showed an error toast.
     } finally {
@@ -84,88 +91,92 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
           </DialogHeader>
 
           <DialogBody className="space-y-4">
-            <div className="space-y-1.5">
-              <p className="text-xs font-medium text-fg-subtle">类型</p>
-              <RadioGroup orientation="horizontal">
-                <RadioGroupItem
-                  name="severity"
-                  value="info"
-                  checked={severity === 'info'}
-                  onChange={() => setSeverity('info')}
-                  label="提醒 (toast)"
-                  description="角落滑入，不打断答题"
-                />
-                <RadioGroupItem
-                  name="severity"
-                  value="warning"
-                  checked={severity === 'warning'}
-                  onChange={() => setSeverity('warning')}
-                  label="通知 (modal)"
-                  description="弹窗，必须点确认"
-                />
-                <RadioGroupItem
-                  name="severity"
-                  value="critical"
-                  checked={severity === 'critical'}
-                  onChange={() => setSeverity('critical')}
-                  label="强制 (全屏)"
-                  description="全屏遮挡屏幕"
-                />
-              </RadioGroup>
-            </div>
-
-            {/* Audience */}
-            {student ? (
-              <div className="rounded-lg border border-line bg-surface-sunken p-3 text-sm">
-                <p className="text-2xs text-fg-subtle">收件人</p>
-                <p className="mt-1 min-w-0 break-words text-fg">{student.name} {student.studentId}</p>
-              </div>
-            ) : (
+            {unconfirmed && <Alert tone="warning">推送结果未知，请先核对监考记录。{retrying ? '仅补发明确未推送的消息。' : '请勿重复发送。'}</Alert>}
+            {retrying && <Alert tone="warning">还有 {retryCommandIds.length} 人未推送。重试仅向原会话补发相同内容。</Alert>}
+            <fieldset className="min-w-0 space-y-4" disabled={busy || retrying || unconfirmed}>
               <div className="space-y-1.5">
-                <p className="text-xs font-medium text-fg-subtle">收件人</p>
-                <p className="text-xs text-fg-subtle">群发面向本场未结束的学生，不受列表筛选和分页影响。发送时按最新名单统计。</p>
+                <p className="text-xs font-medium text-fg-subtle">类型</p>
                 <RadioGroup orientation="horizontal">
-                  {(['all', 'online', 'anomaly'] as const).map((key) => (
-                    <RadioGroupItem
-                      key={key}
-                      name="audience"
-                      value={key}
-                      checked={audience === key}
-                      onChange={() => {
-                        setAudience(key);
-                        setConfirmCritical(false);
-                      }}
-                      label={audienceLabel(key)}
-                    />
-                  ))}
+                  <RadioGroupItem
+                    name="severity"
+                    value="info"
+                    checked={severity === 'info'}
+                    onChange={() => setSeverity('info')}
+                    label="提醒 (toast)"
+                    description="角落滑入，不打断答题"
+                  />
+                  <RadioGroupItem
+                    name="severity"
+                    value="warning"
+                    checked={severity === 'warning'}
+                    onChange={() => setSeverity('warning')}
+                    label="通知 (modal)"
+                    description="弹窗，必须点确认"
+                  />
+                  <RadioGroupItem
+                    name="severity"
+                    value="critical"
+                    checked={severity === 'critical'}
+                    onChange={() => setSeverity('critical')}
+                    label="强制 (全屏)"
+                    description="全屏遮挡屏幕"
+                  />
                 </RadioGroup>
               </div>
-            )}
 
-            <FormField label="标题（可选）">
-              <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：监考通知" maxLength={80} />
-            </FormField>
+              {/* Audience */}
+              {student ? (
+                <div className="rounded-lg border border-line bg-surface-sunken p-3 text-sm">
+                  <p className="text-2xs text-fg-subtle">收件人</p>
+                  <p className="mt-1 min-w-0 break-words text-fg">{student.name} {student.studentId}</p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-fg-subtle">收件人</p>
+                  <p className="text-xs text-fg-subtle">群发面向本场未结束的学生，不受列表筛选和分页影响。发送时按最新名单统计。</p>
+                  <RadioGroup orientation="horizontal">
+                    {(['all', 'online', 'anomaly'] as const).map((key) => (
+                      <RadioGroupItem
+                        key={key}
+                        name="audience"
+                        value={key}
+                        checked={audience === key}
+                        onChange={() => {
+                          setAudience(key);
+                          setConfirmCritical(false);
+                        }}
+                        label={audienceLabel(key)}
+                      />
+                    ))}
+                  </RadioGroup>
+                </div>
+              )}
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium text-fg">内容 *</label>
-              <Textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="发送给学生的消息内容…" required rows={4} maxLength={500} />
-              <p className="text-right text-2xs text-fg-subtle tabular">{body.length}/500</p>
-            </div>
+              <FormField label="标题（可选）">
+                <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：监考通知" maxLength={80} />
+              </FormField>
 
-            <FormField label="操作原因（可选，写入审计日志）">
-              <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="例如：例行提醒考试纪律" />
-            </FormField>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-medium text-fg">内容 *</label>
+                <Textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="发送给学生的消息内容…" required rows={4} maxLength={500} />
+                <p className="text-right text-2xs text-fg-subtle tabular">{body.length}/500</p>
+              </div>
 
-            {isCriticalGroup && (
-              <Alert tone="danger">
-                <label className="flex w-full min-w-0 items-start gap-2.5">
-                  <Checkbox checked={confirmCritical} onCheckedChange={setConfirmCritical} />
-                  <span className="min-w-0 break-words text-sm text-fg">
-                    我已知晓：此操作将向多名学生 <strong>全屏遮挡屏幕</strong>，影响他们的答题。
-                  </span>
-                </label>
-              </Alert>
-            )}
+              <FormField label="操作原因（可选，写入审计日志）">
+                <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="例如：例行提醒考试纪律" />
+              </FormField>
+
+              {isCriticalGroup && (
+                <Alert tone="danger">
+                  <label className="flex w-full min-w-0 items-start gap-2.5">
+                    <Checkbox checked={confirmCritical} onCheckedChange={setConfirmCritical} />
+                    <span className="min-w-0 break-words text-sm text-fg">
+                      我已知晓：此操作将向多名学生 <strong>全屏遮挡屏幕</strong>，影响他们的答题。
+                    </span>
+                  </label>
+                </Alert>
+              )}
+            </fieldset>
           </DialogBody>
 
           <DialogFooter>
@@ -173,7 +184,7 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
               取消
             </Button>
             <Button type="submit" variant="primary" disabled={!canSend}>
-              {student ? '发送' : `发送给${audienceLabel(audience).replace('仅', '')}`}
+              {student ? '发送' : retrying ? `仅重试未推送的 ${retryCommandIds.length} 人` : `发送给${audienceLabel(audience).replace('仅', '')}`}
             </Button>
           </DialogFooter>
         </form>

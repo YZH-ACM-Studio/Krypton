@@ -1,8 +1,8 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { VigilOfflineError } from '@/lib/vigil-api';
+import { VigilHttpError, VigilOfflineError } from '@/lib/vigil-api';
 import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil';
 import type { VigilEventMessage } from '@/hooks/use-vigil-socket';
 
@@ -11,6 +11,8 @@ const api = vi.hoisted(() => ({
   fetchApprovals: vi.fn(),
   fetchEvents: vi.fn(),
   fetchExamSessions: vi.fn(),
+  invalidateExamSession: vi.fn(),
+  listContestEvents: vi.fn(),
   listContestRecordings: vi.fn(),
   listContestStudents: vi.fn(),
   listStudentEvents: vi.fn(),
@@ -53,9 +55,10 @@ describe('contest views in Vigil', () => {
     api.fetchApprovals.mockResolvedValue([]);
     api.fetchEvents.mockResolvedValue([]);
     api.fetchExamSessions.mockResolvedValue([]);
+    api.listContestEvents.mockResolvedValue({ items: [] });
     api.listContestRecordings.mockResolvedValue([]);
     api.listStudentEvents.mockResolvedValue([]);
-    api.sendProctorCommandV2.mockResolvedValue({ command_ids: ['cmd1'], targets: ['m1'], pushed: [] });
+    api.sendProctorCommandV2.mockResolvedValue({ command_ids: ['cmd1'], targets: ['m1'], pushed: [], offline: ['m1'], failed: [], unknown: [], skipped: 0 });
   });
 
   it('shows whole-exam recipients when the filtered page has no cards', async () => {
@@ -85,8 +88,10 @@ describe('contest views in Vigil', () => {
     });
     render(<AdminVigilExamDetailPage />);
     await screen.findByText('5 异常');
-    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1' } as const;
+    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1' } as const;
     act(() => socket.emit({ ...msg, status: 'online', contestId: 'other', eventCount: 0 }));
+    act(() => socket.emit({ ...msg, status: 'offline', examSessionId: 'previous', eventCount: 0 }));
+    expect(screen.getByText('5 异常')).toBeInTheDocument();
     for (const status of ['locked', 'online', 'offline', 'online'] as const) {
       act(() => socket.emit({ ...msg, status }));
       expect(screen.getByText('5 异常')).toBeInTheDocument();
@@ -125,7 +130,9 @@ describe('contest views in Vigil', () => {
     render(<AdminVigilExamDetailPage />);
     await userEvent.click(await screen.findByText('张三'));
     await screen.findByRole('button', { name: '锁屏' });
-    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1' } as const;
+    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1' } as const;
+    act(() => socket.emit({ ...msg, status: 'locked', examSessionId: 'previous' }));
+    expect(screen.getByRole('button', { name: '锁屏' })).toBeInTheDocument();
     act(() => socket.emit({ ...msg, status: 'locked' }));
     await userEvent.click(screen.getByRole('button', { name: '解锁屏幕' }));
     expect(api.sendProctorCommandV2).toHaveBeenCalledWith({
@@ -176,6 +183,9 @@ describe('contest views in Vigil', () => {
     });
     render(<AdminVigilExamDetailPage />);
     await userEvent.click(await screen.findByText('曾同学'));
+    act(() => socket.emit({
+      type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1', status: 'online',
+    }));
     for (const name of ['锁屏', '发消息', '导出日志', '实时截屏', '查看实时画面']) {
       expect(await screen.findByRole('button', { name })).toBeDisabled();
     }
@@ -266,7 +276,8 @@ describe('contest views in Vigil', () => {
     expect(api.listContestRecordings).not.toHaveBeenCalled();
     await show('会话表');
     await screen.findByText('此考试暂无会话。');
-    expect(api.fetchExamSessions).toHaveBeenCalledTimes(1);
+    expect(api.fetchExamSessions).toHaveBeenCalledExactlyOnceWith('current');
+    expect(api.listContestEvents).not.toHaveBeenCalled();
     await show('录像');
     await screen.findByText('此比赛暂无录像。');
     expect(api.listContestRecordings).toHaveBeenCalledExactlyOnceWith('current');
@@ -280,25 +291,82 @@ describe('contest views in Vigil', () => {
     expect(api.listContestRecordings).toHaveBeenCalledTimes(1);
   });
 
-  it('reports session failures in the event view and retries both inputs for this contest', async () => {
-    const event = { last_seen_at: '2026-01-01T00:00:00Z', severity: 'warning', category: 'focus', client_id: 'm' };
-    api.fetchExamSessions.mockRejectedValueOnce(new Error('会话查询失败')).mockResolvedValue([
-      { id: 's1', oj_contest_id: 'current' },
-      { id: 's2', oj_contest_id: 'other' },
-    ]);
-    api.fetchEvents.mockResolvedValue([
-      { ...event, event_id: 'e1', exam_session_id: 's1', message: '本场事件' },
-      { ...event, event_id: 'e2', exam_session_id: 's2', message: '其他场次事件' },
-    ]);
+  it('shows pre-login events and pages through the contest without fetching the global lists', async () => {
+    const event = {
+      event_id: 'e1', client_id: 'seat', exam_session_id: null, category: 'monitoring.focus',
+      severity: 'warning', message: '登录前事件', first_seen_at: '2026-01-01T00:00:00',
+      last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open',
+    };
+    const next = { event_id: event.event_id, last_seen_at: event.last_seen_at };
+    api.listContestEvents.mockRejectedValueOnce(new Error('查询失败')).mockResolvedValueOnce({ items: [event], next })
+      .mockRejectedValueOnce(new Error('翻页失败'))
+      .mockResolvedValueOnce({ items: [{ ...event, event_id: 'e2', exam_session_id: 'old', message: '旧会话事件' }] })
+      .mockResolvedValueOnce({ items: [event], next });
     const show = await openDetail();
     await show('事件表');
-    await screen.findByText('事件加载失败：会话查询失败');
+    await screen.findByText('事件加载失败：查询失败');
     expect(screen.queryByText('此考试暂无风险事件。')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: '重试' }));
-    await screen.findByText('本场事件');
-    expect(screen.queryByText('其他场次事件')).toBeNull();
+    await screen.findByText('登录前事件');
+    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', undefined);
+    await userEvent.click(screen.getByRole('button', { name: '下一页事件' }));
+    await screen.findByText('事件加载失败：翻页失败');
+    expect(screen.queryByText('登录前事件')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByText('旧会话事件');
+    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', next);
+    expect(screen.getByRole('button', { name: '下一页事件' })).toBeDisabled();
+    await userEvent.click(screen.getByRole('button', { name: '上一页事件' }));
+    await screen.findByText('登录前事件');
+    expect(api.fetchEvents).not.toHaveBeenCalled();
+    expect(api.fetchExamSessions).not.toHaveBeenCalled();
+  });
+
+  it('dismisses a stale invalidation and refreshes the student finish action', async () => {
+    const session = { id: 's1', oj_contest_id: 'current', oj_user_id: 5, machine_id: 'seat', began_at: '2026-01-01T00:00:00' };
+    api.fetchExamSessions.mockResolvedValueOnce([{ ...session, status: 'active' }])
+      .mockResolvedValueOnce([{ ...session, status: 'student_finished' }]);
+    api.invalidateExamSession.mockRejectedValueOnce(new VigilHttpError('POST', '/invalidate', 409, '会话状态已变更，无法作废。'));
+    const show = await openDetail();
+    await show('会话表');
+    await userEvent.click(await screen.findByRole('button', { name: '作废会话' }));
+    await userEvent.click(await screen.findByRole('button', { name: '作废' }));
+    await screen.findByText('会话状态已变更，无法作废。');
+    await userEvent.click(screen.getByRole('button', { name: '知道了' }));
+    expect(await screen.findByRole('button', { name: '允许重进' })).toBeEnabled();
+    await waitFor(() => expect(screen.queryByText('作废 UID 5 的会话？')).toBeNull());
     expect(api.fetchExamSessions).toHaveBeenCalledTimes(2);
-    expect(api.fetchEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('directs the student to retry an unconfirmed finish without offering invalidation', async () => {
+    api.fetchExamSessions.mockResolvedValueOnce([{
+      id: 's1', oj_contest_id: 'current', oj_user_id: 5, machine_id: 'seat', began_at: '2026-01-01T00:00:00',
+      status: 'active', close_reason: 'student_finish_pending',
+    }]);
+    const show = await openDetail();
+    await show('会话表');
+    await screen.findByText('等待主动结束确认');
+    expect(screen.getByText(/请让学生在客户端重试/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '作废会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '允许重进' })).toBeNull();
+  });
+
+  it('keeps the same session and reason for an unconfirmed invalidation retry', async () => {
+    const session = { id: 's1', oj_contest_id: 'current', oj_user_id: 5, machine_id: 'seat', began_at: '2026-01-01T00:00:00' };
+    api.fetchExamSessions.mockResolvedValueOnce([{ ...session, status: 'active' }])
+      .mockResolvedValueOnce([{ ...session, status: 'invalidated' }]);
+    api.invalidateExamSession.mockRejectedValueOnce(new Error('OJ 未确认会话关闭')).mockResolvedValueOnce({ ok: true });
+    const show = await openDetail();
+    await show('会话表');
+    await userEvent.click(await screen.findByRole('button', { name: '作废会话' }));
+    await userEvent.click(await screen.findByRole('button', { name: '作废' }));
+    await screen.findByText('OJ 未确认会话关闭');
+    await userEvent.click(screen.getByRole('button', { name: '知道了' }));
+    await userEvent.click(await screen.findByRole('button', { name: '作废' }));
+    await screen.findByText('已作废');
+    expect(api.invalidateExamSession).toHaveBeenCalledTimes(2);
+    expect(api.invalidateExamSession.mock.calls[0]).toEqual(['s1', '监考老师作废本次客户端会话', 2]);
+    expect(api.invalidateExamSession.mock.calls[1]).toEqual(api.invalidateExamSession.mock.calls[0]);
   });
 
   it('opens recordings without student cards and clears stale errors on retry', async () => {

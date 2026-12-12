@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { sendProctorCommandV2, type ProctorCommand, type ProctorCommandRequest } from '@/lib/vigil-api';
+import { sendProctorCommandV2, VigilOfflineError, type ProctorCommand, type ProctorCommandRequest } from '@/lib/vigil-api';
 import type { CommandResultMsg } from '@/hooks/use-vigil-socket';
 import { toast } from '@/components/ui/toast';
 
@@ -18,6 +18,8 @@ export type SendCommandInput = ProctorCommand & { label?: string };
 
 export interface SendCommandOutcome {
   pushed: number;
+  retryCommandIds?: string[];
+  unconfirmed?: boolean;
   /** Only individual sends wait for a client result. */
   result: CommandResultMsg | null;
 }
@@ -29,7 +31,7 @@ export function notifyCommandResult(msg: CommandResultMsg): void {
   for (const receive of listeners) receive(msg);
 }
 
-async function sendSingle(request: ProctorCommandRequest, machineId: string): Promise<CommandResultMsg> {
+async function sendSingle(request: ProctorCommandRequest, machineId: string): Promise<{ pushed: number; result: CommandResultMsg }> {
   // The client can respond before the POST returns its command ID. Retain
   // only this machine's results for the lifetime of the request.
   const early = new Map<string, CommandResultMsg>();
@@ -39,11 +41,12 @@ async function sendSingle(request: ProctorCommandRequest, machineId: string): Pr
   };
   listeners.add(receive);
   try {
-    const { command_ids: [commandId], pushed } = await sendProctorCommandV2(request);
+    const { command_ids: [commandId], failed, offline, unknown: uncertain } = await sendProctorCommandV2(request);
     const identity = { type: 'command_result', contestId: request.contestId, commandId, machineId } as const;
-    if (!pushed.length) return { ...identity, result: 'client_offline' };
+    if (offline.length) return { pushed: 0, result: { ...identity, result: 'client_offline' } };
+    if (failed.length) return { pushed: 0, result: { ...identity, result: 'error', errorMessage: '命令投递失败，请查看监考服务日志。' } };
 
-    return early.get(commandId) ?? await new Promise<CommandResultMsg>((resolve) => {
+    const result = early.get(commandId) ?? await new Promise<CommandResultMsg>((resolve) => {
       const timer = setTimeout(() => {
         resolve({ ...identity, result: 'timeout', errorMessage: '客户端在 5 秒内未回执' });
       }, COMMAND_TIMEOUT_MS);
@@ -53,6 +56,7 @@ async function sendSingle(request: ProctorCommandRequest, machineId: string): Pr
         resolve(msg);
       };
     });
+    return { pushed: uncertain.length && result.result === 'timeout' ? 0 : 1, result };
   } finally {
     listeners.delete(receive);
   }
@@ -66,20 +70,32 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
       const id = toast.loading(`${body.targetMachineId ? '' : '群发'}${label}…`);
       try {
         if (!body.targetMachineId) {
-          const { targets, pushed } = await sendProctorCommandV2(request);
+          const { targets, pushed, offline, failed, unknown: uncertain, skipped, command_ids: commandIds } = await sendProctorCommandV2(request);
           const count = pushed.length;
-          const missed = targets.length - count;
+          if (offline.length || failed.length || uncertain.length || skipped) {
+            const missed = new Set([...offline, ...failed]);
+            const retryCommandIds = commandIds.filter((_, index) => missed.has(targets[index]));
+            const description = [
+              `已推送 ${count} 人`,
+              offline.length && `离线 ${offline.length} 人`,
+              failed.length && `投递失败 ${failed.length} 人`,
+              uncertain.length && `结果未知 ${uncertain.length} 人`,
+              skipped && `会话变更跳过 ${skipped} 人`,
+            ].filter(Boolean).join('，');
+            if (count) toast.info(`${label}部分推送`, { id, description });
+            else if (uncertain.length) toast.info(`${label}结果待确认`, { id, description });
+            else toast.error(`${label}未推送`, { id, description });
+            return { pushed: count, result: null, retryCommandIds, unconfirmed: uncertain.length > 0 };
+          }
           if (!count) {
-            toast.error(`${label}未推送`, { id, description: missed ? `${missed} 名学生的客户端均离线` : '当前没有符合条件的学生' });
-          } else if (missed) {
-            toast.info(`${label}部分推送`, { id, description: `已推送 ${count} 人，未推送 ${missed} 人` });
+            toast.error(`${label}未推送`, { id, description: '当前没有符合条件的学生' });
           } else {
             toast.success(`${label}已推送`, { id, description: `共 ${count} 名学生` });
           }
           return { pushed: count, result: null };
         }
 
-        const result = await sendSingle(request, body.targetMachineId);
+        const { pushed, result } = await sendSingle(request, body.targetMachineId);
         if (result.result === 'ok') {
           toast.success(`${label}已完成`, { id });
         } else if (result.result === 'client_offline') {
@@ -89,8 +105,12 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
         } else {
           toast.error(`${label}失败`, { id, description: result.errorMessage || '客户端返回错误' });
         }
-        return { pushed: result.result === 'client_offline' ? 0 : 1, result };
+        return { pushed, result };
       } catch (error) {
+        if (error instanceof SyntaxError || (error instanceof VigilOfflineError && ['network', 'non_json', 'server_5xx'].includes(error.reason))) {
+          toast.error(`${label}结果未知`, { id, description: '未收到有效的推送结果，请勿重复发送。请先核对监考记录。' });
+          return { pushed: 0, result: null, unconfirmed: true };
+        }
         toast.error(`${label}失败`, { id, description: error instanceof Error ? error.message : '网络错误' });
         throw error;
       }

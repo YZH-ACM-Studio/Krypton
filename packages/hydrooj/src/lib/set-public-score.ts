@@ -4,7 +4,7 @@
  * setRoundClosedAt belongs to the selected formal round. tsdoc.score is its total.
  * settings.retake.passScore is the line; null means handing in is enough.
  */
-import { readStoredSetConfig } from '@hydrooj/common';
+import { storedSetConfigOrNull } from '@hydrooj/common';
 
 export interface SetRoundStatus {
     setRoundId?: unknown;
@@ -27,16 +27,10 @@ function chosenRoundTotal(tsdoc: SetRoundStatus | null | undefined): number | nu
 }
 
 export function courseCompleteFromSet(tdoc: unknown, tsdoc: SetRoundStatus | null | undefined): boolean | null {
-    let passScore: number | null;
-    try {
-        const config = readStoredSetConfig(tdoc);
-        if (config.publication !== 'published') return false;
-        passScore = config.settings.retake.passScore;
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'set_config_missing') return null;
-        throw error;
-    }
-    if (!roundHandedIn(tsdoc)) return false;
+    const config = storedSetConfigOrNull(tdoc);
+    if (!config) return null;
+    if (config.publication !== 'published' || !roundHandedIn(tsdoc)) return false;
+    const { passScore } = config.settings.retake;
     if (passScore === null) return true;
     const total = chosenRoundTotal(tsdoc);
     return total !== null && total >= passScore;

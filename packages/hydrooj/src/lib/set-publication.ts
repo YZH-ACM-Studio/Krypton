@@ -2,7 +2,7 @@ import {
     copyConfigAsDraft,
     deadlineMode,
     mapLegacyContest,
-    readStoredSetConfig,
+    storedSetConfigOrNull,
     type SetConfig,
     type SetPurpose,
 } from '@hydrooj/common';
@@ -36,15 +36,7 @@ function copiedScore(raw: unknown, pids: readonly number[]): Record<number, numb
     return score;
 }
 
-/** Missing configuration is not a draft. Callers that still serve legacy contests use null. */
-export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
-    try {
-        return readStoredSetConfig(doc);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'set_config_missing') return null;
-        throw error;
-    }
-}
+export { storedSetConfigOrNull };
 
 export function practicePurpose(tdoc: Tdoc) {
     if (getParticipationMode(tdoc) === 'team') return null;
@@ -77,13 +69,7 @@ export function copiedDraftUpdate(
 ): { pids: number[]; setConfig: SetConfig; score?: Record<number, number> } {
     if (typeof source !== 'object' || source === null || Array.isArray(source)) throw new TypeError('set_copy_source_missing');
     const record = source as Record<string, unknown>;
-    let config: SetConfig;
-    try {
-        config = copyConfigAsDraft(readStoredSetConfig(record));
-    } catch (error) {
-        if (!(error instanceof TypeError) || error.message !== 'set_config_missing') throw error;
-        config = copyConfigAsDraft(mapLegacyContest(record));
-    }
+    const config = copyConfigAsDraft(storedSetConfigOrNull(record) ?? mapLegacyContest(record));
     if (config.purpose !== kind) throw new TypeError('set_copy_purpose_mismatch');
     const pids = record.pids;
     if (!Array.isArray(pids) || pids.some((pid) => typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) {

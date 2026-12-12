@@ -169,7 +169,7 @@ describe('exam paper wiring', () => {
         expect(paper).to.include('examPaperAllowPool');
         expect(paper).to.include('allowUnfrozenPool');
         expect(paper).to.include('isExamPaperWindowClosed');
-        expect(paper).to.include('canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(this.tdoc, this.tsdoc, new Date())');
+        expect(paper).to.include('canFinalize: !this.examPaperAdminPreview && paperStarted && !paperFinalized && !isExamPaperWindowClosed(formal, this.tsdoc, now)');
         expect(paper).to.include('examShowVerdict: this.examPaperAdminPreview || examShowsVerdict(this.tdoc)');
         expect(paper).to.include('canRetakeExamPaper');
         expect(paper).to.include('writeExamPaperRetakeStart');
@@ -178,7 +178,7 @@ describe('exam paper wiring', () => {
         expect(paper).to.include('examAttemptsUsed');
         expect(paper).to.include('assertExamPaperDraftReadable');
         expect(paper).to.include('localizedErrorText`补考次数已用完`');
-        expect(paper).to.include('readExamPassScore(tdoc) === null');
+        expect(extractFunction(paper, 'assertExamPaperCanRetake')).to.include('readExamPassScore(formal) === null');
         expect(paper).to.include('examAttemptsUsed: used');
         const retake = extractFunction(paper, 'writeExamPaperRetakeStart');
         expect(retake.indexOf('contest.get(')).to.be.lessThan(retake.indexOf('drawExamPaperPids'));
@@ -277,7 +277,8 @@ describe('exam paper wiring', () => {
         expect(paper).to.include('题型数量不足，不能开始考试');
         expect(paper).to.include('剩余时间不足，不能开始考试');
         expect(paper).to.include('tdoc: projectStudentExamPaperTdoc');
-        expect(paper).to.include('return isExamPaperInWindow(this.tdoc, this.tsdoc, new Date())');
+        expect(paper).to.include('const formal = formalPaperDoc(this.tdoc)');
+        expect(paper).to.include('return isExamPaperInWindow(formal, this.tsdoc, now)');
         expect(readHydrooj('src/handler/problem.ts')).to.include('canAccessExamAwareContestProblem');
     });
 });

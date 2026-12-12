@@ -1,6 +1,4 @@
 import { expect } from 'chai';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { createDraftConfig, parseSetConfig } from '@hydrooj/common';
 import { courseCompleteFromSet } from '../src/lib/set-public-score';
@@ -50,12 +48,9 @@ describe('course completion from a stored round', () => {
             .to.throw(TypeError, 'set_config_invalid');
     });
 
-    it('does not score through legacy pass fields or contest rule tables', () => {
-        const source = readFileSync(resolve(__dirname, '../src/lib/set-public-score.ts'), 'utf8');
-        expect(source).to.include('courseCompleteFromSet');
-        expect(source).to.include('readStoredSetConfig');
-        expect(source).to.not.include('examPassScore');
-        expect(source).to.not.include('RULES');
-        expect(source).to.not.include('roundPassed');
+    it('uses the configured pass line even when legacy fields disagree', () => {
+        const doc = { rule: 'exam', setConfig: configWithPass(60), examPassScore: 90 };
+        expect(courseCompleteFromSet(doc, { ...closed, score: 70 })).to.equal(true);
+        expect(courseCompleteFromSet({ ...doc, examPassScore: 30 }, { ...closed, score: 50 })).to.equal(false);
     });
 });

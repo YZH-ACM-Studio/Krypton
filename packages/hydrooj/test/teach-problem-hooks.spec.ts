@@ -254,7 +254,7 @@ const contestStub = {
     isOngoing,
     isNotStarted,
     isDone,
-    canShowSelfRecord() {
+    async canShowSelfRecordForUser() {
         return false;
     },
     getParticipationMode(tdoc: { participationMode?: string } | null | undefined) {
@@ -387,6 +387,7 @@ function throwingModule(label: string): Record<string, unknown> {
 }
 
 function problemHandlerStub(request: string): unknown {
+    if (request === '../lib/problem-attachment') return throwingModule(request);
     if (request === './problem-reference') {
         return {
             __esModule: true,

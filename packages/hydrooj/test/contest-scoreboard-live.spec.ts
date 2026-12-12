@@ -58,6 +58,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         if (request === './message' || request === './record') return { __esModule: true, default: defaultStub };
         if (request === './problem') {
             const problemStub = {
+                PROJECTION_CONTEST_DETAIL: ['docId', 'title', 'config'],
                 getMultiStatus: () => ({ toArray: async () => [] }),
                 getList: async () => Object.fromEntries(storedContest.pids.map((pid: number) => [pid, { docId: pid, title: String(pid), config: { maxScore: 100 } }])),
             };

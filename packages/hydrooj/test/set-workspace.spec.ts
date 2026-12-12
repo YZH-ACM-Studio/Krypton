@@ -1611,6 +1611,29 @@ describe('configured problem-set workspace', () => {
         return tdoc;
     }
 
+    it('uses one configuration per build and applies fresh feedback rules on the next build', () => {
+        const tdoc = configured('paper');
+        const config = tdoc.setConfig;
+        let reads = 0;
+        const value = input({
+            kind: 'paper',
+            tdoc: { ...tdoc, get setConfig() { reads++; return config; } },
+            officialRound: { id: 'r', roundNo: 1, startedAt: at('09:30:00'), closedAt: null },
+            problems: [
+                { ...problem(1, 'program_fill', '文本填空', 5), judged: false },
+                { ...problem(2, 'program_fill', '编译填空', 5), judged: true },
+            ],
+        });
+        const verdicts = () => buildSetWorkspace(value).groups[0].items.map((item) => item.feedback.verdict);
+        expect(verdicts()).to.deep.equal([false, true]);
+        expect(reads).to.equal(1);
+        config.settings.feedback.programFillChannel = 'objective';
+        expect(verdicts()).to.deep.equal([false, false]);
+        expect(reads).to.equal(2);
+        config.settings.feedback.code = null;
+        expect(verdicts).to.throw(TypeError, 'set_config_feedback_invalid');
+    });
+
     it('groups a new mixed contest by PTA kinds and accepts a migrated contest as an exam', () => {
         const { ws } = built({ kind: 'contest', tdoc: configured('contest'), problems: [problem(1, 'single', '选择', 5), problem(2, 'programming', '代码', 10)] });
         expect(ws.numbering).to.equal('pta');

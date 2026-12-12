@@ -2,9 +2,10 @@ import { ObjectId } from 'mongodb';
 import {
     examPaperQuotaTotal,
     readExamPaperQuotas,
-    readStoredSetConfig,
+    storedSetConfigOrNull,
     teachStatusOf,
     teachTypeOfContestRule,
+    type SetPurpose,
     type TeachStatus,
     type TeachType,
 } from '@hydrooj/common';
@@ -17,7 +18,6 @@ import { type TeachActor, teachRoleOf } from './teach-access';
 import { readSchoolShared } from './teach-fields';
 import { isProblemSetKind } from './training-kind';
 import type { PracticeRow } from './practice-list';
-import { storedSetConfigOrNull } from './set-publication';
 
 const logger = new Logger('teach-list');
 const AUDIENCE_UNREADABLE = '受众数据无效';
@@ -260,22 +260,13 @@ function practiceShape(doc: TrainingDoc): { problemCount: number; stageCount: nu
     return { problemCount, stageCount: doc.dag.length };
 }
 
-function contestTypeOf(doc: { rule?: unknown; setConfig?: unknown }): TeachType {
-    if (doc.rule === 'contest') {
-        let purpose: string;
-        try {
-            purpose = readStoredSetConfig(doc).purpose;
-        } catch (error) {
-            if (error instanceof TypeError && error.message === 'set_config_missing') {
-                invalid('rule', localizedErrorText`题目集类型无效。`);
-            }
-            throw error;
-        }
+function contestTypeOf(rule: unknown, purpose?: SetPurpose): TeachType {
+    if (rule === 'contest') {
         if (purpose !== 'contest') invalid('rule', localizedErrorText`题目集类型无效。`);
         return 'exam';
     }
     try {
-        return teachTypeOfContestRule(doc.rule);
+        return teachTypeOfContestRule(rule);
     } catch (error) {
         if (error instanceof TypeError && error.message === 'teach_rule_unsupported') {
             invalid('rule', localizedErrorText`题目集类型无效。`);
@@ -342,8 +333,8 @@ function describeContainer(doc: TeachContainerDoc, now: Date): ContainerFacts {
         };
     }
     if (doc.docType !== TYPE_CONTEST) invalid('docType', localizedErrorText`题目集类型无效。`);
-    const type = contestTypeOf(doc);
     const config = storedSetConfigOrNull(doc);
+    const type = contestTypeOf(doc.rule, config?.purpose);
     const publication = config?.publication ?? null;
     const missingWindow = publication === 'draft' && (!(doc.beginAt instanceof Date) || !(doc.endAt instanceof Date));
     const beginAt = missingWindow ? null : readDate(doc.beginAt, 'beginAt');

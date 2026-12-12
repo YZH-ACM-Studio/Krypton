@@ -1,7 +1,7 @@
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose } from '@hydrooj/common';
+import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose, type SetSettings } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -1378,12 +1378,7 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
         throw new ValidationError('pids', null, localizedErrorText`已经有人开始作答，不能再改题目。`);
     }
     if (!$set.setConfig) return;
-    let previous: ReturnType<typeof readStoredSetConfig> | null = null;
-    try {
-        previous = readStoredSetConfig(current);
-    } catch (error) {
-        if (!(error instanceof TypeError) || error.message !== 'set_config_missing') throw error;
-    }
+    const previous = storedSetConfigOrNull(current);
     const next = readStoredSetConfig({ setConfig: $set.setConfig });
     if (!previous) return;
     const samePolicy = previous.settings.codePolicy === next.settings.codePolicy;
@@ -1664,18 +1659,10 @@ export async function getStatus(domainId: string, tid: ObjectId, uid: number) {
     return await document.getStatus(domainId, document.TYPE_CONTEST, tid, uid);
 }
 
-async function statsForStoredSet(tdoc: Tdoc, journal: any[], uid: number) {
-    try {
-        readStoredSetConfig(tdoc);
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'set_config_missing') {
-            if (!RULES[tdoc.rule]) throw new ValidationError('rule');
-            return RULES[tdoc.rule].stat(tdoc, journal);
-        }
-        throw error;
-    }
-    const { projectParticipantStatus } = require('./set-round') as typeof import('./set-round');
-    return await projectParticipantStatus(tdoc.domainId, tdoc.docId, uid);
+function legacyContestStats(tdoc: Tdoc, journal: unknown[]) {
+    const rule = RULES[tdoc.rule];
+    if (!rule) throw new ValidationError('rule');
+    return rule.stat(tdoc, journal);
 }
 
 export async function updateStatus(domainId: string, tid: ObjectId, uid: number, rid: ObjectId, pid: number, result: Partial<RecordDoc> & { manual?: boolean } = {}) {
@@ -1722,15 +1709,11 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             });
         }
         if (getParticipationMode(tdoc) === 'team') {
-            const calculateStats = (contestDoc, journal) => {
-                if (!RULES[contestDoc.rule]) throw new ValidationError('rule');
-                return RULES[contestDoc.rule].stat(contestDoc, journal);
-            };
             const synced = await contestTeamStatus.synchronizeFromRecord(
                 tdoc,
                 rid,
                 (recordId) => RecordModel.get(domainId, recordId),
-                calculateStats,
+                legacyContestStats,
             );
             if (!synced.record._id.equals(rid) || synced.record.uid !== uid || synced.record.pid !== pid) throw new ValidationError('record');
             if (tdoc.balloon && synced.record.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
@@ -1780,7 +1763,7 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             );
             if (!examTsdoc) return (await getStatus(domainId, tid, uid)) || current;
             const examJournal = _getStatusJournal(examTsdoc);
-            const examStats = await statsForStoredSet(tdoc, examJournal, uid);
+            const examStats = legacyContestStats(tdoc, examJournal);
             return await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, examTsdoc.rev, { journal: examJournal, ...examStats })
                 || (await getStatus(domainId, tid, uid))
                 || examTsdoc;
@@ -1795,7 +1778,7 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             'rid',
         );
         const journal = _getStatusJournal(tsdoc);
-        const stats = await statsForStoredSet(tdoc, journal, uid);
+        const stats = legacyContestStats(tdoc, journal);
         return await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
     });
 }
@@ -1885,13 +1868,7 @@ export {
 };
 
 function statusListSort(tdoc: Tdoc): Record<string, 1 | -1> {
-    try {
-        readStoredSetConfig(tdoc);
-        return { score: -1, uid: 1 };
-    } catch (error) {
-        if (!(error instanceof TypeError) || error.message !== 'set_config_missing') throw error;
-        return RULES[tdoc.rule].statusSort;
-    }
+    return storedSetConfigOrNull(tdoc) ? { score: -1, uid: 1 } : RULES[tdoc.rule].statusSort;
 }
 
 export async function getAndListStatus(domainId: string, tid: ObjectId): Promise<[Tdoc, any[]]> {
@@ -2048,12 +2025,7 @@ export async function canShowScoreboardForUser(this: { user: TeachActor }, tdoc:
 
 export function canShowScoreboard(this: ScoreboardViewer, tdoc: Tdoc, allowPermOverride = true) {
     // `rule: 'contest'` is not a RULES key. A stored setConfig is the visibility source.
-    let stored: ReturnType<typeof readStoredSetConfig> | undefined;
-    try {
-        stored = readStoredSetConfig(tdoc);
-    } catch (error) {
-        if (!(error instanceof TypeError) || error.message !== 'set_config_missing') throw error;
-    }
+    const stored = storedSetConfigOrNull(tdoc);
     if (stored) {
         const now = new Date();
         const { scoreboard } = stored.settings;
@@ -2096,8 +2068,7 @@ function teamScoreboardName(team: ContestTeamDoc, udict: BaseUserDict, showDispl
     return `${team.name}\nCaptain: ${display(team.captainUid)}\nMembers: ${team.memberUids.map(display).join(' / ')}`;
 }
 
-async function setScoreboardReadOptions(tdoc: Tdoc, config: ScoreboardConfig, privileged: boolean): Promise<import('./set-round').SetScoreReadOptions> {
-    const settings = readStoredSetConfig(tdoc).settings;
+async function setScoreboardReadOptions(tdoc: Tdoc, settings: SetSettings, config: ScoreboardConfig, privileged: boolean): Promise<import('./set-round').SetScoreReadOptions> {
     const now = new Date();
     const cutoff = isLocked(tdoc, now) && !config.revealLocked ? tdoc.lockAt : undefined;
     if (privileged) return { cutoff };
@@ -2122,7 +2093,8 @@ async function getTeamScoreboard(this: Handler, tdoc: Tdoc, config: ScoreboardCo
     const setConfig = storedSetConfigOrNull(tdoc);
     if (setConfig) {
         const { createParticipantScoreReader } = require('./set-round') as typeof import('./set-round');
-        const readScore = createParticipantScoreReader(tdoc, await setScoreboardReadOptions(tdoc, config, canViewHiddenScoreboard.call(this, tdoc)));
+        const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, canViewHiddenScoreboard.call(this, tdoc));
+        const readScore = createParticipantScoreReader(tdoc, options);
         const [teams, statuses] = await Promise.all([
             withContestTeamBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
             contestTeamStatus.getMulti(tdoc.domainId, tdoc.docId).toArray(),
@@ -2211,7 +2183,7 @@ async function individualScoreboard(
     const setConfig = storedSetConfigOrNull(tdoc);
     if (setConfig) {
         const { createParticipantScoreReader } = require('./set-round') as typeof import('./set-round');
-        const options = await setScoreboardReadOptions(tdoc, config, privileged);
+        const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, privileged);
         const readScore = createParticipantScoreReader(tdoc, options);
         const statuses = await getMultiStatus(domainId, { docId: tid }).project({ _id: 0, uid: 1, unrank: 1 }).toArray();
         const udict = await UserModel.getListForRender(
@@ -2307,7 +2279,7 @@ export async function getScoreboard(
     let visiblePracticePids = practicePaper?.pids;
     if (setConfig?.settings.draw.enabled && practicePaper && !manager && !canViewHiddenScoreboard.call(this, tdoc)) {
         const { createParticipantScoreReader, scoringRoundPapers } = require('./set-round') as typeof import('./set-round');
-        const maskedOptions = await setScoreboardReadOptions(tdoc, config, false);
+        const maskedOptions = await setScoreboardReadOptions(tdoc, setConfig.settings, config, false);
         const maskedRoundId = (await createParticipantScoreReader(tdoc, maskedOptions)(this.user._id)).setRoundId;
         if (!maskedRoundId) visiblePracticePids = [];
         else if (maskedRoundId.toHexString() !== practicePaper.key) {

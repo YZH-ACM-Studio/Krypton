@@ -336,9 +336,7 @@ function readDate(value: unknown, code: keyof typeof SET_CONFIG_TEXT): Date {
 }
 
 function readRevision(value: unknown): number {
-    if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 1) {
-        fail('set_config_revision_invalid');
-    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) fail('set_config_revision_invalid');
     return value;
 }
 
@@ -349,17 +347,13 @@ function readHours(value: unknown): number | null {
 }
 
 function readExtra(value: unknown): number {
-    if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0) {
-        fail('set_config_retake_invalid');
-    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('set_config_retake_invalid');
     return value;
 }
 
 function readPassScore(value: unknown): number | null {
     if (value === null) return null;
-    if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 1) {
-        fail('set_config_pass_score_invalid');
-    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) fail('set_config_pass_score_invalid');
     return value;
 }
 
@@ -472,8 +466,9 @@ export function changeDeadlinePolicy(previous: SetLatePolicy, next: SetDeadlineT
     schedule: { beginAt?: Date; endAt?: Date }, now: Date): SetLatePolicy {
     const terms = readDeadlineTerms(next);
     const history = previous.history ?? [];
+    const closingLate = previous.enabled && !terms.enabled;
     if (deadlineMode(previous) === deadlineMode(terms) || !schedule.beginAt || !schedule.endAt
-        || (now <= schedule.beginAt && !(previous.enabled && !terms.enabled))) {
+        || (now <= schedule.beginAt && !closingLate)) {
         return history.length ? { ...terms, history } : terms;
     }
     if (history.length && history[history.length - 1].until >= now) fail('set_config_revision_conflict');
@@ -485,8 +480,9 @@ export function formalSetEnd(policy: SetLatePolicy, scheduledEnd: Date): Date {
     if (policy.enabled || !policy.history) return scheduledEnd;
     for (let i = policy.history.length - 1; i >= 0; i--) {
         const period = policy.history[i];
-        if (period.terms.enabled) return +period.endAt === +scheduledEnd
-            ? new Date(Math.min(+scheduledEnd, Math.max(+period.terms.onTimeAt, +period.until))) : scheduledEnd;
+        if (!period.terms.enabled) continue;
+        if (+period.endAt !== +scheduledEnd) return scheduledEnd;
+        return new Date(Math.min(+scheduledEnd, Math.max(+period.terms.onTimeAt, +period.until)));
     }
     return scheduledEnd;
 }
@@ -556,9 +552,14 @@ export function parseSetConfig(value: unknown): SetConfig {
     };
 }
 
-export function readStoredSetConfig(doc: unknown): SetConfig {
-    if (!isPlain(doc) || !Object.hasOwn(doc, 'setConfig')) fail('set_config_missing');
+/** Only an absent field selects legacy behavior. A present configuration must parse. */
+export function storedSetConfigOrNull(doc: unknown): SetConfig | null {
+    if (!isPlain(doc) || !Object.hasOwn(doc, 'setConfig')) return null;
     return parseSetConfig(doc.setConfig);
+}
+
+export function readStoredSetConfig(doc: unknown): SetConfig {
+    return storedSetConfigOrNull(doc) ?? fail('set_config_missing');
 }
 
 function immediateFull(): SetObjectiveFeedback {
@@ -569,40 +570,23 @@ function codeImmediateFull(): SetCodeFeedback {
     return { when: 'immediate', reveal: 'full', afterDeadline: 'same' };
 }
 
-function baseRetake(pick: SetRoundPick, examLegacy: boolean): SetRetake {
+function baseRetake(): SetRetake {
     return {
         extra: 0,
-        onlyAfterFail: examLegacy,
-        requireFullWindow: examLegacy,
+        onlyAfterFail: false,
+        requireFullWindow: false,
         passScore: null,
-        pick,
+        pick: 'highest_total',
     };
 }
 
 export function presetSettings(purpose: SetPurpose): SetSettings {
     const parsed = readEnum(purpose, SET_PURPOSES, 'set_config_purpose_invalid');
-    if (parsed === 'exam') {
-        return {
-            codePolicy: 'highest',
-            earlyHandIn: true,
-            feedback: {
-                objective: { when: 'after_deadline', reveal: 'full' },
-                code: codeImmediateFull(),
-                programFillChannel: 'code',
-                gradesReleased: false,
-            },
-            scoreboard: 'off',
-            personalLimit: { hours: null, requireFullWindow: false },
-            late: { enabled: false },
-            retake: baseRetake('highest_total', false),
-            draw: disabledDraw(),
-        };
-    }
     return {
         codePolicy: 'highest',
-        earlyHandIn: false,
+        earlyHandIn: parsed === 'exam',
         feedback: {
-            objective: parsed === 'homework' ? { when: 'after_deadline', reveal: 'full' } : immediateFull(),
+            objective: parsed === 'contest' ? immediateFull() : { when: 'after_deadline', reveal: 'full' },
             code: codeImmediateFull(),
             programFillChannel: 'code',
             gradesReleased: false,
@@ -610,7 +594,7 @@ export function presetSettings(purpose: SetPurpose): SetSettings {
         scoreboard: parsed === 'contest' ? 'live' : 'off',
         personalLimit: { hours: null, requireFullWindow: false },
         late: { enabled: false },
-        retake: baseRetake('highest_total', false),
+        retake: baseRetake(),
         draw: disabledDraw(),
     };
 }
@@ -618,7 +602,7 @@ export function presetSettings(purpose: SetPurpose): SetSettings {
 export function createDraftConfig(purpose: SetPurpose): SetConfig {
     return {
         schemaVersion: SET_CONFIG_SCHEMA_VERSION,
-        purpose: readEnum(purpose, SET_PURPOSES, 'set_config_purpose_invalid'),
+        purpose,
         publication: 'draft',
         revision: 1,
         settings: presetSettings(purpose),
@@ -636,26 +620,19 @@ export function assertCanCreateSetKind(kind: unknown, privEditSystem: boolean): 
     return parsed;
 }
 
-function isJudgedAcmProblem(problem: SetProblemFact): boolean {
-    if (problem.judged !== true) return false;
-    try {
-        return ACM_KINDS.has(parseProblemKind(problem.kind));
-    } catch (error) {
-        if (error instanceof TypeError) return false;
-        throw error;
-    }
+export function assertSetCombination(settings: SetSettings, problems?: readonly SetProblemFact[]): void {
+    checkCombination(parseSetSettings(settings), problems);
 }
 
-export function assertSetCombination(settings: SetSettings, problems?: readonly SetProblemFact[]): void {
-    const parsed = parseSetSettings(settings);
-    if (parsed.codePolicy === 'acm' && parsed.draw.enabled) fail('set_config_acm_draw');
+function checkCombination({ codePolicy, draw }: SetSettings, problems?: readonly SetProblemFact[]): void {
+    if (codePolicy === 'acm' && draw.enabled) fail('set_config_acm_draw');
     if (!problems) return;
-    if (parsed.codePolicy === 'acm') {
+    if (codePolicy === 'acm') {
         for (const problem of problems) {
-            if (!isPlain(problem) || !isJudgedAcmProblem(problem)) fail('set_config_acm_kind');
+            if (!isPlain(problem) || problem.judged !== true || !ACM_KINDS.has(problem.kind)) fail('set_config_acm_kind');
         }
     }
-    if ((parsed.codePolicy === 'subtask_best' || parsed.codePolicy === 'retry_decay') && problems.length > 0) {
+    if ((codePolicy === 'subtask_best' || codePolicy === 'retry_decay') && problems.length > 0) {
         if (!problems.some((problem) => isPlain(problem) && problem.judged === true)) fail('set_config_code_policy_kind');
     }
 }
@@ -675,7 +652,7 @@ export function assertSetPublishable(config: SetConfig, facts: SetPublishFacts):
     if ((parsed.settings.codePolicy === 'subtask_best' || parsed.settings.codePolicy === 'retry_decay') && !problemsMatch) {
         fail('set_config_code_policy_kind');
     }
-    assertSetCombination(parsed.settings, facts.problems);
+    checkCombination(parsed.settings, facts.problems);
     const minimum = facts.paperRange === undefined ? facts.paperMax : facts.paperRange?.min;
     if (
         parsed.settings.retake.passScore !== null &&
@@ -747,7 +724,7 @@ function legacyAttemptExtra(record: Record<string, unknown>): number {
     if (!present(record, 'examAttemptLimit')) return 0;
     const raw = record.examAttemptLimit;
     if (typeof raw === 'string' && raw.trim() === '') return 0;
-    if (typeof raw !== 'number' || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 1) fail('set_legacy_field_invalid');
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) fail('set_legacy_field_invalid');
     return raw - 1;
 }
 
@@ -755,7 +732,7 @@ function legacyPassScore(record: Record<string, unknown>): number | null {
     if (!present(record, 'examPassScore')) return null;
     const raw = record.examPassScore;
     if (raw === 0 || raw === null || (typeof raw === 'string' && raw.trim() === '')) return null;
-    if (typeof raw !== 'number' || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 1) fail('set_legacy_field_invalid');
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) fail('set_legacy_field_invalid');
     return raw;
 }
 
@@ -776,14 +753,11 @@ function legacyObjective(rule: LegacyContestRule, record: Record<string, unknown
     return immediateFull();
 }
 
-export function feedbackSideForProblem(
-    settings: SetSettings,
-    problem: { kind: ProblemKind; judged: boolean },
-): 'objective' | 'code' {
-    const parsed = parseSetSettings(settings);
+/** Callers share the parsed settings across all problems in the set. */
+export function feedbackSideForProblem(settings: SetSettings, problem: SetProblemFact): 'objective' | 'code' {
     const kind = parseProblemKind(problem.kind);
     if (kind === 'function' || kind === 'programming') return 'code';
-    if (kind === 'program_fill' && problem.judged === true && parsed.feedback.programFillChannel === 'code') return 'code';
+    if (kind === 'program_fill' && problem.judged === true) return settings.feedback.programFillChannel;
     return 'objective';
 }
 
@@ -877,7 +851,7 @@ export function mapLegacyContest(doc: unknown): SetConfig {
                       passScore: legacyPassScore(record),
                       pick: 'last_round',
                   }
-                : baseRetake('highest_total', false),
+                : baseRetake(),
             draw: exam ? legacyDraw(record) : disabledDraw(),
         },
     });

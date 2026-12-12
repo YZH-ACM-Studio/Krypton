@@ -1,4 +1,4 @@
-import { parseTeachType, readStoredSetConfig, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import { parseTeachType, storedSetConfigOrNull, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
     ContestNotFoundError,
@@ -40,14 +40,7 @@ async function loadContest(domainId: string, type: TeachType, id: ObjectId): Pro
     }
     if (!doc || isHiddenNonHomeworkRule(doc.rule)) teachMissing();
     if (doc.rule === 'contest') {
-        let purpose: string;
-        try {
-            purpose = readStoredSetConfig(doc).purpose;
-        } catch (error) {
-            if (error instanceof TypeError && error.message === 'set_config_missing') teachMissing();
-            throw error;
-        }
-        if (purpose !== 'contest' || type !== 'exam') teachMissing();
+        if (storedSetConfigOrNull(doc)?.purpose !== 'contest' || type !== 'exam') teachMissing();
         return doc;
     }
     let resolved: TeachType;

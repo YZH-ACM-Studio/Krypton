@@ -6,7 +6,7 @@ import {
     readExamPaperQuotas,
     readExamPassScore,
     STATUS,
-    readStoredSetConfig,
+    storedSetConfigOrNull,
     summarizeSetSettings,
     teachStatusOf,
     TEACH_SCORED_CONTEST_RULES,
@@ -32,7 +32,6 @@ import { studentDirectory } from '../service/student-directory';
 import { problemSetAudienceOf } from './problem-set-audience';
 import { canManageTeachContainer, type TeachDoc } from './teach-access';
 import { readCopiedFrom, readSchoolShared } from './teach-fields';
-import { storedSetConfigOrNull } from './set-publication';
 
 const logger = new Logger('teach-workbench');
 
@@ -702,27 +701,9 @@ async function statsFor(
     };
 }
 
-function setProjection(doc: Tdoc): { setPublication: 'draft' | 'published' | null; setPurpose: 'homework' | 'exam' | 'contest' | null; setSummary: string | null; setCodePolicy: SetCodePolicy | null } {
-    try {
-        const config = readStoredSetConfig(doc);
-        return {
-            setPublication: config.publication,
-            setPurpose: config.purpose,
-            setCodePolicy: config.settings.codePolicy,
-            setSummary: summarizeSetSettings(config.settings),
-        };
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'set_config_missing') {
-            return { setPublication: null, setPurpose: null, setSummary: null, setCodePolicy: null };
-        }
-        throw error;
-    }
-}
-
-function windowOf(type: TeachType, doc: Tdoc): { status: TeachStatus; beginAt: string | null; endAt: string | null } {
+function windowOf(type: TeachType, doc: Tdoc, draft: boolean): { status: TeachStatus; beginAt: string | null; endAt: string | null } {
     if (type === 'practice') return { status: teachStatusOf({ type }, new Date()), beginAt: null, endAt: null };
-    const projection = setProjection(doc);
-    if (projection.setPublication === 'draft' && (!(doc.beginAt instanceof Date) || !(doc.endAt instanceof Date))) {
+    if (draft && (!(doc.beginAt instanceof Date) || !(doc.endAt instanceof Date))) {
         return { status: 'upcoming', beginAt: null, endAt: null };
     }
     const beginAt = readDate(doc.beginAt, 'beginAt');
@@ -763,7 +744,7 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
     const pids = stages ? stages.flatMap((stage) => stage.pids) : readPids(contestDoc.pids);
     const config = type === 'practice' ? null : storedSetConfigOrNull(contestDoc);
     const durationMinutes = readDurationMinutes(type, config ? config.settings.personalLimit.hours : type === 'practice' ? null : contestDoc.duration);
-    const opened = windowOf(type, contestDoc);
+    const opened = windowOf(type, contestDoc, config?.publication === 'draft');
     const limits = config ? { examPassScore: config.settings.retake.passScore, examAttemptLimit: 1 + config.settings.retake.extra }
         : readExamLimits(type, contestDoc);
     const entry = readEntry(contestDoc);
@@ -808,7 +789,10 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
             vigilEnabled: entry.vigilEnabled,
             entryMode: entry.entryMode,
             links,
-            ...setProjection(contestDoc),
+            setPublication: config?.publication ?? null,
+            setPurpose: config?.purpose ?? null,
+            setCodePolicy: config?.settings.codePolicy ?? null,
+            setSummary: config ? summarizeSetSettings(config.settings) : null,
         },
         paper: { problems, stages, ...(config && config.settings.codePolicy !== 'acm' ? { revision: config.revision, target: contestDoc.setTargetScore ?? null } : {}), examPaperQuotas: config ? config.settings.draw.enabled ? config.settings.draw.quotas : null : readQuotas(type, contestDoc.examPaperQuotas) },
         stats,

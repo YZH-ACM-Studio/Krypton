@@ -13,7 +13,6 @@ import {
     legacyRuleCreateKind,
     letterLabel,
     ptaLabel,
-    readStoredSetConfig,
     scaleByContestProblemScore,
     setConfigMessage,
     TEACH_SCORED_CONTEST_RULES,
@@ -1747,16 +1746,7 @@ export class ContestEditHandler extends Handler {
             this.tdoc = await contest.get(authoritativeDomainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(authoritativeDomainId, tid);
             if (this.tdoc.rule === 'contest') {
-                let purpose: string;
-                try {
-                    purpose = readStoredSetConfig(this.tdoc).purpose;
-                } catch (error) {
-                    if (error instanceof TypeError && error.message === 'set_config_missing') {
-                        throw new ContestNotFoundError(authoritativeDomainId, tid);
-                    }
-                    throw error;
-                }
-                if (purpose !== 'contest') throw new ContestNotFoundError(authoritativeDomainId, tid);
+                if (storedSetConfigOrNull(this.tdoc)?.purpose !== 'contest') throw new ContestNotFoundError(authoritativeDomainId, tid);
             } else if (!contest.RULES[this.tdoc.rule] || contest.RULES[this.tdoc.rule].hidden) {
                 throw new ContestNotFoundError(authoritativeDomainId, tid);
             }

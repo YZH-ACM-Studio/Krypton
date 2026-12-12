@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
     formalSetEnd, paperMaximum, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, roundPassed, scoreboardRoundMaximum, STATUS,
-    roundPersonalEnd, roundTotal, selectRound, setRoundMessage, stableAnswerBody,
+    roundPersonalEnd, roundTotal, selectRound, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
 } from '@hydrooj/common';
@@ -479,24 +479,18 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
     const key = participantKey(uid, contestTeamId);
     return withSetParticipantBoundary(domainId, tid, key, async () => {
         const tdoc = await contest.get(domainId, tid);
-        let config;
-        try {
-            config = readStoredSetConfig(tdoc);
-        } catch (error) {
-            if (error instanceof TypeError && error.message === 'set_config_missing') {
-                if (tdoc.rule !== 'homework' && tdoc.rule !== 'exam') return null;
-                if (legacyDraftAcceptedAt !== undefined) {
-                    if (tdoc.rule !== 'exam' || !(legacyDraftAcceptedAt instanceof Date) || !Number.isFinite(+legacyDraftAcceptedAt)
-                        || legacyDraftAcceptedAt > now) throw new ValidationError('draft');
-                    return { roundId: null, acceptedAt: legacyDraftAcceptedAt };
-                }
-                if (!tdoc.legacyDeadline) return null;
-                const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
-                const end = tdoc.legacyDeadline ? formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) : tdoc.endAt;
-                if (acceptedAt >= end) deny('set_round_closed');
-                return { roundId: null, acceptedAt };
+        const config = storedSetConfigOrNull(tdoc);
+        if (!config) {
+            if (tdoc.rule !== 'homework' && tdoc.rule !== 'exam') return null;
+            if (legacyDraftAcceptedAt !== undefined) {
+                if (tdoc.rule !== 'exam' || !(legacyDraftAcceptedAt instanceof Date) || !Number.isFinite(+legacyDraftAcceptedAt)
+                    || legacyDraftAcceptedAt > now) throw new ValidationError('draft');
+                return { roundId: null, acceptedAt: legacyDraftAcceptedAt };
             }
-            throw error;
+            if (!tdoc.legacyDeadline) return null;
+            const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
+            if (acceptedAt >= formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt)) deny('set_round_closed');
+            return { roundId: null, acceptedAt };
         }
         if (config.publication !== 'published') deny('set_round_closed');
         if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('round', null, chinese('队伍还没有定版，不能开始。'));

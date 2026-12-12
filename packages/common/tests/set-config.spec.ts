@@ -12,6 +12,7 @@ import {
     parseSetConfig,
     presetSettings,
     readStoredSetConfig,
+    storedSetConfigOrNull,
     setConfigMessage,
     setCreateKindsAllowed,
     type SetConfig,
@@ -217,6 +218,17 @@ describe('problem set configuration', () => {
         expect(codeOf(() => readStoredSetConfig({ setConfig: { ...draft, settings: {} } }))).to.equal(
             'set_config_code_policy_invalid',
         );
+    });
+
+    it('selects legacy behavior only when the set has no configuration field', () => {
+        const draft = createDraftConfig('exam');
+        expect(storedSetConfigOrNull({ rule: 'exam' })).to.equal(null);
+        expect(storedSetConfigOrNull({ setConfig: draft })).to.deep.equal(draft);
+        for (const setConfig of [null, undefined, false, {}]) {
+            expect(() => storedSetConfigOrNull({ rule: 'exam', setConfig })).to.throw(TypeError);
+        }
+        draft.settings.retake.extra = -1;
+        expect(() => storedSetConfigOrNull({ setConfig: draft })).to.throw(TypeError, 'set_config_retake_invalid');
     });
 
     it('maps each legacy rule to its old behavior', () => {

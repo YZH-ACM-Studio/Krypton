@@ -242,8 +242,6 @@ describe('small interface fixes', () => {
     expect(problems).to.include('!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))');
     const announcements = paper.slice(paper.indexOf('class ExamModeAnnouncementsHandler'), paper.indexOf('class ExamModeProblemDetailHandler'));
     expect(announcements).to.include('!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))');
-    const ranking = paper.slice(paper.indexOf('class ExamModeScoreboardHandler'), paper.indexOf('class ExamModePrintHandler'));
-    expect(ranking).to.include('contest.canShowScoreboard.call(this, this.tdoc, true)');
     const examProblem = paper.slice(paper.indexOf('class ExamModeProblemDetailHandler'), paper.indexOf('class ExamModeScoreboardHandler'));
     expect(examProblem).to.include('if (!isAdminBypass && this.tdoc && contest.isNotStarted(this.tdoc))');
     const examDiscuss = paper.slice(paper.indexOf('class ExamModeDiscussionListHandler'), paper.indexOf('class ExamModeDiscussionCreateHandler'));

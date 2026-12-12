@@ -13,11 +13,12 @@ import {
     letterLabel,
     type ProblemKind,
     type SetCodePolicy,
+    type SetConfig,
     type SetPermissions,
     ptaKindName,
     ptaLabel,
     readExamPaperQuotas,
-    readStoredSetConfig,
+    storedSetConfigOrNull,
     judgePointMaximum, paperPointEntry, paperProblemMaximum, roundPaperPoints, type SetPaperPoints,
     STATUS,
     teachTypeOfContestRule,
@@ -237,11 +238,17 @@ interface DurationFacts {
     ms: number;
 }
 
-interface ClockFacts {
+interface Schedule {
+    config: SetConfig | null;
     beginAt: Date;
     endAt: Date;
-    nowAt: Date;
     duration: DurationFacts;
+}
+
+type PhaseInput = Pick<SetWorkspaceInput, 'kind' | 'tdoc' | 'tsdoc' | 'now' | 'officialRound'>;
+
+interface ClockFacts extends Schedule {
+    nowAt: Date;
     startAt: Date | null;
     personalEndAt: Date | null;
 }
@@ -303,17 +310,18 @@ function requireMode(mode: SetWorkspace['mode']): SetWorkspace['mode'] {
     return mode;
 }
 
-function flavorOf(rule: unknown): WsFlavor {
+function flavorOf(kind: WsKind, rule: unknown, config: SetConfig | null): WsFlavor {
+    if (config) {
+        if (kind !== 'contest') return kind;
+        return config.settings.codePolicy === 'acm' ? 'acm' : 'ioi';
+    }
     if (typeof rule !== 'string') throw new TypeError('rule must be a string');
     const flavor = FLAVOR_BY_RULE[rule];
     if (!flavor) throw new TypeError(`unknown contest rule: ${rule}`);
-    return flavor;
-}
-
-function assertKind(kind: WsKind, flavor: WsFlavor): void {
     if (KIND_BY_FLAVOR[flavor] !== kind) {
         throw new TypeError(`workspace kind ${kind} does not match rule flavor ${flavor}`);
     }
+    return flavor;
 }
 
 function readDuration(duration: unknown): DurationFacts {
@@ -325,24 +333,26 @@ function readDuration(duration: unknown): DurationFacts {
     return { minutes: Math.round(duration * 60), ms: duration * EXAM_PAPER_HOUR_MS };
 }
 
-function clockOf(tdoc: Tdoc, tsdoc: Record<string, unknown> | null, now: Date, round?: SetWorkspaceInput['officialRound']): ClockFacts {
+function scheduleOf(tdoc: Tdoc): Schedule {
+    const config = storedSetConfigOrNull(tdoc);
     const beginAt = requireDate(tdoc.beginAt, 'beginAt');
     const endAt = requireDate(tdoc.endAt, 'endAt');
+    const duration = readDuration(config ? config.settings.personalLimit.hours : tdoc.duration);
+    return { config, beginAt, endAt, duration };
+}
+
+function clockOf({ tdoc, tsdoc, now, officialRound }: PhaseInput): ClockFacts {
+    const schedule = scheduleOf(tdoc);
+    const { config, duration, endAt } = schedule;
     const nowAt = requireDate(now, 'now');
-    const configured = hasStoredSet(tdoc);
-    const duration = readDuration(configured ? readStoredSetConfig(tdoc).settings.personalLimit.hours : tdoc.duration);
-    const startAt = optionalDate(configured ? round?.startedAt : tsdoc?.startAt, 'startAt');
+    const startAt = optionalDate(config ? officialRound?.startedAt : tsdoc?.startAt, 'startAt');
     const personalEndAt = duration.ms > 0 && startAt
         ? new Date(Math.min(startAt.getTime() + duration.ms, endAt.getTime()))
         : null;
-    return { beginAt, endAt, nowAt, duration, startAt, personalEndAt };
+    return { ...schedule, nowAt, startAt, personalEndAt };
 }
 
-function dueDate(tdoc: Tdoc, endAt: Date): Date | null {
-    if (hasStoredSet(tdoc)) {
-        const late = readStoredSetConfig(tdoc).settings.late;
-        return late.enabled ? late.onTimeAt : null;
-    }
+function legacyDueDate(tdoc: Tdoc, endAt: Date): Date | null {
     if (tdoc.rule !== 'homework' || tdoc.penaltySince == null) return null;
     const penalty = requireDate(tdoc.penaltySince, 'penaltySince');
     if (penalty.getTime() >= endAt.getTime()) return null;
@@ -418,24 +428,14 @@ function paperHandedIn(tdoc: Tdoc, tsdoc: Record<string, unknown> | null, now: D
         || (isExamPaperStarted(tsdoc) && isExamPaperWindowClosed(tdoc, tsdoc, now));
 }
 
-function objectiveConcealed(flavor: WsFlavor, concealObjective: boolean, kind: ProblemKind): boolean {
-    return flavor === 'homework' && concealObjective && !homeworkKindRevealsVerdict(kind);
-}
-
-function itemState(
+function legacyItemState(
     flavor: WsFlavor,
     handedIn: boolean,
     verdictVisible: boolean,
-    concealObjective: boolean,
-    problem: ProblemInput,
+    kind: ProblemKind,
     draft: DraftFacts | undefined,
     facts: JournalFacts | undefined,
 ): CellState {
-    if (objectiveConcealed(flavor, concealObjective, problem.kind)) {
-        const judged = facts != null && (facts.submits > 0 || facts.lastStatus !== null);
-        if (homeworkDraftOpen(draft) || hasAnswerKeys(draft?.answers) || judged) return 'submitted';
-        return 'empty';
-    }
     if (flavor === 'homework') {
         if (homeworkDraftOpen(draft)) return 'draft';
         return journalState(facts, true);
@@ -443,11 +443,11 @@ function itemState(
     if (flavor === 'paper') {
         if (handedIn) {
             if (!verdictVisible) return draftPresent(draft) ? 'submitted' : 'empty';
-            if (isOnePerPageKind(problem.kind)) return journalState(facts, true);
+            if (isOnePerPageKind(kind)) return journalState(facts, true);
             return judgeState(draft?.judgeResult ?? null);
         }
         if (draftPresent(draft)) return 'draft';
-        if (isOnePerPageKind(problem.kind) && verdictVisible) return journalState(facts, true);
+        if (isOnePerPageKind(kind) && verdictVisible) return journalState(facts, true);
         return 'empty';
     }
     return journalState(facts, flavor !== 'acm');
@@ -508,7 +508,7 @@ function homeworkInfo(tdoc: Tdoc, beginAt: Date, endAt: Date, minutes: number | 
         textRow('类型', '作业'),
         rangeRow('开放', beginAt, endAt),
     ];
-    const due = dueDate(tdoc, endAt);
+    const due = legacyDueDate(tdoc, endAt);
     if (due) {
         rows.push(atRow('截止', due.toISOString()));
         rows.push(textRow('迟交', `到 ${endAt.toISOString()}，按老师设置扣分`));
@@ -565,10 +565,9 @@ function rewriteDescription(kind: WsKind, mode: SetWorkspace['mode'], docId: Obj
 }
 
 function workspaceLock(
-    kind: WsKind,
-    mode: SetWorkspace['mode'],
+    { kind, mode, tdoc }: SetWorkspaceInput,
     phase: WsPhase,
-    tdoc: Tdoc,
+    clock: ClockFacts,
     postContestViewClosed: boolean,
 ): SetWorkspace['locked'] {
     if (mode === 'preview') return null;
@@ -577,35 +576,21 @@ function workspaceLock(
     }
     if (phase === 'upcoming') return { reason: kind === 'homework' ? 'not_open' : 'not_started' };
     if (phase === 'ready') {
-        const timedHomework = kind === 'homework' && readDuration(tdoc.duration).minutes !== null;
-        let configured = false;
-        try {
-            readStoredSetConfig(tdoc);
-            configured = true;
-        } catch (error) {
-            if (!(error instanceof TypeError) || error.message !== 'set_config_missing') throw error;
-        }
-        if (kind === 'paper' || timedHomework || configured) return { reason: 'need_start' };
+        const timedHomework = kind === 'homework' && clock.duration.minutes !== null;
+        if (kind === 'paper' || timedHomework || clock.config) return { reason: 'need_start' };
         return { reason: 'need_attend' };
     }
     if (phase === 'ended' && postContestViewClosed) return { reason: 'view_closed' };
     return null;
 }
 
-function buildItem(
-    problem: ProblemInput,
-    label: string,
+function buildGroups(
+    problems: ProblemInput[],
+    useLetters: boolean,
     hideTitle: boolean,
-    flavor: WsFlavor,
-    handedIn: boolean,
-    verdictVisible: boolean,
-    concealObjective: boolean,
-    drafts: Map<number, DraftFacts>,
-    journal: Map<number, JournalFacts>,
-): WsItem {
-    const facts = journal.get(problem.pid);
-    const concealed = objectiveConcealed(flavor, concealObjective, problem.kind);
-    return {
+    resultFor: (problem: ProblemInput) => Pick<WsItem, 'state' | 'submits' | 'lastScore' | 'feedback'>,
+): WsGroup[] {
+    const make = (problem: ProblemInput, label: string): WsItem => ({
         pid: problem.pid,
         label,
         title: hideTitle ? '' : problem.title,
@@ -613,34 +598,9 @@ function buildItem(
         score: problem.score,
         ...(problem.excluded ? { excluded: true } : {}),
         ...(problem.rawMax != null ? { rawMax: problem.rawMax } : {}),
-        state: itemState(flavor, handedIn, verdictVisible, concealObjective, problem, drafts.get(problem.pid), facts),
-        submits: concealed ? 0 : facts?.submits ?? 0,
-        lastScore: concealed ? null : facts ? facts.lastScore : null,
-    };
-}
-
-function buildGroups(
-    flavor: WsFlavor,
-    problems: SetWorkspaceInput['problems'],
-    hideTitle: boolean,
-    handedIn: boolean,
-    verdictVisible: boolean,
-    concealObjective: boolean,
-    drafts: Map<number, DraftFacts>,
-    journal: Map<number, JournalFacts>,
-): WsGroup[] {
-    const make = (problem: ProblemInput, label: string) => buildItem(
-        problem,
-        label,
-        hideTitle,
-        flavor,
-        handedIn,
-        verdictVisible,
-        concealObjective,
-        drafts,
-        journal,
-    );
-    if (flavor === 'acm' || flavor === 'ioi' || flavor === 'oi') {
+        ...resultFor(problem),
+    });
+    if (useLetters) {
         return [{
             kind: 'programming',
             no: null,
@@ -658,56 +618,48 @@ function buildGroups(
     }));
 }
 
-function hasStoredSet(tdoc: Tdoc): boolean {
-    try {
-        readStoredSetConfig(tdoc);
-        return true;
-    } catch (error) {
-        if (error instanceof TypeError && error.message === 'set_config_missing') return false;
-        throw error;
-    }
+export function workspacePhase(input: PhaseInput): WsPhase {
+    requireWsKind(input.kind);
+    return phaseOf(input, clockOf(input));
 }
 
-export function workspacePhase(input: Pick<SetWorkspaceInput, 'kind' | 'tdoc' | 'tsdoc' | 'now' | 'officialRound'>): WsPhase {
-    const kind = requireWsKind(input.kind);
-    const clock = clockOf(input.tdoc, input.tsdoc, input.now, input.officialRound);
-    if (clock.nowAt.getTime() < clock.beginAt.getTime()) return 'upcoming';
-    if (clock.nowAt.getTime() >= clock.endAt.getTime()) return 'ended';
-    if (hasStoredSet(input.tdoc)) {
+function phaseOf(input: PhaseInput, clock: ClockFacts): WsPhase {
+    if (clock.nowAt < clock.beginAt) return 'upcoming';
+    if (clock.nowAt >= clock.endAt) return 'ended';
+    const timedOut = clock.personalEndAt && clock.nowAt >= clock.personalEndAt;
+    if (clock.config) {
         if (!input.officialRound) return 'ready';
-        if (input.officialRound.closedAt || (clock.personalEndAt && clock.nowAt >= clock.personalEndAt)) return 'submitted';
-        return 'answering';
+        return input.officialRound.closedAt || timedOut ? 'submitted' : 'answering';
     }
-    if (kind === 'paper') {
+    if (input.kind === 'paper') {
         const started = isExamPaperStarted(input.tsdoc);
         const closed = started && isExamPaperWindowClosed(input.tdoc, input.tsdoc, clock.nowAt);
         if (isExamPaperFinalized(input.tsdoc) || closed) return 'submitted';
         return started ? 'answering' : 'ready';
     }
-    const configured = hasStoredSet(input.tdoc);
-    if (kind === 'homework') {
-        if (configured || clock.duration.minutes !== null) {
-            if (!clock.startAt) return 'ready';
-            if (clock.personalEndAt && clock.nowAt.getTime() >= clock.personalEndAt.getTime()) return 'submitted';
-            return 'answering';
-        }
-        return attended(input.tsdoc) ? 'answering' : 'ready';
+    if (input.kind === 'homework') {
+        if (clock.duration.minutes === null) return attended(input.tsdoc) ? 'answering' : 'ready';
+        if (!clock.startAt) return 'ready';
+    } else if (!attended(input.tsdoc)) {
+        return 'ready';
     }
-    if (!attended(input.tsdoc)) return 'ready';
-    if (configured && !clock.startAt) return 'ready';
-    if (clock.personalEndAt && clock.nowAt.getTime() >= clock.personalEndAt.getTime()) return 'submitted';
-    return 'answering';
+    return timedOut ? 'submitted' : 'answering';
 }
 
 export function workspaceInfo(kind: WsKind, tdoc: Tdoc): WsInfoRow[] {
-    const wsKind = requireWsKind(kind);
-    const beginAt = requireDate(tdoc.beginAt, 'beginAt');
-    const endAt = requireDate(tdoc.endAt, 'endAt');
-    if (hasStoredSet(tdoc)) {
-        const { purpose, settings } = readStoredSetConfig(tdoc);
+    requireWsKind(kind);
+    const schedule = scheduleOf(tdoc);
+    const flavor = flavorOf(kind, tdoc.rule, schedule.config);
+    return infoRows(tdoc, flavor, schedule);
+}
+
+function infoRows(tdoc: Tdoc, flavor: WsFlavor, { config, beginAt, endAt, duration }: Schedule): WsInfoRow[] {
+    const { minutes } = duration;
+    if (config) {
+        const { purpose, settings } = config;
         const labels = { homework: '作业', exam: '考试', contest: '比赛' };
         const rows = [textRow('类型', labels[purpose]), rangeRow('开放', beginAt, endAt)];
-        const limit = limitRow(readDuration(settings.personalLimit.hours).minutes);
+        const limit = limitRow(minutes);
         if (limit) rows.push(limit);
         if (settings.late.enabled) rows.push(atRow('按时提交截止', settings.late.onTimeAt.toISOString()));
         rows.push(textRow('提前交卷', settings.earlyHandIn ? '允许' : '到时自动结束本轮'));
@@ -715,9 +667,6 @@ export function workspaceInfo(kind: WsKind, tdoc: Tdoc): WsInfoRow[] {
         if (settings.retake.passScore !== null) rows.push(textRow('及格线', `${settings.retake.passScore} 分`));
         return rows;
     }
-    const flavor = flavorOf(tdoc.rule);
-    assertKind(wsKind, flavor);
-    const minutes = readDuration(tdoc.duration).minutes;
     if (flavor === 'homework') return homeworkInfo(tdoc, beginAt, endAt, minutes);
     if (flavor === 'paper') return paperInfo(tdoc, beginAt, endAt, minutes);
     return contestInfo(flavor, tdoc, beginAt, endAt);
@@ -736,9 +685,9 @@ function verifyWorkspaceUrls(
     };
 }
 
-function workspaceWindow(tdoc: Tdoc, tsdoc: Record<string, unknown> | null, now: Date, round?: SetWorkspaceInput['officialRound']): SetWorkspace['window'] {
-    const clock = clockOf(tdoc, tsdoc, now, round);
-    const due = dueDate(tdoc, clock.endAt);
+function workspaceWindow(tdoc: Tdoc, clock: ClockFacts): SetWorkspace['window'] {
+    const late = clock.config?.settings.late;
+    const due = late ? (late.enabled ? late.onTimeAt : null) : legacyDueDate(tdoc, clock.endAt);
     const lockAt = optionalDate(tdoc.lockAt, 'lockAt');
     return {
         beginAt: clock.beginAt.toISOString(),
@@ -754,64 +703,53 @@ function workspaceWindow(tdoc: Tdoc, tsdoc: Record<string, unknown> | null, now:
 export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     const kind = requireWsKind(input.kind);
     const mode = requireMode(input.mode);
-    const config = hasStoredSet(input.tdoc) ? readStoredSetConfig(input.tdoc) : null;
-    const flavor = config
-        ? kind === 'contest' ? (config.settings.codePolicy === 'acm' ? 'acm' : 'ioi') : kind
-        : flavorOf(input.tdoc.rule);
-    assertKind(kind, flavor);
+    const clock = clockOf(input);
+    const { config } = clock;
+    const flavor = flavorOf(kind, input.tdoc.rule, config);
     if (!(input.tdoc.docId instanceof ObjectId)) throw new TypeError('docId must be an ObjectId');
     if (typeof input.tdoc.title !== 'string') throw new TypeError('title must be a string');
     if (typeof input.tdoc.content !== 'string') throw new TypeError('content must be a string');
-    const phase = workspacePhase(input);
+    const phase = phaseOf(input, clock);
     const accessEnded = input.permissions?.afterEnd === false && input.now >= input.tdoc.endAt;
-    const locked = workspaceLock(kind, mode, phase, input.tdoc, input.postContestViewClosed || accessEnded);
+    const locked = workspaceLock(input, phase, clock, input.postContestViewClosed || accessEnded);
     const objectiveFeedback = config?.settings.feedback.objective;
     const objectiveOpen = config && objectiveFeedback ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, input.tdoc.endAt) : true;
     const verdictVisible = !!input.practice || !!config || flavor !== 'paper' || mode === 'preview' || examShowsVerdict(input.tdoc);
     const concealObjective = !input.practice && (config
         ? mode !== 'preview' && (!objectiveOpen || objectiveFeedback?.reveal !== 'full')
         : flavor === 'homework' && mode !== 'preview' && !homeworkShowsObjectiveVerdict(input.tdoc));
-    const handedIn = flavor === 'paper' && paperHandedIn(input.tdoc, input.tsdoc, input.now);
+    const handedIn = !config && !input.practice && flavor === 'paper' && paperHandedIn(input.tdoc, input.tsdoc, clock.nowAt);
     const problems = input.officialRound?.scoreLocked && input.tdoc.setPoints ? input.problems.map((problem) => ({
         ...problem, excluded: false,
         score: paperProblemMaximum({ score: input.tdoc.score }, problem.pid, paperPointEntry(input.tdoc.setPoints, problem.pid).rawMax),
     })) : input.problems;
-    const groups = buildGroups(
-        config ? 'paper' : flavor,
-        problems,
-        locked !== null,
-        handedIn,
-        verdictVisible,
-        concealObjective,
-        input.drafts,
-        input.journal,
-    );
-    if (input.practice) {
-        for (const item of groups.flatMap((group) => group.items)) {
-            const facts = input.journal.get(item.pid);
-            item.state = facts?.lastStatus == null && facts?.submits ? 'submitted' : journalState(facts, true);
-            item.submits = facts?.submits ?? 0;
-            item.lastScore = facts?.lastScore ?? null;
+    const contestLike = !config && kind === 'contest';
+    const feedbackClock = { now: clock.nowAt, endAt: clock.endAt, roundClosedAt: input.officialRound?.closedAt ?? null };
+    const groups = buildGroups(problems, contestLike, locked !== null, (problem) => {
+        const facts = input.journal.get(problem.pid);
+        const submits = facts?.submits ?? 0;
+        const lastScore = facts?.lastScore ?? null;
+        if (input.practice) {
+            const state = facts?.lastStatus == null && submits ? 'submitted' : journalState(facts, true);
+            return { state, submits, lastScore };
         }
-    } else if (config) {
-        for (const group of groups) {
-            for (const item of group.items) {
-                const draft = input.drafts.get(item.pid);
-                const facts = input.journal.get(item.pid);
-                const problem = problems.find((candidate) => candidate.pid === item.pid);
-                const visibility = getSetResultVisibility(config.settings, { kind: item.kind, judged: item.kind === 'programming' || item.kind === 'function' || problem?.judged === true }, { now: input.now, endAt: input.tdoc.endAt, roundClosedAt: input.officialRound?.closedAt ?? null });
-                item.feedback = visibility;
-                const hasAnswer = hasAnswerKeys(draft?.answers) || (facts?.submits ?? 0) > 0;
-                item.state = !visibility.verdict ? hasAnswer ? 'submitted' : 'empty' : draft?.judgeResult ? judgeState(draft.judgeResult)
-                    : facts?.lastStatus != null ? journalState(facts, true)
-                        : hasAnswer ? 'submitted' : 'empty';
-                item.submits = facts?.submits ?? 0;
-                item.lastScore = visibility.score ? draft?.score ?? facts?.lastScore ?? null : null;
-            }
+        const draft = input.drafts.get(problem.pid);
+        if (config) {
+            const judged = problem.kind === 'programming' || problem.kind === 'function' || problem.judged === true;
+            const feedback = getSetResultVisibility(config.settings, { kind: problem.kind, judged }, feedbackClock);
+            let state: CellState = hasAnswerKeys(draft?.answers) || submits > 0 ? 'submitted' : 'empty';
+            if (feedback.verdict && draft?.judgeResult) state = judgeState(draft.judgeResult);
+            else if (feedback.verdict && facts?.lastStatus != null) state = journalState(facts, true);
+            return { state, submits, lastScore: feedback.score ? draft?.score ?? lastScore : null, feedback };
         }
-    }
+        if (concealObjective && !homeworkKindRevealsVerdict(problem.kind)) {
+            const judged = facts && (submits > 0 || facts.lastStatus !== null);
+            return { state: hasAnswerKeys(draft?.answers) || judged ? 'submitted' : 'empty', submits: 0, lastScore: null };
+        }
+        const state = legacyItemState(flavor, handedIn, verdictVisible, problem.kind, draft, facts);
+        return { state, submits, lastScore };
+    });
     const answered = groups.reduce((count, group) => count + group.items.filter((item) => item.state !== 'empty').length, 0);
-    const contestLike = !config && (flavor === 'acm' || flavor === 'ioi' || flavor === 'oi');
     const contestPostPractice = kind === 'contest' && phase === 'ended' && input.postContestPracticeOpen
         && (contestLike || config?.purpose === 'contest');
     const scoredProblems = !config && concealObjective
@@ -842,7 +780,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         phase,
         locked,
         numbering: contestLike ? 'letter' : 'pta',
-        window: workspaceWindow(input.tdoc, input.tsdoc, input.now, input.officialRound),
+        window: workspaceWindow(input.tdoc, clock),
         ...(input.practice ? { practice: input.practice } : config ? { officialRound: input.officialRound ? { ...input.officialRound, startedAt: input.officialRound.startedAt.toISOString(), closedAt: input.officialRound.closedAt?.toISOString() ?? null } : null } : {}),
         groups,
         totals: {
@@ -863,7 +801,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             ? [{ id: 'set-announcement', subject: '作答公告', content: config.settings.experience.announcement, createdAt: input.tdoc.beginAt.toISOString() }, ...input.announcements]
             : input.announcements,
         clarifications: accessEnded ? [] : input.clarifications,
-        info: workspaceInfo(kind, input.tdoc),
+        info: infoRows(input.tdoc, flavor, clock),
         student: input.student,
         action: {
             canStart: input.permissions?.problems !== 'hidden' && phase === 'ready' && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'

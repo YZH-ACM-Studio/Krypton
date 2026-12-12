@@ -96,7 +96,7 @@ const contestStub: any = {
     isClientRequired: () => false,
     isClientFinished: () => false,
     getParticipationMode: (tdoc: any) => tdoc.participationMode || 'individual',
-    canShowSelfRecord: () => false,
+    canShowSelfRecordForUser: async () => false,
     async edit(...args: any[]) {
         calls.events.push('contest.edit');
         calls.contestEdits.push(args);
@@ -1585,7 +1585,8 @@ describe('contest detail authoritative domain', () => {
         }
         expect(source).to.include('function bounceExamOverview');
         expect(source).to.include('!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))');
-        expect(source).to.include('contest.canShowScoreboard.call(this, this.tdoc, true)');
+        const ranking = source.slice(source.indexOf('class ExamModeScoreboardHandler'), source.indexOf('class ExamModePrintHandler'));
+        expect(ranking).to.include('!(await contest.canShowScoreboardForUser.call(this, this.tdoc, true))');
         const printBody = source.slice(source.indexOf('class ExamModePrintHandler'), source.indexOf('class ExamModeProblemSubmitHandler'));
         expect(printBody).to.include('!this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !tsdoc?.attend');
         expect(printBody).not.to.include('isAdminBypass');

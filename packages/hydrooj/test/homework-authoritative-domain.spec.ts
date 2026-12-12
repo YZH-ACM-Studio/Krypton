@@ -207,9 +207,13 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromHomework && request === '../model/builtin') return { PERM, PRIV };
     if (fromHomework && request === '../model/contest') return contestStub;
     if (fromHomework && request === '../model/set-round') return roundStub;
+    if (fromHomework && request === '../lib/set-basic-edit') {
+        return { assertSetBasicEdit: unexpectedFormalRound, planSetPaperEdit: unexpectedFormalRound };
+    }
     if (fromHomework && request === './course-exam-gate') return { async assertCourseExamWatchGate() { return undefined; } };
     if (fromHomework && request === '../model/discussion') return discussionStub;
     if (fromHomework && request === '../model/document') return { TYPE_CONTEST: 30 };
+    if (fromHomework && request === '../model/oplog') return { add() { throw new Error('Unexpected score edit'); } };
     if (fromHomework && request === '../model/problem') return problemStub;
     if (fromHomework && request === '../model/problem-access') {
         return {

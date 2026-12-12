@@ -131,10 +131,16 @@ function sheetCell(row: GradeRow, key: string): ReturnType<typeof gradeCellValue
   }
   const text = row.cells[key];
   if (typeof text !== 'string') throw new TypeError(`成绩单元格缺失：${key}`);
-  return gradeCellValue(text);
+  if (text === '' || text === '—') return null;
+  if (key === 'total') return row.totalScore ?? text;
+  if (key === 'late' || key === 'rank' || key === 'formalScore' || key === 'progress'
+    || key.startsWith('kind:') || key.startsWith('problem:') || key.startsWith('practiceScore:')) {
+    return gradeCellValue(text);
+  }
+  return text;
 }
 
-/** One sheet matching the grades table. Headers stay text; cells go through `gradeCellValue`. */
+/** Identifiers and labels stay text even when they consist entirely of digits. */
 export function gradesSheet(title: string, columns: GradeColumn[], rows: GradeRow[]): XlsxSheet {
   if (typeof title !== 'string') throw new TypeError('成绩表名无效');
   if (!Array.isArray(columns) || !Array.isArray(rows)) throw new TypeError('成绩导出无效');

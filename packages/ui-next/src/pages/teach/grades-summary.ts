@@ -1,4 +1,4 @@
-import { gradeCellValue, xlsxSheetName } from '@/lib/xlsx';
+import { xlsxSheetName } from '@/lib/xlsx';
 import type { XlsxCell, XlsxSheet } from '@/lib/xlsx';
 import { gradesSheet } from '@/pages/teach/grades-load';
 import type { ReadyGrades } from '@/pages/teach/grades-load';
@@ -19,22 +19,12 @@ function invalid(message: string): never {
   throw new TypeError(message);
 }
 
-function numericTotal(text: string): number | null {
-  const cell = gradeCellValue(text);
-  return typeof cell === 'number' ? cell : null;
-}
-
 /** Three decimal places, same as formatScore, so 0.1 + 0.2 stays 0.3. */
 function summedTotal(scores: readonly (number | null)[]): number {
   const sum = scores.reduce<number>((total, score) => total + (score ?? 0), 0);
   if (!Number.isFinite(sum)) invalid('总表合计无效');
   const scaled = Math.round(sum * 1000) / 1000;
   return Object.is(scaled, -0) ? 0 : scaled;
-}
-
-function personKey(studentId: string, name: string): string {
-  if (studentId !== '') return `id\u0000${studentId}`;
-  return `name\u0000${name}`;
 }
 
 /** Ids sort as text. People without an id follow, ordered by zh-CN name. */
@@ -50,13 +40,15 @@ function comparePeople(left: SummaryPerson, right: SummaryPerson): number {
   return leftId ? -1 : 1;
 }
 
-function rowTotal(row: GradeRow, where: string): { studentId: string; name: string; total: number | null } {
+function participantKey(row: GradeRow, itemIndex: number, where: string): string {
   if (typeof row !== 'object' || row === null) invalid(`总表学生无效：${where}`);
   if (typeof row.studentId !== 'string' || typeof row.name !== 'string') invalid(`总表学生无效：${where}`);
-  if (typeof row.cells !== 'object' || row.cells === null) invalid(`总表总分缺失：${where}`);
-  const total = row.cells.total;
-  if (typeof total !== 'string') invalid(`总表总分缺失：${where}`);
-  return { studentId: row.studentId, name: row.name, total: numericTotal(total) };
+  if (row.totalScore !== null && !Number.isFinite(row.totalScore)) invalid(`总表总分无效：${where}`);
+  if (typeof row.key !== 'string') invalid(`总表学生身份缺失：${where}`);
+  // Team rows refer to a roster in one contest. User keys identify the same account across sets.
+  if (row.key.startsWith('team:')) return `${itemIndex}:${row.key}`;
+  if (!row.key.startsWith('user:')) invalid(`总表学生身份缺失：${where}`);
+  return row.key;
 }
 
 function summarySheet(items: readonly SummaryItem[]): XlsxSheet {
@@ -72,21 +64,22 @@ function summarySheet(items: readonly SummaryItem[]): XlsxSheet {
     }
     const seen = new Set<string>();
     for (const row of item.grades.rows) {
-      const read = rowTotal(row, where);
-      const key = personKey(read.studentId, read.name);
-      if (seen.has(key)) invalid(`总表出现重复的学生：${where}`);
+      const key = participantKey(row, itemIndex, where);
+      if (seen.has(key)) invalid(`总表出现重复的学生：${where}（${row.key}）`);
       seen.add(key);
       let person = people.get(key);
       if (person === undefined) {
         person = {
-          studentId: read.studentId,
-          name: read.name,
+          studentId: row.studentId,
+          name: row.name,
           scores: items.map(() => null),
         };
         people.set(key, person);
+      } else if (!person.studentId && row.studentId) {
+        person.studentId = row.studentId;
+        person.name = row.name;
       }
-      const scores = person.scores;
-      scores[itemIndex] = read.total;
+      person.scores[itemIndex] = row.totalScore;
     }
   });
   const header: XlsxCell[] = ['学号', '姓名', ...titles, '合计'];

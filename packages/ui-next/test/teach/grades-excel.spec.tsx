@@ -541,6 +541,7 @@ function gradeRow(partial: {
 }): GradeRow {
   return {
     key: partial.key,
+    totalScore: Number.isFinite(Number(partial.cells.total)) ? Number(partial.cells.total) : null,
     studentId: partial.studentId,
     name: partial.name,
     groupNames: partial.cells.group ?? '',
@@ -643,7 +644,7 @@ describe('teach grades excel export', () => {
     expectNoExcelButton();
   });
 
-  it('maps grade columns to a sheet and turns numeric text into numbers', async () => {
+  it('exports numeric scores and text identifiers', async () => {
     const imported = await loadModule(gradeLoaders, GRADES_LOAD_SOURCE);
     expect(typeof readField(imported, 'loadGrades'), 'loadGrades').toBe('function');
     const gradesSheet = gradesSheetOf(readField(imported, 'gradesSheet'));
@@ -699,7 +700,7 @@ describe('teach grades excel export', () => {
       name: '期中整卷',
       rows: [
         ['学号', '姓名', '用户组', '总分', '状态'],
-        [2401, '张三', '计科 2401', 95, '已交卷'],
+        ['2401', '张三', '计科 2401', 95, '已交卷'],
         [null, '李四', null, 87.5, null],
         ['S2403', '王五', '计科 2402', '未提交', null],
       ],

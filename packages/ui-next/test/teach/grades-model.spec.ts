@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { readZip } from '../lib/read-zip';
 import { buildXlsx } from '../../src/lib/xlsx';
 import { gradesSheet } from '../../src/pages/teach/grades-load';
+import { summarySheets } from '../../src/pages/teach/grades-summary';
 import type { TeachPaper, TeachParticipant, TeachParticipantsPayload } from '../../src/pages/teach/model.ts';
 import { paperFromPayload, type PaperState } from '../../src/pages/teach/paper.ts';
 
@@ -25,6 +26,7 @@ interface BoardCell {
   value?: string | number;
   raw?: unknown;
   score?: number;
+  formalSubmitted?: boolean;
   hover?: string;
   team?: { name: string; captainUid: number; memberUids: number[] };
 }
@@ -402,6 +404,47 @@ function sheetRow(cells: Record<string, string>): GradeRow {
 }
 
 describe('teach grades model', () => {
+  it('exports official points across drawn exams and homework, keeping identities as text', async () => {
+    const { buildGrades, parseScoreboard } = await import('../../src/pages/teach/grades-model');
+    const participants = people([
+      person({ uid: 41, studentId: '001', realName: '123', groupIds: ['g'] }),
+      person({ uid: 93, studentId: '001', realName: '乙' }),
+      person({ uid: 94, studentId: '12345678901234567890', realName: '丙', attended: false }),
+    ]);
+    const header = [{ type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' }];
+    const grades = (type: 'exam' | 'homework', rows: BoardCell[][]) => ({
+      ...buildGrades({
+        type, rule: type,
+        paper: paperOf(type, type, [problem(101, 'programming', 100)], null, type === 'exam' ? { programming: 1 } : null),
+        board: parseScoreboard({ rows: [header, ...rows] }),
+        participants, roster: null, groupsById: new Map([['g', '002']]),
+      }),
+      groups: [], practice: null,
+    });
+    const exam = grades('exam', [
+      [{ type: 'user', raw: 41, value: 'first' }, { type: 'total_score', value: '80/100', score: 80 }],
+      [{ type: 'user', raw: 93, value: 'second' }, { type: 'total_score', value: '0/75', score: 0 }],
+    ]);
+    const assignment = grades('homework', [
+      [{ type: 'user', raw: 41, value: 'first' }, { type: 'string', value: 50 }],
+      [{ type: 'user', raw: 94, value: 'third', formalSubmitted: false }, { type: 'total_score', value: '0/100', score: 0 }],
+    ]);
+    expect(exam.rows.find((row) => row.key === 'user:41')?.cells.total).toBe('80/100');
+    const sheets = summarySheets([{ title: '抽题', grades: exam }, { title: '作业', grades: assignment }]);
+    expect(sheets[0].rows).toEqual([
+      ['学号', '姓名', '抽题', '作业', '合计'],
+      ['001', '123', 80, 50, 130],
+      ['001', '乙', 0, null, 0],
+      ['12345678901234567890', '丙', null, null, 0],
+    ]);
+    expect(sheets[1].rows[1]).toEqual(['001', '123', '002', 80, '未开考']);
+    expect(assignment.rows.find((row) => row.key === 'user:94')?.totalScore).toBeNull();
+    const xml = readZip(new Uint8Array(await (await buildXlsx(sheets)).arrayBuffer())).get('xl/worksheets/sheet2.xml');
+    expect(xml).toContain('t="inlineStr"><is><t xml:space="preserve">001</t>');
+    expect(xml).toContain('t="inlineStr"><is><t xml:space="preserve">12345678901234567890</t>');
+    expect(xml).toContain('<c r="D2"><v>80</v></c>');
+  });
+
   it('reopens a missed student’s CSV and XLSX with a blank official grade and numeric practice score', async () => {
     const header = [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
       { type: 'problem', value: 'A', raw: 101, practiceColumn: 'code' }];

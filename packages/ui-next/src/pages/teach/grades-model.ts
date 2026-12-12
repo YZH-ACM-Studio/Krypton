@@ -17,13 +17,15 @@ export interface ScoreCell {
 export interface ScoreboardRow {
   uid: number | null;
   practiceOnly?: boolean;
-  formalSubmitted?: boolean;
+  formalSubmitted: boolean;
   uname: string | null;
   teamName: string | null;
   teamMemberUids: number[];
   rank: string;
   cells: Map<number, ScoreCell>;
   total: string;
+  totalScore: number | null;
+  totalMaximum: number | null;
   solved: string | null;
   penalty: string | null;
 }
@@ -72,6 +74,7 @@ export interface GradePracticeSummary {
 
 export interface GradeRow {
   key: string;
+  totalScore: number | null;
   studentId: string;
   name: string;
   groupNames: string;
@@ -227,12 +230,13 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   if (!Array.isArray(raw) || raw.length !== header.length) invalid('排行榜行无效');
   let uid: number | null = null;
   let uname: string | null = null;
-  let sawUser = false;
   let practiceOnly = false;
-  let formalSubmitted: boolean | undefined;
+  let formalSubmitted = true;
   let team: { name: string; memberUids: number[] } | null = null;
   let rank = '';
   let total = '';
+  let totalScore: number | null = null;
+  let totalMaximum: number | null = null;
   let solved: string | null = null;
   let penalty: string | null = null;
   const cells = new Map<number, ScoreCell>();
@@ -247,13 +251,19 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
     }
     if (column.kind === 'rank') rank = cellText(cell, '排行榜名次无效');
     if (column.kind === 'user') {
-      sawUser = true;
       practiceOnly = cell.practiceOnly === true;
-      if (typeof cell.formalSubmitted === 'boolean') formalSubmitted = cell.formalSubmitted;
+      if (cell.formalSubmitted !== undefined && typeof cell.formalSubmitted !== 'boolean') invalid('排行榜交卷状态无效');
+      formalSubmitted = !practiceOnly && cell.formalSubmitted !== false;
       uname = cellText(cell, '排行榜用户无效');
       uid = requireSafeInt(cell.raw, '排行榜用户无效');
     }
-    if (column.kind === 'total') total = cellText(cell, '排行榜总分无效');
+    if (column.kind === 'total') {
+      total = cellText(cell, '排行榜总分无效');
+      const fraction = /^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/.exec(total);
+      // Set scoreboards carry points in score. Legacy rows carry only value.
+      totalScore = cellScore(cell) ?? plainScore(fraction?.[1] ?? total);
+      totalMaximum = fraction ? plainScore(fraction[2]) : null;
+    }
     if (column.kind === 'solved') {
       const text = cellText(cell, '排行榜罚时无效');
       const split = text.indexOf('\n');
@@ -271,30 +281,19 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
       cells.set(column.docId, parsed);
     }
   }
-  if (team) {
-    return {
-      uid: null,
-      uname: null,
-      teamName: team.name,
-      teamMemberUids: team.memberUids,
-      rank,
-      cells,
-      total,
-      solved,
-      penalty,
-    };
-  }
-  if (!sawUser || uid === null) invalid('排行榜行缺少用户');
+  if (!team && uid === null) invalid('排行榜行缺少用户');
   return {
-    uid,
-    uname,
-    teamName: null,
-    teamMemberUids: [],
+    uid: team ? null : uid,
+    uname: team ? null : uname,
+    teamName: team?.name ?? null,
+    teamMemberUids: team?.memberUids ?? [],
     ...(practiceOnly && { practiceOnly }),
-    ...(formalSubmitted !== undefined && { formalSubmitted }),
+    formalSubmitted,
     rank,
     cells,
-    total,
+    total: formalSubmitted ? total : '',
+    totalScore: formalSubmitted ? totalScore : null,
+    totalMaximum,
     solved,
     penalty,
   };
@@ -637,11 +636,11 @@ function attemptStatus(person: TeachParticipant | null): string {
 
 function totalPresentation(row: ScoreboardRow | null, full: number | null): { text: string; tone: Tone } {
   if (!row || row.total.trim() === '') return { text: DASH, tone: null };
-  const fraction = /^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/.exec(row.total);
-  if (fraction) return { text: row.total, tone: scoreTone(Number(fraction[1]), Number(fraction[2])) };
-  const numeric = plainScore(row.total);
-  if (numeric === null) return { text: row.total, tone: null };
-  return { text: formatScore(numeric), tone: scoreTone(numeric, full) };
+  if (row.totalScore === null) return { text: row.total, tone: null };
+  return {
+    text: row.totalMaximum === null ? formatScore(row.totalScore) : row.total,
+    tone: scoreTone(row.totalScore, row.totalMaximum ?? full),
+  };
 }
 
 function penaltyText(row: ScoreboardRow | null): string {
@@ -667,6 +666,7 @@ function finishRow(
   }
   return {
     key: draft.key,
+    totalScore: draft.board?.totalScore ?? null,
     studentId: draft.studentId,
     name: draft.name,
     groupNames: draft.groupNames,
@@ -882,11 +882,11 @@ function buildContest(input: {
       const matrix = usesGradeMatrix(input.type, input.paper) ? matrixRecord(input.type, input.paper, draft) : null;
       const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft), matrix?.attempts);
       if (practiceColumns.length) {
-        const submitted = draft.board && !draft.board.practiceOnly && (draft.board.formalSubmitted ?? true);
+        const submitted = draft.board?.formalSubmitted ?? false;
         row.cells.formalStatus = submitted ? '已交' : '未交';
         if (!submitted) row.cells.total = '';
-        const total = submitted ? (draft.board?.total || draft.board?.solved || '').split('/')[0].trim() : '';
-        row.cells.formalScore = total && Number.isFinite(Number(total)) ? total : '';
+        const total = submitted ? row.totalScore ?? plainScore(draft.board?.solved ?? '') : null;
+        row.cells.formalScore = total === null ? '' : String(total);
         const practiceCells: Record<string, GradePracticeCell> = {};
         let bestSum = 0;
         let hasBest = false;
@@ -913,7 +913,7 @@ function buildContest(input: {
         }
         if (Object.keys(practiceCells).length > 0) row.practice = practiceCells;
         row.practiceSummary = {
-          formalSubmitted: Boolean(submitted),
+          formalSubmitted: submitted,
           practiceOnly: Boolean(draft.board?.practiceOnly),
           bestTotal: hasBest ? Math.round(bestSum * 1000) / 1000 : null,
           pending: anyPending,

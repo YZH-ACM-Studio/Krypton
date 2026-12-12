@@ -731,9 +731,10 @@ const SUMMARY_COLUMNS: GradeColumn[] = [
   { key: 'total', header: '总分', align: 'right' },
 ];
 
-function summaryGradeRow(studentId: string, name: string, total: string): GradeRow {
+function summaryGradeRow(uid: number, studentId: string, name: string, total: string): GradeRow {
   return {
-    key: `${studentId}:${name}:${total}`,
+    key: `user:${uid}`,
+    totalScore: Number(total),
     studentId,
     name,
     groupNames: '',
@@ -1556,7 +1557,7 @@ describe('teach list summary export', () => {
       if (url.pathname === `/teach/homework/${HOMEWORK_A}`) return jsonResponse(body);
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow('S2024001', '李四', '80')]));
+    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow(2024001, 'S2024001', '李四', '80')]));
     const pageTwo = shell({
       page: 2,
       pageCount: 2,
@@ -1586,8 +1587,8 @@ describe('teach list summary export', () => {
     loadGrades.mockImplementation(async (payload) => {
       if (payload.container.id !== HOMEWORK_A) throw new Error(`unexpected grades load ${payload.container.id}`);
       return summaryGrades([
-        summaryGradeRow('S2024003', '张三', '90'),
-        summaryGradeRow('S2024001', '李四', '80'),
+        summaryGradeRow(2024003, 'S2024003', '张三', '90'),
+        summaryGradeRow(2024001, 'S2024001', '李四', '80'),
       ]);
     });
     await renderList(shell({
@@ -1635,12 +1636,12 @@ describe('teach list summary export', () => {
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
     const gradesA = summaryGrades([
-      summaryGradeRow('S2024003', '张三', '90'),
-      summaryGradeRow('S2024001', '李四', '80'),
+      summaryGradeRow(2024003, 'S2024003', '张三', '90'),
+      summaryGradeRow(2024001, 'S2024001', '李四', '80'),
     ]);
     const gradesB = summaryGrades([
-      summaryGradeRow('S2024002', '王五', '60'),
-      summaryGradeRow('S2024003', '张三', '70'),
+      summaryGradeRow(2024002, 'S2024002', '王五', '60'),
+      summaryGradeRow(2024003, 'S2024003', '张三', '70'),
     ]);
     loadGrades.mockImplementation(async (payload) => {
       if (payload.container.id === HOMEWORK_A) return gradesA;
@@ -1704,7 +1705,7 @@ describe('teach list summary export', () => {
       if (url.pathname === `/teach/homework/${HOMEWORK_A}`) return jsonResponse(body);
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow('S1', '张三', '90')]));
+    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow(1, 'S1', '张三', '90')]));
     // The page is generated at 23:30 in Shanghai; the export happens two hours later, past midnight.
     await renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE)],
@@ -1735,7 +1736,7 @@ describe('teach list summary export', () => {
       }
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow('S1', '张三', '90')]));
+    loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow(1, 'S1', '张三', '90')]));
     buildXlsx.mockResolvedValue(new Blob(['summary-xlsx']));
     await renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE)],

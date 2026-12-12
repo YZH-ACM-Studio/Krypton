@@ -1,26 +1,10 @@
 // @vitest-environment node
-// grades-summary.ts is the new module and may be absent until the export lands.
 import { describe, expect, it } from 'vitest';
 import { gradesSheet, type ReadyGrades } from '../../src/pages/teach/grades-load.ts';
 import type { GradeColumn, GradeRow } from '../../src/pages/teach/grades-model.ts';
+import { summarySheets } from '../../src/pages/teach/grades-summary.ts';
 
-const summaryLoaders = import.meta.glob('../../src/pages/teach/grades-summary.ts');
-const SUMMARY_SOURCE = 'src/pages/teach/grades-summary.ts';
 const DASH = '\u2014';
-
-type SheetCell = string | number | null;
-
-interface BuiltSheet {
-  name: string;
-  rows: SheetCell[][];
-}
-
-interface SummaryItem {
-  title: string;
-  grades: ReadyGrades;
-}
-
-type SummarySheets = (items: SummaryItem[]) => unknown;
 
 const COLUMNS: GradeColumn[] = [
   { key: 'studentId', header: '学号', align: 'left' },
@@ -29,67 +13,17 @@ const COLUMNS: GradeColumn[] = [
   { key: 'total', header: '总分', align: 'right' },
 ];
 
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadSummarySheets(): Promise<SummarySheets> {
-  const load = moduleLoader(summaryLoaders, SUMMARY_SOURCE);
-  expect(typeof load, `${SUMMARY_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SUMMARY_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${SUMMARY_SOURCE} must be a module`);
-  const summarySheets = readField(imported, 'summarySheets');
-  expect(typeof summarySheets, 'summarySheets').toBe('function');
-  if (typeof summarySheets !== 'function') throw new TypeError('summarySheets must be a function');
-  return summarySheets as SummarySheets;
-}
-
-function cellValue(value: unknown, where: string): SheetCell {
-  if (value === null || typeof value === 'string' || typeof value === 'number') return value;
-  throw new TypeError(`${where} must be text, a number, or null`);
-}
-
-function readSheet(value: unknown): BuiltSheet {
-  if (typeof value !== 'object' || value === null) throw new TypeError('summary sheet is missing');
-  const name = Reflect.get(value, 'name');
-  const rows = Reflect.get(value, 'rows');
-  if (typeof name !== 'string') throw new TypeError('summary sheet name is missing');
-  if (!Array.isArray(rows)) throw new TypeError('summary sheet rows are missing');
+function gradeRow(uid: number, studentId: string, name: string, total: number | string, group = ''): GradeRow {
   return {
-    name,
-    rows: rows.map((row, rowIndex) => {
-      if (!Array.isArray(row)) throw new TypeError(`summary sheet row ${rowIndex + 1} is not an array`);
-      return row.map((cell, columnIndex) => cellValue(cell, `summary sheet row ${rowIndex + 1} column ${columnIndex + 1}`));
-    }),
-  };
-}
-
-function readSheets(value: unknown): BuiltSheet[] {
-  if (!Array.isArray(value)) throw new TypeError('summarySheets must return a list of sheets');
-  return value.map((sheet) => readSheet(sheet));
-}
-
-function gradeRow(studentId: string, name: string, total: string, group = ''): GradeRow {
-  return {
-    key: `${studentId}:${name}:${total}`,
+    key: `user:${uid}`,
+    totalScore: typeof total === 'number' ? total : null,
     studentId,
     name,
     groupNames: group,
     groupIds: [],
     searchText: `${studentId}\n${name}`,
     cells: {
-      studentId, name, group, total,
+      studentId, name, group, total: String(total),
     },
     tones: {},
     attempts: {},
@@ -107,17 +41,16 @@ function ready(rows: GradeRow[], columns: GradeColumn[] = COLUMNS): ReadyGrades 
 }
 
 describe('teach grades summary sheets', () => {
-  it('builds the union summary in student-id order and one sheet per set', async () => {
-    const summarySheets = await loadSummarySheets();
+  it('builds the union summary in student-id order and one sheet per set', () => {
     const titleA = 'A';
     const titleB = 'B';
-    const rowsA = [gradeRow('S2024003', '张三', '90', '计科 2401'), gradeRow('S2024001', '李四', '80', '计科 2401')];
-    const rowsB = [gradeRow('S2024002', '王五', '60', '软工 2501'), gradeRow('S2024003', '张三', '70', '计科 2401')];
+    const rowsA = [gradeRow(2024003, 'S2024003', '张三', 90, '计科 2401'), gradeRow(2024001, 'S2024001', '李四', 80, '计科 2401')];
+    const rowsB = [gradeRow(2024002, 'S2024002', '王五', 60, '软工 2501'), gradeRow(2024003, 'S2024003', '张三', 70, '计科 2401')];
 
-    const sheets = readSheets(summarySheets([
+    const sheets = summarySheets([
       { title: titleA, grades: ready(rowsA) },
       { title: titleB, grades: ready(rowsB) },
-    ]));
+    ]);
 
     expect(sheets).toEqual([
       {
@@ -129,15 +62,14 @@ describe('teach grades summary sheets', () => {
           ['S2024003', '张三', 90, 70, 160],
         ],
       },
-      readSheet(gradesSheet(titleA, COLUMNS, rowsA)),
-      readSheet(gradesSheet(titleB, COLUMNS, rowsB)),
+      gradesSheet(titleA, COLUMNS, rowsA),
+      gradesSheet(titleB, COLUMNS, rowsB),
     ]);
   });
 
-  it('sorts people by student id even when names would sort the other way', async () => {
-    const summarySheets = await loadSummarySheets();
-    const rows = [gradeRow('S2', '李四', '20'), gradeRow('S1', '张三', '10')];
-    const sheets = readSheets(summarySheets([{ title: 'A', grades: ready(rows) }]));
+  it('sorts people by student id even when names would sort the other way', () => {
+    const rows = [gradeRow(2, 'S2', '李四', 20), gradeRow(1, 'S1', '张三', 10)];
+    const sheets = summarySheets([{ title: 'A', grades: ready(rows) }]);
     expect(sheets[0]?.rows).toEqual([
       ['学号', '姓名', 'A', '合计'],
       ['S1', '张三', 10, 10],
@@ -145,21 +77,20 @@ describe('teach grades summary sheets', () => {
     ]);
   });
 
-  it('merges people with no student id by name and sorts those names in zh-CN order', async () => {
-    const summarySheets = await loadSummarySheets();
+  it('merges the same account without a student id and sorts names in zh-CN order', () => {
     // 陈一 / 李一 share a pinyin order that is the reverse of their code points.
     const rowsA = [
-      gradeRow('', '王五', '5'),
-      gradeRow('', '张三', '7'),
-      gradeRow('', '李四', '6'),
-      gradeRow('', '李一', '3'),
-      gradeRow('', '陈一', '2'),
+      gradeRow(15, '', '王五', 5),
+      gradeRow(13, '', '张三', 7),
+      gradeRow(14, '', '李四', 6),
+      gradeRow(11, '', '李一', 3),
+      gradeRow(12, '', '陈一', 2),
     ];
-    const rowsB = [gradeRow('', '李四', '4'), gradeRow('', '王五', '1')];
-    const sheets = readSheets(summarySheets([
+    const rowsB = [gradeRow(14, '', '李四', 4), gradeRow(15, '', '王五', 1)];
+    const sheets = summarySheets([
       { title: 'A', grades: ready(rowsA) },
       { title: 'B', grades: ready(rowsB) },
-    ]));
+    ]);
     expect(sheets[0]?.rows).toEqual([
       ['学号', '姓名', 'A', 'B', '合计'],
       ['', '陈一', 2, null, 2],
@@ -170,21 +101,20 @@ describe('teach grades summary sheets', () => {
     ]);
   });
 
-  it('leaves a non-numeric total blank and counts it as zero', async () => {
-    const summarySheets = await loadSummarySheets();
+  it('leaves a non-numeric total blank and counts it as zero', () => {
     const rowsA = [
-      gradeRow('S1', '甲', '87.5'),
-      gradeRow('S2', '乙', '未提交'),
-      gradeRow('S3', '丙', DASH),
+      gradeRow(1, 'S1', '甲', 87.5),
+      gradeRow(2, 'S2', '乙', '未提交'),
+      gradeRow(3, 'S3', '丙', DASH),
     ];
     const rowsB = [
-      gradeRow('S2', '乙', '40'),
-      gradeRow('S3', '丙', ''),
+      gradeRow(2, 'S2', '乙', 40),
+      gradeRow(3, 'S3', '丙', ''),
     ];
-    const sheets = readSheets(summarySheets([
+    const sheets = summarySheets([
       { title: 'A', grades: ready(rowsA) },
       { title: 'B', grades: ready(rowsB) },
-    ]));
+    ]);
     expect(sheets[0]?.rows).toEqual([
       ['学号', '姓名', 'A', 'B', '合计'],
       ['S1', '甲', 87.5, null, 87.5],
@@ -193,36 +123,33 @@ describe('teach grades summary sheets', () => {
     ]);
   });
 
-  it('adds decimal totals as exact tenths instead of a binary residue', async () => {
-    const summarySheets = await loadSummarySheets();
-    const sheets = readSheets(summarySheets([
-      { title: 'A', grades: ready([gradeRow('S1', '甲', '0.1')]) },
-      { title: 'B', grades: ready([gradeRow('S1', '甲', '0.2')]) },
-    ]));
+  it('adds decimal totals as exact tenths instead of a binary residue', () => {
+    const sheets = summarySheets([
+      { title: 'A', grades: ready([gradeRow(1, 'S1', '甲', 0.1)]) },
+      { title: 'B', grades: ready([gradeRow(1, 'S1', '甲', 0.2)]) },
+    ]);
     const total = sheets[0]?.rows[1]?.[4];
     expect(total).toBe(0.3);
     expect(total).not.toBe(0.30000000000000004);
   });
 
-  it('keeps the raw title on the summary header and the grades sheet name on the detail sheet', async () => {
-    const summarySheets = await loadSummarySheets();
+  it('keeps the raw title on the summary header and the grades sheet name on the detail sheet', () => {
     const title = '第一章：循环/数组[期中]';
-    const rows = [gradeRow('S1', '张三', '95', '计科 2401')];
-    const sheets = readSheets(summarySheets([{ title, grades: ready(rows) }]));
+    const rows = [gradeRow(1, 'S1', '张三', 95, '计科 2401')];
+    const sheets = summarySheets([{ title, grades: ready(rows) }]);
     expect(sheets[0]?.rows[0]?.[2]).toBe(title);
-    expect(sheets[1]).toEqual(readSheet(gradesSheet(title, COLUMNS, rows)));
+    expect(sheets[1]).toEqual(gradesSheet(title, COLUMNS, rows));
     expect(sheets[1]?.name).toBe('第一章循环数组期中');
   });
 
-  it('lists people with a student id before people who only have a name', async () => {
-    const summarySheets = await loadSummarySheets();
+  it('lists people with a student id before people who only have a name', () => {
     const rows = [
-      gradeRow('', '王五', '5'),
-      gradeRow('S2', '张三', '20'),
-      gradeRow('', '李四', '6'),
-      gradeRow('S1', '赵六', '10'),
+      gradeRow(15, '', '王五', 5),
+      gradeRow(2, 'S2', '张三', 20),
+      gradeRow(14, '', '李四', 6),
+      gradeRow(1, 'S1', '赵六', 10),
     ];
-    const sheets = readSheets(summarySheets([{ title: 'A', grades: ready(rows) }]));
+    const sheets = summarySheets([{ title: 'A', grades: ready(rows) }]);
     expect(sheets[0]?.rows).toEqual([
       ['学号', '姓名', 'A', '合计'],
       ['S1', '赵六', 10, 10],
@@ -232,12 +159,11 @@ describe('teach grades summary sheets', () => {
     ]);
   });
 
-  it('keeps students who share a name but not a student id on separate rows', async () => {
-    const summarySheets = await loadSummarySheets();
-    const sheets = readSheets(summarySheets([
-      { title: 'A', grades: ready([gradeRow('S1', '张三', '90')]) },
-      { title: 'B', grades: ready([gradeRow('S2', '张三', '80')]) },
-    ]));
+  it('keeps students who share a name but not a student id on separate rows', () => {
+    const sheets = summarySheets([
+      { title: 'A', grades: ready([gradeRow(1, 'S1', '张三', 90)]) },
+      { title: 'B', grades: ready([gradeRow(2, 'S2', '张三', 80)]) },
+    ]);
     expect(sheets[0]?.rows).toEqual([
       ['学号', '姓名', 'A', 'B', '合计'],
       ['S1', '张三', 90, null, 90],
@@ -245,26 +171,65 @@ describe('teach grades summary sheets', () => {
     ]);
   });
 
-  it('suffixes detail sheet names that repeat a title or the summary name', async () => {
-    const summarySheets = await loadSummarySheets();
-    const rows = [gradeRow('S1', '张三', '90')];
-    const duplicated = readSheets(summarySheets([
+  it('matches accounts across papers after a rename and separates identical display identities', () => {
+    const [summary] = summarySheets([
+      { title: 'A', grades: ready([gradeRow(41, '001', '甲', 50), gradeRow(71, '', '同名', 10)]) },
+      { title: 'B', grades: ready([gradeRow(93, '001', '乙', 60), gradeRow(72, '', '同名', 20)]) },
+      { title: 'C', grades: ready([gradeRow(41, '123', '新名字', 70)]) },
+    ]);
+    expect(summary.rows.slice(1)).toEqual([
+      ['001', '甲', 50, null, 70, 120],
+      ['001', '乙', null, 60, null, 60],
+      ['', '同名', 10, null, null, 10],
+      ['', '同名', null, 20, null, 20],
+    ]);
+  });
+
+  it('keeps contest-specific teams separate from personal results and other teams', () => {
+    const team = { ...gradeRow(10, '', '红队', 50), key: 'team:0:10,11' };
+    const [summary] = summarySheets([
+      { title: 'A', grades: ready([team, gradeRow(7, '', '红队', 20)]) },
+      { title: 'B', grades: ready([team]) },
+    ]);
+    expect(summary.rows.slice(1)).toEqual([
+      ['', '红队', 50, null, 50],
+      ['', '红队', 20, null, 20],
+      ['', '红队', null, 50, 50],
+    ]);
+  });
+
+  it('uses the student directory label when only a later paper has it for the same account', () => {
+    const [summary] = summarySheets([
+      { title: 'A', grades: ready([gradeRow(41, '', 'account41', 50)]) },
+      { title: 'B', grades: ready([gradeRow(41, '001', '甲', 60)]) },
+    ]);
+    expect(summary.rows[1]).toEqual(['001', '甲', 50, 60, 110]);
+  });
+
+  it('rejects a missing participant identity and invalid numeric totals with the set name', () => {
+    const row = gradeRow(10, '001', '甲', 25);
+    expect(() => summarySheets([{ title: '期末', grades: ready([{ ...row, key: '' }]) }])).toThrow('期末');
+    expect(() => summarySheets([{ title: '期末', grades: ready([{ ...row, totalScore: NaN }]) }])).toThrow('期末');
+  });
+
+  it('suffixes detail sheet names that repeat a title or the summary name', () => {
+    const rows = [gradeRow(1, 'S1', '张三', 90)];
+    const duplicated = summarySheets([
       { title: '期中作业', grades: ready(rows) },
       { title: '期中作业', grades: ready(rows) },
-    ]));
+    ]);
     expect(duplicated.map((sheet) => sheet.name)).toEqual(['总表', '期中作业', '期中作业 (2)']);
     expect(new Set(duplicated.map((sheet) => sheet.name)).size).toBe(duplicated.length);
 
-    const clashes = readSheets(summarySheets([
+    const clashes = summarySheets([
       { title: '总表', grades: ready(rows) },
-    ]));
+    ]);
     expect(clashes.map((sheet) => sheet.name)).toEqual(['总表', '总表 (2)']);
     expect(new Set(clashes.map((sheet) => sheet.name)).size).toBe(clashes.length);
   });
 
-  it('rejects one set that lists the same student twice instead of keeping a single score', async () => {
-    const summarySheets = await loadSummarySheets();
-    const rows = [gradeRow('S1', '张三', '90'), gradeRow('S1', '张三', '10')];
+  it('rejects one set that lists the same student twice instead of keeping a single score', () => {
+    const rows = [gradeRow(1, 'S1', '张三', 90), gradeRow(1, 'S1', '张三', 10)];
     expect(() => summarySheets([{ title: 'A', grades: ready(rows) }])).toThrow(TypeError);
   });
 });

@@ -5,6 +5,8 @@ import { existsSync } from 'fs';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { resolve } from 'path';
+import { ContestNotFoundError } from '../src/error';
+import { requirePublishedForStudent } from '../src/lib/set-publication';
 
 const Module = require('module');
 const contestId = new ObjectId('64a000000000000000000702');
@@ -20,11 +22,12 @@ class TestValidationError extends Error {}
 class TestNotFoundError extends Error {}
 
 const contestStub = {
+    requirePublishedForStudent,
     get: async (domainId: string, tid: ObjectId) => {
         calls.push({ action: 'get', domainId });
         expect(tid.equals(contestId)).to.equal(true);
         return contestExists ? { docId: tid, ...(contestRule ? { rule: contestRule } : {}),
-            ...(configured ? { setConfig: createDraftConfig('homework') } : {}) } : null;
+            ...(configured ? { setConfig: { ...createDraftConfig('homework'), publication: 'published' } } : {}) } : null;
     },
     getStatus: async (domainId: string, tid: ObjectId, uid: number) => {
         calls.push({ action: attended ? 'status-attended' : 'status-missing', domainId, uid });
@@ -121,6 +124,16 @@ beforeEach(() => {
 });
 
 describe('P1.28 Vigil Client attendance transition', () => {
+    it('checks publication again before auto-attending a team contest', async (t) => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        t.mock.method(contestStub, 'get', async () => ({ docId: contestId, rule: 'contest', setConfig, participationMode: 'team' }));
+        const error = await attendance.ensureVigilContestParticipation({} as any, 'system', contestId.toHexString(), 64)
+            .catch((cause: unknown) => cause);
+        expect(error).to.be.instanceOf(ContestNotFoundError);
+        expect(calls).to.deep.equal([]);
+    });
+
     it('keeps configured personal clocks in rounds while invalidating and auditing attendance', async () => {
         configured = true;
         contestRule = 'homework';

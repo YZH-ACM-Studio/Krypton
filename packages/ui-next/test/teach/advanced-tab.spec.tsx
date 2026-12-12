@@ -1,4 +1,4 @@
-import type { TeachTab, TeachType } from '@hydrooj/common';
+import { createDraftConfig, type TeachTab, type TeachType } from '@hydrooj/common';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
@@ -176,7 +176,7 @@ interface SeatAudienceFixture {
   participantSchoolIds: string[];
 }
 
-function contestDocument(id: string, rule: string, team: boolean, manageBatches: boolean, seat?: SeatAudienceFixture): Record<string, unknown> {
+function contestDocument(id: string, rule: string, team: boolean, manageBatches: boolean, seat?: SeatAudienceFixture) {
   // Serialized contest edit JSON drops tdoc._code. The invite code is only the top-level inviteCode.
   const tdoc: Record<string, unknown> = {
     _id: id,
@@ -193,7 +193,7 @@ function contestDocument(id: string, rule: string, team: boolean, manageBatches:
     tdoc.participantScopeMode = seat.participantScopeMode;
     tdoc.participantSchoolIds = [...seat.participantSchoolIds];
   }
-  const raw: Record<string, unknown> = {
+  const raw = {
     page_name: 'contest_edit',
     inviteCode: seat?.inviteCode ?? 'keep-invite',
     duration: 2,
@@ -445,6 +445,19 @@ describe('advanced settings categories', () => {
       await select('队伍批次预绑定');
       expect(await screen.findByText('赛前组队批次')).toBeVisible();
     } else expect(screen.queryByRole('tab', { name: '队伍批次预绑定' })).toBeNull();
+  });
+  it('shows the batch and automatic seat workflows for a configured ACM team contest', async () => {
+    const payload = workbench({ type: 'exam', id: EXAM_ID, rule: 'contest', team: true, manageBatches: true });
+    payload.container.setCodePolicy = 'acm';
+    const edit = contestDocument(EXAM_ID, 'contest', true, true);
+    const setConfig = createDraftConfig('contest');
+    setConfig.settings.codePolicy = 'acm';
+    edit.tdoc.setConfig = setConfig;
+    renderTab(await loadAdvancedTab(), payload, true, edit);
+    await select('队伍批次预绑定');
+    expect(await screen.findByText('赛前组队批次')).toBeVisible();
+    await select('座位与机房');
+    expect(await screen.findByRole('button', { name: CREATE_SEAT_LABEL })).toBeVisible();
   });
   it('explains the team prerequisite for individual contests', async () => {
     renderTab(await loadAdvancedTab(), workbench({ type: 'acm', id: ACM_ID, rule: 'acm', team: false, manageBatches: true }), true);

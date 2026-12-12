@@ -26,7 +26,7 @@ import {
   VigilEntrySection,
 } from '../advanced/contest-sections';
 import { legacyEditPath } from '../legacy-forms';
-import type { TeachLinks, TeachWorkbenchPayload } from '../model';
+import { usesAcmScoring, type TeachLinks, type TeachWorkbenchPayload } from '../model';
 import { useLegacySnapshot } from '../settings-kit';
 
 interface TeachTabProps {
@@ -53,6 +53,7 @@ interface ExamSeatContest {
   docId?: string;
   title?: string;
   rule?: string;
+  setConfig?: unknown;
   beginAt?: string;
   endAt?: string;
   participationMode?: string;
@@ -145,6 +146,7 @@ function readSeatContest(tdoc: Record<string, unknown>, contestId: string): Exam
   assignString(contest, 'docId', docId);
   assignString(contest, 'title', readOptionalString(tdoc, 'title', 'tdoc.title'));
   assignString(contest, 'rule', readOptionalString(tdoc, 'rule', 'tdoc.rule'));
+  if (Object.hasOwn(tdoc, 'setConfig')) contest.setConfig = tdoc.setConfig;
   assignString(contest, 'beginAt', readOptionalString(tdoc, 'beginAt', 'tdoc.beginAt'));
   assignString(contest, 'endAt', readOptionalString(tdoc, 'endAt', 'tdoc.endAt'));
   assignString(contest, 'participationMode', readOptionalString(tdoc, 'participationMode', 'tdoc.participationMode'));
@@ -253,7 +255,7 @@ function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
       body: <VigilEntrySection payload={payload} />,
     },
   ];
-  if (type === 'acm' && payload.capabilities.canManageTeamBatches) {
+  if (usesAcmScoring(payload.container) && payload.capabilities.canManageTeamBatches) {
     sections.push({
       title: '队伍批次预绑定',
       description: '赛前把一个组队批次预绑定到这场比赛。',

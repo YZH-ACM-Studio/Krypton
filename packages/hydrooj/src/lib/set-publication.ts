@@ -34,6 +34,10 @@ function copiedScore(raw: unknown, pids: readonly number[]): Record<number, numb
 
 export { storedSetConfigOrNull };
 
+export function isUnscheduledDraft(tdoc: Tdoc): boolean {
+    return tdoc.beginAt == null && tdoc.endAt == null && storedSetConfigOrNull(tdoc)?.publication === 'draft';
+}
+
 export function practicePurpose(tdoc: Tdoc) {
     if (getParticipationMode(tdoc) === 'team') return null;
     const config = storedSetConfigOrNull(tdoc);

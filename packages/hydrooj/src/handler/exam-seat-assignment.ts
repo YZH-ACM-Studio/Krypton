@@ -398,7 +398,7 @@ abstract class ExamSeatAssignmentBaseHandler extends Handler {
             throw new ExamSeatAssignmentError('assignment_contest_identity_mismatch');
         }
         if (contestModel.getParticipationMode(contest) !== 'team') return base;
-        if (contest.rule !== 'acm' || (contest.plannedTeamBatchId && !contest.teamBatchId) || roster.source.kind !== 'contestAudience') {
+        if (!contestModel.usesAcmScoring(contest) || (contest.plannedTeamBatchId && !contest.teamBatchId) || roster.source.kind !== 'contestAudience') {
             throw new ExamSeatAssignmentError('assignment_team_roster_invalid');
         }
         const currentRosterBeforeTeams = await resolveExamRosterForEvent(event, { kind: 'contestAudience' });

@@ -29,6 +29,7 @@
 import type { KoaContext } from '@hydrooj/framework';
 import { Logger } from '@hydrooj/utils';
 import type { Tdoc } from 'hydrooj';
+import { storedSetConfigOrNull } from 'hydrooj/src/lib/set-publication';
 import { PERM, PRIV } from 'hydrooj/src/model/builtin';
 import * as contest from 'hydrooj/src/model/contest';
 import * as contestTeam from 'hydrooj/src/model/contest-team';
@@ -244,6 +245,7 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
     for await (const t of cursor) {
         const tdoc = t as any as Tdoc;
         if (tdoc.owner === uid || (tdoc.maintainer || []).includes(uid)) continue;
+        if (storedSetConfigOrNull(tdoc)?.publication === 'draft') continue;
 
         const window = contest.effectiveLockoutWindow(tdoc);
         if (!window) continue;

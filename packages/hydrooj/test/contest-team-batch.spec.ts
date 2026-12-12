@@ -1,6 +1,8 @@
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
+import { createDraftConfig } from '@hydrooj/common';
+import { copiedDraftUpdate } from '../src/lib/set-publication';
 import { usesAcmScoring } from '../src/model/contest-participation';
 
 const Module = require('module');
@@ -34,7 +36,6 @@ let rejectedRosterUid: number | null = null;
 let failInsertManyAfter: number | null = null;
 let contestReads = 0;
 let mutateScopeOnSecondContestRead = false;
-let mutateRuleBeforeBinding = false;
 let failInviteUpdateManyOnce = false;
 let failBatchInsertOnce = false;
 
@@ -48,7 +49,7 @@ function matches(doc: any, filter: any): boolean {
     return Object.entries(filter).every(([key, value]: any) => {
         if (key === '$or') return value.some((branch: any) => matches(doc, branch));
         if (key === '$and') return value.every((branch: any) => matches(doc, branch));
-        const actual = doc[key];
+        const actual = key.split('.').reduce((item, part) => item?.[part], doc);
         if (value && typeof value === 'object' && !(value instanceof ObjectId) && !(value instanceof Date) && !Array.isArray(value)) {
             if ('$in' in value) {
                 return Array.isArray(actual)
@@ -216,17 +217,7 @@ const inviteCollection = {
     },
 };
 const contestTeamCollection = collection(contestTeams, duplicateContestTeam);
-const contestDocumentCollectionBase = collection(contestDocs);
-const contestDocumentCollection = {
-    ...contestDocumentCollectionBase,
-    async updateOne(filter: any, update: any) {
-        if (mutateRuleBeforeBinding) {
-            mutateRuleBeforeBinding = false;
-            contestDocs[0].rule = 'oi';
-        }
-        return await contestDocumentCollectionBase.updateOne(filter, update);
-    },
-};
+const contestDocumentCollection = collection(contestDocs);
 const recordCollection = collection(records);
 const auditCollection = collection(audits);
 
@@ -402,7 +393,6 @@ beforeEach(() => {
     failInsertManyAfter = null;
     contestReads = 0;
     mutateScopeOnSecondContestRead = false;
-    mutateRuleBeforeBinding = false;
     failInviteUpdateManyOnce = false;
     failBatchInsertOnce = false;
     (global as any).Hydro.model.vigilguard = {
@@ -963,6 +953,90 @@ describe('P1.17 pre-contest team batches', () => {
         expect(drifted.items.some((item) => item.code === 'snapshot_inconsistent')).to.equal(true);
     });
 
+    for (const source of ['new', 'copied']) {
+        it(`pre-binds and finalizes a ${source} configured ACM contest without rewriting its rule`, async () => {
+            const setConfig = source === 'copied'
+                ? copiedDraftUpdate({ rule: 'acm', pids: [1] }, 'contest').setConfig
+                : createDraftConfig('contest');
+            if (source === 'new') setConfig.settings.codePolicy = 'acm';
+            Object.assign(contestDocs[0], { rule: 'contest', setConfig, participationRevision: 3 });
+            const batch = await createClosedBatch();
+            const contestId = contestDocs[0].docId;
+            const manager = { user: actor(99, true) };
+            await batchModel.setContestPlannedBatch('system', contestId, batch.batchId, null, manager);
+            expect(contestTeams).to.have.length(0);
+            await batchModel.finalizePlannedBatchToContest('system', contestId, batch.batchId, manager);
+            expect(contestTeams.filter((team) => team.active)).to.have.length(2);
+            expect(contestDocs[0]).to.include({ rule: 'contest', teamBatchSnapshotCount: 2, participationRevision: 3 });
+            expect(contestDocs[0].teamBatchId.equals(batch.batchId)).to.equal(true);
+            expect(contestDocs[0].plannedTeamBatchId).to.equal(undefined);
+        });
+    }
+
+    it('rejects a configured non-ACM policy even when the original rule was ACM', async () => {
+        contestDocs[0].setConfig = createDraftConfig('contest');
+        const batch = await createClosedBatch();
+        await rejects(batchModel.setContestPlannedBatch('system', contestDocs[0].docId, batch.batchId, null, {
+            user: actor(99, true),
+        }), TestValidationError);
+        expect(contestDocs[0].plannedTeamBatchId).to.equal(undefined);
+    });
+
+    it('requires a schedule before pre-binding or finalizing a draft roster', async () => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        Object.assign(contestDocs[0], { rule: 'contest', setConfig });
+        delete contestDocs[0].beginAt;
+        const batch = await createClosedBatch();
+        const manager = { user: actor(99, true) };
+        const id = contestDocs[0].docId;
+        await rejects(batchModel.setContestPlannedBatch('system', id, batch.batchId, null, manager), TestValidationError);
+        contestDocs[0].plannedTeamBatchId = batch.batchId;
+        const report = await batchModel.checkContestReadiness('system', id, manager);
+        expect(report.items.some((item) => item.code === 'contest_unscheduled' && item.level === 'block')).to.equal(true);
+        expect(report.canFinalize).to.equal(false);
+        await rejects(batchModel.finalizePlannedBatchToContest('system', id, batch.batchId, manager), TestValidationError);
+        expect(contestTeams).to.have.length(0);
+    });
+
+    it('rejects a concurrent scoring revision while pre-binding', async (t) => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        Object.assign(contestDocs[0], { rule: 'contest', setConfig });
+        const batch = await createClosedBatch();
+        const { findOneAndUpdate } = contestDocumentCollection;
+        t.mock.method(contestDocumentCollection, 'findOneAndUpdate', (filter: unknown, update: unknown) => {
+            setConfig.revision++;
+            return findOneAndUpdate(filter, update);
+        });
+        await rejects(batchModel.setContestPlannedBatch('system', contestDocs[0].docId, batch.batchId, null, {
+            user: actor(99, true),
+        }), TestConflictError);
+        expect(contestDocs[0].plannedTeamBatchId).to.equal(undefined);
+    });
+
+    for (const field of ['revision', 'codePolicy']) {
+        it(`rolls back activated teams when the configured ${field} changes just before binding`, async (t) => {
+            const config = createDraftConfig('contest');
+            config.settings.codePolicy = 'acm';
+            Object.assign(contestDocs[0], { rule: 'contest', setConfig: config });
+            const batch = await createPlannedClosedBatch();
+            const { updateOne } = contestDocumentCollection;
+            t.mock.method(contestDocumentCollection, 'updateOne', (filter: unknown, update: unknown) => {
+                if (field === 'revision') config.revision++;
+                else config.settings.codePolicy = 'highest';
+                return updateOne(filter, update);
+            });
+            await rejects(batchModel.finalizePlannedBatchToContest('system', contestDocs[0].docId, batch.batchId, {
+                user: actor(99, true),
+            }), TestConflictError);
+            expect(contestTeams).to.have.length(0);
+            expect(contestDocs[0].teamBatchId).to.equal(undefined);
+            expect(contestDocs[0].plannedTeamBatchId.equals(batch.batchId)).to.equal(true);
+            expect(audits.at(-1)).to.include({ stage: 'binding-cas', result: 'rejected' });
+        });
+    }
+
     it('materializes independent contest teams and rejects a concurrent or repeated explicit finalization', async () => {
         const batch = await createPlannedClosedBatch();
         const contestId = contestDocs[0].docId;
@@ -1066,9 +1140,13 @@ describe('P1.17 pre-contest team batches', () => {
         expect(audits.at(-1)).to.include({ operation: 'snapshot', result: 'rejected', stage: 'target-recheck' });
     });
 
-    it('rejects an ACM rule change at the binding CAS and removes activated snapshot teams', async () => {
+    it('rejects an ACM rule change at the binding CAS and removes activated snapshot teams', async (t) => {
         const batch = await createPlannedClosedBatch();
-        mutateRuleBeforeBinding = true;
+        const { updateOne } = contestDocumentCollection;
+        t.mock.method(contestDocumentCollection, 'updateOne', (filter: unknown, update: unknown) => {
+            contestDocs[0].rule = 'oi';
+            return updateOne(filter, update);
+        });
         await rejects(batchModel.snapshotToContest('system', contestDocs[0].docId, batch.batchId, 99), TestConflictError);
         expect(contestTeams).to.have.length(0);
         expect(contestDocs[0].teamBatchId).to.equal(undefined);

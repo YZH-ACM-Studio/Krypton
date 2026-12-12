@@ -3,7 +3,10 @@ import { ObjectId } from 'mongodb';
 import { rejects } from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import * as framework from '@hydrooj/framework';
+import { createDraftConfig } from '@hydrooj/common';
 import { ContestNotFoundError } from '../src/error';
+import { requirePublishedForStudent } from '../src/lib/set-publication';
+import { usesAcmScoring } from '../src/model/contest-participation';
 
 const tid = new ObjectId();
 const verified = { valid: true, ojUserId: 42, ojDomainId: 'course', ojContestId: tid.toHexString(), clientProtocolVersion: 2 };
@@ -33,6 +36,8 @@ const domainUsers = {
 };
 const userReads = { getById: async (domainId: string, uid: number) => ({ domainId, uid }) };
 const model = {
+    requirePublishedForStudent,
+    usesAcmScoring,
     async get() {
         calls.push('contest');
         return contest;
@@ -285,6 +290,27 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             });
             expect((await run()).status).to.equal(403);
             expect(calls).to.deep.equal([]);
+        });
+
+        it('rejects an unpublished team contest before attendance or session binding', async (t) => {
+            const setConfig = createDraftConfig('contest');
+            setConfig.settings.codePolicy = 'acm';
+            t.mock.method(model, 'get', async () => ({ ...contest, rule: 'contest', setConfig, participationMode: 'team' }));
+            expect((await run()).status).to.equal(403);
+            expect(entry.session).to.deep.equal({});
+            expect(calls).to.deep.equal([]);
+        });
+
+        it('binds a configured ACM team using its saved contest rule', async (t) => {
+            const setConfig = createDraftConfig('contest');
+            setConfig.publication = 'published';
+            setConfig.settings.codePolicy = 'acm';
+            t.mock.method(model, 'get', async () => ({ ...contest, rule: 'contest', setConfig, participationMode: 'team' }));
+            const attach = t.mock.method(sessions, 'updateOne');
+            await run();
+            expect(entry.session).to.include({ uid: 42, examSessionId: 'test-session' });
+            const args = attach.mock.calls[0].arguments as unknown[];
+            expect(args[0]).to.include({ participationMode: 'team', active: true });
         });
 
         it('requires both a compatible team client and a successful session attachment', async (t) => {

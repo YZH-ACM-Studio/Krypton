@@ -10,6 +10,16 @@ export function usesAcmScoring(tdoc: Pick<Tdoc, 'rule'> & Partial<Pick<Tdoc, 'se
     return tdoc.rule === 'acm';
 }
 
+/** Match the scoring configuration used to validate a team change. */
+export function teamScoringFilter(tdoc: Pick<Tdoc, 'rule' | 'setConfig'>) {
+    if (tdoc.setConfig === undefined) return { rule: tdoc.rule, setConfig: { $exists: false as const } };
+    return {
+        rule: tdoc.rule,
+        'setConfig.revision': tdoc.setConfig.revision,
+        'setConfig.settings.codePolicy': tdoc.setConfig.settings.codePolicy,
+    };
+}
+
 export function getParticipationMode(tdoc: Pick<Tdoc, 'participationMode'>): ContestParticipationMode {
     return tdoc.participationMode === 'team' ? 'team' : 'individual';
 }

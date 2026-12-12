@@ -42,7 +42,7 @@ import {
   type ContestSnapshot,
   type ContestVigilFields,
 } from '../legacy-forms';
-import type { TeachWorkbenchPayload } from '../model';
+import { usesAcmScoring, type TeachWorkbenchPayload } from '../model';
 import {
   countChangedKeys,
   useLegacySnapshot,
@@ -1192,8 +1192,8 @@ export function PlannedTeamBatchSection({ payload }: { payload: TeachWorkbenchPa
   }
   const snapshot = contestOrNull(legacy.snapshot);
   if (!snapshot || !sameContest(snapshot, payload)) return <SectionRejected message="这里只能编辑当前这场比赛。" />;
-  const acm = payload.container.type === 'acm' && payload.container.rule === 'acm' && snapshot.state.rule === 'acm';
-  const allowed = acm && payload.capabilities.canManageTeamBatches && snapshot.extras.canManageTeamBatches && snapshot.state.participationMode === 'team';
+  const allowed = usesAcmScoring(snapshot.state) && payload.capabilities.canManageTeamBatches
+    && snapshot.extras.canManageTeamBatches && snapshot.state.participationMode === 'team';
   if (!allowed) return null;
   return <PlannedTeamBatchForm key={`${snapshot.state.plannedTeamBatchId ?? ''}:${snapshot.extras.teamBatchId ?? ''}`} payload={payload} snapshot={snapshot} />;
 }

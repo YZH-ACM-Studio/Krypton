@@ -2,6 +2,9 @@ import { expect } from 'chai';
 import { localizedErrorText } from '@hydrooj/framework';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
+import { createDraftConfig } from '@hydrooj/common';
+import { ContestNotFoundError } from '../src/error';
+import { requirePublishedForStudent } from '../src/lib/set-publication';
 import { usesAcmScoring } from '../src/model/contest-participation';
 
 const Module = require('module');
@@ -147,6 +150,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 get: async () => tdoc,
                 getParticipationMode: (doc: any) => doc.participationMode || 'individual',
                 usesAcmScoring,
+                requirePublishedForStudent,
             };
         }
         if (request === './contest-team') {
@@ -214,6 +218,20 @@ beforeEach(() => {
 });
 
 describe('P1.16 team code snapshots', () => {
+    it('removes code snapshots when a configured contest returns to draft while sending', async () => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        setConfig.publication = 'published';
+        Object.assign(tdoc, { rule: 'contest', setConfig });
+        await rejects(codeModel.createSnapshots('system', contestId, actor(10), {
+            problemId: 501, language: 'cc.cc20o2', code: 'x', targetUids: [11],
+        }, async () => {
+            setConfig.publication = 'draft';
+            return { clientVersion: '1.4.0' };
+        }, new Date('2026-07-21T10:00:00.000Z')), ContestNotFoundError);
+        expect(snapshots).to.have.length(0);
+    });
+
     it('stores one immutable snapshot per selected recipient with one shared sequence', async () => {
         const result = await codeModel.createSnapshots(
             'system',

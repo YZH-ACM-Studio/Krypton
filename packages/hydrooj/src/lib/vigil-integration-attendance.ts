@@ -27,6 +27,7 @@ export async function ensureVigilContestParticipation(handler: Handler, domainId
     const tid = new ObjectId(contestId);
     const tdoc = await contestModel.get(domainId, tid);
     if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`, contestId);
+    contestModel.requirePublishedForStudent(tdoc, false);
 
     const actor = await user.getById(domainId, uid);
     if (!actor) throw new ValidationError('uid');

@@ -16,6 +16,7 @@ class ClientRequiredNoticeHandler extends Handler {
                 if (!(error instanceof ContestNotFoundError)) throw error;
             }
         }
+        if (tdoc) contest.requirePublishedForStudent(tdoc, false);
         const window = tdoc ? contest.effectiveLockoutWindow(tdoc) : null;
         this.response.body = {
             title: tdoc?.title || null,

@@ -74,6 +74,7 @@ import {
     normalizeParticipationConfig,
     planParticipationModeTransition,
     teamModeClearConfirmation,
+    teamScoringFilter,
     usesAcmScoring,
 } from './contest-participation';
 import type { ContestTeamDoc } from './contest-team';
@@ -1449,7 +1450,7 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>,
                         domainId,
                         docType: document.TYPE_CONTEST,
                         docId: tid,
-                        rule: current.rule,
+                        ...teamScoringFilter(current),
                         beginAt: current.beginAt,
                         ...storedModeFilter,
                         ...revisionFilter,

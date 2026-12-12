@@ -60,10 +60,11 @@ export class ContestTeamCodeHandler extends Handler {
     async prepare(_domainId: string, tid: ObjectId) {
         this.domainId = String(this.domain?._id);
         this.tdoc = await contest.get(this.domainId, tid);
-        if (!this.tdoc || contest.getParticipationMode(this.tdoc) !== 'team' || this.tdoc.rule !== 'acm') {
+        if (!this.tdoc || contest.getParticipationMode(this.tdoc) !== 'team' || !contest.usesAcmScoring(this.tdoc)) {
             throw new ContestNotFoundError(this.domainId, tid);
         }
         this.canManage = contestTeam.canManageContestTeams(this.user, this.tdoc);
+        contest.requirePublishedForStudent(this.tdoc, this.canManage);
         this.team = await contestTeam.getTeamByMember(this.domainId, tid, this.user._id);
         if (this.canManage) return;
         await hideAssignRestrictedContest(this.domainId, this.tdoc, this.user);

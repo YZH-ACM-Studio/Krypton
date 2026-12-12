@@ -2,6 +2,9 @@ import { expect } from 'chai';
 import { localizedErrorText } from '@hydrooj/framework';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
+import { createDraftConfig } from '@hydrooj/common';
+import { ContestNotFoundError } from '../src/error';
+import { requirePublishedForStudent } from '../src/lib/set-publication';
 import {
     getParticipationMode,
     isTeamBatchFinalizationPending,
@@ -217,6 +220,7 @@ const inviteCollection = {
 };
 
 const contestStub = {
+    requirePublishedForStudent,
     usesAcmScoring,
     async get() {
         return currentContest;
@@ -254,8 +258,18 @@ const dbStub = {
 };
 
 const modulePath = require.resolve('../src/model/contest-team.ts');
+const teamsPath = require.resolve('../src/handler/contest-team.ts');
+const codePath = require.resolve('../src/handler/contest-team-code.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (parent?.filename === teamsPath || parent?.filename === codePath) {
+        if (request === '../model/contest') return contestStub;
+        if (request === '../model/builtin') return { PERM, PRIV };
+        if (request === '../service/server') return { Handler: class {}, param: () => () => undefined, Types: { Range: (items: string[]) => items } };
+        if (request === './contest') return { hideAssignRestrictedContest: async () => undefined };
+        if (['../lib/team-user', '../model/message', '../model/contest-team-code', '../model/oplog', '../model/user',
+            '../service/bus', '../service/vigil-bridge'].includes(request)) return {};
+    }
     if (parent?.filename === modulePath) {
         if (request === '../error') {
             return {
@@ -288,9 +302,13 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let teamModel: typeof import('../src/model/contest-team');
+let teamsHandler: typeof import('../src/handler/contest-team').ContestTeamsHandler;
+let codeHandler: typeof import('../src/handler/contest-team-code').ContestTeamCodeHandler;
 try {
     delete require.cache[modulePath];
     teamModel = require(modulePath);
+    teamsHandler = require(teamsPath).ContestTeamsHandler;
+    codeHandler = require(codePath).ContestTeamCodeHandler;
 } finally {
     Module._load = originalLoad;
 }
@@ -434,6 +452,52 @@ describe('P1.11 contest participation policy', () => {
 });
 
 describe('P1.11 canonical contest team lifecycle', () => {
+    [teamsHandler, codeHandler].forEach((Handler) => {
+        it(`hides drafts from students and allows manager preview in ${Handler.name}`, async () => {
+            const setConfig = createDraftConfig('contest');
+            setConfig.settings.codePolicy = 'acm';
+            Object.assign(currentContest, { rule: 'contest', setConfig });
+            const entry = (admin: boolean) => Object.assign(Object.create(Handler.prototype), {
+                domain: { _id: 'system' }, user: admin ? actor(99, true) : actor(10), checkPerm: () => undefined,
+            });
+            await rejects(entry(false).prepare('system', currentContest.docId), ContestNotFoundError);
+            const management = entry(true);
+            await management.prepare('system', currentContest.docId);
+            expect(management.canManage).to.equal(true);
+        });
+    });
+
+    it('allows draft roster management but rejects student team creation before publication', async () => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        Object.assign(currentContest, { rule: 'contest', setConfig });
+        const input = { name: 'Draft team', captainUid: 10, memberUids: [10] };
+        await rejects(teamModel.createTeam('system', currentContest.docId, { user: actor(10) }, {
+            ...input, managementMode: 'self',
+        }), ContestNotFoundError);
+        expect(docs).to.have.length(0);
+        delete currentContest.beginAt;
+        delete currentContest.endAt;
+        const managed = await teamModel.createTeam('system', currentContest.docId, { user: actor(99, true) }, {
+            ...input, managementMode: 'admin',
+        });
+        expect(managed.active).to.equal(true);
+    });
+
+    it('withdraws a student team when publication changes before activation', async (t) => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        Object.assign(currentContest, { rule: 'contest', setConfig });
+        t.mock.method(contestStub, 'get', async () => ({
+            ...currentContest, setConfig: { ...setConfig, publication: docs.length ? 'draft' : 'published' },
+        }));
+        await rejects(teamModel.createTeam('system', currentContest.docId, { user: actor(10) }, {
+            name: 'Team', captainUid: 10, memberUids: [10], managementMode: 'self',
+        }), ContestNotFoundError);
+        expect(docs).to.have.length(1);
+        expect(docs[0].active).to.equal(false);
+    });
+
     it('normalizes public fields and validates the 1-3 member invariant', () => {
         expect(teamModel.normalizeTeamName('  Alpha   TEAM  ')).to.deep.equal({ name: 'Alpha TEAM', nameKey: 'alpha team' });
         expect(() => teamModel.normalizeTeamName('bad\u0007name')).to.throw(TestValidationError);

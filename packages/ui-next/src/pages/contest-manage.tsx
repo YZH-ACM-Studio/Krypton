@@ -3,7 +3,7 @@
  * clarification, print.
  */
 
-import { teachComposePath, teachTypeOfContestRule } from '@hydrooj/common';
+import { storedSetConfigOrNull, teachComposePath, teachTypeOfContestRule } from '@hydrooj/common';
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -499,7 +499,10 @@ function isKnownCreateValidationFailure(response: Response, payload: PresentedRe
 
 function hasFixedAutomaticSeatAudience(tdoc: ContestDoc): boolean {
   const mode = tdoc.participationMode || 'individual';
-  if (mode === 'team') return tdoc.rule === 'acm' && (!tdoc.plannedTeamBatchId || Boolean(tdoc.teamBatchId));
+  if (mode === 'team') {
+    const policy = storedSetConfigOrNull(tdoc)?.settings.codePolicy ?? tdoc.rule;
+    return policy === 'acm' && (!tdoc.plannedTeamBatchId || Boolean(tdoc.teamBatchId));
+  }
   if (mode !== 'individual' || tdoc._code || tdoc.code) return false;
   const scope = tdoc.participantScopeMode || 'none';
   if (scope !== 'none' && scope !== 'schools' && scope !== 'groups') return false;

@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { createDraftConfig } from '@hydrooj/common';
 import { describe, it } from 'node:test';
 
 const Module = require('module');
@@ -164,9 +165,12 @@ describe('Vigil contest mirror failure boundary', () => {
         };
         let deleteCalls = 0;
         let contestReads = 0;
+        const pushed: string[] = [];
         const documentSets: any[][] = [];
         const bridge = {
-            async pushExamToVigilStrict() {
+            async pushExamToVigilStrict(data: { ojContestId: string }) {
+                pushed.push(data.ojContestId);
+                if (data.ojContestId === 'scheduled') return;
                 throw syncError;
             },
             async deleteExamFromVigilStrict() {
@@ -222,7 +226,15 @@ describe('Vigil contest mirror failure boundary', () => {
                 },
             });
 
-            const editError = await captureFailure(() => listeners.get('contest/edit')!(tdoc, 'system', 'contest', {}, tdoc));
+            const setConfig = createDraftConfig('contest');
+            setConfig.settings.codePolicy = 'acm';
+            const draft = { ...tdoc, rule: 'contest', setConfig, participationMode: 'team', beginAt: undefined, endAt: undefined };
+            const edit = listeners.get('contest/edit')!;
+            await edit(draft, 'system', 'scheduled', {}, { ...draft, vigilEnabled: false });
+            expect(pushed).to.deep.equal([]);
+            await edit({ ...draft, beginAt: tdoc.beginAt, endAt: tdoc.endAt }, 'system', 'scheduled', {}, draft);
+            expect(pushed).to.deep.equal(['scheduled']);
+            const editError = await captureFailure(() => edit(tdoc, 'system', 'contest', {}, tdoc));
             const disabledTdoc = { ...tdoc, vigilEnabled: false, vigilDeletePending: true };
             const disableError = await captureFailure(() => listeners.get('contest/edit')!(disabledTdoc, 'system', 'contest', {}, tdoc));
             const disableRetryError = await captureFailure(() =>

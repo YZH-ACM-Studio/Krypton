@@ -2,6 +2,7 @@ import { ObjectId, type Filter } from 'mongodb';
 import type { Context } from '../context';
 import { localizedErrorText, ContestTeamConflictError, NotAssignedError, PermissionError, UserNotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { isUnscheduledDraft } from '../lib/set-publication';
 import bus from '../service/bus';
 import db from '../service/db';
 import { notifyTeamRoleChangeOnVigil } from '../service/vigil-bridge';
@@ -201,12 +202,17 @@ export function buildExamModeTeamContext(team: ContestTeamDoc | null, uid: numbe
 }
 
 function started(tdoc: Tdoc, now: Date): boolean {
-    return now.getTime() >= tdoc.beginAt.getTime();
+    return !isUnscheduledDraft(tdoc) && now.getTime() >= tdoc.beginAt.getTime();
 }
 
-async function assertTeamContest(domainId: string, contestId: ObjectId): Promise<Tdoc> {
+async function assertTeamContest(domainId: string, contestId: ObjectId, user: User, previous?: Tdoc): Promise<Tdoc> {
     const tdoc = await contest.get(domainId, contestId);
-    if (contest.getParticipationMode(tdoc) !== 'team' || !contest.usesAcmScoring(tdoc)) {
+    contest.requirePublishedForStudent(tdoc, canManageContestTeams(user, tdoc));
+    const teamAcm = contest.getParticipationMode(tdoc) === 'team' && contest.usesAcmScoring(tdoc);
+    if (previous && (!teamAcm || (tdoc.participationRevision ?? 0) !== (previous.participationRevision ?? 0))) {
+        teamConflict('participation_mode_changed');
+    }
+    if (!teamAcm) {
         throw new ValidationError('participationMode', null, localizedErrorText`Teams are only available for team-mode ACM contests.`);
     }
     if (tdoc.plannedTeamBatchId && !tdoc.teamBatchId) teamConflict('team_batch_not_finalized');
@@ -354,7 +360,7 @@ export async function createTeam(
             auditData,
             async () => {
                 const now = actor.now || new Date();
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 const admin = canManageContestTeams(actor.user, tdoc);
                 if (started(tdoc, now)) throw new ContestTeamConflictError('contest_started');
                 if (!['self', 'admin'].includes(input.managementMode)) throw new ValidationError('managementMode');
@@ -390,15 +396,8 @@ export async function createTeam(
                     duplicateConflict(error);
                 }
                 try {
-                    const currentContest = await contest.get(domainId, contestId);
+                    const currentContest = await assertTeamContest(domainId, contestId, actor.user, tdoc);
                     const finalNow = actor.now || new Date();
-                    if (
-                        contest.getParticipationMode(currentContest) !== 'team' ||
-                        !contest.usesAcmScoring(currentContest) ||
-                        (currentContest.participationRevision ?? 0) !== (tdoc.participationRevision ?? 0)
-                    ) {
-                        teamConflict('participation_mode_changed');
-                    }
                     if (started(currentContest, finalNow)) teamConflict('contest_started');
                     await assertMembersEligible(domainId, currentContest, memberUids);
                 } catch (error) {
@@ -482,7 +481,7 @@ export async function updateTeam(
         const committed = await auditedMutation(
             auditData,
             async () => {
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 const current = await loadActiveTeam(domainId, contestId, teamId);
                 auditData.fromRevision = current.revision;
                 auditData.targetUids = [...current.memberUids];
@@ -544,15 +543,8 @@ export async function updateTeam(
                     (input.active !== undefined && current.active !== input.active);
                 const before = { ...current, memberUids: [...current.memberUids] };
 
-                const latestContest = await contest.get(domainId, contestId);
+                const latestContest = await assertTeamContest(domainId, contestId, actor.user, tdoc);
                 const finalNow = actor.now || new Date();
-                if (
-                    contest.getParticipationMode(latestContest) !== 'team' ||
-                    !contest.usesAcmScoring(latestContest) ||
-                    (latestContest.participationRevision ?? 0) !== (tdoc.participationRevision ?? 0)
-                ) {
-                    teamConflict('participation_mode_changed');
-                }
                 if (started(latestContest, finalNow) && !emergency) teamConflict('contest_started');
                 if (!deactivating) await assertMembersEligible(domainId, latestContest, memberUids);
                 let updated: ContestTeamDoc;
@@ -611,7 +603,7 @@ export async function setTeamUnrank(
         auditedMutation(
             auditData,
             async () => {
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 const current = await loadActiveTeam(domainId, contestId, teamId);
                 auditData.fromRevision = current.revision;
                 if (current.revision !== input.expectedRevision) teamConflict('revision_mismatch');
@@ -621,14 +613,7 @@ export async function setTeamUnrank(
                     if (current.captainUid !== actor.user._id) throw new PermissionError(PERM.PERM_EDIT_CONTEST_SELF);
                     if (started(tdoc, now)) teamConflict('contest_started');
                 }
-                const latestContest = await contest.get(domainId, contestId);
-                if (
-                    contest.getParticipationMode(latestContest) !== 'team' ||
-                    !contest.usesAcmScoring(latestContest) ||
-                    (latestContest.participationRevision ?? 0) !== (tdoc.participationRevision ?? 0)
-                ) {
-                    teamConflict('participation_mode_changed');
-                }
+                const latestContest = await assertTeamContest(domainId, contestId, actor.user, tdoc);
                 if (!admin && started(latestContest, actor.now || new Date())) teamConflict('contest_started');
                 let next: ContestTeamDoc;
                 try {
@@ -832,7 +817,7 @@ export async function createInvite(
             async () => {
                 if (!Number.isSafeInteger(inviteeUid) || inviteeUid <= 0) throw new ValidationError('inviteeUid');
                 const now = actor.now || new Date();
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 assertInviteWindow(tdoc, now);
                 const team = await findActiveTeamByMember(domainId, contestId, actor.user._id);
                 if (!team) teamConflict('team_required');
@@ -847,17 +832,10 @@ export async function createInvite(
                 if (await findActiveTeamByMember(domainId, contestId, inviteeUid)) teamConflict('member_already_assigned');
 
                 const [latestContest, latestTeam] = await Promise.all([
-                    contest.get(domainId, contestId),
+                    assertTeamContest(domainId, contestId, actor.user, tdoc),
                     loadActiveTeam(domainId, contestId, team.teamId),
                 ]);
                 const finalNow = actor.now || new Date();
-                if (
-                    contest.getParticipationMode(latestContest) !== 'team' ||
-                    !contest.usesAcmScoring(latestContest) ||
-                    (latestContest.participationRevision ?? 0) !== (tdoc.participationRevision ?? 0)
-                ) {
-                    teamConflict('participation_mode_changed');
-                }
                 assertInviteWindow(latestContest, finalNow);
                 if (latestTeam.revision !== team.revision) teamConflict('revision_mismatch');
                 if (latestTeam.memberUids.length >= 3) teamConflict('team_full');
@@ -933,7 +911,7 @@ export async function declineInvite(
             auditData,
             async () => {
                 const now = actor.now || new Date();
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 assertInviteWindow(tdoc, now);
                 const invite = await loadPendingInvite(domainId, contestId, inviteId);
                 auditData.teamId = invite.teamId;
@@ -990,7 +968,7 @@ export async function acceptInvite(domainId: string, contestId: ObjectId, invite
             auditData,
             async () => {
                 const now = actor.now || new Date();
-                const tdoc = await assertTeamContest(domainId, contestId);
+                const tdoc = await assertTeamContest(domainId, contestId, actor.user);
                 assertInviteWindow(tdoc, now);
                 const invite = await loadPendingInvite(domainId, contestId, inviteId);
                 auditData.teamId = invite.teamId;
@@ -1018,17 +996,10 @@ export async function acceptInvite(domainId: string, contestId: ObjectId, invite
                 let teamUpdated = false;
                 try {
                     const [latestContest, latestTeam] = await Promise.all([
-                        contest.get(domainId, contestId),
+                        assertTeamContest(domainId, contestId, actor.user, tdoc),
                         loadActiveTeam(domainId, contestId, current.teamId),
                     ]);
                     const finalNow = actor.now || new Date();
-                    if (
-                        contest.getParticipationMode(latestContest) !== 'team' ||
-                        !contest.usesAcmScoring(latestContest) ||
-                        (latestContest.participationRevision ?? 0) !== (tdoc.participationRevision ?? 0)
-                    ) {
-                        teamConflict('participation_mode_changed');
-                    }
                     assertInviteWindow(latestContest, finalNow);
                     if (latestTeam.revision !== current.revision) teamConflict('revision_mismatch');
                     if (latestTeam.memberUids.length >= 3) teamConflict('team_full');

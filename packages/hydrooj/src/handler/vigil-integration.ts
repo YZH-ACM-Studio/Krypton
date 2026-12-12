@@ -115,10 +115,11 @@ export async function resolveVigilContestRole(domainId: string, contestId: strin
 }
 
 async function resolveRoleForContest(domainId: string, tdoc: Tdoc, uid: number): Promise<VigilContestRoleResolution> {
+    contestModel.requirePublishedForStudent(tdoc, false);
     if (contestModel.getParticipationMode(tdoc) !== 'team') {
         return buildVigilContestRoleResolution(tdoc, null, uid);
     }
-    if (tdoc.rule !== 'acm' || !tdoc.vigilEnabled || tdoc.entryMode !== 'client_required' || tdoc.rated) {
+    if (!contestModel.usesAcmScoring(tdoc) || !tdoc.vigilEnabled || tdoc.entryMode !== 'client_required' || tdoc.rated) {
         throw new ValidationError('participationMode');
     }
     if (contestModel.isTeamBatchFinalizationPending(tdoc)) {

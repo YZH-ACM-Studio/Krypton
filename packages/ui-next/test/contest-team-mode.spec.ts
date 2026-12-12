@@ -23,21 +23,11 @@ describe('p1.11 contest team-mode editor contract', () => {
     expect(forms).to.include("body.set('teamModeClearConfirmation', state.teamModeClearConfirmation)");
   });
 
-  it('posts rule=acm exactly once when the students tab switches to team mode', () => {
-    const students = teachSource('src/pages/teach/tabs/students.tsx');
-    const forms = teachSource('src/pages/teach/legacy-forms.ts');
-    expect(students).to.include('rule=acm');
-    expect(students).to.include("rule: participationMode === 'team' ? 'acm' : state.rule");
-    expect(forms.match(/body\.set\('rule'/g) ?? []).to.have.length(1);
-    expect(forms).to.include("body.set('rule', state.rule)");
-  });
-
   it('keeps the team-mode protocol on the students tab and the legacy contest form', () => {
     const students = teachSource('src/pages/teach/tabs/students.tsx');
     const forms = teachSource('src/pages/teach/legacy-forms.ts');
     expect(students).to.include('participationRevision');
     expect(students).to.include('teamModeClearConfirmation');
-    expect(students).to.include("participationMode === 'team' ? 'acm'");
     expect(forms).to.include("body.set('participationMode', state.participationMode)");
     expect(forms).to.include("body.set('participationRevision', String(state.participationRevision))");
     expect(forms).to.include("body.set('teamModeClearConfirmation', state.teamModeClearConfirmation)");

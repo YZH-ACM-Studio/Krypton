@@ -16,6 +16,7 @@
  * See /Users/motricseven/Krypton/CLIENT_REQUIRED_CONTEST_DESIGN.md.
  */
 import type { Context, ObjectId, Tdoc } from 'hydrooj';
+import { isUnscheduledDraft } from 'hydrooj/src/lib/set-publication';
 import * as contestModel from 'hydrooj/src/model/contest';
 import * as documentModel from 'hydrooj/src/model/document';
 import { deleteExamFromVigilStrict } from '../hydrooj/src/service/vigil-bridge';
@@ -152,11 +153,17 @@ function syncFailure(domainId: string, tid: ObjectId, stage: string, error: unkn
     return new ContestVigilSyncCommittedError(domainId, tid.toString(), stage, error);
 }
 
+function deferUnscheduledDraft(tdoc: Tdoc): boolean {
+    if (!isUnscheduledDraft(tdoc)) return false;
+    console.info('[krypton-vigilguard] contest sync deferred until scheduling', { domainId: tdoc.domainId, tid: tdoc.docId });
+    return true;
+}
+
 export async function pushContestToVigilIfEnabled(domainId: string, tid: ObjectId): Promise<void> {
     if (!domainId || !tid) return;
     try {
         const tdoc = await contestModel.get(domainId, tid);
-        if (!tdoc.vigilEnabled) return;
+        if (!tdoc.vigilEnabled || deferUnscheduledDraft(tdoc)) return;
         await syncContestMirror(domainId, tid, tdoc);
     } catch (error) {
         throw syncFailure(domainId, tid, 'contest-add', error);
@@ -173,6 +180,7 @@ export async function pushContestToVigilFromTdoc(domainId: string, tid: ObjectId
     if (!tdoc.vigilEnabled && !previousTdoc?.vigilEnabled && !tdoc.vigilDeletePending) return;
     const stage = tdoc.vigilEnabled ? 'contest-edit-push' : 'contest-edit-delete';
     try {
+        if (tdoc.vigilEnabled && deferUnscheduledDraft(tdoc)) return;
         await syncContestMirror(domainId, tid, tdoc);
         if (!tdoc.vigilEnabled || tdoc.vigilDeletePending) {
             await documentModel.set(domainId, documentModel.TYPE_CONTEST, tid, { vigilDeletePending: false });
@@ -193,7 +201,7 @@ async function syncEnabledContestsToVigil(): Promise<void> {
         for (const tdoc of docs) {
             await pushContestToVigilFromTdoc(tdoc.domainId || 'system', tdoc.docId, tdoc);
         }
-        if (docs.length) console.log(`[krypton-vigilguard] synced ${docs.length} enabled contest(s) to Vigil`);
+        if (docs.length) console.log(`[krypton-vigilguard] checked ${docs.length} enabled contest(s) for Vigil sync`);
     } catch (e: any) {
         console.error('[krypton-vigilguard] startup Vigil sync failed:', e?.message || e);
     }

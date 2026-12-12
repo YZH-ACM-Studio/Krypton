@@ -182,7 +182,7 @@ describe('p1.14 team Exam Mode UI contracts', () => {
     const objective = source('packages/ui-next/src/components/objective-answer-panel.tsx');
     const recordHandler = source('packages/hydrooj/src/handler/record.ts');
 
-    expect(paper).to.include("contest.getParticipationMode(tdoc) !== 'team' || tdoc.rule !== 'acm'");
+    expect(paper).to.include("contest.getParticipationMode(tdoc) !== 'team' || !contest.usesAcmScoring(tdoc)");
     expect(paper).to.include('...(teamContext || {})');
     expect(problem).to.include('mode="readonly"');
     expect(problem).to.include('teamReadOnlyView');

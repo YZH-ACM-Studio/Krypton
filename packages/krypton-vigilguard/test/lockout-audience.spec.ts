@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { PERM } from '@hydrooj/common';
+import { createDraftConfig, PERM } from '@hydrooj/common';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { after, beforeEach, describe, it } from 'node:test';
@@ -478,6 +478,17 @@ describe('P1.28 browser-lockout runtime facts', () => {
 
         expect(await pendingDecision).to.equal(null);
         expect(contestScanCount).to.equal(2);
+    });
+
+    it('does not lock a finalized team member out of the browser until publication', async () => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
+        contests.push(contestDoc({ participationMode: 'team', rule: 'contest', setConfig, teamBatchId: new ObjectId() }));
+        activeTeamMembers.add(54);
+        expect(await lockout.getBrowserLockoutDecision('system', 54)).to.equal(null);
+        setConfig.publication = 'published';
+        lockout.invalidateLockoutCache('system');
+        expect(await lockout.getBrowserLockoutDecision('system', 54)).to.not.equal(null);
     });
 
     it('locks finalized active team members only and preserves owner and maintainer bypasses', async () => {

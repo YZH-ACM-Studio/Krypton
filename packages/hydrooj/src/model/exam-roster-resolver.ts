@@ -3,6 +3,7 @@ import { ObjectId } from 'mongodb';
 import { ContestNotFoundError } from '../error';
 import type { Tdoc } from '../interface';
 import { PRIV } from './builtin';
+import { usesAcmScoring } from './contest-participation';
 import type { ExamEventDoc } from './exam-event';
 import {
     ExamRosterResolutionSource,
@@ -136,7 +137,7 @@ async function contestAudienceContext(event: ExamEventDoc) {
     }
     const participationMode = contest.participationMode || 'individual';
     if (participationMode === 'team') {
-        if (contest.rule !== 'acm') throw new ExamSeatPlanError('contest_audience_invalid');
+        if (!usesAcmScoring(contest)) throw new ExamSeatPlanError('contest_audience_invalid');
         if (contest.plannedTeamBatchId && !contest.teamBatchId) throw new ExamSeatPlanError('contest_team_roster_not_finalized');
         return { config, contest, participationMode, state: 'fixed' as const };
     }

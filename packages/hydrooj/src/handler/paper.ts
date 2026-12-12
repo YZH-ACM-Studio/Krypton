@@ -727,7 +727,7 @@ async function resolveExamModeTeamContext(
     tdoc: any,
     isAdminBypass: boolean,
 ): Promise<ContestTeamExamModeContext | null> {
-    if (contest.getParticipationMode(tdoc) !== 'team' || tdoc.rule !== 'acm') return null;
+    if (contest.getParticipationMode(tdoc) !== 'team' || !contest.usesAcmScoring(tdoc)) return null;
     const team = await contestTeam.getTeamByMember(domainId, tdoc.docId, handler.user._id);
     return contestTeam.buildExamModeTeamContext(team, handler.user._id, isAdminBypass);
 }
@@ -1883,7 +1883,7 @@ class ExamModeEntryHandler extends Handler {
                 canAttend: false,
                 practiceOpen,
                 virtualAvailable: false,
-                teamAcm: contest.getParticipationMode(tdoc) === 'team' && tdoc.rule === 'acm' && team !== null,
+                teamAcm: contest.getParticipationMode(tdoc) === 'team' && contest.usesAcmScoring(tdoc) && team !== null,
                 submitByKind: false,
                 useRoundRoutes: storedSetConfigOrNull(tdoc) !== null,
             }),

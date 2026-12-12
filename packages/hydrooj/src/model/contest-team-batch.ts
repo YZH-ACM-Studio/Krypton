@@ -6,6 +6,7 @@ import type { Tdoc } from '../interface';
 import db from '../service/db';
 import { PERM, PRIV } from './builtin';
 import * as contest from './contest';
+import { teamScoringFilter } from './contest-participation';
 import * as contestTeam from './contest-team';
 import { withContestTeamBoundary } from './contest-team-gate';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
@@ -1025,7 +1026,7 @@ function snapshotHash(batch: TeamBatchDoc, teams: TeamBatchTeamDoc[]): string {
 function contestEligibilityFingerprint(tdoc: Tdoc): string {
     const ids = (value: ObjectId[] | undefined) => (value || []).map((item) => item.toHexString()).sort();
     return JSON.stringify({
-        rule: tdoc.rule,
+        ...teamScoringFilter(tdoc),
         participationMode: contest.getParticipationMode(tdoc),
         participationRevision: tdoc.participationRevision,
         beginAt: tdoc.beginAt.toISOString(),
@@ -1074,6 +1075,7 @@ export async function setContestPlannedBatch(
             }
             if (tdoc.teamBatchId) conflict('contest_batch_snapshot_finalized');
             const now = actor.now || new Date();
+            if (nextBatchId && !tdoc.beginAt) throw new ValidationError('beginAt');
             if (now >= tdoc.beginAt) conflict('contest_started');
             const [recordCount, activeTeamCount] = await Promise.all([
                 recordColl.countDocuments({ domainId, contest: contestId }),
@@ -1085,9 +1087,10 @@ export async function setContestPlannedBatch(
                 domainId,
                 docType: document.TYPE_CONTEST,
                 docId: contestId,
-                rule: tdoc.rule,
+                ...teamScoringFilter(tdoc),
                 beginAt: tdoc.beginAt,
                 ...exactStoredField('participationMode', tdoc.participationMode),
+                ...exactStoredField('participationRevision', tdoc.participationRevision),
                 ...exactStoredField('plannedTeamBatchId', tdoc.plannedTeamBatchId),
                 $and: [{ $or: [{ teamBatchId: { $exists: false } }, { teamBatchId: null }] }],
             };
@@ -1350,7 +1353,9 @@ export async function checkContestReadiness(domainId: string, contestId: ObjectI
             recordColl.countDocuments({ domainId, contest: contestId }),
             contestTeam.coll.countDocuments({ domainId, contestId, active: true }),
         ]);
-        if (checkedAt >= tdoc.beginAt) {
+        if (!tdoc.beginAt) {
+            items.push({ level: 'block', code: 'contest_unscheduled', title: '比赛状态', message: '请先设置比赛时间，再预绑定或定版队伍批次。' });
+        } else if (checkedAt >= tdoc.beginAt) {
             items.push({ level: 'block', code: 'contest_started', title: '比赛状态', message: '比赛已经开始，不能再生成或调整赛前快照。' });
         } else {
             items.push({ level: 'pass', code: 'contest_not_started', title: '比赛状态', message: '比赛尚未开始。' });
@@ -1536,6 +1541,7 @@ async function snapshotToContestUnlocked(
     const existingBatchId = tdoc.teamBatchId ? new ObjectId(tdoc.teamBatchId) : null;
     const plannedBatchId = tdoc.plannedTeamBatchId ? new ObjectId(tdoc.plannedTeamBatchId) : null;
     if (!existingBatchId && (!plannedBatchId || !plannedBatchId.equals(batchId))) conflict('contest_planned_batch_changed');
+    if (!tdoc.beginAt) throw new ValidationError('beginAt');
     if (new Date() >= tdoc.beginAt) conflict('contest_started');
     if (await recordColl.countDocuments({ domainId, contest: contestId })) conflict('contest_has_records');
 
@@ -1623,7 +1629,7 @@ async function snapshotToContestUnlocked(
         trace.stage = 'target-recheck';
         const latestContest = await contest.get(domainId, contestId);
         if (
-            !latestContest ||
+            !latestContest?.beginAt ||
             contestEligibilityFingerprint(latestContest) !== contestEligibilityFingerprint(tdoc) ||
             new Date() >= latestContest.beginAt
         ) {
@@ -1690,7 +1696,7 @@ async function snapshotToContestUnlocked(
                 domainId,
                 docType: document.TYPE_CONTEST,
                 docId: contestId,
-                rule: 'acm',
+                ...teamScoringFilter(latestContest),
                 participationMode: 'team',
                 beginAt: latestContest.beginAt,
                 plannedTeamBatchId: batchId,

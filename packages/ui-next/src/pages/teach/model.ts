@@ -144,6 +144,10 @@ export interface TeachContainerSummary {
   setSummary?: string | null;
 }
 
+export function usesAcmScoring({ setCodePolicy, rule }: Pick<TeachContainerSummary, 'setCodePolicy' | 'rule'>): boolean {
+  return (setCodePolicy ?? rule) === 'acm';
+}
+
 export interface TeachAudienceSummary {
   mode: 'all' | 'groups' | 'schools' | 'redeem_only';
   groupNames: string[];

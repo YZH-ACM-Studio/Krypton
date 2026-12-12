@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { beforeEach, describe, it } from 'node:test';
+import { createDraftConfig } from '@hydrooj/common';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import { registerStudentDirectory } from '../src/service/student-directory';
 
@@ -201,6 +202,8 @@ describe('P2.4 Contest audience compilation', () => {
     });
 
     it('uses only finalized active team members and does not reapply individual group scope', async () => {
+        const setConfig = createDraftConfig('contest');
+        setConfig.settings.codePolicy = 'acm';
         let observedGroupIds: ObjectId[] | null | undefined;
         directory.loadExamRosterUserbindSnapshot = async (_domainId: string, _schoolId: ObjectId, groupIds: ObjectId[] | null) => {
             observedGroupIds = groupIds;
@@ -218,7 +221,8 @@ describe('P2.4 Contest audience compilation', () => {
                 participantGroupIds: [groupId],
                 participantSchoolIds: [],
                 participationMode: 'team',
-                rule: 'acm',
+                rule: 'contest',
+                setConfig,
                 participationRevision: 4,
                 teamBatchId: new ObjectId('66bb00000000000000000005'),
                 assign: [],

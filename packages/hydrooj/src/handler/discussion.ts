@@ -322,8 +322,8 @@ export class DiscussionDetailHandler extends DiscussionHandler {
             params: [this.user.uname, `/d/${domainId}${this.request.path}`],
         });
         await message.send(1, uids, msg, message.FLAG_RICHTEXT | message.FLAG_UNREAD);
-        await discussion.addTailReply(domainId, drid, this.user._id, content, this.request.ip);
-        this.back();
+        const [, drrid] = await discussion.addTailReply(domainId, drid, this.user._id, content, this.request.ip);
+        this.back({ drid, drrid });
     }
 
     @param('drid', Types.ObjectId)

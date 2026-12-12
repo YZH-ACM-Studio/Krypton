@@ -7,7 +7,8 @@ import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { fetchHydroResponse } from '@/lib/error-presenter';
+import { readMessageResponse } from '@/lib/message-response';
 import { useBootstrap, type KryptonBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { ConversationList } from './conversation-list';
@@ -101,15 +102,9 @@ function initMessagesPanel(pageData: unknown, selfUid: number, search: string): 
 
 async function fetchMessageConversations(): Promise<Conv[]> {
   const response = await fetchHydroResponse('/home/messages', { headers: { Accept: 'application/json' }, credentials: 'include' }, '刷新消息失败');
-  if (!response.ok) throw new Error(await readHydroResponseError(response, '刷新消息失败'));
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch (error) {
-    console.error('[messages] Invalid message refresh response', error);
-    throw new Error('刷新消息失败', { cause: error });
-  }
-  return parseConversations(readMessagesFromPayload(payload));
+  const { messages } = await readMessageResponse(response, '刷新消息失败');
+  if (!isRecord(messages)) throw new Error('刷新消息失败，服务器没有返回会话列表。');
+  return parseConversations(messages);
 }
 
 export function MessagesPanel(): JSX.Element {
@@ -196,7 +191,8 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
           headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
           body: JSON.stringify({ operation: 'read', messageIds: ids }),
         }, '保存消息已读状态失败');
-        if (!response.ok) throw new Error(await readHydroResponseError(response, '保存消息已读状态失败'));
+        const { updated } = await readMessageResponse(response, '保存消息已读状态失败');
+        if (!Number.isSafeInteger(updated)) throw new Error('服务器未确认消息已读。');
         if (cancelled) return;
         setSeen((current) => new Set([...current, ...ids]));
         setReadError('');
@@ -389,7 +385,13 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
         },
         fallback,
       );
-      if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
+      const { mdoc } = await readMessageResponse(response, fallback);
+      if (
+        !isRecord(mdoc) || typeof mdoc._id !== 'string' || !mdoc._id || mdoc.from !== selfUid ||
+        !Array.isArray(mdoc.to) || mdoc.to.length !== 1 || mdoc.to[0] !== sent.uid
+      ) {
+        throw new Error('服务器未确认这条消息已发送，请刷新核对。');
+      }
       if (!sent.edited) {
         if (loadDraft(selfUid, sent.uid) === draftContent) clearDraft(selfUid, sent.uid);
         setDrafts((current) => ({ ...current, [sent.uid]: '' }));
@@ -439,7 +441,8 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
         },
         '删除消息失败',
       );
-      if (!response.ok) throw new Error(await readHydroResponseError(response, '删除消息失败'));
+      const { messageId } = await readMessageResponse(response, '删除消息失败');
+      if (messageId !== msg._id) throw new Error('服务器未确认这条消息已删除。');
       const keepUid = selectedUidRef.current;
       setConversations((current) => {
         const next = current.map((conv) => ({

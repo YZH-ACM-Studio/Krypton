@@ -5,7 +5,7 @@
  * sort tabs, search, last-reply column, reply numbering, history link,
  * draft autosave, and keyboard shortcuts.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   ArrowDown,
   Clock,
@@ -23,6 +23,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
@@ -39,7 +40,9 @@ import { Textarea } from '@/components/ui/textarea';
 import { confirmDialog, confirmFormSubmit } from '@/components/ui/dialog';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
+import { fetchHydroResponse } from '@/lib/error-presenter';
 import { formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
+import { readMessageResponse } from '@/lib/message-response';
 
 interface DiscussionDoc {
   _id?: unknown;
@@ -567,7 +570,10 @@ export function DiscussionDetailPage() {
   const did = String(ddoc._id || ddoc.docId || '');
   const canEditDiscussion = permissions.canEditDiscussion ?? isOwner;
   const canLockDiscussion = permissions.canLockDiscussion ?? isOwner;
-  const canReply = permissions.canReply ?? bs.user.signedIn;
+  const canReply = bs.user.signedIn && (permissions.canReply ?? true);
+  const draftPrefix = `krypton:discussion-draft:${encodeURIComponent(bs.domain.id)}:${bs.user.id}:${did}`;
+  const replyEditor = useRef<ReplyEditorHandle>(null);
+  const submission = useReplySubmission();
   const canReact = !!permissions.canReact;
 
   // Floor 1 is the OP. Replies start at floor 2, DISCUSSION_REPLY_PAGE_SIZE per page.
@@ -581,58 +587,8 @@ export function DiscussionDetailPage() {
       .map((l) => `> ${l}`)
       .join('\n');
     const quote = `\n> @${u?.uname || 'user'} 写道：\n${body}\n\n`;
-    // Find the bottom textarea (MarkdownEditor renders a real textarea via name="content")
-    const editors = document.querySelectorAll<HTMLTextAreaElement>('textarea[name="content"]');
-    const editor = editors[editors.length - 1];
-    if (!editor) return;
-    editor.value = (editor.value || '') + quote;
-    editor.focus();
-    editor.scrollTop = editor.scrollHeight;
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    replyEditor.current?.focus(quote);
   }
-
-  // Draft autosave for the main reply editor (bottom of page).
-  const draftKey = `krypton.discussion-draft.${did}`;
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const editors = document.querySelectorAll<HTMLTextAreaElement>('textarea[name="content"]');
-      const editor = editors[editors.length - 1];
-      if (!editor) return;
-      const v = editor.value || '';
-      if (v.trim()) {
-        try {
-          localStorage.setItem(draftKey, v);
-        } catch {
-          /* quota */
-        }
-      } else {
-        try {
-          localStorage.removeItem(draftKey);
-        } catch {
-          /* */
-        }
-      }
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [draftKey]);
-  // Restore once mounted
-  useEffect(() => {
-    let saved = '';
-    try {
-      saved = localStorage.getItem(draftKey) || '';
-    } catch {
-      /* */
-    }
-    if (!saved) return;
-    requestAnimationFrame(() => {
-      const editors = document.querySelectorAll<HTMLTextAreaElement>('textarea[name="content"]');
-      const editor = editors[editors.length - 1];
-      if (editor && !editor.value) {
-        editor.value = saved;
-        editor.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-    });
-  }, [draftKey]);
 
   // Keyboard shortcuts: R = focus reply editor, E = edit OP (if owner)
   useEffect(() => {
@@ -640,10 +596,8 @@ export function DiscussionDetailPage() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'r' || e.key === 'R') {
-        const editors = document.querySelectorAll<HTMLTextAreaElement>('textarea[name="content"]');
-        const editor = editors[editors.length - 1];
-        if (editor) {
-          editor.focus();
+        if (replyEditor.current) {
+          replyEditor.current.focus();
           e.preventDefault();
         }
       } else if (e.key === 'e' || e.key === 'E') {
@@ -934,17 +888,12 @@ export function DiscussionDetailPage() {
                       </div>
                     )}
                     {canReply && !ddoc.lock ? (
-                      <form method="post" className="flex flex-col gap-2">
-                        <input type="hidden" name="operation" value="tail_reply" />
-                        <input type="hidden" name="drid" value={rid} />
-                        <Textarea name="content" rows={2} placeholder={`回复 ${rOwner?.uname || '该用户'}…`} />
-                        <div className="flex justify-end">
-                          <Button type="submit" variant="secondary" size="sm">
-                            <Send />
-                            回复
-                          </Button>
-                        </div>
-                      </form>
+                      <ReplyForm
+                        key={`${draftPrefix}:${rid}`}
+                        draftKey={`${draftPrefix}:${rid}`}
+                        submission={submission}
+                        replyTo={{ id: rid, name: rOwner?.uname }}
+                      />
                     ) : null}
                   </div>
                 </Panel>
@@ -958,59 +907,7 @@ export function DiscussionDetailPage() {
 
       <div id="bottom" />
       {canReply ? (
-        <Panel
-          title="发表回复"
-          description={
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <span className="hidden sm:inline">
-                快捷键 <Kbd>R</Kbd> 回复
-              </span>
-              <AutosaveIndicator draftKey={draftKey} />
-            </span>
-          }
-        >
-          <form
-            method="post"
-            className="flex flex-col gap-3"
-            onSubmit={() => {
-              try {
-                localStorage.removeItem(draftKey);
-              } catch {
-                /* */
-              }
-            }}
-          >
-            <input type="hidden" name="operation" value="reply" />
-            <MarkdownEditor name="content" value="" minHeight={180} />
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={async () => {
-                  if (await confirmDialog('清除已保存的草稿？')) {
-                    try {
-                      localStorage.removeItem(draftKey);
-                    } catch {
-                      /* */
-                    }
-                    const editors = document.querySelectorAll<HTMLTextAreaElement>('textarea[name="content"]');
-                    const editor = editors[editors.length - 1];
-                    if (editor) {
-                      editor.value = '';
-                      editor.dispatchEvent(new Event('input', { bubbles: true }));
-                    }
-                  }
-                }}
-              >
-                清除草稿
-              </Button>
-              <Button type="submit" variant="primary" disabled={ddoc.lock}>
-                <Send />
-                {ddoc.lock ? '讨论已锁定' : '发表回复'}
-              </Button>
-            </div>
-          </form>
-        </Panel>
+        <ReplyForm key={draftPrefix} draftKey={`${draftPrefix}:main`} submission={submission} editorRef={replyEditor} locked={ddoc.lock} />
       ) : null}
     </Page>
   );
@@ -1036,26 +933,164 @@ function MentionedMarkdown({ content }: { content: string | Record<string, strin
   return <MarkdownView content={transformed} className="krypton-prose" />;
 }
 
-function AutosaveIndicator({ draftKey }: { draftKey: string }) {
-  const [hasSaved, setHasSaved] = useState(false);
-  useEffect(() => {
-    const check = () => {
-      try {
-        const v = localStorage.getItem(draftKey);
-        setHasSaved(!!v && v.trim().length > 0);
-      } catch {
-        /* */
+interface ReplyEditorHandle {
+  focus: (quote?: string) => void;
+}
+
+function loadReplyDraft(key: string) {
+  try {
+    return { text: window.localStorage.getItem(key) ?? '', error: '' };
+  } catch (cause) {
+    console.error('[discussion] Draft read failed', { key, cause });
+    return { text: '', error: '无法读取本地草稿，请检查浏览器设置。' };
+  }
+}
+
+// A successful reply reloads the entire discussion, including every other reply form.
+function useReplySubmission() {
+  const [sending, setSending] = useState(false);
+  const pending = useRef<{ draftKey: string; edited: boolean } | null>(null);
+  return { sending, setSending, pending };
+}
+
+function ReplyForm({ draftKey, submission, replyTo, locked, editorRef }: {
+  draftKey: string;
+  submission: ReturnType<typeof useReplySubmission>;
+  replyTo?: { id: string; name?: string };
+  locked?: boolean;
+  editorRef?: Ref<ReplyEditorHandle>;
+}) {
+  const [draft, setDraft] = useState(() => loadReplyDraft(draftKey));
+  const [error, setError] = useState('');
+  const [published, setPublished] = useState(false);
+  const { sending, setSending, pending } = submission;
+  const formRef = useRef<HTMLFormElement>(null);
+
+  function changeDraft(text: string) {
+    if (pending.current?.draftKey === draftKey) pending.current.edited = true;
+    setPublished(false);
+    try {
+      if (text) window.localStorage.setItem(draftKey, text);
+      else window.localStorage.removeItem(draftKey);
+      setDraft({ text, error: '' });
+    } catch (cause) {
+      console.error('[discussion] Draft write failed', { draftKey, cause });
+      setDraft({ text, error: '无法更新本地草稿，请在离开前复制回复内容。' });
+    }
+  }
+
+  useImperativeHandle(editorRef, () => ({
+    focus(quote = '') {
+      if (quote) changeDraft(draft.text + quote);
+      requestAnimationFrame(() => {
+        const editor = formRef.current?.querySelector('textarea');
+        if (!editor) return;
+        editor.focus();
+        if (quote) editor.scrollTop = editor.scrollHeight;
+      });
+    },
+  }));
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending.current || locked || !draft.text.trim()) return;
+    const form = event.currentTarget;
+    const sent = { draftKey, edited: false };
+    let reloading = false;
+    pending.current = sent;
+    setSending(true);
+    setPublished(false);
+    setError('');
+    try {
+      const response = await fetchHydroResponse(form.action, {
+        method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: { Accept: 'application/json' },
+      }, '发表回复失败');
+      const { drid, drrid } = await readMessageResponse(response, '发表回复失败');
+      if (replyTo ? drid !== replyTo.id || typeof drrid !== 'string' || !drrid : typeof drid !== 'string' || !drid) {
+        throw new Error('服务器未确认回复已发表，请刷新核对。');
       }
-    };
-    check();
-    const t = setInterval(check, 2500);
-    return () => clearInterval(t);
-  }, [draftKey]);
-  if (!hasSaved) return null;
+      if (sent.edited) {
+        setPublished(true);
+        return;
+      }
+      try {
+        if (window.localStorage.getItem(draftKey) === draft.text) window.localStorage.removeItem(draftKey);
+      } catch (cause) {
+        console.error('[discussion] Sent draft cleanup failed', { draftKey, cause });
+        setDraft({ text: '', error: '回复已发表，但无法清除本地草稿。' });
+        return;
+      }
+      setDraft({ text: '', error: '' });
+      if (form.isConnected) {
+        window.location.reload();
+        reloading = true;
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '发表回复失败');
+    } finally {
+      if (!reloading) {
+        pending.current = null;
+        setSending(false);
+      }
+    }
+  }
+
+  const form = (
+    <form ref={formRef} method="post" className="flex flex-col gap-3" onSubmit={submit}>
+      <input type="hidden" name="operation" value={replyTo ? 'tail_reply' : 'reply'} />
+      {replyTo ? (
+        <>
+          <input type="hidden" name="drid" value={replyTo.id} />
+          <Textarea
+            name="content"
+            rows={2}
+            value={draft.text}
+            onChange={(event) => changeDraft(event.target.value)}
+            placeholder={`回复 ${replyTo.name || '该用户'}…`}
+          />
+        </>
+      ) : <MarkdownEditor name="content" value={draft.text} onChange={changeDraft} minHeight={180} />}
+      {draft.error && <Alert tone="warning">{draft.error}</Alert>}
+      {error && <Alert tone="danger">{error}</Alert>}
+      {published && <Alert tone="success">回复已发表，已保留新内容。</Alert>}
+      <div className="flex flex-wrap justify-end gap-2">
+        {!replyTo && (
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={async () => {
+              if (await confirmDialog('清除已保存的草稿？')) changeDraft('');
+            }}
+          >
+            清除草稿
+          </Button>
+        )}
+        <Button
+          type="submit"
+          variant={replyTo ? 'secondary' : 'primary'}
+          size={replyTo ? 'sm' : undefined}
+          disabled={locked || sending || !draft.text.trim()}
+        >
+          <Send />
+          {locked ? '讨论已锁定' : replyTo ? '回复' : '发表回复'}
+        </Button>
+      </div>
+    </form>
+  );
+  if (replyTo) return form;
   return (
-    <span className="inline-flex items-center gap-1 text-success-fg">
-      <Clock className="size-3" />
-      已自动保存草稿
-    </span>
+    <Panel
+      title="发表回复"
+      description={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="hidden sm:inline">快捷键 <Kbd>R</Kbd> 回复</span>
+          {draft.text && !draft.error && (
+            <span className="inline-flex items-center gap-1 text-success-fg"><Clock className="size-3" /> 已自动保存草稿</span>
+          )}
+        </span>
+      }
+    >
+      {form}
+    </Panel>
   );
 }

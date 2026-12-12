@@ -35,6 +35,14 @@ const aliceMessage = {
   content: 'Alice 的线程消息',
 };
 
+function sentToAlice(content: string) {
+  return Response.json({
+    mdoc: { _id: '66a72f000000000000000003', from: 2, to: [3], content },
+    udoc: { _id: 3, uname: 'Alice' },
+    url: '/home/messages?target=3',
+  });
+}
+
 const bobUnreadMessage = {
   _id: '66a72f100000000000000002',
   from: 4,
@@ -107,7 +115,9 @@ beforeEach(() => {
   resetClientState();
   vi.stubGlobal(
     'fetch',
-    vi.fn().mockResolvedValue(new Response(JSON.stringify({ messages: {} }), { status: 200 })),
+    vi.fn(async (_url: string, init?: RequestInit) =>
+      Response.json(init?.method === 'POST' ? { updated: 1, unreadMsg: 0 } : { messages: {} }),
+    ),
   );
 });
 
@@ -124,7 +134,7 @@ describe('user account messages', () => {
       const body = JSON.parse(String(init?.body));
       expect(body).toEqual({ operation: 'read', messageIds: [bobUnreadMessage._id] });
       messages[4].messages = [{ ...bobUnreadMessage, flag: 0 }];
-      return new Response('{}');
+      return Response.json({ updated: 1, unreadMsg: 0 });
     });
     vi.stubGlobal('fetch', fetchMock);
     window.history.replaceState({}, '', '/home/messages?target=4');
@@ -138,8 +148,11 @@ describe('user account messages', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('shows read-save failures and does not pretend the message was read', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 500 })));
+  it.each([
+    () => new Response('{}', { status: 500 }),
+    () => Response.json({ url: '/login' }),
+  ])('shows read-save failures and does not pretend the message was read', async (response) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response()));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     window.history.replaceState({}, '', '/home/messages?target=4');
     renderPanel(twoConversations());
@@ -209,7 +222,7 @@ describe('user account messages', () => {
         messages: [aliceMessage],
       },
     };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ messages }), { status: 200 }));
+    const fetchMock = vi.fn().mockResolvedValueOnce(sentToAlice('回车发送这条')).mockResolvedValueOnce(Response.json({ messages }));
     vi.stubGlobal('fetch', fetchMock);
     window.history.replaceState({}, '', '/home/messages?target=3');
     renderPanel(messages);
@@ -225,6 +238,7 @@ describe('user account messages', () => {
     expect(form.get('operation')).toBe('send');
     expect(form.get('uid')).toBe('3');
     expect(form.get('content')).toBe('回车发送这条');
+    await waitFor(() => expect(composer).toHaveValue(''));
   });
 
   it('separates drafts to the same recipient across accounts in one tab, even during a send', async () => {
@@ -247,7 +261,7 @@ describe('user account messages', () => {
     expect(composer()).toHaveValue('甲的草稿');
     fireEvent.keyDown(composer(), { key: 'Enter' });
     view.rerender(panel(conversations(8), 8));
-    await act(async () => reply.resolve(new Response('{}')));
+    await act(async () => reply.resolve(sentToAlice('甲的草稿')));
     expect(composer()).toHaveValue('乙的草稿');
     expect(postFormData(fetchMock)).toHaveLength(1);
     view.unmount();
@@ -283,7 +297,7 @@ describe('user account messages', () => {
       fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
       fireEvent.change(composer, { target: { value: '给 Bob 的草稿' } });
     }
-    await act(async () => reply.resolve(new Response('{}')));
+    await act(async () => reply.resolve(sentToAlice('发给 Alice')));
     if (switched) {
       expect(composer).toHaveValue('给 Bob 的草稿');
       fireEvent.click(screen.getByRole('button', { name: /Alice/ }));
@@ -305,7 +319,7 @@ describe('user account messages', () => {
     fireEvent.click(screen.getByTitle('引用'));
     expect(composer).toHaveValue('刚才那条\n> @Alice 写道：\n> Alice 的线程消息\n\n');
     fireEvent.change(composer, { target: { value: '刚才那条' } });
-    await act(async () => reply.resolve(new Response('{}')));
+    await act(async () => reply.resolve(sentToAlice('刚才那条')));
     expect(composer).toHaveValue('刚才那条');
     expect(sessionStorage.getItem('krypton:messages:draft:2:3')).toBe('刚才那条');
   });

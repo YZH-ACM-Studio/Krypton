@@ -1,8 +1,9 @@
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExamContestShell } from '../src/components/layout/exam-shell';
 import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../src/lib/bootstrap';
 import { ContestDetailPage } from '../src/pages/contests';
+import { DiscussionDetailPage } from '../src/pages/discussions';
 import { ProblemDetailPage } from '../src/pages/problem-detail';
 
 const PROBLEM_PID = 'P1002';
@@ -104,6 +105,165 @@ function renderProblem(canViewDiscussion?: boolean) {
     </BootstrapProvider>,
   );
 }
+
+describe('discussion reply drafts', () => {
+  const oldLocation = window.location;
+  const reload = vi.fn();
+  const main = () => screen.getByPlaceholderText(/在此输入 Markdown/);
+  const tail = () => screen.getByPlaceholderText('回复 Alice…');
+  const send = () => fireEvent.click(screen.getByRole('button', { name: '发表回复' }));
+  const write = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
+
+  function discussion(uid = 7, domain = 'class', did = 'thread', rid = 'reply') {
+    const data = bootstrap('discussion_detail.html', {
+      ddoc: { _id: did, title: '讨论', owner: 2 },
+      drdocs: [{ _id: rid, owner: 3, content: '第一条回复' }],
+      permissions: { canReply: true },
+    });
+    data.user.id = uid;
+    data.domain.id = domain;
+    data.udict = { 3: { _id: 3, uname: 'Alice' } };
+    return <BootstrapProvider bootstrap={data}><DiscussionDetailPage /></BootstrapProvider>;
+  }
+
+  beforeEach(() => {
+    reload.mockClear();
+    window.history.replaceState({}, '', '/d/class/discuss/thread?page=2');
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...oldLocation, reload } });
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, 'location', { configurable: true, value: oldLocation });
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('按用户、域、讨论和楼层恢复内容，忽略归属不明的旧草稿', () => {
+    localStorage.setItem('krypton.discussion-draft.thread', '无人认领');
+    const view = render(discussion());
+    expect(main()).toHaveValue('');
+    write(main(), '甲的主回复');
+    write(tail(), '甲的楼内回复');
+    view.rerender(discussion(8));
+    expect(main()).toHaveValue('');
+    expect(tail()).toHaveValue('');
+    write(main(), '乙的主回复');
+    view.rerender(discussion(7, 'other'));
+    expect(main()).toHaveValue('');
+    expect(tail()).toHaveValue('');
+    view.rerender(discussion(7, 'class', 'other'));
+    expect(main()).toHaveValue('');
+    view.rerender(discussion(7, 'class', 'thread', 'other'));
+    expect(main()).toHaveValue('甲的主回复');
+    expect(tail()).toHaveValue('');
+    view.rerender(discussion());
+    expect(tail()).toHaveValue('甲的楼内回复');
+    view.rerender(discussion(8));
+    expect(main()).toHaveValue('乙的主回复');
+  });
+
+  it('明确收到回复编号后才清理对应草稿，保留另一层回复', async () => {
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ drid: 'new', url: '/discuss/thread' }))
+      .mockResolvedValueOnce(Response.json({ drid: 'reply', drrid: 'sub', url: '/discuss/thread' }));
+    vi.stubGlobal('fetch', request);
+    const view = render(discussion());
+    write(main(), '主回复');
+    write(tail(), '楼内回复');
+    send();
+    await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(new URL(request.mock.calls[0][0]).pathname).toBe('/d/class/discuss/thread');
+    expect(request.mock.calls[0][1].body.get('content')).toBe('主回复');
+    view.unmount();
+    const reloaded = render(discussion());
+    expect(main()).toHaveValue('');
+    expect(tail()).toHaveValue('楼内回复');
+    fireEvent.click(screen.getByRole('button', { name: '回复' }));
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(2));
+    expect(request.mock.calls[1][1].body.get('operation')).toBe('tail_reply');
+    expect(request.mock.calls[1][1].body.get('drid')).toBe('reply');
+    reloaded.unmount();
+    render(discussion());
+    expect(tail()).toHaveValue('');
+  });
+
+  it.each(['主回复', '楼内回复'])('%s 发送到刷新期间拦住另一表单的提交，保留新输入', async (first) => {
+    const pending = Promise.withResolvers<Response>();
+    const request = vi.fn().mockReturnValue(pending.promise);
+    vi.stubGlobal('fetch', request);
+    const view = render(discussion());
+    write(main(), '主回复');
+    write(tail(), '楼内回复');
+    const mainFirst = first === '主回复';
+    const other = mainFirst ? tail : main;
+    const otherForm = other().closest('form')!;
+    fireEvent.click(screen.getByRole('button', { name: mainFirst ? '发表回复' : '回复' }));
+    expect(within(otherForm).getByRole('button', { name: mainFirst ? '回复' : '发表回复' })).toBeDisabled();
+    write(other(), '未发送的新输入');
+    fireEvent.submit(otherForm);
+    expect(request).toHaveBeenCalledOnce();
+    await act(async () => pending.resolve(Response.json(mainFirst ? { drid: 'new' } : { drid: 'reply', drrid: 'sub' })));
+    expect(reload).toHaveBeenCalledOnce();
+    fireEvent.submit(otherForm);
+    expect(request).toHaveBeenCalledOnce();
+    view.unmount();
+    render(discussion());
+    expect(other()).toHaveValue('未发送的新输入');
+    expect(mainFirst ? main() : tail()).toHaveValue('');
+  });
+
+  it('发送失败后允许另一个回复框提交', async () => {
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ url: '/login' }))
+      .mockResolvedValueOnce(Response.json({ drid: 'reply', drrid: 'sub' }));
+    vi.stubGlobal('fetch', request);
+    render(discussion());
+    write(main(), '待重试');
+    write(tail(), '独立回复');
+    send();
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: '回复' }));
+    await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(main()).toHaveValue('待重试');
+  });
+
+  it.each([
+    ['登录失效', () => Response.json({ url: '/login' })],
+    ['错误回执', () => Response.json({})],
+    ['讨论锁定', () => Response.json({ error: {
+      name: 'DiscussionLockedError', errorCode: 'DiscussionLockedError', code: 403, status: 403, params: [], message: '讨论已锁定',
+    } }, { status: 403 })],
+  ])('在%s时仍可恢复原草稿', async (_, response) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response()));
+    const view = render(discussion());
+    write(main(), '要保留的正文');
+    send();
+    await screen.findByRole('alert');
+    expect(reload).not.toHaveBeenCalled();
+    view.unmount();
+    render(discussion());
+    expect(main()).toHaveValue('要保留的正文');
+  });
+
+  it('发送中继续编辑，即使改回原文也保留新草稿', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const request = vi.fn().mockReturnValue(pending.promise);
+    vi.stubGlobal('fetch', request);
+    const view = render(discussion());
+    write(main(), '已发送');
+    send();
+    send();
+    write(main(), '下一条');
+    write(main(), '已发送');
+    await act(async () => pending.resolve(Response.json({ drid: 'new' })));
+    expect(request).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+    expect(screen.getByText(/回复已发表/)).toBeInTheDocument();
+    view.unmount();
+    render(discussion());
+    expect(main()).toHaveValue('已发送');
+  });
+});
 
 function expectProblemCompanions() {
   expect(screen.getByRole('link', { name: '题解 (0)' })).toHaveAttribute('href', `${PROBLEM_URL}/solution`);

@@ -782,7 +782,7 @@ class HomeMessagesHandler extends Handler {
         const msg = await message.get(messageId);
         if (msg.from === this.user._id) await message.del(messageId);
         else throw localizeError(new PermissionError(), 'You cannot delete a message sent by another user.');
-        this.back();
+        this.back({ messageId });
     }
 }
 

@@ -713,6 +713,14 @@ export function parseStudentSets(raw: unknown): StudentSetsBody {
   };
 }
 
+export function parseStudentHomeSets(raw: unknown): ContestRow[] {
+  if (!isRecord(raw) || raw.view !== 'home' || !Array.isArray(raw.rows)) invalid('invalid home sets payload');
+  return raw.rows.map((row: unknown) => {
+    if (!isRecord(row)) invalid('home row must be an object');
+    return parseContest(row);
+  });
+}
+
 function parseCalendarRow(value: unknown): ContestRow {
   if (!isRecord(value)) invalid('calendar row must be an object');
   if (value.kind !== 'exam' && value.kind !== 'homework') invalid('calendar row must be an exam or homework');

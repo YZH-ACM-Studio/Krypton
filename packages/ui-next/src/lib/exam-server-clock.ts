@@ -26,6 +26,10 @@ export function examServerClock(generatedAt: string, clientNow = Date.now()): Ex
 /** One server anchor per page load, then a local one-second tick. */
 export function useExamNow(generatedAt: string): number {
   const clock = useMemo(() => examServerClock(generatedAt), [generatedAt]);
+  return useClockNow(clock);
+}
+
+export function useClockNow(clock: ExamServerClock): number {
   const [now, setNow] = useState(() => clock.now());
   useEffect(() => {
     setNow(clock.now());

@@ -28,7 +28,7 @@ let rowsForCall: (call: number) => readonly ContestRow[] = () => [chapterRow()];
 let user = userEvent.setup();
 const originalMatchMedia = window.matchMedia;
 
-type CalendarViewComponent = (props: { endpoint?: string; teacher?: boolean }) => ReactElement;
+type CalendarViewComponent = (props: { now: number; endpoint?: string; teacher?: boolean }) => ReactElement;
 
 function readField(record: object, key: string): unknown {
   if (!Object.hasOwn(record, key)) return undefined;
@@ -286,7 +286,7 @@ function calendarBootstrap(): KryptonBootstrap {
 function renderCalendar(View: CalendarViewComponent, props: { endpoint?: string; teacher?: boolean } = {}) {
   return render(
     <BootstrapProvider bootstrap={calendarBootstrap()}>
-      <View {...props} />
+      <View now={SERVER_NOW} {...props} />
     </BootstrapProvider>,
   );
 }
@@ -511,14 +511,10 @@ function installHomeFetch(): void {
         rows: [],
       }));
     }
-    const tab = url.searchParams.get('tab') === 'upcoming' ? 'upcoming' : 'running';
-    return Promise.resolve(jsonResponse({
-      tab,
-      counts: { running: 0, upcoming: 0, practice: 0 },
-      rows: [],
-      practice: null,
-      ended: null,
-    }));
+    if (url.pathname === '/problem-sets' && url.searchParams.get('view') === 'home') {
+      return Promise.resolve(jsonResponse({ view: 'home', rows: [] }));
+    }
+    throw new Error(`Unexpected request ${url.pathname}${url.search}`);
   }));
 }
 

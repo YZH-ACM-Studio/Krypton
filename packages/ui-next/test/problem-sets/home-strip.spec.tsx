@@ -6,19 +6,16 @@ import {
   studentCalendarUrl,
   studentSetRowView,
   type ContestRow,
-  type StudentSetRow,
 } from '../../src/pages/problem-sets/model.ts';
 import { KryptonHomePage } from '../../src/pages/home.tsx';
 
 const NOW_ISO = '2026-10-21T06:32:00.000Z';
 const DAY_MS = 24 * 60 * 60 * 1000;
-const RUNNING_ERROR = '进行中的题目集暂时不能查看。';
+const SETS_ERROR = '题目集暂时不能查看。';
 const NO_RUNNING = '现在没有进行中的作业和考试';
 const NO_WEEK = '近一周没有安排。';
 const LOGIN_PROMPT = '登录后，这里显示你的作业和考试';
 const DONE_TITLE = '已经做完的作业';
-const TEAM_TITLE = '开放中的组队批次';
-const PRACTICE_TITLE = '循环练习';
 const FIRST_TITLE = '第一次未完成作业';
 const SECOND_TITLE = '第二次未完成作业';
 const FOURTH_TITLE = '第四次未完成作业';
@@ -86,43 +83,6 @@ const SECOND = homework('hw-2', SECOND_TITLE, '2026-10-24T04:00:00.000Z');
 const FOURTH = homework('hw-4', FOURTH_TITLE, '2026-10-25T04:00:00.000Z');
 const FIFTH = homework('hw-5', FIFTH_TITLE, '2026-10-26T04:00:00.000Z');
 const DONE = homework('done-1', DONE_TITLE, '2026-10-21T10:00:00.000Z', true);
-
-const PRACTICE: StudentSetRow = {
-  kind: 'practice',
-  description: '练习简介',
-  enrolled: true,
-  participantCount: 12,
-  sourceLabels: ['课程'],
-  stages: [{ id: 1, title: '阶段一', status: 'open' as const }],
-  id: 'practice-1',
-  title: PRACTICE_TITLE,
-  href: '/problem-sets/practice-1',
-  stageCount: 1,
-  problemCount: 3,
-  doneCount: 0,
-  sourceLabel: '课程',
-};
-
-const TEAM: StudentSetRow = {
-  kind: 'team',
-  id: 'batch-1',
-  title: TEAM_TITLE,
-  href: '/teams/batch-1',
-  description: '每队 1–3 人',
-  myState: 'none',
-  inviteCount: 0,
-  memberCount: null,
-};
-
-function setsBody(tab: 'running' | 'upcoming', rows: readonly StudentSetRow[]) {
-  return {
-    tab,
-    counts: { running: rows.length, upcoming: 0, practice: 0 },
-    rows,
-    practice: null,
-    ended: null,
-  };
-}
 
 function requestUrl(input: RequestInfo | URL): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -207,7 +167,7 @@ function makeBootstrap(user: KryptonUser): KryptonBootstrap {
   };
 }
 
-function installFetch(rows: readonly StudentSetRow[], runningStatus = 200): string[] {
+function installFetch(rows: readonly ContestRow[], setsStatus = 200): string[] {
   const urls: string[] = [];
   const from = schoolWeekStart(Date.parse(NOW_ISO));
   const fetchMock = vi.fn((input: RequestInfo | URL): Promise<Response> => {
@@ -215,12 +175,9 @@ function installFetch(rows: readonly StudentSetRow[], runningStatus = 200): stri
     urls.push(`${url.pathname}${url.search}`);
     if (url.pathname === '/api/announce/homepage') return Promise.resolve(jsonResponse({ docs: [] }));
     if (url.pathname === '/api/collect/pending') return Promise.resolve(jsonResponse({ count: 0, docs: [] }));
-    if (url.pathname === '/problem-sets' && url.searchParams.get('tab') === 'running') {
-      if (runningStatus !== 200) return Promise.resolve(hydroError(RUNNING_ERROR, runningStatus));
-      return Promise.resolve(jsonResponse(setsBody('running', rows)));
-    }
-    if (url.pathname === '/problem-sets' && url.searchParams.get('tab') === 'upcoming') {
-      return Promise.resolve(jsonResponse(setsBody('upcoming', [])));
+    if (url.pathname === '/problem-sets' && url.searchParams.get('view') === 'home') {
+      if (setsStatus !== 200) return Promise.resolve(hydroError(SETS_ERROR, setsStatus));
+      return Promise.resolve(jsonResponse({ view: 'home', rows }));
     }
     if (url.pathname === '/problem-sets' && url.searchParams.get('view') === 'calendar') {
       return Promise.resolve(jsonResponse({
@@ -236,8 +193,8 @@ function installFetch(rows: readonly StudentSetRow[], runningStatus = 200): stri
   return urls;
 }
 
-function renderHome(user: KryptonUser, rows: readonly StudentSetRow[], runningStatus = 200): string[] {
-  const urls = installFetch(rows, runningStatus);
+function renderHome(user: KryptonUser, rows: readonly ContestRow[], setsStatus = 200): string[] {
+  const urls = installFetch(rows, setsStatus);
   render(
     <BootstrapProvider bootstrap={makeBootstrap(user)}>
       <KryptonHomePage />
@@ -273,21 +230,19 @@ afterEach(() => {
 
 describe('home in-progress strip', () => {
   it('shows every unfinished exam or homework and ignores the old three-row cap', async () => {
-    const urls = renderHome(makeUser(true), [DONE, TEAM, PRACTICE, FIFTH, FOURTH, SECOND, FIRST]);
+    const urls = renderHome(makeUser(true), [DONE, FIFTH, FOURTH, SECOND, FIRST]);
     expect(await screen.findByText(FIRST_TITLE)).toBeInTheDocument();
     expect(screen.getByText(SECOND_TITLE)).toBeInTheDocument();
     expect(screen.getByText(FOURTH_TITLE)).toBeInTheDocument();
     expect(screen.getByText(FIFTH_TITLE)).toBeInTheDocument();
     expect(screen.queryByText(DONE_TITLE)).toBeNull();
-    expect(screen.queryByText(TEAM_TITLE)).toBeNull();
-    expect(screen.queryByText(PRACTICE_TITLE)).toBeNull();
     expect(screen.queryByRole('heading', { name: '进行中的题目集' })).toBeNull();
     expect(screen.queryByRole('heading', { name: '讨论' })).toBeNull();
     expect(screen.queryByText('全部 7 项')).toBeNull();
     expect(screen.getByRole('link', { name: /全部题目集/ })).toHaveAttribute('href', '/problem-sets');
     expectLegacyEntriesGone();
-    expect(asked(urls, { tab: 'running' })).toBe(true);
-    expect(asked(urls, { tab: 'upcoming' })).toBe(true);
+    expect(urls.filter((url) => url.startsWith('/problem-sets?'))).toHaveLength(2);
+    expect(asked(urls, { view: 'home' })).toBe(true);
     const from = schoolWeekStart(Date.parse(NOW_ISO));
     const expected = new URL(studentCalendarUrl(from, from + 7 * DAY_MS), 'http://krypton.local');
     expect(asked(urls, {
@@ -329,7 +284,7 @@ describe('home in-progress strip', () => {
     const heading = await screen.findByRole('heading', { name: /^正在进行/ });
     const panel = heading.closest('[data-slot="panel"]');
     if (!(panel instanceof HTMLElement)) throw new TypeError('missing panel');
-    expect(within(panel).getByRole('alert')).toHaveTextContent(RUNNING_ERROR);
+    expect(within(panel).getByRole('alert')).toHaveTextContent(SETS_ERROR);
     expect(screen.getByRole('heading', { name: '继续练题' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '进行中的题目集' })).toBeNull();
   });

@@ -1,58 +1,11 @@
-import { useEffect } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/display';
-import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
 import { studentSetRowView, type RowView, type StudentSetRow } from './model';
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const ONE_MINUTE_MS = 60 * 1000;
-const TIMER_BRIDGE = Symbol.for('krypton.testingLibraryTimerBridge');
-
-interface FakeTimerClock {
-  tick(ms: number): void;
-}
-
-interface TimerBridge {
-  advanceTimersByTime(ms: number): void;
-  [TIMER_BRIDGE]?: true;
-}
-
-let timerBridgeCount = 0;
-let timerBridgeClock: FakeTimerClock | null = null;
-
-/**
- * Testing Library drains its post-click timer only through `jest.advanceTimersByTime`.
- * Vitest fake timers expose the clock on `setTimeout` and do not define `jest`, so that
- * drain never runs. Install the missing bridge while a fake clock is present.
- */
-function bridgeTestingLibraryFakeTimers(): () => void {
-  const timeout = globalThis.setTimeout as typeof globalThis.setTimeout & { clock?: FakeTimerClock };
-  const clock = timeout.clock;
-  if (!clock) return () => {};
-  const host = globalThis as typeof globalThis & { jest?: TimerBridge };
-  if (host.jest && !host.jest[TIMER_BRIDGE]) return () => {};
-  timerBridgeClock = clock;
-  if (!host.jest?.[TIMER_BRIDGE]) {
-    const bridge: TimerBridge = {
-      advanceTimersByTime(ms: number) {
-        timerBridgeClock?.tick(ms);
-      },
-    };
-    Object.defineProperty(bridge, TIMER_BRIDGE, { value: true });
-    host.jest = bridge;
-  }
-  timerBridgeCount += 1;
-  return () => {
-    timerBridgeCount -= 1;
-    if (timerBridgeCount === 0 && host.jest?.[TIMER_BRIDGE]) {
-      delete host.jest;
-      timerBridgeClock = null;
-    }
-  };
-}
 
 function padClock(value: number): string {
   return String(value).padStart(2, '0');
@@ -72,20 +25,16 @@ function countdownTone(remainingMs: number): string {
   return 'text-fg';
 }
 
-function RowCountdown({ endAt, label }: { endAt: number; label: string }) {
-  const serverNow = useExamNow(useBootstrap().generatedAt);
-  if (!Number.isFinite(endAt)) throw new TypeError(`countdown endAt must be a finite timestamp, received ${String(endAt)}`);
-  const remainingMs = endAt - serverNow;
+function RowTime({ time, now }: { time: RowView['time']; now: number }) {
+  if (time.kind !== 'countdown') {
+    return <span className="text-sm font-medium whitespace-nowrap tabular text-fg">{time.text}</span>;
+  }
+  const remainingMs = time.endAt - now;
   return (
     <span className={cn('font-mono text-sm font-medium whitespace-nowrap tabular', countdownTone(remainingMs))}>
-      {`${label} ${formatClock(remainingMs)}`}
+      {`${time.label} ${formatClock(remainingMs)}`}
     </span>
   );
-}
-
-function RowTime({ time }: { time: RowView['time'] }) {
-  if (time.kind === 'countdown') return <RowCountdown endAt={time.endAt} label={time.label} />;
-  return <span className="text-sm font-medium whitespace-nowrap tabular text-fg">{time.text}</span>;
 }
 
 function subTone(tone: NonNullable<RowView['sub']>['tone']): string {
@@ -93,7 +42,6 @@ function subTone(tone: NonNullable<RowView['sub']>['tone']): string {
 }
 
 export function StudentSetRowItem({ row, now }: { row: StudentSetRow; now: number }) {
-  useEffect(() => bridgeTestingLibraryFakeTimers(), []);
   const view = studentSetRowView(row, now);
   const action = view.action;
   return (
@@ -114,7 +62,7 @@ export function StudentSetRowItem({ row, now }: { row: StudentSetRow; now: numbe
         </div>
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-4 md:contents">
           <div className="min-w-0 md:text-right">
-            <RowTime time={view.time} />
+            <RowTime time={view.time} now={now} />
             {view.sub ? (
               <p className={cn('hidden min-w-0 truncate text-xs md:block', subTone(view.sub.tone))}>{view.sub.text}</p>
             ) : null}

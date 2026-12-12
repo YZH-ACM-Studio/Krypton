@@ -1,5 +1,5 @@
 import { CalendarDays, Layers, List } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { DataTable, type Column } from '@/components/ui/data-table';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -371,7 +371,7 @@ function ViewSwitch({ view, onChange }: { view: SetsView; onChange: (next: SetsV
 export function StudentSetsPage() {
   const bootstrap = useBootstrap();
   const now = useExamNow(bootstrap.generatedAt);
-  const body = parseStudentSets(bootstrap.page.data);
+  const body = useMemo(() => parseStudentSets(bootstrap.page.data), [bootstrap.page.data]);
   const [view, setView] = useState<SetsView>(initialSetsView);
   const calendar = view === 'calendar';
   useRefreshPracticeOnReturn(!calendar && body.tab === 'practice');
@@ -394,7 +394,7 @@ export function StudentSetsPage() {
           />
         )}
       />
-      {calendar ? <CalendarView /> : null}
+      {calendar ? <CalendarView now={now} endpoint={bootstrap.urls.training} /> : null}
       {!calendar && (body.tab === 'running' || body.tab === 'upcoming') ? (
         <WindowList tab={body.tab} rows={body.rows} now={now} />
       ) : null}

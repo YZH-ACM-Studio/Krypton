@@ -20,13 +20,12 @@ import { useExamNow } from '@/lib/exam-server-clock';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import {
   parseStudentCalendar,
-  parseStudentSets,
+  parseStudentHomeSets,
   schoolWeekStart,
   studentCalendarUrl,
   studentSetRowView,
   type ContestRow,
   type RowView,
-  type StudentSetRow,
 } from '@/pages/problem-sets/model';
 import { getJson } from '@/pages/teach/api';
 
@@ -36,8 +35,7 @@ const WEEK_MS = 7 * DAY_MS;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const PRACTICE_LIMIT = 5;
 const UPCOMING_LIMIT = 3;
-const RUNNING_FAILED = '进行中的题目集暂时不能查看。';
-const UPCOMING_FAILED = '即将开始的题目集暂时不能查看。';
+const SETS_FAILED = '题目集暂时不能查看。';
 const CALENDAR_FAILED = '本周安排暂时不能查看。';
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 
@@ -142,10 +140,6 @@ function remainLabel(ms: number): string {
   return `${hours}:${pad(minutes)}:${pad(seconds)}`;
 }
 
-function isContest(row: StudentSetRow): row is ContestRow {
-  return row.kind === 'exam' || row.kind === 'homework';
-}
-
 function deadlineIso(row: ContestRow): string {
   return row.personalEndAt ?? row.dueAt ?? row.endAt;
 }
@@ -156,38 +150,20 @@ function byDeadline(left: ContestRow, right: ContestRow): number {
   return left.id.localeCompare(right.id);
 }
 
-function unfinishedContests(rows: readonly StudentSetRow[]): ContestRow[] {
-  return rows.filter((row): row is ContestRow => isContest(row) && row.done === false).sort(byDeadline);
-}
-
-function isLive(row: ContestRow, now: number): boolean {
-  if (row.done !== false) return false;
-  const begin = instant(row.beginAt, `${row.id} begin`);
-  const end = instant(row.personalEndAt ?? row.endAt, `${row.id} end`);
-  return begin <= now && now < end;
-}
-
-function mergeRunning(running: readonly ContestRow[], upcoming: readonly ContestRow[], now: number): ContestRow[] {
-  const seen = new Set<string>();
-  const merged: ContestRow[] = [];
-  for (const row of [...running, ...upcoming]) {
-    if (seen.has(row.id) || !isLive(row, now)) continue;
-    seen.add(row.id);
-    merged.push(row);
-  }
-  merged.sort(byDeadline);
-  return merged;
-}
-
-function upcomingWithinWeek(rows: readonly ContestRow[], now: number): ContestRow[] {
-  return rows.flatMap((row) => {
+function homeSchedule(rows: readonly ContestRow[], now: number) {
+  const running: ContestRow[] = [];
+  const upcoming: Array<{ row: ContestRow; begin: number }> = [];
+  for (const row of rows) {
+    if (now >= instant(row.endAt, `${row.id} end`)) continue;
     const begin = instant(row.beginAt, `${row.id} begin`);
-    const end = instant(row.endAt, `${row.id} end`);
-    if (begin - now >= WEEK_MS || now >= end || now >= begin) return [];
-    return [{ row, begin }];
-  }).sort((left, right) => left.begin - right.begin || left.row.id.localeCompare(right.row.id))
-    .slice(0, UPCOMING_LIMIT)
-    .map((item) => item.row);
+    if (now < begin) {
+      if (begin - now < WEEK_MS) upcoming.push({ row, begin });
+    } else if (!row.done && (row.personalEndAt === null || now < instant(row.personalEndAt, `${row.id} personal end`))) {
+      running.push(row);
+    }
+  }
+  upcoming.sort((left, right) => left.begin - right.begin || left.row.id.localeCompare(right.row.id));
+  return { running: running.sort(byDeadline), upcoming: upcoming.slice(0, UPCOMING_LIMIT).map((item) => item.row) };
 }
 
 function eventsOnDay(rows: readonly ContestRow[], dayStart: number, dayEnd: number, now: number): WeekEvent[] {
@@ -340,12 +316,10 @@ function FocusCard({ row, now }: { row: ContestRow; now: number }) {
 
 function EmptyFocus({
   next,
-  blocked,
   now,
   setsUrl,
 }: {
   next: ContestRow | null;
-  blocked: boolean;
   now: number;
   setsUrl: string;
 }) {
@@ -353,8 +327,8 @@ function EmptyFocus({
   return (
     <div className="flex min-w-0 flex-col gap-3 rounded-lg border border-line p-4">
       <p className="text-md font-medium text-fg">现在没有进行中的作业和考试</p>
-      {blocked || begin === null || next === null ? (
-        blocked ? null : <p className="text-sm text-fg-muted">近一周没有安排。</p>
+      {begin === null || next === null ? (
+        <p className="text-sm text-fg-muted">近一周没有安排。</p>
       ) : (
         <>
           <p className="text-sm text-fg-muted">{`下一项是「${next.title}」，${relativeDay(begin, now)} ${clockOf(begin)} 开始。`}</p>
@@ -468,49 +442,32 @@ function WeekStrip({ rows, now, setsUrl }: { rows: readonly ContestRow[]; now: n
 function InProgressPanel({
   now,
   setsUrl,
-  running,
-  upcoming,
+  sets,
   calendar,
 }: {
   now: number;
   setsUrl: string;
-  running: Load<ContestRow[]>;
-  upcoming: Load<ContestRow[]>;
+  sets: Load<ContestRow[]>;
   calendar: Load<ContestRow[]>;
 }) {
-  if (running.status === 'loading' && upcoming.status === 'loading' && calendar.status === 'loading') return null;
-  const upcomingRows = upcoming.status === 'ready' ? upcoming.data : [];
-  const focus = running.status === 'ready' ? running.data[0] ?? null : null;
-  const rest = running.status === 'ready' ? running.data.slice(1) : [];
-  const showMain = running.status !== 'loading' || upcoming.status !== 'loading';
-  const sideEmpty = running.status === 'ready'
-    && rest.length === 0
-    && upcoming.status === 'ready'
-    && upcomingRows.length === 0;
+  if (sets.status === 'loading' && calendar.status === 'loading') return null;
+  const { running, upcoming } = homeSchedule(sets.status === 'ready' ? sets.data : [], now);
+  const [focus, ...rest] = running;
   return (
     <Panel
-      title={running.status === 'ready' ? `正在进行 ${running.data.length} 项` : '正在进行'}
+      title={sets.status === 'ready' ? `正在进行 ${running.length} 项` : '正在进行'}
       actions={<SetLinks setsUrl={setsUrl} />}
     >
-      {showMain ? (
+      {sets.status === 'error' ? <Alert tone="danger">{sets.message}</Alert> : null}
+      {sets.status === 'ready' ? (
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="min-w-0">
-            {running.status === 'error' ? <Alert tone="danger">{running.message}</Alert> : null}
-            {running.status === 'ready' && focus !== null ? <FocusCard row={focus} now={now} /> : null}
-            {running.status === 'ready' && focus === null && upcoming.status !== 'loading' ? (
-              <EmptyFocus
-                next={upcoming.status === 'ready' ? upcomingRows[0] ?? null : null}
-                blocked={upcoming.status === 'error'}
-                now={now}
-                setsUrl={setsUrl}
-              />
-            ) : null}
+            {focus ? <FocusCard row={focus} now={now} /> : <EmptyFocus next={upcoming[0] ?? null} now={now} setsUrl={setsUrl} />}
           </div>
           <div className="flex min-w-0 flex-col gap-3">
-            {upcoming.status === 'error' ? <Alert tone="danger">{upcoming.message}</Alert> : null}
-            {sideEmpty ? <p className="text-sm text-fg-muted">近一周没有其它安排</p> : null}
-            {running.status === 'ready' ? <SideList title="也在进行" rows={rest} now={now} /> : null}
-            {upcoming.status === 'ready' ? <SideList title="即将开始" rows={upcomingRows} now={now} /> : null}
+            {rest.length === 0 && upcoming.length === 0 ? <p className="text-sm text-fg-muted">近一周没有其它安排</p> : null}
+            <SideList title="也在进行" rows={rest} now={now} />
+            <SideList title="即将开始" rows={upcoming} now={now} />
           </div>
         </div>
       ) : null}
@@ -575,8 +532,7 @@ export function StudentHomePage() {
   const starred = readProblemSection(sections, 'starred_problems');
   const [practiceTab, setPracticeTab] = useState<PracticeTab>('recent');
   const [query, setQuery] = useState('');
-  const [running, setRunning] = useState<Load<ContestRow[]>>({ status: 'loading' });
-  const [upcomingLoad, setUpcomingLoad] = useState<Load<ContestRow[]>>({ status: 'loading' });
+  const [sets, setSets] = useState<Load<ContestRow[]>>({ status: 'loading' });
   const [calendar, setCalendar] = useState<Load<ContestRow[]>>({ status: 'loading' });
 
   useEffect(() => {
@@ -587,30 +543,18 @@ export function StudentHomePage() {
       console.error('[student-home] request failed', { domainId, stage, error });
       set({ status: 'error', message: visibleError(error, fallback) });
     };
-    getJson('/problem-sets?tab=running', RUNNING_FAILED).then((raw) => {
+    getJson(`${setsUrl}?view=home`, SETS_FAILED).then((raw) => {
       if (cancelled) return;
-      setRunning({ status: 'ready', data: unfinishedContests(parseStudentSets(raw).rows) });
-    }).catch((error: unknown) => fail('running', error, RUNNING_FAILED, setRunning));
-    getJson('/problem-sets?tab=upcoming', UPCOMING_FAILED).then((raw) => {
-      if (cancelled) return;
-      setUpcomingLoad({ status: 'ready', data: parseStudentSets(raw).rows.filter(isContest) });
-    }).catch((error: unknown) => fail('upcoming', error, UPCOMING_FAILED, setUpcomingLoad));
-    getJson(studentCalendarUrl(weekStart, weekStart + WEEK_MS), CALENDAR_FAILED).then((raw) => {
+      setSets({ status: 'ready', data: parseStudentHomeSets(raw) });
+    }).catch((error: unknown) => fail('home', error, SETS_FAILED, setSets));
+    getJson(studentCalendarUrl(weekStart, weekStart + WEEK_MS, setsUrl), CALENDAR_FAILED).then((raw) => {
       if (cancelled) return;
       setCalendar({ status: 'ready', data: parseStudentCalendar(raw).rows });
     }).catch((error: unknown) => fail('calendar', error, CALENDAR_FAILED, setCalendar));
     return () => {
       cancelled = true;
     };
-  }, [signedIn, domainId, weekStart]);
-
-  const upcomingRows = upcomingLoad.status === 'ready' ? upcomingWithinWeek(upcomingLoad.data, now) : [];
-  const upcoming: Load<ContestRow[]> = upcomingLoad.status === 'ready'
-    ? { status: 'ready', data: upcomingRows }
-    : upcomingLoad;
-  const runningView: Load<ContestRow[]> = running.status === 'ready'
-    ? { status: 'ready', data: mergeRunning(running.data, upcomingLoad.status === 'ready' ? upcomingLoad.data : [], now) }
-    : running;
+  }, [signedIn, domainId, setsUrl, weekStart]);
 
   const keyword = query.trim().toLowerCase();
   const practiceRecord = practiceTab === 'recent' ? recent : starred;
@@ -662,7 +606,7 @@ export function StudentHomePage() {
       />
 
       {signedIn
-        ? <InProgressPanel now={now} setsUrl={setsUrl} running={runningView} upcoming={upcoming} calendar={calendar} />
+        ? <InProgressPanel now={now} setsUrl={setsUrl} sets={sets} calendar={calendar} />
         : <GuestPrompt login={bs.urls.login} register={bs.urls.register} />}
 
       <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">

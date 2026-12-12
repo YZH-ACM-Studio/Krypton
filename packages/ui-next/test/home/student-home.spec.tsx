@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
 import { PRIV } from '../../src/lib/perms.ts';
@@ -7,7 +7,6 @@ import {
   studentCalendarUrl,
   studentSetRowView,
   type ContestRow,
-  type StudentSetRow,
 } from '../../src/pages/problem-sets/model.ts';
 import { KryptonHomePage } from '../../src/pages/home.tsx';
 
@@ -29,8 +28,6 @@ const STUDENT_NAME = '张三';
 const LOOP_TITLE = '第三章 循环结构';
 const ARRAY_TITLE = '第四章 数组';
 const DONE_TITLE = '已经做完的作业';
-const TEAM_TITLE = '开放中的组队批次';
-const PRACTICE_TITLE = '循环练习';
 const MIDTERM_TITLE = '期中测验';
 const SECOND_UPCOMING = '第二天测验';
 const THIRD_UPCOMING = '第三天测验';
@@ -38,7 +35,7 @@ const FOURTH_UPCOMING = '第四天测验';
 const WEEK_EDGE = '七天后的作业';
 const DISCUSSION_TITLE = '一条讨论';
 const ANNOUNCE_TITLE = '期中考试安排与机房分配';
-const RUNNING_ERROR = '进行中的题目集暂时不能查看。';
+const SETS_ERROR = '题目集暂时不能查看。';
 const LOGIN_PROMPT = '登录后，这里显示你的作业和考试';
 const GUEST_PRACTICE = '登录后显示最近做过和收藏的题。';
 const NO_RUNNING = '现在没有进行中的作业和考试';
@@ -87,10 +84,11 @@ interface RenderOptions {
   canBrowseProblemBank?: boolean;
   name?: string;
   generatedAt?: string;
-  running?: StudentSetRow[];
-  upcoming?: ContestRow[];
+  setsUrl?: string;
+  sets?: ContestRow[];
+  calendarStatus?: number;
   calendar?: ContestRow[];
-  runningStatus?: number;
+  setsStatus?: number;
   recent?: Array<{ docId: string; title: string }>;
 }
 
@@ -153,34 +151,7 @@ const ARRAY = homework('array', ARRAY_TITLE, '2026-10-29T08:00:00.000Z', 1, 9);
 const DONE = homework('done-1', DONE_TITLE, '2026-10-21T10:00:00.000Z', 4, 4, true);
 const MIDTERM = exam('midterm', MIDTERM_TITLE, MIDTERM_BEGIN, '2026-10-23T13:00:00.000Z');
 
-const PRACTICE: StudentSetRow = {
-  kind: 'practice',
-  description: '练习简介',
-  enrolled: true,
-  participantCount: 12,
-  sourceLabels: ['课程'],
-  stages: [{ id: 1, title: '阶段一', status: 'open' as const }],
-  id: 'practice-1',
-  title: PRACTICE_TITLE,
-  href: '/problem-sets/practice-1',
-  stageCount: 2,
-  problemCount: 10,
-  doneCount: 1,
-  sourceLabel: '课程',
-};
-
-const TEAM: StudentSetRow = {
-  kind: 'team',
-  id: 'batch-1',
-  title: TEAM_TITLE,
-  href: '/teams/batch-1',
-  description: '每队 1–3 人',
-  myState: 'none',
-  inviteCount: 0,
-  memberCount: null,
-};
-
-const BUSY_RUNNING: StudentSetRow[] = [DONE, TEAM, PRACTICE, ARRAY, LOOP];
+const BUSY_RUNNING = [DONE, ARRAY, LOOP];
 
 function words(value: string | null | undefined): string {
   return (value ?? '').replace(/\s+/g, ' ').trim();
@@ -210,16 +181,6 @@ function hydroError(message: string, status: number): Response {
       message,
     },
   }, status);
-}
-
-function setsBody(tab: 'running' | 'upcoming', rows: readonly StudentSetRow[]) {
-  return {
-    tab,
-    counts: { running: rows.length, upcoming: rows.length, practice: 0 },
-    rows,
-    practice: null,
-    ended: null,
-  };
 }
 
 function calendarBody(rows: readonly ContestRow[]) {
@@ -287,7 +248,7 @@ function makeBootstrap(options: RenderOptions): KryptonBootstrap {
     domain: {
       id: 'system', name: DOMAIN, bulletin: '', avatar: '',
     },
-    urls: URLS,
+    urls: { ...URLS, training: options.setsUrl ?? URLS.training },
     udict: {},
     page: { templateName: 'main.html', data: pageData(options.recent) },
   };
@@ -295,7 +256,8 @@ function makeBootstrap(options: RenderOptions): KryptonBootstrap {
 
 function installFetch(options: RenderOptions): string[] {
   const urls: string[] = [];
-  const runningStatus = options.runningStatus ?? 200;
+  const setsUrl = options.setsUrl ?? URLS.training;
+  const setsStatus = options.setsStatus ?? 200;
   const fetchMock = vi.fn((input: RequestInfo | URL): Promise<Response> => {
     const url = requestUrl(input);
     urls.push(`${url.pathname}${url.search}`);
@@ -318,14 +280,12 @@ function installFetch(options: RenderOptions): string[] {
         docs: [{ _id: COLLECT_ID, title: '实验报告', dueAt: '2026-10-24T15:59:00.000Z' }],
       }));
     }
-    if (url.pathname === '/problem-sets' && url.searchParams.get('tab') === 'running') {
-      if (runningStatus !== 200) return Promise.resolve(hydroError(RUNNING_ERROR, runningStatus));
-      return Promise.resolve(jsonResponse(setsBody('running', options.running ?? [])));
+    if (url.pathname === setsUrl && url.searchParams.get('view') === 'home') {
+      if (setsStatus !== 200) return Promise.resolve(hydroError(SETS_ERROR, setsStatus));
+      return Promise.resolve(jsonResponse({ view: 'home', rows: options.sets ?? [] }));
     }
-    if (url.pathname === '/problem-sets' && url.searchParams.get('tab') === 'upcoming') {
-      return Promise.resolve(jsonResponse(setsBody('upcoming', options.upcoming ?? [])));
-    }
-    if (url.pathname === '/problem-sets' && url.searchParams.get('view') === 'calendar') {
+    if (url.pathname === setsUrl && url.searchParams.get('view') === 'calendar') {
+      if (options.calendarStatus) return Promise.resolve(hydroError('本周安排暂时不能查看。', options.calendarStatus));
       return Promise.resolve(jsonResponse(calendarBody(options.calendar ?? [])));
     }
     return Promise.resolve(jsonResponse({}));
@@ -362,9 +322,9 @@ function expectsCalendar(urls: readonly string[]) {
   })).toBe(true);
 }
 
-function expectsSetTabs(urls: readonly string[]) {
-  expect(asked(urls, { tab: 'running' })).toBe(true);
-  expect(asked(urls, { tab: 'upcoming' })).toBe(true);
+function expectSetRequests(urls: readonly string[]) {
+  expect(urls.filter((url) => url.startsWith('/problem-sets?'))).toHaveLength(2);
+  expect(asked(urls, { view: 'home' })).toBe(true);
   expectsCalendar(urls);
 }
 
@@ -473,16 +433,60 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe('student home page', () => {
+  it('loads the schedule and calendar from the current domain', async () => {
+    const setsUrl = '/d/secondary/problem-sets';
+    const urls = renderHome({ setsUrl, sets: [LOOP] });
+    expect(await screen.findByText(LOOP_TITLE)).toBeInTheDocument();
+    expect(urls).toContain(`${setsUrl}?view=home`);
+    const from = schoolWeekStart(Date.parse(NOW_ISO));
+    expect(urls).toContain(studentCalendarUrl(from, from + 7 * DAY_MS, setsUrl));
+    noProblemSets(urls);
+  });
+
+  it('moves a set from upcoming to running at the start and removes it at the end without fetching again', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const now = Date.parse(NOW_ISO);
+    vi.setSystemTime(now + DAY_MS);
+    const startsSoon = exam('soon', '限时比赛', new Date(now + 1000).toISOString(), new Date(now + 2000).toISOString());
+    const urls = renderHome({ sets: [startsSoon] });
+    expect(await screen.findByText('限时比赛')).toBeInTheDocument();
+    expect(screen.getByText('即将开始')).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(screen.queryByText('即将开始')).toBeNull();
+    expect(screen.getByRole('heading', { name: '正在进行 1 项' })).toBeInTheDocument();
+    expect(screen.getAllByText('限时比赛')).toHaveLength(1);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(screen.queryByText('限时比赛')).toBeNull();
+    expect(screen.getByText(NO_WEEK)).toBeInTheDocument();
+    expectSetRequests(urls);
+  });
+
+  it('keeps both set columns when the calendar fails and looks seven days ahead across Monday', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const now = Date.parse(NOW_ISO);
+    const at = (days: number) => new Date(now + days * DAY_MS).toISOString();
+    const urls = renderHome({
+      sets: [LOOP, exam('next', '下周测验', at(6), at(7)), exam('edge', WEEK_EDGE, at(7), at(8))],
+      calendarStatus: 500,
+    });
+    expect(await screen.findByText('本周安排暂时不能查看。')).toBeInTheDocument();
+    expect(screen.getByText(LOOP_TITLE)).toBeInTheDocument();
+    expect(screen.getByText('下周测验')).toBeInTheDocument();
+    expect(screen.queryByText(WEEK_EDGE)).toBeNull();
+    expectSetRequests(urls);
+  });
+
   it('shows formal contest progress and opens the current paper from the focus card', async () => {
     const row: ContestRow = {
       ...LOOP, kind: 'exam', purpose: 'contest', flavor: 'acm', href: '/contest/current', title: '课堂赛',
       startAt: NOW_ISO, personalEndAt: LOOP_DUE, attended: true, progress: { answered: 2 },
     };
-    renderHome({ running: [row], upcoming: [], calendar: [row] });
+    renderHome({ sets: [row], calendar: [row] });
     await screen.findByText('已答 2 / 12 题');
     expect(screen.getByText('比赛 · ACM')).toBeInTheDocument();
     expect(actionHref(requirePrimary())).toBe('/contest/current?section=problems');
@@ -490,7 +494,7 @@ describe('student home page', () => {
 
   it('removes an expired personal round from running cards even when the cached row was open', async () => {
     const expired: ContestRow = { ...LOOP, purpose: 'homework', personalEndAt: NOW_ISO, done: false };
-    renderHome({ running: [expired], upcoming: [], calendar: [] });
+    renderHome({ sets: [expired], calendar: [] });
     expect(await screen.findByText('现在没有进行中的作业和考试')).toBeInTheDocument();
     expect(screen.queryByText(LOOP_TITLE)).toBeNull();
   });
@@ -507,8 +511,7 @@ describe('student home page', () => {
 
   it('focuses the soonest unfinished homework and keeps one primary action', async () => {
     const urls = renderHome({
-      running: BUSY_RUNNING,
-      upcoming: [],
+      sets: BUSY_RUNNING,
       calendar: [LOOP],
     });
     expect(await screen.findByText('24 小时内截止')).toBeInTheDocument();
@@ -539,8 +542,6 @@ describe('student home page', () => {
     expect(screen.getByText('也在进行')).toBeInTheDocument();
     expect(screen.getByText(ARRAY_TITLE)).toBeInTheDocument();
     expect(screen.queryByText(DONE_TITLE)).toBeNull();
-    expect(screen.queryByText(TEAM_TITLE)).toBeNull();
-    expect(screen.queryByText(PRACTICE_TITLE)).toBeNull();
 
     expect(screen.getByRole('heading', { level: 1, name: DOMAIN })).toBeInTheDocument();
     expect(words(document.body.textContent)).toMatch(/下午好，张三\s*·\s*10月21日\s*周三/);
@@ -569,13 +570,12 @@ describe('student home page', () => {
     expect(screen.getByRole('link', { name: /消息/ })).toHaveAttribute('href', '/messages');
     expect(screen.getByRole('link', { name: '域' })).toHaveAttribute('href', '/domains');
     expect(screen.getByText(ANNOUNCE_TITLE)).toBeInTheDocument();
-    expectsSetTabs(urls);
+    expectSetRequests(urls);
   });
 
   it('marks wednesday on the school week and lists thursday deadlines', async () => {
     renderHome({
-      running: BUSY_RUNNING,
-      upcoming: [],
+      sets: BUSY_RUNNING,
       calendar: [LOOP],
     });
     await waitFor(() => {
@@ -601,8 +601,7 @@ describe('student home page', () => {
 
   it('hides start practice without problem bank permission', async () => {
     renderHome({
-      running: [LOOP],
-      upcoming: [],
+      sets: [LOOP],
       calendar: [],
       canBrowseProblemBank: false,
     });
@@ -619,8 +618,7 @@ describe('student home page', () => {
   it('counts down to the next set when nothing is running', async () => {
     const edge = new Date(Date.parse(NOW_ISO) + 7 * DAY_MS).toISOString();
     renderHome({
-      running: [],
-      upcoming: [
+      sets: [
         MIDTERM,
         exam('edge', WEEK_EDGE, edge, '2026-10-28T08:00:00.000Z'),
         exam('second', SECOND_UPCOMING, '2026-10-24T02:00:00.000Z', '2026-10-24T04:00:00.000Z'),
@@ -644,7 +642,7 @@ describe('student home page', () => {
   });
 
   it('drops the countdown when the next week is empty', async () => {
-    renderHome({ running: [], upcoming: [], calendar: [] });
+    renderHome({ sets: [], calendar: [] });
     expect(await screen.findByText(NO_WEEK)).toBeInTheDocument();
     expect(screen.getByText(NO_RUNNING)).toBeInTheDocument();
     expect(words(document.body.textContent)).not.toMatch(/\d{1,2}:\d{2}:\d{2}/);
@@ -653,7 +651,7 @@ describe('student home page', () => {
   });
 
   it('says there is nothing else this week when one set is running', async () => {
-    renderHome({ running: [LOOP], upcoming: [], calendar: [] });
+    renderHome({ sets: [LOOP], calendar: [] });
     expect(await screen.findByText(LOOP_TITLE)).toBeInTheDocument();
     expect(screen.getByText(NO_SIDE)).toBeInTheDocument();
     expect(screen.queryByText('也在进行')).toBeNull();
@@ -664,8 +662,7 @@ describe('student home page', () => {
     const urls = renderHome({
       signedIn: false,
       canBrowseProblemBank: false,
-      running: [LOOP],
-      upcoming: [MIDTERM],
+      sets: [LOOP, MIDTERM],
       calendar: [LOOP],
     });
     expect(await screen.findByText(LOGIN_PROMPT)).toBeInTheDocument();
@@ -686,8 +683,7 @@ describe('student home page', () => {
     const urls = renderHome({
       role: 'teacher',
       canTeach: true,
-      running: [LOOP],
-      upcoming: [MIDTERM],
+      sets: [LOOP, MIDTERM],
       calendar: [LOOP],
     });
     expect(await screen.findByText('老师首页替身')).toBeInTheDocument();
@@ -702,7 +698,7 @@ describe('student home page', () => {
       role: 'teacher',
       priv: PRIV.PRIV_EDIT_SYSTEM,
       canTeach: true,
-      running: [LOOP],
+      sets: [LOOP],
     });
     expect(await screen.findByText('老师首页替身')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '讨论' })).toBeNull();
@@ -714,14 +710,13 @@ describe('student home page', () => {
       role: 'default',
       canTeach: true,
       priv: 0,
-      running: [LOOP],
-      upcoming: [],
+      sets: [LOOP],
       calendar: [],
     });
     expect(await screen.findByText(LOOP_TITLE)).toBeInTheDocument();
     expect(screen.queryByText('老师首页替身')).toBeNull();
     expect(screen.queryByRole('heading', { name: '讨论' })).toBeNull();
-    expectsSetTabs(urls);
+    expectSetRequests(urls);
   });
 
   it('keeps a system admin on the existing home', async () => {
@@ -730,7 +725,7 @@ describe('student home page', () => {
       priv: PRIV.PRIV_EDIT_SYSTEM,
       canTeach: true,
       name: '管理员',
-      running: [LOOP],
+      sets: [LOOP],
     });
     expect(await screen.findByRole('heading', { name: '讨论' })).toBeInTheDocument();
     expect(screen.getByText(DISCUSSION_TITLE)).toBeInTheDocument();
@@ -741,21 +736,20 @@ describe('student home page', () => {
     expect(screen.queryByText(LOOP_TITLE)).toBeNull();
   });
 
-  it('shows a running failure beside the other home blocks', async () => {
+  it('shows a set request failure beside the other home blocks', async () => {
     const urls = renderHome({
-      running: [LOOP],
-      upcoming: [MIDTERM],
+      sets: [LOOP, MIDTERM],
       calendar: [LOOP],
-      runningStatus: 500,
+      setsStatus: 500,
     });
     const heading = await screen.findByRole('heading', { name: /^正在进行/ });
     const alert = within(panelOf(heading)).getByRole('alert');
-    expect(alert).toHaveTextContent(RUNNING_ERROR);
+    expect(alert).toHaveTextContent(SETS_ERROR);
     expect(screen.getByRole('heading', { name: '继续练题' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '个人' })).toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: '最新公告' })).toBeInTheDocument();
     expect(screen.getByText(ANNOUNCE_TITLE)).toBeInTheDocument();
-    expectsSetTabs(urls);
+    expectSetRequests(urls);
   });
 
   it('greets from the shanghai server clock', async () => {
@@ -770,8 +764,7 @@ describe('student home page', () => {
       vi.unstubAllGlobals();
       renderHome({
         generatedAt,
-        running: [],
-        upcoming: [],
+        sets: [],
         calendar: [],
       });
       expect(screen.getByRole('heading', { level: 1, name: DOMAIN })).toBeInTheDocument();
@@ -782,8 +775,7 @@ describe('student home page', () => {
   it('says midday at eleven shanghai time', () => {
     renderHome({
       generatedAt: '2026-10-21T03:00:00.000Z',
-      running: [],
-      upcoming: [],
+      sets: [],
       calendar: [],
     });
     expect(words(document.body.textContent)).toContain(`中午好，${STUDENT_NAME}`);
@@ -801,7 +793,7 @@ describe('student home page', () => {
       '2026-10-22T04:00:00.000Z',
     );
     const ordinary = homework('ordinary', '普通截止作业', '2026-10-23T04:00:00.000Z', 0, 4);
-    renderHome({ running: [ordinary, personal], upcoming: [], calendar: [] });
+    renderHome({ sets: [ordinary, personal], calendar: [] });
     expect(await screen.findByText('24 小时内截止')).toBeInTheDocument();
     expect(screen.getByText('个人限时作业')).toBeInTheDocument();
     expect(screen.getByText('普通截止作业')).toBeInTheDocument();
@@ -814,8 +806,7 @@ describe('student home page', () => {
     try {
       const due = new Date(fixed + DAY_MS).toISOString();
       renderHome({
-        running: [homework('exact-day', '恰好一天后截止', due, 0, 3)],
-        upcoming: [],
+        sets: [homework('exact-day', '恰好一天后截止', due, 0, 3)],
         calendar: [],
       });
       expect(await screen.findByText('1 天 0 小时')).toBeInTheDocument();
@@ -827,7 +818,7 @@ describe('student home page', () => {
 
   it('strikes through a finished homework on the day it is due', async () => {
     const finished = homework('finished', '已经交完的作业', LOOP_DUE, 4, 4, true);
-    renderHome({ running: [], upcoming: [], calendar: [finished] });
+    renderHome({ sets: [], calendar: [finished] });
     await waitFor(() => {
       expect(weekCells()).toHaveLength(7);
     });
@@ -840,7 +831,7 @@ describe('student home page', () => {
 
   it('places an exam on the day it starts', async () => {
     const paper = exam('thu-exam', '周四开考', '2026-10-22T11:00:00.000Z', '2026-10-23T13:00:00.000Z');
-    renderHome({ running: [], upcoming: [], calendar: [paper] });
+    renderHome({ sets: [], calendar: [paper] });
     await waitFor(() => {
       expect(weekCells()).toHaveLength(7);
     });
@@ -852,22 +843,21 @@ describe('student home page', () => {
 
   it('keeps only five recent problems', () => {
     const recent = [1, 2, 3, 4, 5, 6].map((index) => ({ docId: `P100${index}`, title: `题目${index}` }));
-    renderHome({ running: [], upcoming: [], calendar: [], recent });
+    renderHome({ sets: [], calendar: [], recent });
     for (const index of [1, 2, 3, 4, 5]) {
       expect(screen.getByRole('link', { name: `P100${index}. 题目${index}` })).toBeInTheDocument();
     }
     expect(screen.queryByRole('link', { name: 'P1006. 题目6' })).toBeNull();
   });
 
-  it('keeps the week strip when the running request fails', async () => {
+  it('keeps the week strip when the set request fails', async () => {
     renderHome({
-      running: [LOOP],
-      upcoming: [],
+      sets: [LOOP],
       calendar: [LOOP],
-      runningStatus: 500,
+      setsStatus: 500,
     });
     const heading = await screen.findByRole('heading', { name: /^正在进行/ });
-    expect(within(panelOf(heading)).getByRole('alert')).toHaveTextContent(RUNNING_ERROR);
+    expect(within(panelOf(heading)).getByRole('alert')).toHaveTextContent(SETS_ERROR);
     await waitFor(() => {
       expect(weekCells()).toHaveLength(7);
     });

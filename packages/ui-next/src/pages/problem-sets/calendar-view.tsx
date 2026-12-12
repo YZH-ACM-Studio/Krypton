@@ -6,8 +6,6 @@ import { useBreakpoint, useMediaQuery } from '@/components/ui/media';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { useMotionTokens } from '@/components/ui/motion';
 import { cn } from '@/lib/cn';
-import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
 import { getJson } from '@/pages/teach/api';
 import { CalendarAgenda } from './calendar-agenda';
 import {
@@ -237,9 +235,7 @@ function CalendarBody({
   return <CalendarMonth cells={monthGrid(snapshot.rows, snapshot.offset, now).cells} onPickWeek={onPickWeek} />;
 }
 
-export function CalendarView({ endpoint = '/problem-sets', teacher = false }: { endpoint?: string; teacher?: boolean }) {
-  const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
+export function CalendarView({ now, endpoint = '/problem-sets', teacher = false }: { now: number; endpoint?: string; teacher?: boolean }) {
   const wide = useBreakpoint('sm');
   const [mode, setMode] = useState<CalendarMode>('week');
   const [offset, setOffset] = useState(0);

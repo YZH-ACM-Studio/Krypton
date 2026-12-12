@@ -838,8 +838,47 @@ describe('student sets calendar view', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     window.matchMedia = originalMatchMedia;
     window.history.replaceState(null, '', '/problem-sets');
+  });
+
+  it('keeps one server clock across rows, a week boundary and calendar remounts', async () => {
+    const Page = await loadPage();
+    const start = Date.parse('2026-10-25T15:55:00Z'); // Sunday 23:55 in Shanghai
+    const skew = 3 * CALENDAR_DAY_MS;
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const startTimer = vi.spyOn(globalThis, 'setInterval');
+    const stopTimer = vi.spyOn(globalThis, 'clearInterval');
+    vi.setSystemTime(start + skew);
+    const rows = [30, 40].map((minutes) => contestRow({
+      id: String(minutes), title: `试卷 ${minutes}`, href: `/paper/${minutes}`, done: false,
+      beginAt: new Date(start - 3_600_000).toISOString(),
+      endAt: new Date(start + 3_600_000).toISOString(),
+      startAt: new Date(start).toISOString(), attended: true, progress: { answered: 1 },
+      personalEndAt: new Date(start + minutes * 60_000).toISOString(),
+    }));
+    const bootstrap = pageBootstrap(setsBody('running', { rows, counts: { running: rows.length, upcoming: 0, practice: 0 } }));
+    bootstrap.generatedAt = new Date(start).toISOString();
+    const page = render(<BootstrapProvider bootstrap={bootstrap}><Page /></BootstrapProvider>);
+    expect(screen.getByText('剩余 00:30:00')).toBeInTheDocument();
+    expect(screen.getByText('剩余 00:40:00')).toBeInTheDocument();
+    vi.setSystemTime(start + skew + 10 * 60_000 - 1000);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(screen.getByText('剩余 00:20:00')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '日历' }));
+    const monday = schoolWeekStart(start) + CALENDAR_WEEK_MS;
+    expectCalendarBounds(callAt(0), monday, monday + CALENDAR_WEEK_MS);
+    act(() => { vi.advanceTimersByTime(1000); });
+    await user.click(screen.getByRole('tab', { name: '列表' }));
+    expect(screen.getByText('剩余 00:19:59')).toBeInTheDocument();
+    expect(screen.getByText('剩余 00:29:59')).toBeInTheDocument();
+    const ticks = startTimer.mock.calls.flatMap(([, delay], index) => delay === 1000 ? [startTimer.mock.results[index]?.value] : []);
+    expect(ticks).toHaveLength(1);
+    page.unmount();
+    expect(stopTimer).toHaveBeenCalledWith(ticks[0]);
   });
 
   it('opens the calendar from the header and remembers that choice', async () => {

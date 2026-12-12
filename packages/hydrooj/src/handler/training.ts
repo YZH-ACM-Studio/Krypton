@@ -144,13 +144,14 @@ class TrainingMainHandler extends Handler {
             team: (batchId: string) => this.url('team_batch_detail', { batchId }),
         };
         if (view) {
-            if (view !== 'calendar') rejectCalendar(domainId, this.user._id, 'view', 'view');
+            if (view !== 'calendar' && view !== 'home') rejectCalendar(domainId, this.user._id, 'view', 'view');
             if (!this.request.json) {
                 this.response.redirect = this.url('training_main');
                 return;
             }
-            const range = parseCalendarRange(domainId, this.user._id, from, to);
-            this.response.body = await loadStudentCalendar(domainId, this.user, range, hrefs, new Date());
+            this.response.body = view === 'home'
+                ? await loadStudentSets(domainId, this.user, { view }, hrefs, new Date())
+                : await loadStudentCalendar(domainId, this.user, parseCalendarRange(domainId, this.user._id, from, to), hrefs, new Date());
             return;
         }
         const pageSize = Number(this.ctx.setting.get('pagination.training')) || 20;

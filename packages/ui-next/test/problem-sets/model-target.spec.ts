@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+  parseStudentHomeSets,
   studentSetRowView,
   type ContestRow,
   type PracticeRow,
@@ -79,6 +80,18 @@ function requireAction(view: RowView): NonNullable<RowView['action']> {
   if (view.action === null) throw new TypeError('row action is missing');
   return view.action;
 }
+
+describe('student home snapshot', () => {
+  it('requires a home response containing only homework, exams and contests', () => {
+    const row = contestRow({ kind: 'exam', flavor: 'paper' });
+    expect(parseStudentHomeSets({ view: 'home', rows: [row] })).toEqual([row]);
+    expect(() => parseStudentHomeSets({ view: 'calendar', rows: [row] })).toThrow(TypeError);
+    expect(() => parseStudentHomeSets({ view: 'home', rows: null })).toThrow(TypeError);
+    for (const invalid of [null, practiceRow(), teamRow()]) {
+      expect(() => parseStudentHomeSets({ view: 'home', rows: [row, invalid] })).toThrow(TypeError);
+    }
+  });
+});
 
 describe('problem list buttons target problems', () => {
   it('ends an in-progress paper button href with the problems section', () => {

@@ -176,6 +176,7 @@ const batches: BatchDoc[] = [];
 const trainings: TrainingDoc[] = [];
 const practiceDecisions = new Map<string, PracticeDecision>();
 const routes: Record<string, new () => LaneHandler> = {};
+const reads: string[] = [];
 
 const GROUP_A = oid(0xa1);
 const GROUP_B = oid(0xb2);
@@ -185,6 +186,7 @@ function oid(n: number): ObjectId {
 }
 
 function resetStores(): void {
+    reads.length = 0;
     contests.length = 0;
     formal.reset();
     contestTeams.clear();
@@ -332,15 +334,18 @@ function cursorOf<T>(rows: T[], defaultSort?: Record<string, number>) {
 }
 
 function contestGetMulti(domainId: string, query: Query = {}) {
+    reads.push('sets');
     const matched = contests.filter((doc) => matchQuery(doc as unknown as Record<string, unknown>, { domainId, ...query }));
     return cursorOf(matched);
 }
 
 function contestGetMultiStatus(domainId: string, query: Query) {
+    reads.push('statuses');
     return cursorOf(contestStatuses.filter((status) => matchQuery({ ...status }, { domainId, ...query })));
 }
 
 function trainingGetMulti(domainId: string, query: Query = {}) {
+    reads.push('training');
     const matched = trainings.filter((doc) => matchQuery(doc as unknown as Record<string, unknown>, { domainId, ...query }));
     return cursorOf(matched, { pin: -1, _id: -1 });
 }
@@ -521,6 +526,7 @@ function laneStub(request: string): unknown {
     if (isMod(request, 'model/contest-team-batch')) {
         return {
             getMultiBatch(domainId: string, query: Query = {}) {
+                reads.push('batches');
                 return cursorOf(batches.filter((batch) => matchQuery(batch as unknown as Record<string, unknown>, { domainId, ...query })));
             },
             async getTeamByMember() {
@@ -1134,7 +1140,64 @@ describe('student calendar api', { concurrency: false }, () => {
         expect(response.redirect, 'redirect').to.equal('/problem-sets');
     });
 
-    it('rejects a view other than calendar', async () => {
+    it('serves the homepage from one visible set snapshot without practice counts or team batches', async () => {
+        const now = new Date();
+        const running = visibleHomework(oid(0xd1), '本组作业', hoursFrom(now, -1), hoursFrom(now, 1), GROUP_A);
+        const upcoming = baseContest(oid(0xd2), 'contest', '公开赛', OTHER_UID, hoursFrom(now, 2), hoursFrom(now, 3));
+        contests.push(
+            running, upcoming,
+            visibleHomework(oid(0xd3), '其他组作业', running.beginAt, running.endAt, GROUP_B),
+            baseContest(oid(0xd4), 'exam', '已结束', OTHER_UID, hoursFrom(now, -2), hoursFrom(now, -1)),
+            { ...upcoming, docId: oid(0xd5), setConfig: { ...publishedConfig('contest'), publication: 'draft' } },
+        );
+        seedOpenBatch(oid(0xd6), '开放的组队');
+        addTraining(oid(0xd7), '练习', 1, 'problem_set', [1]);
+        decide(oid(0xd7), true, 'public');
+        formal.rounds.push(makeRound(running, STUDENT_UID, { startedAt: running.beginAt }));
+        const { body } = await callGet(student(), { view: 'home', json: true });
+        const snapshot = asRecord(body, 'home');
+        expect(snapshot).to.have.keys('view', 'rows');
+        expect(snapshot.view).to.equal('home');
+        const rows = readRows(snapshot);
+        expect(rows.map(rowIdentity)).to.have.deep.members([
+            { kind: 'homework', id: running.docId.toHexString() },
+            { kind: 'exam', id: upcoming.docId.toHexString() },
+        ]);
+        expect(rows.find((row) => row.kind === 'homework')).to.include({ startAt: running.beginAt.toISOString() });
+        expect(reads).to.have.members(['sets', 'sets', 'statuses']);
+    });
+
+    it('keeps finalized team progress on the homepage while omitting open team batches', async () => {
+        const now = new Date();
+        const contest = {
+            ...baseContest(oid(0xe1), 'acm', '团队比赛', OTHER_UID, hoursFrom(now, -1), hoursFrom(now, 1)),
+            participationMode: 'team' as const, teamBatchId: oid(0xe2), pids: [1, 2, 3],
+        };
+        contests.push(contest);
+        seedOpenBatch(oid(0xe3), '另一场比赛的开放组队');
+        const teamId = oid(0xe4);
+        contestTeams.set(contest.docId.toHexString(), { teamId, memberUids: [STUDENT_UID] });
+        const round = makeRound(contest, STUDENT_UID, { participantKey: `t:${teamId.toHexString()}` });
+        formal.rounds.push(makeRound(contest, STUDENT_UID), round);
+        formal.submitted.set(round._id.toHexString(), new Set([1, 3]));
+
+        const { body } = await callGet(student(), { view: 'home', json: true });
+        const rows = readRows(asRecord(body, 'home'));
+        expect(rows).to.have.length(1);
+        expect(rows[0]).to.deep.include({
+            id: contest.docId.toHexString(), kind: 'exam', purpose: 'contest', team: true, attended: true, progress: { answered: 2 },
+        });
+        expect(reads).not.to.include('batches');
+    });
+
+    it('redirects a browser home request to the list without loading data', async () => {
+        const response = await callGet(student(), { view: 'home' });
+        expect(response.redirect).to.equal('/problem-sets');
+        expect(response.body).to.equal(undefined);
+        expect(reads).to.deep.equal([]);
+    });
+
+    it('rejects an unknown view', async () => {
         expectFieldError(await rejection(student(), { view: 'list' }), 'view');
     });
 

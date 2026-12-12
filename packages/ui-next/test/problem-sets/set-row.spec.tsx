@@ -1,9 +1,7 @@
-// A static import fails collection while src/pages/problem-sets/set-row.tsx is absent.
-import { act, render, screen, within } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { StudentSetRowItem } from '../../src/pages/problem-sets/set-row.tsx';
 import {
   studentSetRowView,
   type ContestRow,
@@ -29,13 +27,8 @@ vi.mock('../../src/pages/problem-sets/model.ts', async (importOriginal) => {
   };
 });
 
-const rowLoaders = import.meta.glob('../../src/pages/problem-sets/set-row.tsx');
-const ROW_SOURCE = 'src/pages/problem-sets/set-row.tsx';
-
 const NOW_ISO = '2026-10-18T14:00:00+08:00';
 const NOW = Date.parse(NOW_ISO);
-const SKEW_ISO = '2026-10-28T14:00:00+08:00';
-const SKEW = Date.parse(SKEW_ISO);
 const REMAINING_MS = ((1 * 60 + 12) * 60 + 30) * 1000;
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const ONE_MIN_MS = 60 * 1000;
@@ -55,52 +48,6 @@ const DUE_AT = '2026-10-18T13:00:00+08:00';
 
 const COUNTDOWN_TONES = ['text-fg', 'text-warning-fg', 'text-danger-fg'] as const;
 type CountdownTone = (typeof COUNTDOWN_TONES)[number];
-
-interface RowItemProps {
-  row: StudentSetRow;
-  now: number;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function rowLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(rowLoaders)) {
-    if (!key.endsWith(ROW_SOURCE)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadRowItem(): Promise<(props: RowItemProps) => ReactElement> {
-  const load = rowLoader();
-  expect(typeof load, `${ROW_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${ROW_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${ROW_SOURCE} must be a module`);
-  const component = readField(imported, 'StudentSetRowItem');
-  expect(typeof component, 'StudentSetRowItem').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('StudentSetRowItem must be a function');
-  return component as (props: RowItemProps) => ReactElement;
-}
-
-function pageBootstrap(generatedAt: string): KryptonBootstrap {
-  return {
-    appName: 'Krypton',
-    siteName: 'Krypton OJ',
-    locale: 'zh-CN',
-    theme: 'light',
-    generatedAt,
-    user: { id: 7, name: 'student', signedIn: true } as KryptonBootstrap['user'],
-    domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
-    urls: { home: '/', training: '/problem-sets' } as KryptonBootstrap['urls'],
-    udict: {},
-    page: { templateName: 'student_sets.html', data: {} },
-  };
-}
 
 function paperRow(overrides: Partial<ContestRow> = {}): ContestRow {
   return {
@@ -189,24 +136,8 @@ function applyViewport(width: number) {
   })) as unknown as typeof window.matchMedia;
 }
 
-function pinClock(systemMs: number) {
-  vi.useFakeTimers();
-  vi.setSystemTime(systemMs);
-}
-
-async function flushClock() {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
-}
-
-async function renderRow(row: StudentSetRow, now = NOW) {
-  const StudentSetRowItem = await loadRowItem();
-  return render(
-    <BootstrapProvider bootstrap={pageBootstrap(new Date(NOW).toISOString())}>
-      <StudentSetRowItem row={row} now={now} />
-    </BootstrapProvider>,
-  );
+function renderRow(row: StudentSetRow, now = NOW) {
+  return render(<StudentSetRowItem row={row} now={now} />);
 }
 
 function innermostIncluding(text: string): HTMLElement {
@@ -261,19 +192,18 @@ afterEach(() => {
 
 describe('student set row', () => {
   it('shows an in-progress paper as 01:12:30 with a tabular countdown and one action link', async () => {
-    pinClock(SKEW);
     const row = paperRow();
     const view = studentSetRowView(row, NOW);
     if (view.action === null || view.sub === null) throw new TypeError('paper in progress has an action and a sub line');
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const user = userEvent.setup();
     const navigated: HTMLAnchorElement[] = [];
     const onClick = (event: Event) => {
+      event.preventDefault();
       navigated.push(...anchorsIn(event));
     };
     window.addEventListener('click', onClick, true);
     try {
-      await renderRow(row);
-      await flushClock();
+      renderRow(row);
 
       expectCountdown('01:12:30', 'text-fg');
       expect(screen.getAllByText(/剩余/).length).toBeGreaterThan(0);
@@ -306,19 +236,20 @@ describe('student set row', () => {
     }
   });
 
-  it('advances the countdown by one second', async () => {
-    pinClock(NOW);
-    await renderRow(paperRow());
-    await flushClock();
+  it('uses the parent clock without installing a timer or a global test adapter', () => {
+    vi.useFakeTimers();
+    const jestBefore = Reflect.get(globalThis, 'jest');
+    const row = paperRow();
+    const view = renderRow(row);
     expect(screen.getByText(/01:12:30/)).toBeInTheDocument();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(SECOND_MS);
-    });
+    expect(Reflect.get(globalThis, 'jest')).toBe(jestBefore);
+    view.rerender(<StudentSetRowItem row={row} now={NOW + SECOND_MS} />);
     expect(screen.getByText(/01:12:29/)).toBeInTheDocument();
+    view.rerender(<StudentSetRowItem row={row} now={NOW + REMAINING_MS} />);
+    expect(screen.getByText('作答时间已到')).toBeInTheDocument();
   });
 
-  it('colors the countdown by the five-minute and one-minute boundaries', async () => {
-    pinClock(NOW);
+  it('colors the countdown by the five-minute and one-minute boundaries', () => {
     const samples: { remainingMs: number; tone: CountdownTone }[] = [
       { remainingMs: FIVE_MIN_MS + SECOND_MS, tone: 'text-fg' },
       { remainingMs: FIVE_MIN_MS, tone: 'text-warning-fg' },
@@ -327,68 +258,57 @@ describe('student set row', () => {
     ];
     for (const sample of samples) {
       const row = paperRow({ personalEndAt: new Date(NOW + sample.remainingMs).toISOString() });
-      const view = await renderRow(row);
-      await flushClock();
+      const view = renderRow(row);
       expectCountdown(clockText(sample.remainingMs), sample.tone);
       view.unmount();
     }
   });
 
-  it('mutes the title when the row is done', async () => {
-    pinClock(SKEW);
+  it('mutes the title when the row is done', () => {
     const row = paperRow({
       title: DONE_TITLE,
       finalized: true,
       done: true,
       progress: { answered: 20 },
     });
-    await renderRow(row);
-    await flushClock();
+    renderRow(row);
     expect(innermostIncluding(DONE_TITLE).classList.contains('text-fg-muted')).toBe(true);
   });
 
-  it('omits the button when the view has no action', async () => {
-    pinClock(SKEW);
+  it('omits the button when the view has no action', () => {
     const row = paperRow({ id: NO_ACTION_ID, title: '没有按钮的试卷' });
     const view = studentSetRowView(row, NOW);
     expect(view.action).toBeNull();
-    const rendered = await renderRow(row);
-    await flushClock();
+    const rendered = renderRow(row);
     expect(rendered.container.querySelector('[data-slot="button"]')).toBeNull();
     const links = within(rendered.container).getAllByRole('link');
     expect(links).toHaveLength(1);
     expect(links[0]?.getAttribute('href')).toBe(row.href);
   });
 
-  it('truncates the title with min-w-0 at a 360px viewport', async () => {
-    pinClock(SKEW);
+  it('truncates the title with min-w-0 at a 360px viewport', () => {
     applyViewport(360);
     const row = paperRow({ title: LONG_TITLE });
-    await renderRow(row);
-    await flushClock();
+    renderRow(row);
     const title = innermostIncluding(LONG_TITLE);
     expect(window.innerWidth).toBe(360);
     expect(title.classList.contains('min-w-0')).toBe(true);
     expect(title.classList.contains('truncate')).toBe(true);
   });
 
-  it('paints a warning sub in text-warning-fg', async () => {
-    pinClock(SKEW);
+  it('paints a warning sub in text-warning-fg', () => {
     const row = homeworkPastDue();
     const view = studentSetRowView(row, NOW);
     if (view.sub === null || view.sub.tone !== 'warning') throw new TypeError('overdue homework has a warning sub');
-    await renderRow(row);
-    await flushClock();
+    renderRow(row);
     expect(innermostIncluding(view.sub.text).classList.contains('text-warning-fg')).toBe(true);
   });
 
-  it('adds a progress bar on a practice row', async () => {
-    pinClock(SKEW);
+  it('adds a progress bar on a practice row', () => {
     const row = practiceRow();
     const view = studentSetRowView(row, NOW);
     if (view.progress === null || view.progress.ratio === null) throw new TypeError('practice progress has a ratio');
-    await renderRow(row);
-    await flushClock();
+    renderRow(row);
     expect(screen.getByText(view.progress.text)).toBeInTheDocument();
     const bar = screen.getByRole('progressbar');
     expect(bar.getAttribute('aria-valuenow')).toBe(String(Math.round(view.progress.ratio * 100)));

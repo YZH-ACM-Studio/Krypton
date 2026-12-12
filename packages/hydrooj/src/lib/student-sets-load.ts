@@ -63,6 +63,7 @@ export interface StudentSetsActor {
 }
 
 export interface StudentSetsQuery {
+    view?: 'home';
     tab?: unknown;
     page?: unknown;
     q?: unknown;
@@ -344,7 +345,7 @@ export async function loadStudentSets(
     hrefs: StudentSetHrefs,
     now: Date,
     buildScopedProgress?: PracticeProgressBuilder,
-): Promise<StudentSetsBody> {
+): Promise<StudentSetsBody | { view: 'home'; rows: ContestRow[] }> {
     if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new TypeError('now must be a Date');
     const requestedTab = optionalEnum(query.tab, TABS, 'tab');
     const endedType = optionalEnum(query.type, ENDED_TYPES, 'type') ?? 'all';
@@ -369,6 +370,7 @@ export async function loadStudentSets(
         ...(await loadDocs('homework', 'open', 'all')),
     ];
     const openRows = await serializeVisibleContests(domainId, actor._id, openDocs, hrefs, now, visibility.permissionsFor);
+    if (query.view === 'home') return { view: 'home', rows: openRows };
     const contestRunning = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'running');
     const contestUpcoming = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'upcoming');
     const teams = visibility.contestClass === 'teacher' ? [] : await loadTeamRows(domainId, actor._id, hrefs);

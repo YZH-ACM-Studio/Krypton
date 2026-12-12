@@ -860,6 +860,8 @@ afterEach(() => {
 
 describe('teach list page', () => {
   it('switches to the shared calendar component and back without changing student preference', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime('2026-10-24T00:00:00Z');
     localStorage.setItem('krypton:problem-sets-view', 'list');
     const requests: URL[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -869,13 +871,15 @@ describe('teach list page', () => {
         view: 'calendar', from: url.searchParams.get('from'), to: url.searchParams.get('to'), rows: [],
       }), { headers: { 'Content-Type': 'application/json' } });
     }));
-    await renderList(mineFixture());
+    await renderList(mineFixture(), '2026-10-25T15:59:00Z');
+    vi.setSystemTime('2026-10-24T00:02:00Z');
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: '日历' }));
     await waitFor(() => expect(requests).toHaveLength(1));
     expect(requests[0]?.pathname).toBe('/teach');
     expect(requests[0]?.searchParams.get('view')).toBe('calendar');
     expect(requests[0]?.searchParams.get('scope')).toBe('mine');
+    expect(requests[0]?.searchParams.get('from')).toBe('2026-10-25T16:00:00.000Z');
     expect(screen.queryByRole('table')).toBeNull();
     expect(localStorage.getItem('krypton:teach-sets-view')).toBe('calendar');
     expect(localStorage.getItem('krypton:problem-sets-view')).toBe('list');

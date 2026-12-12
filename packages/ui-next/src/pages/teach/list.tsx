@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEven
 import { CalendarDays, Copy, FileSpreadsheet, List, MoreHorizontal, Plus } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { downloadBlob } from '@/lib/download-zip';
-import { examServerClock } from '@/lib/exam-server-clock';
+import { examServerClock, useClockNow, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatRelativeTime } from '@/lib/format';
 import { buildXlsx } from '@/lib/xlsx';
 import { Alert } from '@/components/ui/alert';
@@ -617,6 +617,11 @@ function scopeTabs(payload: TeachListPayload): MiniTabItem<ListScope>[] {
   return items;
 }
 
+function TeachCalendar({ clock, endpoint }: { clock: ExamServerClock; endpoint: string }) {
+  const now = useClockNow(clock);
+  return <CalendarView now={now} endpoint={endpoint} teacher />;
+}
+
 export function TeachListPage() {
   const bootstrap = useBootstrap();
   const payload = parseTeachListPayload(bootstrap.page.data);
@@ -804,7 +809,7 @@ export function TeachListPage() {
           {exportError !== null ? <Alert tone="danger">{exportError}</Alert> : null}
         </div>
       ) : null}
-      {calendar ? <CalendarView key={listHref(query)} endpoint={listHref(query)} teacher /> : payload.filter.type === 'practice' ? (
+      {calendar ? <TeachCalendar key={listHref(query)} clock={serverClock} endpoint={listHref(query)} /> : payload.filter.type === 'practice' ? (
         <>
           {rowsEmpty ? <Panel flush><ListEmpty payload={payload} creatable={creatable} /></Panel> : (
             <PracticeCards payload={payload} onPreview={(row) => setPreview({ type: row.type, id: row.id })} />

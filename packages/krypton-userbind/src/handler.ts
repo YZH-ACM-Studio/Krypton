@@ -1120,126 +1120,62 @@ class UserBindApplicationsHandler extends Handler {
  * actions require sign-in.
  */
 class BindLandingHandler extends Handler {
-    async prepare() {
-        // Anonymous OK on GET; POST checks below.
-    }
-
     @param('token', Types.String)
-    async get(_: any, token: string) {
-        const tokenDoc = await bindTokensColl.findOne({ _id: token });
-        if (!tokenDoc) {
-            this.response.template = 'user_bind_landing.html';
-            this.response.body = {
-                token,
-                signedIn: this.user._id !== 0,
-                error: 'invalid_token',
-                errorMessage: '邀请链接无效或已过期。',
-                kind: null,
-            };
-            return;
-        }
-        if (tokenDoc.expiresAt && tokenDoc.expiresAt < new Date()) {
-            this.response.template = 'user_bind_landing.html';
-            this.response.body = {
-                token,
-                signedIn: this.user._id !== 0,
-                error: 'expired',
-                errorMessage: '邀请链接已过期。',
-                kind: tokenDoc.kind,
-            };
-            return;
-        }
-        if (tokenDoc.kind === 'student') {
-            if (tokenDoc.used) {
-                this.response.template = 'user_bind_landing.html';
-                this.response.body = {
-                    token,
-                    signedIn: this.user._id !== 0,
-                    error: 'used',
-                    errorMessage: '邀请链接已被使用。',
-                    kind: 'student',
-                };
-                return;
-            }
-            const student = await studentsColl.findOne({ _id: tokenDoc.studentRecordId });
-            const school = student ? await schoolsColl.findOne({ _id: student.schoolId }) : null;
-            const groups = student && student.groupIds.length > 0 ? await userGroupsColl.find({ _id: { $in: student.groupIds } }).toArray() : [];
-            const inviterUser = await UserModel.getById(this.domain?._id || 'system', tokenDoc.createdBy).catch(() => null);
-            this.response.template = 'user_bind_landing.html';
-            this.response.body = {
-                token,
-                signedIn: this.user._id !== 0,
-                kind: 'student',
-                student: student
-                    ? {
-                          _id: student._id,
-                          studentId: student.studentId,
-                          realName: student.realName,
-                          boundUserId: student.boundUserId,
-                      }
-                    : null,
-                school: school ? { _id: school._id, name: school.name } : null,
-                groups: groups.map((g) => ({ _id: g._id, name: g.name })),
-                inviter: inviterUser ? { uid: inviterUser._id, uname: inviterUser.uname } : null,
-                tokenInfo: {
-                    createdAt: tokenDoc.createdAt,
-                    expiresAt: tokenDoc.expiresAt,
-                    used: tokenDoc.used,
-                },
-            };
-            return;
-        }
-        if (tokenDoc.kind === 'school') {
-            const school = await schoolsColl.findOne({ _id: tokenDoc.schoolId });
-            const inviterUser = await UserModel.getById(this.domain?._id || 'system', tokenDoc.createdBy).catch(() => null);
-            this.response.template = 'user_bind_landing.html';
-            this.response.body = {
-                token,
-                signedIn: this.user._id !== 0,
-                kind: 'school',
-                school: school ? { _id: school._id, name: school.name } : null,
-                inviter: inviterUser ? { uid: inviterUser._id, uname: inviterUser.uname } : null,
-                tokenInfo: { createdAt: tokenDoc.createdAt, expiresAt: tokenDoc.expiresAt },
-            };
-            return;
-        }
-        if (tokenDoc.kind === 'user_group') {
-            const group = await userGroupsColl.findOne({ _id: tokenDoc.userGroupId });
-            // 归档组的既有永久邀请链接在落地页 GET 即拒绝（PLAN §9）。
-            if (group?.archivedAt) {
-                this.response.template = 'user_bind_landing.html';
-                this.response.body = {
-                    token,
-                    signedIn: this.user._id !== 0,
-                    error: 'group_archived',
-                    errorMessage: '该邀请对应的用户组已归档，无法加入。',
-                    kind: 'user_group',
-                };
-                return;
-            }
-            const school = group ? await schoolsColl.findOne({ _id: group.schoolId }) : null;
-            const inviterUser = await UserModel.getById(this.domain?._id || 'system', tokenDoc.createdBy).catch(() => null);
-            this.response.template = 'user_bind_landing.html';
-            this.response.body = {
-                token,
-                signedIn: this.user._id !== 0,
-                kind: 'user_group',
-                group: group ? { _id: group._id, name: group.name, schoolId: group.schoolId } : null,
-                school: school ? { _id: school._id, name: school.name } : null,
-                inviter: inviterUser ? { uid: inviterUser._id, uname: inviterUser.uname } : null,
-                tokenInfo: { createdAt: tokenDoc.createdAt, expiresAt: tokenDoc.expiresAt },
-            };
-            return;
-        }
-        // Unknown kind
+    async get({ domainId }: { domainId: string }, token: string) {
+        const invitation = await bindTokensColl.findOne({ _id: token });
         this.response.template = 'user_bind_landing.html';
-        this.response.body = {
-            token,
-            signedIn: this.user._id !== 0,
-            error: 'unknown_kind',
-            errorMessage: '邀请链接类型未知。',
-            kind: null,
+        const page = { token, signedIn: this.user._id !== 0 };
+        if (!invitation) {
+            this.response.body = { ...page, kind: null, error: 'invalid_token', errorMessage: '邀请链接无效或已过期。' };
+            return;
+        }
+        const { kind, createdAt, expiresAt, createdBy, used } = invitation;
+        if (expiresAt && expiresAt < new Date()) {
+            this.response.body = { ...page, kind, error: 'expired', errorMessage: '邀请链接已过期。' };
+            return;
+        }
+        if (kind === 'student' && used) {
+            this.response.body = { ...page, kind, error: 'used', errorMessage: '邀请链接已被使用。' };
+            return;
+        }
+        if (kind !== 'student' && kind !== 'school' && kind !== 'user_group') {
+            this.response.body = { ...page, kind: null, error: 'unknown_kind', errorMessage: '邀请链接类型未知。' };
+            return;
+        }
+
+        const group = kind === 'user_group' ? await userGroupsColl.findOne({ _id: invitation.userGroupId }) : null;
+        if (group?.archivedAt) {
+            this.response.body = { ...page, kind, error: 'group_archived', errorMessage: '该邀请对应的用户组已归档，无法加入。' };
+            return;
+        }
+        const student = kind === 'student' ? await studentsColl.findOne({ _id: invitation.studentRecordId }) : null;
+        const schoolId = kind === 'school' ? invitation.schoolId : student?.schoolId ?? group?.schoolId;
+        const [school, inviter, groups] = await Promise.all([
+            schoolId ? schoolsColl.findOne({ _id: schoolId }) : null,
+            UserModel.getById(domainId, createdBy),
+            student?.groupIds.length ? userGroupsColl.find({ _id: { $in: student.groupIds } }).toArray() : [],
+        ]);
+        const common = {
+            ...page,
+            kind,
+            school: school ? { _id: school._id, name: school.name } : null,
+            inviter: inviter ? { uid: inviter._id, uname: inviter.uname } : null,
+            tokenInfo: { createdAt, expiresAt },
         };
+        if (kind === 'student') {
+            this.response.body = {
+                ...common,
+                student: student
+                    ? { _id: student._id, studentId: student.studentId, realName: student.realName, boundUserId: student.boundUserId }
+                    : null,
+                groups: groups.map(({ _id, name }) => ({ _id, name })),
+                tokenInfo: { ...common.tokenInfo, used },
+            };
+        } else if (kind === 'user_group') {
+            this.response.body = { ...common, group: group ? { _id: group._id, name: group.name, schoolId: group.schoolId } : null };
+        } else {
+            this.response.body = common;
+        }
     }
 
     /**

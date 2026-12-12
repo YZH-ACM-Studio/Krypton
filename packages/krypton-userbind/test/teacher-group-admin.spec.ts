@@ -518,6 +518,81 @@ function assertScope(actorId: number, schoolId: ObjectId) {
     ]);
 }
 
+describe('binding invitation landing page', () => {
+    const tokens = collection('userbind.bind_tokens');
+    const createdAt = new Date('2026-01-01');
+    const base = { domainId, createdAt, expiresAt: null, createdBy: createdByUid, used: false };
+    let Landing: new () => RecordingHandler & { get(args: { domainId: string }, token: string): Promise<void> };
+
+    before(() => {
+        loadHandlers().applyHandlers({
+            on() {},
+            Route(name: string, route: string, ctor: typeof Landing) {
+                if (name === 'user_bind_landing') Landing = ctor;
+            },
+        });
+    });
+
+    beforeEach(() => {
+        for (const coll of collections.values()) coll.clear();
+        users.clear();
+        lookups.length = 0;
+    });
+
+    async function open(token: string) {
+        const page = Object.assign(new Landing(), { domain: { _id: domainId } });
+        await page.get({ domainId }, token);
+        expect(page.response.template).to.equal('user_bind_landing.html');
+        return page.response.body;
+    }
+
+    it('projects each invitation kind without exposing the inviter profile', async () => {
+        rememberUser(createdByUid);
+        const school = await insertSchool();
+        const group = await insertGroup(school._id);
+        const student = { _id: new ObjectId(), studentId: 'A', realName: '甲', boundUserId: null };
+        await collection('userbind.students').insertOne({ ...student, schoolId: school._id, groupIds: [group._id] });
+        const common = {
+            signedIn: false,
+            inviter: { uid: createdByUid, uname: 'alice' },
+            school: { _id: school._id, name: school.name },
+            tokenInfo: { createdAt, expiresAt: null },
+        };
+        const label = { _id: group._id, name: group.name };
+        await tokens.insertOne({ ...base, _id: 's', kind: 'school', schoolId: school._id });
+        await tokens.insertOne({ ...base, _id: 'g', kind: 'user_group', userGroupId: group._id });
+        await tokens.insertOne({ ...base, _id: 'u', kind: 'student', studentRecordId: student._id });
+        expect(await open('s')).to.deep.equal({ ...common, token: 's', kind: 'school' });
+        expect(await open('g')).to.deep.equal({ ...common, token: 'g', kind: 'user_group', group: { ...label, schoolId: school._id } });
+        expect(await open('u')).to.deep.equal({
+            ...common, token: 'u', kind: 'student', student, groups: [label], tokenInfo: { ...common.tokenInfo, used: false },
+        });
+        expect(lookups).to.deep.equal(Array.from({ length: 3 }, () => ({ domainId, uid: createdByUid })));
+    });
+
+    it('rejects invalid invitations before looking up the inviter', async () => {
+        const group = await insertGroup(new ObjectId(), { archivedAt: createdAt });
+        await tokens.insertOne({ ...base, _id: 'expired', kind: 'school', expiresAt: createdAt });
+        await tokens.insertOne({ ...base, _id: 'used', kind: 'student', used: true });
+        await tokens.insertOne({ ...base, _id: 'archived', kind: 'user_group', userGroupId: group._id });
+        await tokens.insertOne({ ...base, _id: 'unknown', kind: 'invalid' });
+        expect((await open('missing')).error).to.equal('invalid_token');
+        expect((await open('expired')).error).to.equal('expired');
+        expect((await open('used')).error).to.equal('used');
+        expect((await open('archived')).error).to.equal('group_archived');
+        expect((await open('unknown')).error).to.equal('unknown_kind');
+        expect(lookups).to.have.length(0);
+    });
+
+    it('distinguishes a removed inviter from a failed account lookup', async (t) => {
+        await tokens.insertOne({ ...base, _id: 's', kind: 'school', schoolId: new ObjectId() });
+        expect((await open('s')).inviter).to.equal(null);
+        const failure = new Error('account lookup failed');
+        t.mock.method(users, 'get', () => { throw failure; });
+        expect(await rejectionOf(() => open('s'))).to.equal(failure);
+    });
+});
+
 describe('admin teacher group operations', { concurrency: false }, () => {
     before(() => {
         const loaded = loadHandlers();

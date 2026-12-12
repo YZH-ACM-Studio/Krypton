@@ -53,7 +53,10 @@ describe('rankboard award imports', () => {
 
     beforeEach(async () => {
         const students = client.db('rankboard_imports').collection('userbind.students');
-        await Promise.all([db.peopleColl.deleteMany({}), db.importBatchesColl.deleteMany({}), students.deleteMany({})]);
+        await Promise.all([
+            db.peopleColl.deleteMany({}), db.importBatchesColl.deleteMany({}), students.deleteMany({}),
+            db.configColl.deleteMany({}), db.awardTypesColl.deleteMany({}),
+        ]);
         await students.insertMany([studentA, { ...studentB, _id: new ObjectId(), domainId: 'other' }]);
     });
 
@@ -61,6 +64,30 @@ describe('rankboard award imports', () => {
         assert.equal((await model.importAwardsBatch([award], actor)).ok, 1);
         assert.equal((await model.importAwardsBatch([award], actor, { schoolId: schoolA })).ok, 0);
         assert.equal((await model.getPersonByStudent(studentA._id))?.awards.length, 1);
+    });
+
+    it('keeps the ranking and stored legacy fields when an old board is read and edited', async () => {
+        const database = client.db('rankboard_imports');
+        const config = database.collection<{ _id: string; decayFactor?: number; baseScore: number }>('rankboard.config');
+        const types = database.collection('rankboard.award_types');
+        assert.equal((await model.importAwardsBatch([{ ...award, liveRank: 87 }], actor)).ok, 1);
+        await database.collection('userbind.students').insertOne(studentB);
+        const silver = { ...award, type: 'icpc_silver', liveRank: 1 };
+        assert.equal((await model.importAwardsBatch([silver], actor, { schoolId: schoolB })).ok, 1);
+        assert.equal((await types.findOne({ key: award.type }))?.useRankDecay, undefined);
+        await config.insertOne({ _id: 'global', baseScore: 100, decayFactor: 0.8 });
+        await types.updateOne({ key: award.type }, { $set: { useRankDecay: true } });
+        const board = await model.listLeaderboard();
+        assert.deepEqual(board.map((row) => [row.rank, row.person.awards[0].liveRank, row.totalScore]), [[1, 87, 600], [2, 1, 400]]);
+        assert.deepEqual(board[0].awardScores, [600]);
+        assert.deepEqual(await model.getConfig(), { baseScore: 100 });
+        assert.ok((await model.listAwardTypes()).every((type) => !('useRankDecay' in type)));
+
+        await model.setConfig({ baseScore: 125 });
+        await model.upsertAwardType({ key: award.type, name: 'ICPC-金奖', weight: 6, order: 10 });
+        assert.equal((await model.listLeaderboard())[0].totalScore, 750);
+        assert.equal((await config.findOne({ _id: 'global' }))?.decayFactor, 0.8);
+        assert.equal((await types.findOne({ key: award.type }))?.useRankDecay, true);
     });
 
     it('reports an ambiguous line and uses the chosen school with or without automatic creation', async () => {

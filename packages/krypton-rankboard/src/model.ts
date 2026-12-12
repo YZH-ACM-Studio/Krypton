@@ -19,14 +19,13 @@ export const RANKBOARD_DOMAIN = 'system';
 export async function listAwardTypes(opts: { includeHidden?: boolean } = {}): Promise<AwardType[]> {
     await seedAwardTypesIfEmpty();
     const filter = opts.includeHidden ? {} : { hidden: { $ne: true } };
-    return await awardTypesColl.find(filter).sort({ order: 1 }).toArray();
+    return await awardTypesColl.find(filter, { projection: { useRankDecay: 0 } }).sort({ order: 1 }).toArray();
 }
 
 export async function upsertAwardType(input: {
     key: string;
     name: string;
     weight: number;
-    useRankDecay: boolean;
     order: number;
     hidden?: boolean;
 }): Promise<void> {
@@ -36,7 +35,6 @@ export async function upsertAwardType(input: {
             $set: {
                 name: input.name,
                 weight: input.weight,
-                useRankDecay: !!input.useRankDecay,
                 order: input.order,
                 hidden: !!input.hidden,
             },
@@ -499,32 +497,6 @@ async function rollbackFinishedBatch(batchId: ObjectId, actor: number) {
 /* ─── scoring + leaderboard ─── */
 
 /**
- * Computes the ranking-score contribution of one award.
- *
- * Derived from the legacy `CAUCOJRankBoard` algorithm (see
- * `dev/CAUCOJRankBoard/index.ts:233-248`) but with the ICPC/CCPC live-rank
- * decay deliberately **removed**:
- *
- *   score = weight × baseScore   (for every award type)
- *
- * Rationale: the original `weight * decayFactor^(liveRank-1)` decay
- * collapsed to 0 once `liveRank` was filled with real region/national
- * ranks (e.g. 47, 87) — which is how it ends up populated in production
- * today. The legacy OJ's screenshots produced non-zero ICPC scores only
- * because `liveRank` was empty back then; admins have since filled it in,
- * breaking the formula. We honor the displayed semantics (every award
- * worth its full weight) rather than the literal old code path.
- *
- * `award.liveRank` / `award.schoolRank` are preserved on the doc for UI
- * display ("现场 #87", "校内 #60") but no longer affect the score.
- * `award.score` (PAT exam grade) is also ignored — it's displayed
- * separately as the "实际考试得分".
- */
-export function computeAwardScore(_award: Award, type: AwardType, baseScore: number, _decayFactor: number): number {
-    return type.weight * baseScore;
-}
-
-/**
  * Parse the 天梯赛 edition year from an award's contest name. Prefers the
  * "YYYY年" prefix; falls back to the "第N届" edition (year = 2015 + N). Used
  * only as a fallback before the migration stamps `award.gpltYear`.
@@ -617,14 +589,10 @@ export async function listLeaderboard(): Promise<LeaderboardRow[]> {
             ? ((student.groupIds || []).map((gid: ObjectId) => groupMap.get(String(gid))?.name).filter((n: string | undefined) => !!n) as string[])
             : [];
         const udoc = student?.boundUserId ? (udocs as any)[student.boundUserId] : null;
-        // Legacy algorithm: each award is independent (no occurrence grouping).
-        let totalScore = 0;
-        const awardScores: number[] = (person.awards || []).map((award) => {
-            const t = typeMap.get(award.type);
-            if (!t) return 0;
-            const s = computeAwardScore(award, t, config.baseScore, config.decayFactor);
-            totalScore += s;
-            return s;
+        // 现场排名、校内排名和实际考试分数只用于展示。
+        const awardScores = (person.awards || []).map((award) => {
+            const type = typeMap.get(award.type);
+            return type ? type.weight * config.baseScore : 0;
         });
         return {
             person,
@@ -656,8 +624,8 @@ export async function listLeaderboard(): Promise<LeaderboardRow[]> {
                       avatarUrl: (udoc as any).avatarUrl || '',
                   }
                 : null,
-            totalScore,
-            awardCount: (person.awards || []).length,
+            totalScore: awardScores.reduce((total, score) => total + score, 0),
+            awardCount: awardScores.length,
             rank: 0, // assigned below
             awardScores,
         };

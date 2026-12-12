@@ -46,7 +46,6 @@ interface AwardType {
   key: string;
   name: string;
   weight: number;
-  useRankDecay: boolean;
   hidden: boolean;
   order: number;
   builtin: boolean;
@@ -397,7 +396,7 @@ export function RankBoardMainPage() {
   const data = useBootstrap().page.data as {
     rows: LeaderboardRow[];
     awardTypes: AwardType[];
-    config: { baseScore: number; decayFactor: number };
+    config: { baseScore: number };
   };
   const typeMap = useMemo(() => new Map(data.awardTypes.map((type) => [type.key, type])), [data.awardTypes]);
 
@@ -548,7 +547,7 @@ export function RankBoardMainPage() {
     <Page width="full">
       <PageHeader
         title="中国民航大学荣誉榜"
-        description={`共 ${data.rows.length} 人 · 基础分 ${data.config.baseScore} · 衰减 ${data.config.decayFactor}`}
+        description={`共 ${data.rows.length} 人 · 基础分 ${data.config.baseScore}`}
         actions={(
           <Button asChild variant="secondary" size="sm">
             <a href="/rankboard/gallery">荣誉照片墙</a>

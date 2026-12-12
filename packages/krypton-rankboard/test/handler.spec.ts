@@ -53,7 +53,7 @@ const calls: MutationCalls = {
     updatePerson: [],
 };
 
-let config = { baseScore: 100, decayFactor: 0.5 };
+let config = { baseScore: 100 };
 const reads = {
     getConfig: 0,
     getPerson: 0,
@@ -175,7 +175,7 @@ const modelStub = {
         calls.rollbackImportBatch.push({ id, actor });
         return { pulled: 3 };
     },
-    async setConfig(next: { baseScore: number; decayFactor: number }) {
+    async setConfig(next: { baseScore: number }) {
         calls.setConfig.push(next);
         config = { ...next };
     },
@@ -386,7 +386,7 @@ function mutationCount() {
 beforeEach(() => {
     for (const entries of Object.values(calls)) entries.length = 0;
     for (const key of Object.keys(reads) as Array<keyof typeof reads>) reads[key] = 0;
-    config = { baseScore: 100, decayFactor: 0.5 };
+    config = { baseScore: 100 };
 });
 
 describe('framework operation dispatch contract', () => {
@@ -484,7 +484,7 @@ describe('rankboard handler operation contract', () => {
         expect(response.redirect).to.equal('/admin/rankboard?section=people');
     });
 
-    it('postConfig persists one merged config and redirects', async () => {
+    it('postConfig saves only the base score from an old form without reading the previous settings', async () => {
         const response = await dispatch(
             'admin_rankboard',
             {
@@ -496,8 +496,15 @@ describe('rankboard handler operation contract', () => {
         );
 
         expect(response.status).to.equal(200);
-        expect(calls.setConfig).to.deep.equal([{ baseScore: 125, decayFactor: 0.8 }]);
+        expect(calls.setConfig).to.deep.equal([{ baseScore: 125 }]);
+        expect(reads.getConfig).to.equal(0);
         expect(response.redirect).to.equal('/admin/rankboard?section=settings');
+    });
+
+    it('rejects a config update with only the obsolete factor', async () => {
+        const response = await dispatch('admin_rankboard', { operation: 'config', decayFactor: '0.8' }, makeUser('manage'));
+        expect(response.body.error.name).to.equal('ValidationError');
+        expect(calls.setConfig).to.have.lengthOf(0);
     });
 
     it('postRollbackBatch rolls one batch back and reports its write count', async () => {
@@ -551,7 +558,7 @@ describe('rankboard handler operation contract', () => {
         expect(response.body.report.ok).to.equal(1);
     });
 
-    it('postUpsert writes one complete award type and redirects', async () => {
+    it('postUpsert writes an award type without the obsolete switch from an old form', async () => {
         const response = await dispatch(
             'admin_rankboard_awards',
             {
@@ -572,7 +579,6 @@ describe('rankboard handler operation contract', () => {
                 key: 'custom_award',
                 name: '自定义奖项',
                 weight: 1.5,
-                useRankDecay: true,
                 order: 20,
                 hidden: true,
             },
@@ -732,7 +738,7 @@ describe('rankboard management GET capability and section contract', () => {
         expect(response.body.section).to.equal('settings');
         expect(response.body.canImport).to.equal(true);
         expect(response.body.canManage).to.equal(true);
-        expect(response.body.config).to.deep.equal({ baseScore: 100, decayFactor: 0.5 });
+        expect(response.body.config).to.deep.equal({ baseScore: 100 });
     });
 
     it('rejects unknown sections instead of silently choosing a view', async () => {

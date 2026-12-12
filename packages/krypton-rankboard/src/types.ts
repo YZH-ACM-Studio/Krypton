@@ -11,11 +11,6 @@ export interface AwardType {
     name: string;
     /** Base score multiplier (default 1.0). Per-type editable. */
     weight: number;
-    /**
-     * When true, the formula applies decayFactor^(liveRank-1) to the weight
-     * before multiplying by baseScore. ICPC/CCPC use this; PAT/天梯赛 don't.
-     */
-    useRankDecay: boolean;
     /** Soft-delete flag. Hidden types still resolve on existing awards. */
     hidden: boolean;
     order: number;
@@ -117,28 +112,9 @@ export interface PersonRecord {
     createdBy: number;
 }
 
-/**
- * GlobalConfig — single doc with `_id: 'global'`. baseScore and decayFactor
- * are referenced by the scoring formula at read-time.
- */
 export interface RankBoardConfig {
     _id: 'global';
     baseScore: number;
-    /**
-     * Multiplier applied to each *subsequent* occurrence of the same
-     * award type for a given person. The most recent award keeps full
-     * weight; the second-most-recent gets `weight * decayFactor`, the
-     * third `weight * decayFactor^2`, and so on — floored at `minRate`.
-     *
-     * Recommended: ~0.7 (each repeat keeps 70% of the previous).
-     */
-    decayFactor: number;
-    /**
-     * Floor multiplier — `decayFactor^N` is clamped to at least this
-     * value so that repeat awards never decay to zero. Default 0.3
-     * (every repeat is worth at least 30% of the full weight).
-     */
-    minRate?: number;
     updatedAt: Date;
 }
 

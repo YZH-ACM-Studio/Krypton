@@ -2,7 +2,8 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
-import { AdminRankBoardListPage, AdminRankBoardPersonPage } from '../src/pages/rankboard/admin.tsx';
+import { AdminAwardTypesPage, AdminRankBoardListPage, AdminRankBoardPersonPage } from '../src/pages/rankboard/admin.tsx';
+import { RankBoardMainPage } from '../src/pages/rankboard/index.tsx';
 
 function renderPage(templateName: string, data: unknown, Page: typeof AdminRankBoardListPage) {
   const bootstrap: KryptonBootstrap = {
@@ -36,6 +37,39 @@ function renderImports() {
   };
   renderPage('admin_rankboard.html', data, AdminRankBoardListPage);
 }
+
+describe('荣誉榜计分设置', () => {
+  const config = { baseScore: 125, decayFactor: 0.8 };
+  const gold = { _id: 'gold', key: 'icpc_gold', name: '金奖', weight: 6, order: 10, useRankDecay: true };
+
+  it('公开页只展示生效的基础分', () => {
+    renderPage('rankboard_main.html', { config, rows: [], awardTypes: [gold] }, RankBoardMainPage);
+    expect(screen.getByText(/基础分 125/)).toBeInTheDocument();
+    expect(screen.queryByText(/衰减/)).not.toBeInTheDocument();
+  });
+
+  it('编辑计分参数时只提交基础分', async () => {
+    const user = userEvent.setup();
+    renderPage('admin_rankboard.html', { section: 'settings', canImport: true, canManage: true, config }, AdminRankBoardListPage);
+    const input = screen.getByRole('spinbutton', { name: /基础分/ });
+    await user.clear(input);
+    await user.type(input, '120');
+    expect(Object.fromEntries(new FormData(input.closest('form')!))).toEqual({ operation: 'config', baseScore: '120' });
+    expect(screen.queryByText(/衰减/)).not.toBeInTheDocument();
+  });
+
+  it('编辑历史奖项时保留权重、排序和隐藏功能', async () => {
+    const user = userEvent.setup();
+    renderPage('admin_rankboard_awards.html', { types: [gold], canManage: true }, AdminAwardTypesPage);
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    expect(screen.queryByText(/衰减/)).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText(/隐藏（/));
+    const form = screen.getByRole('button', { name: '保存' }).closest('form')!;
+    expect(Object.fromEntries(new FormData(form))).toEqual({
+      operation: 'upsert', key: 'icpc_gold', name: '金奖', weight: '6', order: '10', hidden: 'true',
+    });
+  });
+});
 
 describe('荣誉榜批量导入', () => {
   it('列出每个冲突行，只给已完成和已中断的批次提供回滚', () => {

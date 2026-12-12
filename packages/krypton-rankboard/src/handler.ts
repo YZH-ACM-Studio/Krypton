@@ -228,17 +228,10 @@ class AdminRankBoardListHandler extends AdminBase {
         this.response.redirect = `${this.url('admin_rankboard')}?section=people`;
     }
 
-    @param('baseScore', Types.Float, true)
-    @param('decayFactor', Types.Float, true)
-    async postConfig(_ctx: any, baseScore?: number, decayFactor?: number) {
+    @param('baseScore', Types.Float)
+    async postConfig(_ctx: any, baseScore: number) {
         this.checkStructuralOp();
-        if (baseScore != null || decayFactor != null) {
-            const current = await getConfig();
-            await setConfig({
-                baseScore: baseScore ?? current.baseScore,
-                decayFactor: decayFactor ?? current.decayFactor,
-            });
-        }
+        await setConfig({ baseScore });
         this.response.redirect = `${this.url('admin_rankboard')}?section=settings`;
     }
 
@@ -301,16 +294,14 @@ class AdminAwardTypesHandler extends AdminBase {
     @param('key', Types.String)
     @param('name', Types.String)
     @param('weight', Types.Float)
-    @param('useRankDecay', Types.Boolean, true)
     @param('order', Types.Int, true)
     @param('hidden', Types.Boolean, true)
-    async postUpsert(_ctx: any, key: string, name: string, weight: number, useRankDecay?: boolean, order?: number, hidden?: boolean) {
+    async postUpsert(_ctx: any, key: string, name: string, weight: number, order?: number, hidden?: boolean) {
         this.checkStructuralOp();
         await upsertAwardType({
             key,
             name,
             weight,
-            useRankDecay: !!useRankDecay,
             order: order || 100,
             hidden,
         });

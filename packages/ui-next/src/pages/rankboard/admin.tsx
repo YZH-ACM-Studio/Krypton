@@ -75,7 +75,6 @@ interface AwardType {
   key: string;
   name: string;
   weight: number;
-  useRankDecay: boolean;
   hidden: boolean;
   order: number;
   builtin: boolean;
@@ -421,7 +420,7 @@ export function AdminRankBoardListPage() {
   const data = useBootstrap().page.data as {
     section: 'people' | 'import' | 'settings';
     rows?: AdminRow[];
-    config?: { baseScore: number; decayFactor: number };
+    config?: { baseScore: number };
     report?: BatchImportReport;
     batches?: ImportBatch[];
     schools?: Array<{ _id: string; name: string }>;
@@ -455,7 +454,7 @@ export function AdminRankBoardListPage() {
       ? '维护荣誉榜人员及其奖项记录。'
       : data.section === 'import'
         ? '批量录入奖项，并在同一处追踪或回滚导入批次。'
-        : '调整荣誉榜的全局计分参数。';
+        : '每项荣誉按基础分乘以奖项权重计分。';
 
   return (
     <ModuleWorkspace
@@ -794,20 +793,13 @@ function BatchImportDialog({ onClose, schools }: { onClose: () => void; schools:
   );
 }
 
-function RankboardSettingsSection({ config }: { config: { baseScore: number; decayFactor: number } }) {
+function RankboardSettingsSection({ config }: { config: { baseScore: number } }) {
   return (
     <Panel title="计分参数">
       <form method="post" action="/admin/rankboard" className="space-y-5">
         <input type="hidden" name="operation" value="config" />
-        <FormField label="基础分（baseScore）" htmlFor="cfg-base" hint="所有奖项得分的乘数。默认 100。">
-          <Input id="cfg-base" name="baseScore" type="number" step="any" defaultValue={config.baseScore} />
-        </FormField>
-        <FormField
-          label="排名衰减系数（decayFactor）"
-          htmlFor="cfg-decay"
-          hint="对启用了 useRankDecay 的奖项：weight × decayFactor^(liveRank-1)。默认 0.5。"
-        >
-          <Input id="cfg-decay" name="decayFactor" type="number" step="any" min="0" max="1" defaultValue={config.decayFactor} />
+        <FormField label="基础分" htmlFor="cfg-base" required hint="默认为 100。修改后，已有奖项也会按新的基础分计分。">
+          <Input id="cfg-base" name="baseScore" type="number" step="any" defaultValue={config.baseScore} required />
         </FormField>
         <div className="flex justify-end border-t border-line-subtle pt-4">
           <Button type="submit" variant="primary">保存</Button>
@@ -832,7 +824,7 @@ export function AdminAwardTypesPage() {
     <ModuleWorkspace
       moduleTitle="荣誉管理"
       title="奖项类型"
-      description="维护奖项分类、权重和排名衰减规则。"
+      description="管理奖项名称、计分权重和显示顺序。"
       navItems={rankboardWorkspaceNav(data.canManage)}
       activeKey="awards"
       bypassPrivGate
@@ -850,7 +842,6 @@ export function AdminAwardTypesPage() {
               <TableHead className="pl-5">名称</TableHead>
               <TableHead className="w-48 font-mono text-xs">key</TableHead>
               <TableHead className="w-20 text-right">权重</TableHead>
-              <TableHead className="w-24 text-center">排名衰减</TableHead>
               <TableHead className="w-20 text-right">顺序</TableHead>
               <TableHead className="w-24 text-center">状态</TableHead>
               <TableHead className="w-32 pr-5 text-right">操作</TableHead>
@@ -866,15 +857,6 @@ export function AdminAwardTypesPage() {
                   <span className="block truncate" title={t.key}>{t.key}</span>
                 </TableCell>
                 <TableCell className="text-right font-mono text-sm tabular">{t.weight.toFixed(2)}</TableCell>
-                <TableCell className="text-center">
-                  {t.useRankDecay ? (
-                    <Badge tone="success" size="sm">
-                      启用
-                    </Badge>
-                  ) : (
-                    <span className="text-xs text-fg-subtle">—</span>
-                  )}
-                </TableCell>
                 <TableCell className="text-right text-xs text-fg-subtle tabular">{t.order}</TableCell>
                 <TableCell className="text-center">
                   {t.hidden ? (
@@ -930,7 +912,6 @@ function AwardTypeDialog({ type, onClose }: { type: AwardType | null; onClose: (
   const [key, setKey] = useState(type?.key || '');
   const [name, setName] = useState(type?.name || '');
   const [weight, setWeight] = useState(type?.weight ?? 1.0);
-  const [useRankDecay, setUseRankDecay] = useState(!!type?.useRankDecay);
   const [order, setOrder] = useState(type?.order || 100);
   const [hidden, setHidden] = useState(!!type?.hidden);
 
@@ -976,10 +957,6 @@ function AwardTypeDialog({ type, onClose }: { type: AwardType | null; onClose: (
                 <Input id="aw-order" name="order" type="number" value={order} onChange={(e) => setOrder(Number(e.target.value))} />
               </FormField>
             </FormRow>
-            <label className="flex items-center gap-2 text-sm text-fg">
-              <Switch name="useRankDecay" value="true" checked={useRankDecay} onChange={(e) => setUseRankDecay(e.target.checked)} />
-              启用排名衰减（weight × decayFactor^(liveRank-1)）
-            </label>
             <label className="flex items-center gap-2 text-sm text-fg">
               <Switch name="hidden" value="true" checked={hidden} onChange={(e) => setHidden(e.target.checked)} />
               隐藏（已存在的奖项仍计分，但新建时不显示）

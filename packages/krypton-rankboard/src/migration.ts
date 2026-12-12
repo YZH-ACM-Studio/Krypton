@@ -2,7 +2,7 @@
  * Migration of legacy CAUCOJRankBoard data into the new schema.
  *
  *   rankboard.people  (legacy: { username, studentInfo, awards, ojProblems, ... })
- *   rankboard.config  (legacy: { weights: Record<typeName, weight>, params: { baseScore, decayFactor } })
+ *   rankboard.config  (legacy weights by award name and params.baseScore)
  *
  * Strategy:
  *   1. Read legacy `rankboard.people` (matching the legacy domainId).
@@ -10,7 +10,7 @@
  *      Parse `studentInfo` which is "学号 姓名" format. On match, port awards
  *      and employmentStatus into the new schema keyed by studentDocId.
  *      Unmatched rows are written to a CSV report saved in system settings.
- *   3. Read legacy `rankboard.config` → set baseScore/decayFactor and
+ *   3. Read legacy `rankboard.config` → set baseScore and
  *      align weights (by name → award type key) where possible.
  *
  * Defensive: if no legacy collections exist this is a no-op.
@@ -18,7 +18,7 @@
 import { Logger } from '@hydrooj/utils';
 import type { Context } from 'hydrooj';
 import { db, ObjectId, oncePerSetting } from 'hydrooj';
-import { awardTypesColl, configColl, peopleColl, seedAwardTypesIfEmpty } from './db';
+import { awardTypesColl, peopleColl, seedAwardTypesIfEmpty, setConfig } from './db';
 
 const logger = new Logger('rankboard.migration');
 const MIGRATION_FLAG = 'rankboard.migration_v1_done';
@@ -84,7 +84,7 @@ interface LegacyConfig {
     _id?: ObjectId;
     domainId?: string;
     weights?: Record<string, number>;
-    params?: { baseScore: number; decayFactor: number };
+    params?: { baseScore?: number };
 }
 
 async function legacyCollExists(name: string): Promise<boolean> {
@@ -168,25 +168,11 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
             }
         }
 
-        // Legacy config — pull baseScore/decayFactor; weights remapped by name match.
         if (await legacyCollExists('rankboard.config')) {
             const legacyCfg = db.collection<LegacyConfig>('rankboard.config' as any);
             const old = await legacyCfg.findOne({});
             if (old) {
-                if (old.params?.baseScore != null || old.params?.decayFactor != null) {
-                    await configColl.updateOne(
-                        { _id: 'global' as const },
-                        {
-                            $set: {
-                                baseScore: old.params?.baseScore ?? 100,
-                                decayFactor: old.params?.decayFactor ?? 0.5,
-                                updatedAt: new Date(),
-                            },
-                            $setOnInsert: { _id: 'global' as const },
-                        },
-                        { upsert: true },
-                    );
-                }
+                if (old.params?.baseScore != null) await setConfig({ baseScore: old.params.baseScore });
                 if (old.weights) {
                     for (const [name, weight] of Object.entries(old.weights)) {
                         // Try to match by exact name → existing type.
@@ -227,7 +213,6 @@ async function migrateV2(_ctx: Context): Promise<boolean> {
                 $set: {
                     name: 'PAT-甲级满分',
                     weight: 2.5,
-                    useRankDecay: false,
                     order: 145,
                     hidden: false,
                 },

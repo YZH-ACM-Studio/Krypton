@@ -521,6 +521,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         }
         this.response.body = {
             page,
+            pageSize: limit,
             rdocs,
             tdoc: tdoc
                 ? await projectCurrentSetTdoc(
@@ -1057,6 +1058,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
     applyProjection = false;
     noTemplate = false;
     queue: Map<string, () => Promise<any>> = new Map();
+    private sending = false;
     throttleQueueClear: () => void;
 
     @param('tid', Types.ObjectId, true)
@@ -1186,7 +1188,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             this.allDomain = true;
         }
         this.noTemplate = noTemplate;
-        this.throttleQueueClear = throttle(this.queueClear, 100, { trailing: true });
+        this.throttleQueueClear = throttle(() => this.queueClear().catch((error) => this.onerror(error)), 100, { trailing: true });
     }
 
     async message(msg: { rids: string[] }) {
@@ -1341,11 +1343,20 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
     }
 
     async queueClear() {
-        await Promise.all([...this.queue.values()].map(async (fn) => {
-            const payload = await fn();
-            if (payload !== null) this.send(payload);
-        }));
+        if (this.sending) return;
+        // Keep updates arriving during permission checks in the next batch, in send order.
+        const batch = [...this.queue.values()];
         this.queue.clear();
+        this.sending = true;
+        try {
+            await Promise.all(batch.map(async (fn) => {
+                const payload = await fn();
+                if (payload !== null) this.send(payload);
+            }));
+        } finally {
+            this.sending = false;
+        }
+        if (this.queue.size) this.throttleQueueClear();
     }
 }
 

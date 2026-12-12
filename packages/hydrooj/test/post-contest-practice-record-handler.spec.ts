@@ -659,6 +659,53 @@ describe('configured record socket permissions', () => {
         assert.equal(calls.sent[0].rdoc.score, null);
     });
 
+    it('sends the newest snapshot and other records queued while a list update is in flight', async () => {
+        configureRecord();
+        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
+        socket.tdoc = tdoc;
+        const batches: Promise<void>[] = [];
+        socket.throttleQueueClear = () => batches.push(socket.queueClear());
+        const started = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => {
+            started.resolve();
+            await resume.promise;
+            return { rdoc };
+        }, { ...currentRecord, status: STATUS.STATUS_WAITING });
+        await started.promise;
+        const other = new ObjectId();
+        const snapshot = async (rdoc: unknown) => ({ rdoc });
+        socket.queueSend(rid.toHexString(), snapshot, { ...currentRecord, status: STATUS.STATUS_JUDGING });
+        socket.queueSend(other.toHexString(), snapshot, { ...currentRecord, _id: other });
+        socket.queueSend(rid.toHexString(), snapshot, currentRecord);
+        resume.resolve();
+        await batches[0];
+        await Promise.all(batches);
+        assert.deepEqual(calls.sent.filter(({ rdoc }) => rid.equals(rdoc._id)).map(({ rdoc }) => rdoc.status),
+            [STATUS.STATUS_WAITING, STATUS.STATUS_ACCEPTED]);
+        assert.equal(calls.sent.filter(({ rdoc }) => other.equals(rdoc._id)).length, 1);
+        assert.equal(socket.queue.size, 0);
+    });
+
+    it('keeps a final verdict received before the trailing throttle tick', async () => {
+        configureRecord();
+        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
+        socket.args.domainId = 'd';
+        await socket.prepare('d', tid);
+        const resume = Promise.withResolvers<void>();
+        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => {
+            await resume.promise;
+            return { rdoc };
+        }, { ...currentRecord, status: STATUS.STATUS_WAITING });
+        const first = socket.throttleQueueClear.flush();
+        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => ({ rdoc }), currentRecord);
+        resume.resolve();
+        await first;
+        await socket.throttleQueueClear.flush();
+        socket.throttleQueueClear.cancel();
+        assert.deepEqual(calls.sent.map(({ rdoc }) => rdoc.status), [STATUS.STATUS_WAITING, STATUS.STATUS_ACCEPTED]);
+    });
+
     it('rechecks detail permission at the final send, including an already queued update', async () => {
         tdoc.setConfig = { ...createDraftConfig('exam'), publication: 'published' };
         const handler = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
@@ -711,6 +758,7 @@ describe('post-contest practice record handlers', () => {
         handler.user.hasPriv = (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM;
         handler.tdoc = tdoc;
         await handler.get('d', 2, undefined, tid, false, false, '学生甲', 'cc.cc17', 1, false, false, false, false, '2026-10-01', '2026-10-31');
+        assert.equal(handler.response.body.pageSize, 20);
         const query = calls.recordQueries[0];
         expect(query.uid).to.equal(42);
         expect(query.lang).to.equal('cc.cc17');
@@ -738,6 +786,7 @@ describe('post-contest practice record handlers', () => {
         const handler = makeHandler(recordHandlerModule.RecordListHandler);
         handler.tsdoc = { attend: 1 };
         await handler.get('d', 1, 7, tid, true, false, '42', undefined, undefined, true);
+        assert.equal(handler.response.body.pageSize, 10);
 
         expect(calls.recordQueries[0]).to.deep.equal({
             uid: 42,
@@ -874,10 +923,9 @@ describe('post-contest practice record handlers', () => {
         expect(handler.tid).to.equal(undefined);
 
         await handler.onRecordChange(currentRecord);
-        expect(handler.queue.size).to.equal(1);
-        const payload = await [...handler.queue.values()][0]();
+        await handler.throttleQueueClear.flush();
         handler.throttleQueueClear.cancel();
-        expect(payload.rdoc._id).to.deep.equal(rid);
+        assert.deepEqual(calls.sent.map(({ rdoc }) => rdoc._id), [rid]);
     });
 
     it('opens the hidden record detail websocket only through the validated practice context', async () => {

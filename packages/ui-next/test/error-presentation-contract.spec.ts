@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { readProblemSubmission } from '../src/lib/problem-submission';
 
 const workspace = resolve(import.meta.dirname, '../../..');
 
@@ -32,7 +33,8 @@ describe('p2.45 first-party error presentation contracts', () => {
 
   it('routes the remaining first-party HTTP error surfaces through the common presenter', () => {
     const expectedCalls = new Map<string, number>([
-      ['packages/ui-next/src/components/krypton-ide.tsx', 2],
+      ['packages/ui-next/src/components/krypton-ide.tsx', 1],
+      ['packages/ui-next/src/pages/problem-submit.tsx', 2],
       ['packages/ui-next/src/components/ide-pretest-panel.tsx', 2],
       ['packages/ui-next/src/components/markdown-renderer.tsx', 1],
       ['packages/ui-next/src/components/problem-testdata-file-dialog.tsx', 2],
@@ -53,6 +55,18 @@ describe('p2.45 first-party error presentation contracts', () => {
     expect(markdown).to.include('replaceInsertedText(placeholder, original.slice(start, end))');
     expect(markdown).to.include('setUploadError(err instanceof Error ? err.message');
     expect(markdown).not.to.include('图片上传失败，请稍后重试。');
+  });
+
+  it('presents submission failures from both editors with a verified message or trace ID', async () => {
+    const error = {
+      name: 'ValidationError', errorCode: 'ValidationError', code: 400, status: 400, params: ['code'], message: '代码不能为空。',
+    };
+    await expect(readProblemSubmission(Response.json({ error }, { status: 400 }))).rejects.toMatchObject({ message: error.message });
+
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const invalid = Response.json({ error: { ...error, message: 'invalid {0}' } }, { status: 400 });
+    await expect(readProblemSubmission(invalid)).rejects.toThrow(/^提交失败：服务器返回了无法解析的错误响应。错误编号：ui-/);
+    expect(report).toHaveBeenCalledWith(expect.stringContaining('Invalid Hydro error response'), expect.objectContaining({ status: 400 }));
   });
 
   it('routes every ui-next fetch through the no-response error boundary', () => {

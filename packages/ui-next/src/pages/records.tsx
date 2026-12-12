@@ -138,7 +138,8 @@ interface RecordsPageData extends RecordLanguageContext {
   canSearchStudents?: boolean;
   virtual?: boolean;
   virtualAttemptOpen?: boolean;
-  page?: unknown;
+  page: number;
+  pageSize: number;
   pdict?: Record<string, RecordProblemSummary>;
   postContestPracticeActive?: boolean;
   rdocs?: RecordDocument[];
@@ -711,17 +712,18 @@ function RecordScoreManageCard({
 export function RecordsPage() {
   const bs = useBootstrap();
   const data = bs.page.data as RecordsPageData;
-  const initialRdocs = data.rdocs || [];
-  // Local state so WS updates can splice in / patch existing rows.
-  // The first render mirrors server pagination; subsequent rdoc updates
-  // arrive via the WS hook below and merge by `_id`.
-  const [rdocs, setRdocs] = useState<RecordDocument[]>(initialRdocs);
-  const [recordScoreActions, setRecordScoreActions] = useState<Record<string, RecordScoreAction>>(data.recordScoreActions || {});
+  const { page, pageSize } = data;
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1) {
+    throw new RangeError('提交记录分页参数无效');
+  }
+  const [{ rdocs, recordScoreActions }, setRecords] = useState({
+    rdocs: data.rdocs || [],
+    recordScoreActions: data.recordScoreActions || {},
+  });
   const canRejudgeVirtual = data.canRejudgeVirtual === true;
   const showRecordManage = Object.keys(recordScoreActions).length > 0 || canRejudgeVirtual;
   const [scoreActionRid, setScoreActionRid] = useState('');
   const [filtersExpanded, setFiltersExpanded] = useState(false);
-  const page = Number(data.page) || 1;
   const locale = bs.locale;
   const pdict = data.pdict || {};
   const udict: Record<string, GenericUserDoc> = { ...bs.udict, ...(data.udict || {}) };
@@ -777,10 +779,20 @@ export function RecordsPage() {
       filterParams.stat,
   );
 
-  // Live updates: subscribe to /record-conn with the same filters as the
-  // current page so newly arriving rdocs (or status flips) update the
-  // table without a full reload. New ids land at the top; existing ones
-  // get patched in place.
+  function updateScoreAction(rid: string, payload: RecordScoreResponse) {
+    setRecords((current) => {
+      if (!payload.rdoc && !payload.recordScoreAction && !current.recordScoreActions[rid]) return current;
+      const index = current.rdocs.findIndex((row) => normalizeId(row._id) === rid);
+      if (index < 0) return current;
+      const updated = { ...current.recordScoreActions };
+      if (payload.recordScoreAction) updated[rid] = payload.recordScoreAction;
+      else delete updated[rid];
+      const rows = current.rdocs.slice();
+      if (payload.rdoc) rows[index] = { ...rows[index], ...payload.rdoc };
+      return { rdocs: rows, recordScoreActions: updated };
+    });
+  }
+
   useRecordSocket({
     filters: {
       tid: filterParams.tid || undefined,
@@ -796,28 +808,27 @@ export function RecordsPage() {
       allDomain: filterParams.allDomain === '1' || undefined,
     },
     onRdoc: (rdoc) => {
-      const id = String(rdoc._id);
-      setRdocs((prev) => {
-        const idx = prev.findIndex((r) => String(r._id) === id);
-        if (idx >= 0) {
-          const next = prev.slice();
-          next[idx] = { ...prev[idx], ...rdoc } as RecordDocument;
-          return next;
+      const id = normalizeId(rdoc._id);
+      if (!id) throw new TypeError('提交记录推送缺少记录 ID');
+      setRecords((current) => {
+        // The server orders by descending ObjectId. Only the first page admits new rows.
+        const index = current.rdocs.findIndex((row) => normalizeId(row._id) <= id);
+        const position = index < 0 ? current.rdocs.length : index;
+        const existing = index >= 0 && normalizeId(current.rdocs[index]._id) === id;
+        if (!existing && (page !== 1 || position >= pageSize)) return current;
+        const rows = current.rdocs.slice();
+        if (existing) rows[position] = { ...rows[position], ...rdoc };
+        else rows.splice(position, 0, rdoc);
+        if (rows.length > pageSize) {
+          const actions = { ...current.recordScoreActions };
+          delete actions[normalizeId(rows.pop()?._id)];
+          return { rdocs: rows, recordScoreActions: actions };
         }
-        // Insert new record at the top; keep the page-size cap so we
-        // don't grow unboundedly between page navigations.
-        const limit = prev.length || 100;
-        return [rdoc as RecordDocument, ...prev].slice(0, limit);
+        return { ...current, rdocs: rows };
       });
     },
     onRecordScoreAction: (action, rid) => {
-      if (!rid) return;
-      setRecordScoreActions((current) => {
-        const updated = { ...current };
-        if (action) updated[rid] = action as RecordScoreAction;
-        else delete updated[rid];
-        return updated;
-      });
+      updateScoreAction(rid, { recordScoreAction: action as RecordScoreAction | null });
     },
     // /record-conn is outside the Vigil client allowlist and would be sent back
     // to the exam home. The list itself is already inside the shell.
@@ -1079,16 +1090,7 @@ export function RecordsPage() {
           if (!open) setScoreActionRid('');
         }}
         onSuccess={(payload) => {
-          const next = payload.rdoc;
-          if (!next?._id) return;
-          const rid = String(next._id);
-          setRdocs((current) => current.map((item) => (String(item._id) === rid ? { ...item, ...next } : item)));
-          setRecordScoreActions((current) => {
-            const updated = { ...current };
-            if (payload.recordScoreAction) updated[rid] = payload.recordScoreAction;
-            else delete updated[rid];
-            return updated;
-          });
+          if (payload.rdoc?._id) updateScoreAction(normalizeId(payload.rdoc._id), payload);
         }}
       />
 

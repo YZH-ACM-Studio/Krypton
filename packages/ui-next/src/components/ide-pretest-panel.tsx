@@ -31,17 +31,17 @@ interface PretestTab {
   label: string;
   input: string;
   expectedOutput: string;
+  running?: boolean;
+  result?: PretestResult;
 }
 
 export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submitUrl, resolveRecordUrl,
   samples = [], practiceContextId, reloadOnConflict = false }: IdePretestOptions) {
   const pretestAbort = useRef<AbortController | null>(null);
+  const testedSource = useRef<{ code: string; lang: string } | null>(null);
   const customSequence = useRef(0);
   const [showPretest, setShowPretest] = useState(false);
-  const [pretestRunning, setPretestRunning] = useState<Set<string>>(new Set());
-  const [pretestResults, setPretestResults] = useState<Map<string, PretestResult>>(new Map());
   const [pretestCooldown, setPretestCooldown] = useState(0);
-  const pretestLoading = pretestRunning.size > 0;
   const [pretestTabs, setPretestTabs] = useState<PretestTab[]>(() => {
     const tabs: PretestTab[] = samples.map((s) => ({
       id: `sample-${s.id}`,
@@ -57,6 +57,31 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
   const activeTab = pretestTabs.find((t) => t.id === selectedTestTab) || pretestTabs[pretestTabs.length - 1];
   const activeTestTab = activeTab.id;
   const isSampleTab = activeTab.id.startsWith('sample-');
+  const pretestRunning = new Set<string>();
+  const pretestResults = new Map<string, PretestResult>();
+  for (const tab of pretestTabs) {
+    if (tab.running) pretestRunning.add(tab.id);
+    if (tab.result) pretestResults.set(tab.id, tab.result);
+  }
+  const pretestLoading = pretestRunning.size > 0;
+
+  const invalidatePretests = useCallback(() => {
+    if (!testedSource.current) return;
+    testedSource.current = null;
+    pretestAbort.current?.abort();
+    pretestAbort.current = null;
+    setPretestTabs((prev) => prev.map((tab) => ({ ...tab, running: false, result: undefined })));
+  }, []);
+
+  // Structured editors supply their values on render. CodeMirror reports document edits directly.
+  useEffect(() => {
+    const source = testedSource.current;
+    if (source && (source.lang !== getLang() || source.code !== getCode())) invalidatePretests();
+  }, [getCode, getLang, invalidatePretests]);
+
+  useEffect(() => {
+    if (!pretestLoading) pretestAbort.current?.abort();
+  }, [pretestLoading]);
 
   /**
    * Sync sample-derived tabs whenever the actual sample CONTENT changes.
@@ -71,27 +96,28 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
   useEffect(() => {
     setPretestTabs((prev) => {
       const custom = prev.filter((t) => t.id === 'custom' || t.id.startsWith('custom-'));
-      const sampleTabs: PretestTab[] = samples.map((s) => ({
-        id: `sample-${s.id}`,
-        label: `样例 ${s.id}`,
-        input: s.input,
-        expectedOutput: s.output,
-      }));
+      const previous = new Map(prev.map((tab) => [tab.id, tab]));
+      const sampleTabs: PretestTab[] = samples.map((s) => {
+        const id = `sample-${s.id}`;
+        const tab = previous.get(id);
+        if (tab && tab.input === s.input && tab.expectedOutput === s.output) return tab;
+        return { id, label: `样例 ${s.id}`, input: s.input, expectedOutput: s.output };
+      });
       const customTabs = custom.length > 0 ? custom : [{ id: 'custom', label: '自定义', input: '', expectedOutput: '' }];
       const next = [...sampleTabs, ...customTabs];
       // Preserve custom inputs and avoid updating state for identical sample contents.
-      if (
-        prev.length === next.length &&
-        prev.every((t, i) => t.id === next[i].id && t.input === next[i].input && t.expectedOutput === next[i].expectedOutput)
-      ) {
-        return prev;
-      }
-      return next;
+      return prev.length === next.length && prev.every((tab, i) => tab === next[i]) ? prev : next;
     });
   }, [samplesKey]);
 
   const updateTabField = useCallback((tabId: string, field: 'input' | 'expectedOutput', nextValue: string) => {
-    setPretestTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, [field]: nextValue } : t)));
+    setPretestTabs((prev) => prev.map((tab) => {
+      if (tab.id !== tabId || tab[field] === nextValue) return tab;
+      // Expected output is compared locally. Only stdin belongs to the submitted program.
+      return field === 'input'
+        ? { ...tab, input: nextValue, running: false, result: undefined }
+        : { ...tab, expectedOutput: nextValue };
+    }));
   }, []);
 
   const addCustomTab = useCallback(() => {
@@ -130,40 +156,21 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
       const abort = new AbortController();
       pretestAbort.current = abort;
       const runningIds = tabs.map((t) => t.id);
-      setPretestRunning(new Set(runningIds));
       setPretestCooldown(3);
-      setPretestResults((prev) => {
-        const m = new Map(prev);
-        runningIds.forEach((id) => m.delete(id));
-        return m;
-      });
-
-      const distributeFromRdoc = (rdoc: PretestResult) => {
-        if (abort.signal.aborted) return;
-        const distributed = distributePretestRecord(rdoc, runningIds);
-        setPretestResults((prev) => {
-          const m = new Map(prev);
-          for (const [tabId, result] of distributed) m.set(tabId, result);
-          return m;
-        });
-      };
-
-      const setErrorForAll = (status: number, error?: string) => {
-        setPretestResults((prev) => {
-          const m = new Map(prev);
-          runningIds.forEach((id) => m.set(id, { status, error }));
-          return m;
-        });
-      };
+      const requested = new Set(runningIds);
+      setPretestTabs((prev) => prev.map((tab) => {
+        if (requested.has(tab.id)) return { ...tab, running: true, result: undefined };
+        return tab.running ? { ...tab, running: false, result: undefined } : tab;
+      }));
 
       try {
-        const code = getCode();
+        const source = { code: getCode(), lang: getLang() };
+        testedSource.current = source;
         const res = await fetchHydroResponse(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({
-            lang: getLang(),
-            code,
+            ...source,
             pretest: true,
             input: tabs.map((t) => normalizePretestInput(t.input)),
             ...(practiceContextId ? { practiceContextId } : {}),
@@ -171,6 +178,7 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
           signal: abort.signal,
           credentials: 'same-origin',
         });
+        if (abort.signal.aborted) return;
         if (res.status === 409 && reloadOnConflict) {
           window.location.reload();
           return;
@@ -183,8 +191,6 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
         }
         const rid = data.rid;
         const fallbackUrl = 'url' in data && typeof data.url === 'string' ? data.url : `/record/${rid}`;
-        if (!rid) throw new Error('自测提交响应中没有记录编号');
-
         const recordUrl = resolveRecordUrl(rid, fallbackUrl);
 
         // Multi-case runs need more headroom — judge time scales with N.
@@ -204,24 +210,25 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
             throw new Error('评测记录接口返回了非 JSON，请检查记录轮询地址');
           }
           const rdoc = parseRecordResponse(await rRes.json());
-          const s = rdoc.status;
-          distributeFromRdoc(rdoc);
-
-          if (isTerminalJudgeStatus(s)) {
+          if (abort.signal.aborted) return;
+          const distributed = distributePretestRecord(rdoc, runningIds);
+          setPretestTabs((prev) => prev.map((tab) => tab.running ? { ...tab, result: distributed.get(tab.id) } : tab));
+          if (isTerminalJudgeStatus(rdoc.status)) {
             setPretestResultTab(preferredPretestResultTab(rdoc));
             return;
           }
         }
 
-        setErrorForAll(8, '评测超时，请稍后重试');
+        throw new Error('评测超时，请稍后重试');
       } catch (e) {
         if (!abort.signal.aborted) {
-          setErrorForAll(8, e instanceof Error ? e.message : String(e));
+          const result = { status: 8, error: e instanceof Error ? e.message : String(e) };
+          setPretestTabs((prev) => prev.map((tab) => tab.running ? { ...tab, result } : tab));
         }
       } finally {
         if (pretestAbort.current === abort) {
           pretestAbort.current = null;
-          setPretestRunning(new Set());
+          setPretestTabs((prev) => prev.map((tab) => tab.running ? { ...tab, running: false } : tab));
         }
       }
     },
@@ -249,7 +256,10 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
   const copySampleToCustom = useCallback(() => {
     if (!isSampleTab) return;
     const id = `custom-${++customSequence.current}`;
-    setPretestTabs((prev) => [...prev, { ...activeTab, id, label: `自定义 ${prev.filter((tab) => tab.id.startsWith('custom')).length + 1}` }]);
+    setPretestTabs((prev) => [...prev, {
+      id, input: activeTab.input, expectedOutput: activeTab.expectedOutput,
+      label: `自定义 ${prev.filter((tab) => tab.id.startsWith('custom')).length + 1}`,
+    }]);
     setActiveTestTab(id);
   }, [activeTab, isSampleTab]);
 
@@ -269,7 +279,7 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
 
   return { showPretest, setShowPretest, pretestRunning, pretestResults, pretestLoading, pretestCooldown,
     pretestTabs, activeTestTab, setActiveTestTab, activeTab, isSampleTab, pretestResultTab, setPretestResultTab,
-    updateTabField, addCustomTab, removeTab, copySampleToCustom, openSampleTab, handleRunActive, handleRunAll };
+    updateTabField, addCustomTab, removeTab, copySampleToCustom, openSampleTab, handleRunActive, handleRunAll, invalidatePretests };
 }
 
 export type IdePretestController = ReturnType<typeof useIdePretest>;

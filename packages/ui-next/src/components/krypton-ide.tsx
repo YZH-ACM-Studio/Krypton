@@ -48,6 +48,7 @@ import { cn } from '@/lib/cn';
 import { useColorMode } from '@/lib/use-color-mode';
 import { clipboardTextHasContent, readAlternatePlainText } from '@/lib/clipboard-text';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { readProblemSubmission, sameOriginSubmissionUrl, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 import {
   isTerminalJudgeStatus,
   parseRecordResponse,
@@ -130,12 +131,6 @@ let LANG_KEYS_DESC: string[] | null = null;
 function langKeysDesc(): string[] {
   LANG_KEYS_DESC ||= Object.keys(LANGUAGES).sort((a, b) => b.length - a.length);
   return LANG_KEYS_DESC;
-}
-
-function sameOriginSubmissionUrl(raw: string): string {
-  const target = new URL(raw, window.location.href);
-  if (target.origin !== window.location.origin) throw new Error('提交响应包含非本站地址');
-  return `${target.pathname}${target.search}${target.hash}`;
 }
 
 /**
@@ -749,6 +744,19 @@ export function KryptonIDE({
   codeCacheKeyRef.current = codeCacheKey;
   const previousCodeCacheKey = useRef(codeCacheKey);
   const getCode = useCallback(() => viewRef.current?.state.doc.toString() || '', []);
+  const getLang = useCallback(() => selectedLang, [selectedLang]);
+  const resolvePretestRecordUrl = useCallback(
+    (rid: string, fallback?: string) => {
+      if (pretestRecordUrlTemplate) {
+        return pretestRecordUrlTemplate.replace(/__RID__/g, encodeURIComponent(rid));
+      }
+      return fallback || `/record/${rid}`;
+    },
+    [pretestRecordUrlTemplate],
+  );
+  const pretest = useIdePretest({ getCode, getLang, canPretest: canPretest && !isReadOnly,
+    pretestUrl, submitUrl, resolveRecordUrl: resolvePretestRecordUrl, samples, practiceContextId, reloadOnConflict });
+  const { showPretest, setShowPretest, pretestLoading, pretestCooldown, handleRunAll, handleRunActive, invalidatePretests } = pretest;
 
   const rejectExternalCodeInjection = useCallback(() => {
     setPasteError('当前真实性训练禁止粘贴或拖入外部代码，请在编辑器中直接编写。');
@@ -872,7 +880,9 @@ export function KryptonIDE({
       indentUnit.of(' '.repeat(config.tabSize)),
       /* Code caching – debounced write to localStorage */
       EditorView.updateListener.of((update) => {
-        if (update.docChanged && codeCacheKey) {
+        if (!update.docChanged) return;
+        invalidatePretests();
+        if (codeCacheKey) {
           clearTimeout(cacheTimer.current);
           const save = () => {
             try {
@@ -914,6 +924,7 @@ export function KryptonIDE({
     draftStorage,
     isReadOnly,
     hasValueChange,
+    invalidatePretests,
     prohibitExternalCodeInjection,
     rejectExternalCodeInjection,
     isolateDraftByLanguage,
@@ -1031,16 +1042,6 @@ export function KryptonIDE({
     [recordUrlTemplate],
   );
 
-  const resolvePretestRecordUrl = useCallback(
-    (rid: string, fallback?: string) => {
-      if (pretestRecordUrlTemplate) {
-        return pretestRecordUrlTemplate.replace(/__RID__/g, encodeURIComponent(rid));
-      }
-      return fallback || `/record/${rid}`;
-    },
-    [pretestRecordUrlTemplate],
-  );
-
   /* ── Submit handler ── */
   const handleSubmit = useCallback(async () => {
     if (isReadOnly) return;
@@ -1082,29 +1083,13 @@ export function KryptonIDE({
           ...(practiceContextId ? { practiceContextId } : {}),
         }),
         credentials: 'same-origin',
-      });
+        redirect: 'manual',
+      }, UNCONFIRMED_SUBMISSION);
       if (res.status === 409 && reloadOnConflict) {
         window.location.reload();
         return;
       }
-      if (!res.ok) throw new Error(await readHydroResponseError(res, '提交失败'));
-      if (res.redirected) throw new Error('提交响应发生了非预期重定向');
-
-      const data: unknown = await res.json();
-      if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        throw new Error('提交响应不是有效对象');
-      }
-      const payload = data as Record<string, unknown>;
-      let rid = '';
-      if (payload.rid !== undefined) {
-        if (typeof payload.rid !== 'string' || !payload.rid.trim()) throw new Error('提交响应包含无效记录编号');
-        rid = payload.rid.trim();
-      }
-      let responseUrl = '';
-      if (payload.url !== undefined) {
-        if (typeof payload.url !== 'string' || !payload.url.trim()) throw new Error('提交响应包含无效跳转地址');
-        responseUrl = sameOriginSubmissionUrl(payload.url.trim());
-      }
+      const { rid, url: responseUrl } = await readProblemSubmission(res);
       if (rid) {
         const url = sameOriginSubmissionUrl(resolveRecordUrl(rid, responseUrl || `/record/${rid}`));
         const entry: RecordEntry = {
@@ -1121,11 +1106,7 @@ export function KryptonIDE({
         pollRecord(rid, url);
         return;
       }
-      if (responseUrl) {
-        window.location.href = responseUrl;
-        return;
-      }
-      throw new Error('提交响应缺少记录编号或跳转地址');
+      window.location.href = responseUrl;
     } catch (error) {
       const message = error instanceof Error && error.message ? error.message : '提交失败，请检查网络后重试';
       setSubmitError(message);
@@ -1154,10 +1135,6 @@ export function KryptonIDE({
     examShell,
   ]);
 
-  const getLang = useCallback(() => selectedLang, [selectedLang]);
-  const pretest = useIdePretest({ getCode, getLang, canPretest: canPretest && !isReadOnly,
-    pretestUrl, submitUrl, resolveRecordUrl: resolvePretestRecordUrl, samples, practiceContextId, reloadOnConflict });
-  const { showPretest, setShowPretest, pretestLoading, pretestCooldown, handleRunAll, handleRunActive } = pretest;
   useImperativeHandle(pretestApiRef, () => ({ openSampleTab: pretest.openSampleTab }), [pretest.openSampleTab]);
   submitRef.current = handleSubmit;
   pretestRef.current = handleRunActive;

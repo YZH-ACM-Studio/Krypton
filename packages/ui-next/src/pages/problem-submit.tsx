@@ -25,6 +25,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { readProblemSubmission, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
 import { practiceDraftIdentity, practiceProblemEntryUrl, readPracticeEnforcement, readPracticeIntegrityPageContext } from '@/lib/practice-integrity';
@@ -237,12 +238,15 @@ export function ProblemSubmitPage() {
   const [selfTestResultTab, setSelfTestResultTab] = useState<PretestResultTab>('output');
   const selfTestAbort = useRef<AbortController | null>(null);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    setSelfTestRunning(false);
+    setSelfTestError('');
+    setSelfTestResult(null);
+    return () => {
       selfTestAbort.current?.abort();
-    },
-    [],
-  );
+      selfTestAbort.current = null;
+    };
+  }, [code, lang, selfTestInput, submitUrl]);
   useEffect(() => {
     if (!submitting) {
       setShowSubmitLoading(false);
@@ -299,6 +303,7 @@ export function ProblemSubmitPage() {
         });
         if (!recordResponse.ok) throw new Error(await readHydroResponseError(recordResponse, '自测记录加载失败'));
         const result = parseRecordResponse(await recordResponse.json());
+        if (abort.signal.aborted) return;
         setSelfTestResult(result);
         if (result.status > 0 && result.status < 20) {
           setSelfTestResultTab(preferredPretestResultTab(result));
@@ -307,7 +312,7 @@ export function ProblemSubmitPage() {
       }
       throw new Error('自测等待超时，请稍后重试');
     } catch (error) {
-      if ((error as { name?: unknown } | null)?.name === 'AbortError') return;
+      if (abort.signal.aborted) return;
       const message = (error as { message?: unknown } | null)?.message;
       const detail = typeof message === 'string' && message ? message : '自测失败';
       setSelfTestError(detail);
@@ -340,42 +345,16 @@ export function ProblemSubmitPage() {
         body: form,
         headers: { Accept: 'application/json' },
         redirect: 'manual',
-      });
-      // Hydro responds with a 302 to /record/:rid after submit. Browsers
-      // expose the redirect Location on opaque responses, so we fall back
-      // to letting the form-style flow take over if needed.
-      if (res.status === 200) {
-        const json = (await res.json().catch(() => ({}))) as { rid?: unknown; url?: string };
-        if (json.rid || json.url) {
-          const ridText = typeof json.rid === 'string' || typeof json.rid === 'number' ? String(json.rid) : '';
-          const examRecord = examRecordTemplate && ridText ? replaceRouteTokens(examRecordTemplate, { RID: ridText }) : '';
-          window.location.href = examRecord || json.url || (ridText ? replaceRouteTokens(bs.urls.recordDetail, { RID: ridText }) : '');
-          return;
-        }
-      }
-      // Fallback — let the browser handle the navigation natively.
-      const native = document.createElement('form');
-      native.method = 'POST';
-      native.action = submitUrl;
-      const fields: Record<string, string> = { lang, code };
-      if (tid) fields.tid = tid;
-      if (practiceContextId) fields.practiceContextId = practiceContextId;
-      if (submitFromExamShell) fields.examShell = '1';
-      for (const [k, v] of Object.entries(fields)) {
-        const inp = document.createElement('input');
-        inp.type = 'hidden';
-        inp.name = k;
-        inp.value = v;
-        native.appendChild(inp);
-      }
-      document.body.appendChild(native);
-      native.submit();
+      }, UNCONFIRMED_SUBMISSION);
+      const { rid, url } = await readProblemSubmission(res);
+      const examRecord = examRecordTemplate && rid ? replaceRouteTokens(examRecordTemplate, { RID: rid }) : '';
+      window.location.href = examRecord || url || replaceRouteTokens(bs.urls.recordDetail, { RID: rid });
     } catch (error) {
-      const message = (error as { message?: unknown } | null)?.message;
-      setSubmitError(typeof message === 'string' && message ? message : '提交失败');
+      console.error('Problem submission failed', { pid, tid, error });
+      setSubmitError(error instanceof Error ? error.message : UNCONFIRMED_SUBMISSION);
       setSubmitting(false);
     }
-  }, [code, lang, tid, practiceContextId, submitUrl, submitting, submitFromExamShell, examRecordTemplate, bs.urls.recordDetail]);
+  }, [code, lang, pid, tid, practiceContextId, submitUrl, submitting, submitFromExamShell, examRecordTemplate, bs.urls.recordDetail]);
 
   const breadcrumb = submitFromExamShell
     ? [
@@ -443,7 +422,7 @@ export function ProblemSubmitPage() {
           <div className="flex min-w-0 items-center justify-between gap-2">
             <div className="min-w-0 text-xs text-fg-subtle">
               {submitError ? (
-                <span className="text-danger-fg">{submitError}</span>
+                <span role="alert" className="text-danger-fg">{submitError}</span>
               ) : (
                 <span>
                   <span className="tabular">{code.length}</span> 字符

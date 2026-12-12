@@ -11,6 +11,7 @@
  * on unmount or filter change.
  */
 import { useEffect, useRef } from 'react';
+import { domainPath } from '@/lib/domain-path';
 
 // The wire document is intentionally open-ended, but its values remain
 // untrusted until each consumer narrows them.
@@ -74,7 +75,7 @@ export function dispatchRecordSocketPayload(
 }
 
 export function isTerminalRecordSocketClose(path: RecordSocketPath, code: number): boolean {
-  return path === '/exam-mode/team-role-conn' && code === 4003;
+  return (path === '/record-detail-conn' && code === 4001) || (path === '/exam-mode/team-role-conn' && code === 4003);
 }
 
 export function useRecordSocket({
@@ -112,6 +113,7 @@ export function useRecordSocket({
 
   // Stringify filters into a stable dep so React knows when to reconnect.
   const filterKey = stableFilterKey(filters);
+  const endpoint = domainPath(path);
 
   useEffect(() => {
     if (disabled) return;
@@ -126,7 +128,7 @@ export function useRecordSocket({
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = new URL(`${proto}//${window.location.host}${path}`);
+      const url = new URL(`${proto}//${window.location.host}${endpoint}`);
       url.searchParams.set('noTemplate', 'true');
       for (const [k, v] of Object.entries(filters || {})) {
         if (v == null) continue;
@@ -140,6 +142,7 @@ export function useRecordSocket({
         return;
       }
       ws.onmessage = (e) => {
+        if (closed) return;
         let payload: RecordSocketMessage | null;
         try {
           payload = JSON.parse(e.data);
@@ -162,7 +165,7 @@ export function useRecordSocket({
         if (closed) return;
         if (isTerminalRecordSocketClose(path, event.code)) {
           closed = true;
-          if (!teamInvalidated) onTeamRoleChangeRef.current?.(null);
+          if (path === '/exam-mode/team-role-conn' && !teamInvalidated) onTeamRoleChangeRef.current?.(null);
           return;
         }
         scheduleRetry();
@@ -181,7 +184,7 @@ export function useRecordSocket({
       clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [path, filterKey, disabled]);
+  }, [path, endpoint, filterKey, disabled]);
 }
 
 function stableFilterKey(filters?: Record<string, string | number | boolean | undefined>): string {

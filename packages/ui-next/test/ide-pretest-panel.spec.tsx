@@ -104,6 +104,96 @@ describe('shared IDE self-test panel', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).input).toEqual(['3\n']);
   });
 
+  it('ignores stale results for an edited tab and keeps the other cases of the same run', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ rid: 'all' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [
+        { id: 1, status: 1, message: '2' }, { id: 2, status: 1, message: '4' }, { id: 3, status: 1, message: '123' },
+      ] }))
+      .mockResolvedValueOnce(response({ rid: 'retry' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [{ id: 1, status: 1, message: '456' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useIdePretest(options()));
+    act(() => {
+      result.current.openSampleTab(1);
+      result.current.updateTabField('custom', 'input', '123');
+    });
+    await act(async () => result.current.handleRunAll());
+    act(() => {
+      result.current.setActiveTestTab('custom');
+      result.current.updateTabField('custom', 'input', '456');
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(result.current.pretestResults.has('custom')).toBe(false);
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-2'))).toBe('4');
+    await act(async () => result.current.handleRunActive());
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(pretestActualOutput(result.current.pretestResults.get('custom'))).toBe('456');
+    act(() => result.current.updateTabField('custom', 'input', '789'));
+    expect(result.current.pretestResults.has('custom')).toBe(false);
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-1'))).toBe('2');
+  });
+
+  it('invalidates live and completed results when structured code or language changes', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ rid: 'old' }))
+      .mockResolvedValueOnce(response({ rid: 'new' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [{ id: 1, status: 1, message: '2' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result, rerender } = renderHook((props) => useIdePretest(props), { initialProps: options() });
+    act(() => result.current.openSampleTab(1));
+    await act(async () => result.current.handleRunActive());
+    const getCode = () => '{"region-1":"return 3;"}';
+    rerender(options({ getCode }));
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(result.current.pretestLoading).toBe(false);
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    await act(async () => result.current.handleRunActive());
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(result.current.pretestResults.get('sample-1')?.status).toBe(1);
+    rerender(options({ getCode, getLang: () => 'cpp' }));
+    expect(result.current.pretestResults.size).toBe(0);
+  });
+
+  it('stops polling after editing the only running tab, even if the old input is restored', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValueOnce(response({ rid: 'old' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useIdePretest(options({ samples: [] })));
+    act(() => {
+      result.current.setShowPretest(true);
+      result.current.updateTabField('custom', 'input', '123');
+    });
+    await act(async () => result.current.handleRunActive());
+    act(() => result.current.updateTabField('custom', 'input', '456'));
+    act(() => result.current.updateTabField('custom', 'input', '123'));
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(result.current.pretestResults.size).toBe(0);
+    expect(result.current.pretestLoading).toBe(false);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('removes the previous verdict when CodeMirror changes its document', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ rid: 'r1' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [{ id: 1, status: 1, message: '2' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const props = { langs: ['c'], samples, pretestUrl: '/pretest', canPretest: true };
+    const { container, rerender } = render(<KryptonIDE {...props} value="original" />);
+    const editor = container.querySelector('.cm-content');
+    if (!editor) throw new Error('CodeMirror editor missing');
+    fireEvent.keyDown(editor, { key: 'F9', code: 'F9', keyCode: 120 });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /运行此自测/ })));
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(screen.getByText('通过 (Accepted)')).toBeInTheDocument();
+    rerender(<KryptonIDE {...props} value="changed" />);
+    expect(screen.queryByText('通过 (Accepted)')).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('terminates non-empty sample and custom pretest inputs with LF while keeping empty input empty', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue(response({ rid: 'nl-record' }));

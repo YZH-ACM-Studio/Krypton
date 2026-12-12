@@ -85,11 +85,13 @@ describe('dispatchRecordSocketPayload', () => {
 /* ─── isTerminalRecordSocketClose ──────────────────────────────────────── */
 
 describe('isTerminalRecordSocketClose', () => {
-  it('is terminal only for the team-role channel closing with 4003', () => {
+  it('distinguishes a finished record from a revoked team role', () => {
     expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 4003)).to.equal(true);
     expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 1006)).to.equal(false);
     expect(isTerminalRecordSocketClose('/record-conn', 4003)).to.equal(false);
     expect(isTerminalRecordSocketClose('/record-detail-conn', 4003)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/record-detail-conn', 4001)).to.equal(true);
+    expect(isTerminalRecordSocketClose('/record-conn', 4001)).to.equal(false);
   });
 });
 
@@ -123,6 +125,8 @@ describe('useRecordSocket', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
   });
 
   it('opens a socket with noTemplate and the serialized filters, skipping nullish values', () => {
@@ -141,6 +145,29 @@ describe('useRecordSocket', () => {
     expect(MockWebSocket.instances[0].url).to.equal(
       `ws://${window.location.host}/record-detail-conn?noTemplate=true&rid=r1`,
     );
+  });
+
+  it.each(['/record-conn', '/record-detail-conn'] as const)('uses the page domain on %s and reconnects in the same domain', (path) => {
+    window.history.replaceState(null, '', '/d/class-a/record');
+    const onRdoc = vi.fn();
+    const { rerender } = renderHook(() => useRecordSocket({ path, onRdoc }));
+    const url = `ws://${window.location.host}/d/class-a${path}?noTemplate=true`;
+    expect(MockWebSocket.instances[0].url).toBe(url);
+    MockWebSocket.instances[0].onclose?.({ code: 1006 });
+    vi.advanceTimersByTime(1000);
+    expect(MockWebSocket.instances[1].url).toBe(url);
+    window.history.replaceState(null, '', '/d/class-b/record');
+    rerender();
+    expect(MockWebSocket.instances[1].closed).toBe(true);
+    MockWebSocket.instances[1].onmessage?.({ data: JSON.stringify({ rdoc: { _id: 'old' } }) });
+    expect(onRdoc).not.toHaveBeenCalled();
+    expect(MockWebSocket.instances[2].url).toBe(url.replace('class-a', 'class-b'));
+  });
+
+  it('keeps a host-scoped domain on its own host without a path prefix', () => {
+    vi.stubGlobal('window', { location: new URL('https://class-a.test/record') });
+    renderHook(() => useRecordSocket({ onRdoc: vi.fn() }));
+    expect(MockWebSocket.instances[0].url).toBe('wss://class-a.test/record-conn?noTemplate=true');
   });
 
   it('never connects while disabled', () => {
@@ -253,6 +280,15 @@ describe('useRecordSocket', () => {
     expect(onTeamRoleChange).toHaveBeenCalledWith(null);
     vi.advanceTimersByTime(60_000);
     expect(MockWebSocket.instances.length).to.equal(1);
+  });
+
+  it('stops reconnecting on a normal record end without revoking the team role', () => {
+    const onTeamRoleChange = vi.fn();
+    renderHook(() => useRecordSocket({ path: '/record-detail-conn', onRdoc: vi.fn(), onTeamRoleChange }));
+    MockWebSocket.instances[0].onclose?.({ code: 4001 });
+    vi.advanceTimersByTime(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(onTeamRoleChange).not.toHaveBeenCalled();
   });
 
   it('suppresses the terminal null reset when a revision bump already arrived', () => {

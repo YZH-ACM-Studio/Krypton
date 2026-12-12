@@ -92,33 +92,6 @@ function copyHref(type: TeachType, id: string): string {
   return `/teach/new?copy=${encodeURIComponent(type)}:${encodeURIComponent(id)}`;
 }
 
-function fakeClockInstalled(timer: typeof window.setTimeout | undefined): boolean {
-  return typeof timer === 'function' && Object.hasOwn(timer, 'clock');
-}
-
-// Testing Library waits on setTimeout(0) after user.type. Vitest fake timers
-// do not expose `jest`, so that wait never advances. Flush only the zero-delay
-// calls as microtasks; the 300ms search debounce stays on the fake clock.
-function flushZeroDelayTimers(native: typeof window.setTimeout): void {
-  // DOM types this id as number and Node types it as Timeout. The wrapper only
-  // has to be callable as window.setTimeout, so the install cast is at this boundary.
-  const start = native as unknown as (handler: TimerHandler, timeout?: number, ...args: unknown[]) => number;
-  const patched = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
-    const delay = typeof timeout === 'number' ? timeout : 0;
-    if (delay <= 0) {
-      queueMicrotask(() => {
-        if (typeof handler === 'function') handler(...args);
-      });
-      return 0;
-    }
-    return start(handler, delay, ...args);
-  }) as unknown as typeof window.setTimeout & { hadOwnProperty: boolean };
-  // Own `hadOwnProperty: false` means "delete me on uninstall" and drops the
-  // real timer. Force restore instead of putting the fake timer back.
-  patched.hadOwnProperty = true;
-  window.setTimeout = patched;
-}
-
 function CopyListSkeleton() {
   return (
     <div className="mt-3 flex flex-col gap-2">
@@ -145,14 +118,6 @@ export function CopyDialog({ open, onOpenChange }: CopyDialogProps) {
     setPhase('loading');
     setEntries([]);
     setErrorMessage(null);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const native = window.setTimeout;
-    if (!fakeClockInstalled(native)) return undefined;
-    flushZeroDelayTimers(native);
-    return undefined;
   }, [open]);
 
   useEffect(() => {

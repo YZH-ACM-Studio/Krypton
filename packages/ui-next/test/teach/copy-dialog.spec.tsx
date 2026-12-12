@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
 import {
@@ -376,12 +376,13 @@ describe('copy dialog', () => {
   it('requests the typed title 300ms after typing stops', async () => {
     const CopyDialog = await loadCopyDialog();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const user = userEvent.setup({ delay: null });
+    const timer = window.setTimeout;
     const fetchMock = installFetch(respondRows);
     renderOpen(CopyDialog);
 
     const search = screen.getByPlaceholderText('搜索标题');
-    await user.type(search, '栈');
+    expect(window.setTimeout).toBe(timer);
+    fireEvent.change(search, { target: { value: '栈' } });
 
     expect(listUrls(fetchMock).some((url) => url.searchParams.get('q') === '栈')).toBe(false);
 
@@ -395,7 +396,7 @@ describe('copy dialog', () => {
     });
 
     const matched = listUrls(fetchMock).filter((url) => url.searchParams.get('q') === '栈');
-    expect(matched.length).toBeGreaterThan(0);
+    expect(matched).toHaveLength(1);
     expect(matched.every((url) => url.pathname === '/teach' && url.searchParams.get('scope') === 'mine')).toBe(true);
     expect(matched.every((url) => {
       const page = url.searchParams.get('page');

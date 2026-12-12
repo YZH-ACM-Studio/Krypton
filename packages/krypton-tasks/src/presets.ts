@@ -18,6 +18,8 @@
 import {
     type CanonicalProblemTagOption,
     ContestModel,
+    ContestNotFoundError,
+    type LocalizedErrorText,
     DocumentModel,
     listCanonicalProblemTagOptions,
     localizedErrorText,
@@ -98,30 +100,21 @@ type TagDateRangeValidation =
       };
 type TagPresetValidationReason = Exclude<TagDateRangeValidation, { ok: true }>['reason'] | 'invalid-canonical-tag' | 'invalid-count';
 
-function throwTagPresetValidation(reason: TagPresetValidationReason): never {
-    if (reason === 'invalid-start-date') {
-        throw new ValidationError('graph', null, localizedErrorText`开始日期格式无效`);
+class PresetParameterError extends ValidationError {
+    constructor(readonly reason: LocalizedErrorText) {
+        super('graph', null, reason);
     }
-    if (reason === 'invalid-end-date') {
-        throw new ValidationError('graph', null, localizedErrorText`结束日期格式无效`);
-    }
-    if (reason === 'start-date-out-of-range') {
-        throw new ValidationError('graph', null, localizedErrorText`开始日期超出可统计范围`);
-    }
-    if (reason === 'end-date-out-of-range') {
-        throw new ValidationError('graph', null, localizedErrorText`结束日期超出可统计范围`);
-    }
-    if (reason === 'reversed-date-range') {
-        throw new ValidationError('graph', null, localizedErrorText`开始日期不能晚于结束日期`);
-    }
-    if (reason === 'invalid-canonical-tag') {
-        throw new ValidationError('graph', null, localizedErrorText`请选择有效的规范标签`);
-    }
-    if (reason === 'invalid-count') {
-        throw new ValidationError('graph', null, localizedErrorText`AC 题目数必须为正整数`);
-    }
-    throw new TypeError(`Unknown tag-preset validation reason: ${reason satisfies never}`);
 }
+
+const tagValidationMessages: Record<TagPresetValidationReason, LocalizedErrorText> = {
+    'invalid-start-date': localizedErrorText`开始日期格式无效`,
+    'invalid-end-date': localizedErrorText`结束日期格式无效`,
+    'start-date-out-of-range': localizedErrorText`开始日期超出可统计范围`,
+    'end-date-out-of-range': localizedErrorText`结束日期超出可统计范围`,
+    'reversed-date-range': localizedErrorText`开始日期不能晚于结束日期`,
+    'invalid-canonical-tag': localizedErrorText`请选择有效的规范标签`,
+    'invalid-count': localizedErrorText`AC 题目数必须为正整数`,
+};
 
 function strictTagDateBoundaryMs(value: unknown, boundary: 'start' | 'end'): { provided: boolean; millis: number | null } {
     if (value === null || value === undefined || value === '') return { provided: false, millis: null };
@@ -220,7 +213,7 @@ export async function validateTagAcCountGraph(domainId: string, graph: TaskGraph
             node.params?.endDate,
             reason,
         );
-        throwTagPresetValidation(reason);
+        throw new PresetParameterError(tagValidationMessages[reason]);
     }
 }
 
@@ -261,35 +254,30 @@ const tagAcCountPreset: TaskPointPreset = {
     async checker(ctx, params) {
         const tag = params.tag;
         const target = +params.count;
-        if (typeof tag !== 'string' || !tag || tag !== tag.trim()) throw new ValidationError('tag');
-        if (!Number.isSafeInteger(target) || target <= 0) throw new ValidationError('count');
-        try {
-            const dateRange = strictTagDateRangeQuery(params.startDate, params.endDate);
-            if ('reason' in dateRange) throwTagPresetValidation(dateRange.reason);
-            const problemIds = await DocumentModel.coll.distinct('docId', {
-                domainId: ctx.domainId,
-                docType: DocumentModel.TYPE_PROBLEM,
-                tag,
-            });
-            if (!problemIds.length) return pct(0, target, false, `已 AC 0/${target} 道 ${tag} 题目`);
-            if (problemIds.some((pid) => !Number.isSafeInteger(pid))) {
-                throw new TypeError(`tag ${tag} resolved a non-integer problem docId`);
-            }
-            const query: any = {
-                domainId: ctx.domainId,
-                uid: ctx.userId,
-                status: STATUS.STATUS_ACCEPTED,
-                pid: { $in: problemIds },
-            };
-            const idRange = dateRange.query;
-            if (Object.keys(idRange).length) query._id = idRange;
-            const acceptedProblemIds = await RecordModel.coll.distinct('pid', query);
-            const current = acceptedProblemIds.length;
-            return pct(current, target, current >= target, `已 AC ${current}/${target} 道 ${tag} 题目`);
-        } catch (error) {
-            logger.error('Tag AC preset check failed domain=%s uid=%d tag=%s stage=check error=%o', ctx.domainId, ctx.userId, tag, error);
-            throw error;
+        if (typeof tag !== 'string' || !tag || tag !== tag.trim()) throw new PresetParameterError(tagValidationMessages['invalid-canonical-tag']);
+        if (!Number.isSafeInteger(target) || target <= 0) throw new PresetParameterError(tagValidationMessages['invalid-count']);
+        const dateRange = strictTagDateRangeQuery(params.startDate, params.endDate);
+        if ('reason' in dateRange) throw new PresetParameterError(tagValidationMessages[dateRange.reason]);
+        const problemIds = await DocumentModel.coll.distinct('docId', {
+            domainId: ctx.domainId,
+            docType: DocumentModel.TYPE_PROBLEM,
+            tag,
+        });
+        if (!problemIds.length) return pct(0, target, false, `已 AC 0/${target} 道 ${tag} 题目`);
+        if (problemIds.some((pid) => !Number.isSafeInteger(pid))) {
+            throw new TypeError(`tag ${tag} resolved a non-integer problem docId`);
         }
+        const query: any = {
+            domainId: ctx.domainId,
+            uid: ctx.userId,
+            status: STATUS.STATUS_ACCEPTED,
+            pid: { $in: problemIds },
+        };
+        const idRange = dateRange.query;
+        if (Object.keys(idRange).length) query._id = idRange;
+        const acceptedProblemIds = await RecordModel.coll.distinct('pid', query);
+        const current = acceptedProblemIds.length;
+        return pct(current, target, current >= target, `已 AC ${current}/${target} 道 ${tag} 题目`);
     },
 };
 
@@ -381,7 +369,7 @@ const specificContestPreset: TaskPointPreset = {
  * `{accept:-1, time:1}`, oi `{score:-1}`). Negative = `a` ranks before `b`.
  */
 function compareByStatusSort(a: any, b: any, statusSort: Record<string, number>): number {
-    for (const k of Object.keys(statusSort || {})) {
+    for (const k of Object.keys(statusSort)) {
         const dir = statusSort[k] < 0 ? -1 : 1;
         const av = a[k] ?? 0;
         const bv = b[k] ?? 0;
@@ -390,31 +378,22 @@ function compareByStatusSort(a: any, b: any, statusSort: Record<string, number>)
     return 0;
 }
 
-/**
- * Compute a user's LIVE rank in a contest.
- *
- * Hydro does NOT persist `rank`/`score` on the contest status doc — the
- * scoreboard derives them on the fly from each contestant's journal via the
- * rule's `stat()` + `statusSort`. So rank presets must compute the rank the
- * same way; reading `tsdoc.rank` (the old impl) always saw `undefined` and
- * failed for everyone. We replay every attendee's journal through the contest
- * rule's own `stat()` (penalty / lock / subtask logic identical to the
- * scoreboard), sort by the rule's `statusSort`, and return the competition
- * rank (ties share a rank: rank = 1 + #strictly-better).
- *
- * Returns null if the contest is missing; `{attended:false}` when the user has
- * no attend record; otherwise `{attended:true, rank, total}`.
- */
-async function contestUserRank(ctx: TaskCheckerContext, contestId: any): Promise<{ attended: boolean; rank: number; total: number } | null> {
-    const id = typeof contestId === 'string' ? new ObjectId(contestId) : contestId;
-    let tdoc: any;
+async function findContest(domainId: string, id: ObjectId) {
     try {
-        tdoc = await ContestModel.get(ctx.domainId, id);
-    } catch {
-        return null;
+        return await ContestModel.get(domainId, id);
+    } catch (error) {
+        if (error instanceof ContestNotFoundError) return null;
+        throw error;
     }
-    const rule = tdoc ? (ContestModel as any).RULES?.[tdoc.rule] : null;
-    if (!tdoc || !rule?.stat) return null;
+}
+
+/** Rank by the contest rule. Ties share a rank, so only strictly better results count. */
+async function contestUserRank(ctx: TaskCheckerContext, contestId: string | ObjectId) {
+    const id = typeof contestId === 'string' ? new ObjectId(contestId) : contestId;
+    const tdoc = await findContest(ctx.domainId, id);
+    if (!tdoc) return null;
+    const rule = ContestModel.RULES[tdoc.rule];
+    if (!rule) throw new PresetParameterError(localizedErrorText`该赛制不支持比赛排名任务点`);
     const statuses = await DocumentModel.collStatus
         .find({
             domainId: ctx.domainId,
@@ -425,18 +404,11 @@ async function contestUserRank(ctx: TaskCheckerContext, contestId: any): Promise
         .toArray();
     const rows = statuses.map((ts: any) => {
         const journal = [...(ts.journal || [])].sort((a: any, b: any) => a.rid.getTimestamp().getTime() - b.rid.getTimestamp().getTime());
-        let s: any = {};
-        try {
-            s = rule.stat(tdoc, journal);
-        } catch {
-            s = {};
-        }
-        return { uid: ts.uid, ...s };
+        return { uid: ts.uid, ...rule.stat(tdoc, journal) };
     });
     const me = rows.find((r) => r.uid === ctx.userId);
     if (!me) return { attended: false, rank: 0, total: rows.length };
-    const ss = rule.statusSort || { accept: -1, time: 1 };
-    const rank = 1 + rows.filter((r) => compareByStatusSort(r, me, ss) < 0).length;
+    const rank = 1 + rows.filter((r) => compareByStatusSort(r, me, rule.statusSort) < 0).length;
     return { attended: true, rank, total: rows.length };
 }
 
@@ -669,7 +641,7 @@ const homeworkProgressPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.homeworkId) return pct(0, 100, false, '未配置 homework');
         const id = typeof params.homeworkId === 'string' ? new ObjectId(params.homeworkId) : params.homeworkId;
-        const hw = await ContestModel.get(ctx.domainId, id);
+        const hw = await findContest(ctx.domainId, id);
         if (!hw) return pct(0, 100, false, 'Homework 不存在');
         const total = hw.pids?.length || 0;
         if (!total) return pct(0, 100, false, '此 homework 没有题目');
@@ -1005,7 +977,7 @@ const caccSpecificPreset: TaskPointPreset = {
     async checker(ctx, params) {
         const year = Number(params.year);
         const { stage, minAward } = params;
-        if (!isCaccYear(year) || !isCaccStage(stage) || !isCaccAward(minAward)) throw new Error('CACC 任务点参数无效');
+        if (!isCaccYear(year) || !isCaccStage(stage) || !isCaccAward(minAward)) throw new PresetParameterError(localizedErrorText`CACC 任务点参数无效`);
         const studentDocId = await scoreStudentDocId(ctx);
         if (!studentDocId) return pct(0, 1, false, '未绑定学生档案');
         const doc = await caccScoreColl.findOne({ domainId: ctx.domainId, studentDocId, year, stage });
@@ -1026,7 +998,7 @@ const caccAnyPreset: TaskPointPreset = {
     ],
     async checker(ctx, params) {
         const { stage, minAward } = params;
-        if (!isCaccStage(stage) || !isCaccAward(minAward)) throw new Error('CACC 任务点参数无效');
+        if (!isCaccStage(stage) || !isCaccAward(minAward)) throw new PresetParameterError(localizedErrorText`CACC 任务点参数无效`);
         const studentDocId = await scoreStudentDocId(ctx);
         if (!studentDocId) return pct(0, 1, false, '未绑定学生档案');
         const docs = await caccScoreColl.find({ domainId: ctx.domainId, studentDocId, stage }).toArray();
@@ -1077,7 +1049,9 @@ export async function runChecker(presetId: string, ctx: TaskCheckerContext, para
         if (shouldInheritDate(effectiveParams.startDate) && ctx.startDate) effectiveParams.startDate = ctx.startDate;
         if (shouldInheritDate(effectiveParams.endDate) && ctx.endDate) effectiveParams.endDate = ctx.endDate;
         return await preset.checker(ctx, effectiveParams);
-    } catch (e: any) {
-        return { completed: false, current: 0, target: 0, details: `校验错误: ${e?.message || e}` };
+    } catch (error) {
+        if (error instanceof PresetParameterError) return pct(0, 0, false, `校验错误: ${error.reason}`);
+        logger.error('Task check failed domain=%s uid=%d preset=%s error=%o', ctx.domainId, ctx.userId, presetId, error);
+        throw error;
     }
 }

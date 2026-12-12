@@ -1,3 +1,4 @@
+import { rejects } from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
@@ -10,6 +11,26 @@ const { ObjectId } = requireFromFramework('mongodb');
 const domainId = 'system';
 const taskId = new ObjectId();
 const assignmentId = new ObjectId();
+const contestId = new ObjectId();
+const { ContestNotFoundError } = require('../../hydrooj/src/error');
+const contest = {
+    async get() {
+        return { rule: 'oi' };
+    },
+    RULES: {
+        oi: {
+            statusSort: { score: -1 },
+            stat(_doc: unknown, journal: { score: number }[]) {
+                return { score: journal[0].score };
+            },
+        },
+    },
+};
+const collStatus = {
+    find: () => ({
+        toArray: async () => [60, 60, 90].map((score, i) => ({ uid: 101 + i, journal: [{ score }] })),
+    }),
+};
 
 let assignment: Record<string, any>;
 let assignmentReads = 0;
@@ -79,6 +100,18 @@ const tasksColl = {
             _id: taskId,
             domainId,
             admissionMode: 'quota',
+            isActive: true,
+            graph: {
+                nodes: [
+                    { id: 's', type: 'start' },
+                    { id: 'rank', type: 'task', presetId: 'contest_rank', params: { contestId, rank: 1 } },
+                    { id: 'e', type: 'end' },
+                ],
+                edges: [
+                    { from: 's', to: 'rank' },
+                    { from: 'rank', to: 'e' },
+                ],
+            },
             maxAssignments: taskMaxAssignments,
             currentAssignments: taskCurrentAssignments,
             ...(taskCountsAsStay === undefined ? {} : { countsAsStay: taskCountsAsStay }),
@@ -122,10 +155,11 @@ const inertCollection = {
 };
 
 const modelPath = require.resolve('../src/model.ts');
+const presetsPath = require.resolve('../src/presets.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-    if (parent?.filename === modelPath) {
-        if (request === 'hydrooj') return { ...framework, ObjectId };
+    if (parent?.filename === modelPath || parent?.filename === presetsPath) {
+        if (request === 'hydrooj') return { ...framework, ObjectId, ContestNotFoundError, ContestModel: contest, DocumentModel: { collStatus } };
         if (request === '@hydrooj/krypton-userbind') return { userBindModel: {} };
         if (request === './db') {
             return {
@@ -137,7 +171,6 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 settingsColl: inertCollection,
             };
         }
-        if (request === './presets') return { runChecker: async () => undefined, taskPointPresets: {} };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -176,6 +209,57 @@ beforeEach(() => {
     taskCounterUpdates = 0;
     audits.length = 0;
     stayEvents.length = 0;
+});
+
+describe('contest rank rechecks', () => {
+    beforeEach(() => {
+        assignment.status = 'pending';
+        assignment.progress = { rank: { current: 3, target: 1, completed: false } };
+    });
+
+    it('preserves prior progress when the contest read fails', async (t) => {
+        const failure = new Error('contest read failed');
+        t.mock.method(contest, 'get', async () => {
+            throw failure;
+        });
+        const before = { ...assignment };
+        await rejects(taskModel.checkTaskCompletion(domainId, assignmentId), (error) => error === failure);
+        expect(assignment).to.deep.equal(before);
+    });
+
+    it('never qualifies a user when a competitor score fails', async (t) => {
+        const failure = new framework.ValidationError('journal');
+        const { stat } = contest.RULES.oi;
+        t.mock.method(contest.RULES.oi, 'stat', (...args: Parameters<typeof stat>) => {
+            if (args[1][0].score === 90) throw failure;
+            return stat(...args);
+        });
+        const before = { ...assignment };
+        await rejects(taskModel.checkTaskCompletion(domainId, assignmentId), (error) => error === failure);
+        expect(assignment).to.deep.equal(before);
+    });
+
+    it('keeps a deleted contest distinct from a failed lookup', async (t) => {
+        t.mock.method(contest, 'get', async () => {
+            throw new ContestNotFoundError(domainId, contestId);
+        });
+        const result = await taskModel.checkTaskCompletion(domainId, assignmentId);
+        expect(result.progress.rank.details).to.equal('比赛不存在');
+        expect(assignment.status).to.equal('pending');
+    });
+
+    it('reports an unsupported rule without inventing a rank', async (t) => {
+        t.mock.method(contest, 'get', async () => ({ rule: 'contest' }));
+        const result = await taskModel.checkTaskCompletion(domainId, assignmentId);
+        expect(result.progress.rank.details).to.equal('校验错误: 该赛制不支持比赛排名任务点');
+        expect(assignment.status).to.equal('pending');
+    });
+
+    it('counts strictly better competitors and shares tied ranks', async () => {
+        await taskModel.checkTaskCompletion(domainId, assignmentId);
+        expect(assignment.progress.rank.current).to.equal(2);
+        expect(assignment.status).to.equal('pending');
+    });
 });
 
 describe('task admission state-machine CAS', () => {

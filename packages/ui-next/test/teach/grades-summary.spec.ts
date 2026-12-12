@@ -209,7 +209,7 @@ describe('teach grades summary sheets', () => {
   it('rejects a missing participant identity and invalid numeric totals with the set name', () => {
     const row = gradeRow(10, '001', '甲', 25);
     expect(() => summarySheets([{ title: '期末', grades: ready([{ ...row, key: '' }]) }])).toThrow('期末');
-    expect(() => summarySheets([{ title: '期末', grades: ready([{ ...row, totalScore: NaN }]) }])).toThrow('期末');
+    expect(() => summarySheets([{ title: '期末', grades: ready([{ ...row, totalScore: Number.NaN }]) }])).toThrow('期末');
   });
 
   it('suffixes detail sheet names that repeat a title or the summary name', () => {

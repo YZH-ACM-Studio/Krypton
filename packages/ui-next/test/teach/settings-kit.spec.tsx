@@ -836,7 +836,8 @@ describe('danger panel', () => {
       await confirmDelete(kit, 'practice', `${prefix}/problem-sets/${PRACTICE_ID}`, '链表练习', '练习');
       await confirmDelete(kit, 'homework', `${prefix}/homework/${PRACTICE_ID}/edit`, '一次函数', '作业');
       await confirmDelete(kit, 'exam', `${prefix}/contest/${PRACTICE_ID}/edit`, '期末考试', '考试');
-      await waitFor(() => expect(assign.mock.calls).toEqual(Array(3).fill([`${prefix}/teach`])));
+      await waitFor(() => expect(assign).toHaveBeenCalledTimes(3));
+      for (const [url] of assign.mock.calls) expect(url).toBe(`${prefix}/teach`);
     } finally {
       vi.unstubAllGlobals();
       window.history.replaceState(null, '', '/');

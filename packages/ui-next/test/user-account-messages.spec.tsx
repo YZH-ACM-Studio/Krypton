@@ -358,15 +358,15 @@ describe('user account messages', () => {
   it('keeps JS matchMedia on the same OR query as the CSS dual-pane complement', () => {
     expect(NARROW_QUERY).toBe('(max-width: 767px), (max-height: 540px)');
     const styles = readFileSync(resolve(import.meta.dirname, '../src/styles.css'), 'utf8');
-    const panel = readFileSync(resolve(import.meta.dirname, '../src/pages/messages/panel.tsx'), 'utf8');
+    const panelSource = readFileSync(resolve(import.meta.dirname, '../src/pages/messages/panel.tsx'), 'utf8');
     const viewport = readFileSync(resolve(import.meta.dirname, '../src/pages/messages/viewport.ts'), 'utf8');
     expect(viewport).toContain(NARROW_QUERY);
     expect(styles).toContain('@custom-variant dual');
     expect(styles).toContain('@media (min-width: 768px) and (min-height: 541px)');
     expect(styles).toContain('@custom-variant narrow');
     expect(styles).toContain('@media (max-width: 767px), (max-height: 540px)');
-    expect(panel).toContain('matchMedia(NARROW_QUERY)');
-    expect(panel).not.toContain('dualPaneTw');
+    expect(panelSource).toContain('matchMedia(NARROW_QUERY)');
+    expect(panelSource).not.toContain('dualPaneTw');
   });
 
   it('subscribes to the shared narrow query', () => {

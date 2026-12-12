@@ -272,7 +272,6 @@ describe('Exam Mode record code payload', () => {
         expect(recordSource).to.include('shouldUseLiveClientRecordCodeOnly({');
         expect(recordSource).to.include('teamMemberCannotDownload');
         expect(recordSource).to.include('buildExamModeRecordCodePayload({');
-        expect(recordSource).to.include('!this.contestPretestRecordAccess && !isNonContestSentinel(rdoc.contest)');
         expect(recordSource).to.include('(await currentSetProblemPids(this.tdoc, this.user._id, canManageContest))');
     });
 });

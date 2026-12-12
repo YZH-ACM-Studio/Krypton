@@ -876,7 +876,8 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             const virtualAttemptOpen = this.virtualAttempt ? isVirtualAttemptOpen(this.virtualAttempt) : false;
             // Public hints follow the test points. Function and programming show
             // those points as soon as they are judged, so their hints do too.
-            if (canViewDetail && canViewProblem && !this.contestPretestRecordAccess && !isNonContestSentinel(rdoc.contest)
+            const formalCases = !isNonContestSentinel(rdoc.contest) || isVerifyRecord(rdoc.contest);
+            if (canViewDetail && canViewProblem && !this.contestPretestRecordAccess && formalCases
                 && (!this.tdoc?.setConfig || rdoc.testCases?.length > 0)
                 && (!inActiveContest || hintsWithVerdict) && !virtualAttemptOpen) {
                 const rawPdoc = await readRecordContextProblem(

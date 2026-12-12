@@ -359,6 +359,7 @@ const genericModel = new Proxy(
 );
 
 function contestLoadStub(request: string): unknown {
+    if (request === '../lib/set-basic-edit') return {};
     if (request === '../lib/teach-access') return requireFromTest('../src/lib/teach-permissions');
     if (request === '../model/builtin' || request === '../model/homework-access') return undefined;
     if (request === '../context') return { Context: class ContextStub {}, Service: class ServiceStub {} };

@@ -98,6 +98,7 @@ interface TestHandler {
     tdoc?: unknown;
     tsdoc?: unknown;
     postContestPracticeRecordAccess?: boolean;
+    contestPretestRecordAccess?: boolean;
     translate: (value: string) => string;
     __prepare: (...args: unknown[]) => Promise<void>;
     prepare: (...args: unknown[]) => Promise<void>;
@@ -548,6 +549,9 @@ const recordHandlerModule = loadModule(recordHandlerPath, (request) => {
     if (request === '../model/contest-team') return { getTeamByMember: async () => null, getTeam: async () => null };
     if (request === '../lib/testdataConfig') return { parseConfig: async (config: unknown) => config };
     if (request === '../lib/teach-access') return { canManageTeachContainer: () => false };
+    if (request === '../lib/set-participation-access') {
+        return { assertSetParticipation() { throw new Error('Verification records have no formal set participation'); } };
+    }
     if (request === '../model/problem') return { default: problemStub, ...problemStub };
     if (request === '../model/problem-access') {
         return {
@@ -997,6 +1001,17 @@ describe('verify record list exclusion', () => {
 });
 
 describe('verify record detail access', () => {
+    it('withholds formal hints from self-tests, generation and contest pretest access', async () => {
+        for (const contest of [pretestSentinel, generateSentinel, undefined]) {
+            currentRecord.contest = contest;
+            const handler = makeHandler(recordHandlerModule.RecordDetailHandler, makeUser(42, () => false, () => false));
+            await handler.prepare('d', currentRecord._id, false);
+            if (!contest) handler.contestPretestRecordAccess = true;
+            await handler.get('d', currentRecord._id, false);
+            expect(handler.response.body.testHints).to.deep.equal({});
+        }
+    });
+
     it('shows the submitter test points, compiler output, and public hints without loading a contest', async () => {
         const handler = makeHandler(recordHandlerModule.RecordDetailHandler, makeUser(42, () => false, () => false));
 

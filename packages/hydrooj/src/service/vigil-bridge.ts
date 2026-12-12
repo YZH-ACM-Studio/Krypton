@@ -195,28 +195,11 @@ export async function pushExamToVigilStrict(payload: OjContestPayload): Promise<
     logger.info('pushed exam %s to Vigil', payload.ojContestId);
 }
 
-export async function pushExamToVigil(payload: OjContestPayload): Promise<void> {
-    try {
-        await pushExamToVigilStrict(payload);
-    } catch (e: any) {
-        logger.error('failed to push exam %s to Vigil: %s', payload.ojContestId, e.message);
-        // Don't throw — Vigil push is fire-and-forget; lazy-fallback at student login.
-    }
-}
-
 export async function deleteExamFromVigilStrict(ojContestId: string): Promise<void> {
     await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}`, {
         method: 'DELETE',
     });
     logger.info('deleted exam %s from Vigil', ojContestId);
-}
-
-export async function deleteExamFromVigil(ojContestId: string): Promise<void> {
-    try {
-        await deleteExamFromVigilStrict(ojContestId);
-    } catch (e: any) {
-        logger.error('failed to delete exam %s from Vigil: %s', ojContestId, e.message);
-    }
 }
 
 export async function closeSessionOnVigil(ojContestId: string, sessionId: string, closeReason: string): Promise<void> {

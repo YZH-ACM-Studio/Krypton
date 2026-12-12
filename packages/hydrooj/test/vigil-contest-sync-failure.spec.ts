@@ -75,6 +75,79 @@ describe('Vigil contest mirror failure boundary', () => {
         }
     });
 
+    it('reports rejected manual pushes and deletions as failures without a success audit', async () => {
+        const handlerPath = require.resolve('../../krypton-vigilguard/src/handler.ts');
+        const bridgePath = require.resolve('../src/service/vigil-bridge.ts');
+        const originalLoad = Module._load;
+        const originalFetch = global.fetch;
+        const audits: string[] = [];
+        const requests: RequestInit[] = [];
+        const tdoc = {
+            title: 'Exam', beginAt: new Date('2099-01-01'), endAt: new Date('2099-01-02'),
+            vigilEnabled: true, vigilProcessWhitelist: ['a', 'b'], screenshotJitterMs: 0,
+        };
+        let lookupFailure: Error | undefined;
+        let status = 403;
+        const settings: Record<string, string> = {
+            'vigil.baseUrl': 'https://vigil.invalid', 'serviceToken.oj.outbound': 'fixture',
+            'vigil.processWhitelistGlobal': 'a, c',
+        };
+        const routes = new Map();
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === handlerPath && request === 'hydrooj') {
+                return {
+                    Handler: class { response = {}; }, PRIV: { PRIV_EDIT_SYSTEM: 1 }, Types: {},
+                    param: () => () => undefined, OplogModel: { log: (_handler: unknown, name: string) => audits.push(name) },
+                };
+            }
+            if (request === 'hydrooj/src/model/contest') {
+                return { async get() {
+                    if (lookupFailure) throw lookupFailure;
+                    return tdoc;
+                } };
+            }
+            if (request === 'hydrooj/src/model/system' || (request === '../model/system' && parent?.filename === bridgePath)) {
+                return { get: (key: string) => settings[key] };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        global.fetch = async (_url, init) => {
+            requests.push(init!);
+            return new Response(null, { status });
+        };
+        try {
+            require(handlerPath).applyHandlers({
+                Route: (name: string, _path: string, ctor: unknown) => routes.set(name, ctor),
+            });
+            const run = async () => {
+                const handler = new (routes.get('vigilguard_resync'))();
+                await handler.post('system', 'contest');
+                return handler.response;
+            };
+            for (const enabled of [true, false]) {
+                tdoc.vigilEnabled = enabled;
+                const response = await run();
+                expect(response.status).to.equal(502);
+                expect(response.body.ok).to.equal(false);
+                expect(response.body.error).to.include('403');
+            }
+            expect(requests.map((item) => item.method)).to.deep.equal(['POST', 'DELETE']);
+            expect(JSON.parse(String(requests[0].body))).to.include({ ojContestId: 'contest', screenshotJitterMs: 0 });
+            expect(JSON.parse(String(requests[0].body)).processWhitelist).to.deep.equal(['a', 'c', 'b']);
+            status = 200;
+            expect((await run()).body).to.deep.equal({ ok: true, vigilEnabled: false });
+            lookupFailure = new Error('database unavailable');
+            expect(await captureFailure(run)).to.equal(lookupFailure);
+            expect(audits).to.deep.equal(['vigilguard.resync_fail', 'vigilguard.resync_fail', 'vigilguard.resync']);
+        } finally {
+            global.fetch = originalFetch;
+            Module._load = originalLoad;
+            delete require.cache[handlerPath];
+            delete require.cache[require.resolve('../../krypton-vigilguard/src/contest-sync.ts')];
+            delete require.cache[bridgePath];
+        }
+    });
+
     it('propagates add and edit mirror failures to the contest save listener', async () => {
         const pluginPath = require.resolve('../../krypton-vigilguard/index.ts');
         const originalLoad = Module._load;
@@ -90,6 +163,7 @@ describe('Vigil contest mirror failure boundary', () => {
             vigilEnabled: true,
         };
         let deleteCalls = 0;
+        let contestReads = 0;
         const documentSets: any[][] = [];
         const bridge = {
             async pushExamToVigilStrict() {
@@ -104,9 +178,16 @@ describe('Vigil contest mirror failure boundary', () => {
         const errors: any[][] = [];
 
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-            if (parent?.filename === pluginPath) {
+            if (parent?.filename === pluginPath || parent?.filename.endsWith('/krypton-vigilguard/src/contest-sync.ts')) {
                 if (request === 'hydrooj') return {};
-                if (request === 'hydrooj/src/model/contest') return { get: async () => tdoc };
+                if (request === 'hydrooj/src/model/contest') {
+                    return {
+                        async get() {
+                            contestReads++;
+                            return tdoc;
+                        },
+                    };
+                }
                 if (request === 'hydrooj/src/model/document') {
                     return {
                         TYPE_CONTEST: 30,
@@ -121,7 +202,7 @@ describe('Vigil contest mirror failure boundary', () => {
                 if (request === './src/lockout') return helperProxy;
                 if (request === './src/migration') return { migrationScripts: [] };
             }
-            if (request === '../hydrooj/src/service/vigil-bridge') return bridge;
+            if (request.endsWith('/hydrooj/src/service/vigil-bridge')) return bridge;
             return originalLoad.call(this, request, parent, isMain);
         };
         console.error = (...args: any[]) => {
@@ -150,7 +231,11 @@ describe('Vigil contest mirror failure boundary', () => {
             const ordinaryDisabledError = await captureFailure(() =>
                 listeners.get('contest/edit')!({ ...tdoc, vigilEnabled: false }, 'system', 'contest', {}, { ...tdoc, vigilEnabled: false }),
             );
+            const ordinaryAddError = await captureFailure(() => listeners.get('contest/add')!({ ...tdoc, vigilEnabled: false }, 'ordinary'));
+            expect(contestReads).to.equal(0);
+            expect(ordinaryAddError).to.equal(null);
             const addError = await captureFailure(() => listeners.get('contest/add')!(tdoc, 'contest'));
+            expect(contestReads).to.equal(1);
             const ordinaryDeleteError = await captureFailure(() =>
                 listeners.get('contest/del')!('system', 'ordinary', { vigilEnabled: false, vigilDeletePending: false }),
             );
@@ -199,6 +284,7 @@ describe('Vigil contest mirror failure boundary', () => {
             console.error = originalConsoleError;
             Module._load = originalLoad;
             delete require.cache[pluginPath];
+            delete require.cache[require.resolve('../../krypton-vigilguard/src/contest-sync.ts')];
         }
     });
 });

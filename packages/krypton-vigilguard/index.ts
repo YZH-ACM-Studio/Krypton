@@ -15,10 +15,11 @@
  *
  * See /Users/motricseven/Krypton/CLIENT_REQUIRED_CONTEST_DESIGN.md.
  */
-import type { Context } from 'hydrooj';
+import type { Context, ObjectId, Tdoc } from 'hydrooj';
 import * as contestModel from 'hydrooj/src/model/contest';
 import * as documentModel from 'hydrooj/src/model/document';
-import system from 'hydrooj/src/model/system';
+import { deleteExamFromVigilStrict } from '../hydrooj/src/service/vigil-bridge';
+import { syncContestMirror } from './src/contest-sync';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
 import {
@@ -102,41 +103,27 @@ export function apply(ctx: Context) {
     // surgical than "per-domain flush" because the affected user set
     // depends on the contest's scope which the bus event doesn't carry.
     // Per-domain flush is cheap because the LRU eviction runs first.
-    (ctx.on as any)('contest/add', async (data: any, docId: any) => {
-        invalidateLockoutCache(data?.domainId);
-        await pushContestToVigilIfEnabled(data?.domainId, docId);
+    ctx.on('contest/add', async (data, docId) => {
+        invalidateLockoutCache(data.domainId);
+        if (data.vigilEnabled) await pushContestToVigilIfEnabled(data.domainId, docId);
     });
-    (ctx.on as any)('contest/edit', async (tdoc: any, domainId: string, tid: any, _result: any, previousTdoc: any) => {
+    ctx.on('contest/edit', async (tdoc, domainId, tid, _result, previousTdoc) => {
         invalidateLockoutCache(domainId);
         await pushContestToVigilFromTdoc(domainId, tid, tdoc, previousTdoc);
     });
-    (ctx.on as any)('contest/del', async (domainId: string, tid: any, previousTdoc?: any) => {
+    ctx.on('contest/del', async (domainId, tid, previousTdoc) => {
         invalidateLockoutCache(domainId);
         if (!previousTdoc?.vigilEnabled && !previousTdoc?.vigilDeletePending) return;
         try {
-            await vigilBridge().deleteExamFromVigilStrict(tid.toString());
-        } catch (e: any) {
-            const wrapped =
-                e instanceof ContestVigilSyncCommittedError ? e : new ContestVigilSyncCommittedError(domainId, tid.toString(), 'contest-delete', e);
-            console.error('[krypton-vigilguard] Vigil sync failed', {
-                domainId,
-                tid: tid.toString(),
-                stage: 'contest-delete',
-                error: e?.message || e,
-            });
-            throw wrapped;
+            await deleteExamFromVigilStrict(tid.toString());
+        } catch (error) {
+            throw syncFailure(domainId, tid, 'contest-delete', error);
         }
     });
 
     ctx.on('app/started', async () => {
         await syncEnabledContestsToVigil();
     });
-}
-
-function vigilBridge(): any {
-    // `hydrooj/src/service/vigil-bridge` is not exported as a package
-    // subpath in production. Resolve it from the monorepo source path.
-    return require('../hydrooj/src/service/vigil-bridge');
 }
 
 export class ContestVigilSyncCommittedError extends Error {
@@ -155,89 +142,24 @@ export class ContestVigilSyncCommittedError extends Error {
     }
 }
 
-function parseList(value: any): string[] {
-    return String(value || '')
-        .split(/[\s,;]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
+function syncFailure(domainId: string, tid: ObjectId, stage: string, error: unknown) {
+    console.error('[krypton-vigilguard] Vigil sync failed', {
+        domainId,
+        tid: tid.toString(),
+        stage,
+        error: error instanceof Error ? error.message : String(error),
+    });
+    return new ContestVigilSyncCommittedError(domainId, tid.toString(), stage, error);
 }
 
-function parsePorts(value: any): number[] {
-    return parseList(value)
-        .map((item) => Number(item))
-        .filter((port) => Number.isInteger(port) && port > 0 && port <= 65535);
-}
-
-function networkFields(tdoc: any) {
-    const defaultPolicy = system.get('vigil.networkLockFailurePolicy') || 'strict';
-    return {
-        networkLockdownMode: !!tdoc.networkLockdownMode,
-        networkLockdownFailurePolicy: tdoc.networkLockdownFailurePolicy || (tdoc.networkLockdownMode ? defaultPolicy : 'off'),
-        networkWhitelistHosts: [...parseList(system.get('vigil.networkLockDefaultHosts')), ...(tdoc.networkWhitelistHosts || [])],
-        networkWhitelistIps: [...parseList(system.get('vigil.networkLockDefaultIps')), ...(tdoc.networkWhitelistIps || [])],
-        networkWhitelistPorts: [...parsePorts(system.get('vigil.networkLockDefaultPorts')), ...(tdoc.networkWhitelistPorts || [])],
-    };
-}
-
-/** Internal: build the OjContestPayload from a tdoc. */
-function buildExamPayload(domainId: string, tid: any, tdoc: any): any {
-    // Merge OJ-global process whitelist with the contest-specific list so
-    // admins have one place to add machine-shared safe processes (Windows
-    // Update / Defender / WebView2 etc.) without touching every contest.
-    //
-    // The system setting is a comma/whitespace-separated string. Edit via:
-    //   db.system.update(
-    //     {_id: 'vigil.processWhitelistGlobal'},
-    //     {$set: {value: 'msedge.exe, code.exe, python.exe, ...'}},
-    //     {upsert: true}
-    //   )
-    // then `pm2 restart hydrooj` to pick up the new value.
-    const globalWhitelist = parseList(system.get('vigil.processWhitelistGlobal'));
-    const contestWhitelist = tdoc.vigilProcessWhitelist || [];
-    const mergedWhitelist = Array.from(new Set([...globalWhitelist, ...contestWhitelist]));
-
-    return {
-        ojContestId: tid.toString(),
-        ojDomainId: domainId,
-        title: tdoc.title,
-        rule: tdoc.rule || '',
-        beginAt: tdoc.beginAt,
-        endAt: tdoc.endAt,
-        entryMode: tdoc.entryMode || 'open',
-        approvalMode: tdoc.approvalMode || 'strict',
-        lockdownMode: !!tdoc.lockdownMode,
-        ...networkFields(tdoc),
-        pauseOnDisconnect: !!tdoc.pauseOnDisconnect,
-        screenshotIntervalMs: tdoc.screenshotIntervalMs || 60000,
-        exclusive: !!tdoc.exclusive,
-        clientLoginBlockBeforeMinutes: tdoc.clientLoginBlockBeforeMinutes ?? 60,
-        clientLoginBlockAfterMinutes: tdoc.clientLoginBlockAfterMinutes ?? 30,
-        // Krypton: live media + 8-class event detection
-        liveEnabled: tdoc.liveEnabled !== false,
-        recordEnabled: !!tdoc.recordEnabled,
-        cameraEnabled: tdoc.cameraEnabled !== false,
-        screenshotJitterMs: tdoc.screenshotJitterMs ?? 30000,
-        processWhitelist: mergedWhitelist,
-    };
-}
-
-/** Internal: push a contest payload to Vigil if vigilEnabled. */
-export async function pushContestToVigilIfEnabled(domainId: string, tid: any): Promise<void> {
+export async function pushContestToVigilIfEnabled(domainId: string, tid: ObjectId): Promise<void> {
     if (!domainId || !tid) return;
     try {
         const tdoc = await contestModel.get(domainId, tid);
-        if (!tdoc?.vigilEnabled) return;
-        await vigilBridge().pushExamToVigilStrict(buildExamPayload(domainId, tid, tdoc));
-    } catch (e: any) {
-        const wrapped =
-            e instanceof ContestVigilSyncCommittedError ? e : new ContestVigilSyncCommittedError(domainId, tid.toString(), 'contest-add', e);
-        console.error('[krypton-vigilguard] Vigil sync failed', {
-            domainId,
-            tid: tid.toString(),
-            stage: 'contest-add',
-            error: e?.message || e,
-        });
-        throw wrapped;
+        if (!tdoc.vigilEnabled) return;
+        await syncContestMirror(domainId, tid, tdoc);
+    } catch (error) {
+        throw syncFailure(domainId, tid, 'contest-add', error);
     }
 }
 
@@ -246,29 +168,17 @@ export async function pushContestToVigilIfEnabled(domainId: string, tid: any): P
  * required only for an enabled → disabled transition; ordinary contests must
  * not depend on Vigil availability when they are saved.
  */
-export async function pushContestToVigilFromTdoc(domainId: string, tid: any, tdoc: any, previousTdoc?: any): Promise<void> {
+export async function pushContestToVigilFromTdoc(domainId: string, tid: ObjectId, tdoc: Tdoc, previousTdoc?: Tdoc): Promise<void> {
     if (!domainId || !tid || !tdoc) return;
     if (!tdoc.vigilEnabled && !previousTdoc?.vigilEnabled && !tdoc.vigilDeletePending) return;
     const stage = tdoc.vigilEnabled ? 'contest-edit-push' : 'contest-edit-delete';
     try {
-        if (tdoc.vigilEnabled) {
-            await vigilBridge().pushExamToVigilStrict(buildExamPayload(domainId, tid, tdoc));
-            if (tdoc.vigilDeletePending) {
-                await documentModel.set(domainId, documentModel.TYPE_CONTEST, tid, { vigilDeletePending: false });
-            }
-        } else {
-            await vigilBridge().deleteExamFromVigilStrict(tid.toString());
+        await syncContestMirror(domainId, tid, tdoc);
+        if (!tdoc.vigilEnabled || tdoc.vigilDeletePending) {
             await documentModel.set(domainId, documentModel.TYPE_CONTEST, tid, { vigilDeletePending: false });
         }
-    } catch (e: any) {
-        const wrapped = e instanceof ContestVigilSyncCommittedError ? e : new ContestVigilSyncCommittedError(domainId, tid.toString(), stage, e);
-        console.error('[krypton-vigilguard] Vigil sync failed', {
-            domainId,
-            tid: tid.toString(),
-            stage,
-            error: e?.message || e,
-        });
-        throw wrapped;
+    } catch (error) {
+        throw syncFailure(domainId, tid, stage, error);
     }
 }
 

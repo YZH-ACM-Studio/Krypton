@@ -1,7 +1,10 @@
 import { expect } from 'chai';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { afterEach, describe, it } from 'node:test';
 import { resolve } from 'node:path';
+import type { CampusNetTickOptions } from '../src/daemon';
 import { EPortalLoginError, login, parseEportalLoginBody } from '../src/eportal';
 import { probeInternet } from '../src/probe';
 
@@ -49,7 +52,7 @@ function errorText(error: unknown): string {
         }
         if ('cause' in current) stack.push((current as { cause?: unknown }).cause);
         if ('code' in current) stack.push((current as { code?: unknown }).code);
-        if ('errors' in current) stack.push((current as { errors?: unknown }).errors);
+        if (current instanceof AggregateError) stack.push(...current.errors);
     }
     return chunks.join('\n');
 }
@@ -127,6 +130,7 @@ describe('campus-net eportal', () => {
 describe('campus-net notify', () => {
     function loadCampusNetModules(): {
         tick: typeof import('../src/daemon').tick;
+        createFileStateStore: typeof import('../src/daemon').createFileStateStore;
         notifyRoot: typeof import('../src/notify').notifyRoot;
     } {
         const Module = require('module');
@@ -156,7 +160,7 @@ describe('campus-net notify', () => {
             delete require.cache[notifyPath];
             const daemon = require(daemonPath) as typeof import('../src/daemon');
             const notify = require(notifyPath) as typeof import('../src/notify');
-            return { tick: daemon.tick, notifyRoot: notify.notifyRoot };
+            return { tick: daemon.tick, createFileStateStore: daemon.createFileStateStore, notifyRoot: notify.notifyRoot };
         } finally {
             Module._load = originalLoad;
         }
@@ -239,6 +243,75 @@ describe('campus-net notify', () => {
         expect(result.notified).to.deep.equal(['up->down']);
         expect(sent).to.deep.equal([{ event: 'up->down', probeDetail: 'timeout' }]);
         expect(store.state).to.deep.equal({ connectivity: 'down', dialFailNotified: false });
+    });
+
+    it('redials even when the inbox fails and retries the pending transition across ticks', async (t) => {
+        const { tick, createFileStateStore } = loadCampusNetModules();
+        const dir = await mkdtemp(resolve(tmpdir(), 'campus-notify-'));
+        t.after(() => rm(dir, { recursive: true }));
+        const stateFile = resolve(dir, 'state');
+        const store = createFileStateStore(stateFile);
+        await store.save({ connectivity: 'up', dialFailNotified: false });
+        let dials = 0;
+        let online = false;
+        let inboxAvailable = false;
+        const attempts: string[] = [];
+        const options: CampusNetTickOptions = {
+            credentials: { username: 'campus-user', password: SECRET_PASSWORD },
+            stateFile,
+            probeInternet: async () => ({ ok: online, detail: online ? 'ok' : 'timeout' }),
+            login: async () => {
+                dials++;
+                return { alreadyOnline: false, msg: 'ok' };
+            },
+            notifyRoot: async ({ event }) => {
+                attempts.push(event);
+                expect((await store.load())?.connectivity).to.equal(online ? 'up' : 'down');
+                if (!inboxAvailable) throw new Error('inbox unavailable');
+            },
+        };
+        for (let i = 0; i < 2; i++) {
+            const failure = await thrown(() => tick(options));
+            expect(errorText(failure)).to.include('inbox unavailable');
+            expect(errorText(failure)).not.to.include(SECRET_PASSWORD);
+            expect((await store.load())?.connectivity).to.equal('down');
+        }
+        expect(dials).to.equal(2);
+        online = true;
+        await thrown(() => tick(options));
+        expect((await store.load())?.connectivity).to.equal('up');
+        inboxAvailable = true;
+        expect((await tick(options)).notified).to.deep.equal(['down->up']);
+        expect((await tick(options)).notified).to.deep.equal([]);
+        expect(attempts).to.deep.equal(['up->down', 'up->down', 'down->up', 'down->up']);
+        expect(await store.load()).to.deep.equal({ connectivity: 'up', dialFailNotified: false });
+    });
+
+    it('retries only the failed notice when a disconnect and a dial failure coincide', async () => {
+        const { tick } = loadCampusNetModules();
+        for (const failedEvent of ['up->down', 'dial-fail']) {
+            const stateStore = memoryStore({ connectivity: 'up', dialFailNotified: false });
+            const attempts: string[] = [];
+            const options: CampusNetTickOptions = {
+                stateStore,
+                credentials: { username: 'campus-user', password: SECRET_PASSWORD },
+                probeInternet: async () => ({ ok: false, detail: 'timeout' }),
+                login: async () => { throw new EPortalLoginError('denied'); },
+                notifyRoot: async ({ event }) => {
+                    if (event === failedEvent && !attempts.includes(event)) {
+                        attempts.push(event);
+                        throw new Error('inbox unavailable');
+                    }
+                    attempts.push(event);
+                },
+            };
+            await thrown(() => tick(options));
+            expect(attempts).to.deep.equal(['up->down', 'dial-fail']);
+            expect(stateStore.state.dialFailNotified).to.equal(failedEvent !== 'dial-fail');
+            expect((await tick(options)).notified).to.deep.equal([failedEvent]);
+            expect((await tick(options)).notified).to.deep.equal([]);
+            expect(stateStore.state).to.deep.equal({ connectivity: 'down', dialFailNotified: true });
+        }
     });
 
     it('must notify on down->up', async () => {

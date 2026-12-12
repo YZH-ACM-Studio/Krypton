@@ -28,6 +28,7 @@ const MAX_STATE_FILE_CHARS = 4096;
 export interface CampusNetPersistedState {
     connectivity: 'up' | 'down';
     dialFailNotified: boolean;
+    transitionPending?: true;
 }
 
 export type CampusNetPreviousConnectivity = 'up' | 'down' | 'unknown';
@@ -78,62 +79,54 @@ export async function tick(options: CampusNetTickOptions = {}): Promise<CampusNe
     const previous = await store.load();
     const previousConnectivity: CampusNetPreviousConnectivity = previous?.connectivity ?? 'unknown';
     const previousObserved = observedFromPersisted(previous);
+    const dialOutcome = probeResult.ok ? null : await attemptDial(options, env, dial);
+    const connectivity = probeResult.ok ? 'up' : 'down';
+    const notices: CampusNetNotifyPayload[] = [];
+    const state: CampusNetPersistedState = {
+        connectivity,
+        dialFailNotified: dialOutcome?.ok === false && previousObserved === 'dial_failed',
+    };
+    // Retry only notices that still describe this probe.
+    if (previous?.transitionPending || shouldNotifyTransition(previousObserved, probeResult.ok ? 'online' : 'offline')) {
+        state.transitionPending = true;
+        notices.push({ event: probeResult.ok ? 'down->up' : 'up->down', probeDetail: probeResult.detail });
+    }
+    if (dialOutcome?.ok === false && !state.dialFailNotified) {
+        notices.push({ event: 'dial-fail', probeDetail: probeResult.detail, dialDetail: dialOutcome.detail });
+    }
+    await store.save({ ...state });
+
     const notified: CampusNetNotifyEvent[] = [];
-
-    if (probeResult.ok) {
-        if (shouldNotifyTransition(previousObserved, 'online')) {
-            await notify({ event: 'down->up', probeDetail: probeResult.detail });
-            notified.push('down->up');
+    const errors: unknown[] = [];
+    for (const notice of notices) {
+        try {
+            await notify(notice);
+            notified.push(notice.event);
+            if (notice.event === 'dial-fail') state.dialFailNotified = true;
+            else delete state.transitionPending;
+        } catch (error) {
+            errors.push(error);
+            logger.error('notify failed event=%s connectivity=%s error=%o', notice.event, connectivity, error);
         }
-        await store.save({ connectivity: 'up', dialFailNotified: false });
-        logger.info(
-            'tick connectivity=up previous=%s probe=%s notified=%s',
-            previousConnectivity,
-            probeResult.detail,
-            notified.join(',') || 'none',
-        );
-        return {
-            connectivity: 'up',
-            previousConnectivity,
-            probeDetail: probeResult.detail,
-            dialAttempted: false,
-            dialOk: null,
-            dialDetail: null,
-            notified,
-        };
     }
-
-    if (shouldNotifyTransition(previousObserved, 'offline')) {
-        await notify({ event: 'up->down', probeDetail: probeResult.detail });
-        notified.push('up->down');
-    }
-
-    const dialOutcome = await attemptDial(options, env, dial);
-    if (!dialOutcome.ok && shouldNotifyTransition(previousObserved, 'dial_failed')) {
-        await notify({
-            event: 'dial-fail',
-            probeDetail: probeResult.detail,
-            dialDetail: dialOutcome.detail,
-        });
-        notified.push('dial-fail');
-    }
-
-    await store.save({ connectivity: 'down', dialFailNotified: !dialOutcome.ok });
+    if (notified.length) await store.save(state);
     logger.info(
-        'tick connectivity=down previous=%s probe=%s dialAttempted=true dialOk=%s dial=%s notified=%s',
+        'tick connectivity=%s previous=%s probe=%s dialOk=%s dial=%s notified=%s',
+        connectivity,
         previousConnectivity,
         probeResult.detail,
-        dialOutcome.ok,
-        dialOutcome.detail,
+        dialOutcome?.ok ?? 'skipped',
+        dialOutcome?.detail ?? 'none',
         notified.join(',') || 'none',
     );
+    if (errors.length) throw new AggregateError(errors, 'Campus network notification delivery failed');
     return {
-        connectivity: 'down',
+        connectivity,
         previousConnectivity,
         probeDetail: probeResult.detail,
-        dialAttempted: true,
-        dialOk: dialOutcome.ok,
-        dialDetail: dialOutcome.detail,
+        dialAttempted: dialOutcome !== null,
+        dialOk: dialOutcome?.ok ?? null,
+        dialDetail: dialOutcome?.detail ?? null,
         notified,
     };
 }
@@ -174,8 +167,7 @@ export function parseCampusNetState(raw: string): CampusNetPersistedState {
     if (!isRecord(parsed)) {
         throw new Error('campus-net state file is not a JSON object');
     }
-    const keys = Object.keys(parsed).sort();
-    if (keys.length !== 2 || keys[0] !== 'connectivity' || keys[1] !== 'dialFailNotified') {
+    if (Object.keys(parsed).some((key) => !['connectivity', 'dialFailNotified', 'transitionPending'].includes(key))) {
         throw new Error('campus-net state file has unexpected keys');
     }
     const connectivity = parsed.connectivity;
@@ -185,7 +177,10 @@ export function parseCampusNetState(raw: string): CampusNetPersistedState {
     if (typeof parsed.dialFailNotified !== 'boolean') {
         throw new TypeError('campus-net state file dialFailNotified is not boolean');
     }
-    return { connectivity, dialFailNotified: parsed.dialFailNotified };
+    if (parsed.transitionPending !== undefined && parsed.transitionPending !== true) {
+        throw new TypeError('campus-net state file transitionPending must be true when present');
+    }
+    return { connectivity, dialFailNotified: parsed.dialFailNotified, ...(parsed.transitionPending ? { transitionPending: true } : {}) };
 }
 
 export function resolveCampusNetCredentials(env: NodeJS.ProcessEnv): CampusNetCredentials | { missing: string } {
@@ -221,6 +216,7 @@ export function createFileStateStore(stateFile: string): CampusNetStateStore {
             const body = JSON.stringify({
                 connectivity: state.connectivity,
                 dialFailNotified: state.dialFailNotified,
+                transitionPending: state.transitionPending,
             });
             const tmp = `${stateFile}.tmp`;
             await writeFile(tmp, body, { encoding: 'utf8', mode: 0o600 });

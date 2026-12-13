@@ -756,7 +756,7 @@ export function KryptonIDE({
   );
   const pretest = useIdePretest({ getCode, getLang, canPretest: canPretest && !isReadOnly,
     pretestUrl, submitUrl, resolveRecordUrl: resolvePretestRecordUrl, samples, practiceContextId, reloadOnConflict });
-  const { showPretest, setShowPretest, pretestLoading, pretestCooldown, handleRunAll, handleRunActive, invalidatePretests } = pretest;
+  const { showPretest, setShowPretest, pretestLoading, pretestCooldown, handleRunAll, handleRunActive, syncPretestSource } = pretest;
 
   const rejectExternalCodeInjection = useCallback(() => {
     setPasteError('当前真实性训练禁止粘贴或拖入外部代码，请在编辑器中直接编写。');
@@ -881,7 +881,7 @@ export function KryptonIDE({
       /* Code caching – debounced write to localStorage */
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
-        invalidatePretests();
+        syncPretestSource();
         if (codeCacheKey) {
           clearTimeout(cacheTimer.current);
           const save = () => {
@@ -924,7 +924,7 @@ export function KryptonIDE({
     draftStorage,
     isReadOnly,
     hasValueChange,
-    invalidatePretests,
+    syncPretestSource,
     prohibitExternalCodeInjection,
     rejectExternalCodeInjection,
     isolateDraftByLanguage,

@@ -65,19 +65,24 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
   }
   const pretestLoading = pretestRunning.size > 0;
 
-  const invalidatePretests = useCallback(() => {
-    if (!testedSource.current) return;
-    testedSource.current = null;
+  const syncPretestSource = useCallback(() => {
+    const source = testedSource.current;
+    if (!source) return;
+    const languageChanged = source.lang !== getLang();
+    // Completed output belongs to the last run. Editing code only cancels unfinished work.
+    if (!languageChanged && (!pretestAbort.current || source.code === getCode())) return;
+    if (languageChanged) testedSource.current = null;
     pretestAbort.current?.abort();
     pretestAbort.current = null;
-    setPretestTabs((prev) => prev.map((tab) => ({ ...tab, running: false, result: undefined })));
-  }, []);
+    setPretestTabs((prev) => prev.map((tab) => {
+      if (!languageChanged && !tab.running) return tab;
+      const keepResult = !languageChanged && isTerminalJudgeStatus(tab.result?.status);
+      return { ...tab, running: false, result: keepResult ? tab.result : undefined };
+    }));
+  }, [getCode, getLang]);
 
   // Structured editors supply their values on render. CodeMirror reports document edits directly.
-  useEffect(() => {
-    const source = testedSource.current;
-    if (source && (source.lang !== getLang() || source.code !== getCode())) invalidatePretests();
-  }, [getCode, getLang, invalidatePretests]);
+  useEffect(syncPretestSource, [syncPretestSource]);
 
   useEffect(() => {
     if (!pretestLoading) pretestAbort.current?.abort();
@@ -279,7 +284,7 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
 
   return { showPretest, setShowPretest, pretestRunning, pretestResults, pretestLoading, pretestCooldown,
     pretestTabs, activeTestTab, setActiveTestTab, activeTab, isSampleTab, pretestResultTab, setPretestResultTab,
-    updateTabField, addCustomTab, removeTab, copySampleToCustom, openSampleTab, handleRunActive, handleRunAll, invalidatePretests };
+    updateTabField, addCustomTab, removeTab, copySampleToCustom, openSampleTab, handleRunActive, handleRunAll, syncPretestSource };
 }
 
 export type IdePretestController = ReturnType<typeof useIdePretest>;

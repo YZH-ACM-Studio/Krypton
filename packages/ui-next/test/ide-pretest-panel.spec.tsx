@@ -135,7 +135,24 @@ describe('shared IDE self-test panel', () => {
     expect(pretestActualOutput(result.current.pretestResults.get('sample-1'))).toBe('2');
   });
 
-  it('invalidates live and completed results when structured code or language changes', async () => {
+  it('keeps finished samples when editing structured code during a batch run', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ rid: 'batch' }))
+      .mockResolvedValueOnce(response({ status: 20, testCases: [{ id: 2, status: 1, message: '4' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result, rerender } = renderHook((props) => useIdePretest(props), { initialProps: options() });
+    act(() => result.current.openSampleTab(2));
+    await act(async () => result.current.handleRunAll());
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(result.current.pretestLoading).toBe(true);
+    rerender(options({ getCode: () => '{"region-1":"return 3;"}' }));
+    expect(result.current.pretestLoading).toBe(false);
+    expect(result.current.pretestResults.has('sample-1')).toBe(false);
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-2'))).toBe('4');
+  });
+
+  it('cancels pending work on code edits and clears completed results on language changes', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ rid: 'old' }))
@@ -153,7 +170,9 @@ describe('shared IDE self-test panel', () => {
     await act(async () => result.current.handleRunActive());
     await act(async () => vi.advanceTimersByTimeAsync(1000));
     expect(result.current.pretestResults.get('sample-1')?.status).toBe(1);
-    rerender(options({ getCode, getLang: () => 'cpp' }));
+    rerender(options());
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-1'))).toBe('2');
+    rerender(options({ getLang: () => 'cpp' }));
     expect(result.current.pretestResults.size).toBe(0);
   });
 
@@ -175,10 +194,12 @@ describe('shared IDE self-test panel', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('removes the previous verdict when CodeMirror changes its document', async () => {
+  it('keeps the last output while editing in CodeMirror and replaces it on the next run', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ rid: 'r1' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [{ id: 1, status: 1, message: 'first output' }] }))
+      .mockResolvedValueOnce(response({ rid: 'r2' }))
       .mockResolvedValueOnce(response({ status: 1, testCases: [{ id: 1, status: 1, message: '2' }] }));
     vi.stubGlobal('fetch', fetchMock);
     const props = { langs: ['c'], samples, pretestUrl: '/pretest', canPretest: true };
@@ -188,10 +209,17 @@ describe('shared IDE self-test panel', () => {
     fireEvent.keyDown(editor, { key: 'F9', code: 'F9', keyCode: 120 });
     await act(async () => fireEvent.click(screen.getByRole('button', { name: /运行此自测/ })));
     await act(async () => vi.advanceTimersByTimeAsync(1000));
-    expect(screen.getByText('通过 (Accepted)')).toBeInTheDocument();
+    expect(screen.getByText('first output')).toBeInTheDocument();
     rerender(<KryptonIDE {...props} value="changed" />);
-    expect(screen.queryByText('通过 (Accepted)')).not.toBeInTheDocument();
+    expect(screen.getByText('first output')).toBeInTheDocument();
+    expect(screen.getByText('答案错误 (Wrong Answer)')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /运行此自测/ })));
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body).code).toBe('changed');
+    expect(screen.queryByText('first output')).not.toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(screen.getByText('通过 (Accepted)')).toBeInTheDocument();
   });
 
   it('terminates non-empty sample and custom pretest inputs with LF while keeping empty input empty', async () => {

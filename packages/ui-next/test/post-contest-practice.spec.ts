@@ -73,10 +73,7 @@ describe('post-contest practice UI semantics', () => {
   it('keeps correction authorization in the submit URL while personalizing record streams', () => {
     const root = resolve(import.meta.dirname, '..');
     const page = readFileSync(resolve(root, 'src/pages/problem-detail.tsx'), 'utf8');
-    const template = readFileSync(resolve(root, '../ui-default/templates/problem_detail.html'), 'utf8');
     const recordPage = readFileSync(resolve(root, 'src/pages/records.tsx'), 'utf8');
-    const recordTemplate = readFileSync(resolve(root, '../ui-default/templates/record_detail.html'), 'utf8');
-    const sidebar = readFileSync(resolve(root, '../ui-default/templates/partials/problem_sidebar_contest.html'), 'utf8');
     const paperHandler = readFileSync(resolve(root, '../hydrooj/src/handler/paper.ts'), 'utf8');
     expect(page).to.include('const recordContextTid = tid');
     expect(page).to.include('const recordPracticeScope = postContestPracticeActive || undefined');
@@ -84,14 +81,9 @@ describe('post-contest practice UI semantics', () => {
     expect(page).to.include('const submitUrl = ');
     const contestQueryInterpolation = `${String.fromCharCode(36)}{contestQS}`;
     expect(page).to.include(`/submit${contestQueryInterpolation}`);
-    expect(template).to.include('{% elif tdoc and postContestPracticeActive %}');
-    expect(template).to.include("url('problem_submit', pid=pdoc.docId, query={tid:tdoc.docId})");
-    expect(template).to.include("query={fullStatus:'true', pid:pdoc.docId, tid:tdoc.docId, practice:1}");
     expect(recordPage).to.include('postContestPracticeRecordAccess');
     expect(recordPage).to.include('practice: postContestPracticeRecordAccess');
     expect(recordPage).to.include('const downloadUrl = buildUrlWithQuery(recordUrl, { download: true })');
-    expect(recordTemplate).to.include('"&tid=" + practiceTid + "&practice=1"');
-    expect(sidebar).to.include("query={tid:tdoc.docId} if mode=='contest' or postContestPracticeActive else {}");
     expect(paperHandler).to.include('redirectEndedProgrammingWorkspace');
     expect(paperHandler).to.include("handler.url('contest_problemlist', { tid })");
   });

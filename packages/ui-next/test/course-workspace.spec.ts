@@ -231,11 +231,6 @@ describe('p3.8 course workspace', () => {
     expect(snapshotQuery).to.include("query.set('chapter', String(fromCourse.chapterId))");
     expect(homeworkBody).to.include("body.set('fromCourse', state.fromCourse.courseId)");
     expect(homeworkBody).to.include("body.set('chapter', String(state.fromCourse.chapterId))");
-    const fallback = readFileSync(resolve(root, '../ui-default/templates/homework_edit.html'), 'utf8');
-    expect(fallback).to.include('name="fromCourse"');
-    expect(fallback).to.include('name="chapter"');
-    expect(fallback).to.include('name="participantScopeMode"');
-    expect(fallback).to.include('name="participantGroupIds"');
   });
 
   it('binds one public mindmap and keeps ordinary chapter requests lazy', () => {

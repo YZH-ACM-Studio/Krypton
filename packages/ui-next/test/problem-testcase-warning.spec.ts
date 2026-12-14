@@ -35,17 +35,6 @@ describe('p1.9 problem testcase warning contract', () => {
     expect(shouldShowNoTestdataWarning({ config: { type: 'default', count: 0 } }, true), 'exam mode').to.equal(false);
   });
 
-  it('uses the parsed testcase count instead of the testdata file count in ui-default', () => {
-    const template = read('ui-default/templates/partials/problem_description.html');
-
-    expect(template).to.include("pdoc.config and typeof(pdoc.config) == 'object'");
-    expect(template).to.include('not instanceof(pdoc.config, Array)');
-    expect(template).to.include("pdoc.config.type != 'remote_judge'");
-    expect(template).to.include("pdoc.config.type == 'program_fill' and pdoc.config.mode == 'text'");
-    expect(template).to.include('not pdoc.config.count and not pdoc.reference');
-    expect(template).to.include('preserveExamWarning and not pdoc.data.length');
-  });
-
   it('shows the same warning in both normal and IDE ui-next problem views', () => {
     const detail = read('ui-next/src/pages/problem-detail.tsx');
 

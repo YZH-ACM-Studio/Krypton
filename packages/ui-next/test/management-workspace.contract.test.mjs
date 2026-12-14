@@ -7,12 +7,7 @@ import { it } from 'vitest';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 function read(path) {
-    try {
-        return readFileSync(resolve(ROOT, path), 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') return '';
-        throw error;
-    }
+    return readFileSync(resolve(ROOT, path), 'utf8');
 }
 
 const workspace = read('packages/ui-next/src/components/management/module-workspace.tsx');
@@ -24,13 +19,12 @@ const rankboardAdmin = read('packages/ui-next/src/pages/rankboard/admin.tsx');
 const bootstrap = read('packages/ui-next/index.ts');
 
 it('management workspace exposes reusable active, gate, toolbar, and content contracts', () => {
-    assert.match(workspace, /export interface ModuleWorkspaceNavItem/);
-    assert.match(workspace, /templateNames\?: readonly string\[\]/);
-    assert.match(workspace, /activeKey\?: string/);
-    assert.match(workspace, /toolbar\?: ReactNode/);
-    assert.match(workspace, /bypassPrivGate\?: boolean/);
-    assert.match(workspace, /resolveModuleWorkspaceActiveKey/);
-    assert.match(workspace, /<AdminPage[\s\S]*?hideSidebar/);
+    assert.match(workspace, /export function ModuleWorkspace\(/);
+    assert.match(workspace, /item\.templateNames\?\.includes\(templateName\)/);
+    assert.match(workspace, /resolveModuleWorkspaceActiveKey\(navItems, templateName, activeKey\)/);
+    assert.match(workspace, /const toolbarSection = toolbar \?/);
+    assert.match(workspace, /bypassPrivGate = false/);
+    assert.match(workspace, /<AdminPage[\s\S]*?bypassPrivGate=\{bypassPrivGate\}[\s\S]*?hideSidebar/);
 });
 
 it('management workspace active resolution fails fast for unknown keys and templates', () => {

@@ -68,7 +68,6 @@ describe('sudo authentication while impersonating another account', () => {
 
     it('wires proxy sudo to password-only authentication of the resolved actor', () => {
         const handler = readFileSync(resolve(process.cwd(), 'packages/hydrooj/src/handler/user.ts'), 'utf8');
-        const template = readFileSync(resolve(process.cwd(), 'packages/ui-default/templates/user_sudo.html'), 'utf8');
         const start = handler.indexOf('class UserSudoHandler');
         const end = handler.indexOf('class UserTFAHandler', start);
         expect(start).to.be.greaterThan(-1);
@@ -80,8 +79,5 @@ describe('sudo authentication while impersonating another account', () => {
         expect(sudoHandler).to.include('targetUid');
         expect(sudoHandler).to.match(/if \(impersonated\)[\s\S]*authUser\.checkPassword\(password\)/);
         expect(handler).to.include('assertImpersonationActorPrivileges');
-        expect(template).to.include('not impersonated and UserContext.authn');
-        expect(template).to.include('not impersonated and UserContext.tfa');
-        expect(template).to.include("SuperUser's Password");
     });
 });

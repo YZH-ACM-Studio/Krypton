@@ -598,3 +598,11 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 - 本地组双向推送与墓碑：开启 `pushEnabled` 后，已同步学校的学校组及勾选 `syncToClassSignin: true` 的教师组按 `syncRevision` / `lastSyncedRevision` / `lastSyncStatus` / `lastSyncSkippedLocalCount` 异步推送（跳过无 `sourceBinding` 的本地学生并记录跳过人数），删除曾推送过的本地组写入 `userbind.classsignin_push_tombstones` 推送归档。
 - 前端与路由边界：`admin_userbind_classsignin.html`（`/admin/userbind/classsignin`）注册于 `packages/ui-next/src/pages/resolver.tsx`，控制台实现在 `packages/ui-next/src/pages/userbind/classsignin-panel.tsx`（保持 `userbind/index.tsx` 既有 9 个 `<ModuleWorkspace>` 契约不变）；`userbind/index.tsx` 与 `userbind/teacher-groups.tsx` 对同步相关可选字段做严格 `unknown` 收窄并按开关渲染，同步关闭或缺字段时 100% 保留原有界面与全部既有单测/设计门禁。
 
+## 安全边界、UI-Next 单轨与 Vigil 0.8.5 兼容协议
+
+- **权威域与安全边界**：HTTP、API、OAuth、WebAuthn 与题目文件上传等请求统一以上下文 `domain._id` 为权威域；跨站请求或通过显式参数越权篡改 `domainId` 的一律 fail closed 拒绝。
+- **UI-Next 单轨与静态排行榜导出**：启用 `ui-next` 时跳过 `ui-default` 的 `TemplateService`、`builder` 及 `/legacy`、`/media` 注册（仅在早退前保留 `/manage/config/schema.json` 与 `/markdown`），`/wiki/help`、`/wiki/about`、`/set_theme` 由 `hydrooj` 接管；`/contest/:tid/scoreboard/html` 直接返回纯自包含静态 HTML 表格（不走 SPA 壳、不注入用户态）；`/client-required-notice` 仅展示客户端登录与联系监考员的纯文本指引，不再提供 `/userbind` 跳转按钮。
+- **Rating 与比赛规则约束**：基于 `setConfig`（`rule: 'contest'`）的新版题目集禁止开启 `rated`；系统仅允许旧版单域个人赛参与 Rating 重算与榜内统计，且严格按 `domainId` 隔离。
+- **托管题审核发布原子性**：`ProblemReviewPage` 合并为单表单与单次「确认并发布」提交；`postManagedPublish` 支持可选 `knowledgeNodeIds` 在同次发布 CAS 内原子更新知识导图节点，与 `postManagedReview` 均支持安全同域 `problem_review` `returnTo` 回跳以保留筛选与页码。
+- **Vigil 0.8.5 服务端兜底与路由下线**：Zero-client-release 策略下由 `Vigil/Server` 与 OJ 兼容现役 0.8.5 客户端：截屏按 `payload.event_id`/`command_id`/`captured_at` 关联并返回真实 `screenshot_id`；锁屏态拒发单发 `critical`（409）并在群发中跳过（`target_screen_locked`）；`show_message` 的 `pending` 状态提示已送达待确认；`client_event.severity` 统一规范映射；`/api/health` 加 1–2s DB ping 缓存并保持离线 Win10 校时兼容。已永久下线独立 Dashboard 废弃路由（`POST /api/clients/{client_id}/commands`、`POST /api/retention/cleanup`、`contest_ws`）及 P1.12 独立网络锁 MVP 5 路由（保留 `/network-lock/preflight` 与内部锁函数）。
+

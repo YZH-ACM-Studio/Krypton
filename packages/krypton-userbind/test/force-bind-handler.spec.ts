@@ -22,86 +22,18 @@ function quotedStringsInArray(source: string, name: string): string[] {
     return [...(match?.[1].matchAll(/['"]([^'"]+)['"]/g) ?? [])].map((item) => item[1]);
 }
 
-function forceBindHookSource() {
-    const start = handlerSource.lastIndexOf("ctx.on('handler/before-prepare'");
-    expect(start, 'missing handler/before-prepare hook').to.be.at.least(0);
-    return handlerSource.slice(start);
-}
-
-describe('force-bind handler source contracts', () => {
-    const hook = forceBindHookSource();
-    const userBindHandler = sliceBetween(handlerSource, 'class UserBindHandler extends Handler', 'class UserBindApplicationsHandler');
-    const applicationsHandler = sliceBetween(
-        handlerSource,
-        'class UserBindApplicationsHandler extends Handler',
-        'class BindLandingHandler',
-    );
-
-    it('short-circuits HTML redirects with cleanup and never returns true', () => {
-        expect(hook).to.include("return 'cleanup'");
-        expect(hook).to.not.match(/return true\s*;/);
+describe('force-bind handler invariants', () => {
+    it('excludes legacy bypass prefixes, studentId shortcut gates, return true hooks, and legacy userbind perms', () => {
         expect(handlerSource).to.not.match(/return true\s*;/);
         expect(handlerSource).to.not.include('shouldEnforceBindFor');
-    });
-
-    it('decides binding from findStudentByUserId and BindingRequiredError', () => {
-        expect(handlerSource).to.include('findStudentByUserId');
-        expect(hook).to.include('findStudentByUserId');
-        expect(hook).to.include('BindingRequiredError');
-        expect(hook).to.include('throw new BindingRequiredError()');
-        expect(hook).to.include('isForceBindEnabled');
-        expect(hook).to.include('shouldForceBindSubject');
-        expect(hook).to.include('decideForceBind');
-        expect(hook).to.include('wantsForceBindHtml');
-        expect(hook).to.include('userIsTemporary');
-        expect(handlerSource).to.include('_udoc?.isTemporary');
-        expect(handlerSource).to.match(/function userIsTemporary[\s\S]*_udoc\?\.isTemporary === true/);
-        expect(hook).to.include('forceBindRequired');
-        expect(hook.indexOf('forceBindRequired')).to.be.lessThan(hook.indexOf('decideForceBind'));
-    });
-
-    it('binds or queues through bindByRosterOrQueue instead of always submitting a request', () => {
-        expect(handlerSource).to.include('bindByRosterOrQueue');
-        expect(userBindHandler).to.include('bindByRosterOrQueue');
-        expect(userBindHandler).to.include('userbind.bind.roster_match');
-        expect(userBindHandler).to.include('user_bind_success.html');
-        expect(userBindHandler).to.not.include('submitBindingRequest');
-    });
-
-    it('does not treat user.studentId as the bound gate', () => {
         expect(handlerSource).to.not.include('if ((handler.user as any).studentId) return false');
-        expect(hook).to.not.include('studentId');
-        expect(userBindHandler).to.not.include('(this.user as any).studentId');
-        expect(userBindHandler).to.not.include('this.user.studentId');
-        expect(userBindHandler).to.not.include('handler.user.studentId');
-        expect(applicationsHandler).to.not.include('(this.user as any).studentId');
-        expect(applicationsHandler).to.not.include('this.user.studentId');
-        expect(userBindHandler).to.include('currentCanonicalBinding');
-        expect(applicationsHandler).to.include('currentCanonicalBinding');
-        expect(handlerSource).to.match(/async function currentCanonicalBinding[\s\S]*findStudentByUserId/);
-    });
-
-    it('does not whitelist /api as a blanket force-bind prefix', () => {
         expect(handlerSource).to.not.include('FORCE_BIND_BYPASS_PREFIX');
+        expect(handlerSource).to.not.include('PERM_USERBIND_MANAGE_STUDENTS');
+        expect(handlerSource).to.not.include('PERM.PERM_USERBIND');
+
         const prefixes = quotedStringsInArray(forceBindSource, 'PREFIX_ALLOWED_PATHS');
         expect(prefixes).to.not.include('/api');
         expect(prefixes.some((prefix) => prefix === '/api' || prefix.startsWith('/api/'))).to.equal(false);
-        expect(forceBindSource).to.include("'/api/collect/pending'");
-        expect(forceBindSource).to.include("'/api/announce/unread'");
-        expect(forceBindSource).to.include("'/api/announce/homepage'");
-        expect(forceBindSource).to.include("'/home/messages'");
-    });
-
-    it('keeps /admin/userbind behind PRIV_EDIT_SYSTEM and does not mention PERM_USERBIND_MANAGE_STUDENTS', () => {
-        expect(handlerSource).to.not.include('PERM_USERBIND_MANAGE_STUDENTS');
-        expect(handlerSource).to.include("ctx.Route('admin_userbind', '/admin/userbind', AdminOverviewHandler, PRIV.PRIV_EDIT_SYSTEM)");
-        expect(handlerSource).to.include("ctx.Route('admin_userbind_students', '/admin/userbind/students', AdminStudentsHandler, PRIV.PRIV_EDIT_SYSTEM)");
-        expect(handlerSource).to.include('async postUnbind(');
-        expect(handlerSource).to.include('async postDeleteStudent(');
-        expect(handlerSource).to.include('async postUpdateStudent(');
-        expect(handlerSource).to.include('userbind.student.unbind');
-        expect(handlerSource).to.include('diagnoseBindingRequestApproval');
-        expect(handlerSource).to.not.include('PERM.PERM_USERBIND');
     });
 
     it('consumes student invite tokens through bindMatchedStudent CAS', () => {
@@ -114,14 +46,10 @@ describe('force-bind handler source contracts', () => {
         expect(consume).to.not.include('existing?.studentId');
         expect(consume).to.not.include('studentsColl.updateOne');
     });
-});
 
-describe('force-bind setting registration source contracts', () => {
     it('registers userbind.forceBind as a boolean system setting defaulting to true', () => {
         expect(indexSource).to.include("ctx.inject(['setting']");
         expect(indexSource).to.include('SystemSetting');
-        expect(indexSource).to.include("'userbind.forceBind'");
-        expect(indexSource).to.include("Setting(\n                'setting_userbind',\n                'userbind.forceBind',\n                true,\n                'boolean'");
         expect(indexSource).to.match(/'userbind\.forceBind',\s*true,\s*'boolean'/);
     });
 });
@@ -227,6 +155,229 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
             expect(findCalls).to.equal(1);
             expect(homeRes.ret).to.equal(undefined);
             expect(homeRes.h.forceBindRequired).to.equal(true);
+        } finally {
+            (global as any).Hydro = previousHydro;
+        }
+    });
+
+    it('enforces redirect cleanup, API BindingRequiredError, canonical binding lookup, route privilege gates, and UserBindHandler flows at runtime', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const previousHydro = (global as any).Hydro;
+        const { ObjectId } = require('mongodb');
+        const framework = require('@hydrooj/framework');
+
+        let boundStudent: Record<string, unknown> | null = null;
+        let pendingCountCalls = 0;
+        let bindByRosterOrQueueOutcome: Record<string, unknown> = {
+            kind: 'bound',
+            studentRecord: { _id: new ObjectId(), studentId: '20260001', realName: 'Alice' },
+            school: { _id: new ObjectId(), name: 'School A' },
+        };
+        const privChecked: number[] = [];
+
+        class StubHandler {
+            args: any = { domainId: 'system' };
+            domain: any = { _id: 'system' };
+            user: any = { _id: 100, hasPriv: () => false };
+            request: any = { method: 'GET', path: '/userbind', headers: {}, body: {}, query: {}, params: {} };
+            response: any = { status: 200, template: null, body: {}, redirect: '' };
+            checkPriv(priv: number) {
+                privChecked.push(priv);
+                if (!this.user?.hasPriv?.(priv)) throw new Error(`missing_priv_${priv}`);
+            }
+
+            url(name: string) {
+                if (name === 'user_bind') return '/userbind';
+                if (name === 'user_bind_applications') return '/userbind/applications';
+                return '/';
+            }
+        }
+
+        const PRIV = { PRIV_EDIT_SYSTEM: 1 << 20, PRIV_USER_PROFILE: 1 };
+        const hydroojMock = {
+            ...framework,
+            Handler: StubHandler,
+            db: { collection: () => ({}) },
+            PRIV,
+            PERM: {},
+            ObjectId,
+            UserModel: {},
+            OplogModel: { log: async () => new ObjectId() },
+            SystemModel: {},
+        };
+
+        (global as any).Hydro = {
+            model: {
+                system: {
+                    get: (key: string) => (key === 'userbind.forceBind' ? true : undefined),
+                },
+            },
+        };
+
+        const mockModel = {
+            findStudentByUserId: async () => boundStudent,
+            bindByRosterOrQueue: async () => bindByRosterOrQueueOutcome,
+        };
+
+        const routes: Array<{ name: string; path: string; cls: any; priv: unknown }> = [];
+        const hooks = new Map<string, (h: any) => Promise<unknown>>();
+        const handlerPath = resolve(__dirname, '../src/handler.ts');
+        const errorsPath = resolve(__dirname, '../src/errors.ts');
+        delete require.cache[handlerPath];
+        delete require.cache[errorsPath];
+        let BindingRequiredError: any;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === 'hydrooj') return hydroojMock;
+            if (request === './model' && parent?.filename === handlerPath) return { userBindModel: mockModel };
+            if (request === './db' && parent?.filename === handlerPath) {
+                return {
+                    bindingRequestsColl: {
+                        countDocuments: async () => {
+                            pendingCountCalls += 1;
+                            return 3;
+                        },
+                    },
+                    schoolsColl: {},
+                    userGroupsColl: {},
+                    bindTokensColl: {},
+                };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            ({ BindingRequiredError } = require(errorsPath));
+            const { applyHandlers } = require(handlerPath);
+            applyHandlers({
+                Route: (name: string, path: string, cls: any, priv?: unknown) => routes.push({ name, path, cls, priv }),
+                on: (event: string, fn: any) => hooks.set(event, fn),
+            });
+        } finally {
+            Module._load = originalLoad;
+            delete require.cache[handlerPath];
+            delete require.cache[errorsPath];
+        }
+
+        try {
+            // 1) All /admin/userbind* routes require PRIV_EDIT_SYSTEM; student routes require PRIV_USER_PROFILE
+            const adminRoutes = routes.filter((r) => r.path.startsWith('/admin/userbind'));
+            expect(adminRoutes.length).to.be.greaterThanOrEqual(9);
+            for (const route of adminRoutes) {
+                expect(route.priv, route.path).to.equal(PRIV.PRIV_EDIT_SYSTEM);
+            }
+            const byName = new Map(routes.map((r) => [r.name, r]));
+            expect(byName.get('user_bind')!.priv).to.equal(PRIV.PRIV_USER_PROFILE);
+            expect(byName.get('user_bind_applications')!.priv).to.equal(PRIV.PRIV_USER_PROFILE);
+            expect(byName.get('user_bind_claim')!.priv).to.equal(PRIV.PRIV_USER_PROFILE);
+            expect(byName.get('user_bind_landing')!.priv).to.equal(undefined);
+
+            const beforePrepare = hooks.get('handler/before-prepare')!;
+            const afterHook = hooks.get('handler/after')!;
+
+            // 2) Unbound student on HTML route redirects with 'cleanup' even if legacy user.studentId is forged
+            const htmlHandler: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, role: 'default', studentId: 'FORGED-123', _udoc: { isTemporary: false }, hasPriv: () => false },
+                request: { method: 'GET', path: '/p/1001', headers: { accept: 'text/html' }, json: false },
+                response: { status: 200, template: 'problem.html', body: { secret: true }, redirect: '' },
+                url: (name: string) => (name === 'user_bind' ? '/userbind' : '/'),
+            };
+            const htmlRet = await beforePrepare(htmlHandler);
+            expect(htmlRet).to.equal('cleanup');
+            expect(htmlHandler.response.status).to.equal(302);
+            expect(htmlHandler.response.template).to.equal(null);
+            expect(htmlHandler.response.body).to.deep.equal({});
+            expect(htmlHandler.response.redirect).to.equal('/userbind');
+            expect(htmlHandler.forceBindRequired).to.equal(true);
+
+            // 3) Unbound student on non-allowlisted /api/* route throws BindingRequiredError (no blanket /api bypass)
+            const apiHandler: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, role: 'default', _udoc: { isTemporary: false }, hasPriv: () => false },
+                request: { method: 'GET', path: '/api/private/resource', headers: { accept: 'application/json' }, json: true },
+                response: { status: 200, template: null, body: {}, redirect: '' },
+                url: () => '/userbind',
+            };
+            let apiErr: unknown = null;
+            try {
+                await beforePrepare(apiHandler);
+            } catch (error) {
+                apiErr = error;
+            }
+            expect(apiErr).to.be.instanceOf(BindingRequiredError);
+
+            // 4) Explicitly allowlisted read endpoints remain accessible to unbound students
+            for (const allowedPath of ['/api/collect/pending', '/api/announce/unread', '/api/announce/homepage', '/home/messages']) {
+                const allowedHandler: any = {
+                    args: { domainId: 'system' },
+                    domain: { _id: 'system' },
+                    user: { _id: 100, role: 'default', _udoc: { isTemporary: false }, hasPriv: () => false },
+                    request: { method: 'GET', path: allowedPath, headers: { accept: 'application/json' }, json: true },
+                    response: { status: 200, template: null, body: {}, redirect: '' },
+                    url: () => '/userbind',
+                };
+                expect(await beforePrepare(allowedHandler), allowedPath).to.equal(undefined);
+            }
+
+            // 5) Bound student passes protected /api/* route with forceBindRequired = false
+            boundStudent = { _id: new ObjectId(), boundUserId: 100 };
+            const boundHandler: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, role: 'default', _udoc: { isTemporary: false }, hasPriv: () => false },
+                request: { method: 'GET', path: '/api/private/resource', headers: { accept: 'application/json' }, json: true },
+                response: { status: 200, template: null, body: {}, redirect: '' },
+                url: () => '/userbind',
+            };
+            expect(await beforePrepare(boundHandler)).to.equal(undefined);
+            expect(boundHandler.forceBindRequired).to.equal(false);
+
+            // 6) UserBindHandler enforces PRIV_USER_PROFILE in prepare() and handles roster match vs queued outcomes in post()
+            const UserBindHandler = byName.get('user_bind')!.cls;
+            const guestBind = new UserBindHandler();
+            guestBind.user = { _id: 0, hasPriv: () => false };
+            let guestErr: unknown = null;
+            try {
+                await guestBind.prepare();
+            } catch (error) {
+                guestErr = error;
+            }
+            expect(guestErr).to.be.instanceOf(Error);
+            expect(privChecked).to.include(PRIV.PRIV_USER_PROFILE);
+
+            const studentBind = new UserBindHandler();
+            studentBind.user = { _id: 100, hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE };
+            await studentBind.prepare();
+            const schoolId = new ObjectId();
+            await studentBind.post({ domainId: 'system', schoolId: schoolId.toHexString(), studentId: '20260001', realName: 'Alice' });
+            expect(studentBind.response.template).to.equal('user_bind_success.html');
+
+            bindByRosterOrQueueOutcome = { kind: 'queued', request: { _id: new ObjectId() } };
+            await studentBind.post({ domainId: 'system', schoolId: schoolId.toHexString(), studentId: '20260002', realName: 'Bob' });
+            expect(studentBind.response.redirect).to.equal('/userbind/applications');
+
+            // 7) handler/after pendingBindingRequests only queries for PRIV_EDIT_SYSTEM admins
+            const nonAdminAfter: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, hasPriv: () => false },
+                response: { template: 'home.html', body: {} },
+            };
+            await afterHook(nonAdminAfter);
+            expect(pendingCountCalls).to.equal(0);
+            expect(nonAdminAfter.response.body.pendingBindingRequests).to.equal(undefined);
+
+            const adminAfter: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 2, hasPriv: (p: number) => p === PRIV.PRIV_EDIT_SYSTEM },
+                response: { template: 'home.html', body: {} },
+            };
+            await afterHook(adminAfter);
+            expect(pendingCountCalls).to.equal(1);
+            expect(adminAfter.response.body.pendingBindingRequests).to.equal(3);
         } finally {
             (global as any).Hydro = previousHydro;
         }

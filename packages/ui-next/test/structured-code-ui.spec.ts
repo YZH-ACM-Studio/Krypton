@@ -43,9 +43,6 @@ describe('p3.11 structured code UI contract', () => {
     expect(detail).to.include('!isObjective && !isStructuredAnswer');
     expect(detail).to.include('examSubmitHref || isStructuredAnswer || !ideOnlySubmit');
     expect(detail).to.include("ideOnlySubmit && isStructuredAnswer ? '作答' : '提交'");
-    const fallback = read('packages/ui-default/templates/problem_submit.html');
-    expect(fallback).to.include('{% if controlledStructured %}');
-    expect(fallback).to.include('the fallback form is disabled');
   });
 
   it('offers a hidden physical clone with an explicit different target language', () => {

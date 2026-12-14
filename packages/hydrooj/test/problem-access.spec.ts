@@ -3383,7 +3383,6 @@ describe('P2.11 stable direct-read entry contracts', () => {
     const userSource = readSource('packages/hydrooj/src/handler/user.ts');
     const discussionSource = readSource('packages/hydrooj/src/model/discussion.ts');
     const mediaSource = readSource('packages/ui-default/index.ts');
-    const recordTemplate = readSource('packages/ui-default/templates/record_main_tr.html');
     const permitsSource = readSource('packages/krypton-permits/src/handler.ts');
 
     it('routes record, referenced-problem, starred, and permit-inbox reads through the stable helper', () => {
@@ -3400,7 +3399,6 @@ describe('P2.11 stable direct-read entry contracts', () => {
         expect(userSource).to.include('problem.getListViewableAuthorized(');
         expect(discussionSource).to.include('problem.getViewableAuthorized(');
         expect(mediaSource).to.include('ProblemModel.getViewableAuthorized(');
-        expect(recordTemplate).not.to.include('handler.user.own(pdoc)');
         expect(permitsSource).to.include('ProblemModel.getListViewableAuthorized(');
     });
 });

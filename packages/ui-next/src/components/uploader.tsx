@@ -876,7 +876,8 @@ export function FileUploader({
         }
       }
       if (rejectedMessages.length > 0) {
-        setIngestError(rejectedMessages.join('；'));
+        const combined = rejectedMessages.join('；');
+        setIngestError(combined);
       }
       if (addedCount === 0) return;
       void uppy.upload().catch((error) => {

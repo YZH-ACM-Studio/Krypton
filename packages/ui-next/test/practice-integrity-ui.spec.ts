@@ -106,45 +106,6 @@ describe('practice integrity client boundary', () => {
     expect(practiceDraftIdentity({ ...base, mode: 'preview' })).not.toBe(practiceDraftIdentity(base));
   });
 
-  it('keeps the ui-default scratchpad inside the same controlled boundary', () => {
-    const detail = readFileSync(resolve(workspaceRoot, 'ui-default/templates/problem_detail.html'), 'utf8');
-    const sidebar = readFileSync(resolve(workspaceRoot, 'ui-default/templates/partials/problem_sidebar_normal.html'), 'utf8');
-    const submitFallback = readFileSync(resolve(workspaceRoot, 'ui-default/templates/problem_submit.html'), 'utf8');
-    const toolbar = readFileSync(resolve(workspaceRoot, 'ui-default/components/scratchpad/ScratchpadToolbarContainer.jsx'), 'utf8');
-    const editor = readFileSync(resolve(workspaceRoot, 'ui-default/components/scratchpad/ScratchpadEditorContainer.tsx'), 'utf8');
-    const draft = readFileSync(resolve(workspaceRoot, 'ui-default/components/scratchpad/reducers/editor.ts'), 'utf8');
-    expect(detail).to.include('practiceContextId: practiceIntegrity.contextId');
-    expect(detail).to.include('practiceIntegrity and practiceIntegrity.entry');
-    expect(detail).to.include('practiceControlled and practiceIntegrity.policy.antiAiCopyInjection');
-    expect(detail).to.include('This interface cannot verify anti-AI copy markers');
-    expect(detail).to.include('query={lang:k, practiceContainerKind:practiceIntegrity.entry.containerKind');
-    expect(sidebar).to.include(
-      'not inheritIdeOnly and (not practiceControlled or not practiceIntegrity.policy.removeIndependentSubmitForm or practiceStructuredIde)',
-    );
-    expect(sidebar).to.include('{% set practiceEntryActive = practiceIntegrity and practiceIntegrity.entry %}');
-    expect(sidebar).to.include('{% set practiceLegacyBlocked = practiceControlled and practiceIntegrity.policy.antiAiCopyInjection %}');
-    expect(sidebar).to.include('if practiceLegacyBlocked');
-    expect(sidebar).to.include('query={practiceContainerKind:practiceIntegrity.entry.containerKind');
-    expect(sidebar).to.include('practiceIntegrity.previewAvailable');
-    expect(sidebar).to.include("practicePreview:practiceIntegrity.mode != 'preview'");
-    expect(sidebar).to.include("_('Exit student preview') if practiceIntegrity.mode == 'preview' else _('Enter student preview')");
-    expect(submitFallback).to.include('practiceIntegrity.policy.prohibitExternalCodeInjection');
-    expect(submitFallback).to.include('{% if controlledStructured or controlledExternalInjection or inheritedExternalInjection %}');
-    expect(submitFallback).to.include('the fallback form is disabled');
-    expect(toolbar.match(/practiceContextId: UiContext\.practiceContextId/g)).to.have.length(2);
-    expect(editor).to.include('onPasteCapture={this.rejectExternalCode}');
-    expect(editor).to.include('UiContext.practiceEnforcement?.prohibitExternalCodeInjection === true');
-    expect(editor).to.include('onDropCapture={this.rejectExternalCode}');
-    expect(editor).to.include("inputType === 'insertFromPaste' || inputType === 'insertFromDrop'");
-    expect(draft).to.include('cacheKey += `@practice:');
-    expect(draft).to.include('context.mode');
-    expect(draft).to.include('revisions');
-    expect(draft).to.include('#code:');
-    expect(draft).to.include('encodeURIComponent(lang)');
-    expect(draft).to.include('localStorage.getItem(codeKey(initialLang)) ?? UiContext.codeTemplate');
-    expect(draft).to.include('controlled ? { code: localStorage.getItem(codeKey(action.payload)) ?? UiContext.codeTemplate } : {}');
-  });
-
   it('only activates marker rendering from a verified controlled context and blocks malformed initialization', () => {
     const detail = readFileSync(resolve(workspaceRoot, 'ui-next/src/pages/problem-detail.tsx'), 'utf8');
     const model = readFileSync(resolve(workspaceRoot, 'hydrooj/src/model/problem.ts'), 'utf8');

@@ -1497,4 +1497,82 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             expect(rows.find((row) => row.includes('acct_1003'))?.split(',')[7]).to.equal('70');
         });
     });
+
+    it('reuses existing result without scanning records or 200 candidates when only display toggles or archetype overrides change (F27)', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id, hw2Id } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+
+            const initialSave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                ],
+                requestedK: 'auto',
+                published: false,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await initialSave.post(DOMAIN_ID, courseId);
+            const initialComputedAt = initialSave.response.body.result.computedAt;
+            const firstCluster = initialSave.response.body.result.clusters[0];
+            expect(firstCluster).to.not.equal(undefined);
+
+            // Display-only toggle + custom archetype override -> fast path (0 record finds, 0 record aggregates, computedAt unchanged)
+            recordFindCount = 0;
+            recordAggregateCount = 0;
+            const displaySave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 1,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: false,
+                archetypeOverrides: {
+                    [firstCluster.archetypeId]: { name: '快车道领航员', tagline: '早早完成并保持高通过率' },
+                },
+            });
+            await displaySave.post(DOMAIN_ID, courseId);
+            expect(recordFindCount).to.equal(0);
+            expect(recordAggregateCount).to.equal(0);
+            expect(displaySave.response.body.config.revision).to.equal(2);
+            expect(displaySave.response.body.config.published).to.equal(true);
+            expect(displaySave.response.body.config.showSpeedBurstAward).to.equal(false);
+            expect(displaySave.response.body.result.computedAt).to.equal(initialComputedAt);
+            expect(displaySave.response.body.result.configRevision).to.equal(2);
+            expect(displaySave.response.body.result.clusters[0].name).to.equal('快车道领航员');
+            expect(displaySave.response.body.result.clusters[0].tagline).to.equal('早早完成并保持高通过率');
+            expect(displaySave.response.body.candidateSources.map((c: { tid: string }) => c.tid)).to.deep.equal([
+                hw1Id.toHexString(),
+                hw2Id.toHexString(),
+            ]);
+
+            // Clearing override restores default name/tagline while staying on fast path
+            recordFindCount = 0;
+            recordAggregateCount = 0;
+            const clearOverride = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 2,
+                sources: [
+                    { tid: hw1Id.toHexString(), optional: false },
+                    { tid: hw2Id.toHexString(), optional: true },
+                ],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await clearOverride.post(DOMAIN_ID, courseId);
+            expect(recordFindCount).to.equal(0);
+            expect(recordAggregateCount).to.equal(0);
+            expect(clearOverride.response.body.result.computedAt).to.equal(initialComputedAt);
+            expect(clearOverride.response.body.result.clusters[0].name).to.equal(firstCluster.name);
+        });
+    });
 });

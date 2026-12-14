@@ -655,6 +655,31 @@ async function publishConfirmedManagedUnhide(handler: Handler, pdoc: ProblemDoc)
     return result.pdoc;
 }
 
+export function resolveManagedReviewReturnTo(handler: Pick<Handler, 'url'>, domainId: string, returnTo?: string): string {
+    const fallback = handler.url('problem_review');
+    if (typeof returnTo !== 'string') return fallback;
+    const trimmed = returnTo.trim();
+    if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) return fallback;
+    for (let i = 0; i < trimmed.length; i += 1) {
+        const code = trimmed.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return fallback;
+    }
+    try {
+        const parsed = new URL(trimmed, 'http://local.invalid');
+        if (parsed.origin !== 'http://local.invalid') return fallback;
+        const expectedPathname = new URL(fallback, 'http://local.invalid').pathname;
+        const domainPrefix = `/d/${encodeURIComponent(domainId)}`;
+        const allowedPathnames = new Set([expectedPathname]);
+        if (!expectedPathname.startsWith(`${domainPrefix}/`)) {
+            allowedPathnames.add(`${domainPrefix}${expectedPathname}`);
+        }
+        if (!allowedPathnames.has(parsed.pathname)) return fallback;
+        return `${parsed.pathname}${parsed.search}`;
+    } catch {
+        return fallback;
+    }
+}
+
 async function requireStableCapabilityProblem(
     udoc: User,
     pdoc: ProblemDoc,
@@ -1266,6 +1291,8 @@ export class ProblemMainHandler extends Handler {
     @param('finalHidden', Types.Boolean, true)
     @param('pendingContributionsConfirmed', Types.Boolean, true)
     @param('pendingContributionFingerprint', Types.String, true)
+    @param('knowledgeNodeIds', Types.CommaSeperatedArray, true)
+    @param('returnTo', Types.String, true)
     async postManagedPublish(
         _domainId: string,
         pid: number,
@@ -1275,11 +1302,18 @@ export class ProblemMainHandler extends Handler {
         finalHidden = false,
         pendingContributionsConfirmed = false,
         pendingContributionFingerprint = '',
+        knowledgeNodeIds?: string[],
+        returnTo?: string,
     ) {
         const domainId = String(this.domain?._id);
         await problem.refreshProblemAcl(this.user, domainId);
         problem.assertProblemAclDomain(this.user, domainId);
         if (difficulty > 10) throw new ValidationError('difficulty');
+        const hasKnowledgeNodeIds =
+            knowledgeNodeIds !== undefined || (this.args !== undefined && Object.hasOwn(this.args, 'knowledgeNodeIds'));
+        const selectedMindmapNodeIds = hasKnowledgeNodeIds
+            ? (knowledgeNodeIds ?? []).map((id) => String(id).trim()).filter(Boolean)
+            : undefined;
         const result = await problem.publishManagedProgrammingProblem({
             domainId,
             docId: pid,
@@ -1291,6 +1325,7 @@ export class ProblemMainHandler extends Handler {
             finalHidden,
             pendingContributionsConfirmed,
             pendingContributionFingerprint,
+            ...(hasKnowledgeNodeIds ? { selectedMindmapNodeIds } : {}),
         });
         if (result.state === 'committed_with_error') {
             const stageLabels: Record<(typeof result.incompleteStages)[number], string> = {
@@ -1314,7 +1349,7 @@ export class ProblemMainHandler extends Handler {
             };
             return;
         }
-        this.response.redirect = this.url('problem_review');
+        this.response.redirect = resolveManagedReviewReturnTo(this, domainId, returnTo);
     }
 
     @param('pid', Types.UnsignedInt)
@@ -1323,6 +1358,7 @@ export class ProblemMainHandler extends Handler {
     @param('expectedStructureRevision', Types.PositiveInt)
     @param('knowledgeNodeIds', Types.CommaSeperatedArray, true)
     @param('returnNote', Types.Content, true)
+    @param('returnTo', Types.String, true)
     async postManagedReview(
         _domainId: string,
         pid: number,
@@ -1331,6 +1367,7 @@ export class ProblemMainHandler extends Handler {
         expectedStructureRevision: number,
         knowledgeNodeIds: string[] = [],
         returnNote?: string,
+        returnTo?: string,
     ) {
         const domainId = String(this.domain?._id);
         await problem.refreshProblemAcl(this.user, domainId);
@@ -1347,7 +1384,7 @@ export class ProblemMainHandler extends Handler {
             user: this.user,
             returnNote,
         });
-        this.response.redirect = this.url('problem_review');
+        this.response.redirect = resolveManagedReviewReturnTo(this, domainId, returnTo);
     }
 
     @param('pid', Types.UnsignedInt)
@@ -3060,7 +3097,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         if (submissionScope.recordContestId && !pretest && !(await contest.canShowSelfRecordForUser.call(this, this.tdoc))) {
             this.response.body = { tid: submissionScope.recordContestId };
             this.response.redirect = examShellTid
-                ? `/exam-mode/${examShellTid}/problems`
+                ? this.url('exam_mode_problems', { tid: examShellTid })
                 : this.url(this.tdoc.rule === 'homework' ? 'homework_detail' : 'contest_problemlist', {
                       tid: submissionScope.recordContestId,
                   });
@@ -3071,7 +3108,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                     ? (rid as { toHexString: () => string }).toHexString()
                     : String(rid);
             this.response.redirect = examShellTid
-                ? `/exam-mode/${examShellTid}/record/${ridText}`
+                ? this.url('exam_mode_record_detail', { tid: examShellTid, rid: ridText })
                 : this.url('record_detail', {
                       rid,
                       query: this.virtualAttempt ? { tid, virtual: 1 } : submissionScope.postContestPractice ? { tid, practice: 1 } : undefined,
@@ -4249,7 +4286,7 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             },
             { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
         );
-        const includeTests = type === 'testdata' && (this.pdoc.problemKind === PROGRAM_FILL_KIND || this.pdoc.problemKind === FUNCTION_KIND);
+        const includeTests = type === 'testdata';
         if (includeTests || (type === 'additional_file' && this.pdoc.problemKind !== undefined)) {
             const latest = await problem.get(domainId, this.pdoc.docId, includeTests ? ['structureRevision', 'data'] : ['structureRevision'], true);
             if (!latest) throw new ProblemNotFoundError(domainId, this.pdoc.docId);

@@ -4,15 +4,18 @@ import c2k from 'koa2-connect';
 import { Context, PERM, PRIV, ProblemModel } from 'hydrooj';
 import { serializer } from '@hydrooj/framework';
 import type { ViteDevServer } from 'vite';
-import { resolveAnnouncementManagementCapability } from './announcement-capabilities';
-import { resolveCollectManagementCapability } from './collect-capabilities';
-import { resolveDiscussionCapability, resolveDomainPermissionManagementCapability } from './domain-permission-capabilities';
-import { resolveExamInfrastructureCapability } from './exam-infrastructure-capabilities';
-import { resolveRankboardCapabilities } from './rankboard-capabilities';
-import { resolveRedemptionManageCapability } from './redemption-capabilities';
+import {
+  resolveAnnouncementManagementCapability,
+  resolveCollectManagementCapability,
+  resolveDiscussionCapability,
+  resolveDomainPermissionManagementCapability,
+  resolveExamInfrastructureCapability,
+  resolveRankboardCapabilities,
+  resolveRedemptionManageCapability,
+  resolveTaskManagementCapability,
+  resolveTeachCapability,
+} from './capabilities';
 import release from './release.cjs';
-import { resolveTaskManagementCapability } from './task-capabilities';
-import { resolveTeachCapability } from './teach-capabilities';
 import { resolveUiLocale } from './ui-locale';
 
 interface ManifestChunk {
@@ -269,6 +272,14 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
   // by hydrooj when configured via system settings.
   const systemFooterHtml = safeSystemGet('ui-default.footer_extra_html');
   const domainFooterHtml = domain?.ui?.footer_extra_html || '';
+  const capabilityErrorContext = {
+    domainId: String(domain?._id || ''),
+    uid: Number(context.handler?.user?._id || 0),
+    templateName,
+  };
+  const onCapabilityError = (label: string) => (error: unknown) => {
+    console.error(label, capabilityErrorContext, error);
+  };
   const rankboardCapabilities = resolveRankboardCapabilities({
     user: context.handler?.user,
     // Missing domain context is not assumed to be system: capabilities
@@ -285,51 +296,21 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
     user: context.handler?.user,
     editSystemPriv: PRIV.PRIV_EDIT_SYSTEM,
     editDomainPerm: PERM.PERM_EDIT_DOMAIN,
-    onError(error) {
-      console.error(
-        '[ui-next] announcement management capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] announcement management capability resolution failed:'),
   });
   const canManageTasks = resolveTaskManagementCapability({
     user: context.handler?.user,
     editSystemPriv: PRIV.PRIV_EDIT_SYSTEM,
     createTaskPerm: PERM.PERM_CREATE_TASK,
     manageTasksPerm: PERM.PERM_MANAGE_TASKS,
-    onError(error) {
-      console.error(
-        '[ui-next] task management capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] task management capability resolution failed:'),
   });
   const canManageCollect = resolveCollectManagementCapability({
     user: context.handler?.user,
     editSystemPriv: PRIV.PRIV_EDIT_SYSTEM,
     createCollectPerm: PERM.PERM_CREATE_COLLECT,
     manageCollectPerm: PERM.PERM_MANAGE_COLLECT,
-    onError(error) {
-      console.error(
-        '[ui-next] collect management capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] collect management capability resolution failed:'),
   });
   const canTeach = resolveTeachCapability({
     user: context.handler?.user,
@@ -337,17 +318,7 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
     createContestPerm: PERM.PERM_CREATE_CONTEST,
     createHomeworkPerm: PERM.PERM_CREATE_HOMEWORK,
     createTrainingPerm: PERM.PERM_CREATE_TRAINING,
-    onError(error) {
-      console.error(
-        '[ui-next] teach capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] teach capability resolution failed:'),
   });
   const canViewDiscussion = resolveDiscussionCapability({
     user: context.handler?.user,
@@ -355,77 +326,30 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
     viewPerm: PERM.PERM_VIEW_DISCUSSION,
     editPerm: PERM.PERM_EDIT_DISCUSSION,
     createPerm: PERM.PERM_CREATE_DISCUSSION,
-    onError(error) {
-      console.error(
-        '[ui-next] discussion capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] discussion capability resolution failed:'),
   });
   const canManageDomainPermissions = resolveDomainPermissionManagementCapability({
     user: context.handler?.user,
     editDomainPerm: PERM.PERM_EDIT_DOMAIN,
-    onError(error) {
-      console.error(
-        '[ui-next] domain permission capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] domain permission capability resolution failed:'),
   });
   const canManageExamInfrastructure = resolveExamInfrastructureCapability({
     user: context.handler?.user,
     editSystemPriv: PRIV.PRIV_EDIT_SYSTEM,
     createExamEventPerm: PERM.PERM_CREATE_EXAM_EVENT,
     manageExamInfrastructurePerm: PERM.PERM_MANAGE_EXAM_INFRASTRUCTURE,
-    onError(error) {
-      console.error(
-        '[ui-next] exam infrastructure capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] exam infrastructure capability resolution failed:'),
   });
   const canManageRedemptionCodes = resolveRedemptionManageCapability({
     user: context.handler?.user,
     editSystemPriv: PRIV.PRIV_EDIT_SYSTEM,
     createRedemptionPerm: PERM.PERM_CREATE_REDEMPTION_CODE,
-    onError(error) {
-      console.error(
-        '[ui-next] redemption management capability resolution failed:',
-        {
-          domainId: String(domain?._id || ''),
-          uid: Number(context.handler?.user?._id || 0),
-          templateName,
-        },
-        error,
-      );
-    },
+    onError: onCapabilityError('[ui-next] redemption management capability resolution failed:'),
   });
-  const problemBankCapability = resolveProblemBankCapability(context.handler?.user, (error) => {
-    console.error(
-      '[ui-next] problem bank capability resolution failed; denying navigation:',
-      {
-        domainId: String(domain?._id || ''),
-        uid: Number(context.handler?.user?._id || 0),
-        templateName,
-      },
-      error,
-    );
-  });
+  const problemBankCapability = resolveProblemBankCapability(
+    context.handler?.user,
+    onCapabilityError('[ui-next] problem bank capability resolution failed; denying navigation:'),
+  );
   const proxyActorUid = Number(context.handler?.session?.sudoUid || 0);
   const impersonation =
     proxyActorUid > 0

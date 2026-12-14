@@ -11,9 +11,9 @@ import {
     type ClassSigninClassroomMigrationSnapshot,
     type ExamClassroomDoc,
     type ExamClassroomReferenceFact,
-} from '../lib/classsignin-classroom-migration';
-import { load } from '../options';
-import { BUILTIN_ROLES } from './builtin-roles';
+} from '../../lib/classsignin-classroom-migration';
+import { load } from '../../options';
+import { BUILTIN_ROLES } from '../../model/builtin-roles';
 
 interface HydroMongoOptions {
     protocol?: string;

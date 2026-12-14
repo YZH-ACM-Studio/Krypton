@@ -56,7 +56,7 @@ const SubtaskMatcher: MatchRule[] = [
                 i,
                 i.replace(/input/g, 'output').replace(/INPUT/g, 'OUTPUT'),
             ]),
-        id: (a) => +a[2],
+        id: (a) => +a[3],
         subtask: () => 1,
         preferredScorerType: () => 'sum',
     },
@@ -272,8 +272,16 @@ export function normalizeSubtasks(
     memoryRate = 1,
 ): NormalizedSubtask[] {
     return orderSubtasksByDependency(assignSubtaskScores(subtasks)).map((s) => {
-        s.cases.sort((a, b) => a.id! - b.id!);
-        const { scores, maximum } = assignCaseScores(s.type, s.score, s.cases);
+        const cases = s.cases
+            .map((c, index) => ({ c, index }))
+            .sort((a, b) => {
+                const aFinite = typeof a.c.id === 'number' && Number.isFinite(a.c.id);
+                const bFinite = typeof b.c.id === 'number' && Number.isFinite(b.c.id);
+                if (aFinite && bFinite && a.c.id !== b.c.id) return a.c.id! - b.c.id!;
+                return a.index - b.index;
+            })
+            .map(({ c }) => c);
+        const { scores, maximum } = assignCaseScores(s.type, s.score, cases);
         return {
             if: [],
             ...s,
@@ -281,9 +289,9 @@ export function normalizeSubtasks(
             type: Object.hasOwn(s, 'type') ? s.type : 'min',
             time: parseTimeMS(s.time || time, !ignoreParseError) * timeRate,
             memory: parseMemoryMB(s.memory || memory, !ignoreParseError) * memoryRate,
-            cases: s.cases.map((c, index) => ({
-                id: index + 1,
+            cases: cases.map((c, index) => ({
                 ...c,
+                id: typeof c.id === 'number' && Number.isFinite(c.id) ? c.id : index + 1,
                 score: scores[index],
                 time: parseTimeMS(c.time || s.time || time, !ignoreParseError) * timeRate,
                 memory: parseMemoryMB(c.memory || s.memory || memory, !ignoreParseError) * memoryRate,

@@ -1,5 +1,3 @@
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import {
   ContestModel,
   Context,
@@ -10,57 +8,13 @@ import {
   PRIV,
   ProblemModel,
   Schema,
-  SettingModel,
   SystemModel,
   Types,
   UserModel,
-  yaml,
 } from 'hydrooj';
 import convert from 'schemastery-jsonschema';
 import markdown from './backendlib/markdown';
 import { TemplateService } from './backendlib/template';
-
-class WikiHelpHandler extends Handler {
-  noCheckPermView = true;
-
-  async get() {
-    this.response.template = 'wiki_help.html';
-  }
-}
-
-class WikiAboutHandler extends Handler {
-  noCheckPermView = true;
-
-  async get() {
-    let raw = SystemModel.get('ui-default.about') || '';
-    // TODO template engine
-    raw = raw.replace(/\{\{ name \}\}/g, this.domain.ui?.name || SystemModel.get('server.name')).trim();
-    const lines = raw.split('\n');
-    const sections: { id: string; title: string; content: string }[] = [];
-    for (const line of lines) {
-      if (line.startsWith('# ')) {
-        const id = line.split(' ')[1];
-        sections.push({
-          id,
-          title: line.split(id)[1].trim(),
-          content: '',
-        });
-      } else sections[sections.length - 1].content += `${line}\n`;
-    }
-    this.response.template = 'about.html';
-    this.response.body = { sections };
-  }
-}
-
-class SetThemeHandler extends Handler {
-  noCheckPermView = true;
-
-  async get({ theme }) {
-    this.checkPriv(PRIV.PRIV_USER_PROFILE);
-    await UserModel.setById(this.user._id, { theme });
-    this.back();
-  }
-}
 
 class LegacyModeHandler extends Handler {
   noCheckPermView = true;
@@ -138,35 +92,17 @@ class RichMediaHandler extends Handler {
   }
 }
 
-const fontRange = {
-  'Open Sans': 'Open Sans',
-  Seravek: 'Seravek',
-  'Segoe UI': 'Segoe UI',
-  Verdana: 'Verdana',
-  'PingFang SC': 'PingFang SC',
-  'Hiragino Sans GB': 'Hiragino Sans GB',
-  'Microsoft Yahei': 'Microsoft Yahei',
-  'WenQuanYi Micro Hei': 'WenQuanYi Micro Hei',
-  sans: 'sans',
-  'XiaoLai SC': '小赖 SC',
-};
-const codeFontRange = {
-  monaco: 'Monaco',
-  'Source Code Pro': 'Source Code Pro',
-  Consolas: 'Consolas',
-  'Lucida Console': 'Lucida Console',
-  'Fira Code': 'Fira Code',
-  'Roboto Mono': 'Roboto Mono',
-  Inconsolata: 'Inconsolata',
-  Hack: 'Hack',
-  'Jetbrains Mono': 'Jetbrains Mono',
-  'DM Mono': 'DM Mono',
-  'Ubuntu Mono': 'Ubuntu Mono',
-  'PT Mono': 'PT Mono',
-  'SF Mono': 'SF Mono',
-};
-
-const defaultAbout = (yaml.load(readFileSync(join(__dirname, 'setting.yaml'), 'utf-8')) as any).about.value;
+export function isUiNextEnabled(ctx: Context): boolean {
+  if ((ctx.server as any)?.renderers?.next) return true;
+  const addons = (global as any).addons;
+  if (addons && typeof addons === 'object') {
+    if (Object.hasOwn(addons, 'ui-next') || Object.hasOwn(addons, '@hydrooj/ui-next')) return true;
+    for (const dir of Object.values(addons)) {
+      if (typeof dir === 'string' && /(?:^|[\\/])ui-next(?:[\\/]|$)/.test(dir)) return true;
+    }
+  }
+  return false;
+}
 
 export const name = 'ui-default';
 export const Config = Schema.object({
@@ -180,44 +116,20 @@ export const Config = Schema.object({
 });
 
 export function apply(ctx: Context, config: ReturnType<typeof Config>) {
-  ctx.inject(['setting'], (c) => {
-    c.setting.PreferenceSetting(
-      SettingModel.Setting('setting_display', 'rounded', false, 'boolean', 'Rounded Corners'),
-      SettingModel.Setting('setting_display', 'skipAnimate', false, 'boolean', 'Skip Animation'),
-      SettingModel.Setting('setting_display', 'showTimeAgo', true, 'boolean', 'Enable Time Ago'),
-      SettingModel.Setting('setting_display', 'fontFamily', 'Open Sans', fontRange, 'Font Family'),
-      SettingModel.Setting('setting_display', 'codeFontFamily', 'Source Code Pro', codeFontRange, 'Code Font Family'),
-      SettingModel.Setting('setting_display', 'theme', 'light', { light: 'Light', dark: 'Dark' }, 'Theme'),
-      SettingModel.Setting('setting_markdown', 'preferredEditorType', 'sv', { sv: 'Split View', monaco: 'Monaco Editor' }, 'Preferred Editor Type'),
-      SettingModel.Setting('setting_highlight', 'showInvisibleChar', false, 'boolean', 'Show Invisible Characters'),
-      SettingModel.Setting('setting_highlight', 'formatCode', true, 'boolean', 'Auto Format Code'),
-    );
-    c.setting.SystemSetting(
-      Schema.object({
-        'ui-default': Schema.object({
-          footer_extra_html: Schema.string().role('textarea').default(''),
-          nav_logo_dark: Schema.string().default('/components/navigation/nav-logo-small_dark.png'),
-          domainNavigation: Schema.boolean().default(true).description('Show Domain Navigation'),
-          about: Schema.string().role('markdown').default(defaultAbout),
-          enableScratchpad: Schema.boolean().default(true).description('Enable Scratchpad Mode'),
-        }),
-      }),
-    );
+  ctx.inject(['setting'], () => {
     ctx.Route('config_schema', '/manage/config/schema.json', SystemConfigSchemaHandler, PRIV.PRIV_EDIT_SYSTEM);
   });
   if (process.env.HYDRO_CLI) return;
-  ctx.Route('wiki_help', '/wiki/help', WikiHelpHandler);
-  ctx.Route('wiki_about', '/wiki/about', WikiAboutHandler);
-  ctx.Route('set_theme', '/set_theme/:theme', SetThemeHandler);
-  ctx.Route('set_legacy', '/legacy', LegacyModeHandler);
   ctx.Route('markdown', '/markdown', MarkdownHandler);
-  ctx.Route('media', '/media', RichMediaHandler);
   ctx.on('handler/after/DiscussionRaw', async (that) => {
     if (that.args.render && that.response.type === 'text/markdown') {
       that.response.type = 'text/html';
       that.response.body = await markdown.render(that.response.body);
     }
   });
+  if (isUiNextEnabled(ctx)) return;
+  ctx.Route('set_legacy', '/legacy', LegacyModeHandler);
+  ctx.Route('media', '/media', RichMediaHandler);
   ctx.on('handler/after', async (that) => {
     that.UiContext.SWConfig = {
       preload: config.serviceWorker.preload,

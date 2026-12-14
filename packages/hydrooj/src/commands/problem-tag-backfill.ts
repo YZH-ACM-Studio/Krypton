@@ -74,13 +74,13 @@ function structuredError(error: unknown): Error {
 async function defaultLoadRuntimeAdapter(stage: RuntimeStage): Promise<RuntimeAdapter> {
     if (stage === 'plan') {
         const { createReadonlyProblemTagBackfillAdapter } =
-            require('../model/problem-tag-backfill-readonly-adapter') as typeof import('../model/problem-tag-backfill-readonly-adapter');
+            require('./adapters/problem-tag-backfill-readonly-adapter') as typeof import('./adapters/problem-tag-backfill-readonly-adapter');
         return createReadonlyProblemTagBackfillAdapter();
     }
     const { loadAddonCommandContext } = require('../loader') as typeof import('../loader');
     await loadAddonCommandContext();
     const { default: HydroProblemTagBackfillAdapter } =
-        require('../model/problem-tag-backfill-adapter') as typeof import('../model/problem-tag-backfill-adapter');
+        require('./adapters/problem-tag-backfill-adapter') as typeof import('./adapters/problem-tag-backfill-adapter');
     return new HydroProblemTagBackfillAdapter();
 }
 

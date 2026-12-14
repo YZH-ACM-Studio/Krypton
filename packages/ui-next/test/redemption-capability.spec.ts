@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveRedemptionManageCapability } from '../redemption-capabilities.ts';
+import { resolveRedemptionManageCapability } from '../capabilities.ts';
 
 const root = resolve(import.meta.dirname, '..');
 
@@ -41,7 +41,7 @@ describe('p3.7 redemption manage capability', () => {
     expect(resolver).to.include("'redeem.html': RedeemPage");
     expect(sidebar).to.include("href: '/manage/redemption-codes'");
     expect(sidebar).not.to.match(/label: '兑换',\s*href: '\/redeem'/);
-    expect(dialog).to.include("fetchHydroResponse('/redeem'");
+    expect(dialog).to.include("fetchHydroResponse(domainPath('/redeem')");
     expect(router).to.include('RedeemDialogButton');
     expect(settings).to.include('RedeemDialogButton');
     expect(training).to.include('RedeemDialogButton');

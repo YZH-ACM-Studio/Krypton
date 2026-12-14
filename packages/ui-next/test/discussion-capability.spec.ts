@@ -29,7 +29,7 @@ const CREATE_DISCUSSION = 8n;
 const DISCUSSION_COMMENT = '服务端判定：系统管理员，或有查看 / 编辑 / 创建讨论任一权限（与 handler/discussion.ts 放行规则一致）。只控制入口显示。';
 
 const repoRoot = resolvePath(import.meta.dirname, '../../..');
-const discussionModuleId = '../domain-permission-capabilities.ts';
+const discussionModuleId = '../capabilities.ts';
 const permsModuleId = '../src/lib/perms.ts';
 
 function readRepo(relativePath: string): string {
@@ -289,7 +289,7 @@ describe('discussion capability resolution', () => {
   });
 
   it('keeps the capability helper free of hydrooj imports', () => {
-    const source = readRepo('packages/ui-next/domain-permission-capabilities.ts');
+    const source = readRepo('packages/ui-next/capabilities.ts');
     expect(source.includes('from \'hydrooj\'')).to.equal(false);
     expect(source.includes('from "hydrooj"')).to.equal(false);
     expect(source.includes('require(\'hydrooj\')')).to.equal(false);
@@ -327,7 +327,8 @@ describe('discussion capability bootstrap wiring', () => {
   });
 
   it('computes canViewDiscussion from the discussion permissions and logs resolution failures', () => {
-    const call = sliceCall(readRepo('packages/ui-next/index.ts'), 'resolveDiscussionCapability');
+    const server = readRepo('packages/ui-next/index.ts');
+    const call = sliceCall(server, 'resolveDiscussionCapability');
     expect(call.length > 0).to.equal(true);
     expect(call).to.include('user: context.handler?.user');
     expect(call).to.include('editSystemPriv:');
@@ -338,15 +339,12 @@ describe('discussion capability bootstrap wiring', () => {
     expect(call).to.include('PERM.PERM_EDIT_DISCUSSION');
     expect(call).to.include('createPerm:');
     expect(call).to.include('PERM.PERM_CREATE_DISCUSSION');
-    expect(call).to.include('\'[ui-next] discussion capability resolution failed:\'');
-    expect(call).to.include('domainId');
-    expect(call).to.include('uid');
-    expect(call).to.include('templateName');
-    const loggedAt = call.indexOf('console.error(');
-    expect(loggedAt >= 0).to.equal(true);
-    const errorLog = call.slice(loggedAt);
-    expect(errorLog.includes("'[ui-next] discussion capability resolution failed:'")).to.equal(true);
-    expect(/\{\s*domainId[\s\S]*uid[\s\S]*templateName[\s\S]*\}\s*,\s*error\s*,\s*\)/.test(errorLog)).to.equal(true);
+    expect(call).to.include("'[ui-next] discussion capability resolution failed:'");
+    const errorHelper = sliceBetween(server, 'const capabilityErrorContext = {', 'const rankboardCapabilities');
+    expect(errorHelper).to.include('domainId');
+    expect(errorHelper).to.include('uid');
+    expect(errorHelper).to.include('templateName');
+    expect(errorHelper).to.include('console.error(label, capabilityErrorContext, error)');
   });
 
   it('publishes the computed canViewDiscussion value on the bootstrap user', () => {

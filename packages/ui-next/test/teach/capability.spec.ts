@@ -50,11 +50,11 @@ function hasChineseCommentImmediatelyBefore(source: string, field: string): bool
 }
 
 async function loadResolveTeachCapability(): Promise<(input: TeachCapabilityInput) => boolean> {
-    const modulePath = resolvePath(import.meta.dirname, '../../teach-capabilities.ts');
+    const modulePath = resolvePath(import.meta.dirname, '../../capabilities.ts');
     if (!existsSync(modulePath)) {
-        throw new Error('resolveTeachCapability is not exported (packages/ui-next/teach-capabilities.ts is missing)');
+        throw new Error('resolveTeachCapability is not exported (packages/ui-next/capabilities.ts is missing)');
     }
-    const moduleId: string = '../../teach-capabilities.ts';
+    const moduleId: string = '../../capabilities.ts';
     const loaded: unknown = await import(/* @vite-ignore */ moduleId);
     if (typeof loaded !== 'object' || loaded === null || !('resolveTeachCapability' in loaded)) {
         throw new Error('resolveTeachCapability is not exported');
@@ -198,7 +198,7 @@ describe('teach capability bootstrap wiring', () => {
         expect(user.length > 0).to.equal(true);
         expect(user).to.include('canTeach,');
         expect(server).to.include('resolveTeachCapability');
-        expect(server).to.include("from './teach-capabilities'");
+        expect(server).to.include("from './capabilities'");
         expect(server).to.include('createContestPerm:');
         expect(server).to.include('PERM.PERM_CREATE_CONTEST');
         expect(server).to.include('createHomeworkPerm:');
@@ -220,9 +220,9 @@ describe('teach capability bootstrap wiring', () => {
         expect(hasChineseCommentImmediatelyBefore(types, 'canTeach?: boolean')).to.equal(true);
     });
 
-    it('registers teach-capabilities on every prepare.js capability list', () => {
+    it('registers capabilities on every prepare.js capability list', () => {
         // PLAN names the two lists in lines 135–215. prepare.js also mirrors that
-        // list into packages/ui-next/tsconfig.json, same as collect-capabilities.
+        // list into packages/ui-next/tsconfig.json.
         const prepare = readRepo('build/prepare.js');
         const uiNext = sliceBetween(prepare, 'const UINextConfig = {', 'const CheckConfig = {');
         const check = sliceBetween(prepare, 'const CheckConfig = {', 'const UIWorkersConfig = {');
@@ -230,12 +230,12 @@ describe('teach capability bootstrap wiring', () => {
         expect(uiNext.length > 0).to.equal(true);
         expect(check.length > 0).to.equal(true);
         expect(packageConfig.length > 0).to.equal(true);
-        expect(uiNext).to.include('teach-capabilities');
-        expect(check).to.include('teach-capabilities');
-        expect(packageConfig).to.include('teach-capabilities');
+        expect(uiNext).to.include('capabilities');
+        expect(check).to.include('capabilities');
+        expect(packageConfig).to.include('capabilities');
         // eslint-disable-next-line no-template-curly-in-string
-        expect(prepare).to.include('packages/ui-next/teach-capabilities.${ext}');
-        expect(prepare).to.include("'packages/ui-next/teach-capabilities.ts'");
-        expect(prepare).to.include("'teach-capabilities.ts'");
+        expect(prepare).to.include('packages/ui-next/capabilities.${ext}');
+        expect(prepare).to.include("'packages/ui-next/capabilities.ts'");
+        expect(prepare).to.include("'capabilities.ts'");
     });
 });

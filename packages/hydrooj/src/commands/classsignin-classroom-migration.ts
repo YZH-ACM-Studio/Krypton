@@ -112,7 +112,7 @@ function structuredError(error: unknown): Error {
 
 async function defaultLoadRepository(stage: MigrationStage): Promise<ClassSigninClassroomMigrationRepository> {
     const { createMongoClassSigninClassroomMigrationRepository } =
-        require('../model/classsignin-classroom-migration-adapter') as typeof import('../model/classsignin-classroom-migration-adapter');
+        require('./adapters/classsignin-classroom-migration-adapter') as typeof import('./adapters/classsignin-classroom-migration-adapter');
     return createMongoClassSigninClassroomMigrationRepository({ authorizeApply: stage === 'apply' });
 }
 

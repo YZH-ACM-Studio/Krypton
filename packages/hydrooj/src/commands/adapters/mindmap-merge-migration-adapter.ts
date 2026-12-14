@@ -11,9 +11,9 @@ import type {
     MindmapMergeProblem,
     MindmapMergeRepository,
     MindmapMergeSnapshot,
-} from '../lib/mindmap-merge-migration';
-import { courseKindClause } from '../lib/training-kind';
-import { load } from '../options';
+} from '../../lib/mindmap-merge-migration';
+import { courseKindClause } from '../../lib/training-kind';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const TYPE_TRAINING = 40;

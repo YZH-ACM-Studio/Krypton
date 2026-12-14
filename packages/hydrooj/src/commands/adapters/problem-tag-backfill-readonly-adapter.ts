@@ -1,16 +1,16 @@
 import type { Db } from 'mongodb';
 import { MongoClient } from 'mongodb';
 import mongoUri from 'mongodb-uri';
-import type { ProblemTagBackfillPlanAdapter, ProblemTagBackfillPlanFacts, ProblemTagBackfillProblemSnapshot } from '../lib/problem-tag-backfill';
-import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../lib/problem-tag-backfill';
+import type { ProblemTagBackfillPlanAdapter, ProblemTagBackfillPlanFacts, ProblemTagBackfillProblemSnapshot } from '../../lib/problem-tag-backfill';
+import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../../lib/problem-tag-backfill';
 import {
     knowledgeMindmapOptionsFromFacts,
     normalizeProblemTagBackfillMindmapFacts,
     previewProblemTagNormalizationFromFacts,
     problemTagBackfillMindmapFingerprint,
     type ProblemTagBackfillMindmapFact,
-} from '../lib/problem-tag-backfill-facts';
-import { load } from '../options';
+} from '../../lib/problem-tag-backfill-facts';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 

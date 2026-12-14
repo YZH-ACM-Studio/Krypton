@@ -11,9 +11,9 @@ import {
     type ProblemAuditQuery,
     type ProblemAuditTestdataFile,
     type ProblemAuditTestdataRead,
-} from '../lib/problem-audit';
-import { shouldScanTestdataName } from '../lib/problem-audit-eol';
-import { load } from '../options';
+} from '../../lib/problem-audit';
+import { shouldScanTestdataName } from '../../lib/problem-audit-eol';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const MAX_TEXT_BYTES = 32 * 1024 * 1024;

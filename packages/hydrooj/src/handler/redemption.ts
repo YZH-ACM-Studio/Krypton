@@ -239,7 +239,7 @@ class RedeemHandler extends Handler {
             try {
                 const tdoc = await training.get(domainId, redemption.targetId);
                 result.title = String(tdoc.title || '');
-                result.href = isCourseKind(tdoc.kind) ? `/course/${tdoc.docId}` : `/problem-sets/${tdoc.docId}`;
+                result.href = this.url(isCourseKind(tdoc.kind) ? 'course_detail' : 'training_detail', { tid: tdoc.docId });
             } catch (error) {
                 logger.warn(
                     'Redeem succeeded but target title lookup failed domain=%s uid=%d redemption=%s stage=redeem result=target-lookup-failed error=%s',

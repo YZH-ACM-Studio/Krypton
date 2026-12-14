@@ -389,9 +389,9 @@ for (const [relative, exports] of cacheStubs) {
 };
 
 installSourceTemplateFixture();
-const adapterPath = require.resolve('../src/model/problem-batch-import-adapter.ts');
+const adapterPath = require.resolve('../src/commands/adapters/problem-batch-import-adapter.ts');
 delete require.cache[adapterPath];
-const { HydroProblemBatchImportAdapter } = require(adapterPath) as typeof import('../src/model/problem-batch-import-adapter');
+const { HydroProblemBatchImportAdapter } = require(adapterPath) as typeof import('../src/commands/adapters/problem-batch-import-adapter');
 
 describe('P2.23 Hydro production batch adapter', () => {
     let root: string;

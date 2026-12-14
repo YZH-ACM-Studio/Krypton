@@ -43,7 +43,7 @@ function structuredError(error: unknown): Error {
 
 async function defaultLoadAdapter(kind: ProblemAuditKind, fileRoot?: string): Promise<ProblemAuditAdapter> {
     const { createReadonlyProblemAuditAdapter } =
-        require('../model/problem-audit-readonly-adapter') as typeof import('../model/problem-audit-readonly-adapter');
+        require('./adapters/problem-audit-readonly-adapter') as typeof import('./adapters/problem-audit-readonly-adapter');
     if (kind !== 'testdata-eol' && fileRoot) {
         throw new ProblemAuditError('--file-root is only valid for testdata-eol', 'PROBLEM_AUDIT_OPTION_INVALID');
     }

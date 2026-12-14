@@ -9,6 +9,7 @@ import { sleep } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, BadRequestError, FileLimitExceededError, ForbiddenError, ProblemIsReferencedError, ValidationError } from '../error';
 import { RecordDoc, Task } from '../interface';
+import { filterRejudgeRecords, type RejudgeRecordCandidate } from '../lib/rejudge-eligibility';
 import { Logger } from '../logger';
 import * as builtin from '../model/builtin';
 import { STATUS } from '../model/builtin';
@@ -498,6 +499,7 @@ export async function apply(ctx: Context) {
             const file = await storage.get(`submission/${rdoc.files.hack.split('#')[0]}`);
             assert(file);
             const hackSubtask = config.subtasks.at(-1);
+            assert(hackSubtask, 'No subtasks available for hack testdata');
             hackSubtask.cases ||= [];
             const input = `hack-${rdoc._id}-${hackSubtask.cases.length + 1}.in`;
             hackSubtask.cases.push({ input, output: '/dev/null' });
@@ -505,30 +507,50 @@ export async function apply(ctx: Context) {
                 problem.addTestdata(rdoc.domainId, rdoc.pid, input, file),
                 problem.addTestdata(rdoc.domainId, rdoc.pid, 'config.yaml', Buffer.from(yaml.dump(config))),
             ]);
-            // trigger rejudge
-            const rdocs = await record
+            // trigger rejudge (respecting ended-contest & locked-legacy rejudge guards)
+            const candidates = (await record
                 .getMulti(rdoc.domainId, {
                     pid: rdoc.pid,
                     status: STATUS.STATUS_ACCEPTED,
                     contest: { $nin: [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY] },
                     virtualAttemptId: { $exists: false },
                 })
-                .project({ _id: 1, contest: 1 })
-                .toArray();
-            const priority = await record.submissionPriority(rdoc.uid, -5000 - rdocs.length * 5 - 50);
-            await record.judge(
+                .project({ _id: 1, contest: 1, setRoundId: 1 })
+                .toArray()) as RejudgeRecordCandidate[];
+            const { eligible: rdocs, skippedEndedContest, skippedLockedLegacy } = await filterRejudgeRecords(
                 rdoc.domainId,
-                rdocs.map((r) => r._id),
-                priority,
-                {},
-                { hackRejudge: input },
+                candidates,
+                { skipEndedContests: true },
             );
+            if (skippedEndedContest || skippedLockedLegacy) {
+                logger.info(
+                    'Hack rejudge filtered protected records domain=%s pid=%d rid=%s eligible=%d skippedEndedContest=%d skippedLockedLegacy=%d',
+                    rdoc.domainId,
+                    rdoc.pid,
+                    rdoc._id,
+                    rdocs.length,
+                    skippedEndedContest,
+                    skippedLockedLegacy,
+                );
+            }
+            if (rdocs.length) {
+                const priority = await record.submissionPriority(rdoc.uid, -5000 - rdocs.length * 5 - 50);
+                await record.judge(
+                    rdoc.domainId,
+                    rdocs.map((r) => r._id),
+                    priority,
+                    {},
+                    { hackRejudge: input },
+                );
+            }
         } catch (e) {
+            const errMessage = e instanceof Error ? e.message : String(e);
+            logger.error('Failed to apply hack domain=%s pid=%d rid=%s error=%o', rdoc.domainId, rdoc.pid, rdoc._id, e);
             t?.next?.({
                 rid: rdoc._id.toString(),
                 domainId: rdoc.domainId,
                 key: 'next',
-                message: { message: 'Unable to apply hack: {0}', params: [e.message] },
+                message: { message: 'Unable to apply hack: {0}', params: [errMessage] },
             });
         }
     });

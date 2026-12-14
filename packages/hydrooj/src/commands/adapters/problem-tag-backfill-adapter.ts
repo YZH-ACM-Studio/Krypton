@@ -1,24 +1,24 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Logger } from '@hydrooj/utils';
-import { ManagedProblemMetadataConflictError, ValidationError } from '../error';
+import { ManagedProblemMetadataConflictError, ValidationError } from '../../error';
 import type {
     ProblemTagBackfillApplyResult,
     ProblemTagBackfillPlanEntry,
     ProblemTagBackfillProblemSnapshot,
     ProblemTagBackfillRuntimeAdapter,
     ProblemTagBackfillVerificationItem,
-} from '../lib/problem-tag-backfill';
-import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../lib/problem-tag-backfill';
-import { normalizeProblemTagBackfillMindmapFacts, problemTagBackfillMindmapFingerprint } from '../lib/problem-tag-backfill-facts';
-import { canonicalJson, sha256 } from '../lib/problem-batch-import';
-import { commitProblemWriteClaimUpdate, inspectProblemWriteClaim } from './problem-access';
-import * as document from './document';
-import { previewProgrammingTagNormalization } from './managed-problem-authoring';
-import * as OplogModel from './oplog';
-import ProblemModel from './problem';
-import UserModel from './user';
-import db from '../service/db';
-import { parallelAllSettled } from '../service/bus';
+} from '../../lib/problem-tag-backfill';
+import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../../lib/problem-tag-backfill';
+import { normalizeProblemTagBackfillMindmapFacts, problemTagBackfillMindmapFingerprint } from '../../lib/problem-tag-backfill-facts';
+import { canonicalJson, sha256 } from '../../lib/problem-batch-import';
+import { commitProblemWriteClaimUpdate, inspectProblemWriteClaim } from '../../model/problem-access';
+import * as document from '../../model/document';
+import { previewProgrammingTagNormalization } from '../../model/managed-problem-authoring';
+import * as OplogModel from '../../model/oplog';
+import ProblemModel from '../../model/problem';
+import UserModel from '../../model/user';
+import db from '../../service/db';
+import { parallelAllSettled } from '../../service/bus';
 
 const logger = new Logger('problem-tag-backfill');
 
@@ -368,7 +368,7 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
 
     async verifyEntry(
         entry: ProblemTagBackfillPlanEntry,
-        execution: import('../lib/problem-tag-backfill').ProblemTagBackfillExecutionResult | undefined,
+        execution: import('../../lib/problem-tag-backfill').ProblemTagBackfillExecutionResult | undefined,
         planFingerprint: string,
         actor: number | undefined,
     ): Promise<ProblemTagBackfillVerificationItem> {

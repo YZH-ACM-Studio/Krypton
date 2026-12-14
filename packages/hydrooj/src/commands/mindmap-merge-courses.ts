@@ -40,7 +40,7 @@ interface MindmapMergeCommandReport extends MindmapMergePlan {
 }
 
 async function defaultLoadRepository(): Promise<ClosableRepository> {
-    const { createMongoMindmapMergeRepository } = require('../model/mindmap-merge-migration-adapter') as typeof import('../model/mindmap-merge-migration-adapter');
+    const { createMongoMindmapMergeRepository } = require('./adapters/mindmap-merge-migration-adapter') as typeof import('./adapters/mindmap-merge-migration-adapter');
     return createMongoMindmapMergeRepository();
 }
 

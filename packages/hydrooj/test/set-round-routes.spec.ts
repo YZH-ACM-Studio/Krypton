@@ -65,7 +65,16 @@ Module._load = function load(request: string, parent: NodeModule, main: boolean)
     if (request === '../model/set-round') return roundModel;
     if (request === '../model/contest-team') return { getTeamByMember: async () => null };
     if (request === '../model/contest-participation') return { getParticipationMode: () => 'individual', isTeamBatchFinalizationPending: () => false };
-    if (request === '../model/problem') return { __esModule: true, default: { get: async () => ({ problemKind: 'single', config: { type: 'objective', answers: { q1: ['A', 100] } } }) } };
+    if (request === '../model/problem') {
+        const mockProblem = { problemKind: 'single', config: { type: 'objective', answers: { q1: ['A', 100] } } };
+        return {
+            __esModule: true,
+            default: {
+                get: async () => mockProblem,
+                getList: async (_domainId: string, pids: number[]) => Object.fromEntries(pids.map((pid) => [pid, { docId: pid, ...mockProblem }])),
+            },
+        };
+    }
     if (request === '../model/homework-access') return { assertHomeworkAccess: async () => { if (!homeworkAllowed) throw new Error('homework denied'); } };
     if (request === './container-visibility') return { decideContainerVisibility: async () => { if (!visible) throw new Error('hidden'); } };
     if (request === './course-exam-gate') return { assertCourseExamWatchGate: async () => { if (!watched) throw new Error('video incomplete'); } };

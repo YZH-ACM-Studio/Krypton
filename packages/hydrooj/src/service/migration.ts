@@ -44,7 +44,9 @@ export default class MigrationService extends Service {
                 if (channel === 'hydrooj') {
                     // Core hydrooj fresh install: run only scripts[0] (original behavior).
                     // Core scripts are not all idempotent against fresh empty databases.
-                    await scripts[0]?.(this.ctx);
+                    const res = await scripts[0]?.(this.ctx);
+                    if (res !== false) await system.set(name, expected);
+                    else logger.warn('Fresh migration channel [%s] halted at script 1/%d; not marking completed.', channel, expected);
                 } else {
                     // Plugin channels (Krypton): run every script in sequence so that
                     // first-time installs against pre-existing legacy data still apply
@@ -56,13 +58,25 @@ export default class MigrationService extends Service {
                     // rankboard/userbind v2 when those plugins were first registered
                     // against a database that already held legacy CAUCOJ* collections.
                     // See CLAUDE.md §3 (deployment pitfall #12).
-                    for (const script of scripts) {
-                        if (typeof script !== 'function') continue;
+                    let completed = 0;
+                    let halted = false;
+                    for (let i = 0; i < scripts.length; i++) {
+                        const script = scripts[i];
+                        if (typeof script !== 'function') {
+                            completed = i + 1;
+                            continue;
+                        }
                         const result = await script(this.ctx);
-                        if (result === false) break;
+                        if (result === false) {
+                            halted = true;
+                            logger.warn('Fresh migration channel [%s] halted at script %d/%d; not marking completed.', channel, i + 1, expected);
+                            break;
+                        }
+                        completed = i + 1;
                     }
+                    if (!halted) await system.set(name, expected);
+                    else if (completed > 0) await system.set(name, completed);
                 }
-                await system.set(name, expected);
                 continue;
             }
             let upgraded = false;

@@ -2,8 +2,9 @@ import { randomInt } from 'crypto';
 import { ObjectId } from 'mongodb';
 import { isRecord, activePaperPids, effectiveProblemKind, readStoredSetConfig, type ProblemKind } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
-import { ContestAlreadyAttendedError, localizedErrorText, ValidationError } from '../error';
-import { withContestEditBoundary } from '../lib/contest-edit-boundary';
+import { ContestAlreadyAttendedError, localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
+import { withContestEditReadBoundary } from '../lib/contest-edit-boundary';
 import { parseRoundTid, parseSaveBody } from '../lib/set-answer-request';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { assertSetParticipation } from '../lib/set-participation-access';
@@ -45,11 +46,11 @@ class SetRoundHandler extends Handler {
         return parseRoundTid(this.request.params);
     }
 
-    async load(writing: boolean, starting = false) {
+    async load(writing: boolean, starting = false, preloadedTdoc?: Tdoc) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const domainId = this.domain._id;
         const tid = this.routeId();
-        const tdoc = await contest.get(domainId, tid);
+        const tdoc = preloadedTdoc ?? await contest.get(domainId, tid);
         const config = readStoredSetConfig(tdoc);
         const access = await assertSetParticipation(this, tdoc, writing, false, starting);
         if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('round', null, localizedErrorText`队伍还没有定版，不能开始。`);
@@ -66,7 +67,7 @@ class SetRoundHandler extends Handler {
     async run<T>(writing: boolean, work: (loaded: Loaded) => Promise<T>, starting = false): Promise<T> {
         const tdoc = await contest.get(this.domain._id, this.routeId());
         const execute = async () => {
-            const loaded = await this.load(writing, starting);
+            const loaded = await this.load(writing, starting, tdoc);
             return withSetParticipantBoundary(loaded.domainId, loaded.tid, participantKey(loaded.uid, loaded.contestTeamId), () => work(loaded));
         };
         return getParticipationMode(tdoc) === 'team'
@@ -76,13 +77,21 @@ class SetRoundHandler extends Handler {
 
 class SetRoundStartHandler extends SetRoundHandler {
     async post() {
-        return withContestEditBoundary(this.domain._id, this.routeId(), () => this.run(true, async (loaded) => {
+        return withContestEditReadBoundary(this.domain._id, this.routeId(), () => this.run(true, async (loaded) => {
             const { beginAt, endAt } = loaded.tdoc;
             if (!(beginAt instanceof Date) || !(endAt instanceof Date)) throw new ValidationError('time');
             const poolPids = activePaperPids(loaded.tdoc.pids, loaded.tdoc.setPoints);
+            const uniquePoolPids = Array.from(new Set(poolPids));
+            let pdict: Record<number, { problemKind?: unknown }>;
+            try {
+                pdict = await ProblemModel.getList(loaded.domainId, uniquePoolPids, true, true, ['docId', 'problemKind'], true);
+            } catch (error) {
+                if (error instanceof ProblemNotFoundError) throw new ValidationError('pid');
+                throw error;
+            }
             const poolKinds = new Map<number, ProblemKind>();
             for (const pid of poolPids) {
-                const pdoc = await ProblemModel.get(loaded.domainId, pid, undefined, true);
+                const pdoc = pdict[pid];
                 if (!pdoc) throw new ValidationError('pid');
                 poolKinds.set(pid, effectiveProblemKind(pdoc));
             }

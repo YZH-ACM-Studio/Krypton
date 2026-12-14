@@ -1087,11 +1087,19 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
         if (!('prototype' in Target)) throw new Error('Target must be a class.');
         if (typeof MixinClass === 'function') MixinClass = MixinClass(Target.prototype);
         this.ctx.effect(() => {
-            let oldValue = null;
+            const oldValues = new Map<string, { existed: boolean; descriptor?: PropertyDescriptor; value: unknown }>();
             for (const val of Object.getOwnPropertyNames(MixinClass)) {
                 if (Target.prototype[val]) {
                     logger.warn(`${Target.name}.prototype[${val}] already exists.`);
-                    oldValue = Target.prototype[val];
+                }
+                if (Object.hasOwn(Target.prototype, val)) {
+                    oldValues.set(val, {
+                        existed: true,
+                        descriptor: Object.getOwnPropertyDescriptor(Target.prototype, val),
+                        value: Target.prototype[val],
+                    });
+                } else {
+                    oldValues.set(val, { existed: false, value: undefined });
                 }
                 Target.prototype[val] = MixinClass[val];
             }
@@ -1101,7 +1109,11 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
                         logger.warn(`Failed to unload mixin ${Target.name}.prototype[${val}]: not the same as the original value.`);
                     } else {
                         delete Target.prototype[val];
-                        if (oldValue) Target.prototype[val] = oldValue;
+                        const prev = oldValues.get(val);
+                        if (prev?.existed) {
+                            if (prev.descriptor) Object.defineProperty(Target.prototype, val, prev.descriptor);
+                            else Target.prototype[val] = prev.value;
+                        }
                     }
                 }
             };

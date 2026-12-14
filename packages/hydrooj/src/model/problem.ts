@@ -2255,6 +2255,7 @@ export class ProblemModel {
         finalHidden?: boolean;
         pendingContributionsConfirmed?: boolean;
         pendingContributionFingerprint?: string;
+        selectedMindmapNodeIds?: unknown;
     }): Promise<ManagedProgrammingPublicationResult> {
         const formalTitle = input.formalTitle.trim();
         if (!formalTitle) throw new ValidationError('formalTitle');
@@ -2263,6 +2264,12 @@ export class ProblemModel {
         }
         assertStructureRevision(input.expectedStructureRevision);
         if (input.finalHidden !== undefined && typeof input.finalHidden !== 'boolean') throw new ValidationError('finalHidden');
+        const rawSelectedNodes = input.selectedMindmapNodeIds;
+        if (rawSelectedNodes !== undefined && !Array.isArray(rawSelectedNodes)) {
+            throw new ValidationError('knowledgeNodeIds');
+        }
+        const overrideSelectedMindmapNodeIds =
+            rawSelectedNodes !== undefined ? rawSelectedNodes.map((value) => String(value)) : undefined;
         if (input.user._id !== input.actor) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
         const requestId = `problem-write:managed-review-publish:${input.domainId}:${input.docId}:${new ObjectId().toHexString()}`;
         const auditSnapshot = await document.coll.findOne(
@@ -2372,13 +2379,32 @@ export class ProblemModel {
                     if (isConfirmedRepublish && formalTitle !== currentTitle) {
                         throw new ValidationError('formalTitle', null, localizedErrorText`重新公开不能改正式标题。题库管理员请到题目编辑页更正。`);
                     }
+                    if (isConfirmedRepublish && overrideSelectedMindmapNodeIds !== undefined) {
+                        const currentNodeIds = (pdoc.managedAuthoring.selectedMindmapNodeIds || []).map(String);
+                        const sameNodes =
+                            overrideSelectedMindmapNodeIds.length === currentNodeIds.length &&
+                            overrideSelectedMindmapNodeIds.every((id, idx) => id === currentNodeIds[idx]);
+                        if (!sameNodes) {
+                            throw new ValidationError('knowledgeNodeIds');
+                        }
+                    }
                     const nextTitle = isConfirmedRepublish ? currentTitle : formalTitle;
                     if (pdoc.structureRevision !== input.expectedStructureRevision || (!isConfirmedRepublish && pdoc.structureLockedAt)) {
                         throw new ProblemStructureConflictError(input.docId);
                     }
                     let prepared: Awaited<ReturnType<typeof prepareManagedProblemPublication>>;
                     try {
-                        prepared = await prepareManagedProblemPublication(input.domainId, pdoc);
+                        const candidatePdoc =
+                            overrideSelectedMindmapNodeIds !== undefined
+                                ? {
+                                      ...pdoc,
+                                      managedAuthoring: {
+                                          ...pdoc.managedAuthoring,
+                                          selectedMindmapNodeIds: overrideSelectedMindmapNodeIds as any,
+                                      },
+                                  }
+                                : pdoc;
+                        prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc);
                     } catch (error) {
                         const validation = managedValidationContext(pdoc.sourceMeta, pdoc.managedAuthoring?.pendingTrainingPlacement);
                         logger.warn(

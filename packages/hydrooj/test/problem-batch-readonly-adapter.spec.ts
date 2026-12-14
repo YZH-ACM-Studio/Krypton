@@ -10,7 +10,7 @@ import {
     MongoProblemBatchFactsRepository,
     problemBatchReadonlyInternals,
     ReadonlyProblemBatchImportAdapter,
-} from '../src/model/problem-batch-readonly-adapter';
+} from '../src/commands/adapters/problem-batch-readonly-adapter';
 
 const trainingId = '68486d8165edbb11e9ec9036';
 const mapId = new ObjectId('64a000000000000000000001');

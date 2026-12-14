@@ -48,7 +48,7 @@ export const service = getLoader('service', 'service');
 export async function builtinModel(ctx: Context) {
     const modelDir = path.resolve(__dirname, '..', 'model');
     const models = await fs.readdir(modelDir);
-    for (const t of models.filter((i) => i.endsWith('.ts'))) {
+    for (const t of models.filter((i) => i.endsWith('.ts') && !i.endsWith('-adapter.ts'))) {
         const q = path.resolve(modelDir, t);
         const module = require(q);
         const exports = unwrapExports(module);

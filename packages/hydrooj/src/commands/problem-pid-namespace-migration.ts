@@ -28,7 +28,7 @@ const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 
 async function defaultLoadRepository(): Promise<PidNamespaceMigrationRepository> {
     const { createMongoPidNamespaceMigrationRepository } =
-        require('../model/problem-pid-namespace-migration-adapter') as typeof import('../model/problem-pid-namespace-migration-adapter');
+        require('./adapters/problem-pid-namespace-migration-adapter') as typeof import('./adapters/problem-pid-namespace-migration-adapter');
     return createMongoPidNamespaceMigrationRepository();
 }
 

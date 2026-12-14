@@ -28,7 +28,7 @@ const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 
 async function defaultLoadRepository(): Promise<MindmapMultiMigrationRepository> {
     const { createMongoMindmapMultiMigrationRepository } =
-        require('../model/mindmap-multi-migration-adapter') as typeof import('../model/mindmap-multi-migration-adapter');
+        require('./adapters/mindmap-multi-migration-adapter') as typeof import('./adapters/mindmap-multi-migration-adapter');
     return createMongoMindmapMultiMigrationRepository();
 }
 

@@ -119,12 +119,11 @@ export class Loader extends Service {
         return cache[scope];
     }
 
-    async resolveConfig(plugin: any, configScope: string, dynamic = true) {
+    async resolveConfig(plugin: any, configScope: string) {
         const schema = plugin['Config'] || plugin['schema'];
         if (!schema) return Object.freeze({});
         const schemaRequest = this.buildSchema(schema, configScope);
-        await this.ctx.setting._tryMigrateConfig(schemaRequest);
-        const res = this.ctx.setting.requestConfig(schemaRequest, dynamic);
+        const res = this.ctx.setting.requestConfig(schemaRequest);
         return configScope ? res[configScope] : res;
     }
 
@@ -133,7 +132,7 @@ export class Loader extends Service {
         if (!plugin) return;
         // currently cordis validates config and converts proxy to plain object
         // must do a full reload once config changed
-        const config = await this.resolveConfig(plugin, configScope, false);
+        const config = await this.resolveConfig(plugin, configScope);
         let fork = this.state[key];
         const displayPath = key.includes('node_modules') ? key.split('node_modules').pop() : path.relative(process.cwd(), key);
         logger.info(`%s plugin %c${configScope ? ' with scope %c' : ''}`, fork ? 'update' : 'apply', displayPath, configScope);
@@ -148,7 +147,7 @@ export class Loader extends Service {
         if (!Object.isFrozen(config)) {
             fork.ctx.on('system/setting', async () => {
                 if (!fork.uid || !this.state[key]) return;
-                const resolved = await this.resolveConfig(plugin, configScope, false);
+                const resolved = await this.resolveConfig(plugin, configScope);
                 if (isEqual(this.state[key].config, resolved)) return;
                 this.reloadPlugin(key, configScope);
             });

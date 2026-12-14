@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveCollectManagementCapability } from '../collect-capabilities.ts';
+import { resolveCollectManagementCapability } from '../capabilities.ts';
 
 const PRIV_EDIT_SYSTEM = 1;
 const PERM_CREATE_COLLECT = 2n;
@@ -163,11 +163,11 @@ describe('collect page wiring contracts', () => {
     expect(bootstrapTypes).to.include('canManageCollect?: boolean');
   });
 
-  it('includes collect-capabilities in all three prepare.js typecheck surfaces', () => {
+  it('includes capabilities in all three prepare.js typecheck surfaces', () => {
     // eslint-disable-next-line no-template-curly-in-string
-    expect(prepare).to.include('packages/ui-next/collect-capabilities.${ext}');
-    expect(prepare).to.include("'packages/ui-next/collect-capabilities.ts'");
-    expect(prepare).to.include("'collect-capabilities.ts'");
+    expect(prepare).to.include('packages/ui-next/capabilities.${ext}');
+    expect(prepare).to.include("'packages/ui-next/capabilities.ts'");
+    expect(prepare).to.include("'capabilities.ts'");
   });
 
   it('does not register legacy admin navigation or import ExamShell from collect pages', () => {

@@ -8,8 +8,8 @@ import {
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
-import { localizedErrorText, ValidationError } from '../error';
-import type { RecordDoc, Tdoc } from '../interface';
+import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
+import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer } from '../lib/set-answer-grading';
 import { setValidationError } from '../lib/set-config-error';
@@ -383,7 +383,23 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
         for (const item of input.items) {
             if (tdoc.setPoints?.[item.pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
             if (!round.paperPids.includes(item.pid) || !Number.isSafeInteger(item.baseVersion) || item.baseVersion < 0) deny('set_round_problem');
-            const pdoc = await ProblemModel.get(input.domainId, item.pid, undefined, true);
+        }
+        let pdict: ProblemDict;
+        try {
+            pdict = await ProblemModel.getList(
+                input.domainId,
+                input.items.map((item) => item.pid),
+                true,
+                true,
+                ['docId', 'problemKind', 'config'],
+                true,
+            );
+        } catch (error) {
+            if (error instanceof ProblemNotFoundError) deny('set_round_problem');
+            throw error;
+        }
+        for (const item of input.items) {
+            const pdoc = pdict[item.pid];
             if (!pdoc) deny('set_round_problem');
             const fact = setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) });
             if (fact.kind !== input.kind || fact.judged) deny('set_round_problem');

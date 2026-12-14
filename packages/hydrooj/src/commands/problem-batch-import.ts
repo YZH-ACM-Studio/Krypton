@@ -63,13 +63,13 @@ function structuredError(error: unknown): Error {
 async function defaultLoadRuntimeAdapter(stage: RuntimeStage): Promise<RuntimeAdapter> {
     if (stage === 'preflight') {
         const { createReadonlyProblemBatchImportAdapter } =
-            require('../model/problem-batch-readonly-adapter') as typeof import('../model/problem-batch-readonly-adapter');
+            require('./adapters/problem-batch-readonly-adapter') as typeof import('./adapters/problem-batch-readonly-adapter');
         return createReadonlyProblemBatchImportAdapter();
     }
     const { loadAddonCommandContext } = require('../loader') as typeof import('../loader');
     await loadAddonCommandContext();
     const { default: HydroProblemBatchImportAdapter } =
-        require('../model/problem-batch-import-adapter') as typeof import('../model/problem-batch-import-adapter');
+        require('./adapters/problem-batch-import-adapter') as typeof import('./adapters/problem-batch-import-adapter');
     return new HydroProblemBatchImportAdapter();
 }
 

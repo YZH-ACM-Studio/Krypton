@@ -21,6 +21,10 @@ function removeNixPath(text: string) {
 export default class Hydro implements Session {
     ws: WebSocket;
     language: Record<string, LangConfig>;
+    private retryTimer: NodeJS.Timeout | null = null;
+    private cookieInterval: NodeJS.Timeout | null = null;
+    private statusInterval: NodeJS.Timeout | null = null;
+    private disposed = false;
 
     constructor(public config) {
         this.config.detail ??= true;
@@ -45,9 +49,25 @@ export default class Hydro implements Session {
     async init() {
         await this.setCookie(this.config.cookie || '');
         await this.ensureLogin();
-        setInterval(() => {
-            this.get('');
+        if (this.cookieInterval) clearInterval(this.cookieInterval);
+        this.cookieInterval = setInterval(() => {
+            this.get('').catch((e) => log.error(e));
         }, 30000000); // Cookie refresh only
+    }
+
+    private stopStatusInterval() {
+        if (this.statusInterval) {
+            clearInterval(this.statusInterval);
+            this.statusInterval = null;
+        }
+    }
+
+    private scheduleRetry(queue: PQueue) {
+        if (this.disposed || this.retryTimer) return;
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            if (!this.disposed) this.retry(queue);
+        }, 30000);
     }
 
     async fetchFile<T extends string | null>(namespace: T, files: Record<string, string>, ctx: JudgeTask): Promise<T extends null ? string : null> {
@@ -140,11 +160,17 @@ export default class Hydro implements Session {
 
     async consume(queue: PQueue) {
         log.info('正在连接 %sjudge/conn', this.config.server_url);
-        this.ws = new WebSocket(`${this.config.server_url.replace(/^http/i, 'ws')}judge/conn`, {
+        this.stopStatusInterval();
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        const ws = new WebSocket(`${this.config.server_url.replace(/^http/i, 'ws')}judge/conn`, {
             headers: {
                 Authorization: `Bearer ${this.config.cookie.split('sid=')[1].split(';')[0]}`,
             },
         });
+        this.ws = ws;
         const config: { prio?: number; concurrency?: number; lang?: string[] } = {};
         if (this.config.minPriority !== undefined) config.prio = this.config.minPriority;
         if (this.config.concurrency !== undefined) config.concurrency = this.config.concurrency;
@@ -153,9 +179,9 @@ export default class Hydro implements Session {
         let compilers = {};
         let sendStatus = () => {};
         let stackSize = 0;
-        this.ws.on('message', (data) => {
+        ws.on('message', (data) => {
             if (data.toString() === 'ping') {
-                this.ws.send('pong');
+                ws.send('pong');
                 return;
             }
             const request = JSON.parse(data.toString());
@@ -169,25 +195,49 @@ export default class Hydro implements Session {
             }
             if (request.task) queue.add(() => new JudgeTask(this, request.task).handle().catch((e) => log.error(e)));
         });
-        this.ws.on('close', (data, reason) => {
-            log.warn(`[${this.config.host}] Websocket 断开:`, data, reason.toString());
-            setTimeout(() => this.retry(queue), 30000);
-        });
-        this.ws.on('error', (e) => {
-            log.error(`[${this.config.host}] Websocket 错误:`, e);
-            setTimeout(() => this.retry(queue), 30000);
-        });
-        await new Promise((resolve) => {
-            this.ws.once('open', async () => {
-                this.ws.send(content);
-                this.ws.send('{"key":"start"}');
+        await new Promise<void>((resolve, reject) => {
+            let opened = false;
+            const handleDisconnect = (err?: unknown) => {
+                this.stopStatusInterval();
+                if (!opened) {
+                    reject(err instanceof Error ? err : new Error('WebSocket closed before opening'));
+                } else {
+                    this.scheduleRetry(queue);
+                }
+            };
+            ws.on('close', (data, reason) => {
+                log.warn(`[${this.config.host}] Websocket 断开:`, data, reason.toString());
+                handleDisconnect();
+            });
+            ws.on('error', (e) => {
+                log.error(`[${this.config.host}] Websocket 错误:`, e);
+                handleDisconnect(e);
+            });
+            ws.once('open', async () => {
+                opened = true;
+                ws.send(content);
+                ws.send('{"key":"start"}');
                 if (!this.config.noStatus) {
                     const info = await sysinfo.get();
-                    this.ws.send(JSON.stringify({ key: 'status', info: { ...info, stackSize } }));
-                    sendStatus = () => this.ws.send(JSON.stringify({ key: 'status', info: { ...info, compilers, stackSize } }));
-                    const interval = setInterval(async () => {
+                    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                        resolve();
+                        return;
+                    }
+                    ws.send(JSON.stringify({ key: 'status', info: { ...info, stackSize } }));
+                    sendStatus = () => {
+                        if (ws.readyState === WebSocket.OPEN) {
+                            ws.send(JSON.stringify({ key: 'status', info: { ...info, compilers, stackSize } }));
+                        }
+                    };
+                    this.stopStatusInterval();
+                    this.statusInterval = setInterval(async () => {
+                        if (ws.readyState !== WebSocket.OPEN) {
+                            this.stopStatusInterval();
+                            return;
+                        }
                         const [mid, inf] = await sysinfo.update();
-                        this.ws.send(
+                        if (ws.readyState !== WebSocket.OPEN) return;
+                        ws.send(
                             JSON.stringify({
                                 key: 'status',
                                 info: {
@@ -199,21 +249,24 @@ export default class Hydro implements Session {
                             }),
                         );
                     }, 1200000);
-                    let stopped = false;
-                    const stop = () => {
-                        if (!stopped) clearInterval(interval);
-                        stopped = true;
-                    };
-                    this.ws.on('close', stop);
-                    this.ws.on('error', stop);
                 }
-                resolve(null);
+                resolve();
             });
         });
         log.info(`[${this.config.host}] 已连接`);
     }
 
     dispose() {
+        this.disposed = true;
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        this.stopStatusInterval();
+        if (this.cookieInterval) {
+            clearInterval(this.cookieInterval);
+            this.cookieInterval = null;
+        }
         this.ws?.close?.();
     }
 
@@ -243,8 +296,9 @@ export default class Hydro implements Session {
     }
 
     async retry(queue: PQueue) {
+        if (this.disposed) return;
         this.consume(queue).catch(() => {
-            setTimeout(() => this.retry(queue), 30000);
+            this.scheduleRetry(queue);
         });
     }
 }

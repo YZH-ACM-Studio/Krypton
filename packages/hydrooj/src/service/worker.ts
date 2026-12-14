@@ -70,9 +70,11 @@ export default class WorkerService extends Service {
     }
 
     async consume() {
+        let errorBackoffMs = 1000;
         while (this.consuming) {
             try {
                 const doc = await this.getFirst();
+                errorBackoffMs = 1000;
                 if (!doc) {
                     await sleep(1000);
                     continue;
@@ -93,7 +95,10 @@ export default class WorkerService extends Service {
                 if (spent > 500) this.ctx.logger.warn('Slow worker task (%d ms): %o', spent, doc);
                 this.running = null;
             } catch (err) {
+                this.running = null;
                 this.ctx.logger.error(err);
+                await sleep(errorBackoffMs);
+                errorBackoffMs = Math.min(errorBackoffMs * 2, 30000);
             }
         }
     }

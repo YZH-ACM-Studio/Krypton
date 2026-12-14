@@ -1,5 +1,5 @@
-import { normalizeSourceTemplateDefinition } from './managed-problem-source';
-import { builtinPidNamespaceDefinition } from '../lib/problem-pid-namespace-registry';
+import { normalizeSourceTemplateDefinition } from '../../model/managed-problem-source';
+import { builtinPidNamespaceDefinition } from '../../lib/problem-pid-namespace-registry';
 import type { Db } from 'mongodb';
 import { MongoClient, ObjectId } from 'mongodb';
 import mongoUri from 'mongodb-uri';
@@ -12,14 +12,14 @@ import {
     type ProblemBatchProductionFacts,
     type ProblemBatchVerifyResult,
     type ValidatedProblemBatch,
-} from '../lib/problem-batch-import';
+} from '../../lib/problem-batch-import';
 import {
     buildProblemBatchProductionFacts,
     type ProblemBatchFactProblem,
     type ProblemBatchFactsRepository,
-} from '../lib/problem-batch-production-facts';
-import { withProblemSetKind } from '../lib/training-kind';
-import { load } from '../options';
+} from '../../lib/problem-batch-production-facts';
+import { withProblemSetKind } from '../../lib/training-kind';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const TYPE_TRAINING = 40;

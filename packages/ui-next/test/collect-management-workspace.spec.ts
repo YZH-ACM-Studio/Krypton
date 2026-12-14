@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveCollectManagementCapability } from '../collect-capabilities.ts';
+import { resolveCollectManagementCapability } from '../capabilities.ts';
 
 const PRIV_EDIT_SYSTEM = 1;
 const PERM_CREATE_COLLECT = 2n;

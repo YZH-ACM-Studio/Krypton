@@ -24,6 +24,9 @@ export default class VJ4 implements Session {
     config: any;
     progress = 0;
     ws: WebSocket;
+    private retryTimer: NodeJS.Timeout | null = null;
+    private cookieInterval: NodeJS.Timeout | null = null;
+    private disposed = false;
 
     async fetchFile(): Promise<any> {
         throw new Error('not implemented');
@@ -118,9 +121,18 @@ export default class VJ4 implements Session {
     async init() {
         await this.setCookie(this.config.cookie || '');
         await this.ensureLogin();
-        setInterval(() => {
-            this.get('judge/noop');
+        if (this.cookieInterval) clearInterval(this.cookieInterval);
+        this.cookieInterval = setInterval(() => {
+            this.get('judge/noop').catch((e) => log.error(e));
         }, 30000000);
+    }
+
+    private scheduleRetry(queue: PQueue<any>) {
+        if (this.disposed || this.retryTimer) return;
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            if (!this.disposed) this.retry(queue);
+        }, 30000);
     }
 
     async problemDataVersion(domainId: string, pid: string) {
@@ -188,10 +200,15 @@ export default class VJ4 implements Session {
     async consume(queue: PQueue<any>) {
         log.info('正在连接 %sjudge/consume-conn', this.config.server_url);
         const res = await this.get('judge/consume-conn/info');
-        this.ws = new WebSocket(`${this.config.server_url.replace(/^http/i, 'ws')}judge/consume-conn/websocket?t=${res.body.entropy}`, {
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        const ws = new WebSocket(`${this.config.server_url.replace(/^http/i, 'ws')}judge/consume-conn/websocket?t=${res.body.entropy}`, {
             headers: { cookie: this.config.cookie },
         });
-        this.ws.on('message', (data) => {
+        this.ws = ws;
+        ws.on('message', (data) => {
             const request = JSON.parse(data.toString());
             if (!request.event) {
                 request.domainId = request.domain_id;
@@ -203,21 +220,26 @@ export default class VJ4 implements Session {
                 queue.add(() => new JudgeTask(this, request).handle().catch(console.error));
             }
         });
-        this.ws.on('close', (data, reason) => {
-            log.warn(`[${this.config.host}] Websocket 断开:`, data, reason);
-            setTimeout(() => {
-                this.retry(queue);
-            }, 30000);
-        });
-        this.ws.on('error', (e) => {
-            log.error(`[${this.config.host}] Websocket 错误:`, e);
-            setTimeout(() => {
-                this.retry(queue);
-            }, 30000);
-        });
-        await new Promise((resolve) => {
-            this.ws.once('open', () => {
-                resolve(null);
+        await new Promise<void>((resolve, reject) => {
+            let opened = false;
+            const handleDisconnect = (err?: unknown) => {
+                if (!opened) {
+                    reject(err instanceof Error ? err : new Error('WebSocket closed before opening'));
+                } else {
+                    this.scheduleRetry(queue);
+                }
+            };
+            ws.on('close', (data, reason) => {
+                log.warn(`[${this.config.host}] Websocket 断开:`, data, reason);
+                handleDisconnect();
+            });
+            ws.on('error', (e) => {
+                log.error(`[${this.config.host}] Websocket 错误:`, e);
+                handleDisconnect(e);
+            });
+            ws.once('open', () => {
+                opened = true;
+                resolve();
             });
         });
         log.info(`[${this.config.host}] 已连接`);
@@ -308,12 +330,22 @@ export default class VJ4 implements Session {
     }
 
     async retry(queue: PQueue<any>) {
+        if (this.disposed) return;
         this.consume(queue).catch(() => {
-            setTimeout(() => {
-                this.retry(queue);
-            }, 30000);
+            this.scheduleRetry(queue);
         });
     }
 
-    dispose() {}
+    dispose() {
+        this.disposed = true;
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        if (this.cookieInterval) {
+            clearInterval(this.cookieInterval);
+            this.cookieInterval = null;
+        }
+        this.ws?.close?.();
+    }
 }

@@ -1925,7 +1925,7 @@ class ExamModeEntryHandler extends Handler {
  * unwraps to the OJ-chrome error page and breaks the exam-shell).
  */
 function bounceExamOverview(handler: any, tid: ObjectId): true {
-    handler.response.redirect = `/exam-mode/${tid.toHexString()}`;
+    handler.response.redirect = handler.url('exam_mode_entry', { tid });
     return true;
 }
 

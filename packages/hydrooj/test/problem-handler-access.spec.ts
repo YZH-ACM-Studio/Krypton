@@ -2709,6 +2709,7 @@ describe('P2.11 authoritative problem route domain', () => {
         files.request.files = {
             file: { filepath: '/tmp/config.yaml', originalFilename: 'config.yaml', size: 1 },
         };
+        getResults.push({ domainId: 'system', docId: 7, structureRevision: 2, data: [{ name: 'config.yaml', size: 1 }] });
         await files.postUploadFile('forged', 'config.yaml', 'testdata');
         expect(calls.renameFile[0][0]).to.equal('system');
     });
@@ -2732,6 +2733,7 @@ describe('P2.11 authoritative problem route domain', () => {
             file: { filepath: '/tmp/file.txt', originalFilename: 'file.txt', size: 1 },
         };
 
+        getResults.push({ domainId: 'system', docId: 7, structureRevision: 2, data: [{ name: 'config.yaml', size: 1 }] });
         await handler.postUploadFile('forged', 'config.yaml', 'testdata');
         await handler.postUploadFile('forged', 'notes.txt', 'additional_file');
         await handler.postRenameFiles('forged', ['config.yaml'], ['config.yml'], 'testdata');
@@ -3993,6 +3995,7 @@ describe('P3.15 files workspace capability contract', () => {
             expect(body).to.equal('time: 2s\n');
             uploads.push(name);
         });
+        getResults.push({ domainId: 'system', docId: 7, structureRevision: 2, data: [{ name: '1.in', size: 1 }, { name: 'Config.YML', size: 10 }] });
         await handler.postUploadFile('system', 'data.zip', 'testdata');
         expect(uploads).to.deep.equal(['Config.YML', '1.in']);
     });
@@ -4125,6 +4128,7 @@ describe('P3.15 files workspace capability contract', () => {
         handler.request.files = {
             file: { filepath: '/tmp/1.in', originalFilename: '1.in', size: 1 },
         };
+        getResults.push({ domainId: 'system', docId: 7, structureRevision: 2, data: [{ name: '1.in', size: 1 }] });
         await handler.postUploadFile('forged', '1.in', 'testdata', prepared.confirmationRequestId);
         expect(calls.claims.at(-1).options.activeContainerConfirmation).to.deep.include({
             requestId: prepared.confirmationRequestId,

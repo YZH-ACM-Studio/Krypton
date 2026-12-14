@@ -29,8 +29,6 @@ export class SettingService extends Service {
     private systemConfig: any = {};
     configSource: string = '';
     private applied: any = {};
-    private initialValues = {};
-    private _lastMigrate = Promise.resolve();
 
     PreferenceSetting = T(PreferenceSetting);
     AccountSetting = T(AccountSetting);
@@ -43,8 +41,6 @@ export class SettingService extends Service {
     }
 
     async [Service.init]() {
-        const payload = await this.ctx.db.collection('system').find({}).toArray();
-        this.initialValues = Object.fromEntries(payload.map((v) => [v._id, v.value]));
         await this.loadConfig();
         return this.ctx.on('system/setting', (args) => {
             if (!args || typeof args !== 'object' || !Object.hasOwn(args, 'config') || typeof args.config !== 'string') return;
@@ -120,34 +116,6 @@ export class SettingService extends Service {
         await this.loadConfig(true);
     }
 
-    async _actualMigrate(schema: Schema<any>) {
-        const processNode = async (path: string[], node: Schema<any, any>) => {
-            for (const item of node.list || []) await processNode(path, item);
-            for (const key in node.dict || {}) await processNode([...path, ...key], node.dict[key]);
-            if (['string', 'number', 'boolean'].includes(node.type)) {
-                const value = this.initialValues[path.join('.')];
-                const migrated = this.initialValues[`${path.join('.')}__migrated`];
-                if (migrated || !Object.hasOwn(this.initialValues, path.join('.'))) return;
-                let parsed;
-                try {
-                    if (node.type === 'string') parsed = value;
-                    if (node.type === 'number') parsed = +value;
-                    if (node.type === 'boolean') parsed = !!value && !['off', '0', 'false'].includes(value);
-                } catch (e) {}
-                if (parsed === undefined) return;
-                await this.ctx.db.collection('system').updateOne({ _id: `${path.join('.')}__migrated` }, { $set: { value: true } }, { upsert: true });
-                this.ctx.logger.info('Migrating %s: %o', path.join('.'), parsed);
-                await this.saveConfig(this.applyDelta(this.systemConfig, path.join('.'), parsed));
-            }
-        };
-        await processNode([], schema);
-    }
-
-    async _tryMigrateConfig(schema: Schema<any>) {
-        this._lastMigrate = this._lastMigrate.then(() => this._actualMigrate(schema));
-        await this._lastMigrate;
-    }
-
     _get(key: string) {
         const parts = key.split('.');
         if (parts.some((p) => SettingService.blacklist.includes(p.toString()))) throw new Error('Invalid path');
@@ -168,7 +136,7 @@ export class SettingService extends Service {
         await this.saveConfig(newConfig);
     }
 
-    requestConfig<T, S>(s: Schema<T, S>, dynamic = true): S {
+    requestConfig<T, S>(s: Schema<T, S>): S {
         if (!this.settings.includes(s)) {
             this.ctx.effect(() => {
                 logger.debug('Loading config', s);
@@ -181,33 +149,6 @@ export class SettingService extends Service {
                 };
             });
         }
-        let curValue = s(this.systemConfig);
-        if (!dynamic) return curValue;
-        this.ctx.on('system/setting', () => {
-            try {
-                curValue = s(this.systemConfig);
-            } catch (e) {
-                logger.warn('Cannot read config: ', e.message);
-                curValue = null;
-            }
-        });
-        const that = this;
-        const getAccess = (path: (string | symbol)[]) => {
-            if (path.some((p) => SettingService.blacklist.includes(p.toString()))) throw new Error(`Invalid path: ${path.join('.')}`);
-            let currentValue = curValue;
-            for (const p of path) currentValue = currentValue[p];
-            if (typeof currentValue !== 'object' || !currentValue || Array.isArray(currentValue)) return currentValue;
-            if (path.some((p) => typeof p === 'symbol')) return currentValue;
-            return new Proxy(currentValue, {
-                get(self, key: string) {
-                    return getAccess([...path, ...key]);
-                },
-                set(self, p: string | symbol, newValue: any) {
-                    that.setConfig([...path, p].join(','), newValue);
-                    return true;
-                },
-            });
-        };
-        return getAccess([]);
+        return s(this.systemConfig);
     }
 }

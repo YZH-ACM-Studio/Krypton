@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveRankboardCapabilities } from '../rankboard-capabilities.ts';
+import { resolveRankboardCapabilities } from '../capabilities.ts';
 
 const PRIV_EDIT_SYSTEM = 1;
 const PERM_RANKBOARD_IMPORT = 2n;

@@ -56,12 +56,30 @@ export async function udoc(report) {
             bulk = db.collection('domain.user').initializeUnorderedBulkOp();
         }
     }
+    const staleUsers = db.collection('domain.user').find(
+        { $or: [{ nSubmit: { $gt: 0 } }, { nAccept: { $gt: 0 } }, { nLiked: { $gt: 0 } }] },
+        { projection: { domainId: 1, uid: 1 } },
+    );
+    for await (const stale of staleUsers) {
+        const key = `${stale.domainId}/${stale.uid}`;
+        if (userStats.has(key)) continue;
+        bulk.find({ domainId: stale.domainId, uid: stale.uid }).updateOne({
+            $set: {
+                nSubmit: 0,
+                nAccept: 0,
+                nLiked: 0,
+            },
+        });
+        if (bulk.batches.length > 100) {
+            await bulk.execute();
+            bulk = db.collection('domain.user').initializeUnorderedBulkOp();
+        }
+    }
     if (bulk.batches.length) await bulk.execute();
 }
 
-export async function pdoc(report) {
-    report({ message: 'Pdoc' });
-    const pipeline = [
+export function buildProblemStatPipeline() {
+    const pipeline: any[] = [
         {
             $match: {
                 contest: { $nin: [RecordModel.RECORD_PRETEST, RecordModel.RECORD_GENERATE, RecordModel.RECORD_VERIFY] },
@@ -78,7 +96,7 @@ export async function pdoc(report) {
                 MLE: sumStatus(STATUS.STATUS_MEMORY_LIMIT_EXCEEDED),
                 RE: sumStatus(STATUS.STATUS_RUNTIME_ERROR),
                 SE: sumStatus(STATUS.STATUS_SYSTEM_ERROR),
-                IGN: sumStatus(STATUS.STATUS_CANCELED),
+                IGN: sumStatus(STATUS.STATUS_IGNORED),
                 CE: sumStatus(STATUS.STATUS_COMPILE_ERROR),
             },
         },
@@ -102,9 +120,9 @@ export async function pdoc(report) {
         pipeline[1].$group[`s${i}`] = {
             $sum: {
                 $cond: [
-                    {
-                        $and: [{ $gte: ['$score', i] }, { $lt: ['$score', i + 1] }],
-                    },
+                    i === 100
+                        ? { $gte: ['$score', 100] }
+                        : { $and: [{ $gte: ['$score', i] }, { $lt: ['$score', i + 1] }] },
                     1,
                     0,
                 ],
@@ -112,10 +130,18 @@ export async function pdoc(report) {
         };
         pipeline[2].$group[`s${i}`] = { $sum: `$s${i}` };
     }
+    return pipeline;
+}
+
+export async function pdoc(report) {
+    report({ message: 'Pdoc' });
+    const pipeline = buildProblemStatPipeline();
     let bulk = db.collection('document').initializeUnorderedBulkOp();
     const data = db.collection('record').aggregate<any>(pipeline, { allowDiskUse: true });
+    const seenProblems = new Set<string>();
     let cnt = 0;
     for await (const adoc of data) {
+        seenProblems.add(`${adoc._id.domainId}/${adoc._id.pid}`);
         const $set = {
             nSubmit: adoc.nSubmit,
             nAccept: adoc.nAccept,
@@ -136,6 +162,34 @@ export async function pdoc(report) {
             docType: document.TYPE_PROBLEM,
             docId: adoc._id.pid,
         }).updateOne({ $set });
+        if (bulk.batches.length > 100) {
+            await bulk.execute();
+            cnt++;
+            report({ message: `${cnt * 100} pdocs updated` });
+            bulk = db.collection('document').initializeUnorderedBulkOp();
+        }
+    }
+    const staleProblems = db.collection('document').find(
+        {
+            docType: document.TYPE_PROBLEM,
+            $or: [{ nSubmit: { $gt: 0 } }, { nAccept: { $gt: 0 } }, { stats: { $exists: true, $ne: {} } }],
+        },
+        { projection: { domainId: 1, docId: 1 } },
+    );
+    for await (const stale of staleProblems) {
+        const key = `${stale.domainId}/${stale.docId}`;
+        if (seenProblems.has(key)) continue;
+        bulk.find({
+            domainId: stale.domainId,
+            docType: document.TYPE_PROBLEM,
+            docId: stale.docId,
+        }).updateOne({
+            $set: {
+                nSubmit: 0,
+                nAccept: 0,
+                stats: {},
+            },
+        });
         if (bulk.batches.length > 100) {
             await bulk.execute();
             cnt++;

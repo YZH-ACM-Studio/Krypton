@@ -16,11 +16,19 @@ vi.mock('hydrooj', () => ({
 }));
 vi.mock('@hydrooj/framework', () => ({ serializer: () => undefined }));
 vi.mock('koa2-connect', () => ({ default: () => undefined }));
-vi.mock('../rankboard-capabilities', () => ({
+vi.mock('../capabilities', () => ({
+  resolveAnnouncementManagementCapability: () => false,
+  resolveCollectManagementCapability: () => false,
+  resolveDiscussionCapability: () => false,
+  resolveDomainPermissionManagementCapability: () => false,
+  resolveExamInfrastructureCapability: () => false,
   resolveRankboardCapabilities: () => ({
     canImportRankboard: false,
     canManageRankboard: false,
   }),
+  resolveRedemptionManageCapability: () => false,
+  resolveTaskManagementCapability: () => false,
+  resolveTeachCapability: () => false,
 }));
 
 // A non-literal specifier keeps tsc from chasing index.ts into the backend

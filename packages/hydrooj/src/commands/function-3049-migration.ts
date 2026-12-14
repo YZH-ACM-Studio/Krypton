@@ -27,7 +27,7 @@ const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 
 async function defaultLoadRepository(): Promise<Function3049MigrationRepository> {
     const { createMongoFunction3049MigrationRepository } =
-        require('../model/function-3049-migration-adapter') as typeof import('../model/function-3049-migration-adapter');
+        require('./adapters/function-3049-migration-adapter') as typeof import('./adapters/function-3049-migration-adapter');
     return createMongoFunction3049MigrationRepository();
 }
 

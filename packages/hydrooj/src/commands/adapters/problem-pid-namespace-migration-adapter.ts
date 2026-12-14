@@ -15,8 +15,8 @@ import {
     type PidNamespaceMigrationReport,
     type PidNamespaceMigrationRepository,
     type PidNamespaceMigrationSnapshot,
-} from '../lib/problem-pid-namespace-migration';
-import { load } from '../options';
+} from '../../lib/problem-pid-namespace-migration';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const TYPE_PROBLEM_SOLUTION = 11;
@@ -251,7 +251,7 @@ export class MongoPidNamespaceMigrationRepository implements PidNamespaceMigrati
             this.collection('problem.pid_namespaces').find({}).toArray(),
             this.loadRelatedRows(),
         ]);
-        const packageVersion = String(require('../../package.json').version || 'unknown');
+        const packageVersion = String(require('../../../package.json').version || 'unknown');
         return {
             databaseIdentity,
             codeVersion: `hydrooj@${packageVersion}/problem-pid-namespace-migration@${PID_NAMESPACE_MIGRATION_SCHEMA_VERSION}`,

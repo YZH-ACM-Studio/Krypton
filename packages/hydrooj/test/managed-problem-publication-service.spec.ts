@@ -332,10 +332,16 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 reserveManagedProblemPid: async () => 'P3107',
                 prepareManagedProblemPublication: async (_domainId: string, pdoc: any) => {
                     if (pdoc.knowledgeMapId !== draft.knowledgeMapId) throw new TestMetadataConflictError('knowledge map missing');
+                    const requestedNodes = pdoc.managedAuthoring?.selectedMindmapNodeIds;
+                    if (Array.isArray(requestedNodes) && requestedNodes.length === 0) {
+                        throw new TestMetadataConflictError('knowledge nodes required');
+                    }
+                    const nodeIds = Array.isArray(requestedNodes) ? requestedNodes.map(String) : ['node-1'];
+                    if (nodeIds.includes('invalid-node')) throw new TestMetadataConflictError('invalid mindmap node');
                     return {
                         knowledgeMapId: pdoc.knowledgeMapId,
-                        selectedMindmapNodeIds: ['node-1'],
-                        tags: ['自命题', '算法'],
+                        selectedMindmapNodeIds: nodeIds,
+                        tags: ['自命题', ...nodeIds.map((id) => `tag:${id}`)],
                         sourceMeta: { template: 'self', year: 2026 },
                         pendingTrainingPlacement: undefined,
                     };
@@ -1213,5 +1219,33 @@ describe('managed programming publication service seam', () => {
             pidNamespaceId: 'builtin:nowcoder',
             sourceMeta: { template: 'nowcoder_summer', year: 2026, round: 2 },
         });
+    });
+
+    it('atomically updates selectedMindmapNodeIds and derived tags in the single publish CAS and fails closed when invalid (F31.4)', async () => {
+        const ok = await publish({ selectedMindmapNodeIds: ['node-dp', 'node-graph'] });
+        expect(ok.state).to.equal('published');
+        expect(publicationCommits).to.have.lengthOf(1);
+        expect(publicationCommits[0].knowledgeNodeIds).to.deep.equal(['node-dp', 'node-graph']);
+        expect(publicationCommits[0].managedAuthoring.selectedMindmapNodeIds).to.deep.equal(['node-dp', 'node-graph']);
+        expect(publicationCommits[0].tags).to.deep.equal(['自命题', 'tag:node-dp', 'tag:node-graph']);
+
+        publicationCommits.length = 0;
+        let failure: unknown;
+        try {
+            await publish({ selectedMindmapNodeIds: ['invalid-node'] });
+        } catch (error) {
+            failure = error;
+        }
+        expect(failure).to.be.instanceOf(TestMetadataConflictError);
+        expect(publicationCommits).to.deep.equal([]);
+
+        failure = undefined;
+        try {
+            await publish({ selectedMindmapNodeIds: [] });
+        } catch (error) {
+            failure = error;
+        }
+        expect(failure).to.be.instanceOf(TestMetadataConflictError);
+        expect(publicationCommits).to.deep.equal([]);
     });
 });

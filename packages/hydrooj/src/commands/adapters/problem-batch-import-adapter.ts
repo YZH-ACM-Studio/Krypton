@@ -1,11 +1,11 @@
-import { getManagedSourceTemplate, listManagedSourceTemplates } from './problem-source-template';
+import { getManagedSourceTemplate, listManagedSourceTemplates } from '../../model/problem-source-template';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
-import type { ProblemDoc } from '../interface';
+import type { ProblemDoc } from '../../interface';
 import {
     canonicalJson,
     problemBatchFinalHidden,
@@ -19,27 +19,27 @@ import {
     type ValidatedBatchFile,
     type ValidatedProblemBatch,
     type ValidatedProblemBatchEntry,
-} from '../lib/problem-batch-import';
+} from '../../lib/problem-batch-import';
 import {
     assertProblemBatchMindmapState,
     buildProblemBatchProductionFacts,
     type ProblemBatchFactProblem,
     type ProblemBatchFactsRepository,
     problemBatchDocumentState,
-} from '../lib/problem-batch-production-facts';
-import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
-import { withProblemSetKind } from '../lib/training-kind';
-import storageService from '../service/storage';
-import * as document from './document';
-import { listManagedMindmapOptions, managedPidCountersColl, materializeManagedMindmapTags } from './managed-problem-authoring';
-import { normalizeManagedSourceMeta } from './managed-problem-source';
-import ProblemModel from './problem';
-import { assertProgrammingTestcasesConfigured } from './problem-lifecycle';
-import { getPidNamespace } from './problem-pid-namespace';
-import StorageModel from './storage';
-import * as TrainingModel from './training';
-import UserModel from './user';
-import * as OplogModel from './oplog';
+} from '../../lib/problem-batch-production-facts';
+import { resolveProblemKnowledgeNodeIds } from '../../lib/problem-tag-canonical';
+import { withProblemSetKind } from '../../lib/training-kind';
+import storageService from '../../service/storage';
+import * as document from '../../model/document';
+import { listManagedMindmapOptions, managedPidCountersColl, materializeManagedMindmapTags } from '../../model/managed-problem-authoring';
+import { normalizeManagedSourceMeta } from '../../model/managed-problem-source';
+import ProblemModel from '../../model/problem';
+import { assertProgrammingTestcasesConfigured } from '../../model/problem-lifecycle';
+import { getPidNamespace } from '../../model/problem-pid-namespace';
+import StorageModel from '../../model/storage';
+import * as TrainingModel from '../../model/training';
+import UserModel from '../../model/user';
+import * as OplogModel from '../../model/oplog';
 
 const logger = new Logger('problem-batch-import');
 

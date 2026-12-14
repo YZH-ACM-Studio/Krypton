@@ -130,7 +130,7 @@ class UserLoginHandler extends Handler {
         authSigningReturn(this);
     }
 
-    @param('uname', Types.Username)
+    @param('uname', Types.AnyOf(Types.Username, Types.Email))
     @param('password', Types.Password)
     @param('rememberme', Types.Boolean)
     @param('redirect', Types.String, true)
@@ -407,10 +407,10 @@ class UserRegisterWithCodeHandler extends Handler {
         if (provider.lockUsername) uname = this.tdoc.identity.username;
         if (!Types.Username[1](uname)) throw new ValidationError('uname');
         if (password !== verify) throw new VerifyPasswordError();
-        const randomEmail = `${randomstring(12)}@invalid.local`; // some random email to remove in the future
-        const uid = await user.create(this.tdoc.mail || randomEmail, uname, password, undefined, this.request.ip);
+        const mail = this.tdoc.mail || `${randomstring(12)}@invalid.local`; // some random email to remove in the future
+        const uid = await user.create(mail, uname, password, undefined, this.request.ip);
         await token.del(code, token.TYPE_REGISTRATION);
-        const [id, mailDomain] = this.tdoc.mail.split('@');
+        const [id, mailDomain] = mail.split('@');
         const $set: any = this.tdoc.set || {};
         if (mailDomain === 'qq.com' && !Number.isNaN(+id)) {
             $set.avatar = `qq:${id}`;
@@ -794,12 +794,33 @@ class UserSolutionListHandler extends Handler {
 }
 
 class UserDeleteHandler extends Handler {
+    async get() {
+        if (this.user.del) {
+            this.response.template = 'user_delete_pending.html';
+            this.response.body = { pending: true, scheduleId: this.user.del };
+            return;
+        }
+        this.response.template = 'user_delete.html';
+        this.response.body = {
+            pending: false,
+            graceDays: 7,
+            actionUrl: this.url('user_delete'),
+            guidance: '提交当前密码确认后，账号将在 7 天宽限期结束后执行删除清理。',
+        };
+    }
+
     async post({ password }) {
+        if (typeof password !== 'string' || !password) throw new ValidationError('password');
         await this.user.checkPassword(password);
+        if (this.user.del) {
+            this.response.template = 'user_delete_pending.html';
+            return;
+        }
         const tid = await ScheduleModel.add({
             executeAfter: moment().add(7, 'days').toDate(),
-            type: 'script',
-            id: 'deleteUser',
+            type: 'schedule',
+            subType: 'script',
+            id: 'cleanUserEffect',
             args: { uid: this.user._id },
         });
         await user.setById(this.user._id, { del: tid });

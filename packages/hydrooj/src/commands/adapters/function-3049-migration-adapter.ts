@@ -7,8 +7,8 @@ import {
     Function3049MigrationError,
     type Function3049MigrationRepository,
     type Function3049MigrationSnapshot,
-} from '../lib/function-3049-migration';
-import { load } from '../options';
+} from '../../lib/function-3049-migration';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const PRIV_EDIT_SYSTEM = 1;

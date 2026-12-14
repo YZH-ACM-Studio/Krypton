@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
-import { resolveExamInfrastructureCapability } from '../exam-infrastructure-capabilities.ts';
+import { resolveExamInfrastructureCapability } from '../capabilities.ts';
 
 const EDIT_SYSTEM = 1;
 const CREATE_EVENT = 2n;

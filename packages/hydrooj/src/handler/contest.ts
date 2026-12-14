@@ -43,7 +43,7 @@ import {
     PermissionError,
     ValidationError,
 } from '../error';
-import { FileInfo, type ProblemDict, ScoreboardConfig, Tdoc } from '../interface';
+import { FileInfo, type ProblemDict, ScoreboardConfig, ScoreboardRow, Tdoc } from '../interface';
 import { scoreboardLockView } from '../lib/contest-scoreboard-live';
 import {
     concealHomeworkObjectiveFromStudent,
@@ -125,7 +125,7 @@ import {
     buildPersonalPracticeStatusByPid,
     PersonalPracticeRecord,
 } from '../lib/contest-problem-status';
-import { PERM, PRIV, STATUS } from '../model/builtin';
+import { getScoreColor, PERM, PRIV, STATUS } from '../model/builtin';
 import * as contest from '../model/contest';
 import * as contestTeam from '../model/contest-team';
 import * as contestTeamBatch from '../model/contest-team-batch';
@@ -140,6 +140,7 @@ import { assertProblemBankSelection, problemViewReadFace } from '../model/proble
 import record from '../model/record';
 import ScheduleModel from '../model/schedule';
 import storage from '../model/storage';
+import system from '../model/system';
 import user from '../model/user';
 import { Handler, param, post, Type, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
@@ -3314,6 +3315,148 @@ export interface ScoreboardView<T extends { [key: string]: keyof BuiltinInput | 
     display: (this: ContestScoreboardHandler, args: ParseArgs<T>) => Promise<void>;
 }
 
+const HTML_ESCAPE_MAP: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+};
+
+function escapeHtml(value: unknown): string {
+    return String(value ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+}
+
+function formatScoreboardHtmlText(value: unknown): string {
+    return escapeHtml(value).replace(/\r?\n/g, '<br>');
+}
+
+function resolveScoreboardExportHref(serverUrl: string, relPath: string): string {
+    const base = serverUrl.replace(/\/+$/, '');
+    if (!base) return relPath;
+    if (!relPath) return base;
+    return relPath.startsWith('/') ? `${base}${relPath}` : `${base}/${relPath}`;
+}
+
+export function renderScoreboardDownloadHtml(input: {
+    rows: ScoreboardRow[];
+    tdoc: Pick<Tdoc, '_id' | 'docId' | 'title' | 'rule'>;
+    serverUrl?: string;
+    buildUrl: (routeName: string, params: Record<string, unknown>) => string;
+}): string {
+    const { rows, tdoc, buildUrl } = input;
+    const serverUrl = String(input.serverUrl || '').trim();
+    const tid = tdoc.docId || tdoc._id;
+    const problemRoute = tdoc.rule === 'homework' ? 'homework_detail_problem' : 'contest_detail_problem';
+    const safeBuildUrl = (routeName: string, params: Record<string, unknown>): string => {
+        try {
+            return String(buildUrl(routeName, params) || '');
+        } catch {
+            return '';
+        }
+    };
+
+    const headerCells = (rows[0] || [])
+        .map((column) => {
+            const colType = String(column.type || '');
+            const isProblemHeader = (colType === 'problem' || colType === 'problem_detail') && column.raw !== undefined && column.raw !== null;
+            if (isProblemHeader) {
+                const rel = safeBuildUrl(problemRoute, { tid, pid: column.raw });
+                if (rel) {
+                    const href = resolveScoreboardExportHref(serverUrl, rel);
+                    return `<th class="col--${escapeHtml(colType)}"><a href="${escapeHtml(href)}">${formatScoreboardHtmlText(column.value)}</a></th>`;
+                }
+            }
+            return `<th class="col--${escapeHtml(colType)}">${formatScoreboardHtmlText(column.value)}</th>`;
+        })
+        .join('');
+
+    const renderRecordCell = (node: { raw?: unknown; value?: unknown; scorePercentage?: number; score?: number }) => {
+        if (node.raw !== undefined && node.raw !== null && node.raw !== '') {
+            const rel = safeBuildUrl('record_detail', { rid: node.raw });
+            const color = getScoreColor((node.scorePercentage ?? node.score ?? node.value) as number | string);
+            const inner = `<span style="font-weight:bold;color:${escapeHtml(color)}">${formatScoreboardHtmlText(node.value)}</span>`;
+            if (rel) {
+                const href = resolveScoreboardExportHref(serverUrl, rel);
+                return `<a href="${escapeHtml(href)}">${inner}</a>`;
+            }
+            return inner;
+        }
+        return formatScoreboardHtmlText(node.value);
+    };
+
+    const bodyRows = rows
+        .slice(1)
+        .map((row) => {
+            const cells = row
+                .map((column) => {
+                    if (column.type === 'record' && column.raw) {
+                        return `<td>${renderRecordCell(column)}</td>`;
+                    }
+                    if (column.type === 'records' && Array.isArray(column.raw)) {
+                        const parts = column.raw.map((entry) => renderRecordCell(entry)).join('/');
+                        return `<td>${parts}</td>`;
+                    }
+                    return `<td>${formatScoreboardHtmlText(column.value)}</td>`;
+                })
+                .join('');
+            return `<tr>${cells}</tr>`;
+        })
+        .join('\n');
+
+    const exportedLine = serverUrl
+        ? `<p>Exported from <a href="${escapeHtml(serverUrl)}">${escapeHtml(serverUrl)}</a></p>`
+        : '';
+
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>${escapeHtml(tdoc.title)}</title>
+<style>
+  body {
+    font-family: "Open Sans", "Seravek", "Segoe UI", "Verdana", "PingFang SC", "Hiragino Sans GB", "Lantinghei SC", "Microsoft Yahei", "WenQuanYi Micro Hei", sans-serif;
+    font-size: 14px;
+  }
+  table {
+    table-layout: fixed;
+    width: 100%;
+    border-collapse: collapse;
+    border-spacing: 0;
+    font-size: inherit;
+  }
+  th, td {
+    text-align: left;
+    border: 1px solid #CCC;
+    padding: 5px;
+  }
+  thead tr {
+    background: #5f9fd6;
+    color: #FFF;
+  }
+  thead th a {
+    color: inherit;
+  }
+  tbody tr:nth-child(even) {
+    background: #F0F0F0;
+  }
+</style>
+</head>
+<body>
+<h2>${escapeHtml(tdoc.title)}</h2>
+${exportedLine}
+<table>
+  <thead>
+    <tr>${headerCells}</tr>
+  </thead>
+  <tbody>
+${bodyRows}
+  </tbody>
+</table>
+</body>
+</html>`;
+}
+
 export class ContestScoreboardHandler extends ContestDetailBaseHandler {
     @param('tid', Types.ObjectId)
     @param('view', Types.String, true)
@@ -3354,11 +3497,13 @@ export class ContestScoreboardHandler extends ContestDetailBaseHandler {
         }
         const display = view.display as unknown as (this: ContestScoreboardHandler, args: Record<string, unknown>) => Promise<void>;
         await display.call(this, args);
-        const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-        this.response.body.canManageContest = canManageContest;
-        this.response.body.canUnlockScoreboard = Boolean(
-            canManageContest && contest.isDone(this.tdoc) && this.tdoc.lockAt && !this.tdoc.unlocked,
-        );
+        if (this.response.body && typeof this.response.body === 'object' && !Buffer.isBuffer(this.response.body)) {
+            const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+            this.response.body.canManageContest = canManageContest;
+            this.response.body.canUnlockScoreboard = Boolean(
+                canManageContest && contest.isDone(this.tdoc) && this.tdoc.lockAt && !this.tdoc.unlocked,
+            );
+        }
     }
 
     @param('tid', Types.ObjectId)
@@ -3653,7 +3798,14 @@ export async function apply(ctx: Context) {
                         ...(this.tdoc.lockAt && !this.tdoc.unlocked ? { lockAt: this.tdoc.lockAt } : {}),
                         showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
                     });
-                    this.binary(await this.renderHTML('contest_scoreboard_download_html.html', { rows, tdoc }), `${this.tdoc.title}.html`);
+                    const html = renderScoreboardDownloadHtml({
+                        rows,
+                        tdoc,
+                        serverUrl: String(system.get('server.url') || ''),
+                        buildUrl: (routeName, params) => this.url(routeName, params),
+                    });
+                    this.binary(html, `${this.tdoc.title}.html`);
+                    this.response.type = 'text/html; charset=utf-8';
                 },
                 supportedRules: ['*'],
             },

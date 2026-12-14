@@ -12,6 +12,7 @@ import {
     ContestScoreboardHiddenError,
     ContestTeamConflictError,
     PermissionError,
+    ProblemNotFoundError,
     localizedErrorText,
     ValidationError,
 } from '../error';
@@ -1915,9 +1916,14 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
 }
 
 export async function getListStatus(domainId: string, uid: number, tids: ObjectId[]) {
-    const r = {};
-
-    for (const tid of tids) r[tid.toHexString()] = await getStatus(domainId, tid, uid);
+    if (!tids.length) return {};
+    const uniqueTids = Array.from(new Map(tids.map((tid) => [tid.toHexString(), tid])).values());
+    const tsdocs = await getMultiStatus(domainId, { uid, docId: { $in: uniqueTids } }).toArray();
+    const r: Record<string, any> = {};
+    for (const tsdoc of tsdocs) {
+        const key = tsdoc.docId?.toHexString ? tsdoc.docId.toHexString() : String(tsdoc.docId);
+        r[key] = tsdoc;
+    }
     return r;
 }
 
@@ -2520,8 +2526,17 @@ export async function canFilterRecordStatus(tdoc: Tdoc, privileged: boolean, pid
     if (!config || privileged) return true;
     const now = new Date();
     const pids = pid === undefined ? tdoc.pids : [pid];
-    for (const problemId of pids) {
-        const pdoc = await problem.get(tdoc.domainId, problemId, ['problemKind', 'config'], true);
+    if (!pids.length) return true;
+    const uniquePids = Array.from(new Set(pids));
+    let pdict: ProblemDict;
+    try {
+        pdict = await problem.getList(tdoc.domainId, uniquePids, true, true, ['docId', 'problemKind', 'config'], true);
+    } catch (error) {
+        if (error instanceof ProblemNotFoundError) throw new ValidationError('pid');
+        throw error;
+    }
+    for (const problemId of uniquePids) {
+        const pdoc = pdict[problemId];
         if (!pdoc) throw new ValidationError('pid');
         const visibility = getSetResultVisibility(config.settings,
             setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }),

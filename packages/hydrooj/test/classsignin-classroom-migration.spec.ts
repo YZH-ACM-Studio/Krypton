@@ -26,7 +26,7 @@ import { canonicalJson, sha256 } from '../src/lib/problem-batch-import';
 import {
     classSigninClassroomMigrationAdapterInternals,
     MongoClassSigninClassroomMigrationRepository,
-} from '../src/model/classsignin-classroom-migration-adapter';
+} from '../src/commands/adapters/classsignin-classroom-migration-adapter';
 import { ExamClassroomService } from '../src/model/exam-classroom-service';
 import type { EndpointSeatPairingWindowDoc } from '../src/model/endpoint-seat-binding';
 

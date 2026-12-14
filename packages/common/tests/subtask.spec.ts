@@ -99,4 +99,31 @@ describe('subtask', () => {
     it('01sample-01.in/01sample-01.out', () => {
         shouldFindTestcase(['01sample-01.in', '01sample-01.out'], { subtask: 1, id: 1 });
     });
+
+    it('parses numeric ids for .in1..in10 and preserves case order in normalizeSubtasks', () => {
+        const files: string[] = [];
+        for (let i = 1; i <= 10; i++) {
+            files.push(`data.in${i}`, `data.ou${i}`);
+        }
+        const subtasks = readSubtasksFromFiles(files, {});
+        expect(subtasks).to.have.lengthOf(1);
+        expect(subtasks[0].cases.map((c) => c.id)).to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        const normalized = normalizeSubtasks(subtasks, (name) => name);
+        expect(normalized[0].cases.map((c) => [c.id, c.input])).to.deep.equal(
+            Array.from({ length: 10 }, (_, idx) => [idx + 1, `data.in${idx + 1}`]),
+        );
+
+        const explicit = [{ type: 'sum' as const, score: 100, cases: [{ input: 'z.in', output: 'z.out' }, { input: 'a.in', output: 'a.out' }] }];
+        const normExplicit = normalizeSubtasks(explicit, (name) => name);
+        expect(normExplicit[0].cases.map((c) => [c.id, c.input])).to.deep.equal([
+            [1, 'z.in'],
+            [2, 'a.in'],
+        ]);
+
+        const rule4 = readSubtasksFromFiles(['2-sample.in', '2-sample.out', '1-sample.in', '1-sample.out'], {});
+        expect(rule4).to.have.lengthOf(1);
+        expect(rule4[0].cases.map((c) => c.id)).to.deep.equal([1, 2]);
+        expect(rule4[0].cases.map((c) => c.input)).to.deep.equal(['1-sample.in', '2-sample.in']);
+    });
 });

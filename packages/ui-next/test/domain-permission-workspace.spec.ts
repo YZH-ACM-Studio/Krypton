@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveDomainPermissionManagementCapability } from '../domain-permission-capabilities.ts';
+import { resolveDomainPermissionManagementCapability } from '../capabilities.ts';
 import { buildSudoReplayFields, resolveSudoChallengeUrl, resolveSudoReplayTarget } from '../src/lib/sudo-replay.ts';
 import {
   composeDomainPermissionMask,

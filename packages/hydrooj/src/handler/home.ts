@@ -691,11 +691,15 @@ class HomeDomainHandler extends Handler {
     @param('id', Types.DomainId)
     @param('star', Types.Boolean)
     async postStar({}, id: string, star = false) {
+        const currentPinned = Array.isArray(this.user.pinnedDomains) ? this.user.pinnedDomains : [];
         if (star) {
             const ddoc = await domain.get(id);
             if (!ddoc) throw localizeError(new NotFoundError(id), 'Resource {0} not found.', id);
-            await user.setById(this.user._id, { pinnedDomains: [...this.user.pinnedDomains, id] });
-        } else user.setById(this.user._id, { pinnedDomains: this.user.pinnedDomains.filter((i) => i !== id) });
+            const nextPinned = currentPinned.includes(id) ? currentPinned : [...currentPinned, id];
+            await user.setById(this.user._id, { pinnedDomains: nextPinned });
+        } else {
+            await user.setById(this.user._id, { pinnedDomains: currentPinned.filter((i) => i !== id) });
+        }
         this.back({ star });
     }
 
@@ -780,6 +784,7 @@ class HomeMessagesHandler extends Handler {
     @param('messageId', Types.ObjectId)
     async postDeleteMessage({}, messageId: ObjectId) {
         const msg = await message.get(messageId);
+        if (!msg) throw localizeError(new NotFoundError(messageId.toHexString()), 'Resource {0} not found.', messageId.toHexString());
         if (msg.from === this.user._id) await message.del(messageId);
         else throw localizeError(new PermissionError(), 'You cannot delete a message sent by another user.');
         this.back({ messageId });

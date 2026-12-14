@@ -7,7 +7,7 @@ import UserModel from '../model/user';
 import db from '../service/db';
 
 async function _address(ip: string, bset: Set<string>, uset: Set<number>, dset: Set<ObjectId>, dryrun: boolean, report: Function) {
-    if (bset.has(ip)) return;
+    if (!ip || bset.has(ip)) return;
     bset.add(ip);
     report({ message: `ip ${ip}` });
     const users = await db.collection('user').find({ ip }).toArray();
@@ -16,7 +16,7 @@ async function _address(ip: string, bset: Set<string>, uset: Set<number>, dset: 
         tasks.push(_user(udoc._id, bset, uset, dset, dryrun, report));
     }
     await Promise.all(tasks);
-    if (!dryrun) await blacklist.add(ip);
+    if (!dryrun) await blacklist.add(ip.startsWith('ip::') ? ip : `ip::${ip}`);
 }
 
 async function _discussion(

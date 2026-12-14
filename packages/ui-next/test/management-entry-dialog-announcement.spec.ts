@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveAnnouncementManagementCapability } from '../announcement-capabilities.ts';
+import { resolveAnnouncementManagementCapability } from '../capabilities.ts';
 
 const PRIV_EDIT_SYSTEM = 1;
 const PERM_EDIT_DOMAIN = 2n;

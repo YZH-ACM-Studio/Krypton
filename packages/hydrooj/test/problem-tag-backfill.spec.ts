@@ -533,7 +533,7 @@ describe('P2.26 canonical programming tag backfill', () => {
     });
 
     it('keeps the production adapter on the narrow claimed CAS, observer, and per-problem audit path', () => {
-        const adapterSource = fs.readFileSync(path.resolve(__dirname, '../src/model/problem-tag-backfill-adapter.ts'), 'utf8');
+        const adapterSource = fs.readFileSync(path.resolve(__dirname, '../src/commands/adapters/problem-tag-backfill-adapter.ts'), 'utf8');
         const applyStart = adapterSource.indexOf('async applyReady(');
         const verifyStart = adapterSource.indexOf('async verifyEntry(', applyStart);
         const applySource = adapterSource.slice(applyStart, verifyStart);
@@ -551,7 +551,7 @@ describe('P2.26 canonical programming tag backfill', () => {
         expect(applySource.indexOf("await parallelAllSettled('problem/edit'")).to.be.lessThan(applySource.indexOf('await this.ensureAudit('));
         expect(applySource).not.to.include('ProblemModel.edit(');
 
-        const readonlySource = fs.readFileSync(path.resolve(__dirname, '../src/model/problem-tag-backfill-readonly-adapter.ts'), 'utf8');
+        const readonlySource = fs.readFileSync(path.resolve(__dirname, '../src/commands/adapters/problem-tag-backfill-readonly-adapter.ts'), 'utf8');
         expect(readonlySource).to.include('.find({ active: { $in: [true, null] } }');
         expect(readonlySource).to.include("readPreference: 'primary'");
     });

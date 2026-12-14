@@ -6,9 +6,9 @@ import {
     type MindmapMultiMigrationRepository,
     type MindmapMultiMigrationSnapshot,
     type MindmapMultiMigrationSourceFacts,
-} from '../lib/mindmap-multi-migration';
-import { courseKindClause } from '../lib/training-kind';
-import { load } from '../options';
+} from '../../lib/mindmap-multi-migration';
+import { courseKindClause } from '../../lib/training-kind';
+import { load } from '../../options';
 
 const TYPE_PROBLEM = 10;
 const TYPE_TRAINING = 40;

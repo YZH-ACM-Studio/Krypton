@@ -4,11 +4,13 @@
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ObjectId, resolveStaffSchoolScope, ValidationError } from 'hydrooj';
 import type { StaffScopeActor } from 'hydrooj';
-import { studentsColl } from './db';
+import { studentsColl, userGroupsColl } from './db';
+import { getClassSigninConfig, isSchoolSynced, listSyncedSchoolIds } from './classsignin/store';
 import type { ImportGroupReport } from './model';
 import {
     archiveUserGroup,
     assignStudentsToGroup,
+    copyGroupToLocal,
     createUserGroup,
     deleteTeacherCreatedStudent,
     deleteUserGroup,
@@ -20,26 +22,41 @@ import {
     parseRosterText,
     removeStudentsFromGroup,
     searchGroupCandidates,
+    setGroupSyncToClassSignin,
     unarchiveUserGroup,
     updateUserGroup,
 } from './model';
-import type { School, StudentRecord, UserGroup } from './types';
+import type { School, StudentRecord, UserGroup, UserGroupPushSyncStatus } from './types';
 
 const logger = new Logger('userbind.teacher-groups');
 
 const NO_SCOPE_MESSAGE = '你还没有被加入任何学校的教师名单，请联系管理员';
 
+export interface TeacherGroupListItem {
+    _id: string;
+    name: string;
+    schoolId: string;
+    schoolName: string;
+    archived: boolean;
+    memberCount: number;
+    origin?: 'local' | 'classsignin';
+    readonly?: boolean;
+    courseName?: string | null;
+    semester?: string | null;
+    syncToClassSignin?: boolean;
+    lastSyncStatus?: UserGroupPushSyncStatus | null;
+    lastSyncedAt?: Date | null;
+    lastSyncSkippedLocalCount?: number | null;
+    schoolSynced?: boolean;
+    canToggleSync?: boolean;
+}
+
 export interface TeacherGroupListPayload {
     schools: Array<{ _id: string; name: string }>;
-    groups: Array<{
-        _id: string;
-        name: string;
-        schoolId: string;
-        schoolName: string;
-        archived: boolean;
-        memberCount: number;
-    }>;
+    groups: TeacherGroupListItem[];
     noScopeMessage: string | null;
+    classsigninPushEnabled?: boolean;
+    syncedSchoolIds?: string[];
 }
 
 export interface TeacherGroupMemberView {
@@ -64,6 +81,16 @@ export interface TeacherGroupDetailPayload {
         schoolId: string;
         schoolName: string;
         archived: boolean;
+        origin?: 'local' | 'classsignin';
+        readonly?: boolean;
+        courseName?: string | null;
+        semester?: string | null;
+        syncToClassSignin?: boolean;
+        lastSyncStatus?: UserGroupPushSyncStatus | null;
+        lastSyncedAt?: Date | null;
+        lastSyncSkippedLocalCount?: number | null;
+        schoolSynced?: boolean;
+        canToggleSync?: boolean;
     };
     members: TeacherGroupMemberView[];
     candidates: TeacherGroupCandidateView[];
@@ -131,9 +158,25 @@ async function countMembers(domainId: string, groupIds: ObjectId[]): Promise<Map
 export async function loadOwnedGroup(domainId: string, actor: StaffScopeActor, groupId: ObjectId, stage = 'load'): Promise<UserGroup> {
     const group = await getUserGroup(domainId, groupId);
     if (!group) rejectNotOwned(domainId, actor, stage, 'group_missing');
+    if (group.origin === 'classsignin') {
+        const scope = await resolveStaffSchoolScope(domainId, actor);
+        if (!scope.some((schoolId) => schoolId.equals(group.schoolId))) rejectNotOwned(domainId, actor, stage, 'school_out_of_scope');
+        warn(domainId, actor._id, stage, 'classsignin_readonly');
+        throw new ValidationError('groupId', null, localizedErrorText`来自签到系统的用户组为只读，无法执行此操作`);
+    }
     if (group.ownerUid !== actor._id) rejectNotOwned(domainId, actor, stage, 'not_owner');
     const scope = await resolveStaffSchoolScope(domainId, actor);
     if (!scope.some((schoolId) => schoolId.equals(group.schoolId))) rejectNotOwned(domainId, actor, stage, 'school_out_of_scope');
+    return group;
+}
+
+export async function loadReadableTeacherGroup(domainId: string, actor: StaffScopeActor, groupId: ObjectId, stage = 'load'): Promise<UserGroup> {
+    const group = await getUserGroup(domainId, groupId);
+    if (!group) rejectNotOwned(domainId, actor, stage, 'group_missing');
+    const scope = await resolveStaffSchoolScope(domainId, actor);
+    if (!scope.some((schoolId) => schoolId.equals(group.schoolId))) rejectNotOwned(domainId, actor, stage, 'school_out_of_scope');
+    if (group.origin === 'classsignin') return group;
+    if (group.ownerUid !== actor._id) rejectNotOwned(domainId, actor, stage, 'not_owner');
     return group;
 }
 
@@ -214,9 +257,43 @@ export async function deleteOwnStudent(domainId: string, actor: StaffScopeActor,
     }
 }
 
+export async function toggleTeacherGroupSync(
+    domainId: string,
+    actor: StaffScopeActor,
+    groupId: ObjectId,
+    enabled: boolean,
+): Promise<UserGroup> {
+    await loadOwnedGroup(domainId, actor, groupId, 'toggle_sync');
+    return setGroupSyncToClassSignin(domainId, groupId, enabled);
+}
+
+export async function copyFromSyncedGroup(
+    domainId: string,
+    actor: StaffScopeActor,
+    sourceGroupId: ObjectId,
+    name?: string,
+): Promise<UserGroup> {
+    await loadReadableTeacherGroup(domainId, actor, sourceGroupId, 'copy');
+    const trimmed = typeof name === 'string' ? name.trim() : '';
+    return copyGroupToLocal(domainId, sourceGroupId, actor._id, {
+        ...(trimmed ? { name: trimmed } : {}),
+        ownerUid: actor._id,
+        syncToClassSignin: false,
+    });
+}
+
 export async function searchSchoolStudents(domainId: string, actor: StaffScopeActor, groupId: ObjectId, q: string): Promise<StudentRecord[]> {
     const group = await loadOwnedGroup(domainId, actor, groupId, 'search');
     return searchGroupCandidates(group, q);
+}
+
+function hasGroupSyncState(group: UserGroup): boolean {
+    return (
+        group.origin === 'classsignin' ||
+        group.syncToClassSignin !== undefined ||
+        group.lastSyncStatus !== undefined ||
+        (group.lastSyncedRevision ?? 0) > 0
+    );
 }
 
 export async function buildTeacherGroupList(domainId: string, actor: StaffScopeActor): Promise<TeacherGroupListPayload> {
@@ -224,27 +301,65 @@ export async function buildTeacherGroupList(domainId: string, actor: StaffScopeA
     if (scope.length === 0) {
         return { schools: [], groups: [], noScopeMessage: NO_SCOPE_MESSAGE };
     }
-    const schools = await listSchools(domainId);
-    const owned = await listTeacherGroups(domainId, actor._id);
-    const visible = owned.filter((group) => scope.some((schoolId) => schoolId.equals(group.schoolId)));
+    const config = getClassSigninConfig();
+    const [schools, owned, syncedGroups, syncedSchoolIds] = await Promise.all([
+        listSchools(domainId),
+        listTeacherGroups(domainId, actor._id),
+        userGroupsColl.find({ domainId, schoolId: { $in: scope }, origin: 'classsignin' }).sort({ name: 1 }).toArray(),
+        config.mode === 'enabled' ? listSyncedSchoolIds(domainId) : Promise.resolve([] as ObjectId[]),
+    ]);
+    const ownedVisible = owned.filter((group) => group.origin !== 'classsignin' && scope.some((schoolId) => schoolId.equals(group.schoolId)));
+    const seenIds = new Set(ownedVisible.map((group) => group._id.toHexString()));
+    const visible = [...ownedVisible, ...syncedGroups.filter((group) => !seenIds.has(group._id.toHexString()))];
     const counts = await countMembers(
         domainId,
         visible.map((group) => group._id),
     );
+    const syncedSchoolHexSet = new Set(syncedSchoolIds.map((id) => id.toHexString()));
+    const scopeHasSyncedSchool = scope.some((id) => syncedSchoolHexSet.has(id.toHexString()));
+    const includeSyncMeta =
+        (config.mode === 'enabled' && (config.pushEnabled || scopeHasSyncedSchool)) ||
+        syncedGroups.length > 0 ||
+        visible.some(hasGroupSyncState);
+
     return {
         schools: scope.map((schoolId) => ({
             _id: schoolId.toHexString(),
             name: requireSchoolName(schools, schoolId),
         })),
-        groups: visible.map((group) => ({
-            _id: group._id.toHexString(),
-            name: group.name,
-            schoolId: group.schoolId.toHexString(),
-            schoolName: requireSchoolName(schools, group.schoolId),
-            archived: group.archivedAt != null,
-            memberCount: counts.get(group._id.toHexString()) || 0,
-        })),
+        groups: visible.map((group) => {
+            const base: TeacherGroupListItem = {
+                _id: group._id.toHexString(),
+                name: group.name,
+                schoolId: group.schoolId.toHexString(),
+                schoolName: requireSchoolName(schools, group.schoolId),
+                archived: group.archivedAt != null,
+                memberCount: counts.get(group._id.toHexString()) || 0,
+            };
+            if (!includeSyncMeta) return base;
+            const isReadonly = group.origin === 'classsignin';
+            const schoolSynced = syncedSchoolHexSet.has(group.schoolId.toHexString());
+            return {
+                ...base,
+                origin: isReadonly ? 'classsignin' : 'local',
+                readonly: isReadonly,
+                courseName: group.sourceBinding?.courseName ?? null,
+                semester: group.sourceBinding?.semester ?? null,
+                syncToClassSignin: !isReadonly && group.syncToClassSignin === true,
+                lastSyncStatus: isReadonly ? null : (group.lastSyncStatus ?? null),
+                lastSyncedAt: isReadonly ? null : (group.lastSyncedAt ?? null),
+                lastSyncSkippedLocalCount: isReadonly ? null : (group.lastSyncSkippedLocalCount ?? null),
+                schoolSynced,
+                canToggleSync: !isReadonly && config.mode === 'enabled' && config.pushEnabled && schoolSynced,
+            };
+        }),
         noScopeMessage: null,
+        ...(includeSyncMeta
+            ? {
+                  classsigninPushEnabled: config.mode === 'enabled' && config.pushEnabled,
+                  syncedSchoolIds: scope.filter((id) => syncedSchoolHexSet.has(id.toHexString())).map((id) => id.toHexString()),
+              }
+            : {}),
     };
 }
 
@@ -255,15 +370,20 @@ export async function buildTeacherGroupDetail(
     q: string,
     importReport: ImportGroupReport | null,
 ): Promise<TeacherGroupDetailPayload> {
-    const group = await loadOwnedGroup(domainId, actor, groupId, 'detail');
+    const group = await loadReadableTeacherGroup(domainId, actor, groupId, 'detail');
+    const isReadonly = group.origin === 'classsignin';
     const query = (q || '').trim();
-    const [schools, members, owned, candidates] = await Promise.all([
+    const config = getClassSigninConfig();
+    const [schools, members, owned, candidates, schoolSynced] = await Promise.all([
         listSchools(domainId),
         listGroupMembers(domainId, groupId),
         listTeacherGroups(domainId, actor._id),
-        searchGroupCandidates(group, query),
+        isReadonly ? Promise.resolve([] as StudentRecord[]) : searchGroupCandidates(group, query),
+        config.mode === 'enabled' ? isSchoolSynced(domainId, group.schoolId) : Promise.resolve(false),
     ]);
     const ownedIds = owned.map((item) => item._id);
+    const includeSyncMeta = (config.mode === 'enabled' && (config.pushEnabled || schoolSynced)) || hasGroupSyncState(group);
+
     return {
         group: {
             _id: group._id.toHexString(),
@@ -271,13 +391,27 @@ export async function buildTeacherGroupDetail(
             schoolId: group.schoolId.toHexString(),
             schoolName: requireSchoolName(schools, group.schoolId),
             archived: group.archivedAt != null,
+            ...(includeSyncMeta
+                ? {
+                      origin: isReadonly ? 'classsignin' : 'local',
+                      readonly: isReadonly,
+                      courseName: group.sourceBinding?.courseName ?? null,
+                      semester: group.sourceBinding?.semester ?? null,
+                      syncToClassSignin: !isReadonly && group.syncToClassSignin === true,
+                      lastSyncStatus: isReadonly ? null : (group.lastSyncStatus ?? null),
+                      lastSyncedAt: isReadonly ? null : (group.lastSyncedAt ?? null),
+                      lastSyncSkippedLocalCount: isReadonly ? null : (group.lastSyncSkippedLocalCount ?? null),
+                      schoolSynced,
+                      canToggleSync: !isReadonly && config.mode === 'enabled' && config.pushEnabled && schoolSynced,
+                  }
+                : {}),
         },
         members: members.map((student) => ({
             _id: student._id.toHexString(),
             studentId: student.studentId,
             realName: student.realName,
             bound: isBound(student),
-            deletable: isDeletable(student, actor._id, ownedIds),
+            deletable: !isReadonly && isDeletable(student, actor._id, ownedIds),
         })),
         candidates: candidates.map((student) => ({
             _id: student._id.toHexString(),

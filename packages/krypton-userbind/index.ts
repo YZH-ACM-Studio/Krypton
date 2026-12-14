@@ -16,6 +16,9 @@ import { applyLegacyRedirects } from './src/legacy-redirects';
 import { ensureIndexes, userBindModel } from './src/model';
 import { migrationScripts } from './src/migration';
 import { sweepPendingBindingNotifications } from './src/binding-notification';
+import { applyClassSigninAdminHandlers } from './src/classsignin/admin-handler';
+import { startClassSigninScheduler } from './src/classsignin/scheduler';
+import { CLASSSIGNIN_DEFAULT_CONFIG, CLASSSIGNIN_SETTING_KEYS } from './src/classsignin/store';
 // Side-effect imports: register binding-path methods + export/import methods on userBindModel.
 import './src/binding';
 import './src/migrate-domain';
@@ -49,15 +52,106 @@ export function apply(ctx: Context) {
                 'userbind.forceBind',
                 'Require default-role students to bind a student record before using the site',
             ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.mode,
+                CLASSSIGNIN_DEFAULT_CONFIG.mode,
+                { disabled: 'disabled', shadow: 'shadow', enabled: 'enabled' },
+                'userbind.classsignin.mode',
+                'ClassSignin integration sync mode (disabled | shadow | enabled)',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.pushEnabled,
+                CLASSSIGNIN_DEFAULT_CONFIG.pushEnabled,
+                'boolean',
+                'userbind.classsignin.pushEnabled',
+                'Enable pushing local OJ user groups back to ClassSignin',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.baseUrl,
+                CLASSSIGNIN_DEFAULT_CONFIG.baseUrl,
+                'text',
+                'userbind.classsignin.baseUrl',
+                'ClassSignin server base URL',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.pullToken,
+                CLASSSIGNIN_DEFAULT_CONFIG.pullToken,
+                'text',
+                'userbind.classsignin.pullToken',
+                'ClassSignin integration pull bearer token',
+                SettingModel.FLAG_SECRET,
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.pushToken,
+                CLASSSIGNIN_DEFAULT_CONFIG.pushToken,
+                'text',
+                'userbind.classsignin.pushToken',
+                'ClassSignin integration push bearer token',
+                SettingModel.FLAG_SECRET,
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.sourceInstanceId,
+                CLASSSIGNIN_DEFAULT_CONFIG.sourceInstanceId,
+                'text',
+                'userbind.classsignin.sourceInstanceId',
+                'Expected ClassSignin sourceInstanceId UUID',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.epoch,
+                CLASSSIGNIN_DEFAULT_CONFIG.epoch,
+                'text',
+                'userbind.classsignin.epoch',
+                'Expected ClassSignin epoch UUID',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.tlsSpkiSha256,
+                CLASSSIGNIN_DEFAULT_CONFIG.tlsSpkiSha256,
+                'text',
+                'userbind.classsignin.tlsSpkiSha256',
+                'Optional expected TLS SPKI SHA-256 fingerprint for ClassSignin',
+            ),
+            Setting(
+                'setting_userbind',
+                CLASSSIGNIN_SETTING_KEYS.pollIntervalSeconds,
+                CLASSSIGNIN_DEFAULT_CONFIG.pollIntervalSeconds,
+                'number',
+                'userbind.classsignin.pollIntervalSeconds',
+                'ClassSignin background sync poll interval in seconds',
+            ),
         );
         // Addon SystemSetting runs after SystemModel.init, so seed cache when Mongo has no override.
         const system = global.Hydro.model.system;
+        if (!system.cache) {
+            throw new Error('Hydro.model.system.cache is missing; cannot apply userbind.forceBind default');
+        }
         const current = system.get('userbind.forceBind');
         if (current === undefined || current === null || current === '') {
-            if (!system.cache) {
-                throw new Error('Hydro.model.system.cache is missing; cannot apply userbind.forceBind default');
-            }
             system.cache['userbind.forceBind'] = true;
+        }
+        const classsigninDefaults: Record<string, unknown> = {
+            [CLASSSIGNIN_SETTING_KEYS.mode]: CLASSSIGNIN_DEFAULT_CONFIG.mode,
+            [CLASSSIGNIN_SETTING_KEYS.pushEnabled]: CLASSSIGNIN_DEFAULT_CONFIG.pushEnabled,
+            [CLASSSIGNIN_SETTING_KEYS.baseUrl]: CLASSSIGNIN_DEFAULT_CONFIG.baseUrl,
+            [CLASSSIGNIN_SETTING_KEYS.pullToken]: CLASSSIGNIN_DEFAULT_CONFIG.pullToken,
+            [CLASSSIGNIN_SETTING_KEYS.pushToken]: CLASSSIGNIN_DEFAULT_CONFIG.pushToken,
+            [CLASSSIGNIN_SETTING_KEYS.sourceInstanceId]: CLASSSIGNIN_DEFAULT_CONFIG.sourceInstanceId,
+            [CLASSSIGNIN_SETTING_KEYS.epoch]: CLASSSIGNIN_DEFAULT_CONFIG.epoch,
+            [CLASSSIGNIN_SETTING_KEYS.tlsSpkiSha256]: CLASSSIGNIN_DEFAULT_CONFIG.tlsSpkiSha256,
+            [CLASSSIGNIN_SETTING_KEYS.pollIntervalSeconds]: CLASSSIGNIN_DEFAULT_CONFIG.pollIntervalSeconds,
+        };
+        for (const [key, defaultValue] of Object.entries(classsigninDefaults)) {
+            const existing = system.get(key);
+            if (existing === undefined || existing === null) {
+                system.cache[key] = defaultValue;
+            }
         }
     });
 
@@ -67,6 +161,7 @@ export function apply(ctx: Context) {
     applyTeacherGroupHandlers(ctx);
     applyTeacherAdminHandlers(ctx);
     applyLegacyRedirects(ctx);
+    applyClassSigninAdminHandlers(ctx);
 
     // Ensure collection indexes asynchronously; errors logged but non-fatal.
     ensureIndexes().catch((e) => {
@@ -80,6 +175,7 @@ export function apply(ctx: Context) {
             });
         ctx.on('app/started', sweepNotifications);
         ctx.effect(() => ctx.setInterval(sweepNotifications, 60_000));
+        startClassSigninScheduler(ctx);
     }
 
     // Register migration channel — independent version number from hydrooj core.

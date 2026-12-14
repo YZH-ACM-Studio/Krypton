@@ -19,8 +19,18 @@
 import { Logger } from '@hydrooj/utils';
 import type { Context } from 'hydrooj';
 import { db, ObjectId, oncePerSetting } from 'hydrooj';
-import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
+import type { Collection } from 'mongodb';
+import {
+    bindingRequestsColl,
+    bindTokensColl,
+    dropLegacyUnconditionalGroupNameIndex,
+    ensureClassSigninPartialIndexes,
+    schoolsColl,
+    studentsColl,
+    userGroupsColl,
+} from './db';
 import { correctPostgraduateYears, deriveEnrollmentYear } from './student-number';
+import type { StudentRecord, UserGroup } from './types';
 
 const logger = new Logger('userbind.migration');
 
@@ -377,6 +387,36 @@ async function migrateV4(_ctx: Context): Promise<boolean> {
     });
 }
 
+export const V5_MIGRATION_FLAG = 'userbind.migration_v5_done';
+
+export async function runMigrateV5(
+    targetUserGroupsColl: Collection<UserGroup> = userGroupsColl,
+    targetStudentsColl: Collection<StudentRecord> = studentsColl,
+): Promise<{ backfilledGroups: number; droppedLegacyIndex: boolean }> {
+    const backfillRes = await targetUserGroupsColl.updateMany(
+        { $or: [{ origin: { $exists: false } }, { origin: null }] } as any,
+        { $set: { origin: 'local' } },
+    );
+    const droppedLegacyIndex = await dropLegacyUnconditionalGroupNameIndex(targetUserGroupsColl);
+    await ensureClassSigninPartialIndexes(targetUserGroupsColl, targetStudentsColl);
+    return {
+        backfilledGroups: backfillRes.modifiedCount || 0,
+        droppedLegacyIndex,
+    };
+}
+
+export async function migrateV5(_ctx?: Context): Promise<boolean> {
+    await oncePerSetting(V5_MIGRATION_FLAG, async () => {
+        const res = await runMigrateV5();
+        logger.info(
+            'v5 migration done: backfilled origin=local on %d user_groups, droppedLegacyIndex=%s',
+            res.backfilledGroups,
+            res.droppedLegacyIndex,
+        );
+    });
+    return true;
+}
+
 /**
  * Migration channel script list — registered in `index.ts` via
  * `migration.registerChannel('userbind', migrationScripts)`.
@@ -390,5 +430,8 @@ export const migrationScripts = [
     migrateV2,
     // Version 2 → 3: derive enrollmentYear from studentId for existing records
     migrateV3,
+    // Version 3 → 4: fix postgraduate enrollment years
     migrateV4,
+    // Version 4 → 5: backfill user_groups.origin='local' and install ClassSignin partial unique indexes
+    migrateV5,
 ];

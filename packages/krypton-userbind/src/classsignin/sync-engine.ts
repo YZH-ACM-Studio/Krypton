@@ -1,0 +1,2331 @@
+import { Logger } from '@hydrooj/utils';
+import { localizedErrorText, ObjectId, UserModel, ValidationError } from 'hydrooj';
+import {
+    classSigninConflictsColl,
+    classSigninMirrorsColl,
+    classSigninPushTombstonesColl,
+    schoolsColl,
+    studentsColl,
+    userGroupsColl,
+} from '../db';
+import { deriveEnrollmentYear } from '../student-number';
+import { withStudentWrites } from '../student-writes';
+import type {
+    ClassSigninConflict,
+    ClassSigninMirrorDoc,
+    ClassSigninMode,
+    ClassSigninSchoolMapping,
+    ClassSigninShadowReport,
+    ClassSigninSyncErrorInfo,
+    StudentRecord,
+    StudentSourceBinding,
+    UserGroup,
+    UserGroupSourceBinding,
+} from '../types';
+import { ClassSigninClient, ClassSigninClientError } from './client';
+import {
+    ClassSigninProtocolError,
+    compareRevision,
+    DEFAULT_CHANGE_LIMIT,
+    type ClassSigninCourseEntity,
+    type ClassSigninGroupEntity,
+    type ClassSigninParsedEntity,
+    type ClassSigninRosterEntity,
+    type ClassSigninStudentEntity,
+} from './protocol';
+import {
+    closeOpenConflictsForStudent,
+    getClassSigninConfig,
+    getOrInitSyncState,
+    listEnabledSchoolMappings,
+    listPendingGroupPushTombstones,
+    mirrorDocId,
+    recordSyncFailure,
+    updateSyncState,
+    upsertOpenConflict,
+} from './store';
+
+const logger = new Logger('userbind.classsignin.sync');
+
+const STUDENT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const REAL_NAME_MAX = 32;
+const MAX_CHANGE_PAGES_PER_RUN = 50;
+
+export type SyncRunStatus = 'disabled' | 'busy' | 'completed' | 'failed' | 'unconfigured' | 'no_mappings';
+
+export interface SyncRunResult {
+    status: SyncRunStatus;
+    mode: ClassSigninMode;
+    pullKind: 'snapshot' | 'changes' | 'none';
+    pulledEntities: number;
+    appliedStudents: number;
+    autoBoundStudents: number;
+    conflictsCreated: number;
+    appliedGroups: number;
+    archivedGroups: number;
+    pushedGroups: number;
+    pushFailedGroups: number;
+    shadowReport: ClassSigninShadowReport | null;
+    error: ClassSigninSyncErrorInfo | null;
+}
+
+export interface PushRunResult {
+    status: 'disabled' | 'unconfigured' | 'completed';
+    scanned: number;
+    pushed: number;
+    failed: number;
+    skipped: number;
+}
+
+export type ResolveConflictAction =
+    | 'accept_classsignin'
+    | 'bind_uid'
+    | 'keep_unbound'
+    | 'keep_local'
+    | 'dismiss';
+
+export interface ResolveConflictInput {
+    domainId: string;
+    conflictId: ObjectId;
+    action: ResolveConflictAction;
+    actorUid: number;
+    targetUid?: number;
+}
+
+function normalizeStudentId(raw: string): string {
+    return (raw || '').trim().normalize('NFC');
+}
+
+function normalizeRealName(raw: string): string {
+    return (raw || '').trim().normalize('NFC');
+}
+
+function isValidStudentId(studentId: string): boolean {
+    return STUDENT_ID_RE.test(studentId);
+}
+
+function isValidRealName(realName: string): boolean {
+    return realName.length > 0 && realName.length <= REAL_NAME_MAX;
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return raw.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 240);
+}
+
+function toSyncErrorInfo(err: unknown, stage: string): ClassSigninSyncErrorInfo {
+    if (err instanceof ClassSigninClientError) {
+        return {
+            code: err.code,
+            message: sanitizeErrorMessage(err),
+            stage,
+            at: new Date(),
+            retryable: err.retryable,
+        };
+    }
+    if (err instanceof ClassSigninProtocolError) {
+        return {
+            code: err.code,
+            message: sanitizeErrorMessage(err),
+            stage,
+            at: new Date(),
+            retryable: err.retryable,
+        };
+    }
+    return {
+        code: 'upstream_unavailable',
+        message: sanitizeErrorMessage(err),
+        stage,
+        at: new Date(),
+        retryable: true,
+    };
+}
+
+function getOjExternalSourceInstance(domainId: string): string {
+    return `krypton:${domainId}`;
+}
+
+function formatCohortGroupName(courseName: string, semester: string): string {
+    const cleanName = courseName.trim();
+    const cleanSemester = semester.trim();
+    const combined =
+        cleanSemester && !cleanName.includes(cleanSemester) ? `${cleanName} (${cleanSemester})` : cleanName;
+    return combined.slice(0, 120);
+}
+
+function isUserCompatibleWithSchool(user: { parentSchoolId?: unknown }, schoolId: ObjectId): boolean {
+    if (!Array.isArray(user.parentSchoolId) || user.parentSchoolId.length === 0) return true;
+    return user.parentSchoolId.some((id: unknown) => {
+        if (id && typeof (id as { equals?: unknown }).equals === 'function') {
+            return (id as ObjectId).equals(schoolId);
+        }
+        return String(id) === schoolId.toHexString();
+    });
+}
+
+async function findAutoBindCandidateUsers(
+    domainId: string,
+    schoolId: ObjectId,
+    studentId: string,
+    realName: string,
+    excludeRecordId?: ObjectId,
+): Promise<
+    | { kind: 'none' }
+    | { kind: 'unique'; uid: number }
+    | { kind: 'ambiguous'; candidateUserIds: number[] }
+    | { kind: 'occupied'; uid: number; conflictStudentId: string }
+> {
+    // Strictly match studentId + realName only; never inspect uname / nickname.
+    const rawUsers = await UserModel.coll
+        .find(
+            { studentId, realName } as any,
+            { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
+        )
+        .toArray();
+
+    const matched = rawUsers.filter((u: any) => {
+        if (!Number.isSafeInteger(u._id) || u._id <= 1) return false;
+        if (u.isTemporary === true) return false;
+        if (normalizeStudentId(String(u.studentId || '')) !== studentId) return false;
+        if (normalizeRealName(String(u.realName || '')) !== realName) return false;
+        return isUserCompatibleWithSchool(u, schoolId);
+    });
+
+    if (matched.length === 0) return { kind: 'none' };
+    if (matched.length > 1) {
+        return { kind: 'ambiguous', candidateUserIds: matched.map((u: any) => Number(u._id)) };
+    }
+
+    const uid = Number(matched[0]._id);
+    const existingFilter: Record<string, unknown> = { domainId, boundUserId: uid };
+    if (excludeRecordId) existingFilter._id = { $ne: excludeRecordId };
+    const existingBinding = await studentsColl.findOne(existingFilter as any, { projection: { _id: 1, studentId: 1 } });
+    if (existingBinding) {
+        return { kind: 'occupied', uid, conflictStudentId: existingBinding.studentId };
+    }
+
+    const boundRef = (matched[0] as any).boundStudentRecordId;
+    if (boundRef && (!excludeRecordId || String(boundRef) !== excludeRecordId.toHexString())) {
+        const refRecord = await studentsColl.findOne({ domainId, _id: boundRef }, { projection: { _id: 1, studentId: 1, boundUserId: 1 } });
+        if (refRecord && refRecord.boundUserId === uid) {
+            return { kind: 'occupied', uid, conflictStudentId: refRecord.studentId };
+        }
+    }
+
+    return { kind: 'unique', uid };
+}
+
+async function writeBoundUserProfile(record: StudentRecord, uid: number, oldSchoolId?: ObjectId): Promise<void> {
+    const update: Record<string, unknown> = {
+        $set: {
+            studentId: record.studentId,
+            realName: record.realName,
+            boundStudentRecordId: record._id,
+        },
+        $addToSet: {
+            parentSchoolId: record.schoolId,
+            ...(record.groupIds.length > 0 ? { parentUserGroupId: { $each: record.groupIds } } : {}),
+        },
+    };
+    await UserModel.coll.updateOne({ _id: uid } as any, update as any);
+    if (oldSchoolId && !oldSchoolId.equals(record.schoolId)) {
+        await UserModel.coll.updateOne({ _id: uid } as any, { $pull: { parentSchoolId: oldSchoolId } } as any);
+    }
+}
+
+async function tryAutoBindRecord(
+    domainId: string,
+    record: StudentRecord,
+    sourceStudent: {
+        sourceInstanceId: string;
+        sourceSchoolId: string;
+        sourceStudentId: string;
+        sourceStudentNumber: string;
+        sourceRealName: string;
+        sourceRevision: string;
+    },
+): Promise<{ status: 'bound'; uid: number } | { status: 'none' } | { status: 'conflict' }> {
+    if (record.boundUserId !== null) return { status: 'none' };
+
+    const candidate = await findAutoBindCandidateUsers(domainId, record.schoolId, record.studentId, record.realName, record._id);
+    if (candidate.kind === 'none') return { status: 'none' };
+
+    if (candidate.kind === 'ambiguous') {
+        await upsertOpenConflict({
+            domainId,
+            sourceInstanceId: sourceStudent.sourceInstanceId,
+            sourceSchoolId: sourceStudent.sourceSchoolId,
+            localSchoolId: record.schoolId,
+            sourceStudentId: sourceStudent.sourceStudentId,
+            sourceStudentNumber: sourceStudent.sourceStudentNumber,
+            sourceRealName: sourceStudent.sourceRealName,
+            sourceRevision: sourceStudent.sourceRevision,
+            kind: 'ambiguous_oj_users',
+            reason: `存在 ${candidate.candidateUserIds.length} 个学号与姓名完全一致的 OJ 账号（UID: ${candidate.candidateUserIds.join(', ')}）`,
+            existingStudentRecordId: record._id,
+            existingStudentId: record.studentId,
+            existingRealName: record.realName,
+            existingBoundUserId: null,
+            candidateUserIds: candidate.candidateUserIds,
+        });
+        return { status: 'conflict' };
+    }
+
+    if (candidate.kind === 'occupied') {
+        await upsertOpenConflict({
+            domainId,
+            sourceInstanceId: sourceStudent.sourceInstanceId,
+            sourceSchoolId: sourceStudent.sourceSchoolId,
+            localSchoolId: record.schoolId,
+            sourceStudentId: sourceStudent.sourceStudentId,
+            sourceStudentNumber: sourceStudent.sourceStudentNumber,
+            sourceRealName: sourceStudent.sourceRealName,
+            sourceRevision: sourceStudent.sourceRevision,
+            kind: 'oj_user_already_bound',
+            reason: `匹配的 OJ 账号 UID ${candidate.uid} 已绑定到另一名学生（学号 ${candidate.conflictStudentId}）`,
+            existingStudentRecordId: record._id,
+            existingStudentId: record.studentId,
+            existingRealName: record.realName,
+            existingBoundUserId: null,
+            candidateUserIds: [candidate.uid],
+        });
+        return { status: 'conflict' };
+    }
+
+    let boundUid: number | null = null;
+    await withStudentWrites([record._id], async () => {
+        const now = new Date();
+        const updated = await studentsColl.findOneAndUpdate(
+            {
+                domainId,
+                _id: record._id,
+                schoolId: record.schoolId,
+                studentId: record.studentId,
+                realName: record.realName,
+                boundUserId: null,
+            },
+            { $set: { boundUserId: candidate.uid, boundAt: now } },
+            { returnDocument: 'after' },
+        );
+        if (!updated) return;
+        await writeBoundUserProfile(updated, candidate.uid);
+        boundUid = candidate.uid;
+    });
+
+    if (boundUid === null) return { status: 'none' };
+    return { status: 'bound', uid: boundUid };
+}
+
+async function removeStudentFromSyncedGroups(domainId: string, record: StudentRecord, syncedGroupIds: ObjectId[]): Promise<void> {
+    if (syncedGroupIds.length === 0) return;
+    const syncedSet = new Set(syncedGroupIds.map((id) => id.toHexString()));
+    const toRemove = record.groupIds.filter((id) => syncedSet.has(id.toHexString()));
+    if (toRemove.length === 0) return;
+
+    await withStudentWrites([record._id], async () => {
+        await studentsColl.updateOne(
+            { domainId, _id: record._id },
+            { $pull: { groupIds: { $in: toRemove } } as any },
+        );
+        if (record.boundUserId !== null) {
+            await UserModel.coll.updateOne(
+                { _id: record.boundUserId } as any,
+                { $pull: { parentUserGroupId: { $in: toRemove } } } as any,
+            );
+        }
+    });
+}
+
+async function reconcileGroupMembership(
+    domainId: string,
+    groupId: ObjectId,
+    schoolId: ObjectId,
+    targetRecordIds: ObjectId[],
+): Promise<void> {
+    const targetHexes = new Set(targetRecordIds.map((id) => id.toHexString()));
+    const currentMembers = await studentsColl
+        .find({ domainId, schoolId, groupIds: groupId }, { projection: { _id: 1, boundUserId: 1 } })
+        .toArray();
+    const currentHexes = new Set(currentMembers.map((m) => m._id.toHexString()));
+
+    const toAdd = targetRecordIds.filter((id) => !currentHexes.has(id.toHexString()));
+    const toRemove = currentMembers.filter((m) => !targetHexes.has(m._id.toHexString())).map((m) => m._id);
+
+    // Ensure bound users of already-present members also have parentUserGroupId synced.
+    const allInvolvedIds = Array.from(new Map([...toAdd, ...toRemove, ...currentMembers.map((m) => m._id)].map((id) => [id.toHexString(), id])).values());
+    if (allInvolvedIds.length === 0) return;
+
+    await withStudentWrites(allInvolvedIds, async () => {
+        if (toAdd.length > 0) {
+            await studentsColl.updateMany(
+                { domainId, schoolId, _id: { $in: toAdd } },
+                { $addToSet: { groupIds: groupId } as any },
+            );
+        }
+        if (toRemove.length > 0) {
+            await studentsColl.updateMany(
+                { domainId, schoolId, _id: { $in: toRemove } },
+                { $pull: { groupIds: groupId } as any },
+            );
+            const removedUsers = currentMembers
+                .filter((m) => toRemove.some((id) => id.equals(m._id)) && typeof m.boundUserId === 'number')
+                .map((m) => m.boundUserId as number);
+            if (removedUsers.length > 0) {
+                await UserModel.coll.updateMany(
+                    { _id: { $in: removedUsers } } as any,
+                    { $pull: { parentUserGroupId: groupId } } as any,
+                );
+            }
+        }
+        if (targetRecordIds.length > 0) {
+            const memberDocs = await studentsColl
+                .find(
+                    { domainId, schoolId, _id: { $in: targetRecordIds }, boundUserId: { $ne: null } },
+                    { projection: { boundUserId: 1 } },
+                )
+                .toArray();
+            const uids = memberDocs.map((m) => m.boundUserId).filter((u): u is number => typeof u === 'number');
+            if (uids.length > 0) {
+                await UserModel.coll.updateMany(
+                    { _id: { $in: uids } } as any,
+                    { $addToSet: { parentUserGroupId: groupId, parentSchoolId: schoolId } } as any,
+                );
+            }
+        }
+    });
+}
+
+async function pullFromUpstream(
+    domainId: string,
+    client: ClassSigninClient,
+    configSourceInstanceId: string,
+    configEpoch: string,
+    forceFullSnapshot: boolean,
+): Promise<{
+    pullKind: 'snapshot' | 'changes';
+    sourceInstanceId: string;
+    epoch: string;
+    pulledEntities: number;
+    fullSnapshotCompleted: boolean;
+}> {
+    const state = await getOrInitSyncState(domainId, getClassSigninConfig().mode);
+
+    const runSnapshot = async (): Promise<{
+        pullKind: 'snapshot';
+        sourceInstanceId: string;
+        epoch: string;
+        pulledEntities: number;
+        fullSnapshotCompleted: true;
+    }> => {
+        const manifest = await client.getSnapshotManifest();
+        if (configSourceInstanceId && manifest.sourceInstanceId !== configSourceInstanceId) {
+            throw new ClassSigninProtocolError('source_generation_changed', 'source_instance_mismatch');
+        }
+        if (configEpoch && manifest.epoch !== configEpoch) {
+            throw new ClassSigninProtocolError('source_generation_changed', 'epoch_mismatch');
+        }
+
+        const downloaded: Array<{ entity: ClassSigninParsedEntity; payloadHash: string }> = [];
+        const seenKeys = new Map<string, string>();
+        const totalCountsByKind: Record<string, number> = {};
+
+        for (const pageRef of manifest.pages) {
+            const page = await client.getSnapshotPage(manifest.snapshotId, pageRef);
+            for (const [k, cnt] of Object.entries(page.countsByKind)) {
+                totalCountsByKind[k] = (totalCountsByKind[k] || 0) + cnt;
+            }
+            for (const item of page.entities) {
+                const key = `${item.entity.kind}:${item.entity.id}`;
+                const prevHash = seenKeys.get(key);
+                if (prevHash !== undefined) {
+                    if (prevHash !== item.payloadHash) {
+                        throw new ClassSigninProtocolError('source_generation_changed', 'revision_hash_mismatch');
+                    }
+                    throw new ClassSigninProtocolError('unsupported_schema', 'duplicate_entity');
+                }
+                seenKeys.set(key, item.payloadHash);
+                downloaded.push(item);
+            }
+        }
+
+        for (const [kind, expectedCount] of Object.entries(manifest.counts)) {
+            if ((totalCountsByKind[kind] || 0) !== expectedCount) {
+                throw new ClassSigninProtocolError('unsupported_schema', 'count_mismatch');
+            }
+        }
+
+        // All snapshot pages passed SHA-256 + count verification; now commit mirrors atomically per generation.
+        const now = new Date();
+        const newIds: string[] = [];
+        for (const item of downloaded) {
+            const { entity, payloadHash } = item;
+            const docId = mirrorDocId(domainId, manifest.sourceInstanceId, entity.kind, entity.id);
+            newIds.push(docId);
+            const archived = 'archived' in entity ? Boolean(entity.archived) : false;
+            await classSigninMirrorsColl.updateOne(
+                { _id: docId },
+                {
+                    $set: {
+                        domainId,
+                        sourceInstanceId: manifest.sourceInstanceId,
+                        epoch: manifest.epoch,
+                        kind: entity.kind,
+                        sourceId: entity.id,
+                        sourceSchoolId: entity.schoolId,
+                        revision: entity.revision,
+                        updatedAt: entity.updatedAt,
+                        archived,
+                        payload: entity as unknown as Record<string, unknown>,
+                        payloadHash,
+                        pulledAt: now,
+                        projectionStatus: 'pending',
+                        projectionError: null,
+                    },
+                },
+                { upsert: true },
+            );
+        }
+
+        await classSigninMirrorsColl.deleteMany({
+            domainId,
+            ...(newIds.length > 0 ? { _id: { $nin: newIds } } : {}),
+        } as any);
+
+        await updateSyncState(domainId, {
+            sourceInstanceId: manifest.sourceInstanceId,
+            epoch: manifest.epoch,
+            snapshotId: manifest.snapshotId,
+            cursor: manifest.resumeCursor,
+            highWatermark: null,
+            lastPulledAt: now,
+            lastError: null,
+        });
+
+        return {
+            pullKind: 'snapshot',
+            sourceInstanceId: manifest.sourceInstanceId,
+            epoch: manifest.epoch,
+            pulledEntities: downloaded.length,
+            fullSnapshotCompleted: true,
+        };
+    };
+
+    const needsSnapshot =
+        forceFullSnapshot ||
+        !state.cursor ||
+        !state.sourceInstanceId ||
+        !state.epoch ||
+        (Boolean(configSourceInstanceId) && state.sourceInstanceId !== configSourceInstanceId) ||
+        (Boolean(configEpoch) && state.epoch !== configEpoch);
+
+    if (needsSnapshot) {
+        return await runSnapshot();
+    }
+
+    let cursor = state.cursor!;
+    let currentInstanceId = state.sourceInstanceId!;
+    let currentEpoch = state.epoch!;
+    let pulledEntities = 0;
+
+    for (let pageIdx = 0; pageIdx < MAX_CHANGE_PAGES_PER_RUN; pageIdx++) {
+        let feedPage;
+        try {
+            feedPage = await client.getChanges(cursor, DEFAULT_CHANGE_LIMIT);
+        } catch (err) {
+            if (err instanceof ClassSigninClientError && err.code === 'source_generation_changed') {
+                await updateSyncState(domainId, { cursor: null });
+                return await runSnapshot();
+            }
+            throw err;
+        }
+
+        if (configSourceInstanceId && feedPage.sourceInstanceId !== configSourceInstanceId) {
+            throw new ClassSigninProtocolError('source_generation_changed', 'source_instance_mismatch');
+        }
+        if (configEpoch && feedPage.epoch !== configEpoch) {
+            throw new ClassSigninProtocolError('source_generation_changed', 'epoch_mismatch');
+        }
+        if (feedPage.sourceInstanceId !== currentInstanceId || feedPage.epoch !== currentEpoch) {
+            await updateSyncState(domainId, { cursor: null });
+            return await runSnapshot();
+        }
+
+        const now = new Date();
+        for (const change of feedPage.changes) {
+            if (change.op === 'ignored') continue;
+
+            const sourceId = change.op === 'upsert' ? change.entity.id : change.id;
+            const sourceSchoolId = change.op === 'upsert' ? change.entity.schoolId : change.schoolId;
+            const incomingRevision = change.op === 'upsert' ? change.entity.revision : change.revision;
+            const incomingUpdatedAt = change.op === 'upsert' ? change.entity.updatedAt : change.updatedAt;
+            const docId = mirrorDocId(domainId, feedPage.sourceInstanceId, change.kind, sourceId);
+
+            const held = await classSigninMirrorsColl.findOne({ _id: docId });
+            if (held) {
+                const cmp = compareRevision(incomingRevision, held.revision);
+                if (cmp < 0) continue;
+                if (cmp === 0) {
+                    if (change.payloadHash !== held.payloadHash) {
+                        throw new ClassSigninProtocolError('source_generation_changed', 'revision_hash_mismatch');
+                    }
+                    continue;
+                }
+            }
+
+            if (change.op === 'upsert') {
+                const archived = 'archived' in change.entity ? Boolean(change.entity.archived) : false;
+                await classSigninMirrorsColl.updateOne(
+                    { _id: docId },
+                    {
+                        $set: {
+                            domainId,
+                            sourceInstanceId: feedPage.sourceInstanceId,
+                            epoch: feedPage.epoch,
+                            kind: change.kind,
+                            sourceId,
+                            sourceSchoolId,
+                            revision: incomingRevision,
+                            updatedAt: incomingUpdatedAt,
+                            archived,
+                            payload: change.entity as unknown as Record<string, unknown>,
+                            payloadHash: change.payloadHash,
+                            pulledAt: now,
+                            projectionStatus: 'pending',
+                            projectionError: null,
+                        },
+                    },
+                    { upsert: true },
+                );
+            } else {
+                const existingPayload = held?.payload ?? {
+                    kind: change.kind,
+                    id: sourceId,
+                    schoolId: sourceSchoolId,
+                    archived: true,
+                };
+                await classSigninMirrorsColl.updateOne(
+                    { _id: docId },
+                    {
+                        $set: {
+                            domainId,
+                            sourceInstanceId: feedPage.sourceInstanceId,
+                            epoch: feedPage.epoch,
+                            kind: change.kind,
+                            sourceId,
+                            sourceSchoolId,
+                            revision: incomingRevision,
+                            updatedAt: incomingUpdatedAt,
+                            archived: true,
+                            payload: { ...existingPayload, archived: true },
+                            payloadHash: change.payloadHash,
+                            pulledAt: now,
+                            projectionStatus: 'pending',
+                            projectionError: null,
+                        },
+                    },
+                    { upsert: true },
+                );
+            }
+            pulledEntities += 1;
+        }
+
+        cursor = feedPage.nextCursor;
+        currentInstanceId = feedPage.sourceInstanceId;
+        currentEpoch = feedPage.epoch;
+        await updateSyncState(domainId, {
+            cursor,
+            highWatermark: feedPage.highWatermark,
+            lastPulledAt: now,
+            lastError: null,
+        });
+
+        if (!feedPage.hasMore || feedPage.nextCursor === feedPage.previousCursor) {
+            break;
+        }
+    }
+
+    return {
+        pullKind: 'changes',
+        sourceInstanceId: currentInstanceId,
+        epoch: currentEpoch,
+        pulledEntities,
+        fullSnapshotCompleted: false,
+    };
+}
+
+async function buildShadowReport(
+    domainId: string,
+    sourceInstanceId: string,
+    epoch: string,
+    mappings: ClassSigninSchoolMapping[],
+    fullSnapshotCompleted: boolean,
+): Promise<ClassSigninShadowReport> {
+    const report: ClassSigninShadowReport = {
+        generatedAt: new Date(),
+        sourceInstanceId,
+        epoch,
+        schoolCount: mappings.length,
+        willCreateStudents: [],
+        willAutoBind: [],
+        willUpdateProfiles: [],
+        conflicts: [],
+        unmatchedLegacyCount: 0,
+        willUpsertGroups: [],
+        willArchiveGroups: [],
+    };
+
+    for (const mapping of mappings) {
+        const localSchool = await schoolsColl.findOne({ domainId, _id: mapping.localSchoolId });
+        if (!localSchool) continue;
+
+        const [mirrors, localStudents, localSyncedGroups] = await Promise.all([
+            classSigninMirrorsColl
+                .find({ domainId, sourceInstanceId, sourceSchoolId: mapping.sourceSchoolId })
+                .toArray(),
+            studentsColl.find({ domainId, schoolId: mapping.localSchoolId }).toArray(),
+            userGroupsColl.find({ domainId, schoolId: mapping.localSchoolId, origin: 'classsignin' }).toArray(),
+        ]);
+
+        const bySourceStudentId = new Map<string, StudentRecord>();
+        const byStudentId = new Map<string, StudentRecord>();
+        for (const rec of localStudents) {
+            byStudentId.set(rec.studentId, rec);
+            if (rec.sourceBinding?.sourceInstanceId === sourceInstanceId && rec.sourceBinding?.sourceStudentId) {
+                bySourceStudentId.set(rec.sourceBinding.sourceStudentId, rec);
+            }
+        }
+
+        const matchedLocalIds = new Set<string>();
+        const studentMirrors = mirrors.filter((m) => m.kind === 'student');
+        const activeSourceStudentIds = new Set<string>();
+
+        for (const mirror of studentMirrors) {
+            const payload = mirror.payload as unknown as ClassSigninStudentEntity;
+            const studentNumber = normalizeStudentId(payload.studentNumber || '');
+            const realName = normalizeRealName(payload.realName || '');
+            const isDisabledOrArchived = mirror.archived || payload.state === 'disabled';
+
+            if (!mirror.archived && (!isValidStudentId(studentNumber) || !isValidRealName(realName))) {
+                report.conflicts.push({
+                    kind: 'invalid_student_fields',
+                    schoolId: mapping.localSchoolId.toHexString(),
+                    sourceSchoolId: mapping.sourceSchoolId,
+                    sourceStudentId: mirror.sourceId,
+                    studentId: studentNumber,
+                    realName,
+                    reason: '学号或姓名不符合 OJ 校验规则',
+                    candidateUids: [],
+                });
+                continue;
+            }
+
+            const matchedSource = bySourceStudentId.get(mirror.sourceId);
+            if (matchedSource) {
+                matchedLocalIds.add(matchedSource._id.toHexString());
+                if (mirror.archived) continue;
+                if (!isDisabledOrArchived) activeSourceStudentIds.add(mirror.sourceId);
+
+                if (matchedSource.studentId !== studentNumber) {
+                    const collider = byStudentId.get(studentNumber);
+                    if (collider && !collider._id.equals(matchedSource._id)) {
+                        report.conflicts.push({
+                            kind: 'student_id_collision',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `学号变更为 ${studentNumber} 时与本校现有学生记录冲突`,
+                            candidateUids: [],
+                        });
+                        continue;
+                    }
+                }
+                if (matchedSource.studentId !== studentNumber || matchedSource.realName !== realName) {
+                    report.willUpdateProfiles.push({
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        studentRecordId: matchedSource._id.toHexString(),
+                        sourceStudentId: mirror.sourceId,
+                        fromStudentId: matchedSource.studentId,
+                        toStudentId: studentNumber,
+                        fromRealName: matchedSource.realName,
+                        toRealName: realName,
+                        boundUserId: matchedSource.boundUserId,
+                    });
+                }
+                if (matchedSource.boundUserId === null && !isDisabledOrArchived) {
+                    const cand = await findAutoBindCandidateUsers(
+                        domainId,
+                        mapping.localSchoolId,
+                        studentNumber,
+                        realName,
+                        matchedSource._id,
+                    );
+                    if (cand.kind === 'unique') {
+                        report.willAutoBind.push({
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            uid: cand.uid,
+                        });
+                    } else if (cand.kind === 'ambiguous') {
+                        report.conflicts.push({
+                            kind: 'ambiguous_oj_users',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `存在多个同姓名同学号的 OJ 账号 (${cand.candidateUserIds.join(', ')})`,
+                            candidateUids: cand.candidateUserIds,
+                        });
+                    } else if (cand.kind === 'occupied') {
+                        report.conflicts.push({
+                            kind: 'oj_user_already_bound',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `匹配的 OJ 账号 UID ${cand.uid} 已绑定其他学生`,
+                            candidateUids: [cand.uid],
+                        });
+                    }
+                }
+                continue;
+            }
+
+            const existingLocal = byStudentId.get(studentNumber);
+            if (existingLocal) {
+                matchedLocalIds.add(existingLocal._id.toHexString());
+                if (existingLocal.sourceBinding?.sourceStudentId && existingLocal.sourceBinding.sourceStudentId !== mirror.sourceId) {
+                    report.conflicts.push({
+                        kind: 'student_id_collision',
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        sourceSchoolId: mapping.sourceSchoolId,
+                        sourceStudentId: mirror.sourceId,
+                        studentId: studentNumber,
+                        realName,
+                        reason: '同校已有另一条已关联签到学生使用相同学号',
+                        candidateUids: [],
+                    });
+                    continue;
+                }
+                if (existingLocal.realName !== realName) {
+                    if (existingLocal.boundUserId !== null) {
+                        report.conflicts.push({
+                            kind: 'name_mismatch_bound',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `同学号已绑定学生姓名为 "${existingLocal.realName}"，与签到 "${realName}" 不符`,
+                            candidateUids: [],
+                        });
+                        continue;
+                    }
+                    report.willUpdateProfiles.push({
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        studentRecordId: existingLocal._id.toHexString(),
+                        sourceStudentId: mirror.sourceId,
+                        fromStudentId: existingLocal.studentId,
+                        toStudentId: studentNumber,
+                        fromRealName: existingLocal.realName,
+                        toRealName: realName,
+                        boundUserId: null,
+                    });
+                }
+                if (!isDisabledOrArchived) activeSourceStudentIds.add(mirror.sourceId);
+                if (existingLocal.boundUserId === null && !isDisabledOrArchived) {
+                    const cand = await findAutoBindCandidateUsers(
+                        domainId,
+                        mapping.localSchoolId,
+                        studentNumber,
+                        realName,
+                        existingLocal._id,
+                    );
+                    if (cand.kind === 'unique') {
+                        report.willAutoBind.push({
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            uid: cand.uid,
+                        });
+                    } else if (cand.kind === 'ambiguous') {
+                        report.conflicts.push({
+                            kind: 'ambiguous_oj_users',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `存在多个同姓名同学号的 OJ 账号 (${cand.candidateUserIds.join(', ')})`,
+                            candidateUids: cand.candidateUserIds,
+                        });
+                    } else if (cand.kind === 'occupied') {
+                        report.conflicts.push({
+                            kind: 'oj_user_already_bound',
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            studentId: studentNumber,
+                            realName,
+                            reason: `匹配的 OJ 账号 UID ${cand.uid} 已绑定其他学生`,
+                            candidateUids: [cand.uid],
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if (mirror.archived) continue;
+            if (!isDisabledOrArchived) activeSourceStudentIds.add(mirror.sourceId);
+            report.willCreateStudents.push({
+                schoolId: mapping.localSchoolId.toHexString(),
+                sourceSchoolId: mapping.sourceSchoolId,
+                sourceStudentId: mirror.sourceId,
+                studentId: studentNumber,
+                realName,
+            });
+            if (!isDisabledOrArchived) {
+                const cand = await findAutoBindCandidateUsers(domainId, mapping.localSchoolId, studentNumber, realName);
+                if (cand.kind === 'unique') {
+                    report.willAutoBind.push({
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        sourceStudentId: mirror.sourceId,
+                        studentId: studentNumber,
+                        realName,
+                        uid: cand.uid,
+                    });
+                } else if (cand.kind === 'ambiguous') {
+                    report.conflicts.push({
+                        kind: 'ambiguous_oj_users',
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        sourceSchoolId: mapping.sourceSchoolId,
+                        sourceStudentId: mirror.sourceId,
+                        studentId: studentNumber,
+                        realName,
+                        reason: `存在多个同姓名同学号的 OJ 账号 (${cand.candidateUserIds.join(', ')})`,
+                        candidateUids: cand.candidateUserIds,
+                    });
+                } else if (cand.kind === 'occupied') {
+                    report.conflicts.push({
+                        kind: 'oj_user_already_bound',
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        sourceSchoolId: mapping.sourceSchoolId,
+                        sourceStudentId: mirror.sourceId,
+                        studentId: studentNumber,
+                        realName,
+                        reason: `匹配的 OJ 账号 UID ${cand.uid} 已绑定其他学生`,
+                        candidateUids: [cand.uid],
+                    });
+                }
+            }
+        }
+
+        for (const rec of localStudents) {
+            if (!matchedLocalIds.has(rec._id.toHexString())) {
+                report.unmatchedLegacyCount += 1;
+            }
+        }
+
+        // Groups & cohorts preview
+        const existingGroupByKey = new Map<string, UserGroup>();
+        for (const g of localSyncedGroups) {
+            if (g.sourceBinding?.sourceKind && g.sourceBinding?.sourceId) {
+                existingGroupByKey.set(`${g.sourceBinding.sourceKind}:${g.sourceBinding.sourceId}`, g);
+            }
+        }
+
+        const seenGroupKeys = new Set<string>();
+        for (const mirror of mirrors.filter((m) => m.kind === 'group')) {
+            const payload = mirror.payload as unknown as ClassSigninGroupEntity;
+            const key = `group:${mirror.sourceId}`;
+            seenGroupKeys.add(key);
+            const existing = existingGroupByKey.get(key);
+            const isArchived = mirror.archived || Boolean(payload.archived);
+            if (isArchived) {
+                if (existing && !existing.archivedAt) {
+                    report.willArchiveGroups.push({
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        groupId: existing._id.toHexString(),
+                        sourceKind: 'group',
+                        sourceId: mirror.sourceId,
+                        name: existing.name,
+                    });
+                }
+                continue;
+            }
+            const name = String(payload.name || '').trim().slice(0, 120);
+            const memberCount = (payload.studentIds || []).filter((id) => activeSourceStudentIds.has(id)).length;
+            report.willUpsertGroups.push({
+                schoolId: mapping.localSchoolId.toHexString(),
+                sourceKind: 'group',
+                sourceId: mirror.sourceId,
+                name,
+                action: existing ? 'update' : 'create',
+                memberCount,
+            });
+        }
+
+        const courseMirrors = new Map<string, ClassSigninMirrorDoc>();
+        const rosterMirrors = new Map<string, ClassSigninMirrorDoc>();
+        for (const mirror of mirrors) {
+            if (mirror.kind === 'course') courseMirrors.set(mirror.sourceId, mirror);
+            if (mirror.kind === 'roster') rosterMirrors.set(mirror.sourceId, mirror);
+        }
+
+        for (const courseId of new Set([...courseMirrors.keys(), ...rosterMirrors.keys()])) {
+            const courseMirror = courseMirrors.get(courseId);
+            const rosterMirror = rosterMirrors.get(courseId);
+            const key = `cohort:${courseId}`;
+            seenGroupKeys.add(key);
+            const existing = existingGroupByKey.get(key);
+            const coursePayload = courseMirror?.payload as unknown as ClassSigninCourseEntity | undefined;
+            const rosterPayload = rosterMirror?.payload as unknown as ClassSigninRosterEntity | undefined;
+            const isArchived = Boolean(courseMirror?.archived || coursePayload?.archived);
+            if (isArchived) {
+                if (existing && !existing.archivedAt) {
+                    report.willArchiveGroups.push({
+                        schoolId: mapping.localSchoolId.toHexString(),
+                        groupId: existing._id.toHexString(),
+                        sourceKind: 'cohort',
+                        sourceId: courseId,
+                        name: existing.name,
+                    });
+                }
+                continue;
+            }
+            if (!courseMirror || !coursePayload) continue;
+            const name = formatCohortGroupName(coursePayload.name || '', coursePayload.semester || '');
+            const memberCount = (rosterPayload?.studentIds || []).filter((id) => activeSourceStudentIds.has(id)).length;
+            report.willUpsertGroups.push({
+                schoolId: mapping.localSchoolId.toHexString(),
+                sourceKind: 'cohort',
+                sourceId: courseId,
+                name,
+                action: existing ? 'update' : 'create',
+                memberCount,
+                courseName: coursePayload.name,
+                semester: coursePayload.semester,
+            });
+        }
+
+        if (fullSnapshotCompleted) {
+            for (const g of localSyncedGroups) {
+                if (!g.archivedAt && g.sourceBinding?.sourceKind && g.sourceBinding?.sourceId) {
+                    const key = `${g.sourceBinding.sourceKind}:${g.sourceBinding.sourceId}`;
+                    if (!seenGroupKeys.has(key)) {
+                        report.willArchiveGroups.push({
+                            schoolId: mapping.localSchoolId.toHexString(),
+                            groupId: g._id.toHexString(),
+                            sourceKind: g.sourceBinding.sourceKind,
+                            sourceId: g.sourceBinding.sourceId,
+                            name: g.name,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    return report;
+}
+
+async function applyMirrorsToDatabase(
+    domainId: string,
+    sourceInstanceId: string,
+    mappings: ClassSigninSchoolMapping[],
+    fullSnapshotCompleted: boolean,
+): Promise<{
+    appliedStudents: number;
+    autoBoundStudents: number;
+    conflictsCreated: number;
+    appliedGroups: number;
+    archivedGroups: number;
+}> {
+    let appliedStudents = 0;
+    let autoBoundStudents = 0;
+    let conflictsCreated = 0;
+    let appliedGroups = 0;
+    let archivedGroups = 0;
+
+    const now = new Date();
+
+    for (const mapping of mappings) {
+        const localSchool = await schoolsColl.findOne({ domainId, _id: mapping.localSchoolId });
+        if (!localSchool) {
+            logger.warn('Skipping ClassSignin mapping %s: localSchool %s not found', mapping._id, mapping.localSchoolId);
+            continue;
+        }
+
+        const mirrors = await classSigninMirrorsColl
+            .find({ domainId, sourceInstanceId, sourceSchoolId: mapping.sourceSchoolId })
+            .toArray();
+
+        const syncedGroups = await userGroupsColl
+            .find({ domainId, schoolId: mapping.localSchoolId, origin: 'classsignin' })
+            .toArray();
+        const syncedGroupIds = syncedGroups.map((g) => g._id);
+
+        // 1) Student projection
+        const studentMirrors = mirrors.filter((m) => m.kind === 'student');
+        const activeRecordBySourceId = new Map<string, StudentRecord>();
+        const seenSourceStudentIds = new Set<string>();
+
+        for (const mirror of studentMirrors) {
+            seenSourceStudentIds.add(mirror.sourceId);
+            const payload = mirror.payload as unknown as ClassSigninStudentEntity;
+            const studentNumber = normalizeStudentId(payload.studentNumber || '');
+            const realName = normalizeRealName(payload.realName || '');
+            const isDisabled = payload.state === 'disabled';
+            const isArchived = mirror.archived === true;
+
+            if (!isArchived && (!isValidStudentId(studentNumber) || !isValidRealName(realName))) {
+                await upsertOpenConflict({
+                    domainId,
+                    sourceInstanceId,
+                    sourceSchoolId: mapping.sourceSchoolId,
+                    localSchoolId: mapping.localSchoolId,
+                    sourceStudentId: mirror.sourceId,
+                    sourceStudentNumber: studentNumber,
+                    sourceRealName: realName,
+                    sourceRevision: mirror.revision,
+                    kind: 'invalid_student_fields',
+                    reason: '学号或姓名不符合 OJ 校验规则',
+                    existingStudentRecordId: null,
+                    existingStudentId: null,
+                    existingRealName: null,
+                    existingBoundUserId: null,
+                    candidateUserIds: [],
+                });
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirror._id },
+                    { $set: { projectionStatus: 'conflict', projectionError: 'invalid_student_fields', projectedAt: now } },
+                );
+                conflictsCreated += 1;
+                continue;
+            }
+
+            const sourceBinding: StudentSourceBinding = {
+                sourceSystem: 'classsignin',
+                sourceInstanceId,
+                sourceStudentId: mirror.sourceId,
+                sourceSchoolId: mapping.sourceSchoolId,
+                sourceRevision: mirror.revision,
+                sourceDisabled: isDisabled,
+                sourceArchived: isArchived,
+                syncedAt: now,
+            };
+
+            let record = await studentsColl.findOne({
+                domainId,
+                'sourceBinding.sourceInstanceId': sourceInstanceId,
+                'sourceBinding.sourceStudentId': mirror.sourceId,
+            });
+
+            if (record) {
+                if (isArchived) {
+                    await withStudentWrites([record._id], async () => {
+                        await studentsColl.updateOne(
+                            { domainId, _id: record!._id },
+                            {
+                                $set: {
+                                    'sourceBinding.sourceArchived': true,
+                                    'sourceBinding.sourceDisabled': isDisabled,
+                                    'sourceBinding.sourceRevision': mirror.revision,
+                                    'sourceBinding.syncedAt': now,
+                                },
+                            },
+                        );
+                    });
+                    const refreshed = (await studentsColl.findOne({ _id: record._id }))!;
+                    await removeStudentFromSyncedGroups(domainId, refreshed, syncedGroupIds);
+                    await closeOpenConflictsForStudent(domainId, sourceInstanceId, mirror.sourceId);
+                    await classSigninMirrorsColl.updateOne(
+                        { _id: mirror._id },
+                        { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                    );
+                    appliedStudents += 1;
+                    continue;
+                }
+
+                // Check collision if studentNumber or schoolId changed
+                if (record.studentId !== studentNumber || !record.schoolId.equals(mapping.localSchoolId)) {
+                    const collider = await studentsColl.findOne({
+                        domainId,
+                        schoolId: mapping.localSchoolId,
+                        studentId: studentNumber,
+                        _id: { $ne: record._id },
+                    });
+                    if (collider) {
+                        await upsertOpenConflict({
+                            domainId,
+                            sourceInstanceId,
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            localSchoolId: mapping.localSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            sourceStudentNumber: studentNumber,
+                            sourceRealName: realName,
+                            sourceRevision: mirror.revision,
+                            kind: 'student_id_collision',
+                            reason: `签到学号变更为 ${studentNumber}，但同校已存在该学号记录`,
+                            existingStudentRecordId: record._id,
+                            existingStudentId: record.studentId,
+                            existingRealName: record.realName,
+                            existingBoundUserId: record.boundUserId,
+                            candidateUserIds: [],
+                        });
+                        await classSigninMirrorsColl.updateOne(
+                            { _id: mirror._id },
+                            { $set: { projectionStatus: 'conflict', projectionError: 'student_id_collision', projectedAt: now } },
+                        );
+                        conflictsCreated += 1;
+                        if (!isDisabled) activeRecordBySourceId.set(mirror.sourceId, record);
+                        continue;
+                    }
+                }
+
+                const oldSchoolId = record.schoolId;
+                await withStudentWrites([record._id], async () => {
+                    const updated = await studentsColl.findOneAndUpdate(
+                        { domainId, _id: record!._id },
+                        {
+                            $set: {
+                                schoolId: mapping.localSchoolId,
+                                studentId: studentNumber,
+                                realName,
+                                enrollmentYear: deriveEnrollmentYear(studentNumber),
+                                sourceBinding,
+                            },
+                        },
+                        { returnDocument: 'after' },
+                    );
+                    if (updated) {
+                        record = updated;
+                        if (updated.boundUserId !== null) {
+                            await writeBoundUserProfile(updated, updated.boundUserId, oldSchoolId);
+                        }
+                    }
+                });
+            } else {
+                const localByNumber = await studentsColl.findOne({
+                    domainId,
+                    schoolId: mapping.localSchoolId,
+                    studentId: studentNumber,
+                });
+
+                if (localByNumber) {
+                    if (
+                        localByNumber.sourceBinding?.sourceStudentId &&
+                        localByNumber.sourceBinding.sourceStudentId !== mirror.sourceId
+                    ) {
+                        await upsertOpenConflict({
+                            domainId,
+                            sourceInstanceId,
+                            sourceSchoolId: mapping.sourceSchoolId,
+                            localSchoolId: mapping.localSchoolId,
+                            sourceStudentId: mirror.sourceId,
+                            sourceStudentNumber: studentNumber,
+                            sourceRealName: realName,
+                            sourceRevision: mirror.revision,
+                            kind: 'student_id_collision',
+                            reason: `学号 ${studentNumber} 已被同校另一签到学生记录占用`,
+                            existingStudentRecordId: localByNumber._id,
+                            existingStudentId: localByNumber.studentId,
+                            existingRealName: localByNumber.realName,
+                            existingBoundUserId: localByNumber.boundUserId,
+                            candidateUserIds: [],
+                        });
+                        await classSigninMirrorsColl.updateOne(
+                            { _id: mirror._id },
+                            { $set: { projectionStatus: 'conflict', projectionError: 'student_id_collision', projectedAt: now } },
+                        );
+                        conflictsCreated += 1;
+                        continue;
+                    }
+
+                    if (localByNumber.realName !== realName) {
+                        if (localByNumber.boundUserId !== null) {
+                            await upsertOpenConflict({
+                                domainId,
+                                sourceInstanceId,
+                                sourceSchoolId: mapping.sourceSchoolId,
+                                localSchoolId: mapping.localSchoolId,
+                                sourceStudentId: mirror.sourceId,
+                                sourceStudentNumber: studentNumber,
+                                sourceRealName: realName,
+                                sourceRevision: mirror.revision,
+                                kind: 'name_mismatch_bound',
+                                reason: `同学号本地已绑定学生姓名为 "${localByNumber.realName}"，与签到姓名 "${realName}" 不一致`,
+                                existingStudentRecordId: localByNumber._id,
+                                existingStudentId: localByNumber.studentId,
+                                existingRealName: localByNumber.realName,
+                                existingBoundUserId: localByNumber.boundUserId,
+                                candidateUserIds: [],
+                            });
+                            await classSigninMirrorsColl.updateOne(
+                                { _id: mirror._id },
+                                { $set: { projectionStatus: 'conflict', projectionError: 'name_mismatch_bound', projectedAt: now } },
+                            );
+                            conflictsCreated += 1;
+                            continue;
+                        }
+                    }
+
+                    await withStudentWrites([localByNumber._id], async () => {
+                        const updated = await studentsColl.findOneAndUpdate(
+                            { domainId, _id: localByNumber._id },
+                            {
+                                $set: {
+                                    realName,
+                                    enrollmentYear: deriveEnrollmentYear(studentNumber),
+                                    sourceBinding,
+                                },
+                            },
+                            { returnDocument: 'after' },
+                        );
+                        if (updated) {
+                            record = updated;
+                            if (updated.boundUserId !== null) {
+                                await writeBoundUserProfile(updated, updated.boundUserId);
+                            }
+                        }
+                    });
+                } else {
+                    if (isArchived) {
+                        await classSigninMirrorsColl.updateOne(
+                            { _id: mirror._id },
+                            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                        );
+                        appliedStudents += 1;
+                        continue;
+                    }
+                    const newRecord: StudentRecord = {
+                        _id: new ObjectId(),
+                        domainId,
+                        schoolId: mapping.localSchoolId,
+                        studentId: studentNumber,
+                        realName,
+                        groupIds: [],
+                        boundUserId: null,
+                        boundAt: null,
+                        enrollmentYear: deriveEnrollmentYear(studentNumber),
+                        createdAt: now,
+                        createdBy: 1,
+                        sourceBinding,
+                    };
+                    await studentsColl.insertOne(newRecord);
+                    record = newRecord;
+                }
+            }
+
+            if (!record) continue;
+
+            if (isDisabled || isArchived) {
+                await removeStudentFromSyncedGroups(domainId, record, syncedGroupIds);
+                await closeOpenConflictsForStudent(domainId, sourceInstanceId, mirror.sourceId);
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirror._id },
+                    { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                );
+                appliedStudents += 1;
+                continue;
+            }
+
+            let hadConflict = false;
+            if (record.boundUserId === null) {
+                const autoBindRes = await tryAutoBindRecord(domainId, record, {
+                    sourceInstanceId,
+                    sourceSchoolId: mapping.sourceSchoolId,
+                    sourceStudentId: mirror.sourceId,
+                    sourceStudentNumber: studentNumber,
+                    sourceRealName: realName,
+                    sourceRevision: mirror.revision,
+                });
+                if (autoBindRes.status === 'bound') {
+                    autoBoundStudents += 1;
+                    record = (await studentsColl.findOne({ _id: record._id })) || record;
+                } else if (autoBindRes.status === 'conflict') {
+                    conflictsCreated += 1;
+                    hadConflict = true;
+                }
+            }
+
+            if (!hadConflict) {
+                await closeOpenConflictsForStudent(domainId, sourceInstanceId, mirror.sourceId);
+            }
+            await classSigninMirrorsColl.updateOne(
+                { _id: mirror._id },
+                {
+                    $set: {
+                        projectionStatus: hadConflict ? 'conflict' : 'applied',
+                        projectionError: hadConflict ? 'auto_bind_conflict' : null,
+                        projectedAt: now,
+                    },
+                },
+            );
+            activeRecordBySourceId.set(mirror.sourceId, record);
+            appliedStudents += 1;
+        }
+
+        // If a full snapshot completed and a previously synced student in this school vanished from ClassSignin,
+        // mark sourceArchived=true and remove from synced groups without banning their OJ account.
+        if (fullSnapshotCompleted) {
+            const vanished = await studentsColl
+                .find({
+                    domainId,
+                    schoolId: mapping.localSchoolId,
+                    'sourceBinding.sourceInstanceId': sourceInstanceId,
+                    'sourceBinding.sourceStudentId': { $exists: true },
+                } as any)
+                .toArray();
+            for (const rec of vanished) {
+                const sid = rec.sourceBinding?.sourceStudentId;
+                if (!sid || seenSourceStudentIds.has(sid)) continue;
+                await withStudentWrites([rec._id], async () => {
+                    await studentsColl.updateOne(
+                        { domainId, _id: rec._id },
+                        { $set: { 'sourceBinding.sourceArchived': true, 'sourceBinding.syncedAt': now } },
+                    );
+                });
+                await removeStudentFromSyncedGroups(domainId, rec, syncedGroupIds);
+            }
+        }
+
+        // Ensure all known disabled/archived students are out of synced groups.
+        if (syncedGroupIds.length > 0) {
+            const disabledRecords = await studentsColl
+                .find({
+                    domainId,
+                    schoolId: mapping.localSchoolId,
+                    groupIds: { $in: syncedGroupIds },
+                    $or: [{ 'sourceBinding.sourceDisabled': true }, { 'sourceBinding.sourceArchived': true }],
+                } as any)
+                .toArray();
+            for (const rec of disabledRecords) {
+                await removeStudentFromSyncedGroups(domainId, rec, syncedGroupIds);
+            }
+        }
+
+        // 2) Upsert / archive synced groups (ordinary groups & course+roster cohorts)
+        const activeRecordsAll = await studentsColl
+            .find({
+                domainId,
+                schoolId: mapping.localSchoolId,
+                'sourceBinding.sourceInstanceId': sourceInstanceId,
+                'sourceBinding.sourceStudentId': { $exists: true },
+                'sourceBinding.sourceDisabled': { $ne: true },
+                'sourceBinding.sourceArchived': { $ne: true },
+            } as any)
+            .toArray();
+        for (const rec of activeRecordsAll) {
+            if (rec.sourceBinding?.sourceStudentId) {
+                activeRecordBySourceId.set(rec.sourceBinding.sourceStudentId, rec);
+            }
+        }
+
+        const resolveTargetRecordIds = (sourceStudentIds: string[]): ObjectId[] => {
+            const ids: ObjectId[] = [];
+            for (const sid of sourceStudentIds) {
+                const rec = activeRecordBySourceId.get(sid);
+                if (rec) ids.push(rec._id);
+            }
+            return ids;
+        };
+
+        const seenGroupSourceKeys = new Set<string>();
+
+        for (const mirror of mirrors.filter((m) => m.kind === 'group')) {
+            const payload = mirror.payload as unknown as ClassSigninGroupEntity;
+            seenGroupSourceKeys.add(`group:${mirror.sourceId}`);
+            const isArchived = mirror.archived || Boolean(payload.archived);
+            const existing = await userGroupsColl.findOne({
+                domainId,
+                schoolId: mapping.localSchoolId,
+                origin: 'classsignin',
+                'sourceBinding.sourceInstanceId': sourceInstanceId,
+                'sourceBinding.sourceKind': 'group',
+                'sourceBinding.sourceId': mirror.sourceId,
+            });
+            const sourceBinding: UserGroupSourceBinding = {
+                sourceSystem: 'classsignin',
+                sourceInstanceId,
+                sourceKind: 'group',
+                sourceId: mirror.sourceId,
+                sourceRevision: mirror.revision,
+            };
+
+            if (isArchived) {
+                if (existing) {
+                    await userGroupsColl.updateOne(
+                        { _id: existing._id, domainId },
+                        {
+                            $set: {
+                                ...(payload.name ? { name: String(payload.name).trim().slice(0, 120) } : {}),
+                                sourceBinding,
+                                archivedAt: existing.archivedAt ?? now,
+                            },
+                        },
+                    );
+                    if (Array.isArray(payload.studentIds)) {
+                        await reconcileGroupMembership(
+                            domainId,
+                            existing._id,
+                            mapping.localSchoolId,
+                            resolveTargetRecordIds(payload.studentIds),
+                        );
+                    }
+                    if (!existing.archivedAt) archivedGroups += 1;
+                }
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirror._id },
+                    { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                );
+                continue;
+            }
+
+            const name = String(payload.name || '').trim().slice(0, 120) || `组-${mirror.sourceId.slice(0, 8)}`;
+            let groupId: ObjectId;
+            if (existing) {
+                groupId = existing._id;
+                await userGroupsColl.updateOne(
+                    { _id: groupId, domainId },
+                    {
+                        $set: {
+                            name,
+                            origin: 'classsignin',
+                            teacherAttachable: true,
+                            sourceBinding,
+                        },
+                        $unset: { archivedAt: '' },
+                    },
+                );
+            } else {
+                groupId = new ObjectId();
+                await userGroupsColl.insertOne({
+                    _id: groupId,
+                    domainId,
+                    schoolId: mapping.localSchoolId,
+                    name,
+                    createdAt: now,
+                    createdBy: 1,
+                    origin: 'classsignin',
+                    teacherAttachable: true,
+                    sourceBinding,
+                });
+            }
+
+            await reconcileGroupMembership(
+                domainId,
+                groupId,
+                mapping.localSchoolId,
+                resolveTargetRecordIds(payload.studentIds || []),
+            );
+            await classSigninMirrorsColl.updateOne(
+                { _id: mirror._id },
+                { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+            );
+            appliedGroups += 1;
+        }
+
+        // Course + Roster deduplication -> single 'cohort' group per courseId
+        const courseMirrors = new Map<string, ClassSigninMirrorDoc>();
+        const rosterMirrors = new Map<string, ClassSigninMirrorDoc>();
+        for (const mirror of mirrors) {
+            if (mirror.kind === 'course') courseMirrors.set(mirror.sourceId, mirror);
+            if (mirror.kind === 'roster') rosterMirrors.set(mirror.sourceId, mirror);
+        }
+
+        for (const courseId of new Set([...courseMirrors.keys(), ...rosterMirrors.keys()])) {
+            const courseMirror = courseMirrors.get(courseId);
+            const rosterMirror = rosterMirrors.get(courseId);
+            seenGroupSourceKeys.add(`cohort:${courseId}`);
+
+            const coursePayload = courseMirror?.payload as unknown as ClassSigninCourseEntity | undefined;
+            const rosterPayload = rosterMirror?.payload as unknown as ClassSigninRosterEntity | undefined;
+            const existing = await userGroupsColl.findOne({
+                domainId,
+                schoolId: mapping.localSchoolId,
+                origin: 'classsignin',
+                'sourceBinding.sourceInstanceId': sourceInstanceId,
+                'sourceBinding.sourceKind': 'cohort',
+                'sourceBinding.sourceId': courseId,
+            });
+
+            const isArchived = Boolean(courseMirror?.archived || coursePayload?.archived);
+            if (isArchived) {
+                if (existing) {
+                    const sourceBinding: UserGroupSourceBinding = {
+                        sourceSystem: 'classsignin',
+                        sourceInstanceId,
+                        sourceKind: 'cohort',
+                        sourceId: courseId,
+                        sourceRevision: `${courseMirror?.revision ?? '0'}:${rosterMirror?.revision ?? '0'}`,
+                        ...(coursePayload?.name ? { courseName: coursePayload.name } : existing.sourceBinding?.courseName ? { courseName: existing.sourceBinding.courseName } : {}),
+                        ...(coursePayload?.semester ? { semester: coursePayload.semester } : existing.sourceBinding?.semester ? { semester: existing.sourceBinding.semester } : {}),
+                    };
+                    await userGroupsColl.updateOne(
+                        { _id: existing._id, domainId },
+                        {
+                            $set: {
+                                sourceBinding,
+                                archivedAt: existing.archivedAt ?? now,
+                            },
+                        },
+                    );
+                    if (!existing.archivedAt) archivedGroups += 1;
+                }
+                if (courseMirror) {
+                    await classSigninMirrorsColl.updateOne(
+                        { _id: courseMirror._id },
+                        { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                    );
+                }
+                if (rosterMirror) {
+                    await classSigninMirrorsColl.updateOne(
+                        { _id: rosterMirror._id },
+                        { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                    );
+                }
+                continue;
+            }
+
+            if (!courseMirror || !coursePayload) {
+                // Roster arrived before course metadata; wait for course entity unless existing cohort exists
+                if (existing && rosterMirror && Array.isArray(rosterPayload?.studentIds)) {
+                    await reconcileGroupMembership(
+                        domainId,
+                        existing._id,
+                        mapping.localSchoolId,
+                        resolveTargetRecordIds(rosterPayload.studentIds),
+                    );
+                    await classSigninMirrorsColl.updateOne(
+                        { _id: rosterMirror._id },
+                        { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                    );
+                    appliedGroups += 1;
+                }
+                continue;
+            }
+
+            const courseName = String(coursePayload.name || '').trim();
+            const semester = String(coursePayload.semester || '').trim();
+            const name = formatCohortGroupName(courseName, semester) || `课程-${courseId.slice(0, 8)}`;
+            const sourceBinding: UserGroupSourceBinding = {
+                sourceSystem: 'classsignin',
+                sourceInstanceId,
+                sourceKind: 'cohort',
+                sourceId: courseId,
+                sourceRevision: `${courseMirror.revision}:${rosterMirror?.revision ?? '0'}`,
+                courseName,
+                semester,
+            };
+
+            let groupId: ObjectId;
+            if (existing) {
+                groupId = existing._id;
+                await userGroupsColl.updateOne(
+                    { _id: groupId, domainId },
+                    {
+                        $set: {
+                            name,
+                            origin: 'classsignin',
+                            teacherAttachable: true,
+                            sourceBinding,
+                        },
+                        $unset: { archivedAt: '' },
+                    },
+                );
+            } else {
+                groupId = new ObjectId();
+                await userGroupsColl.insertOne({
+                    _id: groupId,
+                    domainId,
+                    schoolId: mapping.localSchoolId,
+                    name,
+                    createdAt: now,
+                    createdBy: 1,
+                    origin: 'classsignin',
+                    teacherAttachable: true,
+                    sourceBinding,
+                });
+            }
+
+            await reconcileGroupMembership(
+                domainId,
+                groupId,
+                mapping.localSchoolId,
+                resolveTargetRecordIds(rosterPayload?.studentIds || []),
+            );
+            await classSigninMirrorsColl.updateOne(
+                { _id: courseMirror._id },
+                { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+            );
+            if (rosterMirror) {
+                await classSigninMirrorsColl.updateOne(
+                    { _id: rosterMirror._id },
+                    { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                );
+            }
+            appliedGroups += 1;
+        }
+
+        if (fullSnapshotCompleted) {
+            for (const g of syncedGroups) {
+                if (!g.archivedAt && g.sourceBinding?.sourceKind && g.sourceBinding?.sourceId) {
+                    const key = `${g.sourceBinding.sourceKind}:${g.sourceBinding.sourceId}`;
+                    if (!seenGroupSourceKeys.has(key)) {
+                        await userGroupsColl.updateOne(
+                            { _id: g._id, domainId },
+                            { $set: { archivedAt: now } },
+                        );
+                        archivedGroups += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    return {
+        appliedStudents,
+        autoBoundStudents,
+        conflictsCreated,
+        appliedGroups,
+        archivedGroups,
+    };
+}
+
+export async function pushChangedGroupsForDomain(
+    domainId = 'system',
+    options: { groupId?: ObjectId; client?: ClassSigninClient } = {},
+): Promise<PushRunResult> {
+    const config = getClassSigninConfig();
+    if (config.mode !== 'enabled' || !config.pushEnabled) {
+        return { status: 'disabled', scanned: 0, pushed: 0, failed: 0, skipped: 0 };
+    }
+    if (!options.client && (!config.baseUrl || !config.pushToken)) {
+        return { status: 'unconfigured', scanned: 0, pushed: 0, failed: 0, skipped: 0 };
+    }
+
+    const client = options.client ?? ClassSigninClient.fromConfig(config);
+    const mappings = await listEnabledSchoolMappings(domainId, config.sourceInstanceId || undefined);
+    if (mappings.length === 0) {
+        return { status: 'completed', scanned: 0, pushed: 0, failed: 0, skipped: 0 };
+    }
+
+    const mappingBySchool = new Map<string, ClassSigninSchoolMapping>();
+    for (const m of mappings) {
+        mappingBySchool.set(m.localSchoolId.toHexString(), m);
+    }
+
+    const mappedSchoolIds = mappings.map((m) => m.localSchoolId);
+    const externalSourceInstance = getOjExternalSourceInstance(domainId);
+
+    const groupFilter: Record<string, unknown> = {
+        domainId,
+        schoolId: { $in: mappedSchoolIds },
+        origin: 'local',
+        $or: [
+            { ownerUid: { $exists: false } },
+            { ownerUid: null },
+            { syncToClassSignin: true },
+            { lastSyncedRevision: { $gt: 0 } },
+        ],
+    };
+    if (options.groupId) groupFilter._id = options.groupId;
+
+    const candidates = await userGroupsColl.find(groupFilter as any).toArray();
+    const groupsToPush = candidates.filter((g) => (g.syncRevision ?? 1) > (g.lastSyncedRevision ?? 0));
+
+    const allTombstones = await listPendingGroupPushTombstones(domainId);
+    const tombstones = options.groupId
+        ? allTombstones.filter((t) => t.externalGroupId === options.groupId!.toHexString())
+        : allTombstones;
+
+    let pushed = 0;
+    let failed = 0;
+    let skipped = 0;
+
+    for (const group of groupsToPush) {
+        const mapping = mappingBySchool.get(group.schoolId.toHexString());
+        if (!mapping) {
+            skipped += 1;
+            continue;
+        }
+
+        const revision = group.syncRevision ?? 1;
+        const isTeacherGroup = group.ownerUid !== undefined && group.ownerUid !== null;
+        const syncDisabled = isTeacherGroup && group.syncToClassSignin !== true;
+        const archived = Boolean(group.archivedAt) || syncDisabled;
+
+        let memberSourceStudentIds: string[] = [];
+        let skippedLocalCount = 0;
+
+        if (!syncDisabled) {
+            const members = await studentsColl
+                .find(
+                    { domainId, schoolId: group.schoolId, groupIds: group._id },
+                    { projection: { sourceBinding: 1 } },
+                )
+                .toArray();
+
+            const idSet = new Set<string>();
+            for (const member of members) {
+                const sb = member.sourceBinding;
+                if (
+                    sb?.sourceSystem === 'classsignin' &&
+                    sb.sourceInstanceId === mapping.sourceInstanceId &&
+                    sb.sourceStudentId &&
+                    !sb.sourceArchived
+                ) {
+                    idSet.add(sb.sourceStudentId);
+                } else {
+                    skippedLocalCount += 1;
+                }
+            }
+            memberSourceStudentIds = Array.from(idSet).sort();
+        }
+
+        try {
+            await client.pushOjGroup(group._id.toHexString(), {
+                schemaVersion: 1,
+                externalSourceInstance,
+                externalGroupId: group._id.toHexString(),
+                schoolId: mapping.sourceSchoolId,
+                name: group.name.trim().slice(0, 200),
+                archived,
+                revision,
+                memberSourceStudentIds,
+                skippedLocalCount,
+            });
+
+            const now = new Date();
+            const hadMissingSyncRevision = group.syncRevision === undefined;
+            const casFilter = hadMissingSyncRevision
+                ? {
+                      _id: group._id,
+                      domainId,
+                      $or: [{ syncRevision: { $exists: false } }, { syncRevision: revision }],
+                  }
+                : { _id: group._id, domainId, syncRevision: revision };
+            const cas = await userGroupsColl.updateOne(casFilter as any, {
+                $set: {
+                    ...(hadMissingSyncRevision ? { syncRevision: revision } : {}),
+                    lastSyncedRevision: revision,
+                    lastSyncStatus: 'synced',
+                    lastSyncError: null,
+                    lastSyncedAt: now,
+                    lastSyncSkippedLocalCount: skippedLocalCount,
+                },
+            });
+            if (cas.matchedCount === 0) {
+                // Group was edited again while push was in flight; record synced revision and keep pending.
+                await userGroupsColl.updateOne(
+                    { _id: group._id, domainId },
+                    {
+                        $set: {
+                            lastSyncedRevision: revision,
+                            lastSyncStatus: 'pending',
+                            lastSyncError: null,
+                            lastSyncedAt: now,
+                            lastSyncSkippedLocalCount: skippedLocalCount,
+                        },
+                    },
+                );
+            }
+            pushed += 1;
+        } catch (err) {
+            failed += 1;
+            const summary = sanitizeErrorMessage(err);
+            logger.warn(
+                'domain=%s groupId=%s stage=push_group reason=%s',
+                domainId,
+                group._id.toHexString(),
+                summary,
+            );
+            await userGroupsColl.updateOne(
+                { _id: group._id, domainId },
+                {
+                    $set: {
+                        lastSyncStatus: 'failed',
+                        lastSyncError: summary,
+                    },
+                },
+            );
+        }
+    }
+
+    for (const tombstone of tombstones) {
+        const mapping = mappingBySchool.get(tombstone.schoolId.toHexString());
+        if (!mapping) {
+            skipped += 1;
+            continue;
+        }
+        try {
+            await client.pushOjGroup(tombstone.externalGroupId, {
+                schemaVersion: 1,
+                externalSourceInstance,
+                externalGroupId: tombstone.externalGroupId,
+                schoolId: mapping.sourceSchoolId,
+                name: tombstone.name.trim().slice(0, 200) || `deleted-${tombstone.externalGroupId.slice(0, 8)}`,
+                archived: true,
+                revision: tombstone.revision,
+                memberSourceStudentIds: [],
+                skippedLocalCount: 0,
+            });
+            await classSigninPushTombstonesColl.updateOne(
+                { _id: tombstone._id, domainId },
+                {
+                    $set: {
+                        status: 'synced',
+                        lastError: null,
+                        syncedAt: new Date(),
+                    },
+                },
+            );
+            pushed += 1;
+        } catch (err) {
+            failed += 1;
+            const summary = sanitizeErrorMessage(err);
+            await classSigninPushTombstonesColl.updateOne(
+                { _id: tombstone._id, domainId },
+                {
+                    $set: {
+                        status: 'failed',
+                        lastError: summary,
+                    },
+                },
+            );
+        }
+    }
+
+    if (pushed > 0) {
+        await updateSyncState(domainId, { lastPushedAt: new Date() });
+    }
+
+    return {
+        status: 'completed',
+        scanned: groupsToPush.length + tombstones.length,
+        pushed,
+        failed,
+        skipped,
+    };
+}
+
+export async function runClassSigninSync(
+    domainId = 'system',
+    options: { forceFullSnapshot?: boolean; client?: ClassSigninClient } = {},
+): Promise<SyncRunResult> {
+    const config = getClassSigninConfig();
+    if (config.mode === 'disabled') {
+        return {
+            status: 'disabled',
+            mode: 'disabled',
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: null,
+            error: null,
+        };
+    }
+
+    if (!options.client && (!config.baseUrl || !config.pullToken)) {
+        const error: ClassSigninSyncErrorInfo = {
+            code: 'upstream_unavailable',
+            message: 'ClassSignin baseUrl or pullToken is not configured',
+            stage: 'config',
+            at: new Date(),
+            retryable: false,
+        };
+        await recordSyncFailure(domainId, config.mode, error);
+        return {
+            status: 'unconfigured',
+            mode: config.mode,
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: null,
+            error,
+        };
+    }
+
+    const mappings = await listEnabledSchoolMappings(domainId, config.sourceInstanceId || undefined);
+    if (mappings.length === 0) {
+        const state = await getOrInitSyncState(domainId, config.mode);
+        await updateSyncState(domainId, { mode: config.mode });
+        return {
+            status: 'no_mappings',
+            mode: config.mode,
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: state.shadowReport ?? null,
+            error: null,
+        };
+    }
+
+    const client = options.client ?? ClassSigninClient.fromConfig(config);
+    let stage = 'pull';
+    try {
+        const pullRes = await pullFromUpstream(
+            domainId,
+            client,
+            config.sourceInstanceId,
+            config.epoch,
+            Boolean(options.forceFullSnapshot),
+        );
+
+        const activeMappings = mappings.filter((m) => m.sourceInstanceId === pullRes.sourceInstanceId);
+
+        if (config.mode === 'shadow') {
+            stage = 'shadow_report';
+            const shadowReport = await buildShadowReport(
+                domainId,
+                pullRes.sourceInstanceId,
+                pullRes.epoch,
+                activeMappings,
+                pullRes.fullSnapshotCompleted,
+            );
+            await updateSyncState(domainId, {
+                mode: 'shadow',
+                shadowReport,
+                consecutiveFailures: 0,
+                lastError: null,
+            });
+            return {
+                status: 'completed',
+                mode: 'shadow',
+                pullKind: pullRes.pullKind,
+                pulledEntities: pullRes.pulledEntities,
+                appliedStudents: 0,
+                autoBoundStudents: 0,
+                conflictsCreated: shadowReport.conflicts.length,
+                appliedGroups: 0,
+                archivedGroups: 0,
+                pushedGroups: 0,
+                pushFailedGroups: 0,
+                shadowReport,
+                error: null,
+            };
+        }
+
+        stage = 'project';
+        const projRes = await applyMirrorsToDatabase(
+            domainId,
+            pullRes.sourceInstanceId,
+            activeMappings,
+            pullRes.fullSnapshotCompleted,
+        );
+        await updateSyncState(domainId, {
+            mode: 'enabled',
+            lastFullyAppliedAt: new Date(),
+            consecutiveFailures: 0,
+            lastError: null,
+        });
+
+        stage = 'push';
+        const pushRes = config.pushEnabled
+            ? await pushChangedGroupsForDomain(domainId, { client })
+            : { status: 'disabled' as const, scanned: 0, pushed: 0, failed: 0, skipped: 0 };
+
+        return {
+            status: 'completed',
+            mode: 'enabled',
+            pullKind: pullRes.pullKind,
+            pulledEntities: pullRes.pulledEntities,
+            appliedStudents: projRes.appliedStudents,
+            autoBoundStudents: projRes.autoBoundStudents,
+            conflictsCreated: projRes.conflictsCreated,
+            appliedGroups: projRes.appliedGroups,
+            archivedGroups: projRes.archivedGroups,
+            pushedGroups: pushRes.pushed,
+            pushFailedGroups: pushRes.failed,
+            shadowReport: null,
+            error: null,
+        };
+    } catch (err) {
+        const error = toSyncErrorInfo(err, stage);
+        logger.warn('domain=%s stage=%s code=%s reason=%s', domainId, stage, error.code, error.message);
+        await recordSyncFailure(domainId, config.mode, error);
+        return {
+            status: 'failed',
+            mode: config.mode,
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: null,
+            error,
+        };
+    }
+}
+
+export async function resolveStudentConflict(input: ResolveConflictInput): Promise<ClassSigninConflict> {
+    const conflict = await classSigninConflictsColl.findOne({ _id: input.conflictId, domainId: input.domainId });
+    if (!conflict) {
+        throw new ValidationError('conflictId', null, localizedErrorText`同步冲突记录不存在`);
+    }
+    if (conflict.status !== 'open') {
+        throw new ValidationError('conflictId', null, localizedErrorText`该同步冲突已被处理`);
+    }
+
+    const now = new Date();
+    const mirrorId = mirrorDocId(input.domainId, conflict.sourceInstanceId, 'student', conflict.sourceStudentId);
+    const sourceBinding: StudentSourceBinding = {
+        sourceSystem: 'classsignin',
+        sourceInstanceId: conflict.sourceInstanceId,
+        sourceStudentId: conflict.sourceStudentId,
+        sourceSchoolId: conflict.sourceSchoolId,
+        sourceRevision: conflict.sourceRevision,
+        sourceDisabled: false,
+        sourceArchived: false,
+        syncedAt: now,
+    };
+
+    if (input.action === 'dismiss' || input.action === 'keep_local') {
+        const updated = await classSigninConflictsColl.findOneAndUpdate(
+            { _id: conflict._id, domainId: input.domainId, status: 'open' },
+            {
+                $set: {
+                    status: input.action === 'dismiss' ? 'dismissed' : 'resolved',
+                    resolvedAction: input.action,
+                    resolvedBy: input.actorUid,
+                    resolvedAt: now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after' },
+        );
+        if (!updated) throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+        return updated;
+    }
+
+    if (input.action === 'keep_unbound') {
+        let record = conflict.existingStudentRecordId
+            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+            : await studentsColl.findOne({
+                  domainId: input.domainId,
+                  schoolId: conflict.localSchoolId,
+                  studentId: conflict.sourceStudentNumber,
+              });
+        if (!record) {
+            record = {
+                _id: new ObjectId(),
+                domainId: input.domainId,
+                schoolId: conflict.localSchoolId,
+                studentId: conflict.sourceStudentNumber,
+                realName: conflict.sourceRealName,
+                groupIds: [],
+                boundUserId: null,
+                boundAt: null,
+                enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                createdAt: now,
+                createdBy: input.actorUid,
+                sourceBinding,
+            };
+            await studentsColl.insertOne(record);
+        } else {
+            await studentsColl.updateOne(
+                { _id: record._id, domainId: input.domainId },
+                { $set: { realName: conflict.sourceRealName, sourceBinding } },
+            );
+        }
+        await classSigninMirrorsColl.updateOne(
+            { _id: mirrorId },
+            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+        );
+        const updated = await classSigninConflictsColl.findOneAndUpdate(
+            { _id: conflict._id, domainId: input.domainId, status: 'open' },
+            {
+                $set: {
+                    status: 'resolved',
+                    resolvedAction: 'keep_unbound',
+                    resolvedBy: input.actorUid,
+                    resolvedAt: now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after' },
+        );
+        return updated!;
+    }
+
+    if (input.action === 'bind_uid') {
+        const uid = input.targetUid;
+        if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 1) {
+            throw new ValidationError('targetUid', null, localizedErrorText`必须指定有效的目标 OJ UID`);
+        }
+        const user = await UserModel.coll.findOne({ _id: uid } as any);
+        if (!user || (user as any).isTemporary === true) {
+            throw new ValidationError('targetUid', null, localizedErrorText`目标 OJ 用户不存在或为临时账号`);
+        }
+
+        let record = conflict.existingStudentRecordId
+            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+            : await studentsColl.findOne({
+                  domainId: input.domainId,
+                  schoolId: conflict.localSchoolId,
+                  studentId: conflict.sourceStudentNumber,
+              });
+
+        const existingOccupation = await studentsColl.findOne({
+            domainId: input.domainId,
+            boundUserId: uid,
+            ...(record ? { _id: { $ne: record._id } } : {}),
+        });
+        if (existingOccupation) {
+            throw new ValidationError('targetUid', null, localizedErrorText`该 OJ 账号已绑定到学生 ${existingOccupation.studentId}`);
+        }
+
+        if (!record) {
+            record = {
+                _id: new ObjectId(),
+                domainId: input.domainId,
+                schoolId: conflict.localSchoolId,
+                studentId: conflict.sourceStudentNumber,
+                realName: conflict.sourceRealName,
+                groupIds: [],
+                boundUserId: uid,
+                boundAt: now,
+                enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                createdAt: now,
+                createdBy: input.actorUid,
+                sourceBinding,
+            };
+            await studentsColl.insertOne(record);
+            await writeBoundUserProfile(record, uid);
+        } else {
+            await withStudentWrites([record._id], async () => {
+                const updatedRec = await studentsColl.findOneAndUpdate(
+                    {
+                        _id: record!._id,
+                        domainId: input.domainId,
+                        $or: [{ boundUserId: null }, { boundUserId: uid }],
+                    },
+                    {
+                        $set: {
+                            realName: conflict.sourceRealName,
+                            boundUserId: uid,
+                            boundAt: now,
+                            sourceBinding,
+                        },
+                    },
+                    { returnDocument: 'after' },
+                );
+                if (!updatedRec) {
+                    throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被其他账号绑定`);
+                }
+                await writeBoundUserProfile(updatedRec, uid);
+            });
+        }
+
+        await classSigninMirrorsColl.updateOne(
+            { _id: mirrorId },
+            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+        );
+        const updated = await classSigninConflictsColl.findOneAndUpdate(
+            { _id: conflict._id, domainId: input.domainId, status: 'open' },
+            {
+                $set: {
+                    status: 'resolved',
+                    resolvedAction: `bind_uid:${uid}`,
+                    resolvedBy: input.actorUid,
+                    resolvedAt: now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after' },
+        );
+        return updated!;
+    }
+
+    if (input.action === 'accept_classsignin') {
+        const record = conflict.existingStudentRecordId
+            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+            : await studentsColl.findOne({
+                  domainId: input.domainId,
+                  schoolId: conflict.localSchoolId,
+                  studentId: conflict.sourceStudentNumber,
+              });
+        if (!record) {
+            throw new ValidationError('conflictId', null, localizedErrorText`未找到对应的本地学生记录`);
+        }
+        if (record.studentId !== conflict.sourceStudentNumber || !record.schoolId.equals(conflict.localSchoolId)) {
+            const collider = await studentsColl.findOne({
+                domainId: input.domainId,
+                schoolId: conflict.localSchoolId,
+                studentId: conflict.sourceStudentNumber,
+                _id: { $ne: record._id },
+            });
+            if (collider) {
+                throw new ValidationError('conflictId', null, localizedErrorText`目标学号仍被同校其他学生记录占用`);
+            }
+        }
+        const oldSchoolId = record.schoolId;
+        await withStudentWrites([record._id], async () => {
+            const updatedRec = await studentsColl.findOneAndUpdate(
+                { _id: record._id, domainId: input.domainId },
+                {
+                    $set: {
+                        schoolId: conflict.localSchoolId,
+                        studentId: conflict.sourceStudentNumber,
+                        realName: conflict.sourceRealName,
+                        enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                        sourceBinding,
+                    },
+                },
+                { returnDocument: 'after' },
+            );
+            if (updatedRec && updatedRec.boundUserId !== null) {
+                await writeBoundUserProfile(updatedRec, updatedRec.boundUserId, oldSchoolId);
+            }
+        });
+        await classSigninMirrorsColl.updateOne(
+            { _id: mirrorId },
+            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+        );
+        const updated = await classSigninConflictsColl.findOneAndUpdate(
+            { _id: conflict._id, domainId: input.domainId, status: 'open' },
+            {
+                $set: {
+                    status: 'resolved',
+                    resolvedAction: 'accept_classsignin',
+                    resolvedBy: input.actorUid,
+                    resolvedAt: now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after' },
+        );
+        return updated!;
+    }
+
+    throw new ValidationError('action', null, localizedErrorText`无效的冲突处理动作`);
+}

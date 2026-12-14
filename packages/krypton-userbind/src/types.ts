@@ -14,9 +14,24 @@ export interface School {
     staffUids?: number[];
 }
 
+export type UserGroupOrigin = 'local' | 'classsignin';
+
+export interface UserGroupSourceBinding {
+    sourceSystem: 'classsignin';
+    sourceInstanceId: string;
+    sourceKind: 'group' | 'cohort';
+    sourceId: string;
+    sourceRevision: string;
+    courseName?: string;
+    semester?: string;
+}
+
+export type UserGroupPushSyncStatus = 'idle' | 'pending' | 'synced' | 'failed';
+
 /**
  * UserGroup / 用户组. A class or course-section, owned by a school.
- * Unique by `(domainId, schoolId, name)`.
+ * Local groups are unique by `(domainId, schoolId, name)` where `origin === 'local'`.
+ * Synced ClassSignin groups are unique by source identity where `origin === 'classsignin'`.
  */
 export interface UserGroup {
     _id: ObjectId;
@@ -35,6 +50,35 @@ export interface UserGroup {
      * grayed under "已归档". Only archived groups can be permanently deleted.
      */
     archivedAt?: Date;
+    /** Group origin: 'local' (editable in OJ) or 'classsignin' (read-only mirror). */
+    origin?: UserGroupOrigin;
+    /** Source provenance when `origin === 'classsignin'`. */
+    sourceBinding?: UserGroupSourceBinding;
+    /** Opt-in flag for teacher-owned local groups to push membership to ClassSignin. */
+    syncToClassSignin?: boolean;
+    /** Monotonic revision incremented on local group edits/membership changes. */
+    syncRevision?: number;
+    /** Last `syncRevision` successfully acknowledged by ClassSignin. */
+    lastSyncedRevision?: number;
+    /** Push status for local groups. */
+    lastSyncStatus?: UserGroupPushSyncStatus;
+    /** Sanitized summary of last push error, or null when cleared. */
+    lastSyncError?: string | null;
+    /** Timestamp of last successful push to ClassSignin. */
+    lastSyncedAt?: Date | null;
+    /** Count of local members without ClassSignin sourceBinding skipped on last push. */
+    lastSyncSkippedLocalCount?: number;
+}
+
+export interface StudentSourceBinding {
+    sourceSystem: 'classsignin';
+    sourceInstanceId: string;
+    sourceStudentId: string;
+    sourceSchoolId: string;
+    sourceRevision: string;
+    sourceDisabled?: boolean;
+    sourceArchived?: boolean;
+    syncedAt: Date;
 }
 
 /**
@@ -62,6 +106,8 @@ export interface StudentRecord {
     enrollmentYear: number | null;
     createdAt: Date;
     createdBy: number;
+    /** Source provenance when synchronized from ClassSignin. */
+    sourceBinding?: StudentSourceBinding;
 }
 
 /**
@@ -213,11 +259,225 @@ export type RosterLookupOutcome =
     | { kind: 'matched_other'; boundToUid: number }
     | { kind: 'no_match' };
 
+export type ClassSigninMode = 'disabled' | 'shadow' | 'enabled';
+
+export interface ClassSigninConfig {
+    mode: ClassSigninMode;
+    pushEnabled: boolean;
+    baseUrl: string;
+    pullToken: string;
+    pushToken: string;
+    sourceInstanceId: string;
+    epoch: string;
+    tlsSpkiSha256: string;
+    pollIntervalSeconds: number;
+}
+
+export interface ClassSigninPublicConfig {
+    mode: ClassSigninMode;
+    pushEnabled: boolean;
+    baseUrl: string;
+    hasPullToken: boolean;
+    hasPushToken: boolean;
+    sourceInstanceId: string;
+    epoch: string;
+    tlsSpkiSha256: string;
+    pollIntervalSeconds: number;
+}
+
+export interface ClassSigninSchoolMapping {
+    _id: ObjectId;
+    domainId: string;
+    sourceInstanceId: string;
+    sourceSchoolId: string;
+    sourceSchoolName?: string;
+    localSchoolId: ObjectId;
+    enabled: boolean;
+    createdAt: Date;
+    updatedAt: Date;
+    createdBy?: number;
+}
+
+export type ClassSigninConflictKind =
+    | 'ambiguous_oj_users'
+    | 'oj_user_already_bound'
+    | 'name_mismatch_bound'
+    | 'student_id_collision'
+    | 'invalid_student_fields';
+
+export interface ClassSigninConflict {
+    _id: ObjectId;
+    domainId: string;
+    sourceInstanceId: string;
+    sourceSchoolId: string;
+    localSchoolId: ObjectId;
+    sourceStudentId: string;
+    sourceStudentNumber: string;
+    sourceRealName: string;
+    sourceRevision: string;
+    kind: ClassSigninConflictKind;
+    reason: string;
+    status: 'open' | 'resolved' | 'dismissed';
+    existingStudentRecordId: ObjectId | null;
+    existingStudentId: string | null;
+    existingRealName: string | null;
+    existingBoundUserId: number | null;
+    candidateUserIds: number[];
+    resolvedAction?: string | null;
+    resolvedBy?: number | null;
+    resolvedAt?: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+export type ClassSigninMirrorKind = 'student' | 'group' | 'course' | 'roster';
+
+export interface ClassSigninMirrorDoc {
+    _id: string;
+    domainId: string;
+    sourceInstanceId: string;
+    epoch: string;
+    kind: ClassSigninMirrorKind;
+    sourceId: string;
+    sourceSchoolId: string;
+    revision: string;
+    updatedAt: string;
+    archived: boolean;
+    payload: Record<string, unknown>;
+    payloadHash: string;
+    pulledAt: Date;
+    projectionStatus: 'pending' | 'applied' | 'conflict';
+    projectionError?: string | null;
+    projectedAt?: Date | null;
+}
+
+export interface ClassSigninShadowReport {
+    generatedAt: Date;
+    sourceInstanceId: string;
+    epoch: string;
+    schoolCount: number;
+    willCreateStudents: Array<{
+        schoolId: string;
+        sourceSchoolId: string;
+        sourceStudentId: string;
+        studentId: string;
+        realName: string;
+    }>;
+    willAutoBind: Array<{
+        schoolId: string;
+        sourceStudentId: string;
+        studentId: string;
+        realName: string;
+        uid: number;
+    }>;
+    willUpdateProfiles: Array<{
+        schoolId: string;
+        studentRecordId: string;
+        sourceStudentId: string;
+        fromStudentId: string;
+        toStudentId: string;
+        fromRealName: string;
+        toRealName: string;
+        boundUserId: number | null;
+    }>;
+    conflicts: Array<{
+        kind: ClassSigninConflictKind;
+        schoolId: string;
+        sourceSchoolId: string;
+        sourceStudentId: string;
+        studentId: string;
+        realName: string;
+        reason: string;
+        candidateUids: number[];
+    }>;
+    unmatchedLegacyCount: number;
+    willUpsertGroups: Array<{
+        schoolId: string;
+        sourceKind: 'group' | 'cohort';
+        sourceId: string;
+        name: string;
+        action: 'create' | 'update';
+        memberCount: number;
+        courseName?: string;
+        semester?: string;
+    }>;
+    willArchiveGroups: Array<{
+        schoolId: string;
+        groupId: string;
+        sourceKind: 'group' | 'cohort';
+        sourceId: string;
+        name: string;
+    }>;
+}
+
+export interface ClassSigninSyncErrorInfo {
+    code: string;
+    message: string;
+    stage: string;
+    at: Date;
+    retryable?: boolean;
+}
+
+export interface ClassSigninSyncState {
+    _id: string;
+    domainId: string;
+    mode: ClassSigninMode;
+    sourceInstanceId: string | null;
+    epoch: string | null;
+    snapshotId: string | null;
+    cursor: string | null;
+    highWatermark: string | null;
+    lastPulledAt: Date | null;
+    lastFullyAppliedAt: Date | null;
+    lastPushedAt: Date | null;
+    consecutiveFailures: number;
+    lastError: ClassSigninSyncErrorInfo | null;
+    shadowReport: ClassSigninShadowReport | null;
+    updatedAt: Date;
+}
+
+export interface ClassSigninGroupPushTombstone {
+    _id: ObjectId;
+    domainId: string;
+    schoolId: ObjectId;
+    externalGroupId: string;
+    name: string;
+    revision: number;
+    lastSyncedRevision: number;
+    status: 'pending' | 'synced' | 'failed';
+    lastError?: string | null;
+    createdAt: Date;
+    syncedAt?: Date | null;
+}
+
+export interface ClassSigninSyncSummary {
+    mode: ClassSigninMode;
+    pushEnabled: boolean;
+    configured: boolean;
+    sourceInstanceId: string | null;
+    epoch: string | null;
+    lastPulledAt: Date | null;
+    lastFullyAppliedAt: Date | null;
+    lastPushedAt: Date | null;
+    consecutiveFailures: number;
+    healthy: boolean;
+    lastError: ClassSigninSyncErrorInfo | null;
+    mappedSchoolCount: number;
+    enabledSchoolCount: number;
+    openConflictCount: number;
+    syncedStudentCount: number;
+    syncedGroupCount: number;
+    pendingPushGroupCount: number;
+    failedPushGroupCount: number;
+    shadowReport: ClassSigninShadowReport | null;
+}
+
 // Module augmentation: extend hydrooj's UserDocument and Collections interfaces.
 declare module 'hydrooj' {
     interface UserDocument {
         realName?: string;
         studentId?: string;
+        boundStudentRecordId?: ObjectId;
         parentSchoolId?: ObjectId[];
         parentUserGroupId?: ObjectId[];
         /** Temporary OJ user created by Vigil proctor approval (Task 2). */
@@ -230,5 +490,10 @@ declare module 'hydrooj' {
         'userbind.students': StudentRecord;
         'userbind.bind_tokens': BindToken;
         'userbind.binding_requests': BindingRequest;
+        'userbind.classsignin_school_mappings': ClassSigninSchoolMapping;
+        'userbind.classsignin_sync_state': ClassSigninSyncState;
+        'userbind.classsignin_mirrors': ClassSigninMirrorDoc;
+        'userbind.classsignin_conflicts': ClassSigninConflict;
+        'userbind.classsignin_push_tombstones': ClassSigninGroupPushTombstone;
     }
 }

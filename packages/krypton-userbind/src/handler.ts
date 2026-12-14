@@ -9,6 +9,7 @@ import { localizedErrorText, Context, Handler, isSchoolInStaffScope, NotFoundErr
 import { collectSigningReturnFromPath, parseCollectSigningReturn, withCollectSigningReturn } from 'hydrooj/src/lib/collect-signing-return';
 import type { CollectSigningReturn } from 'hydrooj/src/lib/collect-signing-return';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
+import { getClassSigninConfig, getStudentBindSyncStatus, isSchoolSynced, listSyncedSchoolIds } from './classsignin/store';
 import { BindingRequiredError } from './errors';
 import { decideForceBind, isForceBindEnabled, shouldForceBindSubject, wantsForceBindHtml, type ForceBindSubject } from './force-bind';
 import { buildBoundStudentView, stripLegacyProfileIdentity } from './identity-view';
@@ -67,13 +68,24 @@ async function loadUsernames(domainId: string, uids: readonly number[]): Promise
 }
 
 // 响应投影。缺字段保持数据库原样，不回填。
-function projectAdminGroup<T extends { ownerUid?: number; teacherAttachable?: boolean }>(group: T, names: ReadonlyMap<number, string>) {
+function projectAdminGroup<
+    T extends {
+        ownerUid?: number;
+        teacherAttachable?: boolean;
+        origin?: string;
+        syncToClassSignin?: boolean;
+    },
+>(group: T, names: ReadonlyMap<number, string>) {
     const ownerUid = typeof group.ownerUid === 'number' ? group.ownerUid : null;
+    const origin = group.origin === 'classsignin' ? 'classsignin' : 'local';
     return {
         ...group,
         ownerUid,
         ownerName: ownerUid === null ? null : (names.get(ownerUid) ?? null),
         teacherAttachable: group.teacherAttachable === true,
+        origin,
+        readonly: origin === 'classsignin',
+        syncToClassSignin: origin !== 'classsignin' && group.syncToClassSignin === true,
     };
 }
 
@@ -110,7 +122,7 @@ async function buildSchoolDetailData(
     const tab = ['students', 'import', 'groups', 'links'].includes(options.tab || '') ? options.tab : 'students';
     const staffIds = (school.staffUids || []).filter((uid): uid is number => typeof uid === 'number');
 
-    const [allGroups, { docs: students, total: studentTotal }, schoolTokens, groupCounts, importSearchResults, staffNames] = await Promise.all([
+    const [allGroups, { docs: students, total: studentTotal }, schoolTokens, groupCounts, importSearchResults, staffNames, classsigninSynced] = await Promise.all([
         userBindModel.listUserGroups(domainId, schoolId),
         userBindModel.listStudents(domainId, {
             schoolId,
@@ -133,6 +145,7 @@ async function buildSchoolDetailData(
             .toArray(),
         importQuery ? userBindModel.searchBindableUsers(domainId, schoolId, importQuery, 50) : Promise.resolve([]),
         loadUsernames(domainId, staffIds),
+        isSchoolSynced(domainId, schoolId),
     ]);
 
     const groupMemberCount: Record<string, number> = {};
@@ -142,6 +155,14 @@ async function buildSchoolDetailData(
         name: g.name,
         memberCount: groupMemberCount[g._id.toString()] || 0,
     }));
+    const groupMetaById: Record<string, { origin: 'local' | 'classsignin'; courseName: string | null; semester: string | null }> = {};
+    for (const g of allGroups) {
+        groupMetaById[g._id.toString()] = {
+            origin: g.origin === 'classsignin' ? 'classsignin' : 'local',
+            courseName: g.sourceBinding?.courseName ?? null,
+            semester: g.sourceBinding?.semester ?? null,
+        };
+    }
     const filteredGroups = groupQuery ? groupsWithCount.filter((g) => g.name.toLowerCase().includes(groupQuery.toLowerCase())) : groupsWithCount;
     const groups = filteredGroups.slice((groupPage - 1) * groupLimit, groupPage * groupLimit);
 
@@ -149,6 +170,8 @@ async function buildSchoolDetailData(
         school,
         tab,
         groups,
+        groupMetaById,
+        classsigninSynced,
         groupTotal: filteredGroups.length,
         groupPage,
         groupLimit,
@@ -359,14 +382,21 @@ export class AdminSchoolDetailHandler extends UserbindAdminHandler {
 export class AdminGroupsHandler extends UserbindAdminHandler {
     @param('schoolId', Types.ObjectId, true)
     async get({ domainId }: { domainId: string }, schoolId?: ObjectId) {
-        const [groups, schools] = await Promise.all([userBindModel.listUserGroups(domainId, schoolId), userBindModel.listSchools(domainId)]);
+        const [groups, schools, syncedSchoolIds] = await Promise.all([
+            userBindModel.listUserGroups(domainId, schoolId),
+            userBindModel.listSchools(domainId),
+            listSyncedSchoolIds(domainId),
+        ]);
         const ownerIds = groups.flatMap((group) => (typeof group.ownerUid === 'number' ? [group.ownerUid] : []));
         const ownerNames = await loadUsernames(domainId, ownerIds);
+        const config = getClassSigninConfig();
         this.response.template = 'admin_userbind_groups.html';
         this.response.body = {
             groups: groups.map((group) => projectAdminGroup(group, ownerNames)),
             schools,
             filterSchoolId: schoolId,
+            syncedSchoolIds: syncedSchoolIds.map((id) => id.toHexString()),
+            classsigninPushEnabled: config.mode === 'enabled' && config.pushEnabled,
         };
     }
 
@@ -427,6 +457,22 @@ export class AdminGroupsHandler extends UserbindAdminHandler {
         await OplogModel.log(this, 'userbind.group.delete', { groupId });
         this.response.redirect = this.url('admin_userbind_groups');
     }
+
+    @param('groupId', Types.ObjectId)
+    @param('name', Types.Any, true)
+    async postCopyToLocal({ domainId }: { domainId: string }, groupId: ObjectId, name?: unknown) {
+        const trimmed = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+        const copied = await userBindModel.copyGroupToLocal(domainId, groupId, this.user._id, {
+            ...(trimmed ? { name: trimmed } : {}),
+        });
+        await OplogModel.log(this, 'userbind.group.copy_to_local', {
+            sourceGroupId: groupId,
+            groupId: copied._id,
+            schoolId: copied.schoolId,
+        });
+        this.response.body = { ok: true, groupId: copied._id.toHexString() };
+        this.response.redirect = this.url('admin_userbind_group_detail', { groupId: copied._id });
+    }
 }
 
 type GroupDetailTab = 'overview' | 'members' | 'add';
@@ -474,7 +520,7 @@ async function buildGroupDetailData(
     const page = Math.max(1, options.memberPage || 1);
     const membersSkip = (page - 1) * membersLimit;
     const q = (options.query || '').trim();
-    const [{ docs: rawMembers, total: memberTotal }, groupTokens, school, unboundMemberCount, ownerNames, candidates] = await Promise.all([
+    const [{ docs: rawMembers, total: memberTotal }, groupTokens, school, unboundMemberCount, ownerNames, candidates, classsigninSynced] = await Promise.all([
         userBindModel.listStudents(domainId, {
             groupId,
             skip: membersSkip,
@@ -489,6 +535,7 @@ async function buildGroupDetailData(
         } as any),
         loadUsernames(domainId, typeof group.ownerUid === 'number' ? [group.ownerUid] : []),
         userBindModel.searchGroupCandidates(group, q),
+        isSchoolSynced(domainId, group.schoolId),
     ]);
 
     const boundUids = Array.from(new Set(rawMembers.map((m) => m.boundUserId).filter((uid): uid is number => typeof uid === 'number')));
@@ -500,6 +547,7 @@ async function buildGroupDetailData(
         ...m,
         boundUser: m.boundUserId ? userByUid.get(m.boundUserId) || null : null,
     }));
+    const config = getClassSigninConfig();
 
     return {
         group: projectAdminGroup(group, ownerNames),
@@ -514,6 +562,8 @@ async function buildGroupDetailData(
         tab,
         unboundMemberCount,
         importReport: options.importReport || null,
+        classsigninSynced,
+        classsigninPushEnabled: config.mode === 'enabled' && config.pushEnabled,
     };
 }
 
@@ -676,6 +726,22 @@ export class AdminGroupDetailHandler extends UserbindAdminHandler {
         });
         this.response.redirect = this.url('admin_userbind_group_detail', { groupId });
     }
+
+    @param('groupId', Types.ObjectId)
+    @param('name', Types.Any, true)
+    async postCopyToLocal({ domainId }: { domainId: string }, groupId: ObjectId, name?: unknown) {
+        const trimmed = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+        const copied = await userBindModel.copyGroupToLocal(domainId, groupId, this.user._id, {
+            ...(trimmed ? { name: trimmed } : {}),
+        });
+        await OplogModel.log(this, 'userbind.group.copy_to_local', {
+            sourceGroupId: groupId,
+            groupId: copied._id,
+            schoolId: copied.schoolId,
+        });
+        this.response.body = { ok: true, groupId: copied._id.toHexString() };
+        this.response.redirect = this.url('admin_userbind_group_detail', { groupId: copied._id });
+    }
 }
 
 class AdminStudentsHandler extends UserbindAdminHandler {
@@ -725,7 +791,7 @@ class AdminStudentsHandler extends UserbindAdminHandler {
             limit,
             skip: (page - 1) * limit,
         });
-        const schools = await userBindModel.listSchools(domainId);
+        const [schools, syncedSchoolIds] = await Promise.all([userBindModel.listSchools(domainId), listSyncedSchoolIds(domainId)]);
         this.response.template = 'admin_userbind_students.html';
         this.response.body = {
             students,
@@ -737,6 +803,7 @@ class AdminStudentsHandler extends UserbindAdminHandler {
             filterGroupId: groupId,
             q: studentQuery,
             studentFilters: studentFilters.values,
+            syncedSchoolIds: syncedSchoolIds.map((id) => id.toHexString()),
         };
     }
 
@@ -813,9 +880,20 @@ class AdminStudentsHandler extends UserbindAdminHandler {
 
 class AdminStudentImportHandler extends UserbindAdminHandler {
     async get({ domainId }: { domainId: string }) {
-        const [schools, groups] = await Promise.all([userBindModel.listSchools(domainId), userBindModel.listUserGroups(domainId)]);
+        const [schools, groups, syncedSchoolIds] = await Promise.all([
+            userBindModel.listSchools(domainId),
+            userBindModel.listUserGroups(domainId),
+            listSyncedSchoolIds(domainId),
+        ]);
         this.response.template = 'admin_userbind_students_import.html';
-        this.response.body = { schools, groups, report: null, preflightInvalid: null, targetKind: 'school' };
+        this.response.body = {
+            schools,
+            groups,
+            report: null,
+            preflightInvalid: null,
+            targetKind: 'school',
+            syncedSchoolIds: syncedSchoolIds.map((id) => id.toHexString()),
+        };
     }
 
     /**
@@ -847,7 +925,11 @@ class AdminStudentImportHandler extends UserbindAdminHandler {
             groupId,
             attempted: validRows.length,
         });
-        const [schools, groups] = await Promise.all([userBindModel.listSchools(domainId), userBindModel.listUserGroups(domainId)]);
+        const [schools, groups, syncedSchoolIds] = await Promise.all([
+            userBindModel.listSchools(domainId),
+            userBindModel.listUserGroups(domainId),
+            listSyncedSchoolIds(domainId),
+        ]);
         this.response.template = 'admin_userbind_students_import.html';
         this.response.body = {
             schools,
@@ -855,6 +937,7 @@ class AdminStudentImportHandler extends UserbindAdminHandler {
             report,
             preflightInvalid: invalidRows,
             targetKind,
+            syncedSchoolIds: syncedSchoolIds.map((id) => id.toHexString()),
         };
     }
 }
@@ -933,6 +1016,7 @@ class AdminRequestsHandler extends UserbindAdminHandler {
             }),
         );
 
+        const syncedSchoolIds = await listSyncedSchoolIds(domainId);
         this.response.template = 'admin_userbind_requests.html';
         this.response.body = {
             requests,
@@ -941,6 +1025,7 @@ class AdminRequestsHandler extends UserbindAdminHandler {
             pageSize: limit,
             status: validStatus,
             schoolMap,
+            syncedSchoolIds: syncedSchoolIds.map((id) => id.toHexString()),
         };
     }
 
@@ -994,16 +1079,20 @@ class UserBindHandler extends Handler {
             this.response.redirect = this.signingReturn.path;
             return;
         }
-        const pendingApplication = await bindingRequestsColl.findOne({
-            domainId,
-            userId: this.user._id,
-            status: 'pending',
-        });
+        const [pendingApplication, classsigninSync] = await Promise.all([
+            bindingRequestsColl.findOne({
+                domainId,
+                userId: this.user._id,
+                status: 'pending',
+            }),
+            getStudentBindSyncStatus(domainId, signing?.schoolId),
+        ]);
         this.response.template = 'user_bind.html';
         this.response.body = {
             schools,
             ...binding,
             hasPending: !!pendingApplication,
+            classsigninSync,
             ...(signing ? { signing: { title: signing.title, schoolId: String(signing.schoolId), returnTo: this.signingReturn.path } } : {}),
         };
     }
@@ -1123,6 +1212,10 @@ class BindLandingHandler extends Handler {
             this.response.body = { ...page, kind, error: 'group_archived', errorMessage: '该邀请对应的用户组已归档，无法加入。' };
             return;
         }
+        if (group?.origin === 'classsignin') {
+            this.response.body = { ...page, kind, error: 'group_readonly', errorMessage: '该邀请对应的用户组来自签到系统（只读），无法通过邀请加入。' };
+            return;
+        }
         const student = kind === 'student' ? await studentsColl.findOne({ _id: invitation.studentRecordId }) : null;
         const schoolId = kind === 'school' ? invitation.schoolId : student?.schoolId ?? group?.schoolId;
         const [school, inviter, groups] = await Promise.all([
@@ -1201,6 +1294,9 @@ class BindLandingHandler extends Handler {
             // bindMatchedStudent 内还有最后一道防线）。
             if (group.archivedAt) {
                 throw new ValidationError('token', null, localizedErrorText`该邀请对应的用户组已归档，无法加入`);
+            }
+            if (group.origin === 'classsignin') {
+                throw new ValidationError('token', null, localizedErrorText`该邀请对应的用户组来自签到系统（只读），无法通过邀请加入`);
             }
             targetSchoolId = group.schoolId;
             targetGroupId = group._id;

@@ -287,7 +287,14 @@ describe('P2.9 UI and index source contracts', () => {
     });
 
     it('declares four ordinary compound indexes without partialFilterExpression', () => {
-        expect(dbSource).not.to.include('partialFilterExpression');
+        const compoundBlocks =
+            dbSource.match(
+                /ensureIndexSafe\(\s*studentsColl,\s*\{(?:(?!ensureIndexSafe)[\s\S])*?enrollmentYear:\s*1,\s*boundUserId:\s*1,(?:(?!ensureIndexSafe)[\s\S])*?\}\s*\)/g,
+            ) || [];
+        expect(compoundBlocks).to.have.lengthOf(4);
+        for (const block of compoundBlocks) {
+            expect(block).not.to.include('partialFilterExpression');
+        }
         expect(dbSource.match(/enrollmentYear:\s*1,\s*boundUserId:\s*1,\s*createdAt:\s*-1/g)).to.have.lengthOf(2);
         expect(dbSource.match(/enrollmentYear:\s*1,\s*boundUserId:\s*1,\s*boundAt:\s*-1/g)).to.have.lengthOf(2);
     });

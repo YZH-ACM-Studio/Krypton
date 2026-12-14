@@ -24,6 +24,7 @@ import RecordModel from 'hydrooj/src/model/record';
 import { randomBytes } from 'node:crypto';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
 import { notifyBindingRequest } from './binding-notification';
+import { isSchoolSynced } from './classsignin/store';
 import { deriveEnrollmentYear, userBindModel, writeBoundProfile } from './model';
 import { withStudentWrites } from './student-writes';
 import { resolveVigilTeamEligibility } from './vigil-team-eligibility';
@@ -108,6 +109,9 @@ export async function generateUserGroupInviteToken(
     const group = await userGroupsColl.findOne({ domainId, _id: userGroupId });
     if (!group) throw new NotFoundError(localizedErrorText`UserGroup`);
     if (group.archivedAt) throw new ValidationError('userGroupId', null, localizedErrorText`该用户组已归档，无法生成邀请`);
+    if (group.origin === 'classsignin') {
+        throw new ValidationError('userGroupId', null, localizedErrorText`来自签到系统的用户组为只读，无法生成邀请链接`);
+    }
     const doc: UserGroupBindToken = {
         _id: randomTokenId(),
         domainId,
@@ -141,6 +145,9 @@ export async function getInviteToken(tokenId: string): Promise<BindToken> {
     if (token.kind === 'user_group') {
         const group = await userGroupsColl.findOne({ domainId: token.domainId, _id: token.userGroupId });
         if (group?.archivedAt) throw new ValidationError('token', null, localizedErrorText`该邀请对应的用户组已归档`);
+        if (group?.origin === 'classsignin') {
+            throw new ValidationError('token', null, localizedErrorText`该邀请对应的用户组来自签到系统（只读），无法通过邀请加入`);
+        }
     }
     return token as BindToken;
 }
@@ -217,6 +224,9 @@ async function bindStudentRecord(record: StudentRecord, userId: number, extraGro
         const extraGroup = await userGroupsColl.findOne({ _id: extraGroupId });
         if (extraGroup?.archivedAt) {
             throw new ValidationError('userGroupId', null, localizedErrorText`该邀请对应的用户组已归档，无法加入`);
+        }
+        if (extraGroup?.origin === 'classsignin') {
+            throw new ValidationError('userGroupId', null, localizedErrorText`来自签到系统的用户组为只读，无法通过邀请加入`);
         }
     }
 
@@ -417,6 +427,13 @@ export async function bindByRosterOrQueue(
             localizedErrorText`该学生身份已被其他账号绑定（UID ${outcome.boundToUid}）。如有错误请联系管理员。`,
         );
     }
+    if (!signingGroupIds && (await isSchoolSynced(domainId, schoolId))) {
+        throw new ValidationError(
+            'studentRecord',
+            null,
+            localizedErrorText`未在签到系统名册中找到匹配学号和姓名，请核对或联系老师在签到系统录入后重试`,
+        );
+    }
     const request = await submitBindingRequest(domainId, userId, schoolId, studentIdInput, realNameInput);
     return { kind: 'queued', request };
 }
@@ -443,6 +460,9 @@ export async function joinUserGroup(userId: number, studentRecord: StudentRecord
         const group = await userGroupsColl.findOne({ _id: userGroupId, domainId, schoolId });
         if (!group) throw new ValidationError('userGroupId', null, localizedErrorText`用户组不存在`);
         if (group.archivedAt) throw new ValidationError('userGroupId', null, localizedErrorText`该用户组已归档，无法加入`);
+        if (group.origin === 'classsignin') {
+            throw new ValidationError('userGroupId', null, localizedErrorText`来自签到系统的用户组为只读，无法加入`);
+        }
         const result = await studentsColl.updateOne({ _id, domainId, schoolId, boundUserId: userId }, { $addToSet: { groupIds: userGroupId } });
         if (!result.matchedCount) throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
         await UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId } });
@@ -511,6 +531,13 @@ export async function submitBindingRequest(
     }
     const school = await schoolsColl.findOne({ domainId, _id: schoolId });
     if (!school) throw new NotFoundError(localizedErrorText`School`);
+    if (opts.claimTempUserId == null && (await isSchoolSynced(domainId, schoolId))) {
+        throw new ValidationError(
+            'studentRecord',
+            null,
+            localizedErrorText`未在签到系统名册中找到匹配学号和姓名，请核对或联系老师在签到系统录入后重试`,
+        );
+    }
 
     // Reject if the same user already has a *pending* request.
     const pending = await bindingRequestsColl.findOne({
@@ -591,6 +618,8 @@ export async function approveBindingRequest(requestId: ObjectId, reviewerUid: nu
         await requireClaimCandidate(req.domainId, req.studentIdInput, req.realNameInput, req.claimTempUserId, req.userId);
     }
 
+    const schoolSynced = await isSchoolSynced(req.domainId, req.schoolId);
+
     // Locate or create the student record.
     let record = await studentsColl.findOne({
         domainId: req.domainId,
@@ -598,21 +627,31 @@ export async function approveBindingRequest(requestId: ObjectId, reviewerUid: nu
         studentId: req.studentIdInput,
     });
     if (!record) {
-        // Create a fresh record under the named school.
-        record = {
-            _id: new ObjectId(),
-            domainId: req.domainId,
-            schoolId: req.schoolId,
-            studentId: req.studentIdInput,
-            realName: req.realNameInput,
-            groupIds: [],
-            boundUserId: null,
-            boundAt: null,
-            enrollmentYear: deriveEnrollmentYear(req.studentIdInput),
-            createdAt: nowDate(),
-            createdBy: reviewerUid,
-        };
-        await studentsColl.insertOne(record);
+        if (schoolSynced) {
+            if (req.claimTempUserId == null) {
+                throw new ValidationError(
+                    'studentRecord',
+                    null,
+                    localizedErrorText`该学校已开启签到系统同步，名册中不存在该学生记录，无法凭空新建；请等待签到系统同步或驳回该申请`,
+                );
+            }
+        } else {
+            // Create a fresh record under the named school.
+            record = {
+                _id: new ObjectId(),
+                domainId: req.domainId,
+                schoolId: req.schoolId,
+                studentId: req.studentIdInput,
+                realName: req.realNameInput,
+                groupIds: [],
+                boundUserId: null,
+                boundAt: null,
+                enrollmentYear: deriveEnrollmentYear(req.studentIdInput),
+                createdAt: nowDate(),
+                createdBy: reviewerUid,
+            };
+            await studentsColl.insertOne(record);
+        }
     } else if (record.realName !== req.realNameInput) {
         throw new ValidationError(
             'realName',
@@ -633,6 +672,7 @@ export async function approveBindingRequest(requestId: ObjectId, reviewerUid: nu
     if (req.claimTempUserId != null) {
         await userBindModel.claimTemporaryAccount(req.claimTempUserId, req.userId);
     } else {
+        if (!record) throw new NotFoundError(localizedErrorText`Student record`);
         // Bind record to the requesting user, auto-join targetUserGroupId if set.
         await bindMatchedStudent(record, req.userId, req.targetUserGroupId || undefined);
     }

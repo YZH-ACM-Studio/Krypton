@@ -8,6 +8,8 @@
 import type { Filter } from 'mongodb';
 import { localizedErrorText, db, ObjectId, UserModel, ValidationError } from 'hydrooj';
 import { bindTokensColl, ensureIndexes, schoolsColl, studentsColl, userGroupsColl } from './db';
+import { enqueueGroupPush } from './classsignin/scheduler';
+import { getClassSigninConfig, isSchoolSynced, recordGroupDeletionTombstone } from './classsignin/store';
 import {
     createGroupFromBoundUsersWithDependencies,
     type BoundUserGroupContext,
@@ -290,13 +292,65 @@ export async function removeSchoolStaff(domainId: string, schoolId: ObjectId, ui
 
 // ─── UserGroups ───────────────────────────────────────────────────────────
 
+export interface CopyGroupToLocalOptions {
+    name?: string;
+    ownerUid?: number;
+    syncToClassSignin?: boolean;
+}
+
+export function isClassSigninReadonlyGroup(group: Pick<UserGroup, 'origin'> | null | undefined): boolean {
+    return group?.origin === 'classsignin';
+}
+
+function assertLocalGroupMutable(group: Pick<UserGroup, 'origin'> | null | undefined, actionLabel: string): void {
+    if (group?.origin === 'classsignin') {
+        throw new ValidationError('groupId', null, localizedErrorText`来自签到系统的用户组为只读，无法${actionLabel}`);
+    }
+}
+
+async function isPushPendingEligible(
+    domainId: string,
+    group: Pick<UserGroup, 'schoolId' | 'ownerUid' | 'syncToClassSignin' | 'lastSyncedRevision'>,
+): Promise<boolean> {
+    const config = getClassSigninConfig();
+    if (config.mode !== 'enabled' || !config.pushEnabled) return false;
+    const isTeacherGroup = group.ownerUid !== undefined && group.ownerUid !== null;
+    const pushTarget = !isTeacherGroup || group.syncToClassSignin === true || (group.lastSyncedRevision ?? 0) > 0;
+    if (!pushTarget) return false;
+    return isSchoolSynced(domainId, group.schoolId);
+}
+
+async function bumpLocalGroupRevision(
+    domainId: string,
+    group: UserGroup,
+    extra: { $set?: Record<string, unknown>; $unset?: Record<string, unknown> } = {},
+): Promise<void> {
+    const markPending = await isPushPendingEligible(domainId, group);
+    const $set: Record<string, unknown> = {
+        ...(extra.$set || {}),
+        ...(markPending ? { lastSyncStatus: 'pending', lastSyncError: null } : {}),
+    };
+    const update: Record<string, unknown> = {};
+    if (group.syncRevision === undefined) {
+        // Legacy groups without syncRevision default to revision 1 during the initial push CAS;
+        // jump straight to >= 2 so an in-flight push cannot mistake this edit for revision 1.
+        $set.syncRevision = Math.max(1, group.lastSyncedRevision ?? 0) + 1;
+    } else {
+        update.$inc = { syncRevision: 1 };
+    }
+    if (Object.keys($set).length > 0) update.$set = $set;
+    if (extra.$unset && Object.keys(extra.$unset).length > 0) update.$unset = extra.$unset;
+    await userGroupsColl.updateOne({ domainId, _id: group._id }, update as any);
+    enqueueGroupPush(domainId, group._id);
+}
+
 export async function createUserGroup(
     domainId: string,
     schoolId: ObjectId,
     name: string,
     createdBy: number,
     groupId = new ObjectId(),
-    options: { ownerUid?: number } = {},
+    options: { ownerUid?: number; syncToClassSignin?: boolean } = {},
 ): Promise<UserGroup> {
     name = name.trim();
     if (!name) throw new ValidationError('name');
@@ -309,14 +363,21 @@ export async function createUserGroup(
         name,
         createdAt: nowDate(),
         createdBy,
+        origin: 'local',
+        syncRevision: 1,
     };
     if (options.ownerUid !== undefined) doc.ownerUid = options.ownerUid;
+    if (options.syncToClassSignin !== undefined) doc.syncToClassSignin = Boolean(options.syncToClassSignin);
+    if (await isPushPendingEligible(domainId, doc)) {
+        doc.lastSyncStatus = 'pending';
+    }
     try {
         await userGroupsColl.insertOne(doc);
     } catch (e: any) {
         if (e?.code === 11000) throw new ValidationError('name', null, localizedErrorText`Group name already exists in this school`);
         throw e;
     }
+    enqueueGroupPush(domainId, doc._id);
     return doc;
 }
 
@@ -378,6 +439,8 @@ export async function getUserGroup(domainId: string, id: ObjectId): Promise<User
 }
 
 export async function updateUserGroup(domainId: string, id: ObjectId, patch: { name?: string }): Promise<void> {
+    const group = await userGroupsColl.findOne({ domainId, _id: id });
+    assertLocalGroupMutable(group, '重命名或修改');
     const setOps: Partial<UserGroup> = {};
     if (typeof patch.name === 'string') {
         const name = patch.name.trim();
@@ -386,7 +449,11 @@ export async function updateUserGroup(domainId: string, id: ObjectId, patch: { n
     }
     if (Object.keys(setOps).length === 0) return;
     try {
-        await userGroupsColl.updateOne({ domainId, _id: id }, { $set: setOps });
+        if (group) {
+            await bumpLocalGroupRevision(domainId, group, { $set: setOps });
+        } else {
+            await userGroupsColl.updateOne({ domainId, _id: id }, { $set: setOps });
+        }
     } catch (e: any) {
         if (e?.code === 11000) throw new ValidationError('name', null, localizedErrorText`该学校中已存在同名用户组`);
         throw e;
@@ -400,11 +467,17 @@ export async function updateUserGroup(domainId: string, id: ObjectId, patch: { n
  * be permanently deleted.
  */
 export async function archiveUserGroup(domainId: string, id: ObjectId): Promise<void> {
-    await userGroupsColl.updateOne({ domainId, _id: id }, { $set: { archivedAt: nowDate() } });
+    const group = await userGroupsColl.findOne({ domainId, _id: id });
+    assertLocalGroupMutable(group, '归档');
+    if (!group) return;
+    await bumpLocalGroupRevision(domainId, group, { $set: { archivedAt: nowDate() } });
 }
 
 export async function unarchiveUserGroup(domainId: string, id: ObjectId): Promise<void> {
-    await userGroupsColl.updateOne({ domainId, _id: id }, { $unset: { archivedAt: '' } });
+    const group = await userGroupsColl.findOne({ domainId, _id: id });
+    assertLocalGroupMutable(group, '取消归档');
+    if (!group) return;
+    await bumpLocalGroupRevision(domainId, group, { $unset: { archivedAt: '' } });
 }
 
 /**
@@ -415,6 +488,7 @@ export async function unarchiveUserGroup(domainId: string, id: ObjectId): Promis
 export async function deleteUserGroup(domainId: string, id: ObjectId): Promise<void> {
     const group = await userGroupsColl.findOne({ domainId, _id: id });
     if (!group) return;
+    assertLocalGroupMutable(group, '删除');
     if (!group.archivedAt) {
         throw new ValidationError('groupId', null, localizedErrorText`请先归档该用户组，只有已归档的用户组才能永久删除`);
     }
@@ -450,14 +524,85 @@ export async function deleteUserGroup(domainId: string, id: ObjectId): Promise<v
     if (collectRefs > 0) {
         throw new ValidationError('groupId', null, localizedErrorText`该用户组被 ${collectRefs} 个文件收集引用，请先在其中移除`);
     }
+    const lastSyncedRevision = group.lastSyncedRevision ?? 0;
+    const syncRev = group.syncRevision ?? 1;
+    const needsTombstone = lastSyncedRevision > 0 && (syncRev > lastSyncedRevision || group.lastSyncStatus !== 'synced');
+    if (needsTombstone) {
+        await recordGroupDeletionTombstone(domainId, group);
+    }
     // Clean up group invite tokens (ephemeral), then the group itself.
     await bindTokensColl.deleteMany({ domainId, kind: 'user_group', userGroupId: id } as any);
-    await userGroupsColl.deleteOne({ domainId, _id: id });
+    const delRes = await userGroupsColl.deleteOne({ domainId, _id: id });
+    if (needsTombstone && delRes.deletedCount === 1) {
+        enqueueGroupPush(domainId, id);
+    }
+}
+
+export async function setGroupSyncToClassSignin(domainId: string, groupId: ObjectId, enabled: boolean): Promise<UserGroup> {
+    const group = await userGroupsColl.findOne({ domainId, _id: groupId });
+    if (!group) throw new ValidationError('groupId', null, localizedErrorText`用户组不存在`);
+    assertLocalGroupMutable(group, '修改同步设置');
+    if (group.ownerUid === undefined || group.ownerUid === null) {
+        throw new ValidationError('groupId', null, localizedErrorText`学校用户组默认随学校同步，无需单独切换`);
+    }
+    const nextGroup: UserGroup = { ...group, syncToClassSignin: Boolean(enabled) };
+    await bumpLocalGroupRevision(domainId, nextGroup, { $set: { syncToClassSignin: Boolean(enabled) } });
+    return (await userGroupsColl.findOne({ domainId, _id: groupId })) ?? nextGroup;
+}
+
+async function nextCopyGroupName(domainId: string, schoolId: ObjectId, sourceName: string): Promise<string> {
+    const base = sourceName.trim().slice(0, 110) || '用户组';
+    const existing = await userGroupsColl.find({ domainId, schoolId }).toArray();
+    const takenLocal = new Set(
+        existing
+            .filter((g) => g.origin !== 'classsignin')
+            .map((g) => g.name),
+    );
+    const firstCandidate = `${base}（副本）`;
+    if (!takenLocal.has(firstCandidate)) return firstCandidate;
+    for (let index = 2; index < 1000; index++) {
+        const candidate = `${base}（副本 ${index}）`;
+        if (!takenLocal.has(candidate)) return candidate;
+    }
+    return `${base.slice(0, 96)}（副本 ${Date.now()}）`;
+}
+
+export async function copyGroupToLocal(
+    domainId: string,
+    sourceGroupId: ObjectId,
+    actorUid: number,
+    options: CopyGroupToLocalOptions = {},
+): Promise<UserGroup> {
+    const source = await userGroupsColl.findOne({ domainId, _id: sourceGroupId });
+    if (!source) throw new ValidationError('groupId', null, localizedErrorText`用户组不存在`);
+    let targetName: string;
+    if (options.name !== undefined) {
+        targetName = options.name.trim();
+        if (!targetName) throw new ValidationError('name', null, localizedErrorText`用户组名称不能为空`);
+    } else {
+        targetName = await nextCopyGroupName(domainId, source.schoolId, source.name);
+    }
+    const created = await createUserGroup(domainId, source.schoolId, targetName, actorUid, new ObjectId(), {
+        ownerUid: options.ownerUid,
+        syncToClassSignin: options.syncToClassSignin,
+    });
+    const members = await studentsColl
+        .find({ domainId, schoolId: source.schoolId, groupIds: source._id }, { projection: { _id: 1 } })
+        .toArray();
+    if (members.length > 0) {
+        await assignStudentsToGroup(
+            domainId,
+            created._id,
+            members.map((m) => m._id),
+        );
+    }
+    return (await userGroupsColl.findOne({ domainId, _id: created._id })) ?? created;
 }
 
 export async function setGroupTeacherAttachable(domainId: string, groupId: ObjectId, value: boolean): Promise<void> {
     const group = await userGroupsColl.findOne({ domainId, _id: groupId });
     if (!group) throw new ValidationError('groupId', null, localizedErrorText`用户组不存在`);
+    assertLocalGroupMutable(group, '修改开放状态');
     if (group.ownerUid !== undefined) {
         throw new ValidationError('groupId', null, localizedErrorText`老师的用户组不需要开放给老师使用`);
     }
@@ -469,11 +614,19 @@ export async function setGroupTeacherAttachable(domainId: string, groupId: Objec
 }
 
 export async function setGroupOwner(domainId: string, groupId: ObjectId, ownerUid: number): Promise<void> {
-    await userGroupsColl.updateOne({ domainId, _id: groupId }, { $set: { ownerUid }, $unset: { teacherAttachable: '' } });
+    const group = await userGroupsColl.findOne({ domainId, _id: groupId });
+    assertLocalGroupMutable(group, '转移所有者');
+    if (!group) return;
+    await bumpLocalGroupRevision(domainId, { ...group, ownerUid }, { $set: { ownerUid }, $unset: { teacherAttachable: '' } });
 }
 
 export async function clearGroupOwner(domainId: string, groupId: ObjectId): Promise<void> {
-    await userGroupsColl.updateOne({ domainId, _id: groupId }, { $unset: { ownerUid: '' } });
+    const group = await userGroupsColl.findOne({ domainId, _id: groupId });
+    assertLocalGroupMutable(group, '清除所有者');
+    if (!group) return;
+    const nextGroup = { ...group };
+    delete nextGroup.ownerUid;
+    await bumpLocalGroupRevision(domainId, nextGroup, { $unset: { ownerUid: '' } });
 }
 
 export async function listTeacherGroups(domainId: string, ownerUid: number): Promise<UserGroup[]> {
@@ -490,6 +643,13 @@ export async function importStudents(
 ): Promise<ImportStudentReport> {
     const school = await schoolsColl.findOne({ domainId, _id: schoolId });
     if (!school) throw new ValidationError('schoolId', null, localizedErrorText`School not found`);
+    if (await isSchoolSynced(domainId, schoolId)) {
+        throw new ValidationError(
+            'schoolId',
+            null,
+            localizedErrorText`该学校已开启签到系统同步，请在签到系统中维护学生名册，OJ 端已关闭手工新增/导入学生`,
+        );
+    }
 
     const report: ImportStudentReport = {
         inserted: 0,
@@ -600,6 +760,13 @@ export async function searchBindableUsers(domainId: string, schoolId: ObjectId, 
 export async function importUsersToSchool(domainId: string, schoolId: ObjectId, userIds: number[], createdBy: number): Promise<ImportStudentReport> {
     const school = await schoolsColl.findOne({ domainId, _id: schoolId });
     if (!school) throw new ValidationError('schoolId', null, localizedErrorText`School not found`);
+    if (await isSchoolSynced(domainId, schoolId)) {
+        throw new ValidationError(
+            'schoolId',
+            null,
+            localizedErrorText`该学校已开启签到系统同步，请在签到系统中维护学生名册，OJ 端已关闭手工新增/导入学生`,
+        );
+    }
     const report: ImportStudentReport = {
         inserted: 0,
         duplicates: [],
@@ -737,8 +904,10 @@ export async function importStudentsToGroup(
 ): Promise<ImportGroupReport> {
     const group = await userGroupsColl.findOne({ domainId, _id: groupId });
     if (!group) throw new ValidationError('groupId', null, localizedErrorText`用户组不存在`);
+    assertLocalGroupMutable(group, '导入成员');
     if (group.archivedAt) throw new ValidationError('groupId', null, localizedErrorText`该用户组已归档，无法导入成员`);
     const schoolId = group.schoolId;
+    const schoolSynced = await isSchoolSynced(domainId, schoolId);
 
     const report: ImportGroupReport = {
         created: 0,
@@ -797,6 +966,11 @@ export async function importStudentsToGroup(
                 continue;
             }
             toAttach.push(existing);
+        } else if (schoolSynced) {
+            report.failed.push({
+                studentId,
+                reason: '该学校已开启签到系统同步，未在花名册中找到该学生（仅支持关联已有学生）',
+            });
         } else {
             toCreate.push({
                 _id: new ObjectId(),
@@ -820,6 +994,9 @@ export async function importStudentsToGroup(
     report.attached = result.attached;
     report.alreadyMember = result.alreadyMember;
     report.failed.push(...result.failed);
+    if (toCreate.length > 0 || result.attached > 0) {
+        await bumpLocalGroupRevision(domainId, group);
+    }
     const autoBindReport = await autoBindStudentRecords(domainId, [...result.members, ...toCreate]);
     report.autoBound = autoBindReport.autoBound;
     report.alreadyBound = autoBindReport.alreadyBound;
@@ -998,6 +1175,15 @@ export async function updateStudent(
         enrollmentYear?: number | null;
     },
 ): Promise<void> {
+    const doc = await studentsColl.findOne({ domainId, _id: id });
+    if (doc && doc.sourceBinding?.sourceSystem === 'classsignin' && (await isSchoolSynced(domainId, doc.schoolId))) {
+        if ((patch as Record<string, unknown>).studentId !== undefined) {
+            throw new ValidationError('studentId', null, localizedErrorText`来自签到系统的同步学生学号只读，请在签到系统修改后同步`);
+        }
+        if (typeof patch.realName === 'string' && (patch.realName.trim() !== doc.realName || patch.enrollmentYear === undefined)) {
+            throw new ValidationError('realName', null, localizedErrorText`来自签到系统的同步学生姓名只读，请在签到系统修改后同步`);
+        }
+    }
     const $set: Partial<StudentRecord> = {};
     if (typeof patch.realName === 'string') {
         const trimmed = patch.realName.trim();
@@ -1022,6 +1208,9 @@ export async function updateStudent(
 export async function deleteStudent(domainId: string, id: ObjectId): Promise<void> {
     const doc = await studentsColl.findOne({ domainId, _id: id });
     if (!doc) return;
+    if (doc.sourceBinding?.sourceSystem === 'classsignin' && (await isSchoolSynced(domainId, doc.schoolId))) {
+        throw new ValidationError('student', null, localizedErrorText`来自签到系统的同步学生记录不可在 OJ 删除`);
+    }
     if (doc.boundUserId) {
         throw new ValidationError('student', null, localizedErrorText`无法删除已绑定的学生记录，请先解绑`);
     }
@@ -1043,6 +1232,9 @@ export async function deleteTeacherCreatedStudent(
 ): Promise<void> {
     const doc = await studentsColl.findOne({ domainId, _id: recordId });
     if (!doc) return;
+    if (doc.sourceBinding?.sourceSystem === 'classsignin' && (await isSchoolSynced(domainId, doc.schoolId))) {
+        throw new ValidationError('student', null, localizedErrorText`来自签到系统的同步学生记录不可在 OJ 删除`);
+    }
     if (doc.createdBy !== actorUid) {
         throw new ValidationError('student', null, localizedErrorText`这条学生记录不是你新建的，请联系管理员处理`);
     }
@@ -1068,9 +1260,13 @@ export async function deleteTeacherCreatedStudent(
 export async function assignStudentsToGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<ImportGroupReport> {
     const group = await userGroupsColl.findOne({ domainId, _id: groupId });
     if (!group) throw new ValidationError('groupId', null, localizedErrorText`Group not found`);
+    assertLocalGroupMutable(group, '添加成员');
     if (group.archivedAt) throw new ValidationError('groupId', null, localizedErrorText`该用户组已归档，无法添加成员`);
     const selected = new Map(studentRecordIds.map((_id, i) => [_id.toHexString(), { _id, studentId: `第 ${i + 1} 项` }]));
     const { members, ...result } = await attachGroupMembers(group, [...selected.values()]);
+    if (result.attached > 0) {
+        await bumpLocalGroupRevision(domainId, group);
+    }
     return {
         ...result,
         created: 0,
@@ -1087,13 +1283,20 @@ async function removeBoundGroupMembership(uids: number[], groupId: ObjectId) {
 
 export async function removeStudentsFromGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<void> {
     if (studentRecordIds.length === 0) return;
+    const group = await userGroupsColl.findOne({ domainId, _id: groupId });
+    assertLocalGroupMutable(group, '移除成员');
+    let modified = 0;
     await withStudentWrites(studentRecordIds, async () => {
         const filter = { domainId, _id: { $in: studentRecordIds } };
-        await studentsColl.updateMany(filter, { $pull: { groupIds: groupId } });
+        const res = await studentsColl.updateMany(filter, { $pull: { groupIds: groupId } });
+        modified = res.modifiedCount ?? 0;
         const records = await studentsColl.find(filter, { projection: { boundUserId: 1 } }).toArray();
         const uids = records.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
         await removeBoundGroupMembership(uids, groupId);
     });
+    if (group && modified > 0) {
+        await bumpLocalGroupRevision(domainId, group);
+    }
 }
 
 // ─── userBindModel facade ─────────────────────────────────────────────────
@@ -1128,6 +1331,9 @@ export const userBindModel = {
     setGroupTeacherAttachable,
     setGroupOwner,
     clearGroupOwner,
+    setGroupSyncToClassSignin,
+    copyGroupToLocal,
+    isClassSigninReadonlyGroup,
 
     // Students
     importStudents,

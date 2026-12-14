@@ -11,6 +11,7 @@ import {
     buildTeacherGroupDetail,
     buildTeacherGroupList,
     clearTeacherGroupMembers,
+    copyFromSyncedGroup,
     createTeacherGroup,
     deleteOwnStudent,
     deleteTeacherGroup,
@@ -18,11 +19,18 @@ import {
     loadOwnedGroup,
     removeFromTeacherGroup,
     renameTeacherGroup,
+    toggleTeacherGroupSync,
     unarchiveTeacherGroup,
 } from './teacher-groups';
 
 const logger = new Logger('userbind.teacher-groups');
 const RECORD_ID_RE = /^[a-f0-9]{24}$/i;
+
+function parseToggleBoolean(value: unknown, field: string): boolean {
+    if (value === true || value === 'true' || value === '1' || value === 'on') return true;
+    if (value === false || value === 'false' || value === '0' || value === 'off') return false;
+    throw new ValidationError(field, null, localizedErrorText`布尔参数无效`);
+}
 
 function actorOf(handler: Handler): StaffScopeActor {
     const user = handler.user as { _id: number; parentSchoolId?: ObjectId[] };
@@ -67,6 +75,40 @@ class TeacherUserGroupsHandler extends Handler {
             schoolId: group.schoolId.toHexString(),
         });
         this.response.redirect = this.url('teacher_user_group_detail', { groupId: group._id });
+    }
+
+    @param('groupId', Types.ObjectId)
+    @param('name', Types.Any, true)
+    async postCopyFromSynced({ domainId }: { domainId: string }, groupId: ObjectId, name?: unknown) {
+        const actor = actorOf(this);
+        const copied = await copyFromSyncedGroup(domainId, actor, groupId, typeof name === 'string' ? name : undefined);
+        await OplogModel.log(this, 'userbind.teacher_group.copy_from_synced', {
+            uid: actor._id,
+            sourceGroupId: groupId.toHexString(),
+            groupId: copied._id.toHexString(),
+            schoolId: copied.schoolId.toHexString(),
+        });
+        this.response.body = { ok: true, groupId: copied._id.toHexString() };
+        this.response.redirect = this.url('teacher_user_group_detail', { groupId: copied._id });
+    }
+
+    @param('groupId', Types.ObjectId)
+    @param('enabled', Types.Any)
+    async postToggleSync({ domainId }: { domainId: string }, groupId: ObjectId, enabled: unknown) {
+        const normalized = parseToggleBoolean(enabled, 'enabled');
+        const actor = actorOf(this);
+        const updated = await toggleTeacherGroupSync(domainId, actor, groupId, normalized);
+        await OplogModel.log(this, 'userbind.teacher_group.toggle_sync', {
+            uid: actor._id,
+            groupId: groupId.toHexString(),
+            enabled: normalized,
+        });
+        this.response.body = {
+            ok: true,
+            groupId: groupId.toHexString(),
+            syncToClassSignin: updated.syncToClassSignin === true,
+        };
+        this.response.redirect = this.url('teacher_user_groups');
     }
 }
 
@@ -198,6 +240,40 @@ class TeacherUserGroupDetailHandler extends Handler {
         await deleteTeacherGroup(domainId, actor, groupId);
         await OplogModel.log(this, 'userbind.teacher_group.delete', { uid: actor._id, groupId: groupId.toHexString() });
         this.response.redirect = this.url('teacher_user_groups');
+    }
+
+    @param('groupId', Types.ObjectId)
+    @param('enabled', Types.Any)
+    async postToggleSync({ domainId }: { domainId: string }, groupId: ObjectId, enabled: unknown) {
+        const normalized = parseToggleBoolean(enabled, 'enabled');
+        const actor = actorOf(this);
+        const updated = await toggleTeacherGroupSync(domainId, actor, groupId, normalized);
+        await OplogModel.log(this, 'userbind.teacher_group.toggle_sync', {
+            uid: actor._id,
+            groupId: groupId.toHexString(),
+            enabled: normalized,
+        });
+        this.response.body = {
+            ok: true,
+            groupId: groupId.toHexString(),
+            syncToClassSignin: updated.syncToClassSignin === true,
+        };
+        this.response.redirect = this.url('teacher_user_group_detail', { groupId });
+    }
+
+    @param('groupId', Types.ObjectId)
+    @param('name', Types.Any, true)
+    async postCopyFromSynced({ domainId }: { domainId: string }, groupId: ObjectId, name?: unknown) {
+        const actor = actorOf(this);
+        const copied = await copyFromSyncedGroup(domainId, actor, groupId, typeof name === 'string' ? name : undefined);
+        await OplogModel.log(this, 'userbind.teacher_group.copy_from_synced', {
+            uid: actor._id,
+            sourceGroupId: groupId.toHexString(),
+            groupId: copied._id.toHexString(),
+            schoolId: copied.schoolId.toHexString(),
+        });
+        this.response.body = { ok: true, groupId: copied._id.toHexString() };
+        this.response.redirect = this.url('teacher_user_group_detail', { groupId: copied._id });
     }
 }
 

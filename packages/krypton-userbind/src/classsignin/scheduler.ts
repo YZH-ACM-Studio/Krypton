@@ -1,0 +1,202 @@
+import { Logger } from '@hydrooj/utils';
+import type { ObjectId } from 'hydrooj';
+import { classSigninSchoolMappingsColl } from '../db';
+import type { ClassSigninConflict, ClassSigninSyncSummary } from '../types';
+import {
+    getClassSigninConfig,
+    getSyncSummary,
+    isSchoolSynced,
+} from './store';
+import {
+    pushChangedGroupsForDomain,
+    runClassSigninSync,
+    resolveStudentConflict,
+    type PushRunResult,
+    type ResolveConflictInput,
+    type SyncRunResult,
+} from './sync-engine';
+
+const logger = new Logger('userbind.classsignin.scheduler');
+
+export interface SchedulerContextLike {
+    on?: (event: string, listener: () => void) => unknown;
+    effect?: (callback: () => () => void) => unknown;
+}
+
+const activeSyncLocks = new Map<string, Promise<SyncRunResult>>();
+const activePushLocks = new Map<string, Promise<PushRunResult>>();
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let schedulerRunning = false;
+
+export function isSyncRunning(domainId = 'system'): boolean {
+    return activeSyncLocks.has(domainId);
+}
+
+export async function runSyncNow(
+    domainId = 'system',
+    options: { forceFullSnapshot?: boolean; coalesce?: boolean } = {},
+): Promise<SyncRunResult> {
+    const config = getClassSigninConfig();
+    if (config.mode === 'disabled') {
+        return {
+            status: 'disabled',
+            mode: 'disabled',
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: null,
+            error: null,
+        };
+    }
+
+    const existing = activeSyncLocks.get(domainId);
+    if (existing) {
+        if (options.coalesce) {
+            return {
+                status: 'busy',
+                mode: config.mode,
+                pullKind: 'none',
+                pulledEntities: 0,
+                appliedStudents: 0,
+                autoBoundStudents: 0,
+                conflictsCreated: 0,
+                appliedGroups: 0,
+                archivedGroups: 0,
+                pushedGroups: 0,
+                pushFailedGroups: 0,
+                shadowReport: null,
+                error: null,
+            };
+        }
+        await existing.catch(() => undefined);
+    }
+
+    const task = (async () => {
+        const pushWait = activePushLocks.get(domainId);
+        if (pushWait) await pushWait.catch(() => undefined);
+        return await runClassSigninSync(domainId, {
+            forceFullSnapshot: options.forceFullSnapshot,
+        });
+    })();
+
+    activeSyncLocks.set(domainId, task);
+    try {
+        return await task;
+    } finally {
+        if (activeSyncLocks.get(domainId) === task) {
+            activeSyncLocks.delete(domainId);
+        }
+    }
+}
+
+export async function runPushPassNow(domainId = 'system', groupId?: ObjectId): Promise<PushRunResult> {
+    const config = getClassSigninConfig();
+    if (config.mode !== 'enabled' || !config.pushEnabled) {
+        return { status: 'disabled', scanned: 0, pushed: 0, failed: 0, skipped: 0 };
+    }
+
+    const previous = activePushLocks.get(domainId);
+    const task = (async () => {
+        if (previous) await previous.catch(() => undefined);
+        return await pushChangedGroupsForDomain(domainId, { groupId });
+    })();
+    activePushLocks.set(domainId, task);
+    try {
+        return await task;
+    } finally {
+        if (activePushLocks.get(domainId) === task) {
+            activePushLocks.delete(domainId);
+        }
+    }
+}
+
+export function enqueueGroupPush(domainId = 'system', groupId?: ObjectId): void {
+    const config = getClassSigninConfig();
+    if (config.mode !== 'enabled' || !config.pushEnabled) return;
+
+    const timer = setTimeout(() => {
+        runPushPassNow(domainId, groupId).catch((err) => {
+            logger.warn('domain=%s stage=enqueue_group_push error=%s', domainId, err instanceof Error ? err.message : String(err));
+        });
+    }, 0);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref();
+    }
+}
+
+async function listActiveSyncDomains(): Promise<string[]> {
+    const domains = await classSigninSchoolMappingsColl.distinct('domainId', { enabled: true });
+    if (domains.length === 0) return ['system'];
+    return domains.map((d) => String(d));
+}
+
+async function runPeriodicTick(): Promise<void> {
+    const config = getClassSigninConfig();
+    if (config.mode === 'disabled') return;
+    const domains = await listActiveSyncDomains();
+    for (const domainId of domains) {
+        await runSyncNow(domainId, { coalesce: true });
+    }
+}
+
+function scheduleNextPoll(): void {
+    if (!schedulerRunning) return;
+    const intervalMs = getClassSigninConfig().pollIntervalSeconds * 1000;
+    pollTimer = setTimeout(() => {
+        pollTimer = null;
+        runPeriodicTick()
+            .catch((err) => {
+                logger.warn('periodic sync tick failed: %s', err instanceof Error ? err.message : String(err));
+            })
+            .finally(() => {
+                scheduleNextPoll();
+            });
+    }, intervalMs);
+    if (typeof (pollTimer as { unref?: () => void }).unref === 'function') {
+        (pollTimer as { unref: () => void }).unref();
+    }
+}
+
+export function startClassSigninScheduler(ctx?: SchedulerContextLike): () => void {
+    if (schedulerRunning) return stopClassSigninScheduler;
+    schedulerRunning = true;
+
+    const kickOff = () => {
+        if (!schedulerRunning) return;
+        if (getClassSigninConfig().mode !== 'disabled') {
+            runPeriodicTick().catch((err) => {
+                logger.warn('initial sync tick failed: %s', err instanceof Error ? err.message : String(err));
+            });
+        }
+        if (!pollTimer) scheduleNextPoll();
+    };
+
+    if (ctx?.on) {
+        ctx.on('app/started', kickOff);
+    } else {
+        scheduleNextPoll();
+    }
+
+    if (ctx?.effect) {
+        ctx.effect(() => stopClassSigninScheduler);
+    }
+
+    return stopClassSigninScheduler;
+}
+
+export function stopClassSigninScheduler(): void {
+    schedulerRunning = false;
+    if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+    }
+}
+
+export { getSyncSummary, isSchoolSynced, resolveStudentConflict };
+export type { ClassSigninConflict, ClassSigninSyncSummary, PushRunResult, ResolveConflictInput, SyncRunResult };

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import * as YAML from 'yaml';
+import type { FileUploaderProps } from '../src/components/uploader';
 import { ProblemConfigEditor } from '../src/pages/problem-config-editor';
 
 vi.mock('../src/components/krypton-ide', () => ({
@@ -8,7 +9,44 @@ vi.mock('../src/components/krypton-ide', () => ({
     <textarea aria-label="YAML" value={value} onChange={(e) => onValueChange(e.target.value)} />
   ),
 }));
-vi.mock('../src/components/uploader', () => ({ FileUploader: () => null }));
+vi.mock('../src/components/uploader', () => ({
+  FileUploader: ({ onUploaded, onBatchComplete }: FileUploaderProps) => (
+    <div>
+      <button
+        type="button"
+        onClick={() => {
+          onUploaded?.('3.in', {
+            ok: true,
+            operation: 'upload_file',
+            type: 'testdata',
+            filename: '3.in',
+            structureRevision: 2,
+            testdata: [...files, { name: '3.in', size: 12 }, { name: '3.out', size: 8 }],
+          });
+          onBatchComplete?.();
+        }}
+      >
+        模拟上传普通测试数据
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          onUploaded?.('config.yaml', {
+            ok: true,
+            operation: 'upload_file',
+            type: 'testdata',
+            filename: 'config.yaml',
+            structureRevision: 3,
+            testdata: [...files, { name: 'config.yaml', size: 40 }],
+          });
+          onBatchComplete?.();
+        }}
+      >
+        模拟上传覆写配置
+      </button>
+    </div>
+  ),
+}));
 
 const files = ['CONFIG.YML', '1.in', '1.out', '2.in', '2.out', 'helper.h'].map((name) => ({ name }));
 const cases = [{ input: '1.in', output: '1.out', score: 90, hint: '检查边界', hintPublic: false }, { input: '2.in', output: '2.out', score: 10 }];
@@ -136,5 +174,46 @@ describe('评测配置编辑', () => {
     expect(fetch).not.toHaveBeenCalled();
     fireEvent.change(editor, { target: { value: YAML.stringify(source) } });
     expect(save).toBeEnabled();
+  });
+
+  it('上传普通测试数据时原位更新文件池并保留未保存 YAML，仅覆写 config.yaml 时提示刷新', async () => {
+    const fetch = vi.fn(() => Promise.resolve(Response.json({ ok: true, active: [], canOverride: false })));
+    vi.stubGlobal('fetch', fetch);
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadSpy },
+    });
+    try {
+      render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(source)} />);
+      // Make an unsaved edit before uploading
+      fireEvent.change(screen.getByPlaceholderText('默认 1'), { target: { value: '3' } });
+      expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+
+      fireEvent.click(screen.getByRole('button', { name: '上传' }));
+      fireEvent.click(await screen.findByRole('button', { name: '模拟上传普通测试数据' }));
+      fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0]);
+
+      // New files appear immediately in pool without reloading, and unsaved edit stays intact
+      expect(screen.getByText('3.in')).toBeInTheDocument();
+      expect(screen.getByText('3.out')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText('默认 1')).toHaveValue(3);
+      expect(screen.queryByRole('button', { name: '刷新加载最新配置' })).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // Uploading config.yaml warns and provides an explicit refresh button instead of silently discarding edits
+      fireEvent.click(screen.getByRole('button', { name: '上传' }));
+      fireEvent.click(await screen.findByRole('button', { name: '模拟上传覆写配置' }));
+      fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0]);
+      const refreshBtn = screen.getByRole('button', { name: '刷新加载最新配置' });
+      expect(refreshBtn).toBeInTheDocument();
+      expect(reloadSpy).not.toHaveBeenCalled();
+      fireEvent.click(refreshBtn);
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
   });
 });

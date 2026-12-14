@@ -390,6 +390,8 @@ export interface MarkdownEditorProps {
     endpoint: string;
     meta?: Record<string, string>;
     makeUrl?: (filename: string) => string;
+    /** Optional queue wrapper to serialize paste uploads (e.g. per-problem revision lock). */
+    enqueue?: <T>(task: () => Promise<T>) => Promise<T>;
     /** Authorize this upload and return any operation-bound form fields. */
     authorize?: () => Promise<Record<string, string> | false>;
     onUploading?: (active: boolean) => void;
@@ -427,6 +429,7 @@ export function MarkdownEditor({
   const [uploadError, setUploadError] = useState('');
   const sourceRef = useRef(source);
   const externalValueRef = useRef(value);
+  const queuedPasteCursorRef = useRef<{ source: string; offset: number } | null>(null);
   const antiAiMarkersRef = useRef(antiAiMarkers);
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -526,6 +529,7 @@ export function MarkdownEditor({
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      queuedPasteCursorRef.current = null;
       commitSource(e.target.value);
     },
     [commitSource],
@@ -551,11 +555,13 @@ export function MarkdownEditor({
   );
 
   const replaceInsertedText = useCallback(
-    (needle: string, replacement: string) => {
+    (needle: string, replacement: string): { nextSource: string; nextCursor: number } | null => {
       const current = sourceRef.current;
       const index = current.indexOf(needle);
-      if (index < 0) return;
-      commitSource(current.slice(0, index) + replacement + current.slice(index + needle.length));
+      if (index < 0) return null;
+      const nextSource = current.slice(0, index) + replacement + current.slice(index + needle.length);
+      commitSource(nextSource);
+      return { nextSource, nextCursor: index + replacement.length };
     },
     [commitSource],
   );
@@ -571,50 +577,69 @@ export function MarkdownEditor({
 
       e.preventDefault();
       const ta = e.currentTarget;
-      const start = ta.selectionStart ?? sourceRef.current.length;
-      const end = ta.selectionEnd ?? start;
       setUploadError('');
       const ext = imageExtension(file.type);
       const token = makeUploadToken();
       const filename = `${token}.${ext}`;
       const placeholder = `![image](uploading-${token})`;
-      const original = sourceRef.current;
       pasteUpload.onUploading?.(true);
+
+      const runUpload = async () => {
+        const original = sourceRef.current;
+        const queuedCursor =
+          queuedPasteCursorRef.current && queuedPasteCursorRef.current.source === original
+            ? queuedPasteCursorRef.current.offset
+            : null;
+        queuedPasteCursorRef.current = null;
+        const start = queuedCursor ?? (ta.selectionStart ?? original.length);
+        const end = queuedCursor ?? (ta.selectionEnd ?? start);
+        try {
+          const authorization = pasteUpload.authorize ? await pasteUpload.authorize() : undefined;
+          if (authorization === false) return;
+          if (original !== sourceRef.current) throw new Error('粘贴位置已变化，请在新位置重新粘贴图片。');
+          commitSource(original.slice(0, start) + placeholder + original.slice(end));
+          requestAnimationFrame(() => {
+            ta.focus();
+            ta.selectionStart = ta.selectionEnd = start + placeholder.length;
+          });
+
+          const form = new FormData();
+          for (const [key, val] of Object.entries(pasteUpload.meta || {})) form.append(key, val);
+          for (const [key, val] of Object.entries(authorization || {})) form.set(key, val);
+          if (!form.has('operation')) form.append('operation', 'upload_file');
+          if (!form.has('filename')) form.append('filename', filename);
+          form.append('file', file, filename);
+
+          const res = await fetchHydroResponse(
+            pasteUpload.endpoint,
+            {
+              method: 'POST',
+              body: form,
+              credentials: 'same-origin',
+              headers: { Accept: 'application/json' },
+            },
+            '图片上传失败',
+          );
+          if (!res.ok) throw new Error(await readHydroResponseError(res, '图片上传失败'));
+          await pasteUpload.onUploaded?.(res, filename);
+          const url = pasteUpload.makeUrl ? pasteUpload.makeUrl(filename) : filename;
+          const replaced = replaceInsertedText(placeholder, `![image](${url})`);
+          if (replaced) {
+            queuedPasteCursorRef.current = { source: replaced.nextSource, offset: replaced.nextCursor };
+            requestAnimationFrame(() => {
+              ta.selectionStart = ta.selectionEnd = replaced.nextCursor;
+            });
+          }
+        } catch (err) {
+          console.error('Markdown image upload failed', err);
+          replaceInsertedText(placeholder, original.slice(start, end));
+          setUploadError(err instanceof Error ? err.message : '图片上传失败');
+        }
+      };
+
       try {
-        const authorization = pasteUpload.authorize ? await pasteUpload.authorize() : undefined;
-        if (authorization === false) return;
-        if (original !== sourceRef.current) throw new Error('粘贴位置已变化，请在新位置重新粘贴图片。');
-        commitSource(original.slice(0, start) + placeholder + original.slice(end));
-        requestAnimationFrame(() => {
-          ta.focus();
-          ta.selectionStart = ta.selectionEnd = start + placeholder.length;
-        });
-
-        const form = new FormData();
-        for (const [key, val] of Object.entries(pasteUpload.meta || {})) form.append(key, val);
-        for (const [key, val] of Object.entries(authorization || {})) form.set(key, val);
-        if (!form.has('operation')) form.append('operation', 'upload_file');
-        if (!form.has('filename')) form.append('filename', filename);
-        form.append('file', file, filename);
-
-        const res = await fetchHydroResponse(
-          pasteUpload.endpoint,
-          {
-            method: 'POST',
-            body: form,
-            credentials: 'same-origin',
-            headers: { Accept: 'application/json' },
-          },
-          '图片上传失败',
-        );
-        if (!res.ok) throw new Error(await readHydroResponseError(res, '图片上传失败'));
-        await pasteUpload.onUploaded?.(res, filename);
-        const url = pasteUpload.makeUrl ? pasteUpload.makeUrl(filename) : filename;
-        replaceInsertedText(placeholder, `![image](${url})`);
-      } catch (err) {
-        console.error('Markdown image upload failed', err);
-        replaceInsertedText(placeholder, original.slice(start, end));
-        setUploadError(err instanceof Error ? err.message : '图片上传失败');
+        if (pasteUpload.enqueue) await pasteUpload.enqueue(runUpload);
+        else await runUpload();
       } finally {
         pasteUpload.onUploading?.(false);
       }

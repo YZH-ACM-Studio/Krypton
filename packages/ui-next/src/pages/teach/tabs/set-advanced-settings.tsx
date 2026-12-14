@@ -411,6 +411,54 @@ function NumberField({
     </Field>
   );
 }
+interface AutosaveDraftIssue {
+  area: 'basic' | 'time' | 'draw' | 'other';
+  category: Category | null;
+  message: string;
+}
+
+function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): AutosaveDraftIssue | null {
+  const basic = draft.basic;
+  if (basic) {
+    if (!/^.{1,64}$/.test(basic.title.trim())) {
+      return { area: 'basic', category: 'basic', message: '请填写 1 到 64 个字符的题目集名称，填写完成后将自动保存。' };
+    }
+    if ((basic.beginAt === null) !== (basic.endAt === null)) {
+      return { area: 'time', category: 'answer', message: '请填写完整的开放和结束时间，填写完成后将自动保存。' };
+    }
+    if (
+      basic.beginAt !== null &&
+      basic.endAt !== null &&
+      (!Number.isFinite(Date.parse(basic.beginAt)) ||
+        !Number.isFinite(Date.parse(basic.endAt)) ||
+        Date.parse(basic.beginAt) >= Date.parse(basic.endAt))
+    ) {
+      return { area: 'time', category: 'answer', message: '结束时间须晚于开放时间，修正后将自动保存。' };
+    }
+  }
+  const draw = draft.settings.draw;
+  if (draw.enabled) {
+    const entries = draw.quotas ? Object.entries(draw.quotas) : [];
+    const hasValidQuota = entries.length > 0 && entries.every(([, count]) => typeof count === 'number' && Number.isSafeInteger(count) && count >= 1);
+    if (!hasValidQuota) {
+      return { area: 'draw', category: 'advanced', message: '请至少填写一种题型的抽取数量，填写完成后将自动保存。' };
+    }
+  }
+  try {
+    settingsRequest(
+      {
+        ...draft,
+        settings: { ...draft.settings, late: initial.settings.late },
+        tiers: tiersOf(initial.settings),
+      },
+      initial,
+    );
+  } catch (caught: unknown) {
+    return { area: 'other', category: null, message: `${errorText(caught)} 请补全后再自动保存。` };
+  }
+  return null;
+}
+
 export function SetSettingsTab({ payload, onSaved }: { payload: TeachWorkbenchPayload; onSaved?: (result: SettingsResponse) => void }) {
   const { setTabDirty } = useWorkbenchDirty();
   const onDirtyChange = useCallback((dirty: boolean) => setTabDirty('settings', dirty), [setTabDirty]);
@@ -581,15 +629,16 @@ export function SetAdvancedSettings({
       if (mounted.current) setSaving(false);
     }
   }
+  const draftIssue = dirty && loaded && draft ? autosaveDraftIssue(draft, loaded) : null;
   const saveRef = useRef(save);
   saveRef.current = save;
   useEffect(() => {
-    if (!dirty || saving || error) return;
+    if (!dirty || saving || error || draftIssue) return;
     const timer = window.setTimeout(() => {
       void saveRef.current();
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [dirty, fingerprint, saving, error]);
+  }, [dirty, fingerprint, saving, error, draftIssue]);
 
   if (!loaded || !draft) {
  return (
@@ -641,9 +690,10 @@ export function SetAdvancedSettings({
           items={CATEGORIES.map((item) => ({ ...item }))}
         />
         <p role="status" className="text-xs text-fg-muted">
-          {saving ? '正在保存…' : error ? '保存未完成' : dirty ? '等待自动保存…' : '所有更改已保存'}
+          {saving ? '正在保存…' : error ? '保存未完成' : draftIssue ? '待补全后自动保存' : dirty ? '等待自动保存…' : '所有更改已保存'}
         </p>
       </div>
+      {draftIssue && draftIssue.category !== category ? <p className="text-xs text-warning-fg">{draftIssue.message}</p> : null}
       {error ? (
         <Alert
           tone="danger"
@@ -698,6 +748,7 @@ export function SetAdvancedSettings({
                   onChange={(hidden) => update({ ...draft, basic: { ...basic, hidden } })}
                 />
               </div>
+              {draftIssue?.area === 'basic' ? <p className="mt-3 text-xs text-warning-fg">{draftIssue.message}</p> : null}
             </Panel>
           ) : null}
           {basic ? (
@@ -773,6 +824,7 @@ export function SetAdvancedSettings({
                 onChange={(requireFullWindow) => patch({ ...current, personalLimit: { ...current.personalLimit, requireFullWindow } })}
               />
             </div>
+            {draftIssue?.area === 'time' ? <p className="mt-3 text-xs text-warning-fg">{draftIssue.message}</p> : null}
           </Panel>
           <Panel title="作答方式">
             <div className={GRID}>
@@ -1035,6 +1087,7 @@ export function SetAdvancedSettings({
                   </div>
                 </>
               ) : null}
+              {draftIssue?.area === 'draw' ? <p className="text-xs text-warning-fg">{draftIssue.message}</p> : null}
             </div>
           </Panel>
           <Panel title="竞赛与赛后">

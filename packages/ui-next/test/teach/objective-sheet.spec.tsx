@@ -1051,6 +1051,44 @@ describe('objective quick-create sheet', () => {
     }
   });
 
+  it('hides score and skips parseScore validation for practice while keeping strict score validation for exam and homework', async () => {
+    const user = userEvent.setup();
+    reply(successBody(77, 'true_false'));
+    const practiceHandle = renderSheet({
+      type: 'practice',
+      initialKind: 'true_false',
+      defaultScore: () => null,
+    });
+    expect([...document.querySelectorAll('label')].some((label) => (label.textContent ?? '').includes('分值'))).toBe(false);
+    await replaceValue(user, stemControl(), '练习题不需要分值');
+    await clickSave(user);
+    const form = await postedForm();
+    expectCreate(form, '/problem/create/true-false');
+    await waitFor(() => expect(practiceHandle.onCreated).toHaveBeenCalledTimes(1));
+    expect(practiceHandle.onCreated.mock.calls[0]?.[0]).toEqual(createdItem({
+      docId: 77,
+      title: '练习题不需要分值',
+      kind: 'true_false',
+      score: null,
+    }));
+    practiceHandle.unmount();
+
+    for (const type of ['exam', 'homework'] as const) {
+      captured.length = 0;
+      const scoredHandle = renderSheet({
+        type,
+        initialKind: 'true_false',
+        defaultScore: () => null,
+      });
+      expect(scoreControl()).toBeInTheDocument();
+      await replaceValue(user, stemControl(), `${type} 需要分值`);
+      await clickSave(user);
+      await expectNoPostText('分值必须是 1 到 1000 的整数。');
+      expect(scoredHandle.onCreated).not.toHaveBeenCalled();
+      scoredHandle.unmount();
+    }
+  });
+
   it('places an empty stem alert outside the sheet body and before save', async () => {
     const user = userEvent.setup();
     const handle = renderSheet();

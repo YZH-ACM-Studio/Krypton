@@ -38,6 +38,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
+import { domainPath } from '@/lib/domain-path';
 import { getJson, postJson } from '@/pages/teach/api';
 import { ProjectionOverlay } from './projection-overlay';
 import { PortraitScatterChart, type PortraitAnonymousPoint } from './scatter-chart';
@@ -250,7 +251,18 @@ export function CoursePortraitTab({
         payload,
         '保存学情画像配置失败',
       );
-      applyPortraitResponse(parseTeacherPortraitResponse(raw));
+      const parsed = parseTeacherPortraitResponse(raw);
+      const isDisplayOnlyUpdate = patch.sources === undefined && patch.requestedK === undefined;
+      if (isDisplayOnlyUpdate && data.candidateSources.length > 0) {
+        const nextByTid = new Map(parsed.candidateSources.map((src) => [src.tid, src]));
+        const mergedCandidates = [
+          ...parsed.candidateSources,
+          ...data.candidateSources.filter((src) => !nextByTid.has(src.tid)),
+        ];
+        applyPortraitResponse({ ...parsed, candidateSources: mergedCandidates });
+      } else {
+        applyPortraitResponse(parsed);
+      }
     } catch (err: unknown) {
       setError(err instanceof Error && err.message ? err.message : '保存学情画像配置失败');
     } finally {
@@ -411,7 +423,7 @@ export function CoursePortraitTab({
                     课堂投屏
                   </Button>
                   <Button asChild variant="secondary" size="sm">
-                    <a href={`/course/${encodeURIComponent(courseId)}/portrait.csv`}>
+                    <a href={domainPath(`/course/${encodeURIComponent(courseId)}/portrait.csv`)}>
                       <Download className="size-4" />
                       导出 CSV
                     </a>

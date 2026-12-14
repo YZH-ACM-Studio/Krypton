@@ -6,10 +6,11 @@
  *   - admin_collect_edit.html  → AdminCollectEditPage  (create + edit)
  *   - admin_collect_stats.html → AdminCollectStatsPage
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArrowLeft, Bell, FileDown, FolderUp, Plus, Save, Trash2 } from 'lucide-react';
 import { DomainUserSearchOption, domainUserSearchLabel, loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
 import { ModuleWorkspace, type ModuleWorkspaceNavItem } from '@/components/management/module-workspace';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -27,6 +28,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { downloadZip, type ZipDownloadTarget } from '@/lib/download-zip';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import {
@@ -39,20 +41,21 @@ import {
   type CollectPackLayout,
 } from '@/pages/collect/name-format';
 
-const COLLECT_WORKSPACE_NAV = [
-  {
-    key: 'list',
-    label: '列表',
-    href: '/admin/collect',
-    templateNames: ['admin_collect.html', 'admin_collect_edit.html', 'admin_collect_stats.html'],
-  },
-] satisfies readonly ModuleWorkspaceNavItem[];
-
-const COLLECT_WORKSPACE_PROPS = {
-  moduleTitle: '文件收集',
-  navItems: COLLECT_WORKSPACE_NAV,
-  bypassPrivGate: true,
-} as const;
+function collectWorkspaceProps() {
+  const navItems: readonly ModuleWorkspaceNavItem[] = [
+    {
+      key: 'list',
+      label: '列表',
+      href: domainPath('/admin/collect'),
+      templateNames: ['admin_collect.html', 'admin_collect_edit.html', 'admin_collect_stats.html'],
+    },
+  ];
+  return {
+    moduleTitle: '文件收集',
+    navItems,
+    bypassPrivGate: true,
+  } as const;
+}
 
 const ALLOWED_EXTS = ['pdf', 'docx', 'zip', 'png', 'jpg'] as const;
 type AllowedExt = (typeof ALLOWED_EXTS)[number];
@@ -551,8 +554,8 @@ function parseProgressFile(value: unknown, slots: SlotDraft[], requestId: string
     typeof rec.slotTitle === 'string' && rec.slotTitle ? rec.slotTitle : slots.find((slot) => slot.id === slotId)?.title || slotId;
   const url =
     typeof rec.url === 'string' && rec.url.trim()
-      ? rec.url.trim()
-      : `/admin/collect/${encodeURIComponent(requestId)}/file/${encodeURIComponent(fileId)}`;
+      ? domainPath(rec.url.trim())
+      : domainPath(`/admin/collect/${encodeURIComponent(requestId)}/file/${encodeURIComponent(fileId)}`);
   const file: ProgressFile = {
     slotId,
     slotTitle,
@@ -780,18 +783,19 @@ function CollaboratorSelect({
 export function AdminCollectListPage() {
   const bs = useBootstrap();
   const data = parseListPageData(bs.page.data, bs.user.id);
+  const collectBase = domainPath('/admin/collect');
 
   return (
     <ModuleWorkspace
-      {...COLLECT_WORKSPACE_PROPS}
+      {...collectWorkspaceProps()}
       title="文件收集"
       description="圈班级、设槽位和截止时间；学生按槽交文件。不打分、不退回。"
       actions={
         data.canCreate ? (
           <div className="flex flex-wrap gap-2">
-          {data.canCreateSigning && <Button asChild variant="outline"><a href="/admin/collect/sign/new">新建文档签署</a></Button>}
+          {data.canCreateSigning && <Button asChild variant="outline"><a href={domainPath('/admin/collect/sign/new')}>新建文档签署</a></Button>}
           <Button asChild variant="primary">
-            <a href="/admin/collect/create">
+            <a href={domainPath('/admin/collect/create')}>
               <Plus className="mr-1 size-4" />
               新建
             </a>
@@ -824,7 +828,7 @@ export function AdminCollectListPage() {
                 data.requests.map((item) => (
                   <TableRow key={item._id}>
                     <TableCell className="min-w-0">
-                      <a href={`/admin/collect/${item._id}/edit`} className="block min-w-0 break-words font-medium text-fg hover:underline">
+                      <a href={domainPath(`/admin/collect/${item._id}/edit`)} className="block min-w-0 break-words font-medium text-fg hover:underline">
                         {item.title}
                       </a>
                     </TableCell>
@@ -840,16 +844,16 @@ export function AdminCollectListPage() {
                     </TableCell>
                     <TableCell className="min-w-0">
                       <TableActions className="flex-wrap">
-                        <TableAction href={`/admin/collect/${item._id}/edit`}>编辑</TableAction>
-                        <TableAction href={`/admin/collect/${item._id}`}>进度</TableAction>
+                        <TableAction href={domainPath(`/admin/collect/${item._id}/edit`)}>编辑</TableAction>
+                        <TableAction href={domainPath(`/admin/collect/${item._id}`)}>进度</TableAction>
                         {item.canEdit && item.status === 'draft' ? (
-                          <TableAction formAction="/admin/collect" hidden={{ operation: 'publish', id: item._id }}>
+                          <TableAction formAction={collectBase} hidden={{ operation: 'publish', id: item._id }}>
                             发布
                           </TableAction>
                         ) : null}
                         {item.canEdit && item.status === 'published' ? (
                           <TableAction
-                            formAction="/admin/collect"
+                            formAction={collectBase}
                             hidden={{ operation: 'close', id: item._id }}
                             confirm="关闭后学生不能再交文件。"
                           >
@@ -857,13 +861,13 @@ export function AdminCollectListPage() {
                           </TableAction>
                         ) : null}
                         {item.canEdit && item.status === 'closed' && Date.parse(item.dueAt) > Date.now() ? (
-                          <TableAction formAction="/admin/collect" hidden={{ operation: 'reopen', id: item._id }}>
+                          <TableAction formAction={collectBase} hidden={{ operation: 'reopen', id: item._id }}>
                             重新开放
                           </TableAction>
                         ) : null}
                         {item.canEdit && !item.hasFiles && item.status !== 'archived' ? (
                           <TableAction
-                            formAction="/admin/collect"
+                            formAction={collectBase}
                             hidden={{ operation: 'delete', id: item._id }}
                             icon={Trash2}
                             variant="destructive"
@@ -873,7 +877,7 @@ export function AdminCollectListPage() {
                         ) : null}
                         {item.canEdit && item.hasFiles && item.status !== 'archived' ? (
                           <TableAction
-                            formAction="/admin/collect"
+                            formAction={collectBase}
                             hidden={{ operation: 'archive', id: item._id }}
                             icon={Archive}
                             hint="归档"
@@ -920,6 +924,7 @@ export function AdminCollectEditPage() {
   const [chapterId, setChapterId] = useState(initial?.courseRef?.chapterId || data.chapter || '');
   const [requireCourseExamComplete, setRequireCourseExamComplete] = useState(initial?.requireCourseExamComplete === true);
   const [tab, setTab] = useState<'basic' | 'audience' | 'files' | 'course'>('basic');
+  const [formError, setFormError] = useState('');
   const [maxFileMib, setMaxFileMib] = useState(bytesToMib(initial?.maxFileBytes || HARD_MAX_FILE_BYTES));
   const [maxTotalMib, setMaxTotalMib] = useState(bytesToMib(initial?.maxTotalBytes || HARD_MAX_TOTAL_BYTES));
   const [maxFiles, setMaxFiles] = useState(initial?.maxFiles || HARD_MAX_FILES);
@@ -991,8 +996,32 @@ export function AdminCollectEditPage() {
     [data.groups, schoolId, groupIds],
   );
   const selectedCourse = data.courses.find((course) => course._id === courseId) || null;
-  const formAction = isEdit ? `/admin/collect/${initial._id}/edit` : '/admin/collect/create';
+  const collectBase = domainPath('/admin/collect');
+  const formAction = domainPath(isEdit ? `/admin/collect/${initial._id}/edit` : '/admin/collect/create');
   const status = initial?.status || 'draft';
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    const missing: string[] = [];
+    let focusId = '';
+    if (!title.trim()) {
+      missing.push('标题');
+      focusId = 'collect-title';
+    }
+    if (!dueAt.trim()) {
+      missing.push('截止时间');
+      if (!focusId) focusId = 'collect-due';
+    }
+    if (missing.length > 0) {
+      event.preventDefault();
+      setTab('basic');
+      setFormError(`请先在「基本」页签填写：${missing.join('、')}。`);
+      requestAnimationFrame(() => {
+        document.getElementById(focusId)?.focus();
+      });
+      return;
+    }
+    setFormError('');
+  }
 
   function updateSlot(slotId: string, patch: Partial<SlotDraft>) {
     if (slotsLocked || !canEdit) return;
@@ -1024,20 +1053,21 @@ export function AdminCollectEditPage() {
 
   return (
     <ModuleWorkspace
-      {...COLLECT_WORKSPACE_PROPS}
+      {...collectWorkspaceProps()}
       hideNav
       title={isEdit ? '编辑文件收集' : '新建文件收集'}
       description={isEdit ? '修改说明和截止时间；已有人提交后不能改槽位或上限。' : '先保存草稿，圈好同校班级后再发布。'}
       actions={
         <Button asChild variant="secondary">
-          <a href="/admin/collect">
+          <a href={collectBase}>
             <ArrowLeft />
             返回列表
           </a>
         </Button>
       }
     >
-      <form method="post" action={formAction} className="space-y-4">
+      <form method="post" action={formAction} noValidate onSubmit={handleSubmit} className="space-y-4">
+        {formError ? <Alert tone="danger">{formError}</Alert> : null}
         {isEdit ? <input type="hidden" name="id" value={initial._id} /> : null}
         {isEdit ? <input type="hidden" name="revision" value={String(initial.revision)} /> : null}
         <input type="hidden" name="slots" value={JSON.stringify(serializeSlots(slots))} />
@@ -1075,7 +1105,10 @@ export function AdminCollectEditPage() {
                   id="collect-title"
                   name="title"
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    if (formError) setFormError('');
+                  }}
                   required
                   disabled={!canEdit}
                   placeholder="例如：第 3 周实验报告"
@@ -1098,7 +1131,10 @@ export function AdminCollectEditPage() {
                   name="dueAt"
                   type="datetime-local"
                   value={dueAt}
-                  onChange={(e) => setDueAt(e.target.value)}
+                  onChange={(e) => {
+                    setDueAt(e.target.value);
+                    if (formError) setFormError('');
+                  }}
                   required
                   disabled={!canEdit}
                   className="min-h-10"
@@ -1444,7 +1480,7 @@ export function AdminCollectEditPage() {
         {canEdit ? (
           <div className="flex flex-wrap justify-end gap-2 border-t border-line pt-4">
             <Button type="button" variant="ghost" asChild>
-              <a href="/admin/collect">取消</a>
+              <a href={collectBase}>取消</a>
             </Button>
             <Button type="submit" name="operation" value={isEdit ? 'update' : 'create'} variant={!isEdit || status === 'draft' ? 'secondary' : 'primary'}>
               <Save />
@@ -1527,6 +1563,8 @@ export function AdminCollectStatsPage() {
 
   const currentRows = data.rows.filter((row) => !row.leftGroup);
   const leftGroupRows = data.rows.filter((row) => row.leftGroup);
+  const collectBase = domainPath('/admin/collect');
+  const collectRequestUrl = domainPath(`/admin/collect/${encodeURIComponent(data.request._id)}`);
 
   async function packDownload() {
     if (packing) return;
@@ -1534,7 +1572,7 @@ export function AdminCollectStatsPage() {
     setPackError(null);
     try {
       const response = await fetchHydroResponse(
-        `/admin/collect/${encodeURIComponent(data.request._id)}/pack`,
+        domainPath(`/admin/collect/${encodeURIComponent(data.request._id)}/pack`),
         {
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
@@ -1558,7 +1596,7 @@ export function AdminCollectStatsPage() {
 
   return (
     <ModuleWorkspace
-      {...COLLECT_WORKSPACE_PROPS}
+      {...collectWorkspaceProps()}
       title={`进度 — ${data.request.title}`}
       description={
         <span>
@@ -1567,7 +1605,7 @@ export function AdminCollectStatsPage() {
       }
       actions={
         <Button asChild variant="secondary">
-          <a href="/admin/collect">
+          <a href={collectBase}>
             <ArrowLeft />
             返回列表
           </a>
@@ -1579,7 +1617,7 @@ export function AdminCollectStatsPage() {
         className="sticky top-0 z-10 flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-line bg-surface p-2 shadow-xs"
       >
         {data.canNudge ? (
-          <form method="post" action={`/admin/collect/${data.request._id}`}>
+          <form method="post" action={collectRequestUrl}>
             <input type="hidden" name="operation" value="nudge" />
             <Button type="submit" variant="secondary" disabled={data.missingCount === 0}>
               <Bell />
@@ -1596,7 +1634,7 @@ export function AdminCollectStatsPage() {
         {data.request.canEdit && !data.hasFiles && data.request.status !== 'archived' ? (
           <form
             method="post"
-            action={`/admin/collect/${data.request._id}`}
+            action={collectRequestUrl}
             onSubmit={(event) => {
               void confirmFormSubmit(event, `确定删除文件收集「${data.request.title}」？`, { destructive: true });
             }}
@@ -1611,7 +1649,7 @@ export function AdminCollectStatsPage() {
         {data.request.canEdit && data.hasFiles && data.request.status !== 'archived' ? (
           <form
             method="post"
-            action={`/admin/collect/${data.request._id}`}
+            action={collectRequestUrl}
             onSubmit={(event) => {
               void confirmFormSubmit(event, `归档「${data.request.title}」后不能再收文件，已交文件保留。`, { destructive: true });
             }}
@@ -1625,7 +1663,7 @@ export function AdminCollectStatsPage() {
         ) : null}
         {data.request.canEdit ? (
           <Button asChild variant="secondary">
-            <a href={`/admin/collect/${data.request._id}/edit`}>编辑</a>
+            <a href={domainPath(`/admin/collect/${encodeURIComponent(data.request._id)}/edit`)}>编辑</a>
           </Button>
         ) : null}
       </div>

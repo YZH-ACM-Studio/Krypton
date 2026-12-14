@@ -85,6 +85,14 @@ export function ManagedPublicationForm({
   pending,
   fingerprint,
   users,
+  returnTo,
+  formalTitleValue,
+  onFormalTitleChange,
+  difficultyValue,
+  onDifficultyChange,
+  knowledgeNodeIds,
+  extraFields,
+  secondaryActions,
 }: {
   pdoc: {
     docId: string | number;
@@ -97,6 +105,14 @@ export function ManagedPublicationForm({
   pending: PendingContribution[];
   fingerprint: string;
   users: ContributionUsers;
+  returnTo?: string;
+  formalTitleValue?: string;
+  onFormalTitleChange?: (value: string) => void;
+  difficultyValue?: string;
+  onDifficultyChange?: (value: string) => void;
+  knowledgeNodeIds?: string;
+  extraFields?: ReactNode;
+  secondaryActions?: ReactNode;
 }) {
   const metadataDraft = pdoc.managedAuthoring?.metadataStatus === 'draft';
   const [hidden, setHidden] = useState(false);
@@ -129,10 +145,21 @@ export function ManagedPublicationForm({
       <ManagedPublishProtocolFields docId={pdoc.docId} expectedStructureRevision={pdoc.structureRevision} />
       <input type="hidden" ref={confirmation} name="pendingContributionsConfirmed" defaultValue="false" />
       <input type="hidden" name="pendingContributionFingerprint" value={fingerprint} />
+      {knowledgeNodeIds !== undefined ? <input type="hidden" name="knowledgeNodeIds" value={knowledgeNodeIds} /> : null}
+      {returnTo ? <input type="hidden" name="returnTo" value={returnTo} /> : null}
       {metadataDraft ? (
         <label className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-fg-subtle">正式标题</span>
-          <Input name="formalTitle" defaultValue={pdoc.managedAuthoring?.workingTitle || ''} required />
+          {formalTitleValue !== undefined ? (
+            <Input
+              name="formalTitle"
+              value={formalTitleValue}
+              onChange={(event) => onFormalTitleChange?.(event.target.value)}
+              required
+            />
+          ) : (
+            <Input name="formalTitle" defaultValue={pdoc.managedAuthoring?.workingTitle || ''} required />
+          )}
         </label>
       ) : (
         <div className="flex flex-col gap-1.5">
@@ -144,15 +171,28 @@ export function ManagedPublicationForm({
       )}
       <label className="flex flex-col gap-1.5">
         <span className="text-xs font-medium text-fg-subtle">难度</span>
-        <SimpleSelect
-          name="difficulty"
-          defaultValue={String(pdoc.difficulty ?? 0)}
-          options={Array.from({ length: 11 }, (_, value) => ({
-            value: String(value),
-            label: value === 0 ? '未设置' : String(value),
-          }))}
-        />
+        {difficultyValue !== undefined ? (
+          <SimpleSelect
+            name="difficulty"
+            value={difficultyValue}
+            onValueChange={onDifficultyChange}
+            options={Array.from({ length: 11 }, (_, value) => ({
+              value: String(value),
+              label: value === 0 ? '未设置' : String(value),
+            }))}
+          />
+        ) : (
+          <SimpleSelect
+            name="difficulty"
+            defaultValue={String(pdoc.difficulty ?? 0)}
+            options={Array.from({ length: 11 }, (_, value) => ({
+              value: String(value),
+              label: value === 0 ? '未设置' : String(value),
+            }))}
+          />
+        )}
       </label>
+      {extraFields ? <div className="sm:col-span-2">{extraFields}</div> : null}
       {metadataDraft ? (
         <label className="flex min-h-12 items-center gap-2 rounded-lg border border-line px-3 text-sm sm:col-span-2">
           <Switch name="finalHidden" value="true" checked={hidden} onCheckedChange={setHidden} />
@@ -162,9 +202,18 @@ export function ManagedPublicationForm({
           </span>
         </label>
       ) : null}
-      <Button type="submit" variant="primary" className="w-full sm:col-span-2 sm:w-auto sm:justify-self-end">
-        {hidden ? '审核并保持隐藏' : metadataDraft ? '确认并发布' : '重新公开'}
-      </Button>
+      {secondaryActions ? (
+        <div className="flex flex-wrap justify-end gap-2 sm:col-span-2">
+          {secondaryActions}
+          <Button type="submit" variant="primary" className="w-full sm:w-auto">
+            {hidden ? '审核并保持隐藏' : metadataDraft ? '确认并发布' : '重新公开'}
+          </Button>
+        </div>
+      ) : (
+        <Button type="submit" variant="primary" className="w-full sm:col-span-2 sm:w-auto sm:justify-self-end">
+          {hidden ? '审核并保持隐藏' : metadataDraft ? '确认并发布' : '重新公开'}
+        </Button>
+      )}
     </form>
   );
 }

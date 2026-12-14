@@ -74,6 +74,19 @@ function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+function isPostWriteControl(target: EventTarget | null): boolean {
+  if (
+    !(target instanceof HTMLInputElement)
+    && !(target instanceof HTMLTextAreaElement)
+    && !(target instanceof HTMLSelectElement)
+  ) {
+    return false;
+  }
+  if (!target.name.trim()) return false;
+  const form = target.form ?? target.closest('form');
+  return form instanceof HTMLFormElement && form.method.toLowerCase() === 'post';
+}
+
 function ToolContent({ tool }: { tool: ContestTool }) {
   if (tool === 'users' || tool === 'unrank') return <ContestUserPage />;
   if (tool === 'clarification') return <ContestClarificationPage />;
@@ -249,7 +262,10 @@ function LoadedTool({ payload, item, items, dirty, onSelect, onDirty }: {
     if (destination.value !== item.value) onSelect(destination);
     else void reload(url.pathname + url.search);
   };
-  return <div className="min-w-0 space-y-4" onSubmit={onSubmit} onClick={onClick} onChange={() => onDirty(true)}>
+  const onChange = (event: FormEvent<HTMLDivElement>) => {
+    if (isPostWriteControl(event.target)) onDirty(true);
+  };
+  return <div className="min-w-0 space-y-4" onSubmit={onSubmit} onClick={onClick} onChange={onChange}>
     {error ? <Alert tone="danger" action={<Button size="sm" disabled={busy} onClick={() => void reload()}>重新读取</Button>}>{error}</Alert> : null}
     {!loaded && !error ? <p role="status" className="flex items-center gap-2 text-sm text-fg-muted"><Spinner />正在读取…</p> : null}
     {loaded ? <ContestManagementContext.Provider value={{ tool: item.value, endpoint: item.endpoint, data: loaded.data, users: loaded.users, submit }}>

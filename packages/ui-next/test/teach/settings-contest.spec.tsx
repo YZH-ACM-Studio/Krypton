@@ -578,7 +578,30 @@ describe('contest and exam settings', () => {
     await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
     const body = postedParams(calls);
     expect(body.get('duration')).toBe(String(WINDOW_HOURS));
+    expect(body.get('rated')).toBe('false');
     for (const key of ['contestDuration', 'examShowVerdict', 'examPassScore', 'examAttemptLimit', 'examPaperQuotas', 'keepScoreboardHidden']) expect(body.has(key)).toBe(false);
+  });
+
+  it('forces rated=false when saving a setConfig contest with rule=contest even if snapshot had rated=true', async () => {
+    const { SettingsContestTab } = await loadSettingsContest();
+    const raw = editDocument({
+      rule: 'contest',
+      title: '新版比赛',
+      exam: false,
+      scores: null,
+      allowPostContestView: true,
+      allowPostContestPractice: false,
+      allowPostContestSubmit: false,
+      allowViewCode: false,
+      keepScoreboardHidden: false,
+    });
+    (raw.tdoc as Record<string, unknown>).rated = true;
+    const calls = renderSettings(SettingsContestTab, 'exam', 'contest', '新版比赛', raw, false, true);
+    await screen.findByRole('tab', { name: '高级规则' });
+    fireEvent.change(screen.getByLabelText('标题'), { target: { value: '新版比赛二' } });
+    await userEvent.setup().click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
+    expect(postedParams(calls).get('rated')).toBe('false');
   });
 
   it('disables personal time while an acm lock is set and restores both directions', async () => {

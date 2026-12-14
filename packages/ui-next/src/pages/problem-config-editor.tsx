@@ -133,6 +133,27 @@ const CHECKER_OPTIONS: { value: CheckerType; label: string; desc: string }[] = [
 /** All checker types that require a `checker:` file path in the YAML. */
 const CHECKER_TYPES_NEEDING_FILE: CheckerType[] = ['lemon', 'syzoj', 'testlib', 'custom'];
 
+function isConfigYamlFilename(filename: string): boolean {
+  const lower = filename.trim().toLowerCase();
+  return lower === 'config.yaml' || lower === 'config.yml';
+}
+
+function parseUploadedTestdata(body?: Record<string, unknown>): ProblemFileEntry[] | null {
+  const raw = body?.testdata;
+  if (!Array.isArray(raw)) return null;
+  const parsed: ProblemFileEntry[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const candidate = entry as { name?: unknown; size?: unknown };
+    if (typeof candidate.name !== 'string' || !candidate.name) continue;
+    parsed.push({
+      name: candidate.name,
+      ...(typeof candidate.size === 'number' && Number.isFinite(candidate.size) ? { size: candidate.size } : {}),
+    });
+  }
+  return parsed;
+}
+
 /* ────────────────────────────────────────────────────────────────── */
 /*  Top-level page                                                    */
 /* ────────────────────────────────────────────────────────────────── */
@@ -156,7 +177,15 @@ export function ProblemConfigEditor({
   // `data.testdata` entries are Hydro `FileInfo` objects (always named); the
   // payload is untyped upstream, so narrow once here and keep the rest of the
   // tree strictly typed.
-  const files = looseFiles as ProblemFileEntry[];
+  const [files, setFiles] = useState<ProblemFileEntry[]>(() =>
+    looseFiles
+      .filter((entry): entry is ProblemFileEntry => typeof entry?.name === 'string' && entry.name.length > 0)
+      .map((entry) => ({
+        name: entry.name,
+        ...(typeof entry.size === 'number' && Number.isFinite(entry.size) ? { size: entry.size } : {}),
+      })),
+  );
+  const [configOverwrittenFile, setConfigOverwrittenFile] = useState<string | null>(null);
   // --- state ---
   const initialSubmittedYaml = initialYaml.trim() ? initialYaml : 'type: default\n';
   const [{ config, yaml: currentYaml, error: yamlError }, setDraft] = useState(() => ({
@@ -177,6 +206,15 @@ export function ProblemConfigEditor({
     [problemUrl],
   );
   const dataGuard = useProblemDataWriteGuard(dataWriteGuard, 'data', prepareDataWrite);
+
+  const handleFileUploaded = useCallback((filename: string, body?: Record<string, unknown>) => {
+    const nextFiles = parseUploadedTestdata(body);
+    if (nextFiles) setFiles(nextFiles);
+    const overwroteConfig =
+      isConfigYamlFilename(filename) ||
+      (filename.trim().toLowerCase().endsWith('.zip') && Boolean(nextFiles?.some((entry) => isConfigYamlFilename(entry.name))));
+    if (overwroteConfig) setConfigOverwrittenFile(filename);
+  }, []);
 
   // --- file pool with classification ---
   const fileSet = useMemo(() => new Set(files.map((f) => f.name)), [files]);
@@ -254,6 +292,7 @@ export function ProblemConfigEditor({
       if (!res.ok) throw new Error(await readHydroResponseError(res, '保存失败'));
       await readProblemConfigUploadSuccess(res);
       setSavedYaml(submittedYaml);
+      setConfigOverwrittenFile(null);
       setSaveMsg(editVersion.current === savedVersion ? '已保存' : '提交时版本已保存，当前修改尚未保存');
       setTimeout(() => setSaveMsg(null), 1800);
     } catch (e) {
@@ -417,6 +456,19 @@ export function ProblemConfigEditor({
         </p>
       ) : null}
 
+      {configOverwrittenFile ? (
+        <Alert
+          tone="warning"
+          action={
+            <Button type="button" size="sm" variant="secondary" onClick={() => window.location.reload()}>
+              刷新加载最新配置
+            </Button>
+          }
+        >
+          上传的「{configOverwrittenFile}」包含评测配置文件，服务器配置可能已更新。当前未保存修改仍保留在编辑器中，可刷新页面加载服务器最新配置。
+        </Alert>
+      ) : null}
+
       {/* View-mode tabs: 可视化 vs 原始 YAML (双向同步保留) */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <MiniTabs
@@ -492,6 +544,7 @@ export function ProblemConfigEditor({
                       problemUrl={problemUrl}
                       addCase={addCase}
                       onOpenFile={setEditingFile}
+                      onFileUploaded={handleFileUploaded}
                       confirmWrite={dataGuard.confirm}
                     />
                   ) : (
@@ -1021,6 +1074,7 @@ function FilesColumn({
   problemUrl,
   addCase: _addCase,
   onOpenFile,
+  onFileUploaded,
   confirmWrite,
 }: {
   files: ProblemFileEntry[];
@@ -1028,6 +1082,7 @@ function FilesColumn({
   problemUrl: string;
   addCase: (c: JudgeCase) => void;
   onOpenFile: (file: ProblemFileEntry) => void;
+  onFileUploaded: (filename: string, body?: Record<string, unknown>) => void;
   confirmWrite: (action: string, operation?: ProblemDataWriteOperation) => Promise<ProblemDataWriteConfirmationResult>;
 }) {
   const [filter, setFilter] = useState('');
@@ -1125,10 +1180,7 @@ function FilesColumn({
               maxFiles={null}
               uploadConcurrency={1}
               retryOnFailure={false}
-              onBatchComplete={() => {
-                // Refresh so the new files appear in the pool
-                setTimeout(() => window.location.reload(), 600);
-              }}
+              onUploaded={onFileUploaded}
             />
           </DialogBody>
           <DialogFooter>

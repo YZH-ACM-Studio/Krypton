@@ -269,6 +269,54 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson.mock.calls[0][1].lockAt).toBeNull();
   });
+  it('defers autosave with a gentle hint while draw quotas, title, or time window are incomplete and keeps dirty=true', async () => {
+    const onDirtyChange = vi.fn<(dirty: boolean) => void>();
+    render(<SetAdvancedSettings type="homework" id="abc" onDirtyChange={onDirtyChange} />);
+    const user = userEvent.setup();
+
+    // 1. Cleared title: does not fire destructive autosave, keeps dirty=true, saves once refilled.
+    await user.click(await screen.findByRole('tab', { name: '基本信息' }));
+    fireEvent.change(screen.getByLabelText('题目集名称'), { target: { value: '   ' } });
+    expect(screen.getByRole('status')).toHaveTextContent('待补全后自动保存');
+    expect(screen.getByText(/请填写 1 到 64 个字符的题目集名称/)).toBeVisible();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('题目集名称'), { target: { value: '补全后的名称' } });
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+
+    // 2. Half time window (cleared endAt): defers autosave and keeps dirty=true until restored.
+    await user.click(screen.getByRole('tab', { name: '作答与时间' }));
+    fireEvent.change(screen.getByLabelText('结束时间'), { target: { value: '' } });
+    expect(screen.getByText('待补全后自动保存')).toBeVisible();
+    expect(screen.getByText(/请填写完整的开放和结束时间/)).toBeVisible();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('结束时间'), { target: { value: '2099-11-22T23:59' } });
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+
+    // 3. Enabled random draw with empty quotas: defers autosave until at least one quota is filled.
+    await user.click(screen.getByRole('tab', { name: '高级规则' }));
+    await user.click(screen.getByRole('switch', { name: '启用随机抽题' }));
+    expect(screen.getByRole('status')).toHaveTextContent('待补全后自动保存');
+    expect(screen.getByText(/请至少填写一种题型的抽取数量/)).toBeVisible();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('编程题抽取数量'), { target: { value: '2' } });
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(3);
+    expect(transport.postJson.mock.calls[2][1].settings.draw).toMatchObject({ enabled: true, quotas: { programming: 2 } });
+  });
 });
 
 describe('legacy exam deadline panel', () => {

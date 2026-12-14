@@ -1000,6 +1000,21 @@ export function ProblemEditPage() {
   const [imageState, setImageState] = useState<{ revision?: number; error?: Error }>({ revision: pdoc.structureRevision });
   const { revision: persistedStructureRevision, error: uploadConflict } = imageState;
   const [pendingImages, setPendingImages] = useState(0);
+  const pasteUploadQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const enqueuePasteUpload = useCallback(
+    <T,>(task: () => Promise<T>): Promise<T> => {
+      const key = filesBase || String(pid || 'create');
+      const previous = pasteUploadQueuesRef.current.get(key) ?? Promise.resolve();
+      const run = previous.then(task, task);
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      pasteUploadQueuesRef.current.set(key, tail);
+      return run;
+    },
+    [filesBase, pid],
+  );
   useEffect(() => {
     if (uploadConflict) console.error('Statement image upload could not advance the editor revision', { pid, cause: uploadConflict });
   }, [pid, uploadConflict]);
@@ -1007,13 +1022,13 @@ export function ProblemEditPage() {
     endpoint: filesBase,
     meta: { type: 'additional_file' },
     makeUrl: (filename) => `file://${filename}`,
+    enqueue: enqueuePasteUpload,
     authorize: authorizeStatementImageUpload,
     onUploading: (active) => setPendingImages((count) => count + (active ? 1 : -1)),
     onUploaded: async (response, filename) => {
       if (!pdoc.problemKind) return;
       const revision = await readStatementImageUpload(response, filename);
       setImageState((current) => {
-        if (current.error) return current;
         try {
           return { revision: problemUploadRevision(current.revision, revision) };
         } catch (cause) {
@@ -1519,7 +1534,11 @@ export function ProblemEditPage() {
           {downloadError ? (
             <Alert tone="danger">打包下载失败：{downloadError}</Alert>
           ) : null}
-          {uploadConflict ? <Alert tone="danger">{problemSaveError(uploadConflict)}</Alert> : null}
+          {uploadConflict ? (
+            <Alert tone="danger" onDismiss={() => setImageState((current) => ({ revision: current.revision }))}>
+              {problemSaveError(uploadConflict)}
+            </Alert>
+          ) : null}
           {saveError ? (
             <Alert tone="danger">{saveError}</Alert>
           ) : null}

@@ -8,6 +8,7 @@ import { confirmDialog } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { Switch } from '@/components/ui/switch';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import type { CourseAuthorVideo } from './types';
 
@@ -59,7 +60,7 @@ export function CourseVideoEditor({
   const [error, setError] = useState('');
   const [pending, setPending] = useState<CourseAuthorVideo | null>(null);
   const previewRef = useRef<HTMLVideoElement | null>(null);
-  const endpoint = `/course/${courseId}/video`;
+  const endpoint = domainPath(`/course/${encodeURIComponent(courseId)}/video`);
 
   const postForm = async (fields: Record<string, string>) => {
     const body = new URLSearchParams({ ...fields });
@@ -192,7 +193,7 @@ export function CourseVideoEditor({
             <video
               ref={previewRef}
               className="w-full rounded-lg bg-surface-sunken"
-              src={`/course/${courseId}/video/${pending.id}/play`}
+              src={domainPath(`/course/${encodeURIComponent(courseId)}/video/${encodeURIComponent(pending.id)}/play`)}
               controls
               preload="metadata"
               onLoadedMetadata={(event) => {

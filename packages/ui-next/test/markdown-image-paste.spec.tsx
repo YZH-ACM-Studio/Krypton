@@ -605,4 +605,128 @@ describe('markdown image paste uploads', () => {
     expect(uploadForm.get('filename')).toMatch(/\.png$/);
     expect(uploadForm.get('file')).toBeInstanceOf(File);
   });
+
+  it('serializes back-to-back image pastes on the same problem and advances revisions sequentially (S5.1)', async () => {
+    const uploadResolvers: Array<(response: Response) => void> = [];
+    const uploadedFilenames: string[] = [];
+    let activeUploads = 0;
+    let maxConcurrentUploads = 0;
+    const saves: URLSearchParams[] = [];
+
+    vi.stubGlobal('fetch', async (_url: RequestInfo | URL, init: RequestInit) => {
+      if (init.body instanceof FormData) {
+        if (init.body.get('operation') === 'prepare_data_write') {
+          return Response.json({ ok: true, active: [], canOverride: false });
+        }
+        const filename = String(init.body.get('filename'));
+        uploadedFilenames.push(filename);
+        activeUploads += 1;
+        maxConcurrentUploads = Math.max(maxConcurrentUploads, activeUploads);
+        const nextRevision = 7 + uploadedFilenames.length;
+        return new Promise<Response>((resolve) => {
+          uploadResolvers.push((res) => {
+            activeUploads -= 1;
+            resolve(res);
+          });
+          // Store expected response on resolver call below
+          void nextRevision;
+        });
+      }
+      saves.push(init.body as URLSearchParams);
+      return saveConflict();
+    });
+
+    render(<BootstrapProvider bootstrap={problemEditBootstrap('structured-v1')}><ProblemEditPage /></BootstrapProvider>);
+    const editor = screen.getAllByPlaceholderText(/在此输入 Markdown 内容/)[0] as HTMLTextAreaElement;
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+
+    // Rapidly paste two images back-to-back into the same editor
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png-1'], 'first.png', { type: 'image/png' })) });
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png-2'], 'second.png', { type: 'image/png' })) });
+
+    // Only the first upload should start until it settles
+    await waitFor(() => expect(uploadResolvers).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(uploadResolvers).toHaveLength(1);
+    expect(maxConcurrentUploads).toBe(1);
+
+    // Complete first upload (revision 7 -> 8)
+    uploadResolvers[0](
+      Response.json({
+        ok: true,
+        operation: 'upload_file',
+        type: 'additional_file',
+        filename: uploadedFilenames[0],
+        structureRevision: 8,
+      }),
+    );
+
+    // Second upload now starts strictly after the first finished
+    await waitFor(() => expect(uploadResolvers).toHaveLength(2));
+    expect(maxConcurrentUploads).toBe(1);
+
+    // Complete second upload (revision 8 -> 9)
+    uploadResolvers[1](
+      Response.json({
+        ok: true,
+        operation: 'upload_file',
+        type: 'additional_file',
+        filename: uploadedFilenames[1],
+        structureRevision: 9,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(editor.value).toContain(`file://${uploadedFilenames[0]}`);
+      expect(editor.value).toContain(`file://${uploadedFilenames[1]}`);
+    });
+    expect(screen.queryByText(/粘贴位置已变化/)).toBeNull();
+    const save = screen.getAllByRole('button', { name: '保存修改' })[0];
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(saves).toHaveLength(1));
+    expect(saves[0].get('expectedStructureRevision')).toBe('9');
+  });
+
+  it('clears imageState.error when the error alert is dismissed or a retry upload succeeds with +1 revision (S5.1)', async () => {
+    let replyRevision = 9;
+    vi.stubGlobal('fetch', async (_url: RequestInfo | URL, init: RequestInit) => {
+      if (init.body instanceof FormData) {
+        if (init.body.get('operation') === 'prepare_data_write') {
+          return Response.json({ ok: true, active: [], canOverride: false });
+        }
+        return Response.json({
+          ok: true,
+          operation: 'upload_file',
+          type: 'additional_file',
+          filename: String(init.body.get('filename')),
+          structureRevision: replyRevision,
+        });
+      }
+      return saveConflict();
+    });
+
+    render(<BootstrapProvider bootstrap={problemEditBootstrap('structured-v1')}><ProblemEditPage /></BootstrapProvider>);
+    const editor = screen.getAllByPlaceholderText(/在此输入 Markdown 内容/)[0];
+    const save = screen.getAllByRole('button', { name: '保存修改' })[0];
+
+    // First upload returns a revision gap (9 instead of 8) -> sets uploadConflict and disables save
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'gap.png', { type: 'image/png' })) });
+    expect(await screen.findByRole('link', { name: '在新标签页核对题目' })).toBeInTheDocument();
+    expect(save).toBeDisabled();
+
+    // Retrying with the exact next +1 revision (8) clears imageState.error and re-enables save
+    replyRevision = 8;
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'retry.png', { type: 'image/png' })) });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.queryByRole('link', { name: '在新标签页核对题目' })).toBeNull();
+
+    // Another gap error can also be manually dismissed via the alert close button
+    replyRevision = 12;
+    fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'gap2.png', { type: 'image/png' })) });
+    expect(await screen.findByRole('link', { name: '在新标签页核对题目' })).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(save).toBeEnabled());
+  });
 });

@@ -443,7 +443,12 @@ function SettingsContestForm({
       const patch = settingsPatch(base, draft, kind, fullScore);
       await save((latest) => {
         if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
-        const body = contestFormBody({ ...latest.value.state, ...patch });
+        const setConfigContest = configured || latest.value.state.rule === 'contest';
+        const body = contestFormBody({
+          ...latest.value.state,
+          ...patch,
+          ...(setConfigContest ? { rated: false } : {}),
+        });
         if (configured) {
           for (const key of ['contestDuration', 'examShowVerdict', 'examPassScore', 'examAttemptLimit', 'examPaperQuotas', 'keepScoreboardHidden', 'lock', 'allowVirtual', 'allowPostContestView', 'allowPostContestPractice', 'allowPostContestSubmit', 'allowViewCode', 'allowPrint']) body.delete(key);
         }

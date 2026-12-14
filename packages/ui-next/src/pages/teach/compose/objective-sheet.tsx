@@ -74,7 +74,7 @@ interface ObjectiveSheetProps {
 interface ReadyCreate {
   title: string;
   content: string;
-  score: number;
+  score: number | null;
   mapId: string;
   nodeId: string;
   main: Record<string, unknown>;
@@ -169,13 +169,14 @@ function ObjectiveForm({
   closeEpochRef: { current: number };
 }) {
   const kinds = objectiveKindsFor(type);
+  const hasScore = type !== 'practice';
   const stemId = useId();
   const scoreId = useId();
   const knowledgeId = useId();
   const blankId = useId();
   const [kind, setKind] = useState(() => startingKind(type, initialKind));
   const [stem, setStem] = useState('');
-  const [score, setScore] = useState(() => scoreFieldValue(defaultScore(startingKind(type, initialKind))));
+  const [score, setScore] = useState(() => (hasScore ? scoreFieldValue(defaultScore(startingKind(type, initialKind))) : ''));
   const [nodeId, setNodeId] = useState(() => resolveNodeId(defaultNodeId, knowledgeOptions));
   const [options, setOptions] = useState<string[]>(() => ['', '']);
   const [singleAnswer, setSingleAnswer] = useState(0);
@@ -201,7 +202,7 @@ function ObjectiveForm({
   function selectKind(next: BasicObjectiveKind) {
     if (next === kind) return;
     setKind(next);
-    setScore(scoreFieldValue(defaultScore(next)));
+    setScore(hasScore ? scoreFieldValue(defaultScore(next)) : '');
     setOptions(['', '']);
     setSingleAnswer(0);
     setMultiAnswers([]);
@@ -266,8 +267,13 @@ function ObjectiveForm({
     } else {
       return { ok: false, message: OBJECTIVE_GUARD };
     }
-    const parsedScore = parseScore(score, paperPoints);
-    if (parsedScore === null) return { ok: false, message: paperPoints ? '卷内满分须在 0.01 到 1000 分之间，最多两位小数。' : BAD_SCORE };
+    let parsedScore: number | null = null;
+    if (hasScore) {
+      parsedScore = parseScore(score, paperPoints);
+      if (parsedScore === null) {
+        return { ok: false, message: paperPoints ? '卷内满分须在 0.01 到 1000 分之间，最多两位小数。' : BAD_SCORE };
+      }
+    }
     if (!selectedNode || selectedNode.id.trim() === '' || selectedNode.mapId.trim() === '') {
       return { ok: false, message: EMPTY_NODE };
     }
@@ -452,14 +458,16 @@ function ObjectiveForm({
               </div>
             </FormField>
           ) : null}
-          <FormField label="分值" htmlFor={scoreId} hint={SCORE_HINT}>
-            <Input
-              id={scoreId}
-              className="w-24"
-              value={score}
-              onChange={(event) => setScore(event.target.value)}
-            />
-          </FormField>
+          {hasScore ? (
+            <FormField label="分值" htmlFor={scoreId} hint={SCORE_HINT}>
+              <Input
+                id={scoreId}
+                className="w-24"
+                value={score}
+                onChange={(event) => setScore(event.target.value)}
+              />
+            </FormField>
+          ) : null}
           <FormField label="知识点" htmlFor={knowledgeId} required hint={KNOWLEDGE_HINT}>
             <SimpleSelect
               id={knowledgeId}

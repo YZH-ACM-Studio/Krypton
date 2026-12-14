@@ -95,6 +95,7 @@ const ENTRY_MODES = ['open', 'client_required'] as const;
 const APPROVAL_MODES = ['strict', 'auto'] as const;
 const FAILURE_POLICIES = ['strict', 'report_only', 'off'] as const;
 const RATING_RULES = new Set(['acm', 'oi', 'ioi', 'strictioi', 'ledo']);
+const SET_CONFIG_RATED_NOTE = '新版题目集暂不支持开启 Rated 计分。';
 
 type VigilFlag = (typeof VIGIL_FLAGS)[number];
 type ReadinessLevel = 'pass' | 'warning' | 'block';
@@ -1334,11 +1335,14 @@ interface OtherDraft {
 function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayload; snapshot: ContestSnapshot }) {
   const state = snapshot.state;
   const configured = payload.container.setPublication != null;
+  const isSetConfigContest = configured || state.rule === 'contest';
   const team = state.participationMode === 'team';
   const rating = showsRating(state.rule);
+  const ratedDisabled = team || isSetConfigContest;
+  const showRated = rating || isSetConfigContest;
   const canAutoHide = snapshot.extras.canAutoHideProblems;
   const base: OtherDraft = {
-    rated: team ? false : state.rated,
+    rated: ratedDisabled ? false : state.rated,
     allowVirtual: state.allowVirtual !== false,
     allowPrint: state.allowPrint,
     autoHide: state.autoHide,
@@ -1349,20 +1353,21 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
   const comparable: OtherDraft = { ...draft, langs: langs.map((item) => item.value) };
   const dirtyKeys = OTHER_FIELDS.filter((key) => {
     if (key === 'langs' || key === 'allowVirtual' || key === 'allowPrint') return !configured && (key === 'langs' || rating);
-    if (key === 'rated') return rating;
+    if (key === 'rated') return rating && !isSetConfigContest;
     if (key === 'autoHide') return canAutoHide;
     return true;
   });
   const dirtyCount = countChangedKeys(base, comparable, dirtyKeys);
   const save = useSectionSave(payload, dirtyCount, (form, latest) => {
     const patch: Partial<ContestFormState> = configured ? {} : { langs: readLangs(form) };
-    if (showsRating(latest.state.rule)) {
+    const latestSetConfig = configured || latest.state.rule === 'contest';
+    if (latestSetConfig) {
+      patch.rated = false;
+    } else if (showsRating(latest.state.rule)) {
       patch.rated = latest.state.participationMode === 'team' ? false : readOwnedFlag(form, 'rated', '计入 Rating');
-      if (!configured) {
       patch.allowPrint = readOwnedFlag(form, 'allowPrint', '允许打印');
       const virtual = readOwnedFlag(form, 'allowVirtual', '允许赛后虚拟参赛');
       patch.allowVirtual = latest.state.allowVirtual === null && virtual ? null : virtual;
-      }
     }
     if (latest.extras.canAutoHideProblems) patch.autoHide = readOwnedFlag(form, 'autoHide', '自动隐藏题目');
     return contestFormBody({ ...latest.state, ...patch });
@@ -1370,17 +1375,20 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
 
   return (
     <SectionForm save={save}>
-      {rating || canAutoHide ? (
+      {showRated || canAutoHide ? (
         <div className="flex flex-wrap gap-4">
-          {rating ? (
-            <FlagSwitch
-              name="rated"
-              checked={team ? false : draft.rated}
-              disabled={team}
-              onCheckedChange={(checked) => setDraft((current) => ({ ...current, rated: checked }))}
-            >
-              计入 Rating
-            </FlagSwitch>
+          {showRated ? (
+            <div className="flex flex-col gap-1">
+              <FlagSwitch
+                name="rated"
+                checked={ratedDisabled ? false : draft.rated}
+                disabled={ratedDisabled}
+                onCheckedChange={(checked) => setDraft((current) => ({ ...current, rated: checked }))}
+              >
+                计入 Rating
+              </FlagSwitch>
+              {isSetConfigContest ? <p className="text-xs text-fg-subtle">{SET_CONFIG_RATED_NOTE}</p> : null}
+            </div>
           ) : null}
           {canAutoHide ? (
             <FlagSwitch

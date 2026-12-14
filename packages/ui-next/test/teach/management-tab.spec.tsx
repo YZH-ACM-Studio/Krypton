@@ -263,4 +263,25 @@ describe('contest management inside the teaching workbench', () => {
     expect(await screen.findByText('本场还没有有效队伍')).toBeVisible();
     expect(screen.queryByRole('tab', { name: '指定打星名单' })).toBeNull();
   });
+  it('does not mark dirty on read-only teamSearch or attachment selection checkboxes', async () => {
+    const value = structuredClone(payload);
+    value.container.participationMode = 'team';
+    value.container.links.teams = `${base}/teams`;
+    mount(value);
+    await screen.findByText('学生八');
+    await select('队伍');
+    const searchInput = await screen.findByPlaceholderText('按队伍名称搜索');
+    fireEvent.change(searchInput, { target: { value: '蓝桥队' } });
+    // Switching away should not open a discard-changes confirmation dialog
+    await select('附件文件');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(await screen.findByText('题目.pdf')).toBeVisible();
+
+    // Toggling an attachment checkbox (unnamed, outside POST form) should also not mark dirty
+    const checkboxes = screen.getAllByRole('checkbox');
+    await userEvent.setup().click(checkboxes[0]);
+    await select('参赛选手');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(await screen.findByText('学生八')).toBeVisible();
+  });
 });

@@ -369,11 +369,11 @@ describe('course portrait teacher workbench & classroom projection mode', () => 
       const pathname = requestPath(input);
       const method = (init?.method ?? 'GET').toUpperCase();
 
-      if (method === 'GET' && pathname === `/course/${COURSE_ID}/portrait`) {
+      if (method === 'GET' && pathname.endsWith(`/course/${COURSE_ID}/portrait`)) {
         return jsonResponse(currentServerState);
       }
 
-      if (method === 'POST' && pathname === `/course/${COURSE_ID}/portrait/config`) {
+      if (method === 'POST' && pathname.endsWith(`/course/${COURSE_ID}/portrait/config`)) {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         configPosts.push(parsed);
         const nextSources = Array.isArray(parsed.sources)
@@ -677,5 +677,34 @@ describe('course portrait teacher workbench & classroom projection mode', () => 
     expect(configPosts[0].sources).toEqual(base.config.sources);
     // Stale c_1 filter was automatically cleared so 张三丰 is visible again
     expect(await screen.findByText('张三丰')).toBeTruthy();
+  });
+
+  it('prefixes portrait CSV export with /d/:domainId/ and preserves unselected candidates on display-only toggle (S6 & F27)', async () => {
+    window.history.replaceState(null, '', `/d/schoolA/course/${COURSE_ID}/edit?tab=portrait`);
+    const user = userEvent.setup();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(makeEditorData())}>
+        <CourseEditPage />
+      </BootstrapProvider>,
+    );
+
+    const csvLink = await screen.findByRole('link', { name: /导出 CSV/ });
+    expect(csvLink).toHaveAttribute('href', `/d/schoolA/course/${COURSE_ID}/portrait.csv`);
+
+    // Simulate F27 backend fast path: display-only save returns only selected sources in candidateSources
+    const base = basePortraitPayload();
+    currentServerState = basePortraitPayload({
+      config: { ...base.config, published: true, revision: 4 },
+      candidateSources: base.candidateSources.filter((src) => src.tid !== HW_EXTRA_ID),
+    });
+
+    await user.click(screen.getByRole('switch', { name: '向学生开放我的画像' }));
+    await waitFor(() => expect(configPosts).toHaveLength(1));
+
+    // Unselected extra candidate is still preserved when opening the source picker
+    await user.click(screen.getByRole('button', { name: '添加作业' }));
+    const pickerDialog = await screen.findByRole('dialog', { name: '选择纳入画像的题目集' });
+    expect(within(pickerDialog).getByText('实验二：分支结构随堂测')).toBeInTheDocument();
+    window.history.replaceState(null, '', '/');
   });
 });

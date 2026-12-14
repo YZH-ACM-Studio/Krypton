@@ -697,7 +697,8 @@ function AcmContestSettingsForm({ rule, onRuleChange }: { rule: string; onRuleCh
   const isEdit = data.page_name === 'contest_edit';
   const editableContestId = tdoc.docId || tdoc._id;
   const canAutoHideProblems = !!data.canAutoHideProblems;
-  const defaultRated = isEdit ? !!tdoc.rated : true;
+  const isSetConfigContest = Boolean(tdoc.setConfig) || rule === 'contest';
+  const defaultRated = isSetConfigContest ? false : isEdit ? !!tdoc.rated : true;
   const defaultAutoHide = isEdit ? !!tdoc.autoHide : canAutoHideProblems;
   const defaultAllowViewCode = isEdit ? !!tdoc.allowViewCode : true;
   const initialBeginAt = data.beginAt || tdoc.beginAt || '';
@@ -839,6 +840,10 @@ function AcmContestSettingsForm({ rule, onRuleChange }: { rule: string; onRuleCh
     if (!networkLockdownMode && networkFailurePolicy !== 'off') setNetworkFailurePolicy('off');
     if (networkLockdownMode && networkFailurePolicy === 'off') setNetworkFailurePolicy('strict');
   }, [networkLockdownMode, networkFailurePolicy]);
+  const ratedDisabled = participationMode === 'team' || isSetConfigContest;
+  useEffect(() => {
+    if (isSetConfigContest && rated) setRated(false);
+  }, [isSetConfigContest, rated]);
   useEffect(() => {
     if (participationMode !== 'team') return;
     if (rule !== 'acm') onRuleChange('acm');
@@ -1452,11 +1457,22 @@ function AcmContestSettingsForm({ rule, onRuleChange }: { rule: string; onRuleCh
                 <Separator />
 
                 <div className="flex flex-wrap gap-4">
-                  <label className="flex items-center gap-2 text-sm">
-                    <Switch name="rated" value="true" checked={rated} disabled={participationMode === 'team'} onCheckedChange={setRated} />
-                    计入 Rating
-                  </label>
-                  {participationMode === 'team' ? <input type="hidden" name="rated" value="false" /> : null}
+                  <div className="flex flex-col gap-1">
+                    <label className="flex items-center gap-2 text-sm">
+                      <Switch
+                        name={ratedDisabled ? undefined : 'rated'}
+                        value="true"
+                        checked={ratedDisabled ? false : rated}
+                        disabled={ratedDisabled}
+                        onCheckedChange={setRated}
+                      />
+                      计入 Rating
+                    </label>
+                    {isSetConfigContest ? (
+                      <p className="text-xs text-fg-subtle">新版题目集暂不支持开启 Rated 计分。</p>
+                    ) : null}
+                  </div>
+                  {ratedDisabled ? <input type="hidden" name="rated" value="false" /> : null}
                   <label className="flex items-center gap-2 text-sm">
                     <Switch name="autoHide" value="true" defaultChecked={defaultAutoHide} disabled={!canAutoHideProblems} />
                     比赛中自动隐藏题目（赛后自动公开）

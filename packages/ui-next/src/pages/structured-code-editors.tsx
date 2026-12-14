@@ -1,8 +1,15 @@
 import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } from '@hydrooj/common';
-import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, PencilLine, Plus, Save, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, PencilLine, Plus, Save, Trash2, Upload } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
-import { problemSaveError, useProblemStatementGuard, type ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
+import {
+  prepareProblemDataWrite,
+  problemSaveError,
+  useProblemDataWriteGuard,
+  useProblemStatementGuard,
+  type ProblemDataWriteGuardState,
+  type ProblemDataWriteOperation,
+} from '@/components/problem-data-write-guard';
 import { StructuredRegionAuthorEditor, type AuthorLineRange, type AuthorLineSelection } from '@/components/structured-region-author-editor';
 import { StructuredRegionInputs } from '@/components/structured-region-inputs';
 import {
@@ -21,6 +28,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -86,6 +94,7 @@ interface StructuredEditorPageData {
   knowledgeMindmapOptions?: KnowledgeMindmapOption[];
   canUseCustomPid?: unknown;
   statementWriteGuard?: ProblemDataWriteGuardState;
+  dataWriteGuard?: ProblemDataWriteGuardState;
   problemAuthoringCapabilities?: { canArchive?: boolean; canDelete?: boolean };
 }
 interface RegionMeta {
@@ -400,6 +409,25 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   const dirtyState = useFormDirtyState(formRef, JSON.stringify({ structuredConfig, antiAiMarkers }));
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || uploading || saving || cloning || deleting);
   const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
+  const filesEndpoint = domainPath(`/p/${encodeURIComponent(pid)}/files`);
+  const prepareDataWrite = useCallback(
+    (operation: ProblemDataWriteOperation) => prepareProblemDataWrite(filesEndpoint, operation),
+    [filesEndpoint],
+  );
+  const dataGuard = useProblemDataWriteGuard(data.dataWriteGuard, 'data', prepareDataWrite);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadConfirmationRequestId, setUploadConfirmationRequestId] = useState('');
+  const toggleUpload = async () => {
+    if (uploadOpen) {
+      setUploadOpen(false);
+      setUploadConfirmationRequestId('');
+      return;
+    }
+    const confirmation = await dataGuard.confirm('上传测试数据', 'files-upload');
+    if (!confirmation) return;
+    setUploadConfirmationRequestId(typeof confirmation === 'string' ? confirmation : '');
+    setUploadOpen(true);
+  };
   const localRegionCounter = useRef(0);
   const nextLocalKey = (prefix: string) => {
     localRegionCounter.current += 1;
@@ -618,7 +646,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       const ids = await response.json();
       if (!Array.isArray(ids) || !ids[0]) throw new Error('克隆响应缺少新题 ID');
       navigationGuard.allowNavigation();
-      window.location.assign(`/p/${ids[0]}/edit`);
+      window.location.assign(domainPath(`/p/${encodeURIComponent(String(ids[0]))}/edit`));
     } catch (caught) {
       setError((caught as { message?: string } | null)?.message || '克隆失败');
       setCloning(false);
@@ -672,7 +700,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           {isCreate ? `新建${kind === 'program_fill' ? '程序填空题' : '代码实现题'}` : `编辑 ${pdoc.title || '题目'}`}
         </span>
         <Button asChild variant="ghost" size="sm" iconOnly>
-          <a href={isCreate ? '/problem/create' : `/p/${pid}`} aria-label="返回">
+          <a href={isCreate ? domainPath('/problem/create') : domainPath(`/p/${encodeURIComponent(pid)}`)} aria-label="返回">
             <ArrowLeft />
           </a>
         </Button>
@@ -991,18 +1019,34 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                         </h2>
                         <p className="mt-1 text-sm text-fg-muted">上传输入和输出文件后，在下方核对测试点配对。</p>
                       </div>
+                      <Button type="button" variant="secondary" size="sm" disabled={locked || uploading} onClick={() => void toggleUpload()}>
+                        <Upload className="size-4" />
+                        {uploadOpen ? '收起上传' : '上传测试数据'}
+                      </Button>
                     </div>
-                    <FileUploader
-                      endpoint={`/p/${encodeURIComponent(pid)}/files`}
-                      fieldName="file"
-                      meta={{ type: 'testdata' }}
-                      maxFileSize={null}
-                      maxFiles={null}
-                      uploadConcurrency={1}
-                      retryOnFailure={false}
-                      onUploading={setUploading}
-                      onUploaded={acceptUploadedFile}
-                    />
+                    {dataGuard.notice}
+                    {uploadOpen ? (
+                      <FileUploader
+                        endpoint={filesEndpoint}
+                        fieldName="file"
+                        meta={{
+                          type: 'testdata',
+                          ...(uploadConfirmationRequestId ? { activeContainerConfirmation: uploadConfirmationRequestId } : {}),
+                        }}
+                        maxFileSize={null}
+                        maxFiles={null}
+                        uploadConcurrency={1}
+                        retryOnFailure={false}
+                        onUploading={setUploading}
+                        onUploaded={acceptUploadedFile}
+                        onBatchComplete={() => {
+                          if (uploadConfirmationRequestId) {
+                            setUploadOpen(false);
+                            setUploadConfirmationRequestId('');
+                          }
+                        }}
+                      />
+                    ) : null}
                     {testdataFiles.length ? (
                       <div className="flex w-full min-w-0 flex-wrap gap-1.5" aria-label="已上传测试数据">
                         {testdataFiles.map((file) => (
@@ -1016,7 +1060,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                     )}
                     <CasesEditor cases={cases} files={testdataFiles} onChange={setCases} disabled={locked} />
                     <Button asChild variant="ghost" size="sm">
-                      <a href={`/p/${encodeURIComponent(pid)}/files?section=testdata`}>打开完整文件管理</a>
+                      <a href={domainPath(`/p/${encodeURIComponent(pid)}/files?section=testdata`)}>打开完整文件管理</a>
                     </Button>
                   </fieldset>
                 </section>
@@ -1096,7 +1140,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       {!isCreate && canArchive ? (
         <form
           method="post"
-          action={String(bs.urls.problems || '/p')}
+          action={String(bs.urls.problems || domainPath('/p'))}
           className="rounded-lg border border-warning-line bg-warning-soft p-4"
           onSubmit={(event) => {
             void confirmFormSubmit(
@@ -1122,6 +1166,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         </form>
       ) : null}
       {statementGuard.dialog}
+      {dataGuard.dialog}
       {navigationGuard.guardDialog}
       </div>
       <footer
@@ -1144,6 +1189,12 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving && saveAction === 'save' ? '保存中…' : '保存草稿'}
+          </Button>
+        ) : null}
+        {!isCreate && !codeEvaluationDraft && activeStageIndex < stages.length - 1 ? (
+          <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saveDisabled} className="w-full sm:w-auto">
+            <Save className="size-4" />
+            {saving ? '保存中…' : '保存'}
           </Button>
         ) : null}
         {activeStageIndex < stages.length - 1 ? (

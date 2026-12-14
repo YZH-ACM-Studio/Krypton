@@ -501,4 +501,32 @@ describe('other contest settings section', () => {
     expect(await screen.findByText('所有更改已保存')).toBeInTheDocument();
     expect(screen.queryByText(RATING_LABEL)).toBeNull();
   });
+
+  it('disables rated with an explicit note for setConfig contests (rule=contest) and submits rated=false', async () => {
+    const setConfigContest = checkedSnapshot(contestEdit({ rule: 'contest', rated: true, autoHide: false }));
+    const Section = await loadSection('OtherContestSettingsSection');
+    const calls = installFetch(setConfigContest);
+    const payload = workbench({
+      type: 'exam',
+      rule: 'contest',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    });
+    payload.container.setPublication = 'published';
+    renderSection(Section, 'exam', payload, 0);
+
+    const ratedSwitch = await screen.findByRole('switch', { name: RATING_LABEL });
+    expect(ratedSwitch).toBeDisabled();
+    expect(ratedSwitch).not.toBeChecked();
+    expect(screen.getByText('新版题目集暂不支持开启 Rated 计分。')).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('switch', { name: /比赛中自动隐藏题目/ }));
+    await waitFor(() => expect(calls.some((call) => call.method === 'POST')).toBe(true), { timeout: 2500 });
+    const post = calls.find((call) => call.method === 'POST')!;
+    const params = new URLSearchParams(post.body);
+    expect(params.get('rated')).toBe('false');
+    expect(params.get('autoHide')).toBe('true');
+  });
 });

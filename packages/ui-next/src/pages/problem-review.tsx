@@ -100,97 +100,118 @@ function buildUrl(baseUrl: string, values: Record<string, string | number>) {
   return encoded ? `${baseUrl}?${encoded}` : baseUrl;
 }
 
-function difficultyOptions() {
-  return Array.from({ length: 11 }, (_, value) => ({
-    value: String(value),
-    label: value === 0 ? '未设置' : String(value),
-  }));
-}
-
-function ReviewMetadataEditor({
+function ReviewActionPanel({
   pdoc,
   action,
+  returnTo,
   mindmapOptions,
+  pending,
+  fingerprint,
+  users,
 }: {
   pdoc: ProblemReviewDocument;
   action: string;
+  returnTo: string;
   mindmapOptions: MindmapOption[];
+  pending: Array<{ uid: number; scope: 'data' | 'tag' }>;
+  fingerprint: string;
+  users: Record<string, { _id: number; uname?: string }>;
 }) {
+  const metadataDraft = pdoc.managedAuthoring?.metadataStatus === 'draft';
   const initialIds = (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String);
   const options = mindmapOptions.filter((option) => option.mapId === String(pdoc.knowledgeMapId || ''));
   const optionById = new Map(options.map((option) => [option.id, option]));
-  const [workingTitle, setWorkingTitle] = useState(String(pdoc.managedAuthoring?.workingTitle || ''));
+  const [formalTitle, setFormalTitle] = useState(String(pdoc.managedAuthoring?.workingTitle || ''));
   const [difficulty, setDifficulty] = useState(String(pdoc.difficulty ?? 0));
   const [selected, setSelected] = useState<MindmapOption[]>(
     initialIds.map((id: string) => optionById.get(id)).filter((option): option is MindmapOption => !!option),
   );
   const [returnOpen, setReturnOpen] = useState(false);
-  const selectedIds = selected.map((option) => option.id).join(',');
-  const protocolFields = (
+
+  if (!metadataDraft) {
+    return (
+      <ManagedPublicationForm
+        pdoc={pdoc}
+        action={action}
+        returnTo={returnTo}
+        pending={pending}
+        fingerprint={fingerprint}
+        users={users}
+      />
+    );
+  }
+
+  const selectedIds = options.length ? selected.map((option) => option.id).join(',') : initialIds.join(',');
+  const reviewFormId = `managed-review-save-${pdoc.docId}`;
+  const reviewProtocolFields = (
     <>
       <input type="hidden" name="operation" value="managedReview" />
       <input type="hidden" name="pid" value={String(pdoc.docId)} />
       <input type="hidden" name="expectedStructureRevision" value={String(pdoc.structureRevision)} />
       <input type="hidden" name="knowledgeNodeIds" value={selectedIds} />
+      <input type="hidden" name="workingTitle" value={formalTitle} />
+      <input type="hidden" name="difficulty" value={difficulty} />
+      <input type="hidden" name="returnTo" value={returnTo} />
     </>
   );
 
   return (
     <>
-      <form method="post" action={action} className="flex flex-col gap-3 rounded-lg bg-surface-sunken p-4">
-        {protocolFields}
-        <div className="grid gap-3 md:grid-cols-2">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-fg-subtle">审核标题</span>
-            <Input name="workingTitle" value={workingTitle} onChange={(event) => setWorkingTitle(event.target.value)} required />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-fg-subtle">难度</span>
-            <SimpleSelect
-              name="difficulty"
-              value={difficulty}
-              onValueChange={setDifficulty}
-              options={difficultyOptions()}
-            />
-          </label>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium text-fg-subtle">导图节点</span>
-          <MultiSelect
-            options={options}
-            value={selected}
-            onChange={setSelected}
-            getKey={(option) => option.id}
-            getLabel={(option) => option.label}
-            getDescription={(option) => option.tags.join('、')}
-            placeholder={options.length ? '搜索当前导图节点' : '当前导图没有可选节点'}
-            disabled={!options.length}
-            minHeight={44}
-          />
-          <p className="text-xs text-fg-subtle">
-            节点归属固定在“{options[0]?.mapTitle || '当前导图'}”；发布时服务端会重新读取节点并生成系统标签。
-          </p>
-        </div>
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button type="button" variant="secondary" onClick={() => setReturnOpen(true)}>
-            退回修改
-          </Button>
-          <Button type="submit" variant="secondary">
-            保存审核信息
-          </Button>
-        </div>
+      <form id={reviewFormId} method="post" action={action} hidden>
+        {reviewProtocolFields}
       </form>
+
+      <ManagedPublicationForm
+        pdoc={pdoc}
+        action={action}
+        returnTo={returnTo}
+        pending={pending}
+        fingerprint={fingerprint}
+        users={users}
+        formalTitleValue={formalTitle}
+        onFormalTitleChange={setFormalTitle}
+        difficultyValue={difficulty}
+        onDifficultyChange={setDifficulty}
+        knowledgeNodeIds={options.length ? selectedIds : undefined}
+        extraFields={
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-fg-subtle">导图节点</span>
+            <MultiSelect
+              options={options}
+              value={selected}
+              onChange={setSelected}
+              getKey={(option) => option.id}
+              getLabel={(option) => option.label}
+              getDescription={(option) => option.tags.join('、')}
+              placeholder={options.length ? '搜索当前导图节点' : '当前导图没有可选节点'}
+              disabled={!options.length}
+              minHeight={44}
+            />
+            <p className="text-xs text-fg-subtle">
+              节点归属固定在“{options[0]?.mapTitle || '当前导图'}”；发布时服务端会重新读取节点并生成系统标签。
+            </p>
+          </div>
+        }
+        secondaryActions={
+          <>
+            <Button type="button" variant="secondary" onClick={() => setReturnOpen(true)}>
+              退回修改
+            </Button>
+            <Button type="submit" form={reviewFormId} variant="secondary" disabled={!formalTitle.trim()}>
+              保存审核信息
+            </Button>
+          </>
+        }
+      />
 
       <Dialog open={returnOpen} onOpenChange={setReturnOpen}>
         <DialogContent size="md">
           <DialogHeader>
-            <DialogTitle>退回「{workingTitle || '未命名题目'}」</DialogTitle>
+            <DialogTitle>退回「{formalTitle || '未命名题目'}」</DialogTitle>
           </DialogHeader>
           <form method="post" action={action}>
             <DialogBody className="flex flex-col gap-3">
-              {protocolFields}
-              <input type="hidden" name="workingTitle" value={workingTitle} />
-              <input type="hidden" name="difficulty" value={difficulty} />
+              {reviewProtocolFields}
               <label className="flex flex-col gap-1.5">
                 <span className="text-sm font-medium text-fg">退回说明</span>
                 <Textarea name="returnNote" required maxLength={1000} rows={5} placeholder="说明需要作者修改的内容；不写题面、源码或测试数据。" />
@@ -361,6 +382,11 @@ export function ProblemReviewPage() {
   const pidNamespaceById = new Map(pidNamespaces.map((namespace) => [namespace.namespaceId, namespace]));
   if (!reviewUrl) throw new Error('Problem review URL is missing');
   const paginationBase = buildUrl(reviewUrl, { q: query, status });
+  const currentReviewUrl = buildUrl(reviewUrl, {
+    q: query,
+    status,
+    ...(page > 1 ? { page } : {}),
+  });
 
   return (
     <Page width="wide">
@@ -524,17 +550,17 @@ export function ProblemReviewPage() {
                     </Alert>
                   ) : null}
 
-                  {metadataDraft ? <ReviewMetadataEditor pdoc={pdoc} action={bs.urls.problems} mindmapOptions={knowledgeMindmapOptions} /> : null}
-
                   {pdoc.pidNamespaceReview?.note ? (
                     <Alert tone="warning" title="最近退回说明">
                       <p className="whitespace-pre-wrap">{pdoc.pidNamespaceReview.note}</p>
                     </Alert>
                   ) : null}
 
-                  <ManagedPublicationForm
+                  <ReviewActionPanel
                     pdoc={pdoc}
                     action={bs.urls.problems}
+                    returnTo={currentReviewUrl}
+                    mindmapOptions={knowledgeMindmapOptions}
                     pending={pending}
                     fingerprint={pendingContributionFingerprintByDocId[docId] || ''}
                     users={contributionUdict}

@@ -41,16 +41,16 @@ function makeFakeUser(uid: number, domainPerms: Record<string, bigint>, domainId
         role: perm === PERM.PERM_ALL ? 'root' : 'default',
         group: [],
         _udoc: { ip: ['127.0.0.1'] },
-        hasPerm(...perms: bigint[]) {
+        hasPerm(this: FakeUser, ...perms: bigint[]) {
             return perms.some((p) => (this.perm & this.scope & p) === p);
         },
-        hasPriv(...privs: number[]) {
+        hasPriv(this: FakeUser, ...privs: number[]) {
             return privs.some((p) => (this.priv & p) === p);
         },
-        async private() {
+        async private(this: FakeUser) {
             return this;
         },
-        serialize() {
+        serialize(this: FakeUser) {
             return { _id: this._id, uname: this.uname, mail: this.mail };
         },
     };

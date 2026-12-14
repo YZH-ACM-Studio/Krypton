@@ -103,7 +103,7 @@ try {
 }
 
 function makeHandler() {
-    const handler = new judgeops.JudgeRejudgeHandler() as any;
+    const handler = Reflect.construct(judgeops.JudgeRejudgeHandler, []);
     handler.response = {};
     handler.user = { _id: 2, uname: 'judge-worker' };
     handler.workerLabel = 'judge-worker';

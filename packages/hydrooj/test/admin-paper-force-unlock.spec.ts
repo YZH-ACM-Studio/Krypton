@@ -149,7 +149,7 @@ after(() => {
 });
 
 function createHandler() {
-    const handler = new ForceUnlockHandler() as any;
+    const handler = Reflect.construct(ForceUnlockHandler, []);
     handler.response = { body: {} };
     handler.user = { _id: 42 };
     return handler;

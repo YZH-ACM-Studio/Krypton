@@ -126,7 +126,9 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
 
     try {
         for (const p of [bridgePath, contestSyncPath, vigilHandlerPath]) delete require.cache[p];
-        const { syncContestMirror } = require(contestSyncPath) as typeof import('../../krypton-vigilguard/src/contest-sync');
+        const { syncContestMirror } = require(contestSyncPath) as {
+            syncContestMirror: (domainId: string, contestId: ObjectId | string, tdoc?: unknown) => Promise<void>;
+        };
         await syncContestMirror('schoolA', contestId, tdoc as never);
         assert.equal(pushedPayloads.length, 1);
 

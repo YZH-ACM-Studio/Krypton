@@ -50,7 +50,9 @@ if (!global.app) {
 
 const { NotFoundError } = require('../src/error') as typeof import('../src/error');
 const { SettingService } = require('../src/settings') as typeof import('../src/settings');
-const { resolveAddonCommandTargets } = require('../bin/commands') as typeof import('../bin/commands');
+const { resolveAddonCommandTargets } = require('../bin/commands') as {
+    resolveAddonCommandTargets: (configuredAddons?: readonly string[]) => string[];
+};
 const { buildProblemStatPipeline } = require('../src/script/problemStat') as typeof import('../src/script/problemStat');
 
 const workspaceRoot = resolve(__dirname, '../../..');

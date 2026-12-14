@@ -46,7 +46,7 @@ describe('exam shell problem submit and records', () => {
     expect(submit).to.include("form.append('examShell', '1')");
     expect(records).to.include('const listUrl = examRecordsUrl || bs.urls.records');
     expect(records).to.include('action={listUrl}');
-    expect(problem).to.include('`/exam-mode/$'.concat('{examShellTid}/record/$', '{ridText}`'));
+    expect(problem).to.include("this.url('exam_mode_record_detail', { tid: examShellTid, rid: ridText })");
   });
 
   it('says the exam has not started when problem ids are withheld', () => {

@@ -363,7 +363,7 @@ export async function setStatusIfCondition<T extends keyof DocStatusType>(
     filter: Filter<DocStatusType[T]>,
     args: Partial<DocStatusType[T]> = {},
     returnDocument: 'before' | 'after' = 'after',
-): Promise<DocStatusType[T]> {
+): Promise<DocStatusType[T] | false> {
     try {
         return await collStatus.findOneAndUpdate({ domainId, docType, docId, uid, ...filter }, { $set: args }, { upsert: true, returnDocument });
     } catch (e) {
@@ -381,7 +381,7 @@ export async function setIfNotStatus<T extends keyof DocStatusType, K extends ke
     ifNot: DocStatusType[T][K],
     args: Partial<DocStatusType[T]>,
     returnDocument: 'before' | 'after' = 'after',
-): Promise<DocStatusType[T]> {
+): Promise<DocStatusType[T] | false> {
     return await setStatusIfCondition(domainId, docType, docId, uid, { [key]: { $ne: ifNot } } as any, { [key]: value, ...args }, returnDocument);
 }
 

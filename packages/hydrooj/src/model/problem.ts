@@ -2268,8 +2268,9 @@ export class ProblemModel {
         if (rawSelectedNodes !== undefined && !Array.isArray(rawSelectedNodes)) {
             throw new ValidationError('knowledgeNodeIds');
         }
-        const overrideSelectedMindmapNodeIds =
-            rawSelectedNodes !== undefined ? rawSelectedNodes.map((value) => String(value)) : undefined;
+        const overrideSelectedMindmapNodeIds = Array.isArray(rawSelectedNodes)
+            ? rawSelectedNodes.map((value) => String(value))
+            : undefined;
         if (input.user._id !== input.actor) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
         const requestId = `problem-write:managed-review-publish:${input.domainId}:${input.docId}:${new ObjectId().toHexString()}`;
         const auditSnapshot = await document.coll.findOne(

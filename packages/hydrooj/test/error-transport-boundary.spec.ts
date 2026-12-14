@@ -616,7 +616,7 @@ describe('F05 fail-fast middleware and renderApp boundaries', () => {
         const originalLoad = Module._load;
         const uiNextPath = require.resolve('../../ui-next/index.ts');
         const prevUiNext = require.cache[uiNextPath];
-        let applyUiNext: typeof import('../../ui-next/index').apply;
+        let applyUiNext: (ctx: unknown) => Promise<void> | void;
         try {
             delete require.cache[uiNextPath];
             Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {

@@ -198,9 +198,9 @@ describe('subtask scoring', () => {
         for (const concurrency of [1, 2]) {
             parallelism = concurrency;
             const started: number[] = [];
-            const pushedCases: Array<{ id: number; subtaskId: number; status: number }> = [];
+            const pushedCases: Array<{ id: number | string; subtaskId: number; status: number }> = [];
             let result: Partial<JudgeResultBody>;
-            const tasks: SubtaskConfig[] = [
+            const tasks = [
                 { id: 1, score: 40, type: SubtaskType.max, cases: [{ ...testcase, id: 1 }, { ...testcase, id: 2 }] },
                 { id: 2, score: 60, if: [1], cases: [{ ...testcase, id: 3 }, { ...testcase, id: 4 }] },
             ];
@@ -236,7 +236,8 @@ describe('subtask scoring', () => {
             assert.equal(result.memory, 2048);
             assert.equal(result.subtasks[2], undefined);
             const canceledIds = pushedCases
-                .filter((item) => item.subtaskId === 2 && item.status === STATUS.STATUS_CANCELED)
+                .filter((item): item is { id: number; subtaskId: number; status: number } =>
+                    typeof item.id === 'number' && item.subtaskId === 2 && item.status === STATUS.STATUS_CANCELED)
                 .map((item) => item.id)
                 .sort((a, b) => a - b);
             assert.deepEqual(canceledIds, [3, 4], `parallelism=${concurrency}: all dependent cases must emit STATUS_CANCELED`);

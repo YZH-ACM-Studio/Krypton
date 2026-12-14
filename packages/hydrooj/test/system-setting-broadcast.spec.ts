@@ -109,7 +109,7 @@ let SystemModelService: typeof import('../src/model/system').SystemModelService;
 let SystemSettingHandler: typeof import('../src/handler/manage').SystemSettingHandler;
 let JudgeConnectionHandler: typeof import('../src/handler/judge').JudgeConnectionHandler;
 let SettingService: typeof import('../src/settings').SettingService;
-let builtinHost: typeof import('../../hydrojudge/src/hosts/builtin');
+let builtinHost: { apply: (ctx: unknown) => Promise<void> | void };
 
 let compilerVersionCalls = 0;
 let setConcurrencyCalls: number[] = [];
@@ -378,7 +378,7 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
     });
 
     it('broadcasts only 1 flat diff when editing 1 of 66+ settings, with 0 dirty cache keys and 0 unrelated judge/builtin triggers', async () => {
-        const handler = new SystemSettingHandler() as any;
+        const handler = Reflect.construct(SystemSettingHandler, []);
         handler.ctx = ctx;
         handler.response = { body: {} };
 
@@ -408,7 +408,7 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
     });
 
     it('emits 0 broadcasts when SystemSettingHandler DB persistence fails', async () => {
-        const handler = new SystemSettingHandler() as any;
+        const handler = Reflect.construct(SystemSettingHandler, []);
         handler.ctx = ctx;
         handler.response = { body: {} };
 
@@ -422,7 +422,7 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
         assert.ok('cc' in settingModule.langs);
         assert.ok('py' in settingModule.langs);
 
-        const handler = new SystemSettingHandler() as any;
+        const handler = Reflect.construct(SystemSettingHandler, []);
         handler.ctx = ctx;
         handler.response = { body: {} };
 

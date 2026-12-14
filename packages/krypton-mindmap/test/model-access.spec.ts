@@ -892,4 +892,135 @@ describe('merged knowledge graph model', () => {
             }
         }
     });
+
+    it('lets concurrent cross-course updateNode succeed via node-level CAS without serializing on map.updatedAt (F30)', async () => {
+        const api = modelApi();
+        const teacherA = actor(7, false);
+        const teacherB = actor(8, false);
+        const initialMapVersion = liveDate(mergedMap().updatedAt);
+
+        // Even after a topology write bumps map.updatedAt, cross-course updateNode with the earlier map timestamp succeeds
+        await api.createNode({
+            ...context(teacherA),
+            parentId: fixture.publicChild._id,
+            expectedParentUpdatedAt: liveDate(fixture.publicChild.updatedAt),
+            topic: '先拓扑变更',
+        });
+        expect(mergedMap().updatedAt.getTime()).to.be.greaterThan(initialMapVersion.getTime());
+
+        const [updatedA, updatedB] = await Promise.all([
+            api.updateNode({
+                domainId: DOMAIN_ID,
+                actor: teacherA,
+                mapId: fixture.mapId,
+                expectedMapUpdatedAt: initialMapVersion,
+                id: fixture.publicChild._id,
+                expectedUpdatedAt: liveDate(fixture.publicChild.updatedAt),
+                patch: { topic: '数组-更新' },
+            }),
+            api.updateNode({
+                domainId: DOMAIN_ID,
+                actor: teacherB,
+                mapId: fixture.mapId,
+                expectedMapUpdatedAt: initialMapVersion,
+                id: fixture.hiddenChild._id,
+                expectedUpdatedAt: liveDate(fixture.hiddenChild.updatedAt),
+                patch: { topic: '进程-更新' },
+            }),
+        ]);
+        expect(updatedA.topic).to.equal('数组-更新');
+        expect(updatedB.topic).to.equal('进程-更新');
+
+        // Stale node-level expectedUpdatedAt still fails closed with 409 MindmapConflictError
+        const staleErr = await callError(() =>
+            api.updateNode({
+                domainId: DOMAIN_ID,
+                actor: teacherA,
+                mapId: fixture.mapId,
+                expectedMapUpdatedAt: liveDate(mergedMap().updatedAt),
+                id: fixture.publicChild._id,
+                expectedUpdatedAt: atSecond(2), // old version before update
+                patch: { topic: '过时覆盖' },
+            }),
+        );
+        expect(staleErr?.name).to.equal('MindmapConflictError');
+        expect(fixture.publicChild.topic).to.equal('数组-更新');
+    });
+
+    it('never pollutes map.updatedAt when createNode, updateNode, moveNode, or deleteNode fails with 409 (F30)', async () => {
+        const api = modelApi();
+        const admin = actor(1, true);
+        const beforeMs = mergedMap().updatedAt.getTime();
+        const staleTime = atSecond(99);
+
+        const createErr = await callError(() =>
+            api.createNode({
+                ...context(admin),
+                parentId: fixture.publicChild._id,
+                expectedParentUpdatedAt: staleTime,
+                topic: '失败创建',
+            }),
+        );
+        expect(createErr?.name).to.equal('MindmapConflictError');
+        expect(mergedMap().updatedAt.getTime()).to.equal(beforeMs);
+
+        const updateErr = await callError(() =>
+            api.updateNode({
+                ...context(admin),
+                id: fixture.publicChild._id,
+                expectedUpdatedAt: staleTime,
+                patch: { topic: '失败更新' },
+            }),
+        );
+        expect(updateErr?.name).to.equal('MindmapConflictError');
+        expect(mergedMap().updatedAt.getTime()).to.equal(beforeMs);
+
+        const moveErr = await callError(() =>
+            api.moveNode({
+                ...context(admin),
+                id: fixture.publicChild._id,
+                newParentId: fixture.hiddenCourse._id,
+                targetIndex: 0,
+                expectedUpdatedAt: staleTime,
+                expectedParentUpdatedAt: liveDate(fixture.hiddenCourse.updatedAt),
+            }),
+        );
+        expect(moveErr?.name).to.equal('MindmapConflictError');
+        expect(mergedMap().updatedAt.getTime()).to.equal(beforeMs);
+
+        const deleteErr = await callError(() =>
+            api.deleteNode({
+                ...context(admin),
+                id: fixture.hiddenGrand._id,
+                expectedUpdatedAt: staleTime,
+            }),
+        );
+        expect(deleteErr?.name).to.equal('MindmapConflictError');
+        expect(mergedMap().updatedAt.getTime()).to.equal(beforeMs);
+    });
+
+    it('scans mindmap.nodes only once during createNode and moveNode by reusing allNodes in memory (F30)', async (t) => {
+        const api = modelApi();
+        const teacher = actor(8, false);
+        const nodeFinds = t.mock.method(nodesColl, 'find');
+
+        await api.moveNode({
+            ...context(teacher),
+            id: fixture.hiddenGrand._id,
+            newParentId: fixture.hiddenCourse._id,
+            targetIndex: 0,
+            expectedUpdatedAt: liveDate(fixture.hiddenGrand.updatedAt),
+            expectedParentUpdatedAt: liveDate(fixture.hiddenCourse.updatedAt),
+        });
+        expect(nodeFinds.mock.callCount()).to.equal(1);
+
+        nodeFinds.mock.resetCalls();
+        await api.createNode({
+            ...context(teacher),
+            parentId: fixture.hiddenChild._id,
+            expectedParentUpdatedAt: liveDate(fixture.hiddenChild.updatedAt),
+            topic: '单次扫表新节点',
+        });
+        expect(nodeFinds.mock.callCount()).to.equal(1);
+    });
 });

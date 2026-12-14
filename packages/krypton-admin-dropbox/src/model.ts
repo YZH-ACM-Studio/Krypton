@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Logger } from '@hydrooj/utils';
-import { ObjectId, PRIV, StorageModel, SystemModel, UserModel } from 'hydrooj';
+import { Context, ObjectId, PRIV, SettingModel, StorageModel, SystemModel, UserModel } from 'hydrooj';
 import { canUseAdminDropbox } from './auth';
 import { dropboxFilesColl } from './db';
 import {
@@ -212,7 +212,7 @@ function resolveExpireAt(expireAt: Date | 'default', now: Date): Date {
     return expireAt;
 }
 
-function configuredMaxFileBytes(): number {
+export function configuredMaxFileBytes(): number {
     if (!SystemModel || typeof SystemModel.get !== 'function') {
         throw new TypeError('SystemModel.get is unavailable');
     }
@@ -223,6 +223,30 @@ function configuredMaxFileBytes(): number {
         throw new TypeError('admin-dropbox.maxFileBytes is invalid');
     }
     return value;
+}
+
+export function registerAdminDropboxSettings(ctx: Context) {
+    ctx.inject(['setting'], (c) => {
+        c.setting.SystemSetting(
+            SettingModel.Setting(
+                'setting_admin_dropbox',
+                ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING,
+                ADMIN_DROPBOX_DEFAULT_MAX_FILE_BYTES,
+                'number',
+                ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING,
+                'Maximum upload size in bytes for Admin Dropbox (up to 10 GiB)',
+                0,
+                (val) => {
+                    const parsed = typeof val === 'number'
+                        ? val
+                        : typeof val === 'string' && /^\d+$/.test(val.trim())
+                            ? Number(val.trim())
+                            : Number.NaN;
+                    return isValidMaxFileBytes(parsed);
+                },
+            ),
+        );
+    });
 }
 
 function displayName(originalName: string): string {

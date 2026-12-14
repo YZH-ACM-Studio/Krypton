@@ -16,6 +16,7 @@ import {
 } from 'hydrooj';
 import { AdminDropboxFileRejectedError } from './errors';
 import {
+    configuredMaxFileBytes,
     create,
     download,
     list,
@@ -23,7 +24,6 @@ import {
     type AdminDropboxActor,
 } from './model';
 import {
-    ADMIN_DROPBOX_DEFAULT_MAX_FILE_BYTES,
     ADMIN_DROPBOX_DEFAULT_TTL_MS,
     expireAtFromTtlMs,
     isValidTtlMs,
@@ -71,7 +71,7 @@ function expireAtFromForm(expireDays?: number, expire?: string): Date | 'default
     return expireAtFromTtlMs(ttlMs);
 }
 
-function serializeFile(doc: AdminDropboxFileDoc) {
+function serializeFile(doc: AdminDropboxFileDoc, urlFor: (id: string) => string) {
     const id = String(doc._id);
     return {
         _id: id,
@@ -82,7 +82,7 @@ function serializeFile(doc: AdminDropboxFileDoc) {
         createdAt: doc.createdAt.toISOString(),
         expireAt: doc.expireAt.toISOString(),
         note: doc.note,
-        downloadUrl: `/admin/dropbox/${id}`,
+        downloadUrl: urlFor(id),
     };
 }
 
@@ -95,9 +95,9 @@ export class AdminDropboxHandler extends Handler {
         const files = await list(actorOf(this));
         this.response.template = 'admin_dropbox.html';
         this.response.body = {
-            files: files.map(serializeFile),
+            files: files.map((doc) => serializeFile(doc, (id) => this.url('admin_dropbox_file', { id }))),
             defaultExpireDays: Math.round(ADMIN_DROPBOX_DEFAULT_TTL_MS / DAY_MS),
-            maxFileBytes: ADMIN_DROPBOX_DEFAULT_MAX_FILE_BYTES,
+            maxFileBytes: configuredMaxFileBytes(),
         };
     }
 

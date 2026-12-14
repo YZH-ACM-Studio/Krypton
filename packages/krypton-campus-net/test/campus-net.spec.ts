@@ -388,10 +388,10 @@ describe('campus-net notify', () => {
 });
 
 describe('campus-net apply', () => {
-    it('declares CLI-only apply with no HTTP student routes', () => {
+    it('declares CLI-only apply with dispatchHydroCliTick, no no-op registerCommands(ctx), and no HTTP student routes', () => {
         const src = readFileSync(resolve(__dirname, '../index.ts'), 'utf8');
         expect(src).to.match(/export async function apply\(/);
-        expect(src).to.include('registerCommands(ctx)');
+        expect(src).to.not.include('registerCommands(ctx)');
         expect(src).to.include('dispatchHydroCliTick');
         expect(src).to.not.include('applyHandlers');
         expect(src).to.not.include('ctx.Route');
@@ -399,7 +399,7 @@ describe('campus-net apply', () => {
         expect(src).to.not.include('ctx.server');
     });
 
-    it('registers CLI commands and does not add HTTP routes', async () => {
+    it('does not add HTTP routes or call ctx.cli in apply (top-level command uses command.ts)', async () => {
         const Module = require('module');
         const originalLoad = Module._load;
         const commands: string[] = [];
@@ -446,6 +446,6 @@ describe('campus-net apply', () => {
             Module._load = originalLoad;
         }
         expect(routes).to.deep.equal([]);
-        expect(commands).to.deep.equal(['campus-net:tick']);
+        expect(commands).to.deep.equal([]);
     });
 });

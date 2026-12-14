@@ -266,6 +266,8 @@ describe('historical rankboard person scope', () => {
 
         const rows = await model.listLeaderboard();
         expect(rows.map((row: any) => String(row.person._id))).to.deep.equal([String(systemPersonId)]);
+        expect(studentFindQueries).to.have.lengthOf(1);
+        expect(studentFindQueries[0].domainId).to.equal('system');
 
         const gallery = await model.buildGallery();
         const memberIds = gallery.years.flatMap((year: any) => [
@@ -273,7 +275,13 @@ describe('historical rankboard person scope', () => {
             ...year.icpc.flatMap((card: any) => card.members.map((member: any) => member.personId)),
         ]);
         expect(memberIds).to.deep.equal([String(systemPersonId)]);
-        expect(studentFindQueries).to.satisfy((queries: any[]) => queries.length >= 2 && queries.every((query) => query.domainId === 'system'));
+        expect(studentFindQueries).to.have.lengthOf(2);
+        expect(studentFindQueries.every((query) => query.domainId === 'system')).to.equal(true);
+
+        studentFindOneQueries.length = 0;
+        const found = await model.getPersonByStudent(systemStudentId);
+        expect(found).to.have.property('_id', systemPersonId);
+        expect(studentFindOneQueries).to.have.lengthOf(1);
     });
 
     for (const [label, invoke] of [

@@ -326,6 +326,8 @@ export interface ClassSigninConflict {
     resolvedAction?: string | null;
     resolvedBy?: number | null;
     resolvedAt?: Date | null;
+    /** Highest upstream sourceRevision suppressed by keep_local / dismiss / keep_unbound resolution. */
+    suppressedRevision?: string | null;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -349,6 +351,18 @@ export interface ClassSigninMirrorDoc {
     projectionStatus: 'pending' | 'applied' | 'conflict';
     projectionError?: string | null;
     projectedAt?: Date | null;
+    /** Upstream revision suppressed by manual conflict resolution (keep_local / dismiss / keep_unbound). */
+    suppressedRevision?: string | null;
+    suppressedAction?: 'keep_local' | 'dismiss' | 'keep_unbound' | null;
+}
+
+export interface ClassSigninShadowReportCounts {
+    willCreateStudents: number;
+    willAutoBind: number;
+    willUpdateProfiles: number;
+    conflicts: number;
+    willUpsertGroups: number;
+    willArchiveGroups: number;
 }
 
 export interface ClassSigninShadowReport {
@@ -408,6 +422,9 @@ export interface ClassSigninShadowReport {
         sourceId: string;
         name: string;
     }>;
+    counts?: ClassSigninShadowReportCounts;
+    truncated?: boolean;
+    sampleLimit?: number;
 }
 
 export interface ClassSigninSyncErrorInfo {

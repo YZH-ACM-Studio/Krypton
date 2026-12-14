@@ -41,12 +41,15 @@ export interface CollectCourseExamCompletion {
     lockKind: string;
 }
 
+export type ExamHrefBuilder = (contestId: { toHexString(): string }) => string;
+
 export function mapCourseExamCompletionToCollectGate(
     result: CollectCourseExamCompletion,
     contestId: { toHexString(): string },
+    buildExamHref: ExamHrefBuilder = examHrefFor,
 ): CollectExamGateView {
     if (result.complete === true) {
-        return { required: true, locked: false, examHref: examHrefFor(contestId) };
+        return { required: true, locked: false, examHref: buildExamHref(contestId) };
     }
     if (result.lockKind === 'missing_contest') return unboundGate();
     if (result.lockKind === 'never_attended_closed') {
@@ -67,7 +70,7 @@ export function mapCourseExamCompletionToCollectGate(
         return {
             required: true,
             locked: true,
-            examHref: examHrefFor(contestId),
+            examHref: buildExamHref(contestId),
             message: COLLECT_EXAM_COMPLETE_REQUIRED_MESSAGE,
         };
     }
@@ -108,6 +111,7 @@ export async function resolveCollectExamGate(
     uid: number,
     request: CollectRequestDoc,
     cache?: CollectExamGateCache,
+    buildExamHref: ExamHrefBuilder = examHrefFor,
 ): Promise<CollectExamGateView> {
     if (!requestRequiresCourseExamComplete(request)) {
         return { required: false, locked: false };
@@ -136,7 +140,7 @@ export async function resolveCollectExamGate(
     const completedByContest = cache?.completedByContest || new Map<string, Promise<CollectExamGateView>>();
     let pending = completedByContest.get(contestKey);
     if (!pending) {
-        pending = loadContestExamGate(domainId, uid, binding.contestId);
+        pending = loadContestExamGate(domainId, uid, binding.contestId, buildExamHref);
         completedByContest.set(contestKey, pending);
         if (cache) cache.completedByContest = completedByContest;
     }
@@ -147,16 +151,21 @@ async function loadContestExamGate(
     domainId: string,
     uid: number,
     contestId: ObjectId,
+    buildExamHref: ExamHrefBuilder = examHrefFor,
 ): Promise<CollectExamGateView> {
     // setConfig contests are complete from the stored round inside this resolver.
     const raw = await resolveCourseExamCompletion({ domainId, contestId, uid });
     if (!raw || typeof raw !== 'object' || typeof raw.complete !== 'boolean') {
         throw new TypeError('resolveCourseExamCompletion must return { complete, lockKind }');
     }
-    return mapCourseExamCompletionToCollectGate({
-        complete: raw.complete,
-        lockKind: typeof raw.lockKind === 'string' ? raw.lockKind : '',
-    }, contestId);
+    return mapCourseExamCompletionToCollectGate(
+        {
+            complete: raw.complete,
+            lockKind: typeof raw.lockKind === 'string' ? raw.lockKind : '',
+        },
+        contestId,
+        buildExamHref,
+    );
 }
 
 export async function assertCollectExamCompleteForStudent(

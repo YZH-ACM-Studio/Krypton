@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { preloadProblemAcl } from '../src/preload';
+import { preloadProblemAcl, resetProblemAcl, shouldSkipProblemAclPreload } from '../src/preload';
 
 const emptyPidNamespaceAcl = async () => ({
     authorNamespaceIds: new Set<string>(),
@@ -284,5 +284,47 @@ describe('problem ACL preload', () => {
         expect(user._problemAclLoaded).to.equal(false);
         expect([...user._managedContainerPids]).to.deep.equal([]);
         expect(errors[0]).to.be.instanceOf(TypeError);
+    });
+
+    it('skips ACL preload only for explicit zero-problem-dependency polling routes and preserves all problem routes', () => {
+        for (const path of [
+            '/api/announce/unread',
+            '/d/schoolA/api/announce/unread',
+            '/api/collect/pending',
+            '/d/schoolA/api/collect/pending?t=1',
+            '/home/messages',
+            '/d/schoolA/home/messages',
+            '/api/vigil/lookup-student',
+            '/d/schoolA/api/vigil/exam-prelogin/projection',
+        ]) {
+            expect(shouldSkipProblemAclPreload(path), path).to.equal(true);
+        }
+        for (const path of [
+            undefined,
+            '',
+            '/',
+            '/api/problem',
+            '/d/schoolA/api/problem',
+            '/api/mindmap/problems',
+            '/d/schoolA/api/mindmap/problems',
+            '/p/1001',
+            '/p/1001/permits',
+            '/teach/problems',
+            '/contest/1',
+            '/api/announce/unread/extra',
+        ]) {
+            expect(shouldSkipProblemAclPreload(path), String(path)).to.equal(false);
+        }
+
+        const user: any = {
+            _id: 7,
+            _permitPids: new Set([1]),
+            _problemAclLoaded: true,
+            _pidNamespaceAclLoaded: true,
+        };
+        resetProblemAcl(user);
+        expect(user._problemAclLoaded).to.equal(false);
+        expect(user._pidNamespaceAclLoaded).to.equal(false);
+        expect([...user._permitPids]).to.deep.equal([]);
     });
 });

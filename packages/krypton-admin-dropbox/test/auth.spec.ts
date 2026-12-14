@@ -24,6 +24,8 @@ const modelCalls = {
     download: 0,
     remove: 0,
 };
+let mockListedFiles: Array<Record<string, unknown>> = [];
+let mockConfiguredMaxFileBytes = 10 * 1024 * 1024 * 1024;
 
 class FakeForbiddenError extends Error {
     name = 'PrivilegeError';
@@ -43,6 +45,12 @@ class FakeHandler {
     }
 
     async limitRate() { /* test stub */ }
+
+    url(routeName: string, kwargs?: Record<string, unknown>) {
+        const prefix = this.domain._id === 'system' ? '' : `/d/${this.domain._id}`;
+        if (routeName === 'admin_dropbox_file') return `${prefix}/admin/dropbox/${String(kwargs?.id ?? '')}`;
+        throw new Error(`unexpected route ${routeName}`);
+    }
 }
 
 const typeToken: any = () => typeToken;
@@ -70,8 +78,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (parent?.filename === handlerPath && request === './model') {
         return {
+            configuredMaxFileBytes() { return mockConfiguredMaxFileBytes; },
             async create() { modelCalls.create += 1; return { _id: new ObjectId(), size: 1, sha256: 'a'.repeat(64) }; },
-            async list() { modelCalls.list += 1; return []; },
+            async list() { modelCalls.list += 1; return mockListedFiles; },
             async download() { modelCalls.download += 1; return { url: '/signed', file: { _id: new ObjectId(), size: 1 } }; },
             async remove() { modelCalls.remove += 1; },
         };
@@ -170,5 +179,37 @@ describe('krypton-admin-dropbox auth', () => {
         expect(handlerSource).not.to.match(/['"`]\/collect/);
         expect(handlerSource).to.not.include('/exam-mode');
         expect(handlerSource).to.not.include('/paper');
+    });
+
+    it('builds domain-prefixed downloadUrl via this.url and reports configuredMaxFileBytes', async () => {
+        const fileId = new ObjectId();
+        mockListedFiles = [{
+            _id: fileId,
+            domainId: 'schoolA',
+            ownerUid: 2,
+            originalName: 'notes.pdf',
+            storagePath: `admin-dropbox/schoolA/${String(fileId)}`,
+            size: 123,
+            sha256: 'b'.repeat(64),
+            createdAt: new Date('2026-01-01T00:00:00.000Z'),
+            expireAt: new Date('2026-01-08T00:00:00.000Z'),
+            note: 'test',
+        }];
+        mockConfiguredMaxFileBytes = 64 * 1024 * 1024;
+        try {
+            const adminHandler = handler(true);
+            adminHandler.domain = { _id: 'schoolA' };
+            await adminHandler.get();
+            const body = adminHandler.response.body as {
+                files: Array<{ downloadUrl: string }>;
+                maxFileBytes: number;
+            };
+            expect(body.files).to.have.lengthOf(1);
+            expect(body.files[0].downloadUrl).to.equal(`/d/schoolA/admin/dropbox/${String(fileId)}`);
+            expect(body.maxFileBytes).to.equal(64 * 1024 * 1024);
+        } finally {
+            mockListedFiles = [];
+            mockConfiguredMaxFileBytes = 10 * 1024 * 1024 * 1024;
+        }
     });
 });

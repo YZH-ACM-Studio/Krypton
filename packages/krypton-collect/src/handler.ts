@@ -145,7 +145,7 @@ function parseSlotsJson(raw: unknown): unknown {
 }
 
 function collectUrl(handler: Handler, id: ObjectId | string): string {
-    return `/collect/${String(id)}`;
+    return handler.url('collect_detail', { id });
 }
 
 function notifyContent(title: string, path: string): string {
@@ -307,7 +307,10 @@ class CollectListHandler extends CollectBaseHandler {
         const mine = await submissionsColl.find({ domainId, uid: this.user._id }).toArray();
         const byId = new Map(mine.map((row) => [String(row.requestId), row]));
         const examCache: CollectExamGateCache = { completedByContest: new Map() };
-        const examGates = await Promise.all(docs.map((doc) => resolveCollectExamGate(domainId, this.user._id, doc, examCache)));
+        const buildExamHref = (tid: { toHexString(): string }) => this.url('exam_mode_entry', { tid: tid.toHexString() });
+        const examGates = await Promise.all(
+            docs.map((doc) => resolveCollectExamGate(domainId, this.user._id, doc, examCache, buildExamHref)),
+        );
         this.response.template = 'collect_main.html';
         this.response.body = {
             requests: docs.map((doc, index) => {
@@ -357,9 +360,15 @@ class CollectDetailHandler extends CollectBaseHandler {
                 file,
                 fileIndexInSlot(files, file.slotId, file.fileId),
             ),
-            url: `/collect/${String(request._id)}/file/${file.fileId}`,
+            url: this.url('collect_file', { id: request._id, fileId: file.fileId }),
         }));
-        const examGate = await resolveCollectExamGate(domainId, this.user._id, request);
+        const examGate = await resolveCollectExamGate(
+            domainId,
+            this.user._id,
+            request,
+            undefined,
+            (tid) => this.url('exam_mode_entry', { tid: tid.toHexString() }),
+        );
         this.response.template = 'collect_detail.html';
         this.response.body = {
             _id: String(request._id),
@@ -393,7 +402,7 @@ class CollectDetailHandler extends CollectBaseHandler {
                 current: file.current,
                 createdAt: file.createdAt.toISOString(),
                 ext: file.ext,
-                url: `/collect/${String(request._id)}/file/${file.fileId}`,
+                url: this.url('collect_file', { id: request._id, fileId: file.fileId }),
             })),
         };
     }
@@ -623,7 +632,7 @@ class AdminCollectListHandler extends CollectBaseHandler {
         if (operation === 'delete') {
             await deleteRequestIfEmpty(domainId, id, actor, current.revision);
             await OplogModel.log(this, 'collect.delete', { requestId: String(id) });
-            this.response.redirect = '/admin/collect';
+            this.response.redirect = this.url('admin_collect');
             return;
         }
         throw new CollectForbiddenError('未知操作');
@@ -750,7 +759,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
             }
             await deleteRequestIfEmpty(domainId, id, actorOf(this), revision);
             await OplogModel.log(this, 'collect.delete', { requestId: String(id) });
-            this.response.redirect = '/admin/collect';
+            this.response.redirect = this.url('admin_collect');
             return;
         }
         const title = String(body.title || '');
@@ -804,7 +813,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
             saved = await createRequest(domainId, this.user._id, patch, actorOf(this));
             await OplogModel.log(this, 'collect.create', { requestId: String(saved._id) });
             if (operation !== 'publish') {
-                this.response.redirect = `/admin/collect/${String(saved._id)}/edit`;
+                this.response.redirect = this.url('admin_collect_edit', { id: saved._id });
                 return;
             }
         } else {
@@ -822,7 +831,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
         const audience = await resolveAudience(published.domainId, published.schoolId, published.groupIds);
         await notifyUids(audience.map((row) => row.boundUserId), published.title, collectUrl(this, published._id));
         await OplogModel.log(this, 'collect.publish', { requestId: String(published._id), assigneeCount: audience.length });
-        this.response.redirect = `/admin/collect/${String(published._id)}`;
+        this.response.redirect = this.url('admin_collect_stats', { id: published._id });
     }
 }
 
@@ -883,7 +892,7 @@ class AdminCollectStatsHandler extends CollectBaseHandler {
                     ),
                     duplicateCount: currentFile.duplicateCount,
                     duplicateStudentIds: currentFile.duplicateStudentIds,
-                    url: `/admin/collect/${String(request._id)}/file/${currentFile.fileId}`,
+                    url: this.url('admin_collect_file', { id: request._id, fileId: currentFile.fileId }),
                 })),
                 history: (historyByUid.get(row.uid) || []).map((historyFile) => ({
                     slotId: historyFile.slotId,
@@ -891,7 +900,7 @@ class AdminCollectStatsHandler extends CollectBaseHandler {
                     originalName: historyFile.originalName,
                     size: historyFile.size,
                     version: historyFile.version,
-                    url: `/admin/collect/${String(request._id)}/file/${historyFile.fileId}`,
+                    url: this.url('admin_collect_file', { id: request._id, fileId: historyFile.fileId }),
                 })),
             })),
         };
@@ -923,7 +932,7 @@ class AdminCollectStatsHandler extends CollectBaseHandler {
         await assertCanViewCollectOrHide(this.user, request, domainIdOf(this), '无权查看该收集');
         await deleteRequestIfEmpty(request.domainId, id, actorOf(this), request.revision);
         await OplogModel.log(this, 'collect.delete', { requestId: String(id) });
-        this.response.redirect = '/admin/collect';
+        this.response.redirect = this.url('admin_collect');
     }
 }
 

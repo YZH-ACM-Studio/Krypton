@@ -125,3 +125,110 @@ describe('force-bind setting registration source contracts', () => {
         expect(indexSource).to.match(/'userbind\.forceBind',\s*true,\s*'boolean'/);
     });
 });
+
+describe('force-bind handler before-prepare pre-gating (F29)', () => {
+    it('skips findStudentByUserId for all 4 exempt scenarios and preserves forceBindRequired on / for unbound default students', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const previousHydro = (global as any).Hydro;
+        let forceBindSetting: unknown = true;
+        let findCalls = 0;
+
+        class StubHandler {}
+        const mockModel = {
+            findStudentByUserId: async () => {
+                findCalls += 1;
+                return null;
+            },
+        };
+        const framework = require('@hydrooj/framework');
+        const hydroojMock = {
+            ...framework,
+            Handler: StubHandler,
+            db: { collection: () => ({}) },
+            PRIV: { PRIV_EDIT_SYSTEM: 1 << 20, PRIV_USER_PROFILE: 1 },
+            PERM: {},
+            ObjectId: class {},
+            UserModel: {},
+            OplogModel: {},
+            SystemModel: {},
+        };
+
+        (global as any).Hydro = {
+            model: {
+                system: {
+                    get: (key: string) => (key === 'userbind.forceBind' ? forceBindSetting : undefined),
+                },
+            },
+        };
+
+        let beforePrepareHook: ((h: any) => Promise<unknown>) | undefined;
+        const handlerPath = resolve(__dirname, '../src/handler.ts');
+        delete require.cache[handlerPath];
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === 'hydrooj') return hydroojMock;
+            if (request === './model' && parent?.filename === handlerPath) return { userBindModel: mockModel };
+            if (request === './db' && parent?.filename === handlerPath) return { bindingRequestsColl: {} };
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            const { applyHandlers } = require(handlerPath);
+            applyHandlers({
+                Route: () => {},
+                on: (event: string, fn: any) => {
+                    if (event === 'handler/before-prepare') beforePrepareHook = fn;
+                },
+            });
+        } finally {
+            Module._load = originalLoad;
+            delete require.cache[handlerPath];
+        }
+
+        expect(beforePrepareHook).to.be.a('function');
+        const runHook = async (overrides: {
+            enabled?: boolean;
+            uid?: number;
+            role?: string;
+            isTemporary?: boolean;
+            hasEditSystem?: boolean;
+            path?: string;
+        }) => {
+            forceBindSetting = overrides.enabled ?? true;
+            const h: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: {
+                    _id: overrides.uid ?? 100,
+                    role: overrides.role ?? 'default',
+                    _udoc: { isTemporary: overrides.isTemporary ?? false },
+                    hasPriv: () => overrides.hasEditSystem ?? false,
+                },
+                request: { method: 'GET', path: overrides.path ?? '/p/1', headers: { accept: 'text/html' }, json: false },
+                response: { status: 200, template: null, body: {}, redirect: '' },
+                url: (name: string) => (name === 'user_bind' ? '/userbind' : '/'),
+            };
+            const ret = await beforePrepareHook!(h);
+            return { h, ret };
+        };
+
+        try {
+            // 1) forceBind disabled -> 0 lookups
+            await runHook({ enabled: false });
+            // 2) non-default role (teacher) -> 0 lookups
+            await runHook({ role: 'teacher' });
+            // 3) PRIV_EDIT_SYSTEM -> 0 lookups
+            await runHook({ hasEditSystem: true });
+            // 4) temporary account -> 0 lookups
+            await runHook({ isTemporary: true });
+            expect(findCalls).to.equal(0);
+
+            // 5) unbound default student on '/' -> 1 lookup, allowed, forceBindRequired = true
+            const homeRes = await runHook({ path: '/' });
+            expect(findCalls).to.equal(1);
+            expect(homeRes.ret).to.equal(undefined);
+            expect(homeRes.h.forceBindRequired).to.equal(true);
+        } finally {
+            (global as any).Hydro = previousHydro;
+        }
+    });
+});

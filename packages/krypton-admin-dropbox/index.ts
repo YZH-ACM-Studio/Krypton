@@ -6,11 +6,22 @@
 import type { Context } from 'hydrooj';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
+import {
+    ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING,
+    configuredMaxFileBytes,
+    registerAdminDropboxSettings,
+} from './src/model';
 
 export { canUseAdminDropbox } from './src/auth';
+export {
+    ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING,
+    configuredMaxFileBytes,
+    registerAdminDropboxSettings,
+};
 export * from './src/types';
 
 export async function apply(ctx: Context) {
     await ensureIndexes();
+    registerAdminDropboxSettings(ctx);
     applyHandlers(ctx);
 }

@@ -1049,6 +1049,16 @@ export async function getStudent(domainId: string, id: ObjectId): Promise<Studen
     return await studentsColl.findOne({ domainId, _id: id });
 }
 
+export async function getStudentsByIds(domainId: string, ids: ObjectId[]): Promise<Record<string, StudentRecord>> {
+    if (!ids.length) return {};
+    const docs = await studentsColl.find({ domainId, _id: { $in: ids } }).toArray();
+    const out: Record<string, StudentRecord> = {};
+    for (const d of docs) {
+        out[String(d._id)] = d;
+    }
+    return out;
+}
+
 export async function findStudentByStudentId(domainId: string, schoolId: ObjectId, studentId: string): Promise<StudentRecord | null> {
     return await studentsColl.findOne({ domainId, schoolId, studentId });
 }
@@ -1344,6 +1354,7 @@ export const userBindModel = {
     listStudents,
     searchGroupCandidates,
     getStudent,
+    getStudentsByIds,
     findStudentByStudentId,
     findStudentsByStudentId,
     findStudentByUserId,

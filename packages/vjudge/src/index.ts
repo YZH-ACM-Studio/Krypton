@@ -63,35 +63,59 @@ class AccountService {
         const context = new JudgeResultCallbackContext(this.ctx, task);
         const next = (payload) => context.next(payload);
         const end = (payload) => context.end(payload);
-        await next({ status: STATUS.STATUS_FETCHED });
         try {
+            await next({ status: STATUS.STATUS_FETCHED });
             const langConfig = SettingModel.langs[task.lang];
             if (this.Provider.Langs && !langConfig?.validAs?.[this.account.type]) {
-                end({ status: STATUS.STATUS_COMPILE_ERROR, message: `Language not supported: ${task.lang}` });
-                return;
+                await end({ status: STATUS.STATUS_COMPILE_ERROR, message: `Language not supported: ${task.lang}` });
+            } else {
+                if (langConfig?.validAs?.[this.account.type]) task.lang = langConfig.validAs[this.account.type];
+                const comment = langConfig?.comment;
+                if (comment && !this.Provider.noComment) {
+                    const msg = `Hydro submission #${task.rid}@${Date.now()}`;
+                    if (typeof comment === 'string') task.code = `${comment} ${msg}\n${task.code}`;
+                    else if (comment instanceof Array) task.code = `${comment[0]} ${msg} ${comment[1]}\n${task.code}`;
+                }
+                const rid = await this.api.submitProblem(task.target, task.lang, task.code, task, next, end);
+                if (!rid) {
+                    if (context.awaitingEnd) {
+                        await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: 'Submit to remote failed' });
+                    }
+                } else {
+                    await next({ status: STATUS.STATUS_JUDGING, message: `ID = ${rid}` });
+                    const nextFunction = (data) => {
+                        if (data.case) delete data.case.message;
+                        if (data.cases) for (const x of data.cases) delete x.message;
+                        return next(data);
+                    };
+                    await this.api.waitForSubmission(rid, task.config?.detail === false ? nextFunction : next, end);
+                    if (context.awaitingEnd) {
+                        await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: 'Remote judge finished without terminal result' });
+                    }
+                }
             }
-            if (langConfig.validAs?.[this.account.type]) task.lang = langConfig.validAs[this.account.type];
-            const comment = langConfig.comment;
-            if (comment && !this.Provider.noComment) {
-                const msg = `Hydro submission #${task.rid}@${Date.now()}`;
-                if (typeof comment === 'string') task.code = `${comment} ${msg}\n${task.code}`;
-                else if (comment instanceof Array) task.code = `${comment[0]} ${msg} ${comment[1]}\n${task.code}`;
-            }
-            const rid = await this.api.submitProblem(task.target, task.lang, task.code, task, next, end);
-            if (!rid) return;
-            await next({ status: STATUS.STATUS_JUDGING, message: `ID = ${rid}` });
-            const nextFunction = (data) => {
-                if (data.case) delete data.case.message;
-                if (data.cases) for (const x of data.cases) delete x.message;
-                return next(data);
-            };
-            await this.api.waitForSubmission(rid, task.config?.detail === false ? nextFunction : next, end);
+            await context;
         } catch (e) {
             if (process.env.DEV) {
                 logger.error(e);
                 if (e.response) console.error(e.response);
             }
-            end({ status: STATUS.STATUS_SYSTEM_ERROR, message: e.message });
+            if (context.awaitingEnd) {
+                try {
+                    await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: e.message });
+                    await context;
+                    return;
+                } catch (writeError) {
+                    await context.markWriteFailed();
+                    throw writeError;
+                }
+            }
+            try {
+                await context;
+            } catch (writeError) {
+                await context.markWriteFailed();
+                throw writeError;
+            }
         }
     }
 

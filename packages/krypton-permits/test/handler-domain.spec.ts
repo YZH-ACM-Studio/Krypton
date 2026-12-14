@@ -17,6 +17,7 @@ const calls = {
     permitFind: [] as any[],
     permitList: [] as any[],
     problemGet: [] as any[],
+    refreshAcl: [] as any[],
     viewableProblemLists: [] as any[],
     maintain: [] as any[],
     manageCollaborators: [] as any[],
@@ -228,7 +229,8 @@ const hydroojStub = {
             calls.viewableProblemLists.push(args);
             return Object.fromEntries(stableProblemResults.map((doc) => [doc.docId, doc]));
         },
-        async refreshProblemAcl() {
+        async refreshProblemAcl(...args: any[]) {
+            calls.refreshAcl.push(args);
             return undefined;
         },
         assertProblemAclDomain() {},
@@ -998,48 +1000,59 @@ describe('permit handler authoritative domain boundary', () => {
         });
     });
 
-    it('discards a loaded roster when maintainer access is revoked before the final stable check', async () => {
-        const handler = makeHandler('problem_permit_grant');
-        const secretRow = { uid: 8, grantedBy: 1, role: 'verifier' };
-        rawProblemResults = [pdoc, null];
-        rosterProvider = async () => [secretRow];
-
-        const error = await capture(() => handler.get({ domainId: 'system' }, 42));
-
-        expect(error?.name).to.equal('PermissionError');
-        expect(handler.response.body).to.equal(undefined);
-        expect(calls.permitList).to.deep.equal([['system', 42]]);
-        expect(calls.problemGet).to.deep.equal([
-            ['system', 42],
-            ['system', 42],
-        ]);
-    });
-
-    it('returns a concurrently granted roster row only after a second stable maintainer check', async () => {
+    it('refreshes ACL and loads the problem at most once on problem_permit_grant GET, rejecting revoked or missing access before listing permits', async () => {
         const handler = makeHandler('problem_permit_grant');
         const granted = { uid: 9, grantedBy: 1, role: 'maintainer' };
-        rawProblemResults = [pdoc, pdoc];
-        maintainResults = [true, true];
+        rawProblemResults = [pdoc];
+        maintainResults = [true];
         rosterProvider = async () => [granted];
 
         await handler.get({ domainId: 'system' }, 42);
 
         expect(handler.response.body.permits).to.deep.equal([granted]);
-        expect(calls.problemGet).to.have.lengthOf(2);
-        expect(calls.maintain).to.have.lengthOf(2);
+        expect(calls.refreshAcl).to.have.lengthOf(1);
+        expect(calls.problemGet).to.deep.equal([['system', 42]]);
+        expect(calls.maintain).to.have.lengthOf(1);
+
+        // Unauthorized caller is rejected before reading permits
+        const deniedHandler = makeHandler('problem_permit_grant');
+        rawProblemResults = [pdoc];
+        maintainResults = [false];
+        const deniedError = await capture(() => deniedHandler.get({ domainId: 'system' }, 42));
+        expect(deniedError?.name).to.equal('PermissionError');
+        expect(deniedHandler.response.body).to.equal(undefined);
+        expect(calls.permitList).to.have.lengthOf(1);
+        expect(calls.refreshAcl).to.have.lengthOf(2);
+
+        // Missing problem is rejected
+        const missingHandler = makeHandler('problem_permit_grant');
+        rawProblemResults = [null];
+        const missingError = await capture(() => missingHandler.get({ domainId: 'system' }, 42));
+        expect(missingError).to.be.instanceOf(Error);
+        expect(calls.permitList).to.have.lengthOf(1);
     });
 
-    it('rejects when the problem remains viewable but the final maintainer capability was downgraded', async () => {
-        const handler = makeHandler('problem_permit_grant');
-        rawProblemResults = [pdoc, pdoc];
-        maintainResults = [true, false];
-        rosterProvider = async () => [{ uid: 10, grantedBy: 1, role: 'verifier' }];
+    it('refreshes ACL and loads the problem at most once on problem_contribution GET and rejects unauthorized callers', async () => {
+        const handler = makeHandler('problem_contribution');
+        const row = { pid: 42, uid: 8, scope: 'data', assignedBy: 1, updatedBy: 1 };
+        rawProblemResults = [pdoc];
+        manageContributionResults = [true];
+        contributionRows = [row];
 
-        const error = await capture(() => handler.get({ domainId: 'system' }, 42));
+        await handler.get({ domainId: 'system' }, 42);
 
-        expect(error?.name).to.equal('PermissionError');
-        expect(handler.response.body).to.equal(undefined);
-        expect(calls.maintain).to.have.lengthOf(2);
+        expect(handler.response.body.contributions).to.deep.equal([row]);
+        expect(calls.refreshAcl).to.have.lengthOf(1);
+        expect(calls.problemGet).to.deep.equal([['system', 42]]);
+
+        const deniedHandler = makeHandler('problem_contribution');
+        rawProblemResults = [pdoc];
+        manageContributionResults = [false];
+        const deniedError = await capture(() => deniedHandler.get({ domainId: 'system' }, 42));
+        expect(deniedError?.name).to.equal('PermissionError');
+        expect(deniedHandler.response.body).to.equal(undefined);
+        expect(calls.contributionList).to.have.lengthOf(1);
+        expect(calls.refreshAcl).to.have.lengthOf(2);
     });
 
     it('lets a managed maintainer grant author but not maintainer', async () => {

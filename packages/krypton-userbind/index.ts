@@ -8,7 +8,6 @@
  */
 // Side-effect imports: register binding-path methods + export/import methods on userBindModel.
 import { Context, registerStudentDirectory, SettingModel } from 'hydrooj';
-import { registerCommands } from './src/cli';
 import { applyHandlers } from './src/handler';
 import { applyTeacherAdminHandlers } from './src/teacher-admin';
 import { applyTeacherGroupHandlers } from './src/teacher-handler';
@@ -182,6 +181,4 @@ export function apply(ctx: Context) {
     ctx.inject(['migration'], (c) => {
         c.migration.registerChannel('userbind', migrationScripts);
     });
-
-    registerCommands(ctx);
 }

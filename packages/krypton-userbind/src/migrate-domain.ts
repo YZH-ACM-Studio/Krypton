@@ -116,6 +116,7 @@ export async function importDomain(targetDomainId: string, pkg: ExportPackage, p
                 name: oldGroup.name,
                 createdAt: new Date(),
                 createdBy: oldGroup.createdBy,
+                origin: 'local',
             });
             groupIdMap.set(oldGroup._id.toString(), newId);
             report.groupsInserted++;

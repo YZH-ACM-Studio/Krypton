@@ -57,6 +57,7 @@ describe('rankboard award imports', () => {
             db.peopleColl.deleteMany({}), db.importBatchesColl.deleteMany({}), students.deleteMany({}),
             db.configColl.deleteMany({}), db.awardTypesColl.deleteMany({}),
         ]);
+        await db.seedAwardTypesIfEmpty();
         await students.insertMany([studentA, { ...studentB, _id: new ObjectId(), domainId: 'other' }]);
     });
 

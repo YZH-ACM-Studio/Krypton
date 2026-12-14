@@ -18,6 +18,7 @@ const originalLoad = Module._load;
 const originalFetch = globalThis.fetch;
 
 let fetchCalls = 0;
+const historyFindFilters: Array<{ uid?: number; site?: string }> = [];
 globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
     fetchCalls += 1;
     throw new Error(`unexpected live network call: ${String(input)}`);
@@ -172,6 +173,7 @@ const hydroojStub = {
                     return 'uid_1_site_1_contestId_1';
                 },
                 find(filter: { uid?: number; site?: string }) {
+                    historyFindFilters.push({ ...filter });
                     const docs = [
                         ...storedHistoryDocs.codeforces,
                         ...storedHistoryDocs.nowcoder,
@@ -442,5 +444,44 @@ describe('krypton-external-rating GET inject never fetches', { concurrency: fals
         expect(JSON.stringify(account.response.body.externalRating)).to.not.include('ratedAt');
         expect(JSON.stringify(account.response.body.externalRating)).to.not.include('contestName');
         expect(JSON.stringify(account.response.body)).to.not.include('CF Round 1000');
+    });
+
+    it('loads history on demand by handle presence and viewer visibility after loadState (F35)', async () => {
+        // 1) Stranger viewing user with only codeforces public -> queries only codeforces
+        historyFindFilters.length = 0;
+        await injectApi.injectUserProfileExternalRating(profileHandler(strangerUser()));
+        expect(historyFindFilters).to.deep.equal([{ uid: PROFILE_UID, site: 'codeforces' }]);
+
+        // 2) Stranger viewing user with all private sites -> 0 history queries
+        const PRIVATE_UID = 3;
+        users.set(PRIVATE_UID, {
+            _id: PRIVATE_UID,
+            externalRating: {
+                codeforces: { handle: 'cf_priv', rating: 1500, fetchedAt: FETCHED_AT, lastError: null, publicShow: false },
+                nowcoder: { handle: 'nc_priv', rating: 1600, fetchedAt: FETCHED_AT, lastError: null, publicShow: false },
+            },
+        });
+        historyFindFilters.length = 0;
+        const privHandler = profileHandler(strangerUser());
+        privHandler.response.body.udoc = { _id: PRIVATE_UID, uname: 'priv' };
+        await injectApi.injectUserProfileExternalRating(privHandler);
+        expect(historyFindFilters).to.deep.equal([]);
+        expect(privHandler.response.body.externalRatingHistory).to.deep.equal({});
+
+        // 3) Owner viewing own profile with unset handles -> 0 history queries
+        const EMPTY_UID = 4;
+        users.set(EMPTY_UID, {
+            _id: EMPTY_UID,
+            externalRating: {
+                codeforces: { handle: '', rating: null, fetchedAt: null, lastError: null, publicShow: false },
+                nowcoder: { handle: '', rating: null, fetchedAt: null, lastError: null, publicShow: false },
+            },
+        });
+        historyFindFilters.length = 0;
+        const emptyHandler = profileHandler({ _id: EMPTY_UID, hasPerm: () => false, hasPriv: () => false });
+        emptyHandler.response.body.udoc = { _id: EMPTY_UID, uname: 'empty' };
+        await injectApi.injectUserProfileExternalRating(emptyHandler);
+        expect(historyFindFilters).to.deep.equal([]);
+        expect(emptyHandler.response.body.externalRatingHistory).to.deep.equal({ codeforces: [], nowcoder: [] });
     });
 });

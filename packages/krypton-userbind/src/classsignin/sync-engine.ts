@@ -50,6 +50,7 @@ const logger = new Logger('userbind.classsignin.sync');
 const STUDENT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const REAL_NAME_MAX = 32;
 const MAX_CHANGE_PAGES_PER_RUN = 50;
+export const SHADOW_REPORT_SAMPLE_LIMIT = 200;
 
 export type SyncRunStatus = 'disabled' | 'busy' | 'completed' | 'failed' | 'unconfigured' | 'no_mappings';
 
@@ -341,21 +342,37 @@ async function reconcileGroupMembership(
     groupId: ObjectId,
     schoolId: ObjectId,
     targetRecordIds: ObjectId[],
+    options: { forceFullReconcile?: boolean } = {},
 ): Promise<void> {
-    const targetHexes = new Set(targetRecordIds.map((id) => id.toHexString()));
+    const forceFullReconcile = options.forceFullReconcile === true;
+    const uniqueTargetMap = new Map<string, ObjectId>();
+    for (const id of targetRecordIds) {
+        uniqueTargetMap.set(id.toHexString(), id);
+    }
+    const uniqueTargetIds = Array.from(uniqueTargetMap.values());
+    const targetHexes = new Set(uniqueTargetMap.keys());
     const currentMembers = await studentsColl
         .find({ domainId, schoolId, groupIds: groupId }, { projection: { _id: 1, boundUserId: 1 } })
         .toArray();
     const currentHexes = new Set(currentMembers.map((m) => m._id.toHexString()));
 
-    const toAdd = targetRecordIds.filter((id) => !currentHexes.has(id.toHexString()));
+    const toAdd = uniqueTargetIds.filter((id) => !currentHexes.has(id.toHexString()));
     const toRemove = currentMembers.filter((m) => !targetHexes.has(m._id.toHexString())).map((m) => m._id);
 
-    // Ensure bound users of already-present members also have parentUserGroupId synced.
-    const allInvolvedIds = Array.from(new Map([...toAdd, ...toRemove, ...currentMembers.map((m) => m._id)].map((id) => [id.toHexString(), id])).values());
-    if (allInvolvedIds.length === 0) return;
+    if (toAdd.length === 0 && toRemove.length === 0 && !forceFullReconcile) {
+        return;
+    }
 
-    await withStudentWrites(allInvolvedIds, async () => {
+    const lockedIds = forceFullReconcile
+        ? Array.from(
+              new Map(
+                  [...toAdd, ...toRemove, ...currentMembers.map((m) => m._id)].map((id) => [id.toHexString(), id]),
+              ).values(),
+          )
+        : Array.from(new Map([...toAdd, ...toRemove].map((id) => [id.toHexString(), id])).values());
+    if (lockedIds.length === 0) return;
+
+    await withStudentWrites(lockedIds, async () => {
         if (toAdd.length > 0) {
             await studentsColl.updateMany(
                 { domainId, schoolId, _id: { $in: toAdd } },
@@ -377,10 +394,11 @@ async function reconcileGroupMembership(
                 );
             }
         }
-        if (targetRecordIds.length > 0) {
+        const userSyncIds = forceFullReconcile ? uniqueTargetIds : toAdd;
+        if (userSyncIds.length > 0) {
             const memberDocs = await studentsColl
                 .find(
-                    { domainId, schoolId, _id: { $in: targetRecordIds }, boundUserId: { $ne: null } },
+                    { domainId, schoolId, _id: { $in: userSyncIds }, boundUserId: { $ne: null } },
                     { projection: { boundUserId: 1 } },
                 )
                 .toArray();
@@ -659,7 +677,17 @@ async function buildShadowReport(
     epoch: string,
     mappings: ClassSigninSchoolMapping[],
     fullSnapshotCompleted: boolean,
+    sampleLimit = SHADOW_REPORT_SAMPLE_LIMIT,
 ): Promise<ClassSigninShadowReport> {
+    const counts = {
+        willCreateStudents: 0,
+        willAutoBind: 0,
+        willUpdateProfiles: 0,
+        conflicts: 0,
+        willUpsertGroups: 0,
+        willArchiveGroups: 0,
+    };
+    let truncated = false;
     const report: ClassSigninShadowReport = {
         generatedAt: new Date(),
         sourceInstanceId,
@@ -672,6 +700,21 @@ async function buildShadowReport(
         unmatchedLegacyCount: 0,
         willUpsertGroups: [],
         willArchiveGroups: [],
+        counts,
+        truncated: false,
+        sampleLimit,
+    };
+    const pushBounded = <K extends keyof typeof counts>(
+        key: K,
+        item: ClassSigninShadowReport[K][number],
+    ): void => {
+        counts[key] += 1;
+        const arr = report[key] as Array<ClassSigninShadowReport[K][number]>;
+        if (arr.length < sampleLimit) {
+            arr.push(item);
+        } else {
+            truncated = true;
+        }
     };
 
     for (const mapping of mappings) {
@@ -706,7 +749,7 @@ async function buildShadowReport(
             const isDisabledOrArchived = mirror.archived || payload.state === 'disabled';
 
             if (!mirror.archived && (!isValidStudentId(studentNumber) || !isValidRealName(realName))) {
-                report.conflicts.push({
+                pushBounded('conflicts', {
                     kind: 'invalid_student_fields',
                     schoolId: mapping.localSchoolId.toHexString(),
                     sourceSchoolId: mapping.sourceSchoolId,
@@ -728,7 +771,7 @@ async function buildShadowReport(
                 if (matchedSource.studentId !== studentNumber) {
                     const collider = byStudentId.get(studentNumber);
                     if (collider && !collider._id.equals(matchedSource._id)) {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'student_id_collision',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -742,7 +785,7 @@ async function buildShadowReport(
                     }
                 }
                 if (matchedSource.studentId !== studentNumber || matchedSource.realName !== realName) {
-                    report.willUpdateProfiles.push({
+                    pushBounded('willUpdateProfiles', {
                         schoolId: mapping.localSchoolId.toHexString(),
                         studentRecordId: matchedSource._id.toHexString(),
                         sourceStudentId: mirror.sourceId,
@@ -762,7 +805,7 @@ async function buildShadowReport(
                         matchedSource._id,
                     );
                     if (cand.kind === 'unique') {
-                        report.willAutoBind.push({
+                        pushBounded('willAutoBind', {
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceStudentId: mirror.sourceId,
                             studentId: studentNumber,
@@ -770,7 +813,7 @@ async function buildShadowReport(
                             uid: cand.uid,
                         });
                     } else if (cand.kind === 'ambiguous') {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'ambiguous_oj_users',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -781,7 +824,7 @@ async function buildShadowReport(
                             candidateUids: cand.candidateUserIds,
                         });
                     } else if (cand.kind === 'occupied') {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'oj_user_already_bound',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -800,7 +843,7 @@ async function buildShadowReport(
             if (existingLocal) {
                 matchedLocalIds.add(existingLocal._id.toHexString());
                 if (existingLocal.sourceBinding?.sourceStudentId && existingLocal.sourceBinding.sourceStudentId !== mirror.sourceId) {
-                    report.conflicts.push({
+                    pushBounded('conflicts', {
                         kind: 'student_id_collision',
                         schoolId: mapping.localSchoolId.toHexString(),
                         sourceSchoolId: mapping.sourceSchoolId,
@@ -814,7 +857,7 @@ async function buildShadowReport(
                 }
                 if (existingLocal.realName !== realName) {
                     if (existingLocal.boundUserId !== null) {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'name_mismatch_bound',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -826,7 +869,7 @@ async function buildShadowReport(
                         });
                         continue;
                     }
-                    report.willUpdateProfiles.push({
+                    pushBounded('willUpdateProfiles', {
                         schoolId: mapping.localSchoolId.toHexString(),
                         studentRecordId: existingLocal._id.toHexString(),
                         sourceStudentId: mirror.sourceId,
@@ -847,7 +890,7 @@ async function buildShadowReport(
                         existingLocal._id,
                     );
                     if (cand.kind === 'unique') {
-                        report.willAutoBind.push({
+                        pushBounded('willAutoBind', {
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceStudentId: mirror.sourceId,
                             studentId: studentNumber,
@@ -855,7 +898,7 @@ async function buildShadowReport(
                             uid: cand.uid,
                         });
                     } else if (cand.kind === 'ambiguous') {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'ambiguous_oj_users',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -866,7 +909,7 @@ async function buildShadowReport(
                             candidateUids: cand.candidateUserIds,
                         });
                     } else if (cand.kind === 'occupied') {
-                        report.conflicts.push({
+                        pushBounded('conflicts', {
                             kind: 'oj_user_already_bound',
                             schoolId: mapping.localSchoolId.toHexString(),
                             sourceSchoolId: mapping.sourceSchoolId,
@@ -883,7 +926,7 @@ async function buildShadowReport(
 
             if (mirror.archived) continue;
             if (!isDisabledOrArchived) activeSourceStudentIds.add(mirror.sourceId);
-            report.willCreateStudents.push({
+            pushBounded('willCreateStudents', {
                 schoolId: mapping.localSchoolId.toHexString(),
                 sourceSchoolId: mapping.sourceSchoolId,
                 sourceStudentId: mirror.sourceId,
@@ -893,7 +936,7 @@ async function buildShadowReport(
             if (!isDisabledOrArchived) {
                 const cand = await findAutoBindCandidateUsers(domainId, mapping.localSchoolId, studentNumber, realName);
                 if (cand.kind === 'unique') {
-                    report.willAutoBind.push({
+                    pushBounded('willAutoBind', {
                         schoolId: mapping.localSchoolId.toHexString(),
                         sourceStudentId: mirror.sourceId,
                         studentId: studentNumber,
@@ -901,7 +944,7 @@ async function buildShadowReport(
                         uid: cand.uid,
                     });
                 } else if (cand.kind === 'ambiguous') {
-                    report.conflicts.push({
+                    pushBounded('conflicts', {
                         kind: 'ambiguous_oj_users',
                         schoolId: mapping.localSchoolId.toHexString(),
                         sourceSchoolId: mapping.sourceSchoolId,
@@ -912,7 +955,7 @@ async function buildShadowReport(
                         candidateUids: cand.candidateUserIds,
                     });
                 } else if (cand.kind === 'occupied') {
-                    report.conflicts.push({
+                    pushBounded('conflicts', {
                         kind: 'oj_user_already_bound',
                         schoolId: mapping.localSchoolId.toHexString(),
                         sourceSchoolId: mapping.sourceSchoolId,
@@ -949,7 +992,7 @@ async function buildShadowReport(
             const isArchived = mirror.archived || Boolean(payload.archived);
             if (isArchived) {
                 if (existing && !existing.archivedAt) {
-                    report.willArchiveGroups.push({
+                    pushBounded('willArchiveGroups', {
                         schoolId: mapping.localSchoolId.toHexString(),
                         groupId: existing._id.toHexString(),
                         sourceKind: 'group',
@@ -961,7 +1004,7 @@ async function buildShadowReport(
             }
             const name = String(payload.name || '').trim().slice(0, 120);
             const memberCount = (payload.studentIds || []).filter((id) => activeSourceStudentIds.has(id)).length;
-            report.willUpsertGroups.push({
+            pushBounded('willUpsertGroups', {
                 schoolId: mapping.localSchoolId.toHexString(),
                 sourceKind: 'group',
                 sourceId: mirror.sourceId,
@@ -989,7 +1032,7 @@ async function buildShadowReport(
             const isArchived = Boolean(courseMirror?.archived || coursePayload?.archived);
             if (isArchived) {
                 if (existing && !existing.archivedAt) {
-                    report.willArchiveGroups.push({
+                    pushBounded('willArchiveGroups', {
                         schoolId: mapping.localSchoolId.toHexString(),
                         groupId: existing._id.toHexString(),
                         sourceKind: 'cohort',
@@ -1002,7 +1045,7 @@ async function buildShadowReport(
             if (!courseMirror || !coursePayload) continue;
             const name = formatCohortGroupName(coursePayload.name || '', coursePayload.semester || '');
             const memberCount = (rosterPayload?.studentIds || []).filter((id) => activeSourceStudentIds.has(id)).length;
-            report.willUpsertGroups.push({
+            pushBounded('willUpsertGroups', {
                 schoolId: mapping.localSchoolId.toHexString(),
                 sourceKind: 'cohort',
                 sourceId: courseId,
@@ -1019,7 +1062,7 @@ async function buildShadowReport(
                 if (!g.archivedAt && g.sourceBinding?.sourceKind && g.sourceBinding?.sourceId) {
                     const key = `${g.sourceBinding.sourceKind}:${g.sourceBinding.sourceId}`;
                     if (!seenGroupKeys.has(key)) {
-                        report.willArchiveGroups.push({
+                        pushBounded('willArchiveGroups', {
                             schoolId: mapping.localSchoolId.toHexString(),
                             groupId: g._id.toHexString(),
                             sourceKind: g.sourceBinding.sourceKind,
@@ -1032,6 +1075,7 @@ async function buildShadowReport(
         }
     }
 
+    report.truncated = truncated;
     return report;
 }
 
@@ -1062,22 +1106,86 @@ async function applyMirrorsToDatabase(
             continue;
         }
 
-        const mirrors = await classSigninMirrorsColl
-            .find({ domainId, sourceInstanceId, sourceSchoolId: mapping.sourceSchoolId })
-            .toArray();
+        const mirrors = fullSnapshotCompleted
+            ? await classSigninMirrorsColl
+                  .find({ domainId, sourceInstanceId, sourceSchoolId: mapping.sourceSchoolId })
+                  .toArray()
+            : await classSigninMirrorsColl
+                  .find({
+                      domainId,
+                      sourceInstanceId,
+                      sourceSchoolId: mapping.sourceSchoolId,
+                      projectionStatus: 'pending',
+                  })
+                  .toArray();
 
-        const syncedGroups = await userGroupsColl
-            .find({ domainId, schoolId: mapping.localSchoolId, origin: 'classsignin' })
-            .toArray();
+        if (!fullSnapshotCompleted && mirrors.length === 0) {
+            continue;
+        }
+
+        const studentMirrors = mirrors.filter((m) => m.kind === 'student');
+        const groupMirrors = mirrors.filter((m) => m.kind === 'group');
+        const pendingCourseMirrors = mirrors.filter((m) => m.kind === 'course');
+        const pendingRosterMirrors = mirrors.filter((m) => m.kind === 'roster');
+
+        const needsSyncedGroups = fullSnapshotCompleted || studentMirrors.length > 0;
+        const syncedGroups = needsSyncedGroups
+            ? await userGroupsColl
+                  .find({ domainId, schoolId: mapping.localSchoolId, origin: 'classsignin' })
+                  .toArray()
+            : [];
         const syncedGroupIds = syncedGroups.map((g) => g._id);
 
+        const suppressedByStudentId = new Map<string, string>();
+        if (studentMirrors.length > 0) {
+            const suppressedFilter: Record<string, unknown> = {
+                domainId,
+                sourceInstanceId,
+                localSchoolId: mapping.localSchoolId,
+                suppressedRevision: { $type: 'string' },
+            };
+            if (!fullSnapshotCompleted) {
+                suppressedFilter.sourceStudentId = { $in: studentMirrors.map((m) => m.sourceId) };
+            }
+            const suppressedDocs = await classSigninConflictsColl
+                .find(suppressedFilter as any, { projection: { sourceStudentId: 1, suppressedRevision: 1 } })
+                .toArray();
+            for (const doc of suppressedDocs) {
+                const rev = doc.suppressedRevision;
+                if (!rev) continue;
+                const prev = suppressedByStudentId.get(doc.sourceStudentId);
+                if (!prev || compareRevision(rev, prev) > 0) {
+                    suppressedByStudentId.set(doc.sourceStudentId, rev);
+                }
+            }
+        }
+
         // 1) Student projection
-        const studentMirrors = mirrors.filter((m) => m.kind === 'student');
         const activeRecordBySourceId = new Map<string, StudentRecord>();
         const seenSourceStudentIds = new Set<string>();
 
         for (const mirror of studentMirrors) {
             seenSourceStudentIds.add(mirror.sourceId);
+            const mirrorSuppressedRev =
+                typeof mirror.suppressedRevision === 'string' && mirror.suppressedRevision.length > 0
+                    ? mirror.suppressedRevision
+                    : null;
+            const conflictSuppressedRev = suppressedByStudentId.get(mirror.sourceId) ?? null;
+            const effectiveSuppressedRev =
+                mirrorSuppressedRev && conflictSuppressedRev
+                    ? compareRevision(mirrorSuppressedRev, conflictSuppressedRev) >= 0
+                        ? mirrorSuppressedRev
+                        : conflictSuppressedRev
+                    : mirrorSuppressedRev ?? conflictSuppressedRev;
+            if (effectiveSuppressedRev && compareRevision(mirror.revision, effectiveSuppressedRev) <= 0) {
+                if (mirror.projectionStatus !== 'applied' || mirror.projectionError !== null) {
+                    await classSigninMirrorsColl.updateOne(
+                        { _id: mirror._id },
+                        { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                    );
+                }
+                continue;
+            }
             const payload = mirror.payload as unknown as ClassSigninStudentEntity;
             const studentNumber = normalizeStudentId(payload.studentNumber || '');
             const realName = normalizeRealName(payload.realName || '');
@@ -1396,8 +1504,8 @@ async function applyMirrorsToDatabase(
             }
         }
 
-        // Ensure all known disabled/archived students are out of synced groups.
-        if (syncedGroupIds.length > 0) {
+        // Ensure all known disabled/archived students are out of synced groups on full snapshot.
+        if (fullSnapshotCompleted && syncedGroupIds.length > 0) {
             const disabledRecords = await studentsColl
                 .find({
                     domainId,
@@ -1411,20 +1519,87 @@ async function applyMirrorsToDatabase(
             }
         }
 
+        // Course + Roster deduplication -> load companion mirrors on incremental runs so course/roster stay paired.
+        const courseMirrors = new Map<string, ClassSigninMirrorDoc>();
+        const rosterMirrors = new Map<string, ClassSigninMirrorDoc>();
+        if (fullSnapshotCompleted) {
+            for (const mirror of mirrors) {
+                if (mirror.kind === 'course') courseMirrors.set(mirror.sourceId, mirror);
+                if (mirror.kind === 'roster') rosterMirrors.set(mirror.sourceId, mirror);
+            }
+        } else {
+            const affectedCourseIds = Array.from(
+                new Set([
+                    ...pendingCourseMirrors.map((m) => m.sourceId),
+                    ...pendingRosterMirrors.map((m) => m.sourceId),
+                ]),
+            );
+            if (affectedCourseIds.length > 0) {
+                const companionMirrors = await classSigninMirrorsColl
+                    .find({
+                        domainId,
+                        sourceInstanceId,
+                        sourceSchoolId: mapping.sourceSchoolId,
+                        kind: { $in: ['course', 'roster'] },
+                        sourceId: { $in: affectedCourseIds },
+                    })
+                    .toArray();
+                for (const mirror of companionMirrors) {
+                    if (mirror.kind === 'course') courseMirrors.set(mirror.sourceId, mirror);
+                    if (mirror.kind === 'roster') rosterMirrors.set(mirror.sourceId, mirror);
+                }
+            }
+        }
+
         // 2) Upsert / archive synced groups (ordinary groups & course+roster cohorts)
-        const activeRecordsAll = await studentsColl
-            .find({
+        const hasGroupOrCohortWork = groupMirrors.length > 0 || courseMirrors.size > 0 || rosterMirrors.size > 0;
+        if (hasGroupOrCohortWork) {
+            const baseActiveQuery: Record<string, unknown> = {
                 domainId,
                 schoolId: mapping.localSchoolId,
                 'sourceBinding.sourceInstanceId': sourceInstanceId,
                 'sourceBinding.sourceStudentId': { $exists: true },
                 'sourceBinding.sourceDisabled': { $ne: true },
                 'sourceBinding.sourceArchived': { $ne: true },
-            } as any)
-            .toArray();
-        for (const rec of activeRecordsAll) {
-            if (rec.sourceBinding?.sourceStudentId) {
-                activeRecordBySourceId.set(rec.sourceBinding.sourceStudentId, rec);
+            };
+            if (fullSnapshotCompleted) {
+                const activeRecordsAll = await studentsColl.find(baseActiveQuery as any).toArray();
+                for (const rec of activeRecordsAll) {
+                    if (rec.sourceBinding?.sourceStudentId) {
+                        activeRecordBySourceId.set(rec.sourceBinding.sourceStudentId, rec);
+                    }
+                }
+            } else {
+                const neededStudentIds = new Set<string>();
+                for (const mirror of groupMirrors) {
+                    const payload = mirror.payload as unknown as ClassSigninGroupEntity;
+                    if (Array.isArray(payload.studentIds)) {
+                        for (const sid of payload.studentIds) {
+                            if (!activeRecordBySourceId.has(sid)) neededStudentIds.add(sid);
+                        }
+                    }
+                }
+                for (const mirror of rosterMirrors.values()) {
+                    const payload = mirror.payload as unknown as ClassSigninRosterEntity;
+                    if (Array.isArray(payload.studentIds)) {
+                        for (const sid of payload.studentIds) {
+                            if (!activeRecordBySourceId.has(sid)) neededStudentIds.add(sid);
+                        }
+                    }
+                }
+                if (neededStudentIds.size > 0) {
+                    const activeRecordsNeeded = await studentsColl
+                        .find({
+                            ...baseActiveQuery,
+                            'sourceBinding.sourceStudentId': { $in: Array.from(neededStudentIds) },
+                        } as any)
+                        .toArray();
+                    for (const rec of activeRecordsNeeded) {
+                        if (rec.sourceBinding?.sourceStudentId) {
+                            activeRecordBySourceId.set(rec.sourceBinding.sourceStudentId, rec);
+                        }
+                    }
+                }
             }
         }
 
@@ -1439,7 +1614,7 @@ async function applyMirrorsToDatabase(
 
         const seenGroupSourceKeys = new Set<string>();
 
-        for (const mirror of mirrors.filter((m) => m.kind === 'group')) {
+        for (const mirror of groupMirrors) {
             const payload = mirror.payload as unknown as ClassSigninGroupEntity;
             seenGroupSourceKeys.add(`group:${mirror.sourceId}`);
             const isArchived = mirror.archived || Boolean(payload.archived);
@@ -1477,6 +1652,7 @@ async function applyMirrorsToDatabase(
                             existing._id,
                             mapping.localSchoolId,
                             resolveTargetRecordIds(payload.studentIds),
+                            { forceFullReconcile: fullSnapshotCompleted },
                         );
                     }
                     if (!existing.archivedAt) archivedGroups += 1;
@@ -1524,20 +1700,13 @@ async function applyMirrorsToDatabase(
                 groupId,
                 mapping.localSchoolId,
                 resolveTargetRecordIds(payload.studentIds || []),
+                { forceFullReconcile: fullSnapshotCompleted },
             );
             await classSigninMirrorsColl.updateOne(
                 { _id: mirror._id },
                 { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
             );
             appliedGroups += 1;
-        }
-
-        // Course + Roster deduplication -> single 'cohort' group per courseId
-        const courseMirrors = new Map<string, ClassSigninMirrorDoc>();
-        const rosterMirrors = new Map<string, ClassSigninMirrorDoc>();
-        for (const mirror of mirrors) {
-            if (mirror.kind === 'course') courseMirrors.set(mirror.sourceId, mirror);
-            if (mirror.kind === 'roster') rosterMirrors.set(mirror.sourceId, mirror);
         }
 
         for (const courseId of new Set([...courseMirrors.keys(), ...rosterMirrors.keys()])) {
@@ -1579,13 +1748,13 @@ async function applyMirrorsToDatabase(
                     );
                     if (!existing.archivedAt) archivedGroups += 1;
                 }
-                if (courseMirror) {
+                if (courseMirror && courseMirror.projectionStatus !== 'applied') {
                     await classSigninMirrorsColl.updateOne(
                         { _id: courseMirror._id },
                         { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
                     );
                 }
-                if (rosterMirror) {
+                if (rosterMirror && rosterMirror.projectionStatus !== 'applied') {
                     await classSigninMirrorsColl.updateOne(
                         { _id: rosterMirror._id },
                         { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
@@ -1602,6 +1771,7 @@ async function applyMirrorsToDatabase(
                         existing._id,
                         mapping.localSchoolId,
                         resolveTargetRecordIds(rosterPayload.studentIds),
+                        { forceFullReconcile: fullSnapshotCompleted },
                     );
                     await classSigninMirrorsColl.updateOne(
                         { _id: rosterMirror._id },
@@ -1660,12 +1830,15 @@ async function applyMirrorsToDatabase(
                 groupId,
                 mapping.localSchoolId,
                 resolveTargetRecordIds(rosterPayload?.studentIds || []),
+                { forceFullReconcile: fullSnapshotCompleted },
             );
-            await classSigninMirrorsColl.updateOne(
-                { _id: courseMirror._id },
-                { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
-            );
-            if (rosterMirror) {
+            if (courseMirror.projectionStatus !== 'applied') {
+                await classSigninMirrorsColl.updateOne(
+                    { _id: courseMirror._id },
+                    { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+                );
+            }
+            if (rosterMirror && rosterMirror.projectionStatus !== 'applied') {
                 await classSigninMirrorsColl.updateOne(
                     { _id: rosterMirror._id },
                     { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
@@ -2021,7 +2194,7 @@ export async function runClassSigninSync(
                 pulledEntities: pullRes.pulledEntities,
                 appliedStudents: 0,
                 autoBoundStudents: 0,
-                conflictsCreated: shadowReport.conflicts.length,
+                conflictsCreated: shadowReport.counts?.conflicts ?? shadowReport.conflicts.length,
                 appliedGroups: 0,
                 archivedGroups: 0,
                 pushedGroups: 0,
@@ -2032,18 +2205,53 @@ export async function runClassSigninSync(
         }
 
         stage = 'project';
-        const projRes = await applyMirrorsToDatabase(
-            domainId,
-            pullRes.sourceInstanceId,
-            activeMappings,
-            pullRes.fullSnapshotCompleted,
-        );
-        await updateSyncState(domainId, {
-            mode: 'enabled',
-            lastFullyAppliedAt: new Date(),
-            consecutiveFailures: 0,
-            lastError: null,
-        });
+        let projRes = {
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+        };
+        let shouldProject = pullRes.fullSnapshotCompleted || pullRes.pulledEntities > 0;
+        if (!shouldProject && pullRes.pullKind === 'changes') {
+            const mappedSourceSchoolIds = activeMappings.map((m) => m.sourceSchoolId);
+            const hasPendingMirror =
+                mappedSourceSchoolIds.length > 0
+                    ? Boolean(
+                          await classSigninMirrorsColl.findOne(
+                              {
+                                  domainId,
+                                  sourceInstanceId: pullRes.sourceInstanceId,
+                                  sourceSchoolId: { $in: mappedSourceSchoolIds },
+                                  projectionStatus: 'pending',
+                              },
+                              { projection: { _id: 1 } },
+                          ),
+                      )
+                    : false;
+            shouldProject = hasPendingMirror;
+        }
+
+        if (shouldProject) {
+            projRes = await applyMirrorsToDatabase(
+                domainId,
+                pullRes.sourceInstanceId,
+                activeMappings,
+                pullRes.fullSnapshotCompleted,
+            );
+            await updateSyncState(domainId, {
+                mode: 'enabled',
+                lastFullyAppliedAt: new Date(),
+                consecutiveFailures: 0,
+                lastError: null,
+            });
+        } else {
+            await updateSyncState(domainId, {
+                mode: 'enabled',
+                consecutiveFailures: 0,
+                lastError: null,
+            });
+        }
 
         stage = 'push';
         const pushRes = config.pushEnabled
@@ -2118,12 +2326,25 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
                     resolvedAction: input.action,
                     resolvedBy: input.actorUid,
                     resolvedAt: now,
+                    suppressedRevision: conflict.sourceRevision,
                     updatedAt: now,
                 },
             },
             { returnDocument: 'after' },
         );
         if (!updated) throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+        await classSigninMirrorsColl.updateOne(
+            { _id: mirrorId },
+            {
+                $set: {
+                    projectionStatus: 'applied',
+                    projectionError: null,
+                    projectedAt: now,
+                    suppressedRevision: conflict.sourceRevision,
+                    suppressedAction: input.action,
+                },
+            },
+        );
         return updated;
     }
 
@@ -2159,7 +2380,15 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
         }
         await classSigninMirrorsColl.updateOne(
             { _id: mirrorId },
-            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+            {
+                $set: {
+                    projectionStatus: 'applied',
+                    projectionError: null,
+                    projectedAt: now,
+                    suppressedRevision: conflict.sourceRevision,
+                    suppressedAction: 'keep_unbound',
+                },
+            },
         );
         const updated = await classSigninConflictsColl.findOneAndUpdate(
             { _id: conflict._id, domainId: input.domainId, status: 'open' },
@@ -2169,6 +2398,7 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
                     resolvedAction: 'keep_unbound',
                     resolvedBy: input.actorUid,
                     resolvedAt: now,
+                    suppressedRevision: conflict.sourceRevision,
                     updatedAt: now,
                 },
             },
@@ -2248,7 +2478,15 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
 
         await classSigninMirrorsColl.updateOne(
             { _id: mirrorId },
-            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+            {
+                $set: {
+                    projectionStatus: 'applied',
+                    projectionError: null,
+                    projectedAt: now,
+                    suppressedRevision: null,
+                    suppressedAction: null,
+                },
+            },
         );
         const updated = await classSigninConflictsColl.findOneAndUpdate(
             { _id: conflict._id, domainId: input.domainId, status: 'open' },
@@ -2309,7 +2547,15 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
         });
         await classSigninMirrorsColl.updateOne(
             { _id: mirrorId },
-            { $set: { projectionStatus: 'applied', projectionError: null, projectedAt: now } },
+            {
+                $set: {
+                    projectionStatus: 'applied',
+                    projectionError: null,
+                    projectedAt: now,
+                    suppressedRevision: null,
+                    suppressedAction: null,
+                },
+            },
         );
         const updated = await classSigninConflictsColl.findOneAndUpdate(
             { _id: conflict._id, domainId: input.domainId, status: 'open' },

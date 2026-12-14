@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, db, NotFoundError, ObjectId, UserModel, ValidationError } from 'hydrooj';
-import { awardTypesColl, getConfig, importBatchesColl, peopleColl, seedAwardTypesIfEmpty, setConfig } from './db';
+import { awardTypesColl, getConfig, importBatchesColl, peopleColl, setConfig } from './db';
 import type { Award, AwardType, ImportBatch, LeaderboardRow, PersonRecord } from './types';
 
 const studentsColl = db.collection<any>('userbind.students');
@@ -17,7 +17,6 @@ export const RANKBOARD_DOMAIN = 'system';
 /* ─── award types ─── */
 
 export async function listAwardTypes(opts: { includeHidden?: boolean } = {}): Promise<AwardType[]> {
-    await seedAwardTypesIfEmpty();
     const filter = opts.includeHidden ? {} : { hidden: { $ne: true } };
     return await awardTypesColl.find(filter, { projection: { useRankDecay: 0 } }).sort({ order: 1 }).toArray();
 }
@@ -67,22 +66,33 @@ function personObjectId(id: ObjectId | string): ObjectId {
     return typeof id === 'string' ? new ObjectId(id) : id;
 }
 
-/** Bulk scope guard used by every list/batch path. */
-async function listScopedPeople(filter: Record<string, unknown> = {}): Promise<PersonRecord[]> {
-    const people = await peopleColl
+/** Bulk scope guard returning both scoped people and the joined system-domain students in a single studentsColl query. */
+async function listScopedPeopleWithStudents(
+    filter: Record<string, unknown> = {},
+): Promise<{ people: PersonRecord[]; students: any[]; studentMap: Map<string, any> }> {
+    const allPeople = await peopleColl
         .find(filter as any)
         .sort({ updatedAt: -1 })
         .toArray();
-    if (!people.length) return [];
-    const studentIds = people.map((person) => person.studentDocId);
+    if (!allPeople.length) {
+        return { people: [], students: [], studentMap: new Map() };
+    }
+    const studentIds = allPeople.map((person) => person.studentDocId);
     const students = await studentsColl
         .find({
             _id: { $in: studentIds },
             domainId: RANKBOARD_DOMAIN,
         })
         .toArray();
-    const validStudentIds = new Set(students.map((student: any) => String(student._id)));
-    return people.filter((person) => validStudentIds.has(String(person.studentDocId)));
+    const studentMap = new Map<string, any>(students.map((student: any) => [String(student._id), student]));
+    const people = allPeople.filter((person) => studentMap.has(String(person.studentDocId)));
+    return { people, students, studentMap };
+}
+
+/** Bulk scope guard used by every list/batch path. */
+async function listScopedPeople(filter: Record<string, unknown> = {}): Promise<PersonRecord[]> {
+    const { people } = await listScopedPeopleWithStudents(filter);
+    return people;
 }
 
 /** Single-person scope guard shared by admin reads and every personId write. */
@@ -115,8 +125,7 @@ export async function getPersonByStudent(studentDocId: ObjectId | string): Promi
     const sid = personObjectId(studentDocId);
     const student = await studentsColl.findOne({ _id: sid, domainId: RANKBOARD_DOMAIN });
     if (!student) return null;
-    const person = await peopleColl.findOne({ studentDocId: sid });
-    return person ? await getScopedPersonOrNull(person._id) : null;
+    return await peopleColl.findOne({ studentDocId: sid });
 }
 
 export async function createPerson(input: {
@@ -537,24 +546,16 @@ export async function applyGpltStoreScores(people: PersonRecord[]): Promise<void
 
 /** Resolve a list of people into joined leaderboard rows. */
 export async function listLeaderboard(): Promise<LeaderboardRow[]> {
-    const [people, awardTypes, config] = await Promise.all([listPeople(), listAwardTypes({ includeHidden: true }), getConfig()]);
+    const [{ people, students, studentMap }, awardTypes, config] = await Promise.all([
+        listScopedPeopleWithStudents(),
+        listAwardTypes({ includeHidden: true }),
+        getConfig(),
+    ]);
     const typeMap = new Map(awardTypes.map((t) => [t.key, t]));
 
     // Overlay empty 天梯赛 numeric scores from the tasks store; honor-board
     // edits already on the award are kept.
     await applyGpltStoreScores(people);
-
-    // Pull student + school + groups + udoc in bulk.
-    const studentIds = people.map((p) => p.studentDocId);
-    const students = studentIds.length
-        ? await studentsColl
-              .find({
-                  _id: { $in: studentIds },
-                  domainId: RANKBOARD_DOMAIN,
-              })
-              .toArray()
-        : [];
-    const studentMap = new Map<string, any>(students.map((s) => [String(s._id), s]));
     // Photos belong to the gallery team. Project them onto every member's
     // corresponding award without copying shared URLs into stored person records.
     const peopleById = new Map(people.map((person) => [String(person._id), person]));
@@ -772,19 +773,11 @@ export interface GalleryYearBucket {
  * gpltYear），两者皆缺进 year=null 分组。照片取组内所有成员奖项的并集。
  */
 export async function buildGallery(): Promise<{ years: GalleryYearBucket[] }> {
-    const [people, awardTypes] = await Promise.all([listPeople(), listAwardTypes({ includeHidden: true })]);
+    const [{ people, studentMap }, awardTypes] = await Promise.all([
+        listScopedPeopleWithStudents(),
+        listAwardTypes({ includeHidden: true }),
+    ]);
     await applyGpltStoreScores(people);
-
-    const studentIds = people.map((p) => p.studentDocId);
-    const students = studentIds.length
-        ? await studentsColl
-              .find({
-                  _id: { $in: studentIds },
-                  domainId: RANKBOARD_DOMAIN,
-              })
-              .toArray()
-        : [];
-    const studentMap = new Map<string, any>(students.map((s) => [String(s._id), s]));
 
     return buildGalleryFromPeople(people, awardTypes, studentMap);
 }

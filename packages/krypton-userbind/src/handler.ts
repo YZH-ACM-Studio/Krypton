@@ -1526,7 +1526,7 @@ export function applyHandlers(ctx: Context) {
             hasEditSystem: !!user?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM),
             bound: false,
         };
-        if (subject.uid > 0) {
+        if (enabled && shouldForceBindSubject(subject)) {
             const domainId = handler.args?.domainId || handler.domain?._id || 'system';
             const student = await userBindModel.findStudentByUserId(domainId, subject.uid);
             subject.bound = !!student;

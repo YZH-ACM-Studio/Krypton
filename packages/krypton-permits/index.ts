@@ -27,7 +27,7 @@ import { applyHandlers } from './src/handler';
 import { attachHooks } from './src/hooks';
 import { migrationScripts } from './src/migration';
 import { permitsModel, publicPermitsModel } from './src/model';
-import { preloadProblemAcl } from './src/preload';
+import { preloadProblemAcl, resetProblemAcl, shouldSkipProblemAclPreload } from './src/preload';
 
 export * from './src/contributions';
 export { aclMutationFencesColl, contributionsColl, permitsColl, permitSourcesColl } from './src/db';
@@ -55,6 +55,10 @@ export async function apply(ctx: Context) {
     // trust these sets when `_problemAclLoaded === true`.
     ctx.on('handler/create/http', async (h) => {
         const user = h.user as any;
+        if (shouldSkipProblemAclPreload(h.request?.path)) {
+            resetProblemAcl(user);
+            return;
+        }
         const domainId = h.domain?._id;
         await preloadProblemAcl(
             user,

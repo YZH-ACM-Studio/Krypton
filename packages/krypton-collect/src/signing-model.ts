@@ -422,6 +422,8 @@ export async function acceptedSigningFile(domainId: string, id: ObjectId, actor:
     if (!canViewCollect(actor, request)) throw new CollectForbiddenError('无权下载签署文件');
     const file = await filesColl.findOne({ domainId, requestId: id, fileId });
     if (!file || !(await submissionsColl.findOne({ domainId, requestId: id, 'signing.acceptedFileIds': fileId }))) throw new CollectNotFoundError();
-    await readSigningAsset({ storagePath: file.storagePath, sha256: file.sha256, size: file.size });
+    const meta = await StorageModel.getMeta(file.storagePath);
+    if (!meta) throw new Error(`Signing asset missing: ${file.storagePath}`);
+    if (meta.size !== file.size) throw new Error('Signing asset size mismatch');
     return file;
 }

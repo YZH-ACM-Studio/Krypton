@@ -185,17 +185,11 @@ class ProblemPermitGrantHandler extends Handler {
         const permits = await permitsModel.listForProblem(domainId, pdoc.docId);
         const uids = Array.from(new Set([...permits.map((p) => p.uid), ...permits.map((p) => p.grantedBy)]));
         const udict = await UserModel.getList(domainId, uids);
-        await ProblemModel.refreshProblemAcl(this.user, domainId);
-        const confirmedPdoc = await ProblemModel.get(domainId, pdoc.docId);
-        const confirmedGrantableRoles = confirmedPdoc ? grantableProblemRoles(this.user, confirmedPdoc) : [];
-        if (!confirmedPdoc || confirmedPdoc.docId !== pdoc.docId || !confirmedGrantableRoles.length) {
-            throw new PermissionError(localizedErrorText`无权查看此题目的权限列表`);
-        }
         this.response.body = {
             permits,
             udict,
-            grantableRoles: confirmedGrantableRoles,
-            canManageMaintainers: ProblemModel.canManageProblemMaintainers(this.user, confirmedPdoc),
+            grantableRoles,
+            canManageMaintainers: ProblemModel.canManageProblemMaintainers(this.user, pdoc),
         };
     }
 
@@ -545,10 +539,6 @@ class ProblemContributionHandler extends Handler {
         const rows = await permitsModel.listContributionsForProblem(domainId, pdoc.docId);
         const uids = [...new Set(rows.flatMap((row) => [row.uid, row.assignedBy, row.updatedBy]))];
         const udict = await UserModel.getList(domainId, uids);
-        const confirmed = await loadPermitProblem(domainId, pdoc.docId, this.user);
-        if (!confirmed || !ProblemModel.canManageProblemContributions(this.user, confirmed)) {
-            throw new PermissionError(localizedErrorText`无权查看此题目的贡献分工`);
-        }
         this.response.body = { contributions: rows, udict };
     }
 

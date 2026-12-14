@@ -98,6 +98,7 @@ export function apply(ctx: Context) {
                     .default('https://documentserver/web-apps/apps/api/documents/api.js'),
                 jwtsecret: Schema.string().description('JWT Secret').default('secret'),
                 pdf: Schema.boolean().description('Handle pdf documents').default(false),
+                allowDownload: Schema.boolean().description('Allow download and print').default(false),
                 externalSign: Schema.string().description('External Sign URL').default(''),
             }),
         }),

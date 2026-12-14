@@ -12,7 +12,7 @@ export function registerCommands(_ctx: Context) {
 
     global.Hydro.script.tasks_recompute_all = {
         description: 'krypton-tasks: recompute progress for all pending assignments',
-        async run({ report }: any) {
+        async run(_arg: any, report?: (payload: { message: string }) => void) {
             const pending = await assignmentsColl.find({ status: 'pending' }).toArray();
             let ok = 0;
             let failed = 0;

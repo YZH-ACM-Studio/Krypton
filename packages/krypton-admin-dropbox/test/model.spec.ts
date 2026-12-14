@@ -100,6 +100,7 @@ function memoryCollection() {
 
 const filesColl = memoryCollection();
 const stored = new Map<string, Buffer | string>();
+const systemValues = new Map<string, unknown>();
 
 function storedSize(path: string): number {
     const value = stored.get(path);
@@ -137,9 +138,23 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                     return `https://signed.test/${path}?name=${encodeURIComponent(downloadName)}`;
                 },
             },
+            SettingModel: {
+                Setting(
+                    family: string,
+                    key: string,
+                    value: unknown,
+                    type: string,
+                    name: string,
+                    desc: string,
+                    flag: number,
+                    validation?: (val: unknown) => boolean,
+                ) {
+                    return { family, key, value, type, name, desc, flag, validation };
+                },
+            },
             SystemModel: {
-                get() {
-                    return null;
+                get(key: string) {
+                    return systemValues.has(key) ? systemValues.get(key) : null;
                 },
             },
         };
@@ -194,6 +209,7 @@ async function expectReject(work: () => Promise<unknown>, name: string) {
 beforeEach(() => {
     filesColl.clear();
     stored.clear();
+    systemValues.clear();
 });
 
 describe('krypton-admin-dropbox storage prefix', () => {
@@ -238,5 +254,46 @@ describe('krypton-admin-dropbox expired download', () => {
         await expectReject(() => model.download(admin(), id), 'AdminDropboxExpiredError');
         expect(stored.has(storagePath)).to.equal(false);
         expect(await filesColl.findOne({ _id: id })).to.equal(null);
+    });
+});
+
+describe('krypton-admin-dropbox maxFileBytes setting alignment', () => {
+    it('registers admin-dropbox.maxFileBytes and reads the configured value consistently', async () => {
+        const registered: Array<{
+            family: string;
+            key: string;
+            value: unknown;
+            type: string;
+            validation?: (val: unknown) => boolean;
+        }> = [];
+        const fakeCtx = {
+            inject(_deps: string[], fn: (c: { setting: { SystemSetting: (...items: typeof registered) => void } }) => void) {
+                fn({
+                    setting: {
+                        SystemSetting(...items) {
+                            registered.push(...items);
+                        },
+                    },
+                });
+            },
+        };
+
+        model.registerAdminDropboxSettings(fakeCtx as any);
+        expect(registered).to.have.lengthOf(1);
+        expect(registered[0].key).to.equal(model.ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING);
+        expect(registered[0].value).to.equal(types.ADMIN_DROPBOX_DEFAULT_MAX_FILE_BYTES);
+        expect(registered[0].type).to.equal('number');
+        expect(registered[0].validation?.('1048576')).to.equal(true);
+        expect(registered[0].validation?.(0)).to.equal(false);
+        expect(registered[0].validation?.(-1)).to.equal(false);
+        expect(registered[0].validation?.(types.ADMIN_DROPBOX_HARD_MAX_FILE_BYTES + 1)).to.equal(false);
+        expect(registered[0].validation?.('not-a-number')).to.equal(false);
+
+        expect(model.configuredMaxFileBytes()).to.equal(types.ADMIN_DROPBOX_DEFAULT_MAX_FILE_BYTES);
+        systemValues.set(model.ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING, 16);
+        expect(model.configuredMaxFileBytes()).to.equal(16);
+
+        const oversized = pdf('this payload exceeds sixteen bytes');
+        await expectReject(() => model.create(admin(), oversized, 'too-big.pdf', 'default'), 'AdminDropboxFileRejectedError');
     });
 });

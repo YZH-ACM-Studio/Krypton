@@ -408,6 +408,16 @@ async function requireSubtreeEditor(actor: MindmapActor, nodeId: ObjectId): Prom
     if (!course || !canEditCourseSubtree(actor, course)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
 }
 
+function requireSubtreeEditorInTree(
+    actor: MindmapActor,
+    map: KnowledgeMapDoc,
+    node: MindmapNode,
+    byId: ReadonlyMap<string, MindmapNode>,
+): void {
+    const course = courseNodeInTree(map.rootNodeId, node, byId);
+    if (!course || !canEditCourseSubtree(actor, course)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+}
+
 /** Resolve root branch sides without writing defaults into existing data. */
 export function resolveRootBranchSides(nodes: MindmapNode[], rootId: ObjectId | string): Map<string, 'left' | 'right'> {
     const root = objectId(rootId, 'rootNodeId');
@@ -764,7 +774,8 @@ export async function createNode(
     const tags = canonicalStrings(input.tags ?? [], 'tags', 30, 80);
     const problemIds = await canonicalIncludedProblemIds(input.domainId, input.problemIds ?? []);
     const allNodes = await nodesColl.find({ mapId }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
-    const parent = allNodes.find((node) => sameId(node._id, parentId));
+    const byId = new Map(allNodes.map((node) => [node._id.toHexString(), node]));
+    const parent = byId.get(parentId.toHexString());
     if (!parent) {
         const crossMapParent = await nodesColl.findOne({ _id: parentId }, { projection: { mapId: 1 } });
         conflict(
@@ -773,14 +784,32 @@ export async function createNode(
         );
     }
     if (isMergedRoot(map, parent)) requireAdmin(input.actor);
-    else await requireSubtreeEditor(input.actor, parent._id);
+    else requireSubtreeEditorInTree(input.actor, map, parent, byId);
     const creatingCourseNode = isMergedRoot(map, parent);
     const siblings = sortNodes(allNodes.filter((node) => sameId(node.parentId, parentId)));
     const order = Number(siblings.at(-1)?.order || 0) + 10;
     const layoutSide = creatingCourseNode ? defaultRootSide(allNodes, parentId) : undefined;
 
-    const mapVersion = await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
+    nextVersion(input.expectedMapUpdatedAt);
+    nextVersion(input.expectedParentUpdatedAt);
+    if (!map.updatedAt || map.updatedAt.getTime() !== input.expectedMapUpdatedAt.getTime()) {
+        await staleOrMissingMap(mapId);
+    }
+    if (!parent.updatedAt || parent.updatedAt.getTime() !== input.expectedParentUpdatedAt.getTime()) {
+        await staleOrMissing(mapId, parentId);
+    }
+
     const parentVersion = await bumpTargetParent(mapId, parentId, input.expectedParentUpdatedAt);
+    let mapVersion: Date;
+    try {
+        mapVersion = await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
+    } catch (error) {
+        await nodesColl.updateOne(
+            { _id: parentId, mapId, updatedAt: parentVersion },
+            { $set: { updatedAt: input.expectedParentUpdatedAt } },
+        );
+        throw error;
+    }
     const now = new Date(Math.max(Date.now(), parentVersion.getTime(), mapVersion.getTime()));
     const doc: MindmapNode = {
         _id: new ObjectId(),
@@ -874,7 +903,6 @@ export async function updateNode(
     }
     if (Object.hasOwn(input.patch, 'problemIds')) set.problemIds = await canonicalIncludedProblemIds(input.domainId, input.patch.problemIds);
 
-    await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
     const update: Record<string, unknown> = { $set: set };
     if (Object.keys(unset).length) update.$unset = unset;
     const result = await nodesColl.updateOne({ _id: id, mapId, updatedAt: input.expectedUpdatedAt }, update);
@@ -925,9 +953,10 @@ export async function moveNode(
     const newParentId = objectId(input.newParentId, 'newParentId');
     if (!Number.isSafeInteger(input.targetIndex) || input.targetIndex < 0) throw new MindmapRequestError(localizedErrorText`目标顺序无效`);
     const allNodes = await nodesColl.find({ mapId }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
+    const byId = new Map(allNodes.map((entry) => [entry._id.toHexString(), entry]));
     const config = map;
-    const node = allNodes.find((entry) => sameId(entry._id, id));
-    const parent = allNodes.find((entry) => sameId(entry._id, newParentId));
+    const node = byId.get(id.toHexString());
+    const parent = byId.get(newParentId.toHexString());
     if (!node) {
         const crossMapNode = await nodesColl.findOne({ _id: id }, { projection: { mapId: 1 } });
         conflict(
@@ -960,8 +989,8 @@ export async function moveNode(
         const intoCourseSlot = isMergedRoot(map, parent);
         if (movingCourseNode || intoCourseSlot) requireAdmin(input.actor);
         else {
-            const source = await courseNodeOf(node._id);
-            const destination = await courseNodeOf(newParentId);
+            const source = courseNodeInTree(map.rootNodeId, node, byId);
+            const destination = courseNodeInTree(map.rootNodeId, parent, byId);
             if (!source || !destination) throw new MindmapRequestError(localizedErrorText`知识图谱节点不在总根下面`);
             if (source.id !== destination.id) requireAdmin(input.actor);
             else if (!canEditCourseSubtree(input.actor, source)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
@@ -987,9 +1016,19 @@ export async function moveNode(
             if (bound) conflict(localizedErrorText`该课程节点仍被课程绑定，不能移出总根`, 'course-node-bound');
         }
 
-        await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
-        await bumpTargetParent(mapId, newParentId, input.expectedParentUpdatedAt);
+        nextVersion(input.expectedMapUpdatedAt);
+        nextVersion(input.expectedParentUpdatedAt);
         const now = nextVersion(input.expectedUpdatedAt);
+        if (!map.updatedAt || map.updatedAt.getTime() !== input.expectedMapUpdatedAt.getTime()) {
+            await staleOrMissingMap(mapId);
+        }
+        if (!parent.updatedAt || parent.updatedAt.getTime() !== input.expectedParentUpdatedAt.getTime()) {
+            await staleOrMissing(mapId, newParentId);
+        }
+        if (!node.updatedAt || node.updatedAt.getTime() !== input.expectedUpdatedAt.getTime()) {
+            await staleOrMissing(mapId, id);
+        }
+
         const set: Record<string, unknown> = { parentId: newParentId, order, updatedAt: now };
         const unset: Record<string, ''> = {};
         if (layoutSide) set.layoutSide = layoutSide;
@@ -1004,8 +1043,38 @@ export async function moveNode(
         }
         const update: Record<string, unknown> = { $set: set };
         if (Object.keys(unset).length) update.$unset = unset;
-        const result = await nodesColl.updateOne({ _id: id, mapId, updatedAt: input.expectedUpdatedAt }, update);
-        if (result.matchedCount !== 1) await staleOrMissing(mapId, id);
+
+        const parentVersion = await bumpTargetParent(mapId, newParentId, input.expectedParentUpdatedAt);
+        let nodeMoved = false;
+        try {
+            const result = await nodesColl.updateOne({ _id: id, mapId, updatedAt: input.expectedUpdatedAt }, update);
+            if (result.matchedCount !== 1) await staleOrMissing(mapId, id);
+            nodeMoved = true;
+            await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
+        } catch (error) {
+            if (nodeMoved) {
+                const rollbackSet: Record<string, unknown> = {
+                    parentId: node.parentId,
+                    order: node.order,
+                    updatedAt: input.expectedUpdatedAt,
+                };
+                const rollbackUnset: Record<string, ''> = {};
+                if (node.layoutSide !== undefined) rollbackSet.layoutSide = node.layoutSide;
+                else rollbackUnset.layoutSide = '';
+                if (node.courseVisibility !== undefined) rollbackSet.courseVisibility = node.courseVisibility;
+                else rollbackUnset.courseVisibility = '';
+                if (node.ownerUids !== undefined) rollbackSet.ownerUids = node.ownerUids;
+                else rollbackUnset.ownerUids = '';
+                const rollbackUpdate: Record<string, unknown> = { $set: rollbackSet };
+                if (Object.keys(rollbackUnset).length) rollbackUpdate.$unset = rollbackUnset;
+                await nodesColl.updateOne({ _id: id, mapId, updatedAt: now }, rollbackUpdate);
+            }
+            await nodesColl.updateOne(
+                { _id: newParentId, mapId, updatedAt: parentVersion },
+                { $set: { updatedAt: input.expectedParentUpdatedAt } },
+            );
+            throw error;
+        }
         const updated = await nodesColl.findOne({ _id: id, mapId });
         if (!updated) throw new Error(`mindmap node disappeared after move node=${id}`);
         logger.info(
@@ -1051,9 +1120,22 @@ export async function deleteNode(input: NodeMutationContext & { id: ObjectId | s
     }
     const refs = await findReferencingProblems(mapId, [id]);
     if (refs.length) conflict(localizedErrorText`该节点仍被题目引用，不能删除`, 'node-referenced', refs.map(asProblemSummary));
-    await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
+    nextVersion(input.expectedMapUpdatedAt);
+    nextVersion(input.expectedUpdatedAt);
+    if (!map.updatedAt || map.updatedAt.getTime() !== input.expectedMapUpdatedAt.getTime()) {
+        await staleOrMissingMap(mapId);
+    }
+    if (!node.updatedAt || node.updatedAt.getTime() !== input.expectedUpdatedAt.getTime()) {
+        await staleOrMissing(mapId, id);
+    }
     const result = await nodesColl.deleteOne({ _id: id, mapId, updatedAt: input.expectedUpdatedAt });
     if (result.deletedCount !== 1) await staleOrMissing(mapId, id);
+    try {
+        await bumpMapVersion(mapId, input.expectedMapUpdatedAt);
+    } catch (error) {
+        await nodesColl.insertOne(node);
+        throw error;
+    }
     logger.info(
         'Mindmap mutation domain=%s actor=%d map=%s node=%s operation=delete fromParent=%s toParent=- fromIndex=- toIndex=- result=success',
         input.domainId,

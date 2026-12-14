@@ -93,10 +93,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let createPerson: (input: { studentDocId: any; createdBy: number }) => Promise<any>;
+let listAwardTypes: typeof import('../src/model').listAwardTypes;
 let applyGpltStoreScores: typeof import('../src/model').applyGpltStoreScores;
 let importAwardsBatch: typeof import('../src/model').importAwardsBatch;
 try {
-    ({ createPerson, applyGpltStoreScores, importAwardsBatch } = require(modelPath));
+    ({ createPerson, listAwardTypes, applyGpltStoreScores, importAwardsBatch } = require(modelPath));
 } finally {
     Module._load = originalLoad;
     if (previousDbCache) require.cache[dbPath] = previousDbCache;
@@ -163,9 +164,13 @@ describe('GPLT display scores', () => {
 
 describe('rankboard batch reservations', () => {
     const rows = [{ studentId: '20230001', type: 'ladder_gold' }];
-    it('does not reserve the TSV hash when the award catalogue is unavailable', async (t) => {
+    it('does not reserve the TSV hash when the award catalogue is unavailable and never seeds on read (F35)', async (t) => {
+        const seedSpy = t.mock.method(dbStub, 'seedAwardTypesIfEmpty');
+        await listAwardTypes();
+        expect(seedSpy.mock.callCount()).to.equal(0);
+
         const failure = new Error('award types missing');
-        t.mock.method(dbStub, 'seedAwardTypesIfEmpty', async () => { throw failure; });
+        t.mock.method(dbStub.awardTypesColl, 'find', () => { throw failure; });
         const insert = t.mock.method(dbStub.importBatchesColl, 'insertOne');
         await assert.rejects(importAwardsBatch(rows, 42), failure);
         expect(insert.mock.callCount()).to.equal(0);

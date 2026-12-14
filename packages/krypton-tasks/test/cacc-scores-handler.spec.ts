@@ -44,6 +44,8 @@ const calls = {
     lastDelete: null as null | Record<string, unknown>,
     lastFind: null as null | FindCall,
     uids: [] as number[],
+    getStudentCalls: 0,
+    getStudentsByIdsCalls: 0,
 };
 let insertError: Error | null = null;
 
@@ -181,7 +183,17 @@ const userBindModel = {
         return [];
     },
     async getStudent(_domainId: string, sid: ObjectId) {
+        calls.getStudentCalls += 1;
         return students.get(String(sid)) ?? null;
+    },
+    async getStudentsByIds(_domainId: string, ids: ObjectId[]) {
+        calls.getStudentsByIdsCalls += 1;
+        const out: Record<string, any> = {};
+        for (const sid of ids) {
+            const found = students.get(String(sid));
+            if (found) out[String(sid)] = found;
+        }
+        return out;
     },
 };
 
@@ -312,6 +324,8 @@ beforeEach(() => {
     calls.lastDelete = null;
     calls.lastFind = null;
     calls.uids = [];
+    calls.getStudentCalls = 0;
+    calls.getStudentsByIdsCalls = 0;
 });
 
 describe('AdminScoresHandler CACC', () => {
@@ -609,6 +623,8 @@ describe('AdminScoresHandler CACC', () => {
             [String(STUDENT_1)]: { studentId: 'S1', realName: '张三', schoolId: 'sch', boundUserId: 4 },
         });
         expect(instance.response.body.udict).to.deep.equal({ 4: { uname: 'user-4' } });
+        expect(calls.getStudentsByIdsCalls).to.equal(1);
+        expect(calls.getStudentCalls).to.equal(0);
     });
 
     it('ignores an unknown stage and an empty year when listing', async () => {

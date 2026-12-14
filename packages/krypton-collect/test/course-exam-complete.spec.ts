@@ -34,6 +34,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 let mapCourseExamCompletionToCollectGate: (
     result: { complete: boolean; lockKind: string },
     contestId: { toHexString(): string },
+    buildExamHref?: (contestId: { toHexString(): string }) => string,
 ) => { required: boolean; locked: boolean; examHref?: string; message?: string };
 try {
     delete require.cache[helperPath];
@@ -107,5 +108,20 @@ describe('collect optional course-exam-complete gate', () => {
             message: '该收集要求先完成结业考试，但课程未绑定考试',
         });
         expect(() => mapCourseExamCompletionToCollectGate({ complete: false, lockKind: 'none' }, contestId)).to.throw(TypeError);
+    });
+
+    it('preserves non-default /d/:domainId/ prefix on examHref when a route URL builder is supplied (S6)', () => {
+        const buildDomainHref = (tid: { toHexString(): string }) => `/d/schoolA/exam-mode/${tid.toHexString()}`;
+        expect(mapCourseExamCompletionToCollectGate({ complete: false, lockKind: 'open' }, contestId, buildDomainHref)).to.deep.equal({
+            required: true,
+            locked: true,
+            examHref: '/d/schoolA/exam-mode/66c0000000000000000000aa',
+            message: '须先完成课程结业考试才能提交',
+        });
+        expect(mapCourseExamCompletionToCollectGate({ complete: true, lockKind: 'none' }, contestId, buildDomainHref)).to.deep.equal({
+            required: true,
+            locked: false,
+            examHref: '/d/schoolA/exam-mode/66c0000000000000000000aa',
+        });
     });
 });

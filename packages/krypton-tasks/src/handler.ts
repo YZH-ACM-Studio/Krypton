@@ -1258,15 +1258,16 @@ class AdminTasksCandidatesHandler extends Handler {
             status: { $in: ['qualified', 'admitted', 'completed'] },
         });
         const uids = assignments.map((a) => a.userId);
-        const [udict, students, { schools, userGroups }] = await Promise.all([
+        const [udict, studentByUidMap, { schools, userGroups }] = await Promise.all([
             UserModel.getList(domainId, uids),
-            Promise.all(uids.map((uid) => userBindModel.findStudentByUserId(domainId, uid))),
+            userBindModel.findStudentsByUserIds(domainId, uids),
             loadTaskDirectoryCatalog(domainId),
         ]);
         const studentByUid: Record<number, any> = {};
-        uids.forEach((uid, i) => {
-            if (students[i]) studentByUid[uid] = students[i];
-        });
+        for (const uid of uids) {
+            const st = studentByUidMap[String(uid)];
+            if (st) studentByUid[uid] = st;
+        }
 
         const counts = {
             qualified: assignments.filter((a) => a.status === 'qualified').length,
@@ -1549,19 +1550,18 @@ export class AdminScoresHandler extends Handler {
         const studentDocIds = Array.from(new Set(scores.map((s) => String(s.studentDocId)))).map((s) => new ObjectId(s));
         const studentDict: Record<string, any> = {};
         const boundUids: number[] = [];
-        await Promise.all(
-            studentDocIds.map(async (sid) => {
-                const st = await userBindModel.getStudent(domainId, sid);
-                if (!st) return;
-                studentDict[String(sid)] = {
-                    studentId: st.studentId,
-                    realName: st.realName,
-                    schoolId: st.schoolId,
-                    boundUserId: st.boundUserId,
-                };
-                if (st.boundUserId) boundUids.push(st.boundUserId);
-            }),
-        );
+        const studentsById = await userBindModel.getStudentsByIds(domainId, studentDocIds);
+        for (const sid of studentDocIds) {
+            const st = studentsById[String(sid)];
+            if (!st) continue;
+            studentDict[String(sid)] = {
+                studentId: st.studentId,
+                realName: st.realName,
+                schoolId: st.schoolId,
+                boundUserId: st.boundUserId,
+            };
+            if (st.boundUserId) boundUids.push(st.boundUserId);
+        }
         const uids = Array.from(new Set([...boundUids, ...stayEvents.map((e) => e.userId)]));
         const udict = await UserModel.getList(domainId, uids);
         this.response.template = 'admin_tasks_scores.html';
@@ -1919,12 +1919,11 @@ abstract class ScoresApiBase extends Handler {
     protected async studentDict(domainId: string, docs: any[]) {
         const ids = Array.from(new Set(docs.map((s) => String(s.studentDocId)))).map((s) => new ObjectId(s));
         const dict: Record<string, { studentId: string; realName: string }> = {};
-        await Promise.all(
-            ids.map(async (sid) => {
-                const st = await userBindModel.getStudent(domainId, sid);
-                if (st) dict[String(sid)] = { studentId: st.studentId, realName: st.realName };
-            }),
-        );
+        const studentsById = await userBindModel.getStudentsByIds(domainId, ids);
+        for (const sid of ids) {
+            const st = studentsById[String(sid)];
+            if (st) dict[String(sid)] = { studentId: st.studentId, realName: st.realName };
+        }
         return dict;
     }
 }

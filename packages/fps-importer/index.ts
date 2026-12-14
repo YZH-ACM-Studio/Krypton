@@ -146,7 +146,7 @@ class FpsProblemImportHandler extends Handler {
                 try {
                     if (entry.directory === true) continue;
                     if (entry.uncompressedSize > fpsImportLimit(this)) throw new FileTooLargeError();
-                    const content = entry.getData(new Zip.TextWriter());
+                    const content = await entry.getData(new Zip.TextWriter());
                     const result = await xml2js.parseStringPromise(content);
                     tasks.push(result);
                 } catch (err) {

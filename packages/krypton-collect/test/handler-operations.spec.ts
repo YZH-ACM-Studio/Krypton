@@ -100,4 +100,17 @@ describe('collect Hydro operation methods', () => {
         expect(pack).to.include("assertCanViewCollectOrHide(this.user, request, domainIdOf(this), '无权打包')");
         expect(adminFile).to.include("assertCanViewCollectOrHide(this.user, request, domainIdOf(this), '无权下载')");
     });
+
+    it('builds collect redirects and file download links through handler.url to preserve /d/:domainId/ prefixes (S6)', () => {
+        expect(handlerSource).to.not.match(/return `\/collect\/\$/);
+        expect(handlerSource).to.not.match(/url: `\/collect\/\$/);
+        expect(handlerSource).to.not.match(/url: `\/admin\/collect\/\$/);
+        expect(handlerSource).to.not.include("this.response.redirect = '/admin/collect'");
+        expect(handlerSource).to.not.include('this.response.redirect = `/admin/collect/');
+        expect(handlerSource).to.include("handler.url('collect_detail', { id })");
+        expect(handlerSource).to.include("this.url('collect_file', { id: request._id, fileId: file.fileId })");
+        expect(handlerSource).to.include("this.url('admin_collect_file', { id: request._id, fileId: currentFile.fileId })");
+        expect(handlerSource).to.include("this.url('admin_collect')");
+        expect(handlerSource).to.include("this.url('exam_mode_entry', { tid: tid.toHexString() })");
+    });
 });

@@ -69,6 +69,8 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
     let clientMod: typeof import('../src/classsignin/client');
     let storeMod: typeof import('../src/classsignin/store');
     let syncMod: typeof import('../src/classsignin/sync-engine');
+    let studentWritesMod: typeof import('../src/student-writes');
+    let migrateDomainMod: typeof import('../src/migrate-domain');
 
     const sysSettings = new Map<string, unknown>();
     let previousHydro: unknown;
@@ -118,6 +120,8 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
             clientMod = require('../src/classsignin/client');
             storeMod = require('../src/classsignin/store');
             syncMod = require('../src/classsignin/sync-engine');
+            studentWritesMod = require('../src/student-writes');
+            migrateDomainMod = require('../src/migrate-domain');
 
             schoolsColl = dbMod.schoolsColl;
             userGroupsColl = dbMod.userGroupsColl;
@@ -956,5 +960,445 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
         const state = await storeMod.getSyncState(domainId);
         expect(state?.cursor).to.equal('valid_cursor_0');
         expect(state?.consecutiveFailures).to.equal(1);
+    });
+
+    it('skips projection with zero business writes on empty incremental changes', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '增量零写学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+
+        const entities = [
+            makeStudentEntity({ id: UUID_STU_1, studentNumber: '202401001', realName: '张三' }),
+            makeGroupEntity({ id: UUID_GROUP_1, name: '集训一组', studentIds: [UUID_STU_1] }),
+        ];
+        const pageBody = canonical(entities);
+        const client = makeMockClient({
+            snapshotManifest: {
+                schemaVersion: 1,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                snapshotId: UUID_SNAP_1,
+                scopeSchoolIds: [UUID_SCHOOL_1],
+                createdAt: '2026-12-01T00:00:00.000Z',
+                expiresAt: '2026-12-02T00:00:00.000Z',
+                resumeCursor: 'c0',
+                pages: [{ index: 0, sha256: sha256(pageBody), count: entities.length }],
+                counts: { student: 1, group: 1 },
+            },
+            pages: { 0: { body: pageBody } },
+            changes: () => ({
+                body: {
+                    schemaVersion: 1,
+                    sourceInstanceId: UUID_INSTANCE,
+                    epoch: UUID_EPOCH_1,
+                    previousCursor: 'c0',
+                    nextCursor: 'c0',
+                    highWatermark: '1',
+                    hasMore: false,
+                    changes: [],
+                },
+            }),
+        });
+
+        const res1 = await syncMod.runClassSigninSync(domainId, { client });
+        expect(res1.status).to.equal('completed');
+        expect(res1.appliedStudents).to.equal(1);
+        expect(res1.appliedGroups).to.equal(1);
+
+        // Spy on business collection write methods to verify 0 writes on empty incremental poll
+        let writeCount = 0;
+        const origStudentUpdateOne = studentsColl.updateOne.bind(studentsColl);
+        const origStudentUpdateMany = studentsColl.updateMany.bind(studentsColl);
+        const origGroupUpdateOne = userGroupsColl.updateOne.bind(userGroupsColl);
+        const origUserUpdateMany = usersColl.updateMany.bind(usersColl);
+        const origMirrorUpdateOne = mirrorsColl.updateOne.bind(mirrorsColl);
+        studentsColl.updateOne = ((...args: any[]) => {
+            writeCount += 1;
+            return (origStudentUpdateOne as any)(...args);
+        }) as any;
+        studentsColl.updateMany = ((...args: any[]) => {
+            writeCount += 1;
+            return (origStudentUpdateMany as any)(...args);
+        }) as any;
+        userGroupsColl.updateOne = ((...args: any[]) => {
+            writeCount += 1;
+            return (origGroupUpdateOne as any)(...args);
+        }) as any;
+        usersColl.updateMany = ((...args: any[]) => {
+            writeCount += 1;
+            return (origUserUpdateMany as any)(...args);
+        }) as any;
+        mirrorsColl.updateOne = ((...args: any[]) => {
+            writeCount += 1;
+            return (origMirrorUpdateOne as any)(...args);
+        }) as any;
+
+        try {
+            const res2 = await syncMod.runClassSigninSync(domainId, { client });
+            expect(res2.status).to.equal('completed');
+            expect(res2.pullKind).to.equal('changes');
+            expect(res2.pulledEntities).to.equal(0);
+            expect(res2.appliedStudents).to.equal(0);
+            expect(res2.appliedGroups).to.equal(0);
+            expect(writeCount).to.equal(0);
+        } finally {
+            studentsColl.updateOne = origStudentUpdateOne;
+            studentsColl.updateMany = origStudentUpdateMany;
+            userGroupsColl.updateOne = origGroupUpdateOne;
+            usersColl.updateMany = origUserUpdateMany;
+            mirrorsColl.updateOne = origMirrorUpdateOne;
+        }
+    });
+
+    it('records suppressedRevision for keep_local, dismiss, and keep_unbound so conflicts do not reopen until upstream revision advances', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '冲突抑制学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+
+        await usersColl.insertMany([
+            { _id: 301, uname: 'u301', studentId: '202402001', realName: '本地甲', priv: 1 },
+            { _id: 302, uname: 'u302', studentId: '202402002', realName: '本地乙', priv: 1 },
+            { _id: 303, uname: 'dup3a', studentId: '202402003', realName: '重名丙', priv: 1 },
+            { _id: 304, uname: 'dup3b', studentId: '202402003', realName: '重名丙', priv: 1 },
+        ]);
+        await studentsColl.insertMany([
+            {
+                _id: new ObjectId(),
+                domainId,
+                schoolId,
+                studentId: '202402001',
+                realName: '本地甲',
+                groupIds: [],
+                boundUserId: 301,
+                boundAt: new Date(),
+                enrollmentYear: 2024,
+                createdAt: new Date(),
+                createdBy: 1,
+            },
+            {
+                _id: new ObjectId(),
+                domainId,
+                schoolId,
+                studentId: '202402002',
+                realName: '本地乙',
+                groupIds: [],
+                boundUserId: 302,
+                boundAt: new Date(),
+                enrollmentYear: 2024,
+                createdAt: new Date(),
+                createdBy: 1,
+            },
+        ]);
+
+        const snapEntities = [
+            makeStudentEntity({ id: UUID_STU_1, revision: '1', studentNumber: '202402001', realName: '签到甲' }),
+            makeStudentEntity({ id: UUID_STU_2, revision: '1', studentNumber: '202402002', realName: '签到乙' }),
+            makeStudentEntity({ id: UUID_STU_3, revision: '1', studentNumber: '202402003', realName: '重名丙' }),
+        ];
+        const pageBody = canonical(snapEntities);
+        let feedStep = 0;
+        const client = makeMockClient({
+            snapshotManifest: {
+                schemaVersion: 1,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                snapshotId: UUID_SNAP_1,
+                scopeSchoolIds: [UUID_SCHOOL_1],
+                createdAt: '2026-12-01T00:00:00.000Z',
+                expiresAt: '2026-12-02T00:00:00.000Z',
+                resumeCursor: 'c0',
+                pages: [{ index: 0, sha256: sha256(pageBody), count: snapEntities.length }],
+                counts: { student: 3 },
+            },
+            pages: { 0: { body: pageBody } },
+            changes: () => {
+                feedStep += 1;
+                if (feedStep === 1) {
+                    return {
+                        body: {
+                            schemaVersion: 1,
+                            sourceInstanceId: UUID_INSTANCE,
+                            epoch: UUID_EPOCH_1,
+                            previousCursor: 'c0',
+                            nextCursor: 'c0',
+                            highWatermark: '1',
+                            hasMore: false,
+                            changes: [],
+                        },
+                    };
+                }
+                return {
+                    body: {
+                        schemaVersion: 1,
+                        sourceInstanceId: UUID_INSTANCE,
+                        epoch: UUID_EPOCH_1,
+                        previousCursor: 'c0',
+                        nextCursor: 'c1',
+                        highWatermark: '2',
+                        hasMore: false,
+                        changes: [
+                            {
+                                op: 'upsert',
+                                entity: makeStudentEntity({
+                                    id: UUID_STU_1,
+                                    revision: '2',
+                                    studentNumber: '202402001',
+                                    realName: '签到甲新版',
+                                }),
+                            },
+                        ],
+                    },
+                };
+            },
+        });
+
+        const res1 = await syncMod.runClassSigninSync(domainId, { client });
+        expect(res1.conflictsCreated).to.equal(3);
+
+        const open1 = await storeMod.listConflicts(domainId, { status: 'open' });
+        expect(open1.total).to.equal(3);
+        const cKeepLocal = open1.docs.find((c) => c.sourceStudentId === UUID_STU_1)!;
+        const cDismiss = open1.docs.find((c) => c.sourceStudentId === UUID_STU_2)!;
+        const cKeepUnbound = open1.docs.find((c) => c.sourceStudentId === UUID_STU_3)!;
+
+        const r1 = await syncMod.resolveStudentConflict({
+            domainId,
+            conflictId: cKeepLocal._id,
+            action: 'keep_local',
+            actorUid: 1,
+        });
+        const r2 = await syncMod.resolveStudentConflict({
+            domainId,
+            conflictId: cDismiss._id,
+            action: 'dismiss',
+            actorUid: 1,
+        });
+        const r3 = await syncMod.resolveStudentConflict({
+            domainId,
+            conflictId: cKeepUnbound._id,
+            action: 'keep_unbound',
+            actorUid: 1,
+        });
+        expect(r1.suppressedRevision).to.equal('1');
+        expect(r2.suppressedRevision).to.equal('1');
+        expect(r3.suppressedRevision).to.equal('1');
+
+        // Empty incremental sync must not reopen any conflict
+        await syncMod.runClassSigninSync(domainId, { client });
+        expect((await storeMod.listConflicts(domainId, { status: 'open' })).total).to.equal(0);
+
+        // Even a full snapshot at the same revision must NOT reopen any of the 3 suppressed conflicts
+        const resSnap = await syncMod.runClassSigninSync(domainId, { forceFullSnapshot: true, client });
+        expect(resSnap.conflictsCreated).to.equal(0);
+        expect((await storeMod.listConflicts(domainId, { status: 'open' })).total).to.equal(0);
+        // Local name for keep_local stays untouched; keep_unbound stays unbound
+        expect((await studentsColl.findOne({ studentId: '202402001' }))?.realName).to.equal('本地甲');
+        expect((await studentsColl.findOne({ studentId: '202402003' }))?.boundUserId).to.equal(null);
+
+        // Advancing upstream revision > suppressedRevision re-evaluates and opens a new conflict for STU_1
+        const resAdv = await syncMod.runClassSigninSync(domainId, { client });
+        expect(resAdv.conflictsCreated).to.equal(1);
+        const openAfter = await storeMod.listConflicts(domainId, { status: 'open' });
+        expect(openAfter.total).to.equal(1);
+        expect(openAfter.docs[0].sourceStudentId).to.equal(UUID_STU_1);
+        expect(openAfter.docs[0].sourceRevision).to.equal('2');
+    });
+
+    it('reconcileGroupMembership exits early without locking members when incremental group update has no membership diff', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '无锁早退学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+
+        const entities = [
+            makeStudentEntity({ id: UUID_STU_1, studentNumber: '202403001', realName: '甲' }),
+            makeGroupEntity({ id: UUID_GROUP_1, revision: '1', name: '旧组名', studentIds: [UUID_STU_1] }),
+        ];
+        const pageBody = canonical(entities);
+        const client = makeMockClient({
+            snapshotManifest: {
+                schemaVersion: 1,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                snapshotId: UUID_SNAP_1,
+                scopeSchoolIds: [UUID_SCHOOL_1],
+                createdAt: '2026-12-01T00:00:00.000Z',
+                expiresAt: '2026-12-02T00:00:00.000Z',
+                resumeCursor: 'c0',
+                pages: [{ index: 0, sha256: sha256(pageBody), count: entities.length }],
+                counts: { student: 1, group: 1 },
+            },
+            pages: { 0: { body: pageBody } },
+            changes: () => ({
+                body: {
+                    schemaVersion: 1,
+                    sourceInstanceId: UUID_INSTANCE,
+                    epoch: UUID_EPOCH_1,
+                    previousCursor: 'c0',
+                    nextCursor: 'c1',
+                    highWatermark: '2',
+                    hasMore: false,
+                    changes: [
+                        {
+                            op: 'upsert',
+                            entity: makeGroupEntity({
+                                id: UUID_GROUP_1,
+                                revision: '2',
+                                name: '新组名',
+                                studentIds: [UUID_STU_1], // identical membership
+                            }),
+                        },
+                    ],
+                },
+            }),
+        });
+
+        await syncMod.runClassSigninSync(domainId, { client });
+        const stu = (await studentsColl.findOne({ studentId: '202403001' }))!;
+        expect(stu).to.not.equal(null);
+
+        // Hold student write lock on stu._id: if incremental group rename tries to lock unchanged members, this will deadlock/hang!
+        const release = await studentWritesMod.acquireStudentWrites([stu._id]);
+        let studentUpdateManyCalls = 0;
+        const origUpdateMany = studentsColl.updateMany.bind(studentsColl);
+        studentsColl.updateMany = ((...args: any[]) => {
+            studentUpdateManyCalls += 1;
+            return (origUpdateMany as any)(...args);
+        }) as any;
+
+        try {
+            const res2 = await Promise.race([
+                syncMod.runClassSigninSync(domainId, { client }),
+                new Promise<never>((_, reject) =>
+                    setTimeout(() => reject(new Error('reconcileGroupMembership blocked on unchanged member lock')), 1500),
+                ),
+            ]);
+            expect(res2.status).to.equal('completed');
+            expect(res2.appliedGroups).to.equal(1);
+            expect(studentUpdateManyCalls).to.equal(0);
+            expect((await userGroupsColl.findOne({ 'sourceBinding.sourceId': UUID_GROUP_1 }))?.name).to.equal('新组名');
+        } finally {
+            studentsColl.updateMany = origUpdateMany;
+            release();
+        }
+    });
+
+    it('truncates shadowReport sample arrays at SHADOW_REPORT_SAMPLE_LIMIT while preserving exact counts', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '大规模学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'shadow');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+
+        const totalStudents = syncMod.SHADOW_REPORT_SAMPLE_LIMIT + 15;
+        const entities = Array.from({ length: totalStudents }, (_, i) => {
+            const hex = String(i + 1).padStart(12, '0');
+            return makeStudentEntity({
+                id: `44444444-4444-4444-8444-${hex}`,
+                studentNumber: `2024${String(i + 1).padStart(5, '0')}`,
+                realName: `学生${i + 1}`,
+            });
+        });
+        const pageBody = canonical(entities);
+        const client = makeMockClient({
+            snapshotManifest: {
+                schemaVersion: 1,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                snapshotId: UUID_SNAP_1,
+                scopeSchoolIds: [UUID_SCHOOL_1],
+                createdAt: '2026-12-01T00:00:00.000Z',
+                expiresAt: '2026-12-02T00:00:00.000Z',
+                resumeCursor: 'c0',
+                pages: [{ index: 0, sha256: sha256(pageBody), count: entities.length }],
+                counts: { student: totalStudents },
+            },
+            pages: { 0: { body: pageBody } },
+        });
+
+        const res = await syncMod.runClassSigninSync(domainId, { client });
+        expect(res.status).to.equal('completed');
+        expect(res.shadowReport).to.not.equal(null);
+        expect(res.shadowReport!.willCreateStudents).to.have.lengthOf(syncMod.SHADOW_REPORT_SAMPLE_LIMIT);
+        expect(res.shadowReport!.counts?.willCreateStudents).to.equal(totalStudents);
+        expect(res.shadowReport!.truncated).to.equal(true);
+        expect(res.shadowReport!.sampleLimit).to.equal(syncMod.SHADOW_REPORT_SAMPLE_LIMIT);
+    });
+
+    it('migrate-domain importDomain sets origin=local on inserted user groups', async () => {
+        await dbMod.ensureIndexes(true);
+        const oldSchoolId = new ObjectId();
+        const oldGroupId = new ObjectId();
+        const report = await migrateDomainMod.importDomain(
+            'target_domain',
+            {
+                version: 1,
+                sourceDomainId: 'source_domain',
+                exportedAt: new Date().toISOString(),
+                schools: [
+                    {
+                        _id: oldSchoolId,
+                        domainId: 'source_domain',
+                        name: '迁移学院',
+                        createdAt: new Date(),
+                        createdBy: 1,
+                    },
+                ],
+                userGroups: [
+                    {
+                        _id: oldGroupId,
+                        domainId: 'source_domain',
+                        schoolId: oldSchoolId,
+                        name: '迁移班级',
+                        createdAt: new Date(),
+                        createdBy: 1,
+                    },
+                ],
+                students: [],
+                bindTokens: [],
+            },
+            'error',
+        );
+        expect(report.groupsInserted).to.equal(1);
+        const insertedGroup = await userGroupsColl.findOne({ domainId: 'target_domain', name: '迁移班级' });
+        expect(insertedGroup).to.not.equal(null);
+        expect(insertedGroup?.origin).to.equal('local');
     });
 });

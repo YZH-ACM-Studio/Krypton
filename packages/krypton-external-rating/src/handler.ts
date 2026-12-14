@@ -26,9 +26,8 @@ import {
 import {
     assertManualRefreshAllowed,
     ExternalRatingRefreshRateLimitError,
-    MANUAL_REFRESH_MIN_INTERVAL_MS,
 } from './fetch';
-import { listHistory } from './history';
+import { listHistory, type ExternalRatingHistoryDoc } from './history';
 import {
     ExternalRatingUnboundError,
     canEditOthersExternalRating,
@@ -55,6 +54,7 @@ import {
     ExternalRatingTypeError,
     USER_EXTERNAL_RATING_KEY,
     emptyUserExternalRatingState,
+    isHandleUnset,
     parseUserExternalRatingState,
     type ExternalRatingSiteId,
     type UserExternalRatingState,
@@ -358,10 +358,31 @@ function replaceUserPayload(udoc: unknown, handler: Handler): Record<string, unk
     return base;
 }
 
-function readLastAttemptAt(user: { _udoc?: Record<string, unknown> } | null | undefined): Date | null {
-    const raw = user?._udoc?.[EXTERNAL_RATING_LAST_ATTEMPT_KEY] ?? (user as { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]?: unknown } | undefined)?.[EXTERNAL_RATING_LAST_ATTEMPT_KEY];
+function readLastAttemptAt(user: unknown): Date | null {
+    if (!user || typeof user !== 'object') return null;
+    const rec = user as Record<string, unknown>;
+    const nested = rec._udoc && typeof rec._udoc === 'object' ? (rec._udoc as Record<string, unknown>) : null;
+    const raw = nested?.[EXTERNAL_RATING_LAST_ATTEMPT_KEY] ?? rec[EXTERNAL_RATING_LAST_ATTEMPT_KEY];
     if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
     return null;
+}
+
+async function readPersistedLastAttemptAt(domainId: string, uid: number): Promise<Date | null> {
+    if (typeof UserModel.coll?.findOne === 'function') {
+        const doc = await UserModel.coll.findOne({ _id: uid }, { projection: { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: 1 } });
+        return readLastAttemptAt(doc);
+    }
+    const user = await UserModel.getById(domainId, uid);
+    return readLastAttemptAt(user);
+}
+
+async function assertSelfRefreshCooldownAllowed(domainId: string, uid: number, now: Date): Promise<void> {
+    const lastAttemptAt = await readPersistedLastAttemptAt(domainId, uid);
+    try {
+        assertManualRefreshAllowed(lastAttemptAt, now);
+    } catch (error) {
+        wrapClientError(error);
+    }
 }
 
 async function markRefreshAttempt(uid: number, at: Date): Promise<void> {
@@ -388,6 +409,12 @@ async function writeHandlesThenFetch(
         throw new ValidationError('uid', null, localizedErrorText`uid 与路径不一致`);
     }
     const input = parseWriteInput(handler, mode);
+    const activeFetchSites = input.fetchSites.filter((site) => !isHandleUnset(input.handles?.[site] ?? ''));
+    const now = new Date();
+    if (mode === 'self' && activeFetchSites.length > 0) {
+        await assertBoundStudent(domainId, targetUid);
+        await assertSelfRefreshCooldownAllowed(domainId, targetUid, now);
+    }
     const saved = await saveHandlesAndFlags({
         actor,
         targetUid,
@@ -395,8 +422,12 @@ async function writeHandlesThenFetch(
         handles: input.handles,
         flags: input.flags,
     });
-    const now = new Date();
-    const fetched = await refreshRatings(targetUid, saved, now, input.fetchSites);
+    if (mode === 'self' && activeFetchSites.length > 0) {
+        await markRefreshAttempt(targetUid, now);
+    }
+    const fetched = activeFetchSites.length > 0
+        ? await refreshRatings(targetUid, saved, now, activeFetchSites)
+        : saved;
     const site = input.fetchSites.length === 1 ? input.fetchSites[0] : 'both';
     const stage = mode === 'override' ? 'override' : 'save';
     await OplogModel.log(handler, `external_rating.${stage}`, {
@@ -444,15 +475,8 @@ async function refreshSelf(handler: Handler): Promise<UserExternalRatingState> {
     const domainId = domainIdOf(handler);
     await assertBoundStudent(domainId, uid);
     const state = await loadState(uid);
-    const user = await UserModel.getById(domainId, uid);
-    const lastAttemptAt = readLastAttemptAt(user);
     const now = new Date();
-    try {
-        assertManualRefreshAllowed(lastAttemptAt, now);
-    } catch (error) {
-        wrapClientError(error);
-    }
-    await handler.limitRate('external_rating_refresh', Math.ceil(MANUAL_REFRESH_MIN_INTERVAL_MS / 1000), 1, '{{user}}');
+    await assertSelfRefreshCooldownAllowed(domainId, uid, now);
     await markRefreshAttempt(uid, now);
     const saved = await refreshRatings(uid, state, now);
     await OplogModel.log(handler, 'external_rating.refresh', {
@@ -487,8 +511,22 @@ export async function injectUserProfileExternalRating(handler: Handler): Promise
     const domainId = String(handler.domain?._id || (handler.args as { domainId?: unknown })?.domainId || '');
     const viewer = viewerFor(handler.user, uid);
     const bound = domainId ? await isBoundStudent(domainId, uid) : false;
-    const storedHistory = await listHistory(uid);
     const state = await loadState(uid);
+    const privileged = viewer.isSelf === true || viewer.isTeacherOrAdmin === true;
+    const historySites = EXTERNAL_RATING_SITES.filter((site) => {
+        if (isHandleUnset(state[site].handle)) return false;
+        return privileged || state[site].publicShow === true;
+    });
+    let storedHistory: { codeforces: ExternalRatingHistoryDoc[]; nowcoder: ExternalRatingHistoryDoc[] };
+    if (historySites.length === 0) {
+        storedHistory = { codeforces: [], nowcoder: [] };
+    } else if (historySites.length === 1) {
+        const site = historySites[0];
+        const docs = await listHistory(uid, site);
+        storedHistory = { codeforces: [], nowcoder: [], [site]: docs };
+    } else {
+        storedHistory = await listHistory(uid);
+    }
     if (isRecord(udoc)) body.udoc = replaceUserPayload(udoc, handler);
     body.externalRating = serializeForViewer(state, viewer);
     body.externalRatingBound = bound;

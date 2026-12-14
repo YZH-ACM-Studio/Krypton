@@ -9,7 +9,7 @@
  * `hydrooj cli campus-net:tick`, which loadCli() + apply() dispatch.
  */
 import type { Context } from 'hydrooj';
-import { dispatchHydroCliTick, registerCommands } from './src/cli';
+import { dispatchHydroCliTick } from './src/cli';
 
 export {
     EPORTAL_BASE_URL,
@@ -20,7 +20,6 @@ export {
 } from './src/eportal';
 export { INTERNET_PROBE_URL, probeInternet } from './src/probe';
 
-export async function apply(ctx: Context) {
-    registerCommands(ctx);
+export async function apply(_ctx: Context) {
     await dispatchHydroCliTick();
 }

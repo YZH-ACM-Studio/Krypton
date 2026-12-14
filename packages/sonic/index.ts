@@ -113,15 +113,15 @@ export class SonicService extends Service {
                         pdoc.title &&
                             this.push(
                                 'problem',
-                                `${pdoc.domainid}@title`,
+                                `${pdoc.domainId}@title`,
                                 `${pdoc.domainId}/${pdoc.docId}`,
-                                `${pdoc.pid || ''} ${pdoc.title} ${pdoc.tag.join(' ')}`,
+                                `${pdoc.pid || ''} ${pdoc.title} ${(pdoc.tag || []).join(' ')}`,
                             ),
                         pdoc.content.toString() &&
                             this.push('problem', `${pdoc.domainId}@content`, `${pdoc.domainId}/${pdoc.docId}`, pdoc.content.toString()),
                     ]).catch((e) => console.log(`${pdoc.domainId}/${pdoc.docId}`, e));
                 };
-                if (domainId) await iterateAllProblemInDomain(domainId, ['title', 'content'], cb);
+                if (domainId) await iterateAllProblemInDomain(domainId, ['title', 'content', 'tag'], cb);
                 else await iterateAllProblem(['title', 'content', 'tag'], cb);
                 return true;
             },

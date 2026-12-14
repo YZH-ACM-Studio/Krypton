@@ -12,6 +12,7 @@
  */
 import { Github, Heart } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 
 export function KryptonFooter() {
   const bs = useBootstrap();
@@ -36,16 +37,16 @@ export function KryptonFooter() {
 
         {/* Middle: links */}
         <nav className="flex flex-wrap items-start gap-3">
-          <a href="/wiki/about" className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
+          <a href={domainPath('/wiki/about')} className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
             关于
           </a>
-          <a href="/wiki/help" className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
+          <a href={domainPath('/wiki/help')} className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
             帮助
           </a>
-          <a href="/wiki/tos" className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
+          <a href={domainPath('/wiki/about#tos')} className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
             服务条款
           </a>
-          <a href="/wiki/privacy" className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
+          <a href={domainPath('/wiki/about#privacy')} className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
             隐私
           </a>
           <a href="https://github.com/hydro-dev/Hydro" className="inline-flex min-h-11 items-center gap-1 hover:text-fg sm:min-h-0" target="_blank" rel="noreferrer">

@@ -8,6 +8,7 @@ import { FolderInput } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { coalesceCollectPending } from '@/lib/collect-pending';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 
 function parsePendingCount(body: unknown): number {
@@ -21,7 +22,7 @@ export function CollectPendingBadge() {
 
   useEffect(() => {
     let cancelled = false;
-    coalesceCollectPending(() => fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } }))
+    coalesceCollectPending(() => fetchHydroResponse(domainPath('/api/collect/pending'), { headers: { Accept: 'application/json' } }))
       .then((body: unknown) => {
         if (cancelled) return;
         setCount(parsePendingCount(body));
@@ -34,7 +35,7 @@ export function CollectPendingBadge() {
 
   return (
     <Button asChild variant="ghost" size="icon" className="relative">
-      <a href="/collect" title="文件收集" aria-label="文件收集">
+      <a href={domainPath('/collect')} title="文件收集" aria-label="文件收集">
         <FolderInput />
         {count > 0 && (
           <Badge variant="solid" tone="danger" size="sm" className="absolute -top-0.5 -right-0.5">

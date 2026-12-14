@@ -40,6 +40,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { confirmDialog, confirmFormSubmit } from '@/components/ui/dialog';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 import { formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { readMessageResponse } from '@/lib/message-response';
@@ -737,7 +738,7 @@ export function DiscussionDetailPage() {
                 </Button>
               ) : null}
               <Button asChild variant="ghost" size="sm">
-                <a href="/wiki/help#contact">
+                <a href={domainPath('/wiki/about#contact')}>
                   <Smile />
                   举报
                 </a>

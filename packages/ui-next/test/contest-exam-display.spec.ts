@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
+import { STATUS, STATUS_TEXTS } from '@hydrooj/common';
 import { describe, expect, it } from 'vitest';
+import { STATUS_DISPLAY } from '../src/components/ui/verdict.tsx';
 import { expectGateClean } from './design/helpers.ts';
 import {
   canSubmitProblemMode,
@@ -27,7 +29,7 @@ describe('getContestProblemStatus', () => {
   });
 
   it('treats status zero as waiting rather than missing', () => {
-    expect(getContestProblemStatus(0)).to.deep.equal({ label: '等待中', title: 'Waiting', code: 'pending' });
+    expect(getContestProblemStatus(0)).to.deep.equal({ label: '等待', title: 'Waiting', code: 'pending' });
   });
 
   it('maps well-known verdicts to label, title, and code', () => {
@@ -36,8 +38,35 @@ describe('getContestProblemStatus', () => {
     expect(getContestProblemStatus(7)?.code).to.equal('fail');
     expect(getContestProblemStatus(12)?.code).to.equal('pass');
     expect(getContestProblemStatus(20)).to.deep.equal({ label: '评测中', title: 'Running', code: 'progress' });
+    expect(getContestProblemStatus(22)).to.deep.equal({ label: '已取题', title: 'Fetched', code: 'progress' });
     expect(getContestProblemStatus(30)?.code).to.equal('ignored');
+    expect(getContestProblemStatus(31)).to.deep.equal({ label: 'FE', title: 'Format Error', code: 'fail' });
     expect(getContestProblemStatus(32)?.code).to.equal('pass');
+  });
+
+  it('covers every @hydrooj/common STATUS enum value from the single shared STATUS_DISPLAY table', () => {
+    const statusValues = Object.values(STATUS).filter((value): value is STATUS => typeof value === 'number');
+    expect(statusValues.length).to.be.greaterThan(0);
+    for (const status of statusValues) {
+      const display = STATUS_DISPLAY[status];
+      expect(display, `STATUS_DISPLAY missing ${status}`).to.not.equal(undefined);
+      const contest = getContestProblemStatus(status);
+      expect(contest, `getContestProblemStatus missing ${status}`).to.not.equal(null);
+      expect(contest?.label).to.equal(display.short);
+      expect(contest?.title).to.equal(STATUS_TEXTS[status]);
+    }
+    expect(STATUS_DISPLAY[STATUS.STATUS_FORMAT_ERROR].tone).to.equal('danger');
+    expect(getContestProblemStatus(STATUS.STATUS_FORMAT_ERROR)?.code).to.equal('fail');
+    expect(getContestProblemStatus(STATUS.STATUS_TIME_LIMIT_EXCEEDED)).to.deep.equal({
+      label: 'TLE',
+      title: 'Time Exceeded',
+      code: 'fail',
+    });
+    expect(getContestProblemStatus(STATUS.STATUS_ETC)).to.deep.equal({
+      label: 'UKE',
+      title: 'Unknown Error',
+      code: 'fail',
+    });
   });
 
   it('coerces numeric strings before lookup', () => {

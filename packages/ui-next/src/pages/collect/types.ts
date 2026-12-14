@@ -1,4 +1,5 @@
 import { isRecord } from '@hydrooj/common';
+import { domainPath } from '@/lib/domain-path';
 
 /**
  * Student file-collection page payloads.
@@ -159,7 +160,7 @@ function parseExamHref(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !value.trim()) return undefined;
   const href = value.trim();
-  if (!href.startsWith('/exam-mode/')) return undefined;
+  if (!/^(?:\/d\/[A-Za-z0-9_-]+)?\/exam-mode\//.test(href)) return undefined;
   return href;
 }
 
@@ -419,6 +420,6 @@ export function acceptFromSlot(slot: CollectSlotView): string[] {
 }
 
 export function collectFileHref(requestId: string, file: { fileId: string; url?: string }): string {
-  if (file.url) return file.url;
-  return `/collect/${encodeURIComponent(requestId)}/file/${encodeURIComponent(file.fileId)}`;
+  if (file.url) return domainPath(file.url);
+  return domainPath(`/collect/${encodeURIComponent(requestId)}/file/${encodeURIComponent(file.fileId)}`);
 }

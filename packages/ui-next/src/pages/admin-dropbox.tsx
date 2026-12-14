@@ -22,6 +22,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { registerAdminNavSection } from '@/lib/admin-nav-registry';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { isSystemAdmin, PRIV } from '@/lib/perms';
 
@@ -140,7 +141,7 @@ function parseFile(value: unknown): DropboxFileView {
 
 async function deleteDropboxFile(id: string): Promise<void> {
   const response = await fetchHydroResponse(
-    DROPBOX_ENDPOINT,
+    domainPath(DROPBOX_ENDPOINT),
     {
       method: 'POST',
       credentials: 'include',
@@ -334,7 +335,7 @@ export function AdminDropboxPage() {
               </FormField>
               <div className="min-w-0">
                 <FileUploader
-                  endpoint={DROPBOX_ENDPOINT}
+                  endpoint={domainPath(DROPBOX_ENDPOINT)}
                   fieldName="file"
                   meta={{ operation: 'upload_file', expireDays }}
                   maxFileSize={data.maxFileBytes}
@@ -386,7 +387,7 @@ export function AdminDropboxPage() {
                     {canManage ? (
                       <TableCell>
                         <TableActions className="flex-nowrap">
-                          <TableAction href={file.downloadUrl} icon={Download}>
+                          <TableAction href={domainPath(file.downloadUrl)} icon={Download}>
                             下载
                           </TableAction>
                           <TableAction icon={Trash2} variant="destructive" onClick={() => setPendingDelete(file)}>

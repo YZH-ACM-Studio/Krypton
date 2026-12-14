@@ -43,6 +43,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime, toDate } from '@/lib/format';
 import { MessagesPanel } from './messages';
 import {
@@ -931,7 +932,7 @@ function SecurityPanel() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="min-w-0 flex-1 text-xs text-fg-subtle">删除账号后所有数据将无法恢复</p>
           <Button asChild variant="danger-soft" size="sm" className="shrink-0">
-            <a href="/user/delete">删除账号</a>
+            <a href={domainPath('/user/delete')}>删除账号</a>
           </Button>
         </div>
       </Panel>

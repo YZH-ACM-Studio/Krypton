@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { DateTime } from '@/components/ui/datetime';
 import { Panel } from '@/components/ui/panel';
 import { coalesceCollectPending } from '@/lib/collect-pending';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 
 interface PendingCollectDoc {
@@ -51,7 +52,7 @@ export function CollectHomeBlock() {
 
   useEffect(() => {
     let cancelled = false;
-    coalesceCollectPending(() => fetchHydroResponse('/api/collect/pending', { headers: { Accept: 'application/json' } }))
+    coalesceCollectPending(() => fetchHydroResponse(domainPath('/api/collect/pending'), { headers: { Accept: 'application/json' } }))
       .then((body: unknown) => {
         if (cancelled) return;
         const payload = parsePendingPayload(body);
@@ -82,7 +83,7 @@ export function CollectHomeBlock() {
                 </p>
               </div>
               <a
-                href={`/collect/${doc._id}`}
+                href={domainPath(`/collect/${doc._id}`)}
                 className="inline-flex min-h-11 shrink-0 items-center px-2 text-xs text-brand-fg hover:underline"
               >
                 去交文件
@@ -92,7 +93,7 @@ export function CollectHomeBlock() {
         ))}
       </ul>
       <div className="border-t border-line-subtle px-4 py-2.5">
-        <a href="/collect" className="text-xs text-brand-fg hover:underline">
+        <a href={domainPath('/collect')} className="text-xs text-brand-fg hover:underline">
           查看全部 →
         </a>
       </div>

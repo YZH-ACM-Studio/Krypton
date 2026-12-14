@@ -49,8 +49,92 @@ function assertHydroUploadResponse(xhr: XMLHttpRequest): void {
   throw new HydroUploadResponseError(formatHydroErrorResponse(xhr.responseText || '', xhr.status, '上传失败'));
 }
 
-function uploadErrorMessage(error: unknown, fallback = '上传失败'): string {
-  return error instanceof HydroUploadResponseError ? error.message : fallback;
+const UPPY_LOCALE = {
+  pluralize: (n: number) => (n === 1 ? 0 : 1),
+  strings: {
+    youCanOnlyUploadX: {
+      0: '最多只能上传 %{smart_count} 个文件',
+      1: '最多只能上传 %{smart_count} 个文件',
+    },
+    youHaveToAtLeastSelectX: {
+      0: '至少需要选择 %{smart_count} 个文件',
+      1: '至少需要选择 %{smart_count} 个文件',
+    },
+    aggregateExceedsSize: '所选文件总大小 %{size} 超过限制 %{sizeAllowed}',
+    exceedsSize: '%{file} 超过单个文件大小上限 %{size}',
+    inferiorSize: '文件小于允许的最小大小 %{size}',
+    youCanOnlyUploadFileTypes: '仅支持上传以下类型：%{types}',
+    noMoreFilesAllowed: '已达到文件数量上限，无法继续添加',
+    noDuplicates: '文件「%{fileName}」已在上传队列中，无法重复添加',
+    missingRequiredMetaField: '缺少必需的上传参数',
+    missingRequiredMetaFieldOnFile: '%{fileName} 缺少必需的上传参数',
+    unnamed: '未命名文件',
+  },
+};
+
+function isUppyRestrictionError(error: unknown): error is Error & { isRestriction: true; isUserFacing?: boolean } {
+  if (!(error instanceof Error)) return false;
+  const candidate = error as { isRestriction?: unknown; isUserFacing?: unknown };
+  return candidate.isRestriction === true && candidate.isUserFacing !== false;
+}
+
+function localizeUppyRestrictionMessage(raw: string): string {
+  const message = raw.trim();
+  if (!message) return '';
+  const exceedsMarker = ' exceeds maximum allowed size of ';
+  const exceedsIndex = message.indexOf(exceedsMarker);
+  if (exceedsIndex > 0) {
+    const file = message.slice(0, exceedsIndex).trim();
+    const size = message.slice(exceedsIndex + exceedsMarker.length).trim();
+    if (file && size) return `${file} 超过单个文件大小上限 ${size}`;
+  }
+  const typesPrefix = 'You can only upload:';
+  if (message.startsWith(typesPrefix)) {
+    const types = message.slice(typesPrefix.length).trim();
+    if (types) return `仅支持上传以下类型：${types}`;
+  }
+  let match = /^You can only upload (\d+) files?$/.exec(message);
+  if (match) return `最多只能上传 ${match[1]} 个文件`;
+  match = /^You have to select at least (\d+) files?$/.exec(message);
+  if (match) return `至少需要选择 ${match[1]} 个文件`;
+  const aggregatePrefix = 'You selected ';
+  const aggregateMarker = ' of files, but maximum allowed size is ';
+  if (message.startsWith(aggregatePrefix)) {
+    const markerIndex = message.indexOf(aggregateMarker, aggregatePrefix.length);
+    if (markerIndex > aggregatePrefix.length) {
+      const size = message.slice(aggregatePrefix.length, markerIndex);
+      const limit = message.slice(markerIndex + aggregateMarker.length);
+      if (size && limit) return `所选文件总大小 ${size} 超过限制 ${limit}`;
+    }
+  }
+  const inferiorPrefix = 'This file is smaller than the allowed size of ';
+  if (message.startsWith(inferiorPrefix)) {
+    const size = message.slice(inferiorPrefix.length);
+    if (size) return `文件小于允许的最小大小 ${size}`;
+  }
+  if (message === 'Cannot add more files') return '已达到文件数量上限，无法继续添加';
+  const duplicatePrefix = "Cannot add the duplicate file '";
+  const duplicateSuffix = "', it already exists";
+  if (message.startsWith(duplicatePrefix) && message.endsWith(duplicateSuffix)) {
+    const name = message.slice(duplicatePrefix.length, -duplicateSuffix.length);
+    if (name) return `文件「${name}」已在上传队列中，无法重复添加`;
+  }
+  const missingMetaPrefix = 'Missing required meta fields in ';
+  if (message.startsWith(missingMetaPrefix)) {
+    const name = message.slice(missingMetaPrefix.length);
+    if (name) return `${name} 缺少必需的上传参数`;
+  }
+  if (message === 'Missing required meta fields') return '缺少必需的上传参数';
+  return message;
+}
+
+export function uploadErrorMessage(error: unknown, fallback = '上传失败'): string {
+  if (error instanceof HydroUploadResponseError) return error.message;
+  if (isUppyRestrictionError(error)) {
+    const localized = localizeUppyRestrictionMessage(error.message);
+    if (localized) return localized;
+  }
+  return fallback;
 }
 
 /* ────────────────────────────────────────────────────────────────── */
@@ -656,6 +740,7 @@ export function FileUploader({
   const [ingestError, setIngestError] = useState('');
 
   const uppyRef = useRef<Uppy<Meta, UploadResponseBody> | null>(null);
+  const batchRejectedRef = useRef(false);
   const onUploadedRef = useRef(onUploaded);
   const onBatchCompleteRef = useRef(onBatchComplete);
   onUploadedRef.current = onUploaded;
@@ -668,6 +753,7 @@ export function FileUploader({
     if (typeof window === 'undefined') return undefined;
     const uppy = new Uppy<Meta, UploadResponseBody>({
       autoProceed: false,
+      locale: UPPY_LOCALE,
       restrictions: {
         maxFileSize,
         maxNumberOfFiles: maxFiles,
@@ -726,17 +812,21 @@ export function FileUploader({
     });
     uppy.on('complete', (result) => {
       if (!alive) return;
-      if (!result.failed?.length) {
+      const hadRejected = batchRejectedRef.current;
+      batchRejectedRef.current = false;
+      const successfulCount = result.successful?.length ?? 0;
+      if (successfulCount > 0 && !result.failed?.length && !hadRejected) {
         onBatchCompleteRef.current?.();
         return;
       }
-      if (!retryOnFailure) {
+      if (!retryOnFailure && result.failed?.length) {
         for (const file of result.failed) uppy.removeFile(file.id);
       }
     });
     uppyRef.current = uppy;
     return () => {
       alive = false;
+      batchRejectedRef.current = false;
       uppy.cancelAll();
       uppy.destroy();
       if (uppyRef.current === uppy) uppyRef.current = null;
@@ -749,6 +839,9 @@ export function FileUploader({
       const uppy = uppyRef.current;
       if (!uppy) return;
       setIngestError('');
+      batchRejectedRef.current = false;
+      let addedCount = 0;
+      const rejectedMessages: string[] = [];
       for (const f of Array.from(files)) {
         try {
           const id = uppy.addFile({
@@ -774,11 +867,18 @@ export function FileUploader({
               allowedMetaFields: fileUploaderAllowedMetaFields(meta),
             } as XhrUploadOpts<Meta, UploadResponseBody>,
           });
+          addedCount += 1;
         } catch (error) {
+          batchRejectedRef.current = true;
           console.error('File rejected before upload', { filename: f.name, error });
-          setIngestError(uploadErrorMessage(error, `${f.name} 无法加入上传队列`));
+          const message = uploadErrorMessage(error, `${f.name} 无法加入上传队列`);
+          if (!rejectedMessages.includes(message)) rejectedMessages.push(message);
         }
       }
+      if (rejectedMessages.length > 0) {
+        setIngestError(rejectedMessages.join('；'));
+      }
+      if (addedCount === 0) return;
       void uppy.upload().catch((error) => {
         console.error('File upload batch failed', error);
         setIngestError(uploadErrorMessage(error, '上传批次失败'));

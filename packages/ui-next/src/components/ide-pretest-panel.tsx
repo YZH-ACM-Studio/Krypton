@@ -242,12 +242,9 @@ export function useIdePretest({ getCode, getLang, canPretest, pretestUrl, submit
 
   /** Toolbar run-all control — run all samples and populated custom tabs in one request. */
   const handleRunAll = useCallback(() => {
-    if (!showPretest) {
-      setShowPretest(true);
-      return;
-    }
-    runPretestForTabs(pretestTabs.map((t) => t.id));
-  }, [showPretest, pretestTabs, runPretestForTabs]);
+    setShowPretest(true);
+    void runPretestForTabs(pretestTabs.map((t) => t.id));
+  }, [pretestTabs, runPretestForTabs]);
 
   /** F9 + per-tab ▶ — run only the currently-active tab (fast iteration). */
   const handleRunActive = useCallback(() => {

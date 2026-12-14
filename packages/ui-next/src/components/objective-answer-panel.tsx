@@ -23,7 +23,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { Textarea } from '@/components/ui/textarea';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { domainPath } from '@/lib/domain-path';
+import { fetchHydroResponse } from '@/lib/error-presenter';
+import { readProblemSubmission, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 
 type ConfirmState = { kind: 'clear' } | { kind: 'submit'; missing: number };
 
@@ -194,34 +196,36 @@ export function ObjectiveAnswerPanel({
       for (const q of questions) {
         if (answered(answers[q.key])) payload[q.key] = answers[q.key];
       }
-      const res = await fetchHydroResponse(submitUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
-          lang: '_',
-          code: questions.length === 1 && questions[0].kind === 'subjective' ? String(payload[questions[0].key] || '') : YAML.stringify(payload),
-          ...(practiceContextId ? { practiceContextId } : {}),
-        }),
-        credentials: 'same-origin',
-      });
+      const res = await fetchHydroResponse(
+        submitUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            lang: '_',
+            code: questions.length === 1 && questions[0].kind === 'subjective' ? String(payload[questions[0].key] || '') : YAML.stringify(payload),
+            ...(practiceContextId ? { practiceContextId } : {}),
+          }),
+          credentials: 'same-origin',
+          redirect: 'manual',
+        },
+        UNCONFIRMED_SUBMISSION,
+      );
       if (res.status === 409 && reloadOnConflict) {
         setSubmitting(false);
         window.location.reload();
         return;
       }
-      if (!res.ok) throw new Error(await readHydroResponseError(res, '提交失败'));
-      const data = await res.json().catch(() => null);
-      if (data?.error) throw new Error('提交响应包含错误标记');
+      const { rid, url } = await readProblemSubmission(res);
       try {
         window.localStorage.removeItem(storageKey);
       } catch {
         /* ignore */
       }
-      const rid = data?.rid ? String(data.rid) : '';
-      window.location.href = data?.url || (rid ? `/record/${rid}` : submitUrl);
+      window.location.href = url || domainPath(`/record/${rid}`);
     } catch (caught) {
       const message = (caught as { message?: unknown } | null)?.message;
-      setError(typeof message === 'string' && message ? message : String(caught));
+      setError(typeof message === 'string' && message ? message : UNCONFIRMED_SUBMISSION);
       setSubmitting(false);
     }
   };

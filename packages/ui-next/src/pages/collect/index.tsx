@@ -25,6 +25,7 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import {
   acceptFromSlot,
@@ -134,7 +135,7 @@ function filesForSlot(files: CollectCurrentFileView[], slotId: string): CollectC
 
 async function postCollectOperation(requestId: string, fields: Record<string, string>, fallback: string): Promise<void> {
   const body = new URLSearchParams(fields);
-  const response = await fetchHydroResponse(`/collect/${encodeURIComponent(requestId)}`, {
+  const response = await fetchHydroResponse(domainPath(`/collect/${encodeURIComponent(requestId)}`), {
     method: 'POST',
     body,
     credentials: 'include',
@@ -193,7 +194,7 @@ export function CollectListPage() {
             description="按槽位上传文件，截止前可替换，确认后才算已交。"
             actions={bs.user.canManageCollect ? (
               <Button asChild variant="secondary" size="sm">
-                <a href="/admin/collect">
+                <a href={domainPath('/admin/collect')}>
                   <FolderUp />
                   管理收集
                 </a>
@@ -261,7 +262,7 @@ export function CollectListPage() {
                       variant={item.submitted || closed ? 'secondary' : 'soft'}
                       size="md"
                     >
-                      <a href={`/collect/${encodeURIComponent(item._id)}`}>
+                      <a href={domainPath(`/collect/${encodeURIComponent(item._id)}`)}>
                         {item.submitted || closed ? '查看' : '去交文件'}
                         <ChevronRight />
                       </a>
@@ -353,7 +354,7 @@ function SlotFiles({
             {open && replacingFileId === file.fileId ? (
               <div className="mt-2">
                 <FileUploader
-                  endpoint={`/collect/${encodeURIComponent(requestId)}`}
+                  endpoint={domainPath(`/collect/${encodeURIComponent(requestId)}`)}
                   meta={{ operation: 'replace_file', slotId: slot.id, fileId: file.fileId }}
                   maxFileSize={replacementBytes}
                   maxFiles={1}
@@ -471,7 +472,7 @@ export function CollectDetailPage() {
         <PageHeader
           breadcrumb={(
             <Button variant="ghost" size="sm" asChild>
-              <a href="/collect">返回文件收集</a>
+              <a href={domainPath('/collect')}>返回文件收集</a>
             </Button>
           )}
           title={<span className="min-w-0 break-words">{data.title}</span>}
@@ -493,7 +494,7 @@ export function CollectDetailPage() {
             <>
               {bs.user.canManageCollect ? (
                 <Button asChild variant="secondary" size="sm">
-                  <a href={`/admin/collect/${encodeURIComponent(data._id)}`}>进度</a>
+                  <a href={domainPath(`/admin/collect/${encodeURIComponent(data._id)}`)}>进度</a>
                 </Button>
               ) : null}
               {writable && !data.submitted ? (
@@ -583,7 +584,7 @@ export function CollectDetailPage() {
                 <div className="flex flex-col gap-2">
                   <p className="break-all text-xs text-fg-subtle">将保存为 {slot.nextAssignedName}</p>
                   <FileUploader
-                    endpoint={`/collect/${encodeURIComponent(data._id)}`}
+                    endpoint={domainPath(`/collect/${encodeURIComponent(data._id)}`)}
                     meta={{ operation: 'upload_file', slotId: slot.id }}
                     maxFileSize={Math.min(data.maxFileBytes, remainingBytes)}
                     maxFiles={availableFiles}

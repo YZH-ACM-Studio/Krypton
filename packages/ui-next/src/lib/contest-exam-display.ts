@@ -1,4 +1,5 @@
-import { scoreTone } from '@/components/ui/verdict';
+import { STATUS, STATUS_TEXTS } from '@hydrooj/common';
+import { scoreTone, STATUS_DISPLAY, type StatusDisplay } from '@/components/ui/verdict';
 import { readToken } from '@/lib/read-token';
 
 export interface ScoreboardDisplayCell {
@@ -30,28 +31,13 @@ export interface PersonalPracticeStatusSnapshot {
   phase: 'before' | 'after' | 'other';
 }
 
-const STATUS_DISPLAY: Record<number, ContestProblemStatusDisplay> = {
-  0: { label: '等待中', title: 'Waiting', code: 'pending' },
-  1: { label: 'AC', title: 'Accepted', code: 'pass' },
-  2: { label: 'WA', title: 'Wrong Answer', code: 'fail' },
-  3: { label: 'TLE', title: 'Time Limit Exceeded', code: 'fail' },
-  4: { label: 'MLE', title: 'Memory Limit Exceeded', code: 'fail' },
-  5: { label: 'OLE', title: 'Output Limit Exceeded', code: 'fail' },
-  6: { label: 'RE', title: 'Runtime Error', code: 'fail' },
-  7: { label: 'CE', title: 'Compile Error', code: 'fail' },
-  8: { label: 'SE', title: 'System Error', code: 'fail' },
-  9: { label: 'IGN', title: 'Cancelled', code: 'ignored' },
-  10: { label: '未知错误', title: 'Unknown Error', code: 'fail' },
-  11: { label: 'HK', title: 'Hacked', code: 'fail' },
-  12: { label: 'MG', title: 'Manual Graded', code: 'pass' },
-  20: { label: '评测中', title: 'Running', code: 'progress' },
-  21: { label: '编译中', title: 'Compiling', code: 'progress' },
-  22: { label: '已获取', title: 'Fetched', code: 'progress' },
-  30: { label: 'IGN', title: 'Ignored', code: 'ignored' },
-  31: { label: 'FE', title: 'Format Error', code: 'ignored' },
-  32: { label: 'Hack 成功', title: 'Hack Successful', code: 'pass' },
-  33: { label: 'Hack 失败', title: 'Hack Unsuccessful', code: 'fail' },
-};
+function statusCodeFromDisplay(display: StatusDisplay): ContestProblemStatusDisplay['code'] {
+  if (display.live === 'pulse') return 'pending';
+  if (display.live === 'spin') return 'progress';
+  if (display.tone === 'success') return 'pass';
+  if (display.short === 'IGN') return 'ignored';
+  return 'fail';
+}
 
 export function getContestProblemStatus(status: unknown): ContestProblemStatusDisplay | null {
   if (status === null || status === undefined || status === '') return null;
@@ -59,7 +45,16 @@ export function getContestProblemStatus(status: unknown): ContestProblemStatusDi
   if (!Number.isInteger(value)) {
     return { label: '状态异常', title: `Invalid contest status: ${String(status)}`, code: 'fail' };
   }
-  return STATUS_DISPLAY[value] || { label: `未知 ${value}`, title: `Unknown contest status: ${value}`, code: 'fail' };
+  if (!Object.hasOwn(STATUS_DISPLAY, value)) {
+    return { label: `未知 ${value}`, title: `Unknown contest status: ${value}`, code: 'fail' };
+  }
+  const key = value as STATUS;
+  const display = STATUS_DISPLAY[key];
+  return {
+    label: display.short,
+    title: STATUS_TEXTS[key],
+    code: statusCodeFromDisplay(display),
+  };
 }
 
 export function getPersonalPracticeStatus(snapshot: PersonalPracticeStatusSnapshot | null | undefined): ContestProblemStatusDisplay | null {

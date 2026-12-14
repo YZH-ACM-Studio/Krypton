@@ -89,6 +89,8 @@ describe('admin dashboard pages', () => {
     renderPage(<ManageDashboardPage />, 'manage_dashboard.html', {});
 
     expect(screen.getByRole('link', { name: /系统设置/ }).getAttribute('href')).to.equal('/manage/setting');
+    expect(screen.getByRole('link', { name: /导入用户/ }).getAttribute('href')).to.equal('/admin/accounts?view=import');
+    expect(screen.getByRole('link', { name: /用户权限/ }).getAttribute('href')).to.equal('/admin/accounts?view=permissions');
     expect(screen.getByRole('link', { name: /赛时通过率/ }).getAttribute('href')).to.equal('/manage/realpass');
     expect(screen.getByRole('link', { name: /系统状态/ }).getAttribute('href')).to.equal('/manage/status');
 

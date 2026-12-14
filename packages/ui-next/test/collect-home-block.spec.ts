@@ -18,6 +18,7 @@ function pendingResponse(body: unknown) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  window.history.replaceState(null, '', '/');
 });
 
 describe('collect home block contracts', () => {
@@ -36,7 +37,7 @@ describe('collect home block contracts', () => {
     expect(collectBlock).to.be.greaterThan(personal);
     expect(ranking).to.be.greaterThan(collectBlock);
 
-    expect(block).to.include("fetchHydroResponse('/api/collect/pending'");
+    expect(block).to.include("fetchHydroResponse(domainPath('/api/collect/pending')");
     expect(block).to.include('if (!loaded || count === 0) return null');
     expect(block).to.include('function parsePendingPayload(body: unknown)');
     expect(block).to.include('if (!isRecord(body)) return { count: 0, docs: [] }');
@@ -71,10 +72,10 @@ describe('collect home block contracts', () => {
     const row = block.slice(block.indexOf('{docs.slice(0, 3)'), block.indexOf('查看全部'));
     expect(row).to.include('{doc.title}');
     expect(row).to.include('去交文件');
-    const collectHref = row.search(/href=\{`\/collect\/\$\{doc\._id\}`\}/);
+    const collectHref = row.search(/href=\{domainPath\(`\/collect\/\$\{doc\._id\}`\)\}/);
     expect(row.indexOf('{doc.title}')).to.be.lessThan(collectHref);
     expect(row).to.include('{doc.title}</p>');
-    expect(block).to.include("fetchHydroResponse('/api/collect/pending'");
+    expect(block).to.include("fetchHydroResponse(domainPath('/api/collect/pending')");
   });
 });
 
@@ -98,5 +99,20 @@ describe('collect home block pending payload', () => {
     expect(screen.getByRole('link', { name: '去交文件' }).getAttribute('href')).to.equal('/collect/66b800000000000000000701');
     expect(screen.getByRole('link', { name: /查看全部/ }).getAttribute('href')).to.equal('/collect');
     expect(screen.getByText('实验报告').closest('a')).to.equal(null);
+  });
+
+  it('preserves /d/:domainId/ prefixes for pending fetch and collect links', async () => {
+    window.history.replaceState(null, '', '/d/schoolA/');
+    const fetchSpy = vi.spyOn(errorPresenter, 'fetchHydroResponse').mockResolvedValue(
+      pendingResponse({
+        count: 1,
+        docs: [{ _id: '66b800000000000000000701', title: '实验报告', dueAt: '2026-10-01T12:00:00.000Z' }],
+      }),
+    );
+    render(createElement(CollectHomeBlock));
+    expect(await screen.findByText('未交文件')).not.to.equal(null);
+    expect(fetchSpy).toHaveBeenCalledWith('/d/schoolA/api/collect/pending', expect.any(Object));
+    expect(screen.getByRole('link', { name: '去交文件' }).getAttribute('href')).to.equal('/d/schoolA/collect/66b800000000000000000701');
+    expect(screen.getByRole('link', { name: /查看全部/ }).getAttribute('href')).to.equal('/d/schoolA/collect');
   });
 });

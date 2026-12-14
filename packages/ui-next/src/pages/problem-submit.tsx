@@ -29,7 +29,7 @@ import { readProblemSubmission, UNCONFIRMED_SUBMISSION } from '@/lib/problem-sub
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
 import { practiceDraftIdentity, practiceProblemEntryUrl, readPracticeEnforcement, readPracticeIntegrityPageContext } from '@/lib/practice-integrity';
-import { normalizePretestInput, parseRecordResponse, preferredPretestResultTab, type PretestResult, type PretestResultTab } from '@/lib/pretest-results';
+import { isTerminalJudgeStatus, normalizePretestInput, parseRecordResponse, preferredPretestResultTab, type PretestResult, type PretestResultTab } from '@/lib/pretest-results';
 import { createEmptyStructuredRegionDraft, parseStructuredRegionDraft } from '@/lib/structured-region-draft';
 
 interface StructuredSubmitConfig {
@@ -237,16 +237,25 @@ export function ProblemSubmitPage() {
   const [selfTestResult, setSelfTestResult] = useState<PretestResult | null>(null);
   const [selfTestResultTab, setSelfTestResultTab] = useState<PretestResultTab>('output');
   const selfTestAbort = useRef<AbortController | null>(null);
+  const testedSource = useRef<{ code: string; lang: string; input: string; submitUrl: string } | null>(null);
 
   useEffect(() => {
+    const source = testedSource.current;
+    if (!source) return;
+    const resetChanged = source.lang !== lang || source.input !== selfTestInput || source.submitUrl !== submitUrl;
+    const codeChanged = source.code !== code;
+    if (!resetChanged && (!selfTestAbort.current || !codeChanged)) return;
+    if (resetChanged) testedSource.current = null;
+    selfTestAbort.current?.abort();
+    selfTestAbort.current = null;
     setSelfTestRunning(false);
     setSelfTestError('');
-    setSelfTestResult(null);
-    return () => {
-      selfTestAbort.current?.abort();
-      selfTestAbort.current = null;
-    };
+    setSelfTestResult((prev) => (!resetChanged && isTerminalJudgeStatus(prev?.status) ? prev : null));
   }, [code, lang, selfTestInput, submitUrl]);
+  useEffect(() => () => {
+    selfTestAbort.current?.abort();
+    selfTestAbort.current = null;
+  }, []);
   useEffect(() => {
     if (!submitting) {
       setShowSubmitLoading(false);
@@ -269,6 +278,7 @@ export function ProblemSubmitPage() {
     selfTestAbort.current?.abort();
     const abort = new AbortController();
     selfTestAbort.current = abort;
+    testedSource.current = { code, lang, input: selfTestInput, submitUrl };
     setSelfTestRunning(true);
     setSelfTestError('');
     setSelfTestResult(null);
@@ -305,7 +315,7 @@ export function ProblemSubmitPage() {
         const result = parseRecordResponse(await recordResponse.json());
         if (abort.signal.aborted) return;
         setSelfTestResult(result);
-        if (result.status > 0 && result.status < 20) {
+        if (isTerminalJudgeStatus(result.status)) {
           setSelfTestResultTab(preferredPretestResultTab(result));
           return;
         }

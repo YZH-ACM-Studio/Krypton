@@ -85,13 +85,17 @@ describe('dispatchRecordSocketPayload', () => {
 /* ─── isTerminalRecordSocketClose ──────────────────────────────────────── */
 
 describe('isTerminalRecordSocketClose', () => {
-  it('distinguishes a finished record from a revoked team role', () => {
+  it('distinguishes auth/permission denials, finished records, and transient closes', () => {
     expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 4003)).to.equal(true);
-    expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 1006)).to.equal(false);
-    expect(isTerminalRecordSocketClose('/record-conn', 4003)).to.equal(false);
-    expect(isTerminalRecordSocketClose('/record-detail-conn', 4003)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/record-conn', 4003)).to.equal(true);
+    expect(isTerminalRecordSocketClose('/record-detail-conn', 4003)).to.equal(true);
     expect(isTerminalRecordSocketClose('/record-detail-conn', 4001)).to.equal(true);
     expect(isTerminalRecordSocketClose('/record-conn', 4001)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 4001)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 1006)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/record-conn', 4000)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/record-detail-conn', 4000)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 4000)).to.equal(false);
   });
 });
 
@@ -102,6 +106,7 @@ class MockWebSocket {
 
   url: string;
   closed = false;
+  onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
   onclose: ((ev: { code: number }) => void) | null = null;
@@ -299,5 +304,34 @@ describe('useRecordSocket', () => {
     expect(onTeamRoleChange).toHaveBeenCalledWith(4);
     ws.onclose?.({ code: 4003 });
     expect(onTeamRoleChange).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['/record-conn', '/record-detail-conn'] as const)('stops reconnecting on 4003 close on %s without invoking team role reset', (path) => {
+    const onTeamRoleChange = vi.fn();
+    renderHook(() => useRecordSocket({ path, onRdoc: vi.fn(), onTeamRoleChange }));
+    MockWebSocket.instances[0].onclose?.({ code: 4003 });
+    vi.advanceTimersByTime(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(onTeamRoleChange).not.toHaveBeenCalled();
+  });
+
+  it('keeps reconnecting on 4000 and resets backoff delay after a successful open', () => {
+    renderHook(() => useRecordSocket({ onRdoc: vi.fn() }));
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    MockWebSocket.instances[0].onclose?.({ code: 4000 });
+    vi.advanceTimersByTime(1000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    MockWebSocket.instances[1].onclose?.({ code: 1006 });
+    vi.advanceTimersByTime(2000);
+    expect(MockWebSocket.instances).toHaveLength(3);
+
+    MockWebSocket.instances[2].onopen?.();
+    MockWebSocket.instances[2].onclose?.({ code: 1006 });
+    vi.advanceTimersByTime(999);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(4);
   });
 });

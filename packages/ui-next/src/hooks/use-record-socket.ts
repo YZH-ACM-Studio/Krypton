@@ -75,7 +75,7 @@ export function dispatchRecordSocketPayload(
 }
 
 export function isTerminalRecordSocketClose(path: RecordSocketPath, code: number): boolean {
-  return (path === '/record-detail-conn' && code === 4001) || (path === '/exam-mode/team-role-conn' && code === 4003);
+  return code === 4003 || (path === '/record-detail-conn' && code === 4001);
 }
 
 export function useRecordSocket({
@@ -141,6 +141,9 @@ export function useRecordSocket({
         scheduleRetry();
         return;
       }
+      ws.onopen = () => {
+        retryMs = 1000;
+      };
       ws.onmessage = (e) => {
         if (closed) return;
         let payload: RecordSocketMessage | null;

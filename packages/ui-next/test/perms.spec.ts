@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { PRIV as COMMON_PRIV } from '@hydrooj/common';
 import { describe, expect, it } from 'vitest';
 import {
   canAccessDomainAdmin,
@@ -11,15 +12,23 @@ import {
 import type { AdminAccessLevel } from '../src/lib/perms.ts';
 
 describe('pRIV bit map', () => {
-  it('anchors the sentinel and boundary bits', () => {
+  it('re-exports the canonical @hydrooj/common PRIV map with every key strictly equal', () => {
+    expect(PRIV).to.equal(COMMON_PRIV);
+    expect(Object.keys(PRIV).sort()).to.deep.equal(Object.keys(COMMON_PRIV).sort());
+    for (const [key, value] of Object.entries(COMMON_PRIV)) {
+      expect(PRIV[key as keyof typeof COMMON_PRIV], key).to.equal(value);
+    }
     expect(PRIV.PRIV_NONE).to.equal(0);
     expect(PRIV.PRIV_EDIT_SYSTEM).to.equal(1);
     expect(PRIV.PRIV_SET_PERM).to.equal(2);
-    expect(PRIV.PRIV_MOD_BADGE).to.equal(1 << 24);
+    expect(PRIV.PRIV_MOD_BADGE).to.equal(1 << 25);
   });
 
-  it('keeps every non-zero priv a distinct single bit', () => {
-    const bits = Object.values(PRIV).filter((value) => value !== 0);
+  it('keeps every single-bit priv distinct from every other single-bit priv', () => {
+    const compositeKeys = new Set(['PRIV_NONE', 'PRIV_ALL', 'PRIV_DEFAULT']);
+    const bits = Object.entries(PRIV)
+      .filter(([key]) => !compositeKeys.has(key))
+      .map(([, value]) => value);
     // No duplicates: two privs sharing a bit would silently grant each other.
     expect(new Set(bits).size).to.equal(bits.length);
     for (const bit of bits) {
@@ -27,16 +36,6 @@ describe('pRIV bit map', () => {
       // Power-of-two check: exactly one bit set.
       expect(bit & (bit - 1)).to.equal(0);
     }
-  });
-
-  it('mirrors upstream numbering gaps instead of packing bits', () => {
-    // Bits 6, 17 and 18 are intentionally unused (removed upstream);
-    // renumbering here would desync stored priv values.
-    const bits = new Set<number>(Object.values(PRIV));
-    expect(bits.has(1 << 6)).to.equal(false);
-    expect(bits.has(1 << 17)).to.equal(false);
-    expect(bits.has(1 << 18)).to.equal(false);
-    expect(bits.has(1 << 19)).to.equal(true);
   });
 });
 

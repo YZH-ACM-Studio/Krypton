@@ -62,8 +62,6 @@ const TEMPLATE_LABELS: Record<string, string> = {
   'manage_script.html': '运行脚本',
   'manage_setting.html': '系统设置',
   'manage_config.html': '系统配置',
-  'manage_user_import.html': '导入用户',
-  'manage_user_priv.html': '用户权限',
   'user_register_mail_sent.html': '注册邮件已发送',
   'user_lostpass_with_code.html': '重置密码',
   'user_sudo.html': '鉴权',

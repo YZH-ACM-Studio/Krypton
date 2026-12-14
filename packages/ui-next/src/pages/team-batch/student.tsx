@@ -37,6 +37,7 @@ import { DescriptionList, Panel } from '@/components/ui/panel';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { evaluateSelfTeamName } from '@/lib/contest-team-form';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime } from '@/lib/format';
 import { getJson } from '@/pages/teach/api';
 
@@ -627,7 +628,7 @@ function explanationItems(batch: Batch): { term: string; detail: string }[] {
 export function TeamBatchStudentPage() {
   const bs = useBootstrap();
   const data = parseTeamBatchStudentPage(bs.page.data);
-  const batchPath = `/teams/${encodeURIComponent(data.batch.batchId)}`;
+  const batchPath = domainPath(`/teams/${encodeURIComponent(data.batch.batchId)}`);
   const selfId = bs.user.id;
   const locked = data.batch.status === 'closed';
   const ownTeam = data.ownTeam;
@@ -729,7 +730,7 @@ export function TeamBatchStudentPage() {
         )}
         actions={data.manageUrl ? (
           <Button asChild variant="secondary">
-            <a href={data.manageUrl}>管理批次</a>
+            <a href={domainPath(data.manageUrl)}>管理批次</a>
           </Button>
         ) : undefined}
       />

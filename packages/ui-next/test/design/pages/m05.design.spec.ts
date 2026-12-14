@@ -18,7 +18,7 @@ const SYSTEM = 'src/pages/system-manage.tsx';
 const DOMAIN = 'src/pages/domain-manage.tsx';
 const MISC = 'src/pages/domain-misc.tsx';
 
-const SYSTEM_TITLES = ['系统设置', '系统配置', '运行脚本', '导入用户', '用户权限'] as const;
+const SYSTEM_TITLES = ['系统设置', '系统配置', '运行脚本'] as const;
 const DOMAIN_TITLES = ['编辑域', '域用户', '用户组'] as const;
 
 const FORM_PAGES = [

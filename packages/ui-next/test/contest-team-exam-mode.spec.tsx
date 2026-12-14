@@ -138,7 +138,8 @@ describe('p1.14 team Exam Mode UI contracts', () => {
     expect(records).to.deep.equal([{ _id: 'record-1' }]);
     expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 4003)).to.equal(true);
     expect(isTerminalRecordSocketClose('/exam-mode/team-role-conn', 1006)).to.equal(false);
-    expect(isTerminalRecordSocketClose('/record-conn', 4003)).to.equal(false);
+    expect(isTerminalRecordSocketClose('/record-conn', 4003)).to.equal(true);
+    expect(isTerminalRecordSocketClose('/record-conn', 4000)).to.equal(false);
   });
 
   it('keeps the latest snapshot selected when detail responses arrive out of order', async () => {

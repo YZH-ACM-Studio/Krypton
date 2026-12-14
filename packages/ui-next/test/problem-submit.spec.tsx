@@ -114,27 +114,59 @@ describe('independent problem submit page', () => {
     expect(post.mock.calls[0][1].body.get('practiceContextId')).toBe(contextId);
   });
 
-  it('drops a structured self-test after edits to stdin or the answer', async () => {
+  it('aborts in-flight self-test on edit, preserves finished output on code edit, and clears on stdin edit', async () => {
     vi.useFakeTimers();
     const post = vi.fn()
       .mockResolvedValueOnce(Response.json({ rid: 'old' }))
+      .mockResolvedValueOnce(Response.json({ rid: 'mid' }))
       .mockResolvedValueOnce(Response.json({ rid: 'new' }))
-      .mockResolvedValueOnce(Response.json({ status: 1, stdout: '456' }));
+      .mockResolvedValueOnce(Response.json({ status: 1, stdout: 'result-456' }));
     vi.stubGlobal('fetch', post);
     page({ pdoc: { docId: 42, problemKind: 'program_fill', config: {
       type: 'program_fill', template: { lang: 'c', surface: [{ type: 'region', id: 'a', title: '填空' }] },
     } } });
     const input = screen.getByLabelText('标准输入');
+    const answer = screen.getByLabelText('填空');
     const run = screen.getByRole('button', { name: '运行自测' });
     fireEvent.change(input, { target: { value: '123' } });
     await act(async () => fireEvent.click(run));
     fireEvent.change(input, { target: { value: '456' } });
     expect(post.mock.calls[0][1].signal.aborted).toBe(true);
+
+    // Editing code while self-test is running cancels the in-flight request.
+    await act(async () => fireEvent.click(run));
+    fireEvent.change(answer, { target: { value: 'a' } });
+    expect(post.mock.calls[1][1].signal.aborted).toBe(true);
+
+    // Editing code after a terminal result preserves the completed output.
     await act(async () => fireEvent.click(run));
     await act(async () => vi.advanceTimersByTimeAsync(1000));
     expect(screen.getByText('运行完成')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('填空'), { target: { value: 'a + 1' } });
+    expect(screen.getByText('result-456')).toBeInTheDocument();
+    fireEvent.change(answer, { target: { value: 'a + 1' } });
+    expect(screen.getByText('运行完成')).toBeInTheDocument();
+    expect(screen.getByText('result-456')).toBeInTheDocument();
+
+    // Changing stdin clears the completed output.
+    fireEvent.change(input, { target: { value: '789' } });
     expect(screen.queryByText('运行完成')).not.toBeInTheDocument();
-    expect(post).toHaveBeenCalledTimes(3);
+    expect(post).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([30, 31] as const)('stops polling on the first round for terminal status %d', async (terminalStatus) => {
+    vi.useFakeTimers();
+    const post = vi.fn()
+      .mockResolvedValueOnce(Response.json({ rid: `r-${terminalStatus}` }))
+      .mockResolvedValueOnce(Response.json({ status: terminalStatus, stdout: 'done' }));
+    vi.stubGlobal('fetch', post);
+    page({ pdoc: { docId: 42, problemKind: 'program_fill', config: {
+      type: 'program_fill', template: { lang: 'c', surface: [{ type: 'region', id: 'a', title: '填空' }] },
+    } } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '运行自测' })));
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(post).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: '运行自测' })).toBeEnabled();
   });
 });

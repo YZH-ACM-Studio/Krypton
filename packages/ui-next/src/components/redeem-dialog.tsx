@@ -4,6 +4,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 export interface RedeemResultView {
@@ -36,13 +37,16 @@ function parseRedeemResult(value: unknown): RedeemResultView {
     batchId,
     targetKind: typeof result.targetKind === 'string' ? result.targetKind : null,
     title: typeof result.title === 'string' && result.title ? result.title : null,
-    href: typeof result.href === 'string' && /^\/(?:course|problem-sets)\/[A-Za-z0-9]+$/.test(result.href) ? result.href : null,
+    href:
+      typeof result.href === 'string' && /^(?:\/d\/[A-Za-z0-9_-]+)?\/(?:course|problem-sets)\/[A-Za-z0-9]+$/.test(result.href)
+        ? result.href
+        : null,
   };
 }
 
 export async function redeemCode(code: string): Promise<RedeemResultView> {
   const body = new URLSearchParams({ code });
-  const response = await fetchHydroResponse('/redeem', {
+  const response = await fetchHydroResponse(domainPath('/redeem'), {
     method: 'POST',
     body,
     credentials: 'same-origin',

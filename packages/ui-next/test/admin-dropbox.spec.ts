@@ -66,15 +66,15 @@ describe('admin dropbox collect isolation contracts', () => {
 
   it('uses /admin/dropbox and never a collect endpoint', () => {
     expect(page).to.include("const DROPBOX_ENDPOINT = '/admin/dropbox'");
-    expect(page).to.include('endpoint={DROPBOX_ENDPOINT}');
+    expect(page).to.include('endpoint={domainPath(DROPBOX_ENDPOINT)}');
+    expect(page).to.include('href={domainPath(file.downloadUrl)}');
     expect(page).not.to.match(/from ['"]@\/pages\/collect['"]/);
     expect(page).not.to.match(/from ['"]@\/pages\/admin-collect['"]/);
     expect(page).not.to.match(/['"`]\/collect/);
     expect(page).not.to.match(/endpoint=\{?['"`][^'"`]*collect/);
     expect(handler).to.include("'/admin/dropbox'");
     expect(handler).to.include("'/admin/dropbox/:id'");
-    // eslint-disable-next-line no-template-curly-in-string
-    expect(handler).to.include('downloadUrl: `/admin/dropbox/${id}`');
+    expect(handler).to.include("this.url('admin_dropbox_file', { id })");
     expect(handler).not.to.match(/['"`]\/collect/);
   });
 });

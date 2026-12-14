@@ -50,6 +50,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { type ImportResult, ImportResultPanel, RosterImporter } from '@/components/userbind/roster-importer';
 import { currentUserbindReturnTo, RenameEntityDialog, StudentRosterActions } from '@/components/userbind/roster-admin-actions';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { PRIV } from '@/lib/perms';
 
 function BindingRequestsNavLabel() {
@@ -2732,6 +2733,7 @@ export function UserBindClaimPage() {
     currentStudentId: string | null;
     currentRealName: string | null;
   };
+  const claimUrl = domainPath('/userbind/claim');
 
   return (
     <Page width="form">
@@ -2764,14 +2766,11 @@ export function UserBindClaimPage() {
               <Alert tone="warning">
                 没有找到与「{data.studentIdInput} {data.realNameInput}」匹配的临时账号。请联系管理员协助。
               </Alert>
-              <form method="post">
-                <input type="hidden" name="action" value="lookup" />
-                <input type="hidden" name="studentId" value="" />
-                <input type="hidden" name="realName" value="" />
-                <Button type="submit" variant="secondary" size="sm">
-                  重新搜索
+              <div>
+                <Button asChild variant="secondary" size="sm">
+                  <a href={claimUrl}>重新搜索</a>
                 </Button>
-              </form>
+              </div>
             </div>
           ) : (
             <form method="post" className="flex flex-col gap-5">
@@ -2810,14 +2809,9 @@ export function UserBindClaimPage() {
               </FormField>
               <div className="flex flex-wrap gap-2">
                 <Button type="submit" variant="primary">提交认领申请</Button>
-                <form method="post" className="inline-block">
-                  <input type="hidden" name="action" value="lookup" />
-                  <input type="hidden" name="studentId" value="" />
-                  <input type="hidden" name="realName" value="" />
-                  <Button type="submit" variant="secondary">
-                    重新搜索
-                  </Button>
-                </form>
+                <Button asChild variant="secondary">
+                  <a href={claimUrl}>重新搜索</a>
+                </Button>
               </div>
             </form>
           )}

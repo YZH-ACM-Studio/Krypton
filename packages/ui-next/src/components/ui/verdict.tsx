@@ -1,3 +1,4 @@
+import { STATUS, STATUS_SHORT_TEXTS, STATUS_TEXTS } from '@hydrooj/common';
 import { cn } from '@/lib/cn';
 import { Badge, type BadgeTone } from './badge';
 import { Spinner, StatusDot } from './display';
@@ -28,28 +29,28 @@ const VERDICT_FG: Record<BadgeTone, string> = {
 
 const MINUS = '\u2212';
 
-/** Hydro status codes. Labels are the records page copy; color comes only from this table. */
-export const STATUS_DISPLAY: Record<number, StatusDisplay> = {
-  0: { label: '等待评测', short: '等待', tone: 'neutral', live: 'pulse' },
-  1: { label: 'Accepted', short: 'AC', tone: 'success', live: 'none' },
-  2: { label: 'Wrong Answer', short: 'WA', tone: 'danger', live: 'none' },
-  3: { label: 'Time Exceeded', short: 'TLE', tone: 'warning', live: 'none' },
-  4: { label: 'Memory Exceeded', short: 'MLE', tone: 'warning', live: 'none' },
-  5: { label: 'Output Exceeded', short: 'OLE', tone: 'warning', live: 'none' },
-  6: { label: 'Runtime Error', short: 'RE', tone: 'violet', live: 'none' },
-  7: { label: 'Compile Error', short: 'CE', tone: 'orange', live: 'none' },
-  8: { label: 'System Error', short: 'SE', tone: 'neutral', live: 'none' },
-  9: { label: 'Canceled', short: 'IGN', tone: 'neutral', live: 'none' },
-  10: { label: 'Unknown Error', short: 'UKE', tone: 'danger', live: 'none' },
-  11: { label: 'Hacked', short: 'HK', tone: 'danger', live: 'none' },
-  12: { label: '人工已评分', short: 'MG', tone: 'success', live: 'none' },
-  20: { label: 'Running', short: '评测中', tone: 'info', live: 'spin' },
-  21: { label: 'Compiling', short: '编译中', tone: 'info', live: 'spin' },
-  22: { label: 'Fetched', short: '已取题', tone: 'info', live: 'spin' },
-  30: { label: 'Ignored', short: 'IGN', tone: 'neutral', live: 'none' },
-  31: { label: 'Format Error', short: 'FE', tone: 'danger', live: 'none' },
-  32: { label: 'Hack Successful', short: 'HS', tone: 'success', live: 'none' },
-  33: { label: 'Hack Unsuccessful', short: 'HU', tone: 'danger', live: 'none' },
+/** Hydro status codes keyed by @hydrooj/common STATUS. Labels are the records page copy; color comes only from this table. */
+export const STATUS_DISPLAY: Record<STATUS, StatusDisplay> = {
+  [STATUS.STATUS_WAITING]: { label: '等待评测', short: '等待', tone: 'neutral', live: 'pulse' },
+  [STATUS.STATUS_ACCEPTED]: { label: STATUS_TEXTS[STATUS.STATUS_ACCEPTED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_ACCEPTED]!, tone: 'success', live: 'none' },
+  [STATUS.STATUS_WRONG_ANSWER]: { label: STATUS_TEXTS[STATUS.STATUS_WRONG_ANSWER], short: STATUS_SHORT_TEXTS[STATUS.STATUS_WRONG_ANSWER]!, tone: 'danger', live: 'none' },
+  [STATUS.STATUS_TIME_LIMIT_EXCEEDED]: { label: STATUS_TEXTS[STATUS.STATUS_TIME_LIMIT_EXCEEDED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_TIME_LIMIT_EXCEEDED]!, tone: 'warning', live: 'none' },
+  [STATUS.STATUS_MEMORY_LIMIT_EXCEEDED]: { label: STATUS_TEXTS[STATUS.STATUS_MEMORY_LIMIT_EXCEEDED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_MEMORY_LIMIT_EXCEEDED]!, tone: 'warning', live: 'none' },
+  [STATUS.STATUS_OUTPUT_LIMIT_EXCEEDED]: { label: STATUS_TEXTS[STATUS.STATUS_OUTPUT_LIMIT_EXCEEDED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_OUTPUT_LIMIT_EXCEEDED]!, tone: 'warning', live: 'none' },
+  [STATUS.STATUS_RUNTIME_ERROR]: { label: STATUS_TEXTS[STATUS.STATUS_RUNTIME_ERROR], short: STATUS_SHORT_TEXTS[STATUS.STATUS_RUNTIME_ERROR]!, tone: 'violet', live: 'none' },
+  [STATUS.STATUS_COMPILE_ERROR]: { label: STATUS_TEXTS[STATUS.STATUS_COMPILE_ERROR], short: STATUS_SHORT_TEXTS[STATUS.STATUS_COMPILE_ERROR]!, tone: 'orange', live: 'none' },
+  [STATUS.STATUS_SYSTEM_ERROR]: { label: STATUS_TEXTS[STATUS.STATUS_SYSTEM_ERROR], short: STATUS_SHORT_TEXTS[STATUS.STATUS_SYSTEM_ERROR]!, tone: 'neutral', live: 'none' },
+  [STATUS.STATUS_CANCELED]: { label: 'Canceled', short: STATUS_SHORT_TEXTS[STATUS.STATUS_CANCELED]!, tone: 'neutral', live: 'none' },
+  [STATUS.STATUS_ETC]: { label: STATUS_TEXTS[STATUS.STATUS_ETC], short: 'UKE', tone: 'danger', live: 'none' },
+  [STATUS.STATUS_HACKED]: { label: STATUS_TEXTS[STATUS.STATUS_HACKED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_HACKED]!, tone: 'danger', live: 'none' },
+  [STATUS.STATUS_MANUAL_GRADED]: { label: '人工已评分', short: STATUS_SHORT_TEXTS[STATUS.STATUS_MANUAL_GRADED]!, tone: 'success', live: 'none' },
+  [STATUS.STATUS_JUDGING]: { label: STATUS_TEXTS[STATUS.STATUS_JUDGING], short: '评测中', tone: 'info', live: 'spin' },
+  [STATUS.STATUS_COMPILING]: { label: STATUS_TEXTS[STATUS.STATUS_COMPILING], short: '编译中', tone: 'info', live: 'spin' },
+  [STATUS.STATUS_FETCHED]: { label: STATUS_TEXTS[STATUS.STATUS_FETCHED], short: '已取题', tone: 'info', live: 'spin' },
+  [STATUS.STATUS_IGNORED]: { label: STATUS_TEXTS[STATUS.STATUS_IGNORED], short: STATUS_SHORT_TEXTS[STATUS.STATUS_IGNORED]!, tone: 'neutral', live: 'none' },
+  [STATUS.STATUS_FORMAT_ERROR]: { label: STATUS_TEXTS[STATUS.STATUS_FORMAT_ERROR], short: STATUS_SHORT_TEXTS[STATUS.STATUS_FORMAT_ERROR]!, tone: 'danger', live: 'none' },
+  [STATUS.STATUS_HACK_SUCCESSFUL]: { label: STATUS_TEXTS[STATUS.STATUS_HACK_SUCCESSFUL], short: 'HS', tone: 'success', live: 'none' },
+  [STATUS.STATUS_HACK_UNSUCCESSFUL]: { label: STATUS_TEXTS[STATUS.STATUS_HACK_UNSUCCESSFUL], short: 'HU', tone: 'danger', live: 'none' },
 };
 
 export const DIFFICULTY_LEVELS: readonly DifficultyLevel[] = [
@@ -70,7 +71,7 @@ function knownStatus(status: number): StatusDisplay | undefined {
   if (!Object.hasOwn(STATUS_DISPLAY, status)) {
     return undefined;
   }
-  return STATUS_DISPLAY[status];
+  return STATUS_DISPLAY[status as STATUS];
 }
 
 export function statusDisplay(status: number, texts?: Record<string, string>): StatusDisplay {

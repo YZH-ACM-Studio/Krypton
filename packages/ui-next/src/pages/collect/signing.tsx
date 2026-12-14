@@ -20,6 +20,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { Input, SearchInput } from '@/components/ui/input';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { downloadZip } from '@/lib/download-zip';
 import { createSigningAttemptId } from './signing-attempt-id';
@@ -437,7 +438,7 @@ export function CollectSigningPage() {
         if (count < 40 || maxX - minX < 12 || maxY - minY < 6) throw new Error('请在签名框内写下完整姓名');
       }
       if (data.mode === 'preview') {
-        const response = await post(`${data.manageUrl}/preview`, { signature: canvas.current?.toDataURL('image/png') });
+        const response = await post(domainPath(`${data.manageUrl}/preview`), { signature: canvas.current?.toDataURL('image/png') });
         setPreview(URL.createObjectURL(await response.blob()));
       } else {
         attempt.current ||= createSigningAttemptId();
@@ -490,7 +491,7 @@ export function CollectSigningPage() {
               title="管理员预览"
               action={
                 <Button asChild variant="link" size="sm">
-                  <a href={data.manageUrl}>管理此活动</a>
+                  <a href={data.manageUrl ? domainPath(data.manageUrl) : undefined}>管理此活动</a>
                 </Button>
               }
             >
@@ -501,7 +502,7 @@ export function CollectSigningPage() {
           <div className="space-y-6">
             <div className="min-w-0">
               {data.sourceUrl ? (
-                <SigningPdfViewer url={preview || data.sourceUrl} onReady={setDocumentReady} />
+                <SigningPdfViewer url={preview || domainPath(data.sourceUrl)} onReady={setDocumentReady} />
               ) : (
                 <Alert tone="info">请先在管理页上传知情书。</Alert>
               )}
@@ -616,7 +617,7 @@ export function AdminCollectSigningPage() {
       const response = await post(url, body);
       if (operation === 'copy') {
         const result = (await response.json()) as { redirect: string };
-        window.location.assign(result.redirect);
+        window.location.assign(domainPath(result.redirect));
       } else window.location.reload();
     } catch (err) {
       setError(message(err));
@@ -690,7 +691,7 @@ export function AdminCollectSigningPage() {
         })),
         ...files.map((file) => ({
           name: `${file.left ? '已离组/' : ''}${file.studentRecordId}/${file.filename}`,
-          url: `${data.fileBaseUrl}${file.fileId}`,
+          url: domainPath(`${data.fileBaseUrl}${file.fileId}`),
         })),
       ]);
     } catch (err) {
@@ -712,7 +713,7 @@ export function AdminCollectSigningPage() {
       bypassPrivGate
       actions={
         <Button asChild variant="secondary">
-          <a href="/admin/collect">
+          <a href={domainPath('/admin/collect')}>
             <ArrowLeft />
             返回列表
           </a>
@@ -912,7 +913,7 @@ export function AdminCollectSigningPage() {
                     </Button>
                   )}
                   <SigningPdfViewer
-                    url={preview || data.sourceUrl}
+                    url={preview || domainPath(data.sourceUrl)}
                     fields={preview ? [] : fields}
                     onMark={
                       data.canEdit && draft && marking && !preview
@@ -974,12 +975,12 @@ export function AdminCollectSigningPage() {
                   <Input
                     id="sign-link"
                     readOnly
-                    value={new URL(data.signUrl, window.location.origin).href}
+                    value={new URL(domainPath(data.signUrl), window.location.origin).href}
                     onFocus={(event) => event.target.select()}
                     className="min-w-0 flex-1"
                   />
                   <Button asChild variant="secondary">
-                    <a href={data.signUrl}>
+                    <a href={domainPath(data.signUrl)}>
                       <ExternalLink />
                       打开签署页面
                     </a>
@@ -1124,7 +1125,7 @@ export function AdminCollectSigningPage() {
                   header: '操作',
                   cell: (row) => (
                     <TableActions>
-                      {row.currentFileId && <TableAction href={`${data.fileBaseUrl}${row.currentFileId}`}>下载 PDF</TableAction>}
+                      {row.currentFileId && <TableAction href={domainPath(`${data.fileBaseUrl}${row.currentFileId}`)}>下载 PDF</TableAction>}
                       {data.canEdit && (row.currentFileId || row.status === 'pending') && (
                         <TableAction
                           disabled={busy}

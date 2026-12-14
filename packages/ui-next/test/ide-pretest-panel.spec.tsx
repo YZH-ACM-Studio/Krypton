@@ -89,6 +89,26 @@ describe('shared IDE self-test panel', () => {
     expect(result.current.pretestCooldown).toBe(0);
   });
 
+  it('opens the drawer and runs all samples on the first handleRunAll click while closed', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ rid: 'run-all-first-click' }))
+      .mockResolvedValueOnce(response({ status: 1, testCases: [
+        { id: 1, status: 1, time: 1, memory: 11, message: '2\n' },
+        { id: 2, status: 1, time: 2, memory: 12, message: '4\n' },
+      ] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useIdePretest(options()));
+    expect(result.current.showPretest).toBe(false);
+    await act(async () => result.current.handleRunAll());
+    expect(result.current.showPretest).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).input).toEqual(['1\n', '3\n']);
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-1'))).toBe('2\n');
+    expect(pretestActualOutput(result.current.pretestResults.get('sample-2'))).toBe('4\n');
+  });
+
   it('keeps F9 scoped to the active tab in the original IDE', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue(response({ rid: 'f9-record' }));

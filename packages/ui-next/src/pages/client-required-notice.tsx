@@ -10,7 +10,7 @@
  *     actually launch the client from a browser)
  *   - logout action for sessions that are still signed in
  */
-import { ExternalLink, LogOut, MonitorSmartphone } from 'lucide-react';
+import { LogOut, MonitorSmartphone } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { DateTime } from '@/components/ui/datetime';
@@ -61,7 +61,7 @@ export function ClientRequiredNoticePage() {
         </ol>
       </Alert>
 
-      <div className="flex flex-col flex-wrap gap-2 sm:flex-row">
+      <div className="flex flex-col gap-3">
         {user.signedIn ? (
           <form method="post" action={urls.logout}>
             <Button type="submit" variant="secondary" className="w-full sm:w-auto">
@@ -70,12 +70,9 @@ export function ClientRequiredNoticePage() {
             </Button>
           </form>
         ) : null}
-        <Button asChild variant="ghost" className="w-full sm:w-auto">
-          <a href="/userbind">
-            <ExternalLink />
-            绑定 / 认领账号
-          </a>
-        </Button>
+        <p className="text-xs text-fg-subtle">
+          如需绑定账号、认领临时账号或登录异常，请通过考场客户端登录或联系现场监考员协助处理。
+        </p>
       </div>
     </Page>
   );

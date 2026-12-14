@@ -89,7 +89,7 @@ describe('e02 exam-mode pages and client-required notice', () => {
     expect(src).toContain('输入学号 / 姓名，等待审批');
     expect(src).toContain('审批通过后客户端会自动打开比赛工作台');
     expect(src).toContain('退出登录');
-    expect(src).toContain('绑定 / 认领账号');
-    expect(src).toContain('href="/userbind"');
+    expect(src).toContain('通过考场客户端登录或联系现场监考员');
+    expect(src).not.toContain('href="/userbind"');
   });
 });

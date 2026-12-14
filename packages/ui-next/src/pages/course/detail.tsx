@@ -34,6 +34,7 @@ import { Panel } from '@/components/ui/panel';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { practiceProblemEntryUrl } from '@/lib/practice-integrity';
 import { ChapterOutline } from './chapter-outline';
 import { useChapterQuery } from './chapter-query';
@@ -143,7 +144,7 @@ function ProblemList({
             return (
               <li key={pid}>
                 <a
-                  href={practiceProblemEntryUrl(`/p/${problem.pid || pid}`, {
+                  href={practiceProblemEntryUrl(domainPath(`/p/${problem.pid || pid}`), {
                     containerKind: 'course',
                     containerId: courseId,
                     scopeKind: 'chapter',
@@ -196,7 +197,7 @@ function CollectRequestList({
       </h3>
       <ul className="grid gap-2 sm:grid-cols-2">
         {requests.map((request) => {
-          const href = canManage ? `/admin/collect/${request._id}` : `/collect/${request._id}`;
+          const href = domainPath(canManage ? `/admin/collect/${request._id}` : `/collect/${request._id}`);
           return (
             <li key={request._id}>
               <a
@@ -235,7 +236,7 @@ function ContestList({ chapter, contests }: { chapter: CourseChapter; contests: 
         {chapter.tids.map((contestId) => {
           const contest = contests[contestId] || {};
           const homework = contest.rule === 'homework';
-          const href = homework ? `/homework/${contestId}` : `/contest/${contestId}`;
+          const href = domainPath(homework ? `/homework/${contestId}` : `/contest/${contestId}`);
           return (
             <li key={contestId}>
               <a
@@ -387,14 +388,14 @@ export function CourseDetailPage() {
   };
 
   const viewItems: MiniTabItem<'overview' | 'mindmap' | 'portrait' | 'roster'>[] = [
-    { value: 'overview', label: '内容', href: `/course/${tid}` },
-    { value: 'mindmap', label: '知识导图', href: `/course/${tid}?view=mindmap` },
+    { value: 'overview', label: '内容', href: domainPath(`/course/${tid}`) },
+    { value: 'mindmap', label: '知识导图', href: domainPath(`/course/${tid}?view=mindmap`) },
   ];
   if (portraitPublished) {
-    viewItems.push({ value: 'portrait', label: '我的画像', href: `/course/${tid}?view=portrait` });
+    viewItems.push({ value: 'portrait', label: '我的画像', href: domainPath(`/course/${tid}?view=portrait`) });
   }
   if (data.canViewRoster) {
-    viewItems.push({ value: 'roster', label: '名单', icon: Users, href: `/course/${tid}?view=roster` });
+    viewItems.push({ value: 'roster', label: '名单', icon: Users, href: domainPath(`/course/${tid}?view=roster`) });
   }
 
   return (
@@ -402,7 +403,7 @@ export function CourseDetailPage() {
       <Toolbar className="min-h-10 shrink-0 border-b border-line bg-surface px-2">
         <span className="min-w-0 truncate text-sm font-semibold text-fg">{course.title}</span>
         <Button asChild variant="ghost" size="sm" iconOnly>
-          <a href="/course" aria-label="返回课程列表">
+          <a href={domainPath('/course')} aria-label="返回课程列表">
             <ArrowLeft strokeWidth={1.75} />
           </a>
         </Button>
@@ -420,13 +421,13 @@ export function CourseDetailPage() {
         {data.canManage ? (
           <Button asChild variant="primary" size="sm">
             <a
-              href={
+              href={domainPath(
                 activeView === 'mindmap'
                   ? `/course/${tid}/edit#course-mindmap-settings`
                   : activeView === 'portrait'
                     ? `/course/${tid}/edit?tab=portrait`
-                    : `/course/${tid}/edit?chapter=${activeChapter?._id || ''}`
-              }
+                    : `/course/${tid}/edit?chapter=${activeChapter?._id || ''}`,
+              )}
             >
               <Pencil strokeWidth={1.75} />
               编辑
@@ -435,19 +436,19 @@ export function CourseDetailPage() {
         ) : null}
         {data.canManage ? (
           <Button asChild variant="secondary" size="sm">
-            <a href={`/course/${tid}/videos`}>观看统计</a>
+            <a href={domainPath(`/course/${tid}/videos`)}>观看统计</a>
           </Button>
         ) : null}
         {data.canCreateCollect ? (
           <Button asChild variant="secondary" size="sm">
-            <a href={`/admin/collect/create?fromCourse=${encodeURIComponent(tid)}`}>
+            <a href={domainPath(`/admin/collect/create?fromCourse=${encodeURIComponent(tid)}`)}>
               <FolderInput strokeWidth={1.75} />
               布置收集
             </a>
           </Button>
         ) : null}
         {data.canManage && data.canCreate ? (
-          <form method="post" action={`/course/${tid}/edit`}>
+          <form method="post" action={domainPath(`/course/${tid}/edit`)}>
             <input type="hidden" name="operation" value="copy" />
             <Button type="submit" variant="ghost" size="sm">
               <Copy strokeWidth={1.75} />
@@ -456,7 +457,7 @@ export function CourseDetailPage() {
           </form>
         ) : null}
         {!courseAssignsUserGroups(course) && data.canEnroll ? (
-          <form method="post" action={`/course/${tid}`}>
+          <form method="post" action={domainPath(`/course/${tid}`)}>
             <input type="hidden" name="operation" value="enroll" />
             <Button type="submit" variant={data.canManage ? 'soft' : 'primary'} size="sm">
               报名
@@ -563,7 +564,7 @@ export function CourseDetailPage() {
               title="还没有章节"
               action={data.canManage ? (
                 <Button asChild variant="secondary">
-                  <a href={`/course/${tid}/edit`}>
+                  <a href={domainPath(`/course/${tid}/edit`)}>
                     <Pencil strokeWidth={1.75} />
                     去编辑
                   </a>
@@ -607,7 +608,7 @@ export function CourseDetailPage() {
                   ) : null}
                   {!activeSection && data.canCreateCollect ? (
                     <Button asChild variant="secondary" size="sm">
-                      <a href={`/admin/collect/create?fromCourse=${encodeURIComponent(tid)}&chapter=${activeChapter._id}`}>
+                      <a href={domainPath(`/admin/collect/create?fromCourse=${encodeURIComponent(tid)}&chapter=${activeChapter._id}`)}>
                         <FolderInput strokeWidth={1.75} />
                         布置收集
                       </a>
@@ -616,7 +617,7 @@ export function CourseDetailPage() {
                   <span data-course-slot="quiz">
                     {!activeSection && data.canCreateQuiz ? (
                       <Button asChild variant="secondary" size="sm">
-                        <a href={`/homework/create?fromCourse=${encodeURIComponent(tid)}&chapter=${activeChapter._id}`}>
+                        <a href={domainPath(`/homework/create?fromCourse=${encodeURIComponent(tid)}&chapter=${activeChapter._id}`)}>
                           <ClipboardPlus strokeWidth={1.75} />
                           创建小测
                         </a>
@@ -634,7 +635,7 @@ export function CourseDetailPage() {
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <p className="text-sm text-fg-muted">这一节还没有视频</p>
                         <Button asChild variant="secondary" size="sm">
-                          <a href={`/course/${tid}/edit?chapter=${activeChapter._id}&section=${activeSection._id}`}>去上传</a>
+                          <a href={domainPath(`/course/${tid}/edit?chapter=${activeChapter._id}&section=${activeSection._id}`)}>去上传</a>
                         </Button>
                       </div>
                     </Panel>
@@ -686,7 +687,7 @@ export function CourseDetailPage() {
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <p className="text-sm text-fg-muted">这一章还没有视频</p>
                         <Button asChild variant="secondary" size="sm">
-                          <a href={`/course/${tid}/edit?chapter=${activeChapter._id}`}>去上传</a>
+                          <a href={domainPath(`/course/${tid}/edit?chapter=${activeChapter._id}`)}>去上传</a>
                         </Button>
                       </div>
                     </Panel>

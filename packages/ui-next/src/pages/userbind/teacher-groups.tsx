@@ -4,14 +4,17 @@
  * 字段名与服务端 payload 一致；这里不做权限判断。
  */
 import { useRef, useState } from 'react';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { DateTime } from '@/components/ui/datetime';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { FormField, FormRow } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
+import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
@@ -25,7 +28,23 @@ interface TeacherGroupSchool {
   name: string;
 }
 
-interface TeacherGroupListItem {
+type TeacherGroupOrigin = 'local' | 'classsignin';
+type TeacherGroupPushStatus = 'idle' | 'pending' | 'synced' | 'failed';
+
+interface TeacherGroupSyncFields {
+  origin?: TeacherGroupOrigin;
+  readonly?: boolean;
+  courseName?: string | null;
+  semester?: string | null;
+  syncToClassSignin?: boolean;
+  lastSyncStatus?: TeacherGroupPushStatus | null;
+  lastSyncedAt?: string | null;
+  lastSyncSkippedLocalCount?: number | null;
+  schoolSynced?: boolean;
+  canToggleSync?: boolean;
+}
+
+interface TeacherGroupListItem extends TeacherGroupSyncFields {
   _id: string;
   name: string;
   schoolId: string;
@@ -38,9 +57,11 @@ interface TeacherGroupListPayload {
   schools: TeacherGroupSchool[];
   groups: TeacherGroupListItem[];
   noScopeMessage: string | null;
+  classsigninPushEnabled?: boolean;
+  syncedSchoolIds?: string[];
 }
 
-interface TeacherGroupDetailGroup {
+interface TeacherGroupDetailGroup extends TeacherGroupSyncFields {
   _id: string;
   name: string;
   schoolId: string;
@@ -121,6 +142,75 @@ function readArray(value: unknown, label: string): unknown[] {
   return value;
 }
 
+function readOptionalBoolean(record: Record<string, unknown>, key: string, label: string): boolean | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  return readBoolean(record[key], `${label} ${key}`);
+}
+
+function readOptionalNullableString(record: Record<string, unknown>, key: string, label: string): string | null | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  return readNullableString(record[key], `${label} ${key}`);
+}
+
+function readOptionalNullableDate(record: Record<string, unknown>, key: string, label: string): string | null | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (value === null) return null;
+  if (value instanceof Date) return value.toISOString();
+  return readString(value, `${label} ${key}`);
+}
+
+function readOptionalNullableCount(record: Record<string, unknown>, key: string, label: string): number | null | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (value === null) return null;
+  return readCount(value, `${label} ${key}`);
+}
+
+function readOptionalOrigin(record: Record<string, unknown>, label: string): TeacherGroupOrigin | undefined {
+  if (!Object.hasOwn(record, 'origin') || record.origin === undefined) return undefined;
+  if (record.origin === 'local' || record.origin === 'classsignin') return record.origin;
+  throw new Error(`${label} origin 格式不正确`);
+}
+
+function readOptionalSyncStatus(record: Record<string, unknown>, label: string): TeacherGroupPushStatus | null | undefined {
+  if (!Object.hasOwn(record, 'lastSyncStatus') || record.lastSyncStatus === undefined) return undefined;
+  const val = record.lastSyncStatus;
+  if (val === null || val === 'idle' || val === 'pending' || val === 'synced' || val === 'failed') return val;
+  throw new Error(`${label} lastSyncStatus 格式不正确`);
+}
+
+function readOptionalStringArray(record: Record<string, unknown>, key: string, label: string): string[] | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  return readArray(record[key], `${label} ${key}`).map((item, idx) => readString(item, `${label} ${key}[${idx}]`));
+}
+
+function readSyncFields(record: Record<string, unknown>, label: string): TeacherGroupSyncFields {
+  const origin = readOptionalOrigin(record, label);
+  const readonly = readOptionalBoolean(record, 'readonly', label);
+  const courseName = readOptionalNullableString(record, 'courseName', label);
+  const semester = readOptionalNullableString(record, 'semester', label);
+  const syncToClassSignin = readOptionalBoolean(record, 'syncToClassSignin', label);
+  const lastSyncStatus = readOptionalSyncStatus(record, label);
+  const lastSyncedAt = readOptionalNullableDate(record, 'lastSyncedAt', label);
+  const lastSyncSkippedLocalCount = readOptionalNullableCount(record, 'lastSyncSkippedLocalCount', label);
+  const schoolSynced = readOptionalBoolean(record, 'schoolSynced', label);
+  const canToggleSync = readOptionalBoolean(record, 'canToggleSync', label);
+
+  return {
+    ...(origin !== undefined ? { origin } : {}),
+    ...(readonly !== undefined ? { readonly } : {}),
+    ...(courseName !== undefined ? { courseName } : {}),
+    ...(semester !== undefined ? { semester } : {}),
+    ...(syncToClassSignin !== undefined ? { syncToClassSignin } : {}),
+    ...(lastSyncStatus !== undefined ? { lastSyncStatus } : {}),
+    ...(lastSyncedAt !== undefined ? { lastSyncedAt } : {}),
+    ...(lastSyncSkippedLocalCount !== undefined ? { lastSyncSkippedLocalCount } : {}),
+    ...(schoolSynced !== undefined ? { schoolSynced } : {}),
+    ...(canToggleSync !== undefined ? { canToggleSync } : {}),
+  };
+}
+
 function readSchool(value: unknown, index: number): TeacherGroupSchool {
   const label = `用户组列表 schools[${index}]`;
   const record = asRecord(value, label);
@@ -140,15 +230,20 @@ function readListGroup(value: unknown, index: number): TeacherGroupListItem {
     schoolName: readString(readField(record, 'schoolName', label), `${label} schoolName`),
     archived: readBoolean(readField(record, 'archived', label), `${label} archived`),
     memberCount: readCount(readField(record, 'memberCount', label), `${label} memberCount`),
+    ...readSyncFields(record, label),
   };
 }
 
 function readTeacherGroupListPayload(data: unknown): TeacherGroupListPayload {
   const record = asRecord(data, '用户组列表');
+  const classsigninPushEnabled = readOptionalBoolean(record, 'classsigninPushEnabled', '用户组列表');
+  const syncedSchoolIds = readOptionalStringArray(record, 'syncedSchoolIds', '用户组列表');
   return {
     schools: readArray(readField(record, 'schools', '用户组列表'), '用户组列表 schools').map(readSchool),
     groups: readArray(readField(record, 'groups', '用户组列表'), '用户组列表 groups').map(readListGroup),
     noScopeMessage: readNullableString(readField(record, 'noScopeMessage', '用户组列表'), '用户组列表 noScopeMessage'),
+    ...(classsigninPushEnabled !== undefined ? { classsigninPushEnabled } : {}),
+    ...(syncedSchoolIds !== undefined ? { syncedSchoolIds } : {}),
   };
 }
 
@@ -161,6 +256,7 @@ function readDetailGroup(value: unknown): TeacherGroupDetailGroup {
     schoolId: readString(readField(record, 'schoolId', label), `${label} schoolId`),
     schoolName: readString(readField(record, 'schoolName', label), `${label} schoolName`),
     archived: readBoolean(readField(record, 'archived', label), `${label} archived`),
+    ...readSyncFields(record, label),
   };
 }
 
@@ -234,6 +330,72 @@ function boundLabel(bound: boolean): string {
 function archiveBadge(archived: boolean) {
   if (archived) return <Badge tone="neutral" variant="outline">已归档</Badge>;
   return <Badge tone="neutral">未归档</Badge>;
+}
+
+function isReadonlyGroup(group: Pick<TeacherGroupSyncFields, 'origin' | 'readonly'>): boolean {
+  return group.origin === 'classsignin' || group.readonly === true;
+}
+
+function groupCourseMeta(group: Pick<TeacherGroupSyncFields, 'courseName' | 'semester'>): string {
+  return [group.courseName, group.semester].filter(Boolean).join(' · ');
+}
+
+function PushSyncStatusBadges({ group }: { group: TeacherGroupSyncFields }) {
+  if (isReadonlyGroup(group)) return null;
+  if (!group.syncToClassSignin && group.lastSyncStatus == null) return null;
+
+  let badge = <Badge variant="outline" size="sm">未同步</Badge>;
+  if (group.lastSyncStatus === 'synced') {
+    badge = <Badge tone="success" size="sm">已同步</Badge>;
+  } else if (group.lastSyncStatus === 'pending') {
+    badge = <Badge tone="warning" size="sm">待同步</Badge>;
+  } else if (group.lastSyncStatus === 'failed') {
+    badge = <Badge tone="danger" size="sm">推送失败</Badge>;
+  }
+
+  const skipped = group.lastSyncSkippedLocalCount;
+  const showSkipped = typeof skipped === 'number' && (skipped > 0 || group.lastSyncStatus === 'synced');
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      {badge}
+      {showSkipped ? <span className="text-xs text-fg-subtle">跳过本地 {skipped} 人</span> : null}
+      {group.lastSyncedAt ? (
+        <span className="text-xs text-fg-subtle">
+          <DateTime value={group.lastSyncedAt} />
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function TeacherGroupSyncToggleForm({
+  groupId,
+  enabled,
+  action,
+  switchId,
+  submitLabel = '保存同步',
+}: {
+  groupId: string;
+  enabled: boolean;
+  action: string;
+  switchId: string;
+  submitLabel?: string;
+}) {
+  const [checked, setChecked] = useState(enabled);
+  return (
+    <form method="post" action={action} className="inline-flex flex-wrap items-center gap-2">
+      <input type="hidden" name="operation" value="toggleSync" />
+      <input type="hidden" name="groupId" value={groupId} />
+      <input type="hidden" name="enabled" value={checked ? 'true' : 'false'} />
+      <Switch id={switchId} checked={checked} onCheckedChange={setChecked} aria-label="同步到签到系统" />
+      <label htmlFor={switchId} className="text-xs text-fg">
+        同步到签到系统
+      </label>
+      <Button type="submit" variant="secondary" size="sm">
+        {submitLabel}
+      </Button>
+    </form>
+  );
 }
 
 function ConfirmedPostForm({
@@ -379,6 +541,20 @@ export function TeacherUserGroupsPage() {
       </Page>
     );
   }
+  const readonlyGroups = payload.groups.filter((group) => isReadonlyGroup(group));
+  const localGroups = payload.groups.filter((group) => !isReadonlyGroup(group));
+  const showSyncColumn =
+    payload.classsigninPushEnabled === true
+    || (payload.syncedSchoolIds?.length ?? 0) > 0
+    || localGroups.some(
+      (group) =>
+        group.canToggleSync !== undefined
+        || group.syncToClassSignin !== undefined
+        || group.lastSyncStatus !== undefined
+        || group.schoolSynced !== undefined,
+    );
+  const localGroupsToRender = readonlyGroups.length > 0 ? localGroups : payload.groups;
+
   return (
     <Page width="wide">
       <PageHeader title="我的用户组" description="在你的学校范围内新建用户组，并维护组里的学生。" />
@@ -416,17 +592,18 @@ export function TeacherUserGroupsPage() {
               <TableHead>学校</TableHead>
               <TableHead>成员数</TableHead>
               <TableHead>是否已归档</TableHead>
+              {showSyncColumn ? <TableHead>签到同步</TableHead> : null}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {payload.groups.length === 0 ? (
+            {localGroupsToRender.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-sm text-fg-muted">
+                <TableCell colSpan={showSyncColumn ? 5 : 4} className="py-8 text-center text-sm text-fg-muted">
                   还没有用户组。
                 </TableCell>
               </TableRow>
             ) : (
-              payload.groups.map((group) => (
+              localGroupsToRender.map((group) => (
                 <TableRow key={group._id}>
                   <TableCell className="font-medium">
                     <a href={teacherGroupPath(group._id)} className="text-fg hover:text-brand-fg">
@@ -436,12 +613,75 @@ export function TeacherUserGroupsPage() {
                   <TableCell>{group.schoolName}</TableCell>
                   <TableCell className="tabular">{group.memberCount}</TableCell>
                   <TableCell>{archiveBadge(group.archived)}</TableCell>
+                  {showSyncColumn ? (
+                    <TableCell>
+                      <div className="flex flex-col gap-1.5">
+                        {group.canToggleSync ? (
+                          <TeacherGroupSyncToggleForm
+                            key={`${group._id}:${group.syncToClassSignin ? '1' : '0'}`}
+                            groupId={group._id}
+                            enabled={group.syncToClassSignin === true}
+                            action={LIST_PATH}
+                            switchId={`teacher-group-sync-${group._id}`}
+                          />
+                        ) : group.schoolSynced === false ? (
+                          <span className="text-xs text-fg-muted">所属学校未开启同步</span>
+                        ) : null}
+                        <PushSyncStatusBadges group={group} />
+                      </div>
+                    </TableCell>
+                  ) : null}
                 </TableRow>
               ))
             )}
           </TableBody>
         </Table>
       </Panel>
+      {readonlyGroups.length > 0 ? (
+        <Panel title="来自签到系统的用户组（只读）" description="同步自签到系统的班级与课程名单不可直接修改；可复制为本地用户组后再调整。" flush>
+          <Table aria-label="来自签到系统的用户组">
+            <TableHeader>
+              <TableRow>
+                <TableHead>组名</TableHead>
+                <TableHead>学校</TableHead>
+                <TableHead>课程 / 学期</TableHead>
+                <TableHead>成员数</TableHead>
+                <TableHead>是否已归档</TableHead>
+                <TableHead>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {readonlyGroups.map((group) => (
+                <TableRow key={group._id}>
+                  <TableCell className="font-medium">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a href={teacherGroupPath(group._id)} className="text-fg hover:text-brand-fg">
+                        {group.name}
+                      </a>
+                      <Badge tone="info" size="sm">
+                        来自签到 · 只读
+                      </Badge>
+                    </div>
+                  </TableCell>
+                  <TableCell>{group.schoolName}</TableCell>
+                  <TableCell className="text-xs text-fg-subtle">{groupCourseMeta(group) || '—'}</TableCell>
+                  <TableCell className="tabular">{group.memberCount}</TableCell>
+                  <TableCell>{archiveBadge(group.archived)}</TableCell>
+                  <TableCell>
+                    <form method="post" action={LIST_PATH} className="inline-block">
+                      <input type="hidden" name="operation" value="copyFromSynced" />
+                      <input type="hidden" name="groupId" value={group._id} />
+                      <Button type="submit" variant="secondary" size="sm">
+                        复制为本地组
+                      </Button>
+                    </form>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Panel>
+      ) : null}
     </Page>
   );
 }
@@ -450,6 +690,80 @@ export function TeacherUserGroupDetailPage() {
   const data: unknown = useBootstrap().page.data;
   const payload = readTeacherGroupDetailPayload(data);
   const action = teacherGroupPath(payload.group._id);
+  const isReadonly = isReadonlyGroup(payload.group);
+  const courseMeta = groupCourseMeta(payload.group);
+
+  if (isReadonly) {
+    return (
+      <Page width="wide">
+        <PageHeader
+          title={payload.group.name}
+          description={[payload.group.schoolName, courseMeta].filter(Boolean).join(' · ')}
+          breadcrumb={(
+            <a href={LIST_PATH} className="text-sm text-fg-muted hover:text-fg">
+              返回我的用户组
+            </a>
+          )}
+          meta={(
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <Badge tone="info" size="sm">
+                来自签到 · 只读
+              </Badge>
+              {archiveBadge(payload.group.archived)}
+            </span>
+          )}
+          actions={(
+            <form method="post" action={action}>
+              <input type="hidden" name="operation" value="copyFromSynced" />
+              <input type="hidden" name="groupId" value={payload.group._id} />
+              <Button type="submit" variant="primary">
+                复制为本地组
+              </Button>
+            </form>
+          )}
+        />
+
+        <Alert tone="info" title="来自签到 · 只读">
+          该用户组由签到系统同步维护，不支持改名、归档、删除或手工增删成员。如需调整成员，请点击右上角「复制为本地组」创建可编辑副本。
+        </Alert>
+
+        <Panel title={`成员（${payload.members.length}）`} flush>
+          <Table aria-label="成员">
+            <TableHeader>
+              <TableRow>
+                <TableHead>学号</TableHead>
+                <TableHead>姓名</TableHead>
+                <TableHead>绑定</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {payload.members.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={3} className="py-6 text-center text-sm text-fg-muted">
+                    这个组还没有成员。
+                  </TableCell>
+                </TableRow>
+              ) : (
+                payload.members.map((member) => (
+                  <TableRow key={member._id}>
+                    <TableCell className="font-mono text-sm">{member.studentId}</TableCell>
+                    <TableCell>{member.realName}</TableCell>
+                    <TableCell>{boundLabel(member.bound)}</TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </Panel>
+      </Page>
+    );
+  }
+
+  const showSyncSection =
+    payload.group.canToggleSync === true
+    || payload.group.syncToClassSignin === true
+    || payload.group.lastSyncStatus != null;
+
   return (
     <Page width="wide">
       <PageHeader
@@ -474,6 +788,21 @@ export function TeacherUserGroupDetailPage() {
               保存名称
             </Button>
           </form>
+          {showSyncSection ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-4">
+              {payload.group.canToggleSync ? (
+                <TeacherGroupSyncToggleForm
+                  key={`${payload.group._id}:${payload.group.syncToClassSignin ? '1' : '0'}`}
+                  groupId={payload.group._id}
+                  enabled={payload.group.syncToClassSignin === true}
+                  action={action}
+                  switchId="teacher-group-detail-sync"
+                  submitLabel="保存同步设置"
+                />
+              ) : null}
+              <PushSyncStatusBadges group={payload.group} />
+            </div>
+          ) : null}
           <div className="flex flex-wrap gap-2">
             <ArchiveGroupForm archived={payload.group.archived} action={action} />
             <ConfirmedPostForm

@@ -51,6 +51,7 @@ const loadTasks = () => import('@/pages/tasks');
 const loadLegacyRedirect = () => import('@/pages/teach/legacy-redirect');
 const loadTraining = () => import('@/pages/training');
 const loadUserbind = () => import('@/pages/userbind');
+const loadUserbindClasssignin = () => import('@/pages/userbind/classsignin-panel');
 const loadTeacherGroups = () => import('@/pages/userbind/teacher-groups');
 const loadVigil = () => import('@/pages/vigil');
 const loadVirtualContest = () => import('@/pages/virtual-contest');
@@ -214,6 +215,7 @@ const UserAccountPage = lazyPage(() => import('@/pages/user-account'), 'UserAcco
 const AdminUserbindGroupDetailPage = lazyPage(loadUserbind, 'AdminUserbindGroupDetailPage');
 const AdminUserbindGroupsPage = lazyPage(loadUserbind, 'AdminUserbindGroupsPage');
 const AdminUserbindOverviewPage = lazyPage(loadUserbind, 'AdminUserbindOverviewPage');
+const AdminUserbindClasssigninPage = lazyPage(loadUserbindClasssignin, 'AdminUserbindClasssigninPage');
 const AdminUserbindRequestsPage = lazyPage(loadUserbind, 'AdminUserbindRequestsPage');
 const AdminUserbindSchoolDetailPage = lazyPage(loadUserbind, 'AdminUserbindSchoolDetailPage');
 const AdminUserbindSchoolsPage = lazyPage(loadUserbind, 'AdminUserbindSchoolsPage');
@@ -392,6 +394,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
 
   // krypton-userbind admin
   'admin_userbind_overview.html': AdminUserbindOverviewPage,
+  'admin_userbind_classsignin.html': AdminUserbindClasssigninPage,
   'admin_userbind_schools.html': AdminUserbindSchoolsPage,
   'admin_userbind_school_detail.html': AdminUserbindSchoolDetailPage,
   'admin_userbind_groups.html': AdminUserbindGroupsPage,

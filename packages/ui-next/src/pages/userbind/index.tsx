@@ -11,12 +11,14 @@ import {
   ChevronRight,
   Copy,
   GraduationCap,
+  KeyRound,
   LinkIcon,
   ListChecks,
   Pencil,
   Plus,
   RefreshCw,
   Search,
+  Unlink,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -101,9 +103,15 @@ const USERBIND_WORKSPACE_NAV = [
     href: '/admin/userbind/requests',
     templateNames: ['admin_userbind_requests.html'],
   },
+  {
+    key: 'classsignin',
+    label: '签到同步',
+    href: '/admin/userbind/classsignin',
+    templateNames: ['admin_userbind_classsignin.html'],
+  },
 ] satisfies readonly ModuleWorkspaceNavItem[];
 
-const USERBIND_WORKSPACE_PROPS = {
+export const USERBIND_WORKSPACE_PROPS = {
   moduleTitle: '用户绑定',
   navItems: USERBIND_WORKSPACE_NAV,
   requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
@@ -454,6 +462,7 @@ function CreateSchoolDialog({ open, onClose }: { open: boolean; onClose: () => v
 function SchoolGroupsList({
   schoolId,
   groups,
+  groupMetaById,
   total,
   page,
   pageSize,
@@ -461,6 +470,7 @@ function SchoolGroupsList({
 }: {
   schoolId: string;
   groups: Array<{ _id: string; name: string; memberCount: number }>;
+  groupMetaById?: Record<string, { origin: 'local' | 'classsignin'; courseName: string | null; semester: string | null }>;
   total: number;
   page: number;
   pageSize: number;
@@ -500,21 +510,34 @@ function SchoolGroupsList({
                 <p className="px-4 py-8 text-center text-sm text-fg-muted">没有匹配「{query}」的用户组</p>
               ) : (
                 <ul className="divide-y divide-line-subtle">
-                  {groups.map((g) => (
-                    <li key={g._id} className="min-w-0">
-                      <a
-                        href={`/admin/userbind/groups/${g._id}`}
-                        className="flex min-w-0 items-center gap-3 px-4 py-2.5 transition-colors hover:bg-surface-hover"
-                      >
-                        <Users className="size-4 shrink-0 text-fg-subtle" />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium">{g.name}</span>
-                        <Badge variant="outline" className="shrink-0 text-2xs font-mono">
-                          {g.memberCount} 人
-                        </Badge>
-                        <ChevronRight className="size-4 shrink-0 text-fg-subtle" />
-                      </a>
-                    </li>
-                  ))}
+                  {groups.map((g) => {
+                    const meta = groupMetaById?.[g._id];
+                    const isReadonly = meta?.origin === 'classsignin';
+                    const sourceMeta = [meta?.courseName, meta?.semester].filter(Boolean).join(' · ');
+                    return (
+                      <li key={g._id} className="min-w-0">
+                        <a
+                          href={`/admin/userbind/groups/${g._id}`}
+                          className="flex min-w-0 items-center gap-3 px-4 py-2.5 transition-colors hover:bg-surface-hover"
+                        >
+                          <Users className="size-4 shrink-0 text-fg-subtle" />
+                          <span className="min-w-0 flex-1 truncate text-sm font-medium">{g.name}</span>
+                          {isReadonly ? (
+                            <Badge tone="info" size="sm" className="shrink-0">
+                              来自签到 · 只读
+                            </Badge>
+                          ) : null}
+                          {sourceMeta ? (
+                            <span className="hidden shrink-0 text-xs text-fg-subtle sm:inline">{sourceMeta}</span>
+                          ) : null}
+                          <Badge variant="outline" className="shrink-0 text-2xs font-mono">
+                            {g.memberCount} 人
+                          </Badge>
+                          <ChevronRight className="size-4 shrink-0 text-fg-subtle" />
+                        </a>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </ScrollArea>
@@ -539,6 +562,122 @@ interface UserGroupAdminOwnership {
   ownerUid: number | null;
   ownerName: string | null;
   teacherAttachable: boolean;
+}
+
+type UserGroupPushSyncStatus = 'idle' | 'pending' | 'synced' | 'failed';
+
+interface UserGroupSourceBindingView {
+  sourceKind?: 'group' | 'cohort';
+  courseName?: string;
+  semester?: string;
+}
+
+interface UserGroupClassSigninFields {
+  origin?: 'local' | 'classsignin';
+  readonly?: boolean;
+  syncToClassSignin?: boolean;
+  sourceBinding?: UserGroupSourceBindingView;
+  lastSyncStatus?: UserGroupPushSyncStatus | null;
+  lastSyncedAt?: string | null;
+  lastSyncError?: string | null;
+  lastSyncSkippedLocalCount?: number | null;
+}
+
+interface StudentSourceBindingView {
+  sourceSystem?: string;
+  sourceDisabled?: boolean;
+  sourceArchived?: boolean;
+}
+
+function isReadonlyClassSigninGroup(group: Pick<UserGroupClassSigninFields, 'origin' | 'readonly'>): boolean {
+  return group.origin === 'classsignin' || group.readonly === true;
+}
+
+function formatClassSigninSourceMeta(sourceBinding: UserGroupSourceBindingView | undefined): string {
+  return [sourceBinding?.courseName, sourceBinding?.semester].filter(Boolean).join(' · ');
+}
+
+function GroupPushStatusBadges({
+  group,
+  schoolSynced,
+  pushEnabled,
+}: {
+  group: UserGroupClassSigninFields & { ownerUid: number | null };
+  schoolSynced: boolean;
+  pushEnabled: boolean;
+}) {
+  if (isReadonlyClassSigninGroup(group)) return null;
+  const eligible = schoolSynced && pushEnabled && (!isTeacherOwnedGroup(group.ownerUid) || group.syncToClassSignin === true);
+  if (!eligible && group.lastSyncStatus == null) return null;
+
+  let statusBadge: ReactNode;
+  if (group.lastSyncStatus === 'synced') {
+    statusBadge = <Badge tone="success" size="sm">已同步</Badge>;
+  } else if (group.lastSyncStatus === 'failed') {
+    statusBadge = (
+      <Badge tone="danger" size="sm" title={group.lastSyncError || undefined}>
+        失败
+      </Badge>
+    );
+  } else {
+    statusBadge = <Badge tone="warning" size="sm">待同步</Badge>;
+  }
+
+  const skippedCount = group.lastSyncSkippedLocalCount;
+  const showSkipped = typeof skippedCount === 'number' && (skippedCount > 0 || group.lastSyncStatus === 'synced');
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      {statusBadge}
+      {showSkipped ? <span className="text-xs text-fg-subtle">跳过本地 {skippedCount} 人</span> : null}
+    </span>
+  );
+}
+
+function SyncedStudentRosterActions({
+  student,
+  returnTo,
+  showInviteToken = true,
+}: {
+  student: { _id: string; studentId: string; realName: string; boundUserId?: number | null };
+  returnTo: string;
+  showInviteToken?: boolean;
+}) {
+  const bound = !!(student.boundUserId && student.boundUserId > 0);
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Badge variant="outline" size="sm">
+        签到同步 · 只读
+      </Badge>
+      {bound ? (
+        <TableActions className="flex-wrap">
+          <TableAction
+            formAction="/admin/userbind/students"
+            variant="destructive"
+            icon={Unlink}
+            confirm={`确认解绑学号「${student.studentId}」当前绑定的账号 UID ${student.boundUserId}？解绑后该账号将不再关联此学生记录。`}
+            hidden={{
+              operation: 'unbind',
+              studentRecordId: student._id,
+              expectedBoundUserId: student.boundUserId!,
+              returnTo,
+            }}
+          >
+            解绑
+          </TableAction>
+        </TableActions>
+      ) : showInviteToken ? (
+        <TableActions className="flex-wrap">
+          <TableAction
+            formAction="/admin/userbind/students"
+            icon={KeyRound}
+            hidden={{ operation: 'generateStudentToken', studentRecordId: student._id }}
+          >
+            单人令牌
+          </TableAction>
+        </TableActions>
+      ) : null}
+    </div>
+  );
 }
 
 interface SchoolStaffMember {
@@ -696,6 +835,8 @@ export function AdminUserbindSchoolDetailPage() {
     school: { _id: string; name: string };
     staff: SchoolStaffMember[];
     groups: Array<{ _id: string; name: string; memberCount: number }>;
+    groupMetaById?: Record<string, { origin: 'local' | 'classsignin'; courseName: string | null; semester: string | null }>;
+    classsigninSynced?: boolean;
     groupTotal: number;
     groupPage: number;
     groupLimit: number;
@@ -708,6 +849,7 @@ export function AdminUserbindSchoolDetailPage() {
       enrollmentYear?: number | null;
       createdAt?: string | null;
       boundAt?: string | null;
+      sourceBinding?: StudentSourceBindingView;
     }>;
     studentTotal: number;
     studentPage: number;
@@ -752,7 +894,9 @@ export function AdminUserbindSchoolDetailPage() {
               icon: GraduationCap,
               href: `/admin/userbind/schools/${data.school._id}?tab=students`,
             },
-            { value: 'import', label: '导入', icon: UserPlus, href: `/admin/userbind/schools/${data.school._id}?tab=import` },
+            ...(data.classsigninSynced === true
+              ? []
+              : [{ value: 'import', label: '导入', icon: UserPlus, href: `/admin/userbind/schools/${data.school._id}?tab=import` }]),
             {
               value: 'groups',
               label: '用户组',
@@ -776,6 +920,11 @@ export function AdminUserbindSchoolDetailPage() {
 
       {activeTab === 'students' && (
         <div className="space-y-4">
+          {data.classsigninSynced === true ? (
+            <Alert tone="info" title="名册由签到系统同步维护">
+              该学校已开启签到系统同步，请在签到系统中维护学生名册；OJ 端已关闭手工新增、批量导入以及修改同步学生的学号/姓名和删除入口。
+            </Alert>
+          ) : null}
           <StudentFilterBar
             action={schoolStudentsHref}
             values={studentFilterValues}
@@ -819,11 +968,19 @@ export function AdminUserbindSchoolDetailPage() {
                         <DateTime value={s.boundAt} />
                       </TableCell>
                       <TableCell>
-                        <StudentRosterActions
-                          student={s}
-                          returnTo={currentUserbindReturnTo(`/admin/userbind/schools/${data.school._id}?tab=students`)}
-                          showInviteToken={false}
-                        />
+                        {data.classsigninSynced === true && s.sourceBinding?.sourceSystem === 'classsignin' ? (
+                          <SyncedStudentRosterActions
+                            student={s}
+                            returnTo={currentUserbindReturnTo(`/admin/userbind/schools/${data.school._id}?tab=students`)}
+                            showInviteToken={false}
+                          />
+                        ) : (
+                          <StudentRosterActions
+                            student={s}
+                            returnTo={currentUserbindReturnTo(`/admin/userbind/schools/${data.school._id}?tab=students`)}
+                            showInviteToken={false}
+                          />
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -855,30 +1012,37 @@ export function AdminUserbindSchoolDetailPage() {
       )}
 
       {activeTab === 'import' && (
-        <>
-          <RosterImporter
-            title="导入学生到本校"
-            description="批量导入会先建档；搜索导入会从已有 OJ 用户中选择，并在学号姓名精确匹配后直接绑定。"
-            action={`/admin/userbind/schools/${data.school._id}`}
-            hiddenFields={{ operation: 'importText' }}
-            enableSearch
-            searchUrl={`/admin/userbind/schools/${data.school._id}`}
-            searchHiddenFields={{ tab: 'import' }}
-            searchParamName="importQ"
-            searchResults={data.importSearchResults || []}
-            searchQuery={data.importQ || ''}
-            searchSelectFieldName="userIds"
-            searchResultHint="搜索已有 OJ 用户，选择后会导入并自动绑定"
-            submitLabel="导入到学校"
-          />
-          {data.importReport && <ImportResultPanel report={data.importReport} />}
-        </>
+        data.classsigninSynced === true ? (
+          <Alert tone="warning" title="名册由签到系统同步维护">
+            该学校已开启签到系统同步，请在签到系统中维护学生名册，OJ 端已关闭手工新增与批量导入。
+          </Alert>
+        ) : (
+          <>
+            <RosterImporter
+              title="导入学生到本校"
+              description="批量导入会先建档；搜索导入会从已有 OJ 用户中选择，并在学号姓名精确匹配后直接绑定。"
+              action={`/admin/userbind/schools/${data.school._id}`}
+              hiddenFields={{ operation: 'importText' }}
+              enableSearch
+              searchUrl={`/admin/userbind/schools/${data.school._id}`}
+              searchHiddenFields={{ tab: 'import' }}
+              searchParamName="importQ"
+              searchResults={data.importSearchResults || []}
+              searchQuery={data.importQ || ''}
+              searchSelectFieldName="userIds"
+              searchResultHint="搜索已有 OJ 用户，选择后会导入并自动绑定"
+              submitLabel="导入到学校"
+            />
+            {data.importReport && <ImportResultPanel report={data.importReport} />}
+          </>
+        )
       )}
 
       {activeTab === 'groups' && (
         <SchoolGroupsList
           schoolId={data.school._id}
           groups={data.groups}
+          groupMetaById={data.groupMetaById}
           total={data.groupTotal || 0}
           page={data.groupPage || 1}
           pageSize={data.groupLimit || 20}
@@ -968,10 +1132,14 @@ export function AdminUserbindSchoolDetailPage() {
 
 export function AdminUserbindGroupsPage() {
   const data = useBootstrap().page.data as {
-    groups: Array<{ _id: string; name: string; schoolId: string; archivedAt?: string } & UserGroupAdminOwnership>;
+    groups: Array<{ _id: string; name: string; schoolId: string; archivedAt?: string } & UserGroupAdminOwnership & UserGroupClassSigninFields>;
     schools: Array<{ _id: string; name: string }>;
+    syncedSchoolIds?: string[];
+    classsigninPushEnabled?: boolean;
   };
   const schoolNameById = new Map(data.schools.map((s) => [s._id, s.name]));
+  const syncedSchoolSet = new Set(data.syncedSchoolIds || []);
+  const pushEnabled = data.classsigninPushEnabled === true;
   const [createOpen, setCreateOpen] = useState(false);
   const [renameGroup, setRenameGroup] = useState<{ _id: string; name: string } | null>(null);
   // 归档（软删除）：默认隐藏已归档组；只有已归档的组才能永久删除（PLAN §9）。
@@ -1015,64 +1183,98 @@ export function AdminUserbindGroupsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {visibleGroups.map((g) => (
-                <TableRow key={g._id} className={g.archivedAt ? 'text-fg-muted' : undefined}>
-                  <TableCell className="pl-5 font-medium">
-                    {g.name}
-                    {g.archivedAt ? (
-                      <Badge variant="outline" className="ml-2 text-2xs text-fg-subtle">
-                        已归档
-                      </Badge>
-                    ) : null}
-                  </TableCell>
-                  <TableCell className="text-sm text-fg-muted">{schoolNameById.get(g.schoolId) || g.schoolId}</TableCell>
-                  <TableCell>
-                    {isTeacherOwnedGroup(g.ownerUid) ? (
-                      teacherGroupTypeLabel(g.ownerName)
-                    ) : (
-                      <span className="inline-flex flex-wrap items-center gap-2">
-                        <span>学校组</span>
-                        {g.teacherAttachable === true ? (
-                          <Badge tone="info" size="sm">
-                            开放给老师
-                          </Badge>
+              {visibleGroups.map((g) => {
+                const isReadonly = isReadonlyClassSigninGroup(g);
+                const sourceMeta = formatClassSigninSourceMeta(g.sourceBinding);
+                const schoolSynced = syncedSchoolSet.has(g.schoolId);
+                return (
+                  <TableRow key={g._id} className={g.archivedAt ? 'text-fg-muted' : undefined}>
+                    <TableCell className="pl-5 font-medium">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>{g.name}</span>
+                          {g.archivedAt ? (
+                            <Badge variant="outline" className="text-2xs text-fg-subtle">
+                              已归档
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {isReadonly && sourceMeta ? (
+                          <div className="text-xs font-normal text-fg-subtle">{sourceMeta}</div>
                         ) : null}
-                      </span>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <TableActions>
-                      <TableAction href={`/admin/userbind/groups/${g._id}`}>查看</TableAction>
-                      <TableAction onClick={() => setRenameGroup(g)} icon={Pencil}>
-                        重命名
-                      </TableAction>
-                      {g.archivedAt ? (
-                        <>
-                          <TableAction formAction="/admin/userbind/groups" hidden={{ operation: 'unarchive', groupId: g._id }}>
-                            恢复
-                          </TableAction>
-                          <TableAction
-                            variant="destructive"
-                            formAction="/admin/userbind/groups"
-                            hidden={{ operation: 'delete', groupId: g._id }}
-                            confirm={`确认永久删除用户组「${g.name}」？该操作无法恢复。要求：组内无成员且未被任务/课程引用。`}
-                          >
-                            永久删除
-                          </TableAction>
-                        </>
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-sm text-fg-muted">{schoolNameById.get(g.schoolId) || g.schoolId}</TableCell>
+                    <TableCell>
+                      {isReadonly ? (
+                        <span className="inline-flex flex-wrap items-center gap-2">
+                          <Badge tone="info" size="sm">
+                            来自签到 · 只读
+                          </Badge>
+                          {g.sourceBinding?.sourceKind === 'cohort' ? (
+                            <span className="text-xs text-fg-subtle">课程班</span>
+                          ) : null}
+                        </span>
+                      ) : isTeacherOwnedGroup(g.ownerUid) ? (
+                        <span className="inline-flex flex-wrap items-center gap-2">
+                          <span>{teacherGroupTypeLabel(g.ownerName)}</span>
+                          <GroupPushStatusBadges group={g} schoolSynced={schoolSynced} pushEnabled={pushEnabled} />
+                        </span>
                       ) : (
-                        <TableAction
-                          formAction="/admin/userbind/groups"
-                          hidden={{ operation: 'archive', groupId: g._id }}
-                          confirm={`归档用户组「${g.name}」？成员关系保留，可随时恢复；归档后不再出现在选择器中。`}
-                        >
-                          归档
-                        </TableAction>
+                        <span className="inline-flex flex-wrap items-center gap-2">
+                          <span>学校组</span>
+                          {g.teacherAttachable === true ? (
+                            <Badge tone="info" size="sm">
+                              开放给老师
+                            </Badge>
+                          ) : null}
+                          <GroupPushStatusBadges group={g} schoolSynced={schoolSynced} pushEnabled={pushEnabled} />
+                        </span>
                       )}
-                    </TableActions>
-                  </TableCell>
-                </TableRow>
-              ))}
+                    </TableCell>
+                    <TableCell>
+                      {isReadonly ? (
+                        <TableActions>
+                          <TableAction href={`/admin/userbind/groups/${g._id}`}>查看</TableAction>
+                          <TableAction formAction="/admin/userbind/groups" icon={Copy} hidden={{ operation: 'copyToLocal', groupId: g._id }}>
+                            复制为本地组
+                          </TableAction>
+                        </TableActions>
+                      ) : (
+                        <TableActions>
+                          <TableAction href={`/admin/userbind/groups/${g._id}`}>查看</TableAction>
+                          <TableAction onClick={() => setRenameGroup(g)} icon={Pencil}>
+                            重命名
+                          </TableAction>
+                          {g.archivedAt ? (
+                            <>
+                              <TableAction formAction="/admin/userbind/groups" hidden={{ operation: 'unarchive', groupId: g._id }}>
+                                恢复
+                              </TableAction>
+                              <TableAction
+                                variant="destructive"
+                                formAction="/admin/userbind/groups"
+                                hidden={{ operation: 'delete', groupId: g._id }}
+                                confirm={`确认永久删除用户组「${g.name}」？该操作无法恢复。要求：组内无成员且未被任务/课程引用。`}
+                              >
+                                永久删除
+                              </TableAction>
+                            </>
+                          ) : (
+                            <TableAction
+                              formAction="/admin/userbind/groups"
+                              hidden={{ operation: 'archive', groupId: g._id }}
+                              confirm={`归档用户组「${g.name}」？成员关系保留，可随时恢复；归档后不再出现在选择器中。`}
+                            >
+                              归档
+                            </TableAction>
+                          )}
+                        </TableActions>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
               {visibleGroups.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={4} className="py-8 text-center text-sm text-fg-muted">
@@ -1167,7 +1369,7 @@ function CreateGroupDialog({ open, onClose, schools }: { open: boolean; onClose:
 
 export function AdminUserbindGroupDetailPage() {
   const data = useBootstrap().page.data as {
-    group: { _id: string; name: string; archivedAt?: string } & UserGroupAdminOwnership;
+    group: { _id: string; name: string; archivedAt?: string } & UserGroupAdminOwnership & UserGroupClassSigninFields;
     school: { _id: string; name: string } | null;
     members: Array<{
       _id: string;
@@ -1175,6 +1377,7 @@ export function AdminUserbindGroupDetailPage() {
       realName: string;
       boundUserId: number | null;
       boundUser?: { _id: number; uname?: string; studentId?: string; realName?: string } | null;
+      sourceBinding?: StudentSourceBindingView;
     }>;
     memberTotal?: number;
     page?: number;
@@ -1185,6 +1388,8 @@ export function AdminUserbindGroupDetailPage() {
     q: string;
     importReport: ImportResult | null;
     tab?: 'overview' | 'members' | 'add';
+    classsigninSynced?: boolean;
+    classsigninPushEnabled?: boolean;
   };
   const memberTotal = data.memberTotal ?? data.members.length;
   const memberPage = data.page || 1;
@@ -1194,13 +1399,24 @@ export function AdminUserbindGroupDetailPage() {
   const activeTab = data.tab || 'overview';
   const groupHref = `/admin/userbind/groups/${data.group._id}`;
   const isArchived = !!data.group.archivedAt;
+  const isReadonly = isReadonlyClassSigninGroup(data.group);
+  const sourceMeta = formatClassSigninSourceMeta(data.group.sourceBinding);
+  const schoolSynced = data.classsigninSynced === true;
+  const pushEnabled = data.classsigninPushEnabled === true;
+  const showLocalPushStatus =
+    !isReadonly && ((schoolSynced && pushEnabled && (!isTeacherOwnedGroup(data.group.ownerUid) || data.group.syncToClassSignin === true)) || data.group.lastSyncStatus != null);
   const [renameGroupOpen, setRenameGroupOpen] = useState(false);
   return (
     <ModuleWorkspace
       {...USERBIND_WORKSPACE_PROPS}
       title={
-        <span className="flex items-center gap-2">
+        <span className="flex flex-wrap items-center gap-2">
           {`用户组 - ${data.group.name}`}
+          {isReadonly ? (
+            <Badge tone="info" size="sm">
+              来自签到 · 只读
+            </Badge>
+          ) : null}
           {isArchived ? (
             <Badge variant="outline" className="text-2xs text-fg-subtle">
               已归档
@@ -1209,17 +1425,56 @@ export function AdminUserbindGroupDetailPage() {
         </span>
       }
       description={
-        isArchived ? `${data.school?.name || ''}（已归档：不可添加成员/生成邀请，可移除成员；清空后可在列表页永久删除）` : data.school?.name
+        isReadonly
+          ? [data.school?.name, sourceMeta, isArchived ? '已归档（由签到系统同步维护）' : ''].filter(Boolean).join(' · ')
+          : isArchived
+            ? `${data.school?.name || ''}（已归档：不可添加成员/生成邀请，可移除成员；清空后可在列表页永久删除）`
+            : data.school?.name
       }
       actions={
-        <Button type="button" variant="secondary" size="sm" onClick={() => setRenameGroupOpen(true)}>
-          <Pencil className="size-3.5" />
-          重命名
-        </Button>
+        isReadonly ? (
+          <form method="post">
+            <input type="hidden" name="operation" value="copyToLocal" />
+            <input type="hidden" name="groupId" value={data.group._id} />
+            <Button type="submit" variant="secondary" size="sm">
+              <Copy className="size-3.5" />
+              复制为本地组
+            </Button>
+          </form>
+        ) : (
+          <Button type="button" variant="secondary" size="sm" onClick={() => setRenameGroupOpen(true)}>
+            <Pencil className="size-3.5" />
+            重命名
+          </Button>
+        )
       }
     >
       <div className="flex flex-col gap-4">
-        <GroupOwnershipPanel group={data.group} submitVariant={activeTab === 'add' ? 'secondary' : 'primary'} />
+        {isReadonly ? (
+          <Alert tone="info" title="来自签到 · 只读用户组">
+            该用户组由签到系统同步生成（只读），名称、归属、成员与邀请链接不可直接修改。如需自定义副本，请点击右上角「复制为本地组」。
+          </Alert>
+        ) : (
+          <GroupOwnershipPanel group={data.group} submitVariant={activeTab === 'add' ? 'secondary' : 'primary'} />
+        )}
+        {showLocalPushStatus ? (
+          <Card>
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-medium text-fg">签到系统推送状态</span>
+                <GroupPushStatusBadges group={data.group} schoolSynced={schoolSynced} pushEnabled={pushEnabled} />
+                {data.group.lastSyncError ? (
+                  <span className="text-xs text-danger-fg">{data.group.lastSyncError}</span>
+                ) : null}
+              </div>
+              {data.group.lastSyncedAt ? (
+                <span className="text-xs text-fg-subtle">
+                  最近同步：<DateTime value={data.group.lastSyncedAt} />
+                </span>
+              ) : null}
+            </CardContent>
+          </Card>
+        ) : null}
         <div className="min-w-0 max-w-full overflow-x-auto">
           <MiniTabs
             value={activeTab}
@@ -1228,8 +1483,8 @@ export function AdminUserbindGroupDetailPage() {
             items={[
               { value: 'overview', label: '总览', icon: LinkIcon, href: `${groupHref}?tab=overview` },
               { value: 'members', label: '人员', count: memberTotal, icon: Users, href: `${groupHref}?tab=members` },
-              // 归档组不可扩员（PLAN §9）——移除成员仍可用
-              ...(isArchived ? [] : [{ value: 'add', label: '添加人员', icon: UserPlus, href: `${groupHref}?tab=add` }]),
+              // 归档组与来自签到的只读组均不可扩员
+              ...(isArchived || isReadonly ? [] : [{ value: 'add', label: '添加人员', icon: UserPlus, href: `${groupHref}?tab=add` }]),
             ]}
           />
         </div>
@@ -1251,7 +1506,9 @@ export function AdminUserbindGroupDetailPage() {
                     <LinkIcon className="size-4" />
                     用户组邀请链接
                   </span>
-                  {isArchived ? (
+                  {isReadonly ? (
+                    <span className="text-xs font-normal text-fg-subtle">来自签到系统的只读用户组不可生成自加入邀请链接</span>
+                  ) : isArchived ? (
                     <span className="text-xs font-normal text-fg-subtle">已归档：不可生成新邀请，既有链接已失效</span>
                   ) : (
                     <form method="post" className="flex flex-wrap items-end gap-2">
@@ -1372,22 +1629,32 @@ export function AdminUserbindGroupDetailPage() {
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-wrap items-center gap-1">
-                              <StudentRosterActions
-                                student={m}
-                                returnTo={currentUserbindReturnTo(`${groupHref}?tab=members`)}
-                                showInviteToken={false}
-                              />
-                              <TableActions className="flex-wrap">
-                                <TableAction
-                                  formAction=""
-                                  variant="destructive"
-                                  icon={UserMinus}
-                                  confirm={`确认将「${m.studentId} ${m.realName}」移出用户组「${data.group.name}」？${isArchived ? '已归档用户组仍可移除成员。' : ''}`}
-                                  hidden={{ operation: 'remove', studentIds: m._id }}
-                                >
-                                  移出
-                                </TableAction>
-                              </TableActions>
+                              {schoolSynced && m.sourceBinding?.sourceSystem === 'classsignin' ? (
+                                <SyncedStudentRosterActions
+                                  student={m}
+                                  returnTo={currentUserbindReturnTo(`${groupHref}?tab=members`)}
+                                  showInviteToken={false}
+                                />
+                              ) : (
+                                <StudentRosterActions
+                                  student={m}
+                                  returnTo={currentUserbindReturnTo(`${groupHref}?tab=members`)}
+                                  showInviteToken={false}
+                                />
+                              )}
+                              {!isReadonly ? (
+                                <TableActions className="flex-wrap">
+                                  <TableAction
+                                    formAction=""
+                                    variant="destructive"
+                                    icon={UserMinus}
+                                    confirm={`确认将「${m.studentId} ${m.realName}」移出用户组「${data.group.name}」？${isArchived ? '已归档用户组仍可移除成员。' : ''}`}
+                                    hidden={{ operation: 'remove', studentIds: m._id }}
+                                  >
+                                    移出
+                                  </TableAction>
+                                </TableActions>
+                              ) : null}
                             </div>
                           </TableCell>
                         </TableRow>
@@ -1413,23 +1680,34 @@ export function AdminUserbindGroupDetailPage() {
         )}
 
         {activeTab === 'add' && (
-          <>
-            <RosterImporter
-              title="添加成员"
-              description="名单导入会先在所属学校建档，再加入此组；搜索导入会从该学校已有学生中勾选。"
-              action={groupHref}
-              hiddenFields={{ operation: 'importText' }}
-              enableSearch
-              searchScope="school_roster"
-              searchUrl={groupHref}
-              searchHiddenFields={{ tab: 'add' }}
-              searchResults={data.searchResults || []}
-              searchQuery={data.q || ''}
-              searchSelectFieldName="studentIds"
-              submitLabel="加入用户组"
-            />
-            {data.importReport && <ImportResultPanel report={data.importReport} />}
-          </>
+          isReadonly ? (
+            <Alert tone="warning" title="只读用户组不可添加成员">
+              该用户组来自签到系统（只读），无法手工添加或批量导入成员。
+            </Alert>
+          ) : (
+            <>
+              {schoolSynced ? (
+                <Alert tone="info" title="学校名册由签到系统同步维护">
+                  该校已开启签到系统同步，文本导入仅支持关联花名册中已存在的学生，不会新建学生记录。
+                </Alert>
+              ) : null}
+              <RosterImporter
+                title="添加成员"
+                description="名单导入会先在所属学校建档，再加入此组；搜索导入会从该学校已有学生中勾选。"
+                action={groupHref}
+                hiddenFields={{ operation: 'importText' }}
+                enableSearch
+                searchScope="school_roster"
+                searchUrl={groupHref}
+                searchHiddenFields={{ tab: 'add' }}
+                searchResults={data.searchResults || []}
+                searchQuery={data.q || ''}
+                searchSelectFieldName="studentIds"
+                submitLabel="加入用户组"
+              />
+              {data.importReport && <ImportResultPanel report={data.importReport} />}
+            </>
+          )
         )}
       </div>
       {renameGroupOpen ? (
@@ -1461,6 +1739,7 @@ export function AdminUserbindStudentsPage() {
       enrollmentYear?: number | null;
       createdAt?: string | null;
       boundAt?: string | null;
+      sourceBinding?: StudentSourceBindingView;
     }>;
     total: number;
     page: number;
@@ -1470,6 +1749,7 @@ export function AdminUserbindStudentsPage() {
     filterGroupId: string | null;
     q: string | null;
     studentFilters?: StudentFilterBootstrapValues;
+    syncedSchoolIds?: string[];
   };
   const page = data.page || 1;
   const pageSize = data.pageSize || 50;
@@ -1481,8 +1761,18 @@ export function AdminUserbindStudentsPage() {
   });
   const paginationBaseUrl = `/admin/userbind/students?${baseParams.toString()}`;
   const clearHref = '/admin/userbind/students';
+  const syncedSchoolSet = new Set(data.syncedSchoolIds || []);
+  const syncedSchoolNames = data.schools.filter((s) => syncedSchoolSet.has(s._id)).map((s) => s.name);
+  const filterSchoolSynced = Boolean(data.filterSchoolId && syncedSchoolSet.has(data.filterSchoolId));
   return (
     <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="学生记录" description={`共 ${data.total} 条`}>
+      {syncedSchoolSet.size > 0 ? (
+        <Alert tone="info" title="名册由签到系统同步维护">
+          {filterSchoolSynced
+            ? '当前学校已开启签到系统同步，已同步学生的学号、姓名与删除操作在 OJ 端为只读，请在签到系统中维护。'
+            : `已开启签到系统同步的学校（${syncedSchoolNames.join('、') || `${syncedSchoolSet.size} 所`}）其学生名册由签到系统同步维护，已同步学生禁止在 OJ 修改学号/姓名或删除。`}
+        </Alert>
+      ) : null}
       <StudentFilterBar
         action="/admin/userbind/students"
         values={filterValues}
@@ -1506,37 +1796,44 @@ export function AdminUserbindStudentsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {data.students.map((s) => (
-                <TableRow key={s._id}>
-                  <TableCell className="pl-5 font-mono text-sm">{s.studentId}</TableCell>
-                  <TableCell>{s.realName}</TableCell>
-                  <TableCell>
-                    {s.enrollmentYear ? (
-                      <Badge variant="outline" className="font-mono text-2xs">
-                        {s.enrollmentYear}
-                      </Badge>
-                    ) : (
-                      <span className="text-sm text-fg-muted">—</span>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    {s.boundUserId && s.boundUserId > 0 ? (
-                      <Badge tone="success">已绑定 UID {s.boundUserId}</Badge>
-                    ) : (
-                      <Badge variant="outline">未绑定</Badge>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-xs text-fg-subtle">
-                    <DateTime value={s.createdAt} />
-                  </TableCell>
-                  <TableCell className="text-xs text-fg-subtle">
-                    <DateTime value={s.boundAt} />
-                  </TableCell>
-                  <TableCell>
-                    <StudentRosterActions student={s} returnTo={currentUserbindReturnTo('/admin/userbind/students')} />
-                  </TableCell>
-                </TableRow>
-              ))}
+              {data.students.map((s) => {
+                const isSyncedStudent = syncedSchoolSet.has(s.schoolId) && s.sourceBinding?.sourceSystem === 'classsignin';
+                return (
+                  <TableRow key={s._id}>
+                    <TableCell className="pl-5 font-mono text-sm">{s.studentId}</TableCell>
+                    <TableCell>{s.realName}</TableCell>
+                    <TableCell>
+                      {s.enrollmentYear ? (
+                        <Badge variant="outline" className="font-mono text-2xs">
+                          {s.enrollmentYear}
+                        </Badge>
+                      ) : (
+                        <span className="text-sm text-fg-muted">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {s.boundUserId && s.boundUserId > 0 ? (
+                        <Badge tone="success">已绑定 UID {s.boundUserId}</Badge>
+                      ) : (
+                        <Badge variant="outline">未绑定</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-fg-subtle">
+                      <DateTime value={s.createdAt} />
+                    </TableCell>
+                    <TableCell className="text-xs text-fg-subtle">
+                      <DateTime value={s.boundAt} />
+                    </TableCell>
+                    <TableCell>
+                      {isSyncedStudent ? (
+                        <SyncedStudentRosterActions student={s} returnTo={currentUserbindReturnTo('/admin/userbind/students')} />
+                      ) : (
+                        <StudentRosterActions student={s} returnTo={currentUserbindReturnTo('/admin/userbind/students')} />
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
               {data.students.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={7} className="p-0">
@@ -1568,14 +1865,17 @@ export function AdminUserbindStudentsPage() {
 export function AdminUserbindStudentsImportPage() {
   const data = useBootstrap().page.data as {
     schools: Array<{ _id: string; name: string }>;
-    groups: Array<{ _id: string; name: string; schoolId: string; archivedAt?: string }>;
+    groups: Array<{ _id: string; name: string; schoolId: string; archivedAt?: string; origin?: 'local' | 'classsignin' }>;
     report: ImportResult | null;
     preflightInvalid: Array<{ line: number; studentId: string; reason: string }> | null;
     targetKind: 'school' | 'user_group';
+    syncedSchoolIds?: string[];
   };
   const [target, setTarget] = useState<'school' | 'user_group'>(data.targetKind || 'school');
   const [schoolId, setSchoolId] = useState('');
   const [groupId, setGroupId] = useState('');
+  const syncedSchoolSet = new Set(data.syncedSchoolIds || []);
+  const selectedSchoolSynced = target === 'school' && schoolId !== '' && syncedSchoolSet.has(schoolId);
 
   return (
     <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="批量导入学生">
@@ -1643,7 +1943,13 @@ export function AdminUserbindStudentsImportPage() {
                 onValueChange={setSchoolId}
                 className="max-w-md"
                 placeholder="选择学校"
-                options={[{ value: '', label: '选择学校' }, ...data.schools.map((s) => ({ value: s._id, label: s.name }))]}
+                options={[
+                  { value: '', label: '选择学校' },
+                  ...data.schools.map((s) => ({
+                    value: s._id,
+                    label: syncedSchoolSet.has(s._id) ? `${s.name}（签到同步）` : s.name,
+                  })),
+                ]}
               />
             </FormField>
           )}
@@ -1657,8 +1963,10 @@ export function AdminUserbindStudentsImportPage() {
                 placeholder="选择用户组"
                 options={[
                   { value: '', label: '选择用户组' },
-                  // 已归档组不可作为导入目标（PLAN §9）
-                  ...data.groups.filter((g) => !g.archivedAt).map((g) => ({ value: g._id, label: g.name })),
+                  // 已归档组及来自签到的只读组不可作为导入目标
+                  ...data.groups
+                    .filter((g) => !g.archivedAt && g.origin !== 'classsignin')
+                    .map((g) => ({ value: g._id, label: g.name })),
                 ]}
               />
             </FormField>
@@ -1666,13 +1974,19 @@ export function AdminUserbindStudentsImportPage() {
         </CardContent>
       </Card>
 
-      <RosterImporter
-        title="名单导入"
-        description="提交前可在下方预览每一行的校验状态。"
-        action="/admin/userbind/students/import"
-        hiddenFields={target === 'school' ? { targetKind: 'school', schoolId } : { targetKind: 'user_group', groupId }}
-        submitLabel="开始导入"
-      />
+      {selectedSchoolSynced ? (
+        <Alert tone="warning" title="名册由签到系统同步维护">
+          该学校已开启签到系统同步，请在签到系统中维护学生名册，OJ 端已关闭向该学校手工新增与批量导入学生。
+        </Alert>
+      ) : (
+        <RosterImporter
+          title="名单导入"
+          description="提交前可在下方预览每一行的校验状态。"
+          action="/admin/userbind/students/import"
+          hiddenFields={target === 'school' ? { targetKind: 'school', schoolId } : { targetKind: 'user_group', groupId }}
+          submitLabel="开始导入"
+        />
+      )}
 
       {data.report && <ImportResultPanel report={{ ...data.report, preflightInvalid: data.preflightInvalid || [] }} />}
     </ModuleWorkspace>
@@ -2011,7 +2325,16 @@ export function UserBindPage() {
     currentRealName: string | null;
     hasPending: boolean;
     signing?: { title: string; schoolId: string; returnTo: string };
+    classsigninSync?: {
+      mode?: 'disabled' | 'shadow' | 'enabled';
+      enabled?: boolean;
+      syncedSchoolIds?: string[];
+      schoolSynced?: boolean;
+      healthy?: boolean;
+      lastFullyAppliedAt?: string | null;
+    };
   };
+  const [selectedSchoolId, setSelectedSchoolId] = useState(data.signing?.schoolId || '');
 
   if (data.alreadyBound) {
     return (
@@ -2032,6 +2355,17 @@ export function UserBindPage() {
     );
   }
 
+  const syncInfo = data.classsigninSync;
+  const syncEnabled = syncInfo?.enabled === true;
+  const syncedSchoolSet = new Set(syncInfo?.syncedSchoolIds || []);
+  const showSyncNotice =
+    syncEnabled
+    && (data.signing
+      ? syncInfo.schoolSynced === true || syncedSchoolSet.has(data.signing.schoolId)
+      : selectedSchoolId !== ''
+        ? syncedSchoolSet.has(selectedSchoolId)
+        : syncInfo.schoolSynced === true || syncedSchoolSet.size > 0);
+
   return (
     <Page width="form">
       <PageHeader
@@ -2039,6 +2373,18 @@ export function UserBindPage() {
         description={data.signing ? '登录已完成。核对学生身份后，会自动返回知情书签署。' : '填写学校、学号和姓名。与花名册一致则立即绑定；对不上再提交管理员审核。'}
       />
       {data.signing ? <Alert tone="info" title={data.signing.title}>请填写花名册中的学号和姓名。匹配失败请联系管理员补录或更正。</Alert> : null}
+      {showSyncNotice ? (
+        <Alert tone={syncInfo?.healthy === false ? 'warning' : 'info'} title="名册由签到系统同步维护">
+          <div className="space-y-1">
+            <p>
+              名册最近同步时间：
+              {syncInfo?.lastFullyAppliedAt ? <DateTime value={syncInfo.lastFullyAppliedAt} /> : '尚未完成首次同步'}
+              {syncInfo?.healthy === false ? '（最近一次同步异常，如刚录入名单请稍后再试）' : ''}
+            </p>
+            <p>若未命中名册，请先核对学号和姓名是否与签到系统完全一致，或联系老师在签到系统中录入/更新后再试。</p>
+          </div>
+        </Alert>
+      ) : null}
       {data.hasPending ? (
         <Alert tone="warning" title="你已有待审核的申请">
           {data.signing ? '已有申请不代表已绑定，仍需按本次花名册核对身份。' : <>请耐心等待管理员审核。你可以前往「
@@ -2056,7 +2402,8 @@ export function UserBindPage() {
               id="bind-school"
               name="schoolId"
               required
-              defaultValue={data.signing?.schoolId || ''}
+              value={selectedSchoolId}
+              onValueChange={setSelectedSchoolId}
               disabled={!!data.signing}
               placeholder="选择学校"
               options={[{ value: '', label: '选择学校' }, ...data.schools.map((s) => ({ value: s._id, label: s.name }))]}

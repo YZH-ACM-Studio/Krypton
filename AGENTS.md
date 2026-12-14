@@ -588,3 +588,13 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 - `CoursePortraitNarrator` 仅接收脱敏聚合特征与匿名 `anonId`，严禁传入 `uid`、姓名、学号或用户名；超时、异常或输出不合法时自动回退 `LocalDeterministicNarrator` 并记录日志。文案优先级固定为教师按 `archetypeId` 的覆写 > 外部 Narrator > 本地确定性模板。
 - 写配置、手动刷新与 CSV 导出（带 UTF-8 BOM 并中和公式）仅限 `canManageCourse(user, course, PERM_EDIT_COURSE)`；首次未落库打开仅返回只读预览不写库，已落库画像距上次计算超过 10 分钟时由教师打开自动刷新，界面不使用「快照」术语。「课堂投屏模式」严禁渲染任何学生姓名、学号、用户名、明细表、光速奖计数或编辑控件。
 - 学生接口 `GET /course/:tid/portrait` 校验课程未隐藏、`courseAccessibleTo` 且已落库 `config.published === true`（否则 404），全程只读不触发重算，经 `serializeStudentPortrait` 白名单投影本人卡片与打乱顺序的匿名散点，严禁下发其他学生 `uid`、姓名、学号或明细行；课程管理者可通过 `?perspective=student` 预览。
+
+## ClassSignin 双向同步与只读用户组阶段
+
+- 默认关闭与密钥保护：`userbind.classsignin.mode` 默认 `'disabled'`（`disabled | shadow | enabled`），`userbind.classsignin.pushEnabled` 默认 `false`；`pullToken` 与 `pushToken` 带 `SettingModel.FLAG_SECRET` 存储且不向前端下发原文（仅返回 `hasPullToken` / `hasPushToken`），可选 `tlsSpkiSha256` 校验 HTTPS SPKI 公钥指纹。关闭时后台调度器不联网轮询，所有已有用户组、花名册与学生绑定流程保持原样。
+- 学校 1 对 1 映射与三态投影：`userbind.classsignin_school_mappings` 按 `(sourceInstanceId, sourceSchoolId)` 与 `localSchoolId` 建立唯一映射；仅 `mode === 'enabled'` 且映射 `enabled === true` 的学校命中 `isSchoolSynced`。拉取的 `student` / `group` / `course` / `roster` 实体先落 `userbind.classsignin_mirrors`（同一 `courseId` 的 `course` 与 `roster` 合并去重为单个 `cohort` 组）；`shadow` 模式只生成 `shadowReport` 预览对账，不写业务表。
+- 来自签到系统的只读用户组：同步组写入 `origin: 'classsignin'` 与 `sourceBinding`（含 `sourceKind: 'group' | 'cohort'`、`courseName`、`semester`）。管理端与教师端均禁止改名、归档、删除、增删成员、修改归属或生成 `user_group` 邀请链接，并统一提供「复制为本地组」（`copyToLocal` / `copyFromSynced`）生成可编辑本地副本。
+- 已同步学校名册门禁与冲突队列：开启同步的学校禁止手工新建/批量导入学生（`importStudents`、`importUsersToSchool`）、非认领绑定申请及对同步学生改学号/改姓名/删除，仍保留解绑（`unbindStudent`）与临时账号认领（`claimTempUserId`）。自动绑定遇到多候选、已占用、学号冲突或已绑定姓名不一致时写入 `userbind.classsignin_conflicts`，由管理员通过 `accept_classsignin`、`bind_uid`、`keep_unbound`、`keep_local` 或 `dismiss` 人工裁决。
+- 本地组双向推送与墓碑：开启 `pushEnabled` 后，已同步学校的学校组及勾选 `syncToClassSignin: true` 的教师组按 `syncRevision` / `lastSyncedRevision` / `lastSyncStatus` / `lastSyncSkippedLocalCount` 异步推送（跳过无 `sourceBinding` 的本地学生并记录跳过人数），删除曾推送过的本地组写入 `userbind.classsignin_push_tombstones` 推送归档。
+- 前端与路由边界：`admin_userbind_classsignin.html`（`/admin/userbind/classsignin`）注册于 `packages/ui-next/src/pages/resolver.tsx`，控制台实现在 `packages/ui-next/src/pages/userbind/classsignin-panel.tsx`（保持 `userbind/index.tsx` 既有 9 个 `<ModuleWorkspace>` 契约不变）；`userbind/index.tsx` 与 `userbind/teacher-groups.tsx` 对同步相关可选字段做严格 `unknown` 收窄并按开关渲染，同步关闭或缺字段时 100% 保留原有界面与全部既有单测/设计门禁。
+

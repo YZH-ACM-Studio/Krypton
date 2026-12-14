@@ -639,7 +639,7 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
                 Body(BODY_OPTIONS),
             );
         }
-        this.router.use((c, next) => executeMiddlewareStack(c, [...this.handlerLayers, { name: 'logic', func: next }]).catch(console.error));
+        this.router.use((c, next) => executeMiddlewareStack(c, [...this.handlerLayers, { name: 'logic', func: next }]));
         this.server.use((c) =>
             executeMiddlewareStack(c, [
                 ...this.serverLayers,

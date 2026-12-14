@@ -97,9 +97,17 @@ export async function apply(ctx: HydroContext) {
     ctx.effect(() => {
         const taskConsumer = TaskModel.consume({ type: 'judge' }, handle, false, parallelism);
         collectInfo();
-        const dispose = ctx.on('system/setting', () => {
-            taskConsumer.setConcurrency(getConfig('parallelism'));
-            collectInfo();
+        const dispose = ctx.on('system/setting', (args?: Record<string, any>) => {
+            if (!args || typeof args !== 'object') return;
+            const langChanged = Object.hasOwn(args, 'hydrooj.langs');
+            const judgeConfigChanged = Object.hasOwn(args, 'config')
+                || Object.keys(args).some((key) => key.startsWith('hydrojudge.') || key === 'parallelism');
+            if (judgeConfigChanged) {
+                taskConsumer.setConcurrency(getConfig('parallelism'));
+            }
+            if (langChanged || judgeConfigChanged) {
+                collectInfo();
+            }
         });
         return () => {
             taskConsumer.destroy();

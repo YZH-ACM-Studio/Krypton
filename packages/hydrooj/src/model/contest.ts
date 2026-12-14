@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
@@ -1547,10 +1548,99 @@ export async function getRelated(domainId: string, pid: number, rule?: string) {
     return await document.getMulti(domainId, document.TYPE_CONTEST, { pids: pid, rule: rule || { $in: rules } }).toArray();
 }
 
-export async function addBalloon(domainId: string, tid: ObjectId, uid: number, rid: ObjectId, pid: number, contestTeamId?: ObjectId) {
+export interface PendingBalloonTask {
+    domainId: string;
+    tid: ObjectId;
+    uid: number;
+    rid: ObjectId;
+    pid: number;
+    contestTeamId?: ObjectId;
+}
+
+export interface BalloonWaitOptions {
+    pollIntervalMs?: number;
+    maxWaitMs?: number;
+    maxAttempts?: number;
+}
+
+const DEFAULT_BALLOON_WAIT_OPTIONS: Required<BalloonWaitOptions> = {
+    pollIntervalMs: 500,
+    maxWaitMs: 30_000,
+    maxAttempts: 60,
+};
+
+let activeBalloonWaitOptions: Required<BalloonWaitOptions> = { ...DEFAULT_BALLOON_WAIT_OPTIONS };
+
+export function configureBalloonWait(options: BalloonWaitOptions | null) {
+    activeBalloonWaitOptions = options
+        ? {
+              pollIntervalMs: options.pollIntervalMs ?? DEFAULT_BALLOON_WAIT_OPTIONS.pollIntervalMs,
+              maxWaitMs: options.maxWaitMs ?? DEFAULT_BALLOON_WAIT_OPTIONS.maxWaitMs,
+              maxAttempts: options.maxAttempts ?? DEFAULT_BALLOON_WAIT_OPTIONS.maxAttempts,
+          }
+        : { ...DEFAULT_BALLOON_WAIT_OPTIONS };
+}
+
+type BalloonScheduler = (job: PendingBalloonTask) => void;
+const deferredBalloonScheduler = new AsyncLocalStorage<BalloonScheduler>();
+const pendingBackgroundBalloons = new Set<Promise<void>>();
+
+export function runWithBalloonScheduler<T>(scheduler: BalloonScheduler, work: () => Promise<T>): Promise<T> {
+    return deferredBalloonScheduler.run(scheduler, work);
+}
+
+export function enqueueBalloonTask(job: PendingBalloonTask, options?: BalloonWaitOptions): Promise<void> {
+    const task = new Promise<void>((resolve) => {
+        setImmediate(() => {
+            Promise.resolve()
+                .then(() => addBalloon(job.domainId, job.tid, job.uid, job.rid, job.pid, job.contestTeamId, options))
+                .catch((error) => {
+                    logger.error(
+                        'Background addBalloon failed domain=%s tid=%s pid=%d rid=%s error=%o',
+                        job.domainId,
+                        job.tid.toHexString(),
+                        job.pid,
+                        job.rid.toHexString(),
+                        error,
+                    );
+                })
+                .finally(() => {
+                    pendingBackgroundBalloons.delete(task);
+                    resolve();
+                });
+        });
+    });
+    pendingBackgroundBalloons.add(task);
+    return task;
+}
+
+export async function drainPendingBalloons(): Promise<void> {
+    while (pendingBackgroundBalloons.size) {
+        await Promise.all([...pendingBackgroundBalloons]);
+    }
+}
+
+function scheduleBalloon(job: PendingBalloonTask) {
+    const scheduler = deferredBalloonScheduler.getStore();
+    if (scheduler) {
+        scheduler(job);
+        return;
+    }
+    enqueueBalloonTask(job);
+}
+
+export async function addBalloon(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    rid: ObjectId,
+    pid: number,
+    contestTeamId?: ObjectId,
+    options?: BalloonWaitOptions,
+) {
     if (contestTeamId !== undefined && !(contestTeamId instanceof ObjectId)) throw new ValidationError('contestTeamId');
     const identityKey = contestTeamId ? `t:${contestTeamId.toHexString()}` : `u:${uid}`;
-    const balloon = await collBalloon.find({ domainId, tid, pid }).project({ uid: 1, contestTeamId: 1 }).toArray();
+    const balloon = await collBalloon.find({ domainId, tid, pid }).project({ uid: 1, contestTeamId: 1, first: 1 }).toArray();
     if (
         contestTeamId
             ? balloon.some((item) => item.contestTeamId?.equals(contestTeamId))
@@ -1558,23 +1648,89 @@ export async function addBalloon(domainId: string, tid: ObjectId, uid: number, r
     ) {
         return null;
     }
-    let isFirst = !balloon.length;
+    let isFirst = !balloon.some((item) => item.first === true);
     if (isFirst) {
-        let pending: RecordDoc[] = [];
-        do {
-            if (pending.length) await sleep(500);
-            pending = await RecordModel.getMulti(domainId, {
+        const pollIntervalMs = Math.max(0, options?.pollIntervalMs ?? activeBalloonWaitOptions.pollIntervalMs);
+        const maxWaitMs = Math.max(0, options?.maxWaitMs ?? activeBalloonWaitOptions.maxWaitMs);
+        const maxAttempts = Math.max(0, options?.maxAttempts ?? activeBalloonWaitOptions.maxAttempts);
+        const startedAt = Date.now();
+        let attempts = 0;
+
+        const findEarliestAcceptedRid = async (): Promise<ObjectId | null> => {
+            const rows = await RecordModel.getMulti(domainId, {
+                pid,
+                contest: tid,
+                status: STATUS.STATUS_ACCEPTED,
+            })
+                .sort({ _id: 1 })
+                .project({ _id: 1 })
+                .limit(1)
+                .toArray();
+            return rows[0]?._id ?? null;
+        };
+
+        const hasEarlierPending = async (): Promise<boolean> => {
+            const rows = await RecordModel.getMulti(domainId, {
                 pid,
                 contest: tid,
                 _id: { $lt: rid },
                 status: {
-                    $in: [STATUS.STATUS_WAITING, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING, STATUS.STATUS_FETCHED, STATUS.STATUS_ACCEPTED],
+                    $in: [STATUS.STATUS_WAITING, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING, STATUS.STATUS_FETCHED],
                 },
             })
+                .project({ _id: 1 })
                 .limit(1)
                 .toArray();
-        } while (pending.length && !pending.some((i) => i.status === STATUS.STATUS_ACCEPTED));
-        if (pending.some((i) => i.status === STATUS.STATUS_ACCEPTED)) isFirst = false;
+            return rows.length > 0;
+        };
+
+        const hasFirstBalloon = async (): Promise<boolean> => {
+            const existingFirst = await collBalloon.findOne(
+                { domainId, tid, pid, first: true },
+                { projection: { _id: 1 } },
+            );
+            return Boolean(existingFirst);
+        };
+
+        while (true) {
+            const earliestAc = await findEarliestAcceptedRid();
+            if (earliestAc && earliestAc.toHexString() < rid.toHexString()) {
+                isFirst = false;
+                break;
+            }
+            if (attempts > 0 && (await hasFirstBalloon())) {
+                isFirst = false;
+                break;
+            }
+            const pending = await hasEarlierPending();
+            if (!pending) {
+                const confirmedAc = await findEarliestAcceptedRid();
+                if ((confirmedAc && confirmedAc.toHexString() < rid.toHexString()) || (await hasFirstBalloon())) {
+                    isFirst = false;
+                }
+                break;
+            }
+            const elapsedMs = Date.now() - startedAt;
+            if (attempts >= maxAttempts || elapsedMs >= maxWaitMs) {
+                logger.warn(
+                    'First-blood balloon wait timed out domain=%s tid=%s pid=%d rid=%s attempts=%d elapsedMs=%d',
+                    domainId,
+                    tid.toHexString(),
+                    pid,
+                    rid.toHexString(),
+                    attempts,
+                    elapsedMs,
+                );
+                const confirmedAc = await findEarliestAcceptedRid();
+                if ((confirmedAc && confirmedAc.toHexString() < rid.toHexString()) || (await hasFirstBalloon())) {
+                    isFirst = false;
+                }
+                break;
+            }
+            attempts += 1;
+            const remainingMs = maxWaitMs - elapsedMs;
+            await sleep(Math.min(pollIntervalMs, Math.max(0, remainingMs)));
+        }
     }
     const newBdoc = {
         _id: rid,
@@ -1629,7 +1785,8 @@ function legacyContestStats(tdoc: Tdoc, journal: unknown[]) {
 }
 
 export async function updateStatus(domainId: string, tid: ObjectId, uid: number, rid: ObjectId, pid: number, result: Partial<RecordDoc> & { manual?: boolean } = {}) {
-    return await withContestTeamBoundary(domainId, tid, async () => {
+    let pendingBalloon: PendingBalloonTask | null = null;
+    const updatedStatus = await withContestTeamBoundary(domainId, tid, async () => {
         const { status = STATUS.STATUS_WAITING, score = 0, subtasks, lang, manual } = result;
         const tdoc = await get(domainId, tid);
         if (storedSetConfigOrNull(tdoc)) {
@@ -1645,10 +1802,10 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
                         || !current.contestTeamId || !current.setRoundId) throw new ValidationError('record');
                     const projected = await projectParticipantStatus(domainId, tid, uid, current.contestTeamId, current.setRoundId);
                     const updated = await contestTeamStatus.updateFromRecord(tdoc, current, () => projected);
-                    if (tdoc.balloon && current.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
-                        await addBalloon(domainId, tid, uid, rid, pid, current.contestTeamId);
-                    }
                     await acknowledgeParticipantStatus(domainId, tid, uid, current.contestTeamId);
+                    if (tdoc.balloon && current.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
+                        pendingBalloon = { domainId, tid, uid, rid, pid, contestTeamId: current.contestTeamId };
+                    }
                     return updated;
                 }
                 if (incoming.contestTeamId) throw new ValidationError('contestTeamId');
@@ -1666,7 +1823,7 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
                 });
                 await acknowledgeParticipantStatus(domainId, tid, uid);
                 if (tdoc.balloon && currentRecord.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
-                    await addBalloon(domainId, tid, uid, rid, pid);
+                    pendingBalloon = { domainId, tid, uid, rid, pid };
                 }
                 return updated;
             });
@@ -1680,11 +1837,10 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             );
             if (!synced.record._id.equals(rid) || synced.record.uid !== uid || synced.record.pid !== pid) throw new ValidationError('record');
             if (tdoc.balloon && synced.record.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
-                await addBalloon(domainId, tid, uid, rid, pid, synced.record.contestTeamId);
+                pendingBalloon = { domainId, tid, uid, rid, pid, contestTeamId: synced.record.contestTeamId };
             }
             return synced.status;
         }
-        if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) await addBalloon(domainId, tid, uid, rid, pid);
         const incomingJournalEntry: ExamJournalEntry = {
             ...(result.setAcceptedAt ? { setAcceptedAt: result.setAcceptedAt } : {}),
             rid,
@@ -1727,9 +1883,13 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             if (!examTsdoc) return (await getStatus(domainId, tid, uid)) || current;
             const examJournal = _getStatusJournal(examTsdoc);
             const examStats = legacyContestStats(tdoc, examJournal);
-            return await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, examTsdoc.rev, { journal: examJournal, ...examStats })
+            const examUpdated = await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, examTsdoc.rev, { journal: examJournal, ...examStats })
                 || (await getStatus(domainId, tid, uid))
                 || examTsdoc;
+            if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
+                pendingBalloon = { domainId, tid, uid, rid, pid };
+            }
+            return examUpdated;
         }
         const tsdoc = await document.revPushStatus(
             tdoc.domainId,
@@ -1742,8 +1902,16 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
         );
         const journal = _getStatusJournal(tsdoc);
         const stats = legacyContestStats(tdoc, journal);
-        return await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
+        const legacyUpdated = await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
+        if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
+            pendingBalloon = { domainId, tid, uid, rid, pid };
+        }
+        return legacyUpdated;
     });
+    if (pendingBalloon) {
+        scheduleBalloon(pendingBalloon);
+    }
+    return updatedStatus;
 }
 
 export async function getListStatus(domainId: string, uid: number, tids: ObjectId[]) {

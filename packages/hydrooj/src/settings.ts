@@ -45,14 +45,33 @@ export class SettingService extends Service {
     async [Service.init]() {
         const payload = await this.ctx.db.collection('system').find({}).toArray();
         this.initialValues = Object.fromEntries(payload.map((v) => [v._id, v.value]));
-        return await this.loadConfig();
+        await this.loadConfig();
+        return this.ctx.on('system/setting', (args) => {
+            if (!args || typeof args !== 'object' || !Object.hasOwn(args, 'config') || typeof args.config !== 'string') return;
+            if (args.config === this.configSource) return;
+            try {
+                this._applyConfigSource(args.config);
+                logger.info('Synchronized config from broadcast');
+            } catch (e) {
+                logger.error('Failed to apply broadcast config', e.message);
+            }
+        });
     }
 
     _applySchema() {
         this.applied = this.settings.length ? Schema.intersect(this.settings)(this.systemConfig) : this.systemConfig;
     }
 
-    async loadConfig() {
+    private _applyConfigSource(source: string) {
+        const nextSource = source || '{}';
+        const parsed = yaml.load(nextSource) ?? {};
+        const nextApplied = this.settings.length ? Schema.intersect(this.settings)(parsed) : parsed;
+        this.configSource = nextSource;
+        this.systemConfig = parsed;
+        this.applied = nextApplied;
+    }
+
+    async loadConfig(broadcast = false) {
         const config = await this.ctx.db.collection('system').findOne(
             { _id: 'config' },
             {
@@ -61,10 +80,9 @@ export class SettingService extends Service {
             },
         );
         try {
-            this.configSource = config?.value || '{}';
-            this.systemConfig = yaml.load(this.configSource);
-            this._applySchema();
-            this.ctx.emit('system/setting', { config: this.configSource });
+            this._applyConfigSource(config?.value || '{}');
+            if (broadcast) this.ctx.broadcast('system/setting', { config: this.configSource });
+            else this.ctx.emit('system/setting', { config: this.configSource });
             logger.info('Successfully loaded config');
         } catch (e) {
             logger.error('Failed to load config', e.message);
@@ -99,7 +117,7 @@ export class SettingService extends Service {
         Schema.intersect(this.settings)(config);
         const value = yaml.dump(config);
         await this.ctx.db.collection('system').updateOne({ _id: 'config' }, { $set: { value } }, { upsert: true });
-        await this.loadConfig();
+        await this.loadConfig(true);
     }
 
     async _actualMigrate(schema: Schema<any>) {

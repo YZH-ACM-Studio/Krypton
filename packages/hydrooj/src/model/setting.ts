@@ -525,6 +525,16 @@ SystemSetting(
 
 export const langs: Record<string, LangConfig> = {};
 
+function replaceLangs(raw: string) {
+    const parsed = parseLang(raw);
+    for (const key of Object.keys(langs)) delete langs[key];
+    Object.assign(langs, parsed);
+    const range: Record<string, string> = {};
+    for (const key in langs) range[key] = langs[key].display;
+    LangSettingNode.range = range;
+    ServerLangSettingNode.range = range;
+}
+
 export const inject = ['db'];
 export async function apply(ctx: Context) {
     logger.info('Ensuring settings');
@@ -541,21 +551,13 @@ export async function apply(ctx: Context) {
         }
     }
     try {
-        Object.assign(langs, parseLang(system.get('hydrooj.langs')));
-        const range = {};
-        for (const key in langs) range[key] = langs[key].display;
-        LangSettingNode.range = range;
-        ServerLangSettingNode.range = range;
+        replaceLangs(system.get('hydrooj.langs'));
     } catch (e) {
         /* Ignore */
     }
     ctx.on('system/setting', (args) => {
-        if (!args.hydrooj?.langs) return;
-        Object.assign(langs, parseLang(args.hydrooj.langs));
-        const range = {};
-        for (const key in langs) range[key] = langs[key].display;
-        LangSettingNode.range = range;
-        ServerLangSettingNode.range = range;
+        if (!args || typeof args !== 'object' || !Object.hasOwn(args, 'hydrooj.langs')) return;
+        replaceLangs(args['hydrooj.langs']);
     });
     ctx.emit('system/setting-loaded');
 }

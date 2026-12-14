@@ -13,9 +13,14 @@
  */
 import { ObjectId } from 'mongodb';
 import { localizedErrorText, Context, Handler, NotFoundError, OplogModel, param, PRIV, Types, ValidationError } from 'hydrooj';
+import { filterRejudgeRecords, type RejudgeRecordCandidate } from '../lib/rejudge-eligibility';
+import { Logger } from '../logger';
+import { STATUS } from '../model/builtin';
 import * as contest from '../model/contest';
 import record from '../model/record';
 import { finalizePaperForUser } from './paper';
+
+const logger = new Logger('handler/admin-paper');
 
 class AdminPaperHandler extends Handler {
     async prepare() {
@@ -23,7 +28,7 @@ class AdminPaperHandler extends Handler {
     }
 }
 
-class ForceUnlockHandler extends AdminPaperHandler {
+export class ForceUnlockHandler extends AdminPaperHandler {
     @param('tid', Types.ObjectId)
     @param('pid', Types.UnsignedInt)
     @param('confirm', Types.String, true)
@@ -35,31 +40,85 @@ class ForceUnlockHandler extends AdminPaperHandler {
                 localizedErrorText`Force-unlock is destructive: it will re-grade existing records. Pass confirm=YES to proceed.`,
             );
         }
+        if ([record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY].some((sentinel) => sentinel?.equals?.(tid))) {
+            throw new ValidationError('tid');
+        }
 
-        // Snapshot existing records for this (tid, pid) before changing anything.
-        const recordColl = (await import('../service/db')).default.collection('record');
-        const snapshot = await recordColl.find({ domainId, contest: tid, pid }).toArray();
+        // Snapshot rejudge candidates for this (tid, pid), excluding canceled,
+        // virtual-contest, hack, and manual-grading records before applying
+        // locked-round / unbound-set eligibility filtering.
+        const candidates = await record
+            .getMulti(domainId, {
+                contest: tid,
+                pid,
+                virtualAttemptId: { $exists: false },
+                status: { $ne: STATUS.STATUS_CANCELED },
+                'files.hack': { $exists: false },
+                manualPending: { $ne: true },
+                manualGrade: { $exists: false },
+            })
+            .project<RejudgeRecordCandidate>({ _id: 1, contest: 1, setRoundId: 1 })
+            .toArray();
+        const { eligible: rdocs, skippedLockedLegacy } = await filterRejudgeRecords(
+            domainId,
+            candidates,
+            { skipEndedContests: false },
+        );
+        const ids = rdocs.map((rdoc) => rdoc._id);
         await OplogModel.log(this, 'paper.force_unlock_snapshot', {
             tid,
             pid,
-            recordCount: snapshot.length,
+            recordCount: candidates.length,
+            eligibleCount: ids.length,
+            skippedLockedLegacy,
         });
 
-        // Re-judge each record. We re-add records as 'rejudge' type using
-        // the existing record.rejudge if available, else flag for re-evaluation.
-        for (const rdoc of snapshot) {
+        if (ids.length) {
+            const priority = await record.submissionPriority(this.user._id, -10000 - ids.length * 5 - 50);
             try {
-                await record.reset(domainId, rdoc._id, true);
-            } catch (e) {
-                // Some record types may not be rejudge-able (e.g. submit_answer).
-                // Log and continue.
+                await record.reset(domainId, ids, true);
+            } catch (error) {
+                logger.error(
+                    'Force-unlock record reset failed domain=%s tid=%s pid=%d actor=%d count=%d error=%o',
+                    domainId,
+                    tid.toHexString(),
+                    pid,
+                    this.user._id,
+                    ids.length,
+                    error,
+                );
+                throw error;
+            }
+            try {
+                const queued = await record.judge(domainId, ids, priority, { detail: false }, { rejudge: true });
+                const queuedCount = queued ? Object.keys(queued).length : 0;
+                if (queuedCount !== ids.length) {
+                    throw new Error(`Force-unlock rejudge enqueue incomplete: expected ${ids.length}, queued ${queuedCount}`);
+                }
+            } catch (error) {
+                logger.error(
+                    'Force-unlock record.judge enqueue failed after reset domain=%s tid=%s pid=%d actor=%d count=%d error=%o',
+                    domainId,
+                    tid.toHexString(),
+                    pid,
+                    this.user._id,
+                    ids.length,
+                    error,
+                );
+                throw error;
             }
         }
 
-        await OplogModel.log(this, 'paper.force_unlock', { tid, pid });
+        await OplogModel.log(this, 'paper.force_unlock', {
+            tid,
+            pid,
+            rejudgedCount: ids.length,
+            skippedLockedLegacy,
+        });
         this.response.body = {
             ok: true,
-            rejudgedCount: snapshot.length,
+            rejudgedCount: ids.length,
+            ...(skippedLockedLegacy > 0 ? { skippedLockedLegacy } : {}),
             note: 'Edit the problem now; records will reflect new grading after rejudge completes.',
         };
     }

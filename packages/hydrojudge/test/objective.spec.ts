@@ -61,4 +61,65 @@ describe('objective judge integration', () => {
             expect(result.result).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0 });
         }
     });
+
+    it('accumulates numeric subtask keys accurately without double-counting the first question', async () => {
+        const config = {
+            answers: {
+                '1-1': ['A', 10, { kind: 'single', choices: ['A', 'B'] }],
+                '1-2': ['B', 20, { kind: 'single', choices: ['A', 'B'] }],
+                '2-1': ['A', 15, { kind: 'single', choices: ['A', 'B'] }],
+                '2-2': ['B', 25, { kind: 'single', choices: ['A', 'B'] }],
+            },
+        };
+        const { result } = await run(config, {
+            '1-1': 'A',
+            '1-2': 'B',
+            '2-1': 'B', // wrong (0)
+            '2-2': 'B', // correct (25)
+        });
+        expect(result.score).to.equal(55);
+        expect(result.status).to.equal(STATUS.STATUS_WRONG_ANSWER);
+        expect(result.subtasks).to.deep.equal({
+            1: { score: 30, status: STATUS.STATUS_ACCEPTED },
+            2: { score: 25, status: STATUS.STATUS_WRONG_ANSWER },
+        });
+    });
+
+    it('accumulates numeric subtask keys starting at index 0 cleanly', async () => {
+        const config = {
+            answers: {
+                '1-0': ['A', 10, { kind: 'single', choices: ['A', 'B'] }],
+                '1-1': ['B', 15, { kind: 'single', choices: ['A', 'B'] }],
+            },
+        };
+        const { result } = await run(config, { '1-0': 'A', '1-1': 'B' });
+        expect(result.score).to.equal(25);
+        expect(result.status).to.equal(STATUS.STATUS_ACCEPTED);
+        expect(result.subtasks).to.deep.equal({
+            1: { score: 25, status: STATUS.STATUS_ACCEPTED },
+        });
+    });
+
+    it('accumulates all non-numeric question keys into subtask 0 with combined status', async () => {
+        const config = {
+            answers: {
+                q1: ['A', 10, { kind: 'single', choices: ['A', 'B'] }],
+                q2: ['B', 20, { kind: 'single', choices: ['A', 'B'] }],
+                q3: ['C', 30, { kind: 'single', choices: ['A', 'B', 'C'] }],
+            },
+        };
+        const allCorrect = await run(config, { q1: 'A', q2: 'B', q3: 'C' });
+        expect(allCorrect.result.score).to.equal(60);
+        expect(allCorrect.result.status).to.equal(STATUS.STATUS_ACCEPTED);
+        expect(allCorrect.result.subtasks).to.deep.equal({
+            0: { score: 60, status: STATUS.STATUS_ACCEPTED },
+        });
+
+        const laterWrong = await run(config, { q1: 'A', q2: 'B', q3: 'A' });
+        expect(laterWrong.result.score).to.equal(30);
+        expect(laterWrong.result.status).to.equal(STATUS.STATUS_WRONG_ANSWER);
+        expect(laterWrong.result.subtasks).to.deep.equal({
+            0: { score: 30, status: STATUS.STATUS_WRONG_ANSWER },
+        });
+    });
 });

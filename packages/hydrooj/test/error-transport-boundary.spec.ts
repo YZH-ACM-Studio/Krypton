@@ -1,5 +1,7 @@
 import { strict as assert } from 'node:assert';
+import http from 'node:http';
 import { describe, it } from 'node:test';
+import { Context as CordisContext } from 'cordis';
 import {
     BadRequestError,
     ConnectionHandler,
@@ -17,6 +19,10 @@ import baseLayer from '@hydrooj/framework/base';
 
 (global as any).Hydro ||= {};
 (global as any).Hydro.model ||= {};
+(global as any).Hydro.ui ||= { inject() {}, getNodes: () => [] };
+(global as any).Hydro.module ||= { hash: {} };
+(global as any).Hydro.locales ||= {};
+(global as any).Hydro.script ||= {};
 
 const createTraceId = () => 'error-transport-boundary-test';
 
@@ -510,5 +516,185 @@ describe('P2.44 secondary-failure 4xx preservation', () => {
         assert.equal(context.response.type, 'text/plain');
         assert.equal(context.body, '题目 P1000 不存在。');
         assert.doesNotMatch(String(context.body), /secret|template path|AggregateError/);
+    });
+});
+
+describe('F05 fail-fast middleware and renderApp boundaries', () => {
+    async function requestHttp(server: http.Server, path: string, accept = 'application/json') {
+        const address = server.address();
+        assert.ok(address && typeof address === 'object');
+        const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+            headers: { accept },
+        });
+        return {
+            status: response.status,
+            contentType: response.headers.get('content-type') || '',
+            text: await response.text(),
+        };
+    }
+
+    it('propagates handlerLayer errors before and after logic to the outer 500 boundary without re-running layers', async () => {
+        const cordis = new CordisContext();
+        const service = new WebService(cordis, {
+            keys: ['test-key'],
+            proxy: false,
+            compress: false,
+            cors: '',
+            upload: '',
+            port: 0,
+            host: '127.0.0.1',
+            xff: '',
+            xhost: '',
+            enableSSE: false,
+        });
+
+        let preCalls = 0;
+        let postCalls = 0;
+        let logicCalls = 0;
+
+        class OkHandler extends Handler {
+            async get() {
+                logicCalls += 1;
+                this.response.body = { ok: true };
+            }
+        }
+
+        // Insert failing handlerLayers ahead of base so rejections escape the router.use stack directly.
+        const handlerLayers = (service as any).handlerLayers as Array<{ name: string; func: Function }>;
+        handlerLayers.unshift({
+            name: 'test-pre-throw',
+            func: async (c: any, next: () => Promise<unknown>) => {
+                if (c.path === '/f05-pre-throw') {
+                    preCalls += 1;
+                    throw new Error('pre-layer secret=topsecret');
+                }
+                await next();
+            },
+        });
+        handlerLayers.unshift({
+            name: 'test-post-throw',
+            func: async (c: any, next: () => Promise<unknown>) => {
+                if (c.path === '/f05-post-throw') {
+                    postCalls += 1;
+                    await next();
+                    throw new Error('post-layer secret=topsecret');
+                }
+                await next();
+            },
+        });
+
+        service.Route('f05_pre', '/f05-pre-throw', OkHandler);
+        service.Route('f05_post', '/f05-post-throw', OkHandler);
+
+        const server = http.createServer(service.server.callback());
+        await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+        try {
+            const preRes = await requestHttp(server, '/f05-pre-throw', 'application/json');
+            assert.equal(preRes.status, 500);
+            assert.equal(preCalls, 1, 'pre-throw handlerLayer must not re-run on fallback stack');
+            assert.equal(logicCalls, 0, 'route logic must not run when pre handlerLayer throws');
+            assert.match(preRes.text, /SystemError/);
+            assert.doesNotMatch(preRes.text, /topsecret|pre-layer/);
+
+            const postRes = await requestHttp(server, '/f05-post-throw', 'application/json');
+            assert.equal(postRes.status, 500);
+            assert.equal(postCalls, 1, 'post-throw handlerLayer must not re-run on fallback stack');
+            assert.equal(logicCalls, 1, 'route logic should have executed once before post-throw');
+            assert.match(postRes.text, /SystemError/);
+            assert.doesNotMatch(postRes.text, /topsecret|post-layer/);
+        } finally {
+            await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+            // Clean up routes/layers added onto module-scoped singleton koa/router.
+            handlerLayers.splice(0, 2);
+            service.server.middleware.length = 0;
+            service.router.stack.length = 0;
+        }
+    });
+
+    it('lets ui-next renderApp fail fast on serialization errors and return a safe 500 without leaking raw details', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const uiNextPath = require.resolve('../../ui-next/index.ts');
+        const prevUiNext = require.cache[uiNextPath];
+        let applyUiNext: typeof import('../../ui-next/index').apply;
+        try {
+            delete require.cache[uiNextPath];
+            Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === uiNextPath && request === 'hydrooj') {
+                    return { PERM: {}, PRIV: {}, ProblemModel: { canBrowseProblemBank: () => false } };
+                }
+                return originalLoad.call(this, request, parent, isMain);
+            };
+            ({ apply: applyUiNext } = require(uiNextPath));
+        } finally {
+            Module._load = originalLoad;
+            if (prevUiNext) require.cache[uiNextPath] = prevUiNext;
+            else delete require.cache[uiNextPath];
+        }
+
+        let registeredRenderer: { render: (name: string, args: Record<string, any>, context: Record<string, any>) => Promise<string> } | null = null;
+        const prevDev = process.env.DEV;
+        const prevCli = process.env.HYDRO_CLI;
+        const prevReleaseDir = process.env.KRYPTON_UI_RELEASE_DIR;
+        delete process.env.DEV;
+        delete process.env.HYDRO_CLI;
+        delete process.env.KRYPTON_UI_RELEASE_DIR;
+        try {
+            await applyUiNext({
+                server: {
+                    registerRenderer(_name: string, renderer: any) {
+                        registeredRenderer = renderer;
+                    },
+                },
+            } as any);
+        } finally {
+            if (prevDev !== undefined) process.env.DEV = prevDev;
+            if (prevCli !== undefined) process.env.HYDRO_CLI = prevCli;
+            if (prevReleaseDir !== undefined) process.env.KRYPTON_UI_RELEASE_DIR = prevReleaseDir;
+        }
+
+        assert.ok(registeredRenderer, 'ui-next renderer should be registered');
+        const unserializableArgs: Record<string, any> = {
+            broken: {
+                toJSON() {
+                    throw new Error('serialization boom secret_token=abc123');
+                },
+            },
+        };
+
+        const mockHandler = {
+            domain: { _id: 'system', name: 'Test' },
+            user: { _id: 0, hasPerm: () => false, hasPriv: () => false },
+            request: { path: '/p', originalPath: '/p', query: {}, headers: {} },
+            response: { addHeader() {} },
+            UiContext: {},
+            translate: (s: string) => s,
+        };
+
+        await assert.rejects(
+            registeredRenderer!.render('problem_main.html', unserializableArgs, { handler: mockHandler }),
+            /serialization boom/,
+        );
+
+        const logs: unknown[][] = [];
+        const layer = baseLayer({ error: (...values: unknown[]) => logs.push(values) }, null, null);
+        const context = fakeKoaContext('text/html');
+        await layer(context as never, async () => {
+            context.handler = {
+                resolveErrorTransport(error: unknown) {
+                    return resolve(error);
+                },
+                async renderHTML(template: string, body: Record<string, any>) {
+                    return registeredRenderer!.render(template, body, { handler: mockHandler });
+                },
+            };
+            context.HydroContext!.response.template = 'problem_main.html';
+            context.HydroContext!.response.body = unserializableArgs;
+        });
+
+        assert.equal(context.response.status, 500);
+        assert.doesNotMatch(String(context.body), /_serializationError|secret_token|serialization boom/);
+        assert.match(String(context.body), /error-transport-boundary-test/);
+        assert.ok(logs.some((entry) => String(entry[0]).includes('error-transport-boundary-test')));
     });
 });

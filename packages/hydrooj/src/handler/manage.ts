@@ -1,6 +1,7 @@
 import { exec } from 'child_process';
 import { inspect } from 'util';
 import * as yaml from 'js-yaml';
+import { isEqual } from 'lodash';
 import Schema from 'schemastery';
 import { localizeErrorParameter, NotLaunchedByPM2Error, ValidationError } from '../error';
 import { Logger } from '../logger';
@@ -129,7 +130,7 @@ class SystemScriptHandler extends SystemHandler {
     }
 }
 
-class SystemSettingHandler extends SystemHandler {
+export class SystemSettingHandler extends SystemHandler {
     @requireSudo
     async get() {
         this.response.template = 'manage_setting.html';
@@ -142,28 +143,63 @@ class SystemSettingHandler extends SystemHandler {
 
     @requireSudo
     async post(args: any) {
-        const tasks = [];
         const booleanKeys = args.booleanKeys || {};
         delete args.booleanKeys;
-        for (const key in args) {
-            if (typeof args[key] === 'object') {
-                for (const subkey in args[key]) {
-                    const val = set(`${key}.${subkey}`, args[key][subkey]);
-                    if (val !== undefined) {
-                        tasks.push(system.set(`${key}.${subkey}`, val));
+        const nextValues = new Map<string, any>();
+        const collectValues = (obj: Record<string, any>, prefix = '') => {
+            for (const key of Object.keys(obj)) {
+                const raw = obj[key];
+                const fullKey = prefix ? `${prefix}.${key}` : key;
+                if (raw && typeof raw === 'object' && !Array.isArray(raw) && !setting.SYSTEM_SETTINGS_BY_KEY[fullKey]) {
+                    collectValues(raw, fullKey);
+                } else if (prefix || setting.SYSTEM_SETTINGS_BY_KEY[fullKey]) {
+                    const val = set(fullKey, raw);
+                    if (val !== undefined) nextValues.set(fullKey, val);
+                }
+            }
+        };
+        const hasSubmitted = (obj: any, fullKey: string) => {
+            if (obj && typeof obj === 'object' && Object.hasOwn(obj, fullKey) && obj[fullKey]) return true;
+            let cursor = obj;
+            for (const part of fullKey.split('.')) {
+                if (!cursor || typeof cursor !== 'object') return false;
+                cursor = cursor[part];
+            }
+            return Boolean(cursor);
+        };
+        const collectBooleanKeys = (obj: Record<string, any>, prefix = '') => {
+            for (const key of Object.keys(obj)) {
+                const raw = obj[key];
+                const fullKey = prefix ? `${prefix}.${key}` : key;
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    collectBooleanKeys(raw, fullKey);
+                } else {
+                    const def = setting.SYSTEM_SETTINGS_BY_KEY[fullKey];
+                    if (def?.type === 'boolean' && !(def.flag & setting.FLAG_DISABLED) && !hasSubmitted(args, fullKey)) {
+                        nextValues.set(fullKey, false);
                     }
                 }
             }
-        }
-        for (const key in booleanKeys) {
-            if (typeof booleanKeys[key] === 'object') {
-                for (const subkey in booleanKeys[key]) {
-                    if (!args[key]?.[subkey]) tasks.push(system.set(`${key}.${subkey}`, false));
-                }
+        };
+        if (args && typeof args === 'object') collectValues(args);
+        if (booleanKeys && typeof booleanKeys === 'object') collectBooleanKeys(booleanKeys);
+
+        const updates: Array<[string, any]> = [];
+        for (const [fullKey, val] of nextValues) {
+            const current = system.get(fullKey);
+            const effectiveCurrent = current !== undefined ? current : setting.SYSTEM_SETTINGS_BY_KEY[fullKey]?.value;
+            if (!isEqual(effectiveCurrent, val)) {
+                updates.push([fullKey, val]);
             }
         }
-        await Promise.all(tasks);
-        this.ctx.broadcast('system/setting', args);
+        if (updates.length) {
+            const persisted = await Promise.all(
+                updates.map(async ([fullKey, val]) => [fullKey, await system.set(fullKey, val, false)] as const),
+            );
+            const diff: Record<string, any> = {};
+            for (const [fullKey, val] of persisted) diff[fullKey] = val;
+            this.ctx.broadcast('system/setting', diff);
+        }
         this.back();
     }
 }

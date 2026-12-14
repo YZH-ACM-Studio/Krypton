@@ -35,11 +35,9 @@ export async function judge({ next, end, config, code }: Context) {
             const caseId = numeric ? parts[1] : key;
             totalScore += score;
             totalStatus = Math.max(totalStatus, status);
-            subtasks[subtaskId] ||= { score, status };
-            if (numeric && subtasks[subtaskId].status && parts[1]) {
-                subtasks[subtaskId].score += score;
-                subtasks[subtaskId].status = Math.max(subtasks[subtaskId].status, status);
-            }
+            subtasks[subtaskId] ||= { score: 0, status };
+            subtasks[subtaskId].score += score;
+            subtasks[subtaskId].status = Math.max(subtasks[subtaskId].status, status);
             next({
                 case: {
                     subtaskId,

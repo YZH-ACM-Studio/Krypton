@@ -647,15 +647,7 @@ async function renderApp(
   context.handler?.response?.addHeader?.('Expires', '0');
 
   const bootstrap = buildBootstrap(templateName, args, context);
-  let serializedBootstrap: string;
-  try {
-    serializedBootstrap = escapeForScript(bootstrap, context.handler);
-  } catch (e) {
-    console.error('[ui-next] Failed to serialize bootstrap for', templateName, e);
-    // Fallback: strip page data to avoid total failure
-    bootstrap.page.data = { _serializationError: String(e) };
-    serializedBootstrap = escapeForScript(bootstrap, context.handler);
-  }
+  const serializedBootstrap = escapeForScript(bootstrap, context.handler);
 
   if (vite) {
     const template = applyReplacements(readTemplate(), {

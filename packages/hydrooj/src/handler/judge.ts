@@ -246,7 +246,18 @@ export class JudgeResultCallbackContext {
 
     end(body?: Partial<JudgeResultBody>, onlyIfUnjudged = false) {
         return this.enqueue('end', async () => {
-            this.completion.resolve(body ? await this._end(body, onlyIfUnjudged) : null);
+            const deferredBalloons: contest.PendingBalloonTask[] = [];
+            const execute = () => (body ? this._end(body, onlyIfUnjudged) : Promise.resolve(null));
+            try {
+                const rdoc = typeof contest.runWithBalloonScheduler === 'function'
+                    ? await contest.runWithBalloonScheduler((job) => deferredBalloons.push(job), execute)
+                    : await execute();
+                this.completion.resolve(rdoc);
+            } finally {
+                if (deferredBalloons.length && typeof contest.enqueueBalloonTask === 'function') {
+                    for (const job of deferredBalloons) contest.enqueueBalloonTask(job);
+                }
+            }
         });
     }
 
@@ -373,7 +384,8 @@ export class JudgeConnectionHandler extends ConnectionHandler {
     }
 
     @subscribe('system/setting')
-    sendLanguageConfig() {
+    sendLanguageConfig(args?: Record<string, any>) {
+        if (args && !Object.hasOwn(args, 'hydrooj.langs')) return;
         this.send({ language: setting.langs });
     }
 

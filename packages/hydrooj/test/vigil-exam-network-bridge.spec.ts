@@ -149,35 +149,31 @@ describe('Vigil exam network bridge', () => {
         );
     });
 
-    it('retries the same idempotent request after a lost response', async () => {
+    it('performs a single POST on 502 (retries=1) and supports explicit idempotent recovery', async () => {
         let calls = 0;
         const bodies: string[] = [];
         await withBridge(
             async (_input, init) => {
                 calls += 1;
                 bodies.push(String(init?.body));
-                if (calls === 1) throw new TypeError('connection reset after dispatch');
+                if (calls === 1) return new Response('bad gateway', { status: 502 });
                 return new Response(JSON.stringify(validProjection()), { status: 200 });
             },
             async (bridge) => {
-                const projection = validProjection();
-                await bridge.dispatchExamNetworkOnVigil({
-                    requestId: projection.requestId,
-                    idempotencyKey: projection.idempotencyKey,
-                    domainId: projection.domainId,
-                    eventId: projection.eventId,
-                    executionId: projection.executionId,
-                    executionRevision: projection.executionRevision,
-                    operation: projection.operation as 'apply',
-                    activityId: projection.activityId,
-                    networkPolicyRevision: projection.networkPolicyRevision,
-                    policyRef: projection.policyRef,
-                    targetRef: projection.targetRef,
-                    endpointIds: ['ep_one'],
-                    startAt: '2026-08-11T06:00:00.000Z',
-                    hardEndAt: projection.hardEndAt,
-                    policy: { hosts: ['oj.example.edu'], ips: [], ports: [443] },
+                let firstError: unknown;
+                try {
+                    await bridge.dispatchExamNetworkOnVigil(validRequest());
+                } catch (caught) {
+                    firstError = caught;
+                }
+                expect(calls).to.equal(1);
+                expect(bridge.classifyVigilBridgeFailure(firstError)).to.include({
+                    deliveryUnknown: true,
+                    reason: 'vigil_delivery_unknown',
+                    httpStatus: 502,
                 });
+                const recovered = await bridge.dispatchExamNetworkOnVigil(validRequest());
+                expect(recovered.requestId).to.equal(validRequest().requestId);
                 expect(calls).to.equal(2);
                 expect(bodies[0]).to.equal(bodies[1]);
             },
@@ -280,6 +276,74 @@ describe('Vigil exam network bridge', () => {
                     error = caught as Error;
                 }
                 expect(error?.message).to.include('did not match');
+            },
+        );
+    });
+
+    it('accepts benign additive fields on network preflight while failing closed on sensitive keys', async () => {
+        await withBridge(
+            async () =>
+                new Response(
+                    JSON.stringify({
+                        ready: true,
+                        serverBuild: '0.8.5',
+                        items: [
+                            {
+                                endpointId: 'ep_requested',
+                                ready: true,
+                                reason: 'ready',
+                                credentialStatus: 'active',
+                                online: true,
+                                compatible: true,
+                                serviceVersion: '0.8.5',
+                                protocolVersion: 3,
+                                hostname: 'lab-01',
+                                capabilities: [{ name: 'network.policy', version: 1, commands: ['apply_network_policy'], featureFlag: true }],
+                                networkPolicyState: null,
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                ),
+            async (bridge) => {
+                const items = await bridge.preflightExamNetworkOnVigil(['ep_requested']);
+                expect(items).to.have.length(1);
+                expect(items[0].endpointId).to.equal('ep_requested');
+                expect('hostname' in items[0]).to.equal(false);
+            },
+        );
+
+        await withBridge(
+            async () =>
+                new Response(
+                    JSON.stringify({
+                        ready: true,
+                        items: [
+                            {
+                                endpointId: 'ep_requested',
+                                ready: true,
+                                reason: 'ready',
+                                credentialStatus: 'active',
+                                online: true,
+                                compatible: true,
+                                serviceVersion: '0.8.5',
+                                protocolVersion: 2,
+                                serviceToken: 'must-fail-closed',
+                                capabilities: [{ name: 'network.policy', version: 1, commands: ['apply_network_policy'] }],
+                                networkPolicyState: null,
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                ),
+            async (bridge) => {
+                let error: Error | null = null;
+                try {
+                    await bridge.preflightExamNetworkOnVigil(['ep_requested']);
+                } catch (caught) {
+                    error = caught as Error;
+                }
+                expect(error?.message).to.include('malformed');
             },
         );
     });

@@ -139,19 +139,32 @@ test('prelogin retry preflight preserves and verifies the exact ticket-session c
     );
 });
 
-test('prelogin dispatch retries an identical idempotent body and rejects projection identity drift', async () => {
+test('prelogin dispatch performs a single POST per call (retries=1), supports explicit idempotent recovery, and rejects projection identity drift', async () => {
     let calls = 0;
     const bodies: string[] = [];
     await withBridge(
         async (_input, init) => {
             calls += 1;
             bodies.push(String(init?.body));
-            if (calls === 1) throw new TypeError('response lost');
+            if (calls === 1) return new Response('bad gateway', { status: 502 });
             return new Response(JSON.stringify(projection()), { status: 200 });
         },
         async (bridge) => {
-            const result = await bridge.dispatchExamPreloginOnVigil(request());
-            assert.equal(result.items[0].commandId, 'prelogin_command_1');
+            let firstError: unknown;
+            try {
+                await bridge.dispatchExamPreloginOnVigil(request());
+            } catch (error) {
+                firstError = error;
+            }
+            assert.equal(calls, 1);
+            assert.deepEqual(bridge.classifyVigilBridgeFailure(firstError), {
+                deliveryUnknown: true,
+                reason: 'vigil_delivery_unknown',
+                errorName: 'VigilHttpError',
+                httpStatus: 502,
+            });
+            const recovered = await bridge.dispatchExamPreloginOnVigil(request());
+            assert.equal(recovered.items[0].commandId, 'prelogin_command_1');
             assert.equal(calls, 2);
             assert.equal(bodies[0], bodies[1]);
         },
@@ -163,6 +176,39 @@ test('prelogin dispatch retries an identical idempotent body and rejects project
         async () => new Response(JSON.stringify(drift), { status: 200 }),
         async (bridge) => {
             await assert.rejects(bridge.dispatchExamPreloginOnVigil(request()), /malformed|match/i);
+        },
+    );
+});
+
+test('prelogin retry performs a single POST on 502 (retries=1)', async () => {
+    let calls = 0;
+    await withBridge(
+        async () => {
+            calls += 1;
+            return new Response('bad gateway', { status: 502 });
+        },
+        async (bridge) => {
+            await assert.rejects(
+                bridge.retryExamPreloginOnVigil({
+                    schemaVersion: 1,
+                    requestId: 'prelogin_retry_1',
+                    idempotencyKey: 'exam-prelogin-retry:64b200000000000000000001:prelogin_retry_1',
+                    batchId: '64b200000000000000000001',
+                    originalRequestId: 'prelogin_request_1',
+                    expectedProjectionRevision: 1,
+                    ticketIds: ['64b200000000000000000004'],
+                    tickets: [
+                        {
+                            ticketId: '64b200000000000000000004',
+                            ticketDigest: 'b'.repeat(64),
+                            expiresAt: '2026-08-12T01:05:00.000Z',
+                            resumeSessionId: null,
+                        },
+                    ],
+                }),
+                /502/,
+            );
+            assert.equal(calls, 1);
         },
     );
 });
@@ -262,5 +308,182 @@ test('monitoring preflight rejects endpoint identity drift and malformed warning
     await withBridge(
         async () => new Response(JSON.stringify(response('ep_one', [{ kind: 'monitoring_failed', reason: 'failed', extra: true }])), { status: 200 }),
         async (bridge) => assert.rejects(bridge.preflightExamMonitoringOnVigil(['ep_one']), /malformed/i),
+    );
+});
+
+test('monitoring and prelogin preflight accept extra commands, protocolVersion >= 2, and benign additive fields while failing closed on sensitive keys', async () => {
+    await withBridge(
+        async () =>
+            new Response(
+                JSON.stringify({
+                    ready: true,
+                    serverVersion: '0.9.0',
+                    items: [
+                        {
+                            endpointId: 'ep_one',
+                            ready: true,
+                            reason: 'ready',
+                            credentialStatus: 'active',
+                            online: true,
+                            compatible: true,
+                            serviceVersion: '0.8.5',
+                            protocolVersion: 3,
+                            hostname: 'lab-pc-01',
+                            capabilities: [
+                                {
+                                    name: 'exam.monitoring',
+                                    version: 1,
+                                    commands: ['start_monitoring', 'stop_monitoring', 'get_monitoring_status', 'extra_probe'],
+                                    extraMeta: 'ok',
+                                },
+                            ],
+                            monitoringState: { state: 'active' },
+                            warnings: [],
+                        },
+                    ],
+                }),
+                { status: 200 },
+            ),
+        async (bridge) => {
+            const items = await bridge.preflightExamMonitoringOnVigil(['ep_one']);
+            assert.equal(items[0].ready, true);
+            assert.equal(items[0].protocolVersion, 3);
+            assert.equal('hostname' in items[0], false);
+            assert.equal('extraMeta' in items[0].capabilities[0], false);
+        },
+    );
+
+    await withBridge(
+        async () =>
+            new Response(
+                JSON.stringify({
+                    ready: true,
+                    items: [
+                        {
+                            endpointId: 'ep_one',
+                            online: true,
+                            compatible: true,
+                            serviceVersion: '0.8.5',
+                            protocolVersion: 3,
+                            hostname: 'lab-pc-01',
+                            capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin', 'extra_cmd'] }],
+                            activeSessionId: null,
+                            resumableSessionId: null,
+                            reason: 'ready',
+                        },
+                    ],
+                }),
+                { status: 200 },
+            ),
+        async (bridge) => {
+            const items = await bridge.preflightExamPreloginOnVigil([{ endpointId: 'ep_one', uid: 42, contestId: '64b200000000000000000005' }]);
+            assert.equal(items[0].protocolVersion, 3);
+            assert.equal('hostname' in items[0], false);
+        },
+    );
+
+    const sensitivePayloads = [
+        {
+            ready: true,
+            dashboardToken: 'leaked',
+            items: [
+                {
+                    endpointId: 'ep_one',
+                    online: true,
+                    compatible: true,
+                    serviceVersion: '0.8.5',
+                    protocolVersion: 2,
+                    capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin'] }],
+                    activeSessionId: null,
+                    resumableSessionId: null,
+                    reason: 'ready',
+                },
+            ],
+        },
+        {
+            ready: true,
+            items: [
+                {
+                    endpointId: 'ep_one',
+                    online: true,
+                    compatible: true,
+                    serviceVersion: '0.8.5',
+                    protocolVersion: 2,
+                    meta: { accessToken: 'leaked-nested' },
+                    capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin'] }],
+                    activeSessionId: null,
+                    resumableSessionId: null,
+                    reason: 'ready',
+                },
+            ],
+        },
+        {
+            ready: true,
+            items: [
+                {
+                    endpointId: 'ep_one',
+                    online: true,
+                    compatible: true,
+                    serviceVersion: '0.8.5',
+                    protocolVersion: 2,
+                    ticket: 'KPT1.leaked',
+                    capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin'] }],
+                    activeSessionId: null,
+                    resumableSessionId: null,
+                    reason: 'ready',
+                },
+            ],
+        },
+    ];
+    for (const bad of sensitivePayloads) {
+        await withBridge(
+            async () => new Response(JSON.stringify(bad), { status: 200 }),
+            async (bridge) => {
+                await assert.rejects(
+                    bridge.preflightExamPreloginOnVigil([{ endpointId: 'ep_one', uid: 42, contestId: '64b200000000000000000005' }]),
+                    /malformed/i,
+                );
+            },
+        );
+    }
+
+    await withBridge(
+        async () =>
+            new Response(
+                JSON.stringify({
+                    ready: true,
+                    items: [
+                        {
+                            endpointId: 'ep_one',
+                            ready: true,
+                            reason: 'ready',
+                            credentialStatus: 'active',
+                            online: true,
+                            compatible: true,
+                            serviceVersion: '0.8.5',
+                            protocolVersion: 2,
+                            clientSecret: 'must-fail-closed',
+                            capabilities: [
+                                { name: 'exam.monitoring', version: 1, commands: ['start_monitoring', 'stop_monitoring', 'get_monitoring_status'] },
+                            ],
+                            monitoringState: { state: 'active' },
+                            warnings: [],
+                        },
+                    ],
+                }),
+                { status: 200 },
+            ),
+        async (bridge) => {
+            await assert.rejects(bridge.preflightExamMonitoringOnVigil(['ep_one']), /malformed/i);
+        },
+    );
+});
+
+test('vigil-bridge no longer exports dead generateOneShotToken', async () => {
+    await withBridge(
+        async () => new Response('{}', { status: 200 }),
+        async (bridge) => {
+            assert.equal('generateOneShotToken' in bridge, false);
+        },
     );
 });

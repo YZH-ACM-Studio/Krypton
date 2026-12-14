@@ -9,6 +9,8 @@
  * even when faced with unknown tokens.
  */
 
+import type { BadgeTone } from '@/components/ui/badge';
+
 const EVENT_TYPE_ZH: Record<string, string> = {
   // 8-class detection (PROCTOR_MONITORING_DESIGN §7.1)
   process_started_unauthorized: '未授权进程启动',
@@ -88,4 +90,38 @@ export function translateEventType(token: string | null | undefined): string {
 export function translateSeverity(token: string | null | undefined): string {
   if (!token) return '提示';
   return SEVERITY_ZH[token.toLowerCase()] || token;
+}
+
+export interface VigilSeverityPresentation {
+  tone: BadgeTone;
+  badgeVariant: 'soft' | 'outline' | 'solid';
+  dotClass: string;
+  label: string;
+}
+
+const SEVERITY_PRESENTATION: Record<string, Omit<VigilSeverityPresentation, 'label'>> = {
+  info: { tone: 'neutral', badgeVariant: 'outline', dotClass: 'bg-fg-subtle' },
+  low: { tone: 'neutral', badgeVariant: 'outline', dotClass: 'bg-fg-subtle' },
+  warning: { tone: 'warning', badgeVariant: 'solid', dotClass: 'bg-warning' },
+  medium: { tone: 'warning', badgeVariant: 'solid', dotClass: 'bg-warning' },
+  error: { tone: 'orange', badgeVariant: 'soft', dotClass: 'bg-orange' },
+  high: { tone: 'orange', badgeVariant: 'soft', dotClass: 'bg-orange' },
+  critical: { tone: 'danger', badgeVariant: 'soft', dotClass: 'bg-danger' },
+};
+
+const DEFAULT_SEVERITY_PRESENTATION: Omit<VigilSeverityPresentation, 'label'> = {
+  tone: 'neutral',
+  badgeVariant: 'outline',
+  dotClass: 'bg-fg-subtle',
+};
+
+/**
+ * Shared severity styling and label mapping across Vigil event table, student
+ * detail sheet, and event detail dialog. Covers both legacy GUI watcher enums
+ * (`warning`/`error`) and canonical ExamShell enums (`medium`/`high`/`critical`).
+ */
+export function getVigilSeverityPresentation(severity: string | null | undefined): VigilSeverityPresentation {
+  const key = (severity ?? '').toLowerCase();
+  const base = SEVERITY_PRESENTATION[key] ?? DEFAULT_SEVERITY_PRESENTATION;
+  return { ...base, label: translateSeverity(severity) };
 }

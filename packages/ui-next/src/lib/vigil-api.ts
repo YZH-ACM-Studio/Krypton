@@ -368,19 +368,6 @@ export interface VigilStudentEvent {
   screenshotId?: string | null;
 }
 
-export interface VigilStudentScreenshot {
-  screenshotId: string;
-  machineId: string;
-  url: string;
-  thumbUrl: string;
-  width?: number;
-  height?: number;
-  ts: string;
-  reasonTag?: 'scheduled' | 'event' | 'command';
-  eventId?: string | null;
-  commandId?: string | null;
-}
-
 export interface VigilRecording {
   recordingId: string;
   machineId: string;
@@ -500,21 +487,6 @@ export async function executeRecordingDelete(
   return await response.json() as RecordingDeleteResult;
 }
 
-export interface VigilAuditEntry {
-  id: string;
-  contestId: string;
-  actor: { uid: number; displayName: string };
-  targetMachineId?: string;
-  targetUid?: number;
-  command: string;
-  payload?: unknown;
-  reason?: string;
-  ts: string;
-  result: 'ok' | 'timeout' | 'client_offline' | 'error';
-  errorMessage?: string;
-  resultedAt?: string;
-}
-
 export function proctorTarget(student: VigilStudentCard) {
   return { targetMachineId: student.machineId, expectedSessionId: student.examSessionId };
 }
@@ -533,6 +505,11 @@ export type ProctorCommand = {
 
 export type ProctorCommandRequest = ProctorCommand & { contestId: string };
 
+export interface ProctorSkippedTarget {
+  machine_id: string;
+  reason: string;
+}
+
 export interface ProctorCommandResponse {
   /** Command IDs correspond positionally to targets. */
   command_ids: string[];
@@ -543,10 +520,24 @@ export interface ProctorCommandResponse {
   failed: string[];
   unknown: string[];
   skipped: number;
+  skipped_targets?: ProctorSkippedTarget[];
 }
 
 function isIdList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((id) => typeof id === 'string' && id.length > 0) && new Set(value).size === value.length;
+}
+
+function parseSkippedTargets(value: unknown): ProctorSkippedTarget[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new TypeError('监考命令响应中的跳过目标格式无效');
+  const parsed: ProctorSkippedTarget[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.machine_id !== 'string' || !item.machine_id || typeof item.reason !== 'string' || !item.reason) {
+      throw new TypeError('监考命令响应中的跳过目标格式无效');
+    }
+    parsed.push({ machine_id: item.machine_id, reason: item.reason });
+  }
+  return parsed;
 }
 
 export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise<ProctorCommandResponse> {
@@ -563,6 +554,7 @@ export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise
   if (!isIdList(pushed) || !isIdList(offline) || !isIdList(failed) || !isIdList(uncertain)) {
     throw new TypeError('监考命令响应缺少推送结果');
   }
+  const skippedTargets = parseSkippedTargets(response.skipped_targets);
   const expected = 'retryCommandIds' in body ? body.retryCommandIds.length : targets.length;
   const pending = new Set(targets);
   if (
@@ -573,7 +565,16 @@ export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise
   ) {
     throw new TypeError('监考命令响应中的推送对象与目标不一致');
   }
-  return { command_ids: ids, targets, pushed, offline, failed, unknown: uncertain, skipped };
+  return {
+    command_ids: ids,
+    targets,
+    pushed,
+    offline,
+    failed,
+    unknown: uncertain,
+    skipped,
+    ...(skippedTargets !== undefined ? { skipped_targets: skippedTargets } : {}),
+  };
 }
 
 export interface ListStudentsParams {
@@ -619,25 +620,6 @@ export async function listStudentEvents(contestId: string, machineId: string, pa
   );
 }
 
-export interface ListStudentScreenshotsParams {
-  since?: string;
-  limit?: number;
-}
-
-export async function listStudentScreenshots(
-  contestId: string,
-  machineId: string,
-  params: ListStudentScreenshotsParams = {},
-): Promise<VigilStudentScreenshot[]> {
-  const qs = new URLSearchParams();
-  if (params.since) qs.set('since', params.since);
-  if (params.limit) qs.set('limit', String(params.limit));
-  const suffix = qs.toString() ? `?${qs}` : '';
-  return await vigilFetch<VigilStudentScreenshot[]>(
-    `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students/${encodeURIComponent(machineId)}/screenshots${suffix}`,
-  );
-}
-
 export async function listContestRecordings(contestId: string): Promise<VigilRecording[]> {
   const result: VigilRecording[] = [];
   const seen = new Set<string>();
@@ -660,64 +642,22 @@ export async function listContestRecordings(contestId: string): Promise<VigilRec
   }
 }
 
-export interface ListAuditParams {
-  since?: string;
-  limit?: number;
-  command?: string;
-  actor?: number;
-}
-
-export async function listContestAudit(contestId: string, params: ListAuditParams = {}): Promise<VigilAuditEntry[]> {
-  const qs = new URLSearchParams();
-  if (params.since) qs.set('since', params.since);
-  if (params.limit) qs.set('limit', String(params.limit));
-  if (params.command) qs.set('command', params.command);
-  if (params.actor) qs.set('actor', String(params.actor));
-  const suffix = qs.toString() ? `?${qs}` : '';
-  return await vigilFetch<VigilAuditEntry[]>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/audit${suffix}`);
-}
-
 /**
- * Resolve the absolute thumb URL for a screenshot. Goes through the same
- * dashboard-token base so that mongo/file paths stay private.
+ * Resolve the absolute thumbnail URL for a screenshot on Vigil/Server.
  *
- * Falls back to `/api/admin/vigil/screenshots/{sid}/thumb` if vigilBaseUrl
- * is not yet cached (caller should ensure a `getToken()` happened first).
+ * Falls back to `/api/screenshots/{sid}/thumbnail` if vigilBaseUrl is not yet
+ * cached (caller should ensure a `getToken()` happened first).
  */
 export function vigilThumbUrl(screenshotId: string): string {
-  const baseUrl = cached?.vigilBaseUrl || '';
-  return `${baseUrl}/api/admin/vigil/screenshots/${encodeURIComponent(screenshotId)}/thumb`;
+  const baseUrl = (cached?.vigilBaseUrl || '').replace(/\/+$/, '');
+  return `${baseUrl}/api/screenshots/${encodeURIComponent(screenshotId)}/thumbnail`;
 }
 
-/** Absolute URL for the full-res screenshot file. */
+/** Absolute URL for the full-res screenshot image on Vigil/Server. */
 export function vigilScreenshotUrl(screenshotId: string): string {
-  const baseUrl = cached?.vigilBaseUrl || '';
-  return `${baseUrl}/api/admin/vigil/screenshots/${encodeURIComponent(screenshotId)}/file`;
-}
-
-/**
- * Build the HLS m3u8 URL that the live player should load.
- *
- * The path goes via Caddy's `/vigil-hls/*` reverse proxy on the OJ host
- * (forward_auth → hydrooj check-hls-access), which then reaches SRS on
- * oj-vigil. See §4.4 of CLIENT_PROCTOR_MONITORING_DESIGN.
- */
-export function buildHlsStreamUrl(contestId: string, machineId: string, streamType: 'screen' | 'camera', recordEnabled: boolean): string {
-  // Caddy is configured on the same host that serves the OJ frontend, so a
-  // *relative* URL is enough and dodges any cross-origin auth weirdness.
-  const app = recordEnabled ? 'live-record' : 'live-nodvr';
-  return `/vigil-hls/${app}/${encodeURIComponent(contestId)}_${encodeURIComponent(machineId)}_${streamType}.m3u8`;
-}
-
-/**
- * Low-latency HTTP-FLV stream URL (mpegts.js), the primary live path (~1-3s vs
- * HLS ~10s). Goes via Caddy's `/vigil-flv/*` reverse proxy → SRS :8080
- * `{app}/{stream}.flv` (SRS exposes HTTP-FLV for any RTMP app at no extra
- * cost). Same forward_auth gate as the HLS route.
- */
-export function buildFlvStreamUrl(contestId: string, machineId: string, streamType: 'screen' | 'camera', recordEnabled: boolean): string {
-  const app = recordEnabled ? 'live-record' : 'live-nodvr';
-  return `/vigil-flv/${app}/${encodeURIComponent(contestId)}_${encodeURIComponent(machineId)}_${streamType}.flv`;
+  const baseUrl = (cached?.vigilBaseUrl || '').replace(/\/+$/, '');
+  const token = cached?.token ? `?token=${encodeURIComponent(cached.token)}` : '';
+  return `${baseUrl}/api/screenshots/${encodeURIComponent(screenshotId)}/image${token}`;
 }
 
 /** Build the URL that the recording playback player should load. */

@@ -39,6 +39,7 @@ import { buildVigilContestRoleResolution, type VigilContestRoleResolution } from
 import system from '../model/system';
 import db from '../service/db';
 import {
+    buildContestNetworkSyncPayload,
     classifyVigilBridgeFailure,
     executeRecordingDelete,
     parseVigilExamNetworkProjection,
@@ -397,11 +398,7 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                     endAt: t.endAt,
                     approvalMode: t.approvalMode || 'strict',
                     lockdownMode: !!t.lockdownMode,
-                    networkLockdownMode: !!t.networkLockdownMode,
-                    networkLockdownFailurePolicy: t.networkLockdownFailurePolicy || (t.networkLockdownMode ? 'strict' : 'off'),
-                    networkWhitelistHosts: t.networkWhitelistHosts || [],
-                    networkWhitelistIps: t.networkWhitelistIps || [],
-                    networkWhitelistPorts: t.networkWhitelistPorts || [],
+                    ...buildContestNetworkSyncPayload(t),
                     pauseOnDisconnect: !!t.pauseOnDisconnect,
                     screenshotIntervalMs: t.screenshotIntervalMs || 60000,
                     exclusive: !!t.exclusive,
@@ -807,25 +804,7 @@ class VigilTemporaryUserHandler extends VigilApiHandler {
             approvedByOjUserId,
         });
 
-        if (approvalId) {
-            this.response.body = { tempUserId: uid };
-            return;
-        }
-
-        const oneTimeToken = `t_oneshot_${randomBytes(24).toString('hex')}`;
-        // Store the one-time token in system settings keyed by token id — it's a
-        // short-lived bearer that gets consumed by `exchange-access-token` flow.
-        // (Stored briefly; cleanup via TTL or manual purge.)
-        await system.set(
-            `vigil.oneshot.${oneTimeToken}`,
-            JSON.stringify({
-                uid,
-                contestId: tid,
-                expiresAt: Date.now() + 3600_000,
-            }),
-        );
-
-        this.response.body = { tempUserId: uid, oneTimeToken };
+        this.response.body = { tempUserId: uid };
     }
 }
 

@@ -87,6 +87,7 @@ import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
 import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
 import { VigilDateTime, parseVigilTimestamp } from '@/pages/vigil/timestamp';
+import { getVigilSeverityPresentation } from '@/pages/vigil/i18n';
 import { hasRecordingTiming } from '@/pages/vigil/recording-timeline';
 import { cn } from '@/lib/cn';
 import { parseVigilSortKey, type VigilSortKey as SortKey } from '@/pages/vigil/sort';
@@ -282,11 +283,8 @@ function examRowProps(examId: string) {
 }
 
 function SeverityBadge({ level }: { level: string }) {
-  if (level === 'critical' || level === 'high') {
-    return <Badge tone="danger" size="sm">{level}</Badge>;
-  }
-  if (level === 'medium' || level === 'warning') return <Badge tone="warning" variant="solid" size="sm">{level}</Badge>;
-  return <Badge variant="outline" size="sm">{level}</Badge>;
+  const { tone, badgeVariant, label } = getVigilSeverityPresentation(level);
+  return <Badge tone={tone} variant={badgeVariant} size="sm">{label}</Badge>;
 }
 
 // (Vigil timestamp helpers are now imported from ./timestamp at file top.)

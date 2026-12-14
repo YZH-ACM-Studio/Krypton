@@ -32,7 +32,10 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
   const [busy, setBusy] = useState(false);
   const [retryCommandIds, setRetryCommandIds] = useState<string[]>([]);
   const [unconfirmed, setUnconfirmed] = useState(false);
+  const [pendingAck, setPendingAck] = useState(false);
   const [confirmCritical, setConfirmCritical] = useState(false);
+
+  const isStudentLocked = Boolean(student && (student.status === 'locked' || student.lockedAt));
 
   useEffect(() => {
     if (!open) return;
@@ -44,28 +47,44 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
     setBusy(false);
     setRetryCommandIds([]);
     setUnconfirmed(false);
+    setPendingAck(false);
     setConfirmCritical(false);
   }, [open, student?.examSessionId]);
 
+  useEffect(() => {
+    if (isStudentLocked && severity === 'critical') {
+      setSeverity('warning');
+    }
+  }, [isStudentLocked, severity]);
+
   const audienceLabel = (key: Audience) => audienceCounts ? `${AUDIENCES[key]} ${audienceCounts[key]} 人` : AUDIENCES[key];
   const isCriticalGroup = severity === 'critical' && !student;
+  const criticalBlocked = isStudentLocked && severity === 'critical';
   const retrying = retryCommandIds.length > 0;
   const hasRecipients = student ? student.status !== 'ended' : retrying || (audienceCounts != null && audienceCounts[audience] > 0);
-  const canSend = !busy && (!unconfirmed || retrying) && body.trim().length > 0 && hasRecipients && (!isCriticalGroup || confirmCritical);
+  const canSend =
+    !busy &&
+    !pendingAck &&
+    !criticalBlocked &&
+    (!unconfirmed || retrying) &&
+    body.trim().length > 0 &&
+    hasRecipients &&
+    (!isCriticalGroup || confirmCritical);
 
   const submit = async () => {
     if (!canSend) return;
     setBusy(true);
     try {
       const target = student ? proctorTarget(student) : retrying ? { retryCommandIds } : { audienceFilter: audience };
-      const { pushed, result, retryCommandIds: missed = [], unconfirmed: uncertain } = await sendCommand({
+      const { pushed, result, retryCommandIds: missed = [], unconfirmed: uncertain, pendingAck: awaitingAck } = await sendCommand({
         ...target,
         command: 'show_message',
         payload: { severity, title: title.trim(), body: body.trim() },
         reason: reason.trim() || undefined,
       });
       setRetryCommandIds(missed);
-      if (uncertain || result?.result === 'timeout') setUnconfirmed(true);
+      if (awaitingAck) setPendingAck(true);
+      else if (uncertain || result?.result === 'timeout') setUnconfirmed(true);
       else if (!unconfirmed && !missed.length && pushed && (!result || result.result === 'ok')) onOpenChange(false);
     } catch {
       // useProctorCommands already showed an error toast.
@@ -91,9 +110,15 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
           </DialogHeader>
 
           <DialogBody className="space-y-4">
+            {pendingAck && <Alert tone="info">已送达终端，等待考生点击确认。请勿重复发送。</Alert>}
             {unconfirmed && <Alert tone="warning">推送结果未知，请先核对监考记录。{retrying ? '仅补发明确未推送的消息。' : '请勿重复发送。'}</Alert>}
             {retrying && <Alert tone="warning">还有 {retryCommandIds.length} 人未推送。重试仅向原会话补发相同内容。</Alert>}
-            <fieldset className="min-w-0 space-y-4" disabled={busy || retrying || unconfirmed}>
+            {isStudentLocked && (
+              <Alert tone="warning">
+                该生当前已锁屏，为防强制弹窗关闭后意外解除锁屏，已禁用「强制 (全屏)」。请改发「通知 (modal)」或先解锁屏幕。
+              </Alert>
+            )}
+            <fieldset className="min-w-0 space-y-4" disabled={busy || retrying || unconfirmed || pendingAck}>
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-fg-subtle">类型</p>
                 <RadioGroup orientation="horizontal">
@@ -117,9 +142,10 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
                     name="severity"
                     value="critical"
                     checked={severity === 'critical'}
+                    disabled={isStudentLocked}
                     onChange={() => setSeverity('critical')}
                     label="强制 (全屏)"
-                    description="全屏遮挡屏幕"
+                    description={isStudentLocked ? '已锁屏状态不可发送' : '全屏遮挡屏幕'}
                   />
                 </RadioGroup>
               </div>
@@ -171,7 +197,7 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
                   <label className="flex w-full min-w-0 items-start gap-2.5">
                     <Checkbox checked={confirmCritical} onCheckedChange={setConfirmCritical} />
                     <span className="min-w-0 break-words text-sm text-fg">
-                      我已知晓：此操作将向多名学生 <strong>全屏遮挡屏幕</strong>，影响他们的答题。
+                      我已知晓：此操作将向多名学生 <strong>全屏遮挡屏幕</strong>，影响他们的答题（已锁屏学生将被自动跳过）。
                     </span>
                   </label>
                 </Alert>
@@ -181,7 +207,7 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
 
           <DialogFooter>
             <Button type="button" variant="secondary" onClick={() => onOpenChange(false)} disabled={busy}>
-              取消
+              {pendingAck ? '知道了' : '取消'}
             </Button>
             <Button type="submit" variant="primary" disabled={!canSend}>
               {student ? '发送' : retrying ? `仅重试未推送的 ${retryCommandIds.length} 人` : `发送给${audienceLabel(audience).replace('仅', '')}`}

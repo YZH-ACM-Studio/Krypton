@@ -18,7 +18,7 @@
  */
 import { useState } from 'react';
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 // VigilDateTime adds the missing UTC marker before delegating to <DateTime/>.
 // Required because vigil-server emits naive ISO strings.
@@ -27,7 +27,7 @@ import type { VigilStudentEvent } from '@/lib/vigil-api';
 import { vigilScreenshotUrl, vigilThumbUrl } from '@/lib/vigil-api';
 // Event type / severity translation moved to ./i18n so the sheet's
 // inline event list shares the same labels.
-import { translateEventType as eventTypeLabel, translateSeverity } from '@/pages/vigil/i18n';
+import { translateEventType as eventTypeLabel, getVigilSeverityPresentation } from '@/pages/vigil/i18n';
 
 interface EventDetailDialogProps {
   open: boolean;
@@ -35,19 +35,12 @@ interface EventDetailDialogProps {
   event: VigilStudentEvent | null;
 }
 
-const SEVERITY_TONE: Record<string, BadgeTone> = {
-  info: 'neutral',
-  warning: 'warning',
-  error: 'orange',
-  critical: 'danger',
-};
-
 export function EventDetailDialog({ open, onOpenChange, event }: EventDetailDialogProps) {
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
   if (!event) return null;
 
-  const severityTone = SEVERITY_TONE[event.severity] ?? 'neutral';
+  const severity = getVigilSeverityPresentation(event.severity);
 
   return (
     <>
@@ -71,7 +64,7 @@ export function EventDetailDialog({ open, onOpenChange, event }: EventDetailDial
                 <span className="ml-1.5 break-all font-mono text-2xs text-fg-subtle">{event.type}</span>
               </Metric>
               <Metric label="严重程度">
-                <Badge tone={severityTone} size="sm">{translateSeverity(event.severity)}</Badge>
+                <Badge tone={severity.tone} size="sm">{severity.label}</Badge>
               </Metric>
               <Metric label="次数">{event.count > 1 ? `${event.count}（聚合）` : '1'}</Metric>
             </div>

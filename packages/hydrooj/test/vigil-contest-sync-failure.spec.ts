@@ -168,6 +168,13 @@ describe('Vigil contest mirror failure boundary', () => {
         const pushed: string[] = [];
         const documentSets: any[][] = [];
         const bridge = {
+            buildContestNetworkSyncPayload: () => ({
+                networkLockdownMode: false,
+                networkLockdownFailurePolicy: 'off',
+                networkWhitelistHosts: [],
+                networkWhitelistIps: [],
+                networkWhitelistPorts: [],
+            }),
             async pushExamToVigilStrict(data: { ojContestId: string }) {
                 pushed.push(data.ojContestId);
                 if (data.ojContestId === 'scheduled') return;

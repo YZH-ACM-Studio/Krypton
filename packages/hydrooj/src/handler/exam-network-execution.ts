@@ -315,73 +315,103 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
         const expectedConfigRevision = readUnsignedIntBody(this, 'expectedConfigRevision');
         const domainId = String(this.domain._id);
         try {
-            const result = await withExamEventBoundary(domainId, eventId, async () => {
-                const event = await this.loadEvent(eventId);
-                if (
-                    (action === 'preflight' || action === 'start') &&
-                    (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended')
-                ) {
-                    throw new ExamNetworkExecutionError('event_not_runnable');
+            if (action === 'preflight') {
+                const { configured, current } = await withExamEventBoundary(domainId, eventId, async () => {
+                    const event = await this.loadEvent(eventId);
+                    if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
+                        throw new ExamNetworkExecutionError('event_not_runnable');
+                    }
+                    const currentExecution = await examNetworkExecutionService.get(domainId, eventId);
+                    const currentConfigured = await resolveConfig(domainId, eventId, event.schoolId);
+                    return { configured: currentConfigured, current: currentExecution };
+                });
+                const preflight = await preflightExamNetworkOnVigil(configured.target.endpointIds);
+                this.response.body = {
+                    preflight,
+                    preflightConfig: {
+                        revision: configured.configRevision,
+                        policy: serializeRef(configured.policyRef),
+                        target: serializeRef(configured.targetRef),
+                    },
+                    execution: serializeExecution(current),
+                };
+                return;
+            }
+            if (expectedRevision === undefined) throw new ExamNetworkExecutionError('expected_revision_required');
+            if (action !== 'start' && expectedRevision < 1) throw new ExamNetworkExecutionError('invalid_revision');
+
+            let event!: ExamEventDoc;
+            let execution!: ExamNetworkExecutionDoc;
+            if (action === 'start') {
+                if (expectedConfigRevision === undefined || expectedConfigRevision < 1) {
+                    throw new ExamNetworkExecutionError('expected_config_revision_required');
                 }
-                const current = await examNetworkExecutionService.get(domainId, eventId);
-                if (action === 'preflight') {
-                    const configured = await resolveConfig(domainId, eventId, event.schoolId);
-                    return {
-                        preflight: await preflightExamNetworkOnVigil(configured.target.endpointIds),
-                        preflightConfig: {
-                            revision: configured.configRevision,
-                            policy: serializeRef(configured.policyRef),
-                            target: serializeRef(configured.targetRef),
-                        },
-                        execution: current,
-                    };
-                }
-                if (expectedRevision === undefined) throw new ExamNetworkExecutionError('expected_revision_required');
-                if (action !== 'start' && expectedRevision < 1) throw new ExamNetworkExecutionError('invalid_revision');
-                let execution: ExamNetworkExecutionDoc;
-                if (action === 'start') {
-                    if (expectedConfigRevision === undefined || expectedConfigRevision < 1) {
-                        throw new ExamNetworkExecutionError('expected_config_revision_required');
+                const precheck = await withExamEventBoundary(domainId, eventId, async () => {
+                    event = await this.loadEvent(eventId);
+                    if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
+                        throw new ExamNetworkExecutionError('event_not_runnable');
                     }
                     const configured = await resolveConfig(domainId, eventId, event.schoolId);
                     if (configured.configRevision !== expectedConfigRevision) {
                         throw new ExamNetworkExecutionError('config_revision_conflict');
                     }
-                    const controlPlane = await requireExamNetworkControlPlaneResolver()();
-                    await validateExamNetworkPolicyResolution(
-                        configured.policy.policy,
-                        async (hostname) =>
-                            (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address),
-                        controlPlane,
-                    );
-                    let startPreflight;
-                    try {
-                        startPreflight = await preflightExamNetworkOnVigil(configured.target.endpointIds);
-                    } catch (error) {
-                        const failure = classifyVigilBridgeFailure(error);
-                        await OplogModel.log(this, 'exam.network.execution.preflight_failed', {
-                            eventId,
-                            configRevision: configured.configRevision,
-                            targetRef: serializeRef(configured.targetRef),
-                            stage: 'start',
-                            failureReason: failure.reason,
-                            errorName: failure.errorName,
-                            ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
-                        });
-                        throw new ExamNetworkExecutionError(failure.reason);
-                    }
-                    await OplogModel.log(this, 'exam.network.execution.preflight', {
+                    return { schoolId: event.schoolId, configured };
+                });
+                const controlPlane = await requireExamNetworkControlPlaneResolver()();
+                await validateExamNetworkPolicyResolution(
+                    precheck.configured.policy.policy,
+                    async (hostname) =>
+                        (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address),
+                    controlPlane,
+                );
+                let startPreflight;
+                try {
+                    startPreflight = await preflightExamNetworkOnVigil(precheck.configured.target.endpointIds);
+                } catch (error) {
+                    const failure = classifyVigilBridgeFailure(error);
+                    await OplogModel.log(this, 'exam.network.execution.preflight_failed', {
                         eventId,
-                        configRevision: configured.configRevision,
-                        targetRef: serializeRef(configured.targetRef),
-                        targetCount: startPreflight.length,
-                        readyCount: startPreflight.filter((item) => item.ready).length,
-                        unready: startPreflight.filter((item) => !item.ready).map((item) => ({ endpointId: item.endpointId, reason: item.reason })),
+                        configRevision: precheck.configured.configRevision,
+                        targetRef: serializeRef(precheck.configured.targetRef),
                         stage: 'start',
+                        failureReason: failure.reason,
+                        errorName: failure.errorName,
+                        ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
                     });
+                    throw new ExamNetworkExecutionError(failure.reason);
+                }
+                await OplogModel.log(this, 'exam.network.execution.preflight', {
+                    eventId,
+                    configRevision: precheck.configured.configRevision,
+                    targetRef: serializeRef(precheck.configured.targetRef),
+                    targetCount: startPreflight.length,
+                    readyCount: startPreflight.filter((item) => item.ready).length,
+                    unready: startPreflight.filter((item) => !item.ready).map((item) => ({ endpointId: item.endpointId, reason: item.reason })),
+                    stage: 'start',
+                });
+                execution = await withExamEventBoundary(domainId, eventId, async () => {
+                    event = await this.loadEvent(eventId);
+                    if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
+                        throw new ExamNetworkExecutionError('event_not_runnable');
+                    }
+                    if (!event.schoolId.equals(precheck.schoolId)) {
+                        throw new ExamNetworkExecutionError('config_revision_conflict');
+                    }
+                    const latestConfig = await examEventNetworkConfigColl.findOne({ domainId, eventId });
+                    if (
+                        !latestConfig ||
+                        !latestConfig.policy ||
+                        !latestConfig.target ||
+                        latestConfig.revision !== precheck.configured.configRevision ||
+                        !sameRevisionRef(latestConfig.policy, precheck.configured.policyRef) ||
+                        !sameRevisionRef(latestConfig.target, precheck.configured.targetRef)
+                    ) {
+                        throw new ExamNetworkExecutionError('config_revision_conflict');
+                    }
+                    const current = await examNetworkExecutionService.get(domainId, eventId);
                     const executionId = current?._id || new ObjectId();
                     const targetRevision = expectedRevision + 1;
-                    execution = await runAuditedExamNetworkMutation(
+                    return runAuditedExamNetworkMutation(
                         auditContext(this),
                         'execution.apply',
                         {
@@ -392,8 +422,8 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                             expectedRevision,
                             observedRevision: current?.revision || null,
                             targetRevision,
-                            fingerprint: configured.policyRef.fingerprint,
-                            targetCount: configured.target.targetCount,
+                            fingerprint: precheck.configured.policyRef.fingerprint,
+                            targetCount: precheck.configured.target.targetCount,
                         },
                         () =>
                             examNetworkExecutionService.beginApply({
@@ -403,22 +433,26 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                                 schoolId: event.schoolId,
                                 expectedRevision,
                                 actorUid: this.user._id,
-                                policyRef: configured.policyRef,
-                                targetRef: configured.targetRef,
+                                policyRef: precheck.configured.policyRef,
+                                targetRef: precheck.configured.targetRef,
                                 startAt: event.startAt,
                                 hardEndAt: event.endAt,
                             }),
-                        (created) => ({
-                            operation: created.operation.kind,
-                            requestId: created.operation.requestId,
-                            policyRef: serializeRef(created.policyRef),
-                            targetRef: serializeRef(created.targetRef),
+                        (doc) => ({
+                            operation: doc.operation.kind,
+                            requestId: doc.operation.requestId,
+                            policyRef: serializeRef(doc.policyRef),
+                            targetRef: serializeRef(doc.targetRef),
                         }),
                     );
-                } else if (action === 'stop') {
+                });
+            } else if (action === 'stop') {
+                execution = await withExamEventBoundary(domainId, eventId, async () => {
+                    event = await this.loadEvent(eventId);
+                    const current = await examNetworkExecutionService.get(domainId, eventId);
                     if (!current) throw new ExamNetworkExecutionError('execution_not_found');
                     const targetRevision = expectedRevision + 1;
-                    execution = await runAuditedExamNetworkMutation(
+                    return runAuditedExamNetworkMutation(
                         auditContext(this),
                         'execution.stop',
                         {
@@ -438,9 +472,13 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                                 expectedRevision,
                                 actorUid: this.user._id,
                             }),
-                        (stopped) => ({ operation: stopped.operation.kind, requestId: stopped.operation.requestId }),
+                        (updated) => ({ operation: updated.operation.kind, requestId: updated.operation.requestId }),
                     );
-                } else if (action === 'retryFailed') {
+                });
+            } else if (action === 'retryFailed') {
+                execution = await withExamEventBoundary(domainId, eventId, async () => {
+                    event = await this.loadEvent(eventId);
+                    const current = await examNetworkExecutionService.get(domainId, eventId);
                     if (!current) throw new ExamNetworkExecutionError('execution_not_found');
                     if (event.lifecycle === 'archived') throw new ExamNetworkExecutionError('event_archived');
                     if (current.desiredState === 'active') {
@@ -452,7 +490,7 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     const retryEndpointIds =
                         current.projection?.items.filter(isRetryableExamNetworkProjectionItem).map((item) => item.endpointId) || [];
                     const targetRevision = expectedRevision + 1;
-                    execution = await runAuditedExamNetworkMutation(
+                    return runAuditedExamNetworkMutation(
                         auditContext(this),
                         `execution.retry_${current.operation.kind}`,
                         {
@@ -473,32 +511,39 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                                 expectedRevision,
                                 actorUid: this.user._id,
                             }),
-                        (retried) => ({
-                            operation: retried.operation.kind,
-                            requestId: retried.operation.requestId,
-                            networkPolicyRevision: retried.networkPolicyRevision,
+                        (updated) => ({
+                            operation: updated.operation.kind,
+                            requestId: updated.operation.requestId,
+                            networkPolicyRevision: updated.networkPolicyRevision,
                             retryMode: 'full_target',
                             retryEndpointIds,
                         }),
                     );
-                } else {
+                });
+            } else {
+                execution = await withExamEventBoundary(domainId, eventId, async () => {
+                    event = await this.loadEvent(eventId);
+                    const current = await examNetworkExecutionService.get(domainId, eventId);
                     if (!current) throw new ExamNetworkExecutionError('execution_not_found');
                     if (current.revision !== expectedRevision) throw new ExamNetworkExecutionError('revision_conflict');
-                    execution = current;
-                }
-                let projection;
-                try {
-                    const payload = executionPayload(
-                        execution,
-                        await resolveConfig(domainId, eventId, event.schoolId, {
-                            policyRef: execution.policyRef,
-                            targetRef: execution.targetRef,
-                        }),
-                    );
-                    projection = action === 'refresh' ? await getExamNetworkRequestOnVigil(payload) : await dispatchExamNetworkOnVigil(payload);
-                } catch (error) {
-                    if (error instanceof ExamNetworkConfigError || error instanceof ExamNetworkExecutionError) throw error;
-                    const failure = classifyVigilBridgeFailure(error);
+                    return current;
+                });
+            }
+
+            let projection;
+            try {
+                const payload = executionPayload(
+                    execution,
+                    await resolveConfig(domainId, eventId, event.schoolId, {
+                        policyRef: execution.policyRef,
+                        targetRef: execution.targetRef,
+                    }),
+                );
+                projection = action === 'refresh' ? await getExamNetworkRequestOnVigil(payload) : await dispatchExamNetworkOnVigil(payload);
+            } catch (error) {
+                if (error instanceof ExamNetworkConfigError || error instanceof ExamNetworkExecutionError) throw error;
+                const failure = classifyVigilBridgeFailure(error);
+                await withExamEventBoundary(domainId, eventId, async () => {
                     if (failure.deliveryUnknown) {
                         await examNetworkExecutionService.markUnknown(
                             domainId,
@@ -516,37 +561,34 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                             failure.reason,
                         );
                     }
-                    await OplogModel.log(this, `exam.network.execution.dispatch_${failure.deliveryUnknown ? 'unknown' : 'failed'}`, {
-                        eventId,
-                        executionId: execution._id,
-                        executionRevision: execution.revision,
-                        auditRef: execution.auditRef,
-                        requestId: execution.operation.requestId,
-                        operation: execution.operation.kind,
-                        stage: action,
-                        failureReason: failure.reason,
-                        errorName: failure.errorName,
-                        ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
-                    });
-                    throw new ExamNetworkExecutionError(failure.reason);
-                }
-                const applied = await examNetworkExecutionService.applyProjection(projection);
-                await OplogModel.log(this, 'exam.network.execution.projection', {
+                });
+                await OplogModel.log(this, `exam.network.execution.dispatch_${failure.deliveryUnknown ? 'unknown' : 'failed'}`, {
                     eventId,
                     executionId: execution._id,
                     executionRevision: execution.revision,
-                    auditRef: applied.execution.auditRef,
+                    auditRef: execution.auditRef,
                     requestId: execution.operation.requestId,
-                    projectionRevision: projection.projectionRevision,
-                    changed: applied.changed,
+                    operation: execution.operation.kind,
                     stage: action,
+                    failureReason: failure.reason,
+                    errorName: failure.errorName,
+                    ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
                 });
-                return { execution: applied.execution };
+                throw new ExamNetworkExecutionError(failure.reason);
+            }
+            const applied = await withExamEventBoundary(domainId, eventId, () => examNetworkExecutionService.applyProjection(projection));
+            await OplogModel.log(this, 'exam.network.execution.projection', {
+                eventId,
+                executionId: execution._id,
+                executionRevision: execution.revision,
+                auditRef: applied.execution.auditRef,
+                requestId: execution.operation.requestId,
+                projectionRevision: projection.projectionRevision,
+                changed: applied.changed,
+                stage: action,
             });
             this.response.body = {
-                ...(result.preflight ? { preflight: result.preflight } : {}),
-                ...(result.preflightConfig ? { preflightConfig: result.preflightConfig } : {}),
-                execution: serializeExecution(result.execution),
+                execution: serializeExecution(applied.execution),
             };
         } catch (error) {
             translateExecutionError(error);

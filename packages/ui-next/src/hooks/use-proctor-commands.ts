@@ -20,8 +20,22 @@ export interface SendCommandOutcome {
   pushed: number;
   retryCommandIds?: string[];
   unconfirmed?: boolean;
+  /**
+   * True when a blocking `show_message` (`warning` / `critical`) was confirmed
+   * delivered to the terminal, and the client waits for the student to click
+   * acknowledge before emitting its receipt.
+   */
+  pendingAck?: boolean;
   /** Only individual sends wait for a client result. */
   result: CommandResultMsg | null;
+}
+
+const PENDING_ACK_COPY = '已送达终端，等待考生点击确认';
+
+function isBlockingShowMessage(request: Pick<ProctorCommandRequest, 'command' | 'payload'>): boolean {
+  if (request.command !== 'show_message') return false;
+  const severity = request.payload?.severity;
+  return severity === 'warning' || severity === 'critical';
 }
 
 // The card wall shares one dashboard socket with its dialogs.
@@ -31,7 +45,10 @@ export function notifyCommandResult(msg: CommandResultMsg): void {
   for (const receive of listeners) receive(msg);
 }
 
-async function sendSingle(request: ProctorCommandRequest, machineId: string): Promise<{ pushed: number; result: CommandResultMsg }> {
+async function sendSingle(
+  request: ProctorCommandRequest,
+  machineId: string,
+): Promise<{ pushed: number; pendingAck?: boolean; result: CommandResultMsg | null }> {
   // The client can respond before the POST returns its command ID. Retain
   // only this machine's results for the lifetime of the request.
   const early = new Map<string, CommandResultMsg>();
@@ -46,9 +63,14 @@ async function sendSingle(request: ProctorCommandRequest, machineId: string): Pr
     if (offline.length) return { pushed: 0, result: { ...identity, result: 'client_offline' } };
     if (failed.length) return { pushed: 0, result: { ...identity, result: 'error', errorMessage: '命令投递失败，请查看监考服务日志。' } };
 
-    const result = early.get(commandId) ?? await new Promise<CommandResultMsg>((resolve) => {
+    const blockingModal = !uncertain.length && isBlockingShowMessage(request);
+    const settled = early.get(commandId) ?? await new Promise<CommandResultMsg | 'pending_ack'>((resolve) => {
       const timer = setTimeout(() => {
-        resolve({ ...identity, result: 'timeout', errorMessage: '客户端在 5 秒内未回执' });
+        if (blockingModal) {
+          resolve('pending_ack');
+        } else {
+          resolve({ ...identity, result: 'timeout', errorMessage: '客户端在 5 秒内未回执' });
+        }
       }, COMMAND_TIMEOUT_MS);
       accept = (msg) => {
         if (msg.commandId !== commandId) return;
@@ -56,7 +78,10 @@ async function sendSingle(request: ProctorCommandRequest, machineId: string): Pr
         resolve(msg);
       };
     });
-    return { pushed: uncertain.length && result.result === 'timeout' ? 0 : 1, result };
+    if (settled === 'pending_ack') {
+      return { pushed: 1, pendingAck: true, result: null };
+    }
+    return { pushed: uncertain.length && settled.result === 'timeout' ? 0 : 1, result: settled };
   } finally {
     listeners.delete(receive);
   }
@@ -70,18 +95,32 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
       const id = toast.loading(`${body.targetMachineId ? '' : '群发'}${label}…`);
       try {
         if (!body.targetMachineId) {
-          const { targets, pushed, offline, failed, unknown: uncertain, skipped, command_ids: commandIds } = await sendProctorCommandV2(request);
+          const {
+            targets,
+            pushed,
+            offline,
+            failed,
+            unknown: uncertain,
+            skipped,
+            skipped_targets: skippedTargets = [],
+            command_ids: commandIds,
+          } = await sendProctorCommandV2(request);
           const count = pushed.length;
-          if (offline.length || failed.length || uncertain.length || skipped) {
+          const lockedSkipped = skippedTargets.filter((item) => item.reason === 'target_screen_locked').length;
+          const otherSkipped = skippedTargets.length - lockedSkipped;
+          const pendingHint = count > 0 && isBlockingShowMessage(request) ? `（${PENDING_ACK_COPY}）` : '';
+          if (offline.length || failed.length || uncertain.length || skipped || skippedTargets.length) {
             const missed = new Set([...offline, ...failed]);
             const retryCommandIds = commandIds.filter((_, index) => missed.has(targets[index]));
-            const description = [
+            const description = `${[
               `已推送 ${count} 人`,
               offline.length && `离线 ${offline.length} 人`,
               failed.length && `投递失败 ${failed.length} 人`,
               uncertain.length && `结果未知 ${uncertain.length} 人`,
               skipped && `会话变更跳过 ${skipped} 人`,
-            ].filter(Boolean).join('，');
+              lockedSkipped && `已锁屏跳过 ${lockedSkipped} 人`,
+              otherSkipped && `跳过 ${otherSkipped} 人`,
+            ].filter(Boolean).join('，')}${pendingHint}`;
             if (count) toast.info(`${label}部分推送`, { id, description });
             else if (uncertain.length) toast.info(`${label}结果待确认`, { id, description });
             else toast.error(`${label}未推送`, { id, description });
@@ -90,20 +129,24 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
           if (!count) {
             toast.error(`${label}未推送`, { id, description: '当前没有符合条件的学生' });
           } else {
-            toast.success(`${label}已推送`, { id, description: `共 ${count} 名学生` });
+            toast.success(`${label}已推送`, { id, description: `共 ${count} 名学生${pendingHint}` });
           }
           return { pushed: count, result: null };
         }
 
-        const { pushed, result } = await sendSingle(request, body.targetMachineId);
-        if (result.result === 'ok') {
+        const { pushed, pendingAck, result } = await sendSingle(request, body.targetMachineId);
+        if (pendingAck) {
+          toast.info(`${label}已送达终端`, { id, description: PENDING_ACK_COPY });
+          return { pushed, pendingAck: true, result: null };
+        }
+        if (result?.result === 'ok') {
           toast.success(`${label}已完成`, { id });
-        } else if (result.result === 'client_offline') {
+        } else if (result?.result === 'client_offline') {
           toast.error(`${label}失败`, { id, description: '学生客户端离线' });
-        } else if (result.result === 'timeout') {
+        } else if (result?.result === 'timeout') {
           toast.error(`${label}超时`, { id, description: result.errorMessage });
         } else {
-          toast.error(`${label}失败`, { id, description: result.errorMessage || '客户端返回错误' });
+          toast.error(`${label}失败`, { id, description: result?.errorMessage || '客户端返回错误' });
         }
         return { pushed, result };
       } catch (error) {

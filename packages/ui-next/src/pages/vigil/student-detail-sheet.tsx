@@ -29,7 +29,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 // — a thin wrapper that normalises to UTC before handing to <DateTime/> —
 // so heartbeat + event log timestamps render in the proctor's local zone.
 import { VigilDateTime as DateTime } from '@/pages/vigil/timestamp';
-import { translateEventType } from '@/pages/vigil/i18n';
+import { getVigilSeverityPresentation, translateEventType } from '@/pages/vigil/i18n';
 import {
   listStudentEvents,
   prepareBrowserDownload,
@@ -465,13 +465,8 @@ function StreamLabel({ name, status }: { name: string; status?: 'started' | 'sto
 }
 
 function SeverityDot({ severity }: { severity: string }) {
-  const colors: Record<string, string> = {
-    info: 'bg-fg-subtle',
-    warning: 'bg-warning',
-    error: 'bg-orange',
-    critical: 'bg-danger',
-  };
-  return <span className={cn('mt-1.5 size-2 shrink-0 rounded-full', colors[severity] || 'bg-fg-subtle')} />;
+  const { dotClass } = getVigilSeverityPresentation(severity);
+  return <span className={cn('mt-1.5 size-2 shrink-0 rounded-full', dotClass)} />;
 }
 
 function omitStopError(current: Readonly<Record<string, string>>, sessionId: string): Readonly<Record<string, string>> {

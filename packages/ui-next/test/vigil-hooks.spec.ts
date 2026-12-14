@@ -410,4 +410,86 @@ describe('useProctorCommands', () => {
       .rejects.toThrow('此终端的考试会话已变更');
     expect(fetchSpy.mock.calls.filter(([url]) => url === COMMANDS_URL)).toHaveLength(1);
   });
+
+  it.each(['warning', 'critical'] as const)(
+    'reports confirmed-delivered show_message(%s) awaiting click as pendingAck instead of timeout error',
+    async (severity) => {
+      const info = vi.spyOn(toast, 'info');
+      const error = vi.spyOn(toast, 'error');
+      stubCommandFetch(() => jsonResponse(response));
+      const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+
+      const pendingSend = result.current.sendCommand({
+        targetMachineId: 'm1',
+        expectedSessionId: 's1',
+        command: 'show_message',
+        payload: { severity, title: '提示', body: '请确认' },
+      });
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const outcome = await pendingSend;
+      expect(outcome).toEqual({ pushed: 1, pendingAck: true, result: null });
+      expect(info).toHaveBeenCalledWith('发送消息已送达终端', expect.objectContaining({ description: '已送达终端，等待考生点击确认' }));
+      expect(error).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still reports real timeout for info show_message and uncertain delivery of warning show_message', async () => {
+    const error = vi.spyOn(toast, 'error');
+    stubCommandFetch(() => jsonResponse(response));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+
+    const infoSend = result.current.sendCommand({
+      targetMachineId: 'm1',
+      expectedSessionId: 's1',
+      command: 'show_message',
+      payload: { severity: 'info', body: 'toast' },
+    });
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await infoSend).result?.result).toBe('timeout');
+    expect(error).toHaveBeenCalledWith('发送消息超时', expect.objectContaining({ description: '客户端在 5 秒内未回执' }));
+
+    error.mockClear();
+    stubCommandFetch(() => jsonResponse({ ...response, pushed: [], unknown: ['m1'] }));
+    const uncertainModal = result.current.sendCommand({
+      targetMachineId: 'm1',
+      expectedSessionId: 's1',
+      command: 'show_message',
+      payload: { severity: 'warning', body: 'modal' },
+    });
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const uncertainOutcome = await uncertainModal;
+    expect(uncertainOutcome.pendingAck).toBeUndefined();
+    expect(uncertainOutcome.pushed).toBe(0);
+    expect(uncertainOutcome.result?.result).toBe('timeout');
+    expect(error).toHaveBeenCalledWith('发送消息超时', expect.anything());
+  });
+
+  it('reports locked-screen skips and pending-confirmation copy on group critical show_message', async () => {
+    const info = vi.spyOn(toast, 'info');
+    stubCommandFetch(() => jsonResponse({
+      command_ids: ['cmd-1'],
+      targets: ['m1'],
+      pushed: ['m1'],
+      offline: [],
+      failed: [],
+      unknown: [],
+      skipped: 0,
+      skipped_targets: [{ machine_id: 'm2', reason: 'target_screen_locked' }],
+    }));
+    const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
+    const outcome = await result.current.sendCommand({
+      audienceFilter: 'all',
+      command: 'show_message',
+      payload: { severity: 'critical', body: '全体停止' },
+    });
+    expect(outcome).toEqual({ pushed: 1, result: null, retryCommandIds: [], unconfirmed: false });
+    expect(info).toHaveBeenCalledWith(
+      '发送消息部分推送',
+      expect.objectContaining({ description: '已推送 1 人，已锁屏跳过 1 人（已送达终端，等待考生点击确认）' }),
+    );
+  });
 });

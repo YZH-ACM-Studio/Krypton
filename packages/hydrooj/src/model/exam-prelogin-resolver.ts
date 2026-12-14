@@ -88,8 +88,7 @@ function endpointSupportsPrelogin(endpoint: ExamPreloginEndpointFact): boolean {
         (capability) =>
             capability.name === 'exam.prelogin' &&
             capability.version === 1 &&
-            capability.commands.length === 1 &&
-            capability.commands[0] === 'launch_prelogin',
+            capability.commands.includes('launch_prelogin'),
     );
 }
 
@@ -187,7 +186,7 @@ export function compileExamPreloginPreparation(facts: ExamPreloginPreparationFac
             const endpoint = validBinding ? endpointsById.get(binding.endpointId) || unavailableEndpoint() : unavailableEndpoint();
             if (validBinding) {
                 if (!endpoint.online) diagnostics.push(diagnostic('endpoint_offline'));
-                if (endpoint.protocolVersion !== 2 || !versionAtLeast(endpoint.serviceVersion, [0, 5, 0])) {
+                if (endpoint.protocolVersion === null || endpoint.protocolVersion < 2 || !versionAtLeast(endpoint.serviceVersion, [0, 5, 0])) {
                     diagnostics.push(diagnostic('endpoint_incompatible'));
                 }
                 if (!endpointSupportsPrelogin(endpoint)) diagnostics.push(diagnostic('endpoint_capability_missing'));

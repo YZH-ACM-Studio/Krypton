@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { translateEventType, translateSeverity } from '../src/pages/vigil/i18n.ts';
+import { getVigilSeverityPresentation, translateEventType, translateSeverity } from '../src/pages/vigil/i18n.ts';
 
 describe('vigil event-type translation', () => {
   it('translates known detection, telemetry, and lifecycle tokens', () => {
@@ -61,5 +61,48 @@ describe('vigil severity translation', () => {
   it('passes unknown severities through verbatim with the original casing', () => {
     expect(translateSeverity('fatal')).to.equal('fatal');
     expect(translateSeverity('FATAL')).to.equal('FATAL');
+  });
+});
+
+describe('shared severity presentation mapping', () => {
+  it('unifies legacy warning/error and canonical medium/high/critical enums across badge tones and dots', () => {
+    expect(getVigilSeverityPresentation('info')).to.deep.equal({
+      tone: 'neutral',
+      badgeVariant: 'outline',
+      dotClass: 'bg-fg-subtle',
+      label: '提示',
+    });
+    expect(getVigilSeverityPresentation('warning')).to.deep.equal({
+      tone: 'warning',
+      badgeVariant: 'solid',
+      dotClass: 'bg-warning',
+      label: '警告',
+    });
+    expect(getVigilSeverityPresentation('medium')).to.deep.equal({
+      tone: 'warning',
+      badgeVariant: 'solid',
+      dotClass: 'bg-warning',
+      label: '中',
+    });
+    expect(getVigilSeverityPresentation('error')).to.deep.equal({
+      tone: 'orange',
+      badgeVariant: 'soft',
+      dotClass: 'bg-orange',
+      label: '错误',
+    });
+    expect(getVigilSeverityPresentation('high')).to.deep.equal({
+      tone: 'orange',
+      badgeVariant: 'soft',
+      dotClass: 'bg-orange',
+      label: '高',
+    });
+    expect(getVigilSeverityPresentation('critical')).to.deep.equal({
+      tone: 'danger',
+      badgeVariant: 'soft',
+      dotClass: 'bg-danger',
+      label: '严重',
+    });
+    expect(getVigilSeverityPresentation('HIGH').dotClass).to.equal('bg-orange');
+    expect(getVigilSeverityPresentation(null).tone).to.equal('neutral');
   });
 });

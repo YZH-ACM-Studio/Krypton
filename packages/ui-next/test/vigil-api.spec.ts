@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as vigilApi from '../src/lib/vigil-api.ts';
 import {
   approveRequest,
-  buildFlvStreamUrl,
-  buildHlsStreamUrl,
   buildRecordingUrl,
   ensureVigilToken,
   executeRecordingDelete,
@@ -13,7 +12,6 @@ import {
   invalidateExamSession,
   invalidateVigilTokenCache,
   isVigilAnomalySeverity,
-  listContestAudit,
   listContestEvents,
   listContestStudents,
   prepareBrowserDownload,
@@ -22,6 +20,7 @@ import {
   recordingPlaybackUrl,
   rejectRequest,
   requestRecordingDownload,
+  sendProctorCommandV2,
   startBrowserDownload,
   VigilOfflineError,
   vigilScreenshotUrl,
@@ -321,16 +320,42 @@ describe('payload shaping', () => {
     await expect(listContestStudents('c1')).rejects.toThrow('本场群发人数无效');
   });
 
-  it('serialises audit filters including the numeric actor', async () => {
-    const fn = stubVigilFetch(() => mockResponse({ json: [] }));
-    await listContestAudit('c1', { since: '2026-01-01', limit: 10, command: 'lock_screen', actor: 7 });
-    const url = new URL(String(fn.mock.calls[1][0]));
-    expect(Object.fromEntries(url.searchParams)).to.deep.equal({
-      since: '2026-01-01',
-      limit: '10',
-      command: 'lock_screen',
-      actor: '7',
+  it('preserves skipped_targets for locked targets and rejects malformed skipped_targets', async () => {
+    stubVigilFetch(() => mockResponse({
+      json: {
+        command_ids: ['cmd-1'],
+        targets: ['m1'],
+        pushed: ['m1'],
+        offline: [],
+        failed: [],
+        unknown: [],
+        skipped: 0,
+        skipped_targets: [{ machine_id: 'm2', reason: 'target_screen_locked' }],
+      },
+    }));
+    const res = await sendProctorCommandV2({
+      contestId: 'c1',
+      audienceFilter: 'all',
+      command: 'show_message',
+      payload: { severity: 'critical', body: 'hi' },
     });
+    expect(res.skipped_targets).to.deep.equal([{ machine_id: 'm2', reason: 'target_screen_locked' }]);
+
+    stubVigilFetch(() => mockResponse({
+      json: {
+        command_ids: [],
+        targets: [],
+        pushed: [],
+        offline: [],
+        failed: [],
+        unknown: [],
+        skipped: 0,
+        skipped_targets: [{ machine_id: '' }],
+      },
+    }));
+    await expect(
+      sendProctorCommandV2({ contestId: 'c1', audienceFilter: 'all', command: 'show_message' }),
+    ).rejects.toThrow('跳过目标格式无效');
   });
 });
 
@@ -389,11 +414,14 @@ describe('recording download + delete', () => {
 });
 
 describe('stream and screenshot url builders', () => {
-  it('picks the dvr app by record flag and encodes stream ids', () => {
-    expect(buildHlsStreamUrl('c 1', 'm/1', 'screen', true)).to.equal('/vigil-hls/live-record/c%201_m%2F1_screen.m3u8');
-    expect(buildHlsStreamUrl('c1', 'm1', 'camera', false)).to.equal('/vigil-hls/live-nodvr/c1_m1_camera.m3u8');
-    expect(buildFlvStreamUrl('c1', 'm1', 'screen', false)).to.equal('/vigil-flv/live-nodvr/c1_m1_screen.flv');
-    expect(buildFlvStreamUrl('c1', 'm1', 'camera', true)).to.equal('/vigil-flv/live-record/c1_m1_camera.flv');
+  it('omits deleted legacy dead exports from vigil-api', () => {
+    expect('listStudentScreenshots' in vigilApi).to.equal(false);
+    expect('listContestAudit' in vigilApi).to.equal(false);
+    expect('buildHlsStreamUrl' in vigilApi).to.equal(false);
+    expect('buildFlvStreamUrl' in vigilApi).to.equal(false);
+  });
+
+  it('builds recording playback urls safely', () => {
     expect(buildRecordingUrl('seg-1.mp4')).to.equal('/vigil-hls/recordings/seg-1.mp4');
     expect(recordingPlaybackUrl({ filename: 'seg-1.mp4', url: '/vigil-hls/recordings/seg-1.mp4' }))
       .to.equal('/vigil-hls/recordings/seg-1.mp4');
@@ -407,13 +435,13 @@ describe('stream and screenshot url builders', () => {
       .to.equal('/vigil-hls/recordings/seg-1.mp4');
   });
 
-  it('prefixes screenshot urls with the cached base once a token is loaded', async () => {
-    expect(vigilThumbUrl('s/1')).to.equal('/api/admin/vigil/screenshots/s%2F1/thumb');
-    expect(vigilScreenshotUrl('s1')).to.equal('/api/admin/vigil/screenshots/s1/file');
+  it('uses real Vigil /api/screenshots/{sid}/{thumbnail,image} routes and appends token for full image', async () => {
+    expect(vigilThumbUrl('s/1')).to.equal('/api/screenshots/s%2F1/thumbnail');
+    expect(vigilScreenshotUrl('s1')).to.equal('/api/screenshots/s1/image');
     stubVigilFetch();
     await ensureVigilToken();
-    expect(vigilThumbUrl('s1')).to.equal(`${BASE_URL}/api/admin/vigil/screenshots/s1/thumb`);
-    expect(vigilScreenshotUrl('s1')).to.equal(`${BASE_URL}/api/admin/vigil/screenshots/s1/file`);
+    expect(vigilThumbUrl('s1')).to.equal(`${BASE_URL}/api/screenshots/s1/thumbnail`);
+    expect(vigilScreenshotUrl('s1')).to.equal(`${BASE_URL}/api/screenshots/s1/image?token=tk-1`);
   });
 });
 

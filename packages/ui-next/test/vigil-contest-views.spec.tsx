@@ -411,4 +411,46 @@ describe('contest views in Vigil', () => {
     await screen.findByText('比赛列表加载失败：赛事服务离线');
     expect(screen.queryByText('暂无比赛。')).toBeNull();
   });
+
+  it('renders unified severity tones across the contest event table and student detail sheet', async () => {
+    api.listContestStudents.mockResolvedValue({
+      page: 1,
+      total: 1,
+      counters: { total: 1, online: 1, anomaly: 1 },
+      audienceCounts: { all: 1, online: 1, anomaly: 1 },
+      items: [{ machineId: 'm1', examSessionId: 's1', name: '张三', status: 'online', eventCount: 4 }],
+    });
+    api.listContestEvents.mockResolvedValue({
+      items: [
+        { event_id: 'e1', client_id: 'm1', exam_session_id: 's1', category: 'usb_storage_changed', severity: 'warning', message: 'm-warn', first_seen_at: '2026-01-01T00:00:00', last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open' },
+        { event_id: 'e2', client_id: 'm1', exam_session_id: 's1', category: 'usb_storage_changed', severity: 'medium', message: 'm-med', first_seen_at: '2026-01-01T00:00:00', last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open' },
+        { event_id: 'e3', client_id: 'm1', exam_session_id: 's1', category: 'process_started_unauthorized', severity: 'error', message: 'm-err', first_seen_at: '2026-01-01T00:00:00', last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open' },
+        { event_id: 'e4', client_id: 'm1', exam_session_id: 's1', category: 'process_started_unauthorized', severity: 'high', message: 'm-high', first_seen_at: '2026-01-01T00:00:00', last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open' },
+        { event_id: 'e5', client_id: 'm1', exam_session_id: 's1', category: 'lockdown_failed', severity: 'critical', message: 'm-crit', first_seen_at: '2026-01-01T00:00:00', last_seen_at: '2026-01-01T00:00:00', occurrence_count: 1, status: 'open' },
+      ],
+    });
+    api.listStudentEvents.mockResolvedValue([
+      { eventId: 'se1', machineId: 'm1', type: 'usb_storage_changed', severity: 'medium', summary: '中危事件', count: 1, firstTs: '2026-01-01T00:00:00', lastTs: '2026-01-01T00:00:00', ts: '2026-01-01T00:00:00' },
+      { eventId: 'se2', machineId: 'm1', type: 'process_started_unauthorized', severity: 'high', summary: '高危事件', count: 1, firstTs: '2026-01-01T00:00:00', lastTs: '2026-01-01T00:00:00', ts: '2026-01-01T00:00:00' },
+    ]);
+
+    const user = userEvent.setup();
+    render(<AdminVigilExamDetailPage />);
+    await screen.findByText('张三');
+
+    await user.click(screen.getByLabelText('更多视图'));
+    await user.click(await screen.findByRole('option', { name: '事件表' }));
+    expect((await screen.findByText('警告')).className).toContain('bg-warning');
+    expect(screen.getByText('中').className).toContain('bg-warning');
+    expect(screen.getByText('错误').className).toContain('bg-orange-soft');
+    expect(screen.getByText('高').className).toContain('bg-orange-soft');
+    expect(screen.getByText('严重').className).toContain('bg-danger-soft');
+
+    await user.click(screen.getByText('张三'));
+    await screen.findByText(/中危事件/);
+    const medRow = screen.getByText(/中危事件/).closest('button')!;
+    const highRow = screen.getByText(/高危事件/).closest('button')!;
+    expect(medRow.querySelector('.bg-warning')).not.toBeNull();
+    expect(highRow.querySelector('.bg-orange')).not.toBeNull();
+  });
 });

@@ -200,3 +200,42 @@ test('external events and ended events fail closed as preparation diagnostics', 
     );
     assert.equal(result.hardErrorCount, 2);
 });
+
+test('compile preparation accepts protocolVersion >= 2 and capability command supersets containing launch_prelogin', () => {
+    const ready = compileExamPreloginPreparation(
+        facts({
+            endpointFacts: [
+                {
+                    endpointId: 'ep_one',
+                    online: true,
+                    serviceVersion: '0.8.5',
+                    protocolVersion: 3,
+                    capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['check_prelogin_status', 'launch_prelogin'] }],
+                    activeSessionId: null,
+                },
+            ],
+        }),
+    );
+    assert.equal(ready.hardErrorCount, 0);
+    assert.equal(ready.items[0].ready, true);
+
+    const incompatible = compileExamPreloginPreparation(
+        facts({
+            endpointFacts: [
+                {
+                    endpointId: 'ep_one',
+                    online: true,
+                    serviceVersion: '0.8.5',
+                    protocolVersion: 1,
+                    capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['check_prelogin_status'] }],
+                    activeSessionId: null,
+                },
+            ],
+        }),
+    );
+    assert.equal(incompatible.items[0].ready, false);
+    assert.deepEqual(
+        incompatible.items[0].diagnostics.map((item) => item.code),
+        ['endpoint_capability_missing', 'endpoint_incompatible'],
+    );
+});

@@ -7,6 +7,7 @@ import { assertCanManageExamEvent, hideUnavailableExamEvent, isExamInfrastructur
 import { ExamEventDoc, examEventService } from '../model/exam-event';
 import { withExamEventBoundary } from '../model/exam-event-boundary';
 import { ExamNetworkConfigError } from '../model/exam-network-config';
+import { examNetworkExecutionService } from '../model/exam-network-execution';
 import {
     ExamPreloginRetryReadinessError,
     loadExamPreloginDispatchRecovery,
@@ -360,9 +361,9 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
         exactBody(this.request.body, ['assignmentRevision', 'preparationFingerprint', 'requestId', 'workflowFingerprint']);
         const domainId = String(this.domain._id);
         try {
-            const { mode, result, workflow } = await withExamEventBoundary(domainId, eventId, async () => {
+            const service = getExamPreloginService();
+            const initial = await withExamEventBoundary(domainId, eventId, async () => {
                 const current = await this.event(eventId);
-                const service = getExamPreloginService();
                 const existing = await service.getBatchByRequest(domainId, eventId, requestId);
                 if (existing?.state === 'dispatched') {
                     if (
@@ -374,7 +375,7 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
                     ) {
                         throw new ExamPreloginError('request_id_conflict');
                     }
-                    return { mode: 'replayed' as const, result: { batch: existing, projection: existing.projection }, workflow: null };
+                    return { kind: 'replayed' as const, result: { batch: existing, projection: existing.projection } };
                 }
                 if (existing?.state === 'dispatching') {
                     if (
@@ -387,20 +388,36 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
                     }
                     const tickets = await service.listBatchTickets(existing);
                     if (tickets.length === existing.ticketIds.length) {
-                        return { mode: 'recovered' as const, result: await service.resumeDispatching(existing), workflow: null };
+                        return { kind: 'recover' as const, existing, recovery: null };
                     }
                     const recovery = await loadExamPreloginDispatchRecovery(current, existing);
                     if (recovery) {
-                        return { mode: 'recovered' as const, result: await service.resumeDispatching(existing, recovery), workflow: null };
+                        return { kind: 'recover' as const, existing, recovery };
                     }
                 }
                 if (!existing && !isExamPreloginWorkflowWriterEnabled()) throw new ExamPreloginError('workflow_writer_disabled');
-                const currentWorkflow = await loadExamPreloginWorkflow(current, assignmentRevision);
                 const currentAssignment = await examSeatAssignmentService.getRevision(domainId, eventId, assignmentRevision);
                 if (!currentAssignment) throw new ExamPreloginError('assignment_not_found');
                 if (!existing && isExamSeatAssignmentV2(currentAssignment) && !isExamPreloginV2WriterEnabled()) {
                     throw new ExamPreloginError('prelogin_v2_writer_disabled');
                 }
+                return { kind: 'prepare' as const, current };
+            });
+
+            let mode: 'created' | 'recovered' | 'replayed';
+            let result: { batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection };
+            let workflow: ExamPreloginWorkflowSnapshot | null = null;
+
+            if (initial.kind === 'replayed') {
+                mode = 'replayed';
+                result = initial.result;
+            } else if (initial.kind === 'recover') {
+                const { existing, recovery } = initial;
+                mode = 'recovered';
+                result = recovery ? await service.resumeDispatching(existing, recovery) : await service.resumeDispatching(existing);
+            } else {
+                const current = initial.current;
+                const currentWorkflow = await loadExamPreloginWorkflow(current, assignmentRevision);
                 if (currentWorkflow.preparation.fingerprint !== preparationFingerprint) {
                     throw new ExamPreloginError('preparation_fingerprint_changed');
                 }
@@ -409,17 +426,87 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
                     throw new ExamPreloginError('network_execution_not_ready');
                 }
                 if (currentWorkflow.hardErrorCount > 0) throw new ExamPreloginError('workflow_not_ready');
-                return {
-                    mode: 'created' as const,
-                    result: await service.confirm({
+
+                const rechecked = await withExamEventBoundary(domainId, eventId, async () => {
+                    const latestEvent = await this.event(eventId);
+                    if (
+                        latestEvent.revision !== currentWorkflow.preparation.eventRevision ||
+                        latestEvent.lifecycle !== 'scheduled' ||
+                        !latestEvent.schoolId.equals(current.schoolId)
+                    ) {
+                        throw new ExamPreloginError('preparation_fingerprint_changed');
+                    }
+                    const latestExisting = await service.getBatchByRequest(domainId, eventId, requestId);
+                    if (latestExisting?.state === 'dispatched') {
+                        if (
+                            latestExisting.assignment.revision !== assignmentRevision ||
+                            latestExisting.preparationFingerprint !== preparationFingerprint ||
+                            !latestExisting.workflow ||
+                            latestExisting.workflow.fingerprint !== workflowFingerprint ||
+                            !latestExisting.projection
+                        ) {
+                            throw new ExamPreloginError('request_id_conflict');
+                        }
+                        return { kind: 'replayed' as const, result: { batch: latestExisting, projection: latestExisting.projection } };
+                    }
+                    if (latestExisting?.state === 'dispatching') {
+                        if (
+                            latestExisting.assignment.revision !== assignmentRevision ||
+                            latestExisting.preparationFingerprint !== preparationFingerprint ||
+                            !latestExisting.workflow ||
+                            latestExisting.workflow.fingerprint !== workflowFingerprint
+                        ) {
+                            throw new ExamPreloginError('request_id_conflict');
+                        }
+                        const tickets = await service.listBatchTickets(latestExisting);
+                        if (tickets.length === latestExisting.ticketIds.length) {
+                            return { kind: 'recover' as const, existing: latestExisting, recovery: null };
+                        }
+                        const recovery = await loadExamPreloginDispatchRecovery(latestEvent, latestExisting);
+                        if (recovery) {
+                            return { kind: 'recover' as const, existing: latestExisting, recovery };
+                        }
+                    }
+                    const latestPublication = await examSeatAssignmentService.getPublication(domainId, eventId);
+                    if (
+                        !latestPublication ||
+                        latestPublication.revision !== currentWorkflow.preparation.publicationRevision ||
+                        !latestPublication.assignment.assignmentId.equals(currentWorkflow.preparation.assignment.assignmentId) ||
+                        latestPublication.assignment.revision !== currentWorkflow.preparation.assignment.revision ||
+                        latestPublication.assignment.fingerprint !== currentWorkflow.preparation.assignment.fingerprint
+                    ) {
+                        throw new ExamPreloginError('preparation_fingerprint_changed');
+                    }
+                    const latestExecution = await examNetworkExecutionService.get(domainId, eventId);
+                    if (
+                        !latestExecution ||
+                        latestExecution.desiredState !== 'active' ||
+                        latestExecution.revision !== currentWorkflow.network.executionRevision
+                    ) {
+                        throw new ExamPreloginError('workflow_fingerprint_changed');
+                    }
+                    return { kind: 'confirm' as const };
+                });
+
+                if (rechecked.kind === 'replayed') {
+                    mode = 'replayed';
+                    result = rechecked.result;
+                } else if (rechecked.kind === 'recover') {
+                    mode = 'recovered';
+                    result = rechecked.recovery
+                        ? await service.resumeDispatching(rechecked.existing, rechecked.recovery)
+                        : await service.resumeDispatching(rechecked.existing);
+                } else {
+                    mode = 'created';
+                    workflow = currentWorkflow;
+                    result = await service.confirm({
                         preparation: currentWorkflow.preparation,
                         workflow: workflowBinding(currentWorkflow),
                         requestId,
                         actorUid: this.user._id,
-                    }),
-                    workflow: currentWorkflow,
-                };
-            });
+                    });
+                }
+            }
             if (mode === 'created' && workflow) {
                 await OplogModel.log(this, 'exam.prelogin.confirm', {
                     eventId,
@@ -536,30 +623,36 @@ class ExamPreloginRetryHandler extends ExamPreloginManagerHandler {
         exactBody(this.request.body, ['expectedProjectionRevision', 'requestId', 'ticketIds']);
         const domainId = String(this.domain._id);
         try {
-            const result = await withExamEventBoundary(domainId, eventId, async () => {
-                const current = await this.event(eventId);
-                const service = getExamPreloginService();
-                const batch = await service.getBatch(domainId, eventId, batchId);
-                if (!batch) throw new ExamPreloginError('batch_not_found');
-                return service.retry({
-                    domainId,
-                    eventId,
-                    batchId,
-                    expectedProjectionRevision,
-                    requestId,
-                    actorUid: this.user._id,
-                    ticketIds,
-                    validateCurrent: async (tickets) => {
-                        if (batch.workflow) {
-                            await validateExamPreloginRetryWorkflow(
-                                current,
-                                batch.workflow,
-                                tickets.map((ticket) => ticket.endpointId),
-                            );
-                        }
-                        return validateExamPreloginTicketsCurrent(current, tickets, preflightExamPreloginOnVigil);
-                    },
-                });
+            const service = getExamPreloginService();
+            const { current, batch } = await withExamEventBoundary(domainId, eventId, async () => {
+                const loadedEvent = await this.event(eventId);
+                const loadedBatch = await service.getBatch(domainId, eventId, batchId);
+                if (!loadedBatch) throw new ExamPreloginError('batch_not_found');
+                return { current: loadedEvent, batch: loadedBatch };
+            });
+            const result = await service.retry({
+                domainId,
+                eventId,
+                batchId,
+                expectedProjectionRevision,
+                requestId,
+                actorUid: this.user._id,
+                ticketIds,
+                validateCurrent: async (tickets) => {
+                    if (batch.workflow) {
+                        await validateExamPreloginRetryWorkflow(
+                            current,
+                            batch.workflow,
+                            tickets.map((ticket) => ticket.endpointId),
+                        );
+                    }
+                    const resumeSessions = await validateExamPreloginTicketsCurrent(current, tickets, preflightExamPreloginOnVigil);
+                    await withExamEventBoundary(domainId, eventId, async () => {
+                        const latest = await this.event(eventId);
+                        if (latest.revision !== current.revision) throw new TypeError('exam_prelogin_activity_changed');
+                    });
+                    return resumeSessions;
+                },
             });
             await OplogModel.log(this, 'exam.prelogin.retry', {
                 eventId,
@@ -629,10 +722,15 @@ class VigilExamPreloginRedeemHandler extends VigilExamPreloginHandler {
                     if (!batch || !batch.ticketIds.some((ticketId) => ticketId.equals(currentTicket._id))) {
                         throw new ExamPreloginError('ticket_batch_mismatch');
                     }
+                    const current = await withExamEventBoundary(currentTicket.domainId, currentTicket.eventId, async () => {
+                        const loaded = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
+                        if (!loaded) throw new ExamPreloginError('event_not_found');
+                        return loaded;
+                    });
+                    await validateExamPreloginTicketCurrent(current, currentTicket, batch.preparationFingerprint, preflightExamPreloginOnVigil);
                     await withExamEventBoundary(currentTicket.domainId, currentTicket.eventId, async () => {
-                        const current = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
-                        if (!current) throw new ExamPreloginError('event_not_found');
-                        await validateExamPreloginTicketCurrent(current, currentTicket, batch.preparationFingerprint, preflightExamPreloginOnVigil);
+                        const latest = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
+                        if (!latest || latest.revision !== current.revision) throw new TypeError('exam_prelogin_activity_changed');
                     });
                 },
             });

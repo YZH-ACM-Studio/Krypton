@@ -159,6 +159,63 @@ async function readVigilJson(response: Response): Promise<unknown> {
     }
 }
 
+export interface ContestNetworkSyncPayload {
+    networkLockdownMode: boolean;
+    networkLockdownFailurePolicy: 'strict' | 'report_only' | 'off';
+    networkWhitelistHosts: string[];
+    networkWhitelistIps: string[];
+    networkWhitelistPorts: number[];
+}
+
+function parseContestSyncList(value: unknown): string[] {
+    if (Array.isArray(value)) {
+        return value.map((item) => String(item).trim()).filter(Boolean);
+    }
+    return String(value || '')
+        .split(/[\s,;]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+}
+
+function parseContestSyncPorts(value: unknown): number[] {
+    return parseContestSyncList(value)
+        .map((item) => Number(item))
+        .filter((port) => Number.isInteger(port) && port > 0 && port <= 65535);
+}
+
+export function buildContestNetworkSyncPayload(tdoc: {
+    networkLockdownMode?: boolean;
+    networkLockdownFailurePolicy?: 'strict' | 'report_only' | 'off';
+    networkWhitelistHosts?: string[];
+    networkWhitelistIps?: string[];
+    networkWhitelistPorts?: number[];
+}): ContestNetworkSyncPayload {
+    const defaultPolicy = (system.get('vigil.networkLockFailurePolicy') || 'strict') as 'strict' | 'report_only' | 'off';
+    const networkLockdownMode = !!tdoc.networkLockdownMode;
+    return {
+        networkLockdownMode,
+        networkLockdownFailurePolicy: tdoc.networkLockdownFailurePolicy || (networkLockdownMode ? defaultPolicy : 'off'),
+        networkWhitelistHosts: [
+            ...new Set([
+                ...parseContestSyncList(system.get('vigil.networkLockDefaultHosts')),
+                ...parseContestSyncList(tdoc.networkWhitelistHosts || []),
+            ]),
+        ],
+        networkWhitelistIps: [
+            ...new Set([
+                ...parseContestSyncList(system.get('vigil.networkLockDefaultIps')),
+                ...parseContestSyncList(tdoc.networkWhitelistIps || []),
+            ]),
+        ],
+        networkWhitelistPorts: [
+            ...new Set([
+                ...parseContestSyncPorts(system.get('vigil.networkLockDefaultPorts')),
+                ...parseContestSyncPorts(tdoc.networkWhitelistPorts || []),
+            ]),
+        ],
+    };
+}
+
 export interface OjContestPayload {
     ojContestId: string;
     ojDomainId: string;
@@ -375,6 +432,67 @@ function exactBridgeRecord(value: unknown, keys: readonly string[], reason: stri
     return record;
 }
 
+const SENSITIVE_PREFLIGHT_KEY_TOKENS = new Set([
+    'apikey',
+    'authorization',
+    'bearer',
+    'cookie',
+    'cookies',
+    'credential',
+    'credentials',
+    'nonce',
+    'passwd',
+    'passphrase',
+    'password',
+    'private',
+    'secret',
+    'secrets',
+    'signature',
+    'signing',
+    'ticket',
+    'tickets',
+    'token',
+    'tokens',
+]);
+
+function isSensitivePreflightKey(key: string): boolean {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+    if (normalized.includes('api_key') || normalized.includes('apikey')) return true;
+    const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+    return tokens.some((token) => SENSITIVE_PREFLIGHT_KEY_TOKENS.has(token));
+}
+
+function assertNoSensitiveNestedKeys(value: unknown, reason: string, depth = 0): void {
+    if (depth > 8 || !value || typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+        for (const item of value) assertNoSensitiveNestedKeys(item, reason, depth + 1);
+        return;
+    }
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+        if (isSensitivePreflightKey(key)) throw new VigilProtocolError(reason);
+        assertNoSensitiveNestedKeys(nested, reason, depth + 1);
+    }
+}
+
+/**
+ * Read-only preflight envelope validation: requires every documented field and
+ * fails closed if any additive extra key carries a sensitive token/secret/ticket
+ * name, while allowing benign additive metadata from newer Vigil releases.
+ */
+function preflightBridgeRecord(value: unknown, requiredKeys: readonly string[], reason: string): Record<string, unknown> {
+    const record = bridgeRecord(value, reason);
+    const requiredSet = new Set(requiredKeys);
+    for (const key of requiredKeys) {
+        if (!Object.hasOwn(record, key)) throw new VigilProtocolError(reason);
+    }
+    for (const [key, nested] of Object.entries(record)) {
+        if (requiredSet.has(key)) continue;
+        if (isSensitivePreflightKey(key)) throw new VigilProtocolError(reason);
+        assertNoSensitiveNestedKeys(nested, reason);
+    }
+    return record;
+}
+
 function bridgeString(value: unknown, reason: string, nullable = false): string | null {
     if (nullable && value === null) return null;
     if (typeof value !== 'string' || !value) throw new VigilProtocolError(reason);
@@ -388,7 +506,7 @@ function bridgeInteger(value: unknown, reason: string, nullable = false): number
 }
 
 function parseEndpointCapability(value: unknown): VigilEndpointCapability {
-    const record = exactBridgeRecord(value, ['commands', 'name', 'version'], 'Vigil endpoint capability was malformed.');
+    const record = preflightBridgeRecord(value, ['commands', 'name', 'version'], 'Vigil endpoint capability was malformed.');
     if (!Array.isArray(record.commands) || record.commands.some((command) => typeof command !== 'string' || !command)) {
         throw new VigilProtocolError('Vigil endpoint capability was malformed.');
     }
@@ -403,12 +521,12 @@ export async function preflightExamNetworkOnVigil(endpointIds: string[]): Promis
         body: { endpointIds },
         retries: 1,
     });
-    const payload = exactBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil endpoint preflight was malformed.');
+    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil endpoint preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil endpoint preflight was malformed.');
     }
     const items = payload.items.map((value) => {
-        const item = exactBridgeRecord(
+        const item = preflightBridgeRecord(
             value,
             [
                 'capabilities',
@@ -497,13 +615,13 @@ export async function preflightExamMonitoringOnVigil(endpointIds: string[]): Pro
         timeout: 15_000,
         retries: 1,
     });
-    const payload = exactBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil monitoring preflight was malformed.');
+    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil monitoring preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil monitoring preflight was malformed.');
     }
     const requiredCommands = new Set(['get_monitoring_status', 'start_monitoring', 'stop_monitoring']);
     const items = payload.items.map((value) => {
-        const item = exactBridgeRecord(
+        const item = preflightBridgeRecord(
             value,
             [
                 'capabilities',
@@ -550,7 +668,6 @@ export async function preflightExamMonitoringOnVigil(endpointIds: string[]): Pro
         const monitoringCapability = parsed.capabilities.find((capability) => capability.name === 'exam.monitoring');
         const capabilityReady =
             monitoringCapability?.version === 1 &&
-            requiredCommands.size === new Set(monitoringCapability.commands).size &&
             [...requiredCommands].every((command) => monitoringCapability.commands.includes(command));
         const monitoringState =
             item.monitoringState === null ? null : bridgeRecord(item.monitoringState, 'Vigil monitoring preflight item was malformed.');
@@ -566,7 +683,8 @@ export async function preflightExamMonitoringOnVigil(endpointIds: string[]): Pro
             parsed.online &&
             parsed.compatible === true &&
             parsed.serviceVersion !== null &&
-            parsed.protocolVersion === 2 &&
+            parsed.protocolVersion !== null &&
+            parsed.protocolVersion >= 2 &&
             capabilityReady &&
             monitoringStateValue !== null &&
             monitoringStateValue !== 'failed';
@@ -815,7 +933,7 @@ export async function dispatchExamNetworkOnVigil(payload: VigilExamNetworkReques
     const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam-network/requests`, {
         method: 'POST',
         body: payload,
-        retries: 3,
+        retries: 1,
         timeout: 10_000,
     });
     const projection = parseVigilExamNetworkProjection(await readVigilJson(response));
@@ -939,12 +1057,6 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
     return { valid, ojUserId, ojDomainId, ojContestId, machineId, clientProtocolVersion, clientVersion, isTemporary, scopeOverride };
 }
 
-/** Generate a one-shot opaque token for the temporary-user flow. */
-export function generateOneShotToken(): string {
-    const { randomBytes } = require('node:crypto');
-    return `t_oneshot_${randomBytes(24).toString('hex')}`;
-}
-
 export async function preflightExamPreloginOnVigil(subjects: ExamPreloginEndpointSubject[]): Promise<ExamPreloginEndpointReadiness[]> {
     const endpointIds = subjects.map((subject) => subject.endpointId);
     const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/preflight`, {
@@ -953,12 +1065,12 @@ export async function preflightExamPreloginOnVigil(subjects: ExamPreloginEndpoin
         timeout: 15_000,
         retries: 1,
     });
-    const payload = exactBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil prelogin preflight was malformed.');
+    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil prelogin preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil prelogin preflight was malformed.');
     }
     const items = payload.items.map((value) => {
-        const item = exactBridgeRecord(
+        const item = preflightBridgeRecord(
             value,
             [
                 'activeSessionId',
@@ -1074,6 +1186,7 @@ export async function dispatchExamPreloginOnVigil(payload: ExamPreloginDispatchP
     const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/dispatch`, {
         method: 'POST',
         body: payload,
+        retries: 1,
         timeout: 30_000,
     });
     const projection = parseVigilExamPreloginProjection(await readVigilJson(response));
@@ -1093,6 +1206,7 @@ export async function retryExamPreloginOnVigil(payload: ExamPreloginRetryPayload
     const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/retry`, {
         method: 'POST',
         body: payload,
+        retries: 1,
         timeout: 30_000,
     });
     const projection = parseVigilExamPreloginProjection(await readVigilJson(response));

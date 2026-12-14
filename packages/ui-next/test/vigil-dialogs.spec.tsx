@@ -392,11 +392,28 @@ describe('the EventDetailDialog', () => {
     render(<EventDetailDialog open onOpenChange={vi.fn()} event={makeEvent({ screenshotId: 'shot-1' })} />);
 
     const thumb = screen.getByAltText('截屏 shot-1');
-    expect(thumb.getAttribute('src')).to.equal('/api/admin/vigil/screenshots/shot-1/thumb');
+    expect(thumb.getAttribute('src')).to.equal('/api/screenshots/shot-1/thumbnail');
 
     await user.click(screen.getByRole('button', { name: '截屏 shot-1' }));
     const srcs = screen.getAllByAltText('截屏 shot-1').map((el) => el.getAttribute('src'));
-    expect(srcs).to.include('/api/admin/vigil/screenshots/shot-1/file');
+    expect(srcs).to.include('/api/screenshots/shot-1/image');
+  });
+
+  it('maps both legacy warning/error and canonical medium/high/critical severities with consistent tones', () => {
+    const cases: Array<{ severity: VigilStudentEvent['severity']; label: string; toneClass: string }> = [
+      { severity: 'info', label: '提示', toneClass: 'bg-surface-active' },
+      { severity: 'warning', label: '警告', toneClass: 'bg-warning-soft' },
+      { severity: 'medium', label: '中', toneClass: 'bg-warning-soft' },
+      { severity: 'error', label: '错误', toneClass: 'bg-orange-soft' },
+      { severity: 'high', label: '高', toneClass: 'bg-orange-soft' },
+      { severity: 'critical', label: '严重', toneClass: 'bg-danger-soft' },
+    ];
+    for (const { severity, label, toneClass } of cases) {
+      const { unmount } = render(<EventDetailDialog open onOpenChange={vi.fn()} event={makeEvent({ severity })} />);
+      const badge = screen.getByText(label);
+      expect(badge.className).to.include(toneClass);
+      unmount();
+    }
   });
 });
 
@@ -659,5 +676,54 @@ describe('the SendMessageDialog', () => {
     expect(bodyBox().value).to.equal('');
     expect((screen.getByRole('radio', { name: /提醒/ }) as HTMLInputElement).checked).to.equal(true);
     expect(screen.getByRole('button', { name: '发送' })).to.have.property('disabled', true);
+  });
+
+  it('disables critical severity for a locked student with explanation and falls back if locked live', async () => {
+    const user = userEvent.setup();
+    const sendCommand = makeSendCommand();
+    const { rerender } = render(
+      <SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:00:00Z' })} sendCommand={sendCommand} />,
+    );
+
+    expect(screen.getByText(/该生当前已锁屏.*已禁用「强制 \(全屏\)」/)).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /强制/ })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: /通知/ })).toBeEnabled();
+
+    await user.click(screen.getByRole('radio', { name: /通知/ }));
+    await user.type(bodyBox(), '请举手示意监考员');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(sendCommand).toHaveBeenCalledTimes(1));
+    expect(sendCommand.mock.calls[0][0].payload).toEqual({ severity: 'warning', title: '', body: '请举手示意监考员' });
+
+    // Unlocked student selects critical, then gets locked while dialog stays open → auto-falls back to warning.
+    const online = makeStudent({ status: 'online' });
+    rerender(<SendMessageDialog open onOpenChange={vi.fn()} student={online} sendCommand={sendCommand} />);
+    await user.click(screen.getByRole('radio', { name: /强制/ }));
+    expect((screen.getByRole('radio', { name: /强制/ }) as HTMLInputElement).checked).toBe(true);
+
+    rerender(
+      <SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:01:00Z' })} sendCommand={sendCommand} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /强制/ })).toBeDisabled();
+      expect((screen.getByRole('radio', { name: /通知/ }) as HTMLInputElement).checked).toBe(true);
+    });
+  });
+
+  it('shows pending-confirmation copy distinct from unconfirmed timeout when modal message awaits student click', async () => {
+    const user = userEvent.setup();
+    const sendCommand = makeSendCommand({ pushed: 1, pendingAck: true, result: null });
+    const onOpenChange = vi.fn();
+    render(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+
+    await user.click(screen.getByRole('radio', { name: /通知/ }));
+    await user.type(bodyBox(), '请立即关闭无关窗口');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    expect(await screen.findByText(/已送达终端，等待考生点击确认/)).toBeInTheDocument();
+    expect(screen.queryByText(/推送结果未知/)).toBeNull();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '知道了' })).toBeEnabled();
   });
 });

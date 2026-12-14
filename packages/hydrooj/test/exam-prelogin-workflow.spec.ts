@@ -242,25 +242,18 @@ test('workflow derives endpoint monitoring from the published preparation and ex
     assert.equal(warned.fingerprint, clean.fingerprint);
 });
 
-test('workflow hides expected session-0 detector noise from warning counts', async () => {
-    const noisy = await loadExamPreloginWorkflow(
-        event,
-        3,
-        dependencies([
-            { kind: 'detector_degraded', detector: 'process', reason: 'process_path_partial_query_failed' },
-            { kind: 'detector_failed', detector: 'foreground', reason: 'foreground_interactive_session_required' },
-        ]),
-    );
-    const real = await loadExamPreloginWorkflow(
+test('workflow preserves bridge-projected monitoring warnings without a duplicate filter and keeps them out of the fingerprint', async () => {
+    const clean = await loadExamPreloginWorkflow(event, 3, dependencies([]));
+    const warned = await loadExamPreloginWorkflow(
         event,
         3,
         dependencies([{ kind: 'detector_failed', detector: 'process', reason: 'process_snapshot_failed_5' }]),
     );
-    assert.equal(noisy.warningCount, 0);
-    assert.deepEqual(noisy.monitoring.items[0].warnings, []);
-    assert.equal(real.warningCount, 1);
-    assert.equal(real.monitoring.items[0].warnings[0].reason, 'process_snapshot_failed_5');
-    assert.equal(noisy.fingerprint, real.fingerprint);
+    assert.equal(clean.warningCount, 0);
+    assert.deepEqual(clean.monitoring.items[0].warnings, []);
+    assert.equal(warned.warningCount, 1);
+    assert.equal(warned.monitoring.items[0].warnings[0].reason, 'process_snapshot_failed_5');
+    assert.equal(warned.fingerprint, clean.fingerprint);
 });
 
 test('workflow hard readiness and network identity participate in the fingerprint', async () => {

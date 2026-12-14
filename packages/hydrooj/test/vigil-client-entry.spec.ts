@@ -13,6 +13,7 @@ const verified = { valid: true, ojUserId: 42, ojDomainId: 'course', ojContestId:
 const contest = { docId: tid, domainId: 'course', entryMode: 'client_required', rule: 'acm', vigilEnabled: true };
 const calls: string[] = [];
 const audit: string[] = [];
+const systemSets: Array<[string, unknown]> = [];
 const temporaryUsers = new Map<string, Record<string, unknown>>();
 const memberships = new Map<number, boolean>();
 const users = {
@@ -111,7 +112,18 @@ before(async () => {
             if (request === '../model/contest-team') return teams;
             if (request === '../service/db') return { __esModule: true, default: { collection: () => sessions } };
             if (request === '../lib/vigil-integration-attendance') return attendance;
-            if (['../model/document', '../model/system', '../service/student-directory', '../model/exam-network-execution'].includes(request)) return {};
+            if (request === '../model/system') {
+                return {
+                    __esModule: true,
+                    default: {
+                        get: () => '',
+                        set: async (key: string, value: unknown) => {
+                            systemSets.push([key, value]);
+                        },
+                    },
+                };
+            }
+            if (['../model/document', '../service/student-directory', '../model/exam-network-execution'].includes(request)) return {};
         }
         return original.call(this, request, parent, main);
     };
@@ -134,15 +146,23 @@ after(() => {
 describe('Vigil temporary users', () => {
     beforeEach(() => {
         audit.length = 0;
+        systemSets.length = 0;
         temporaryUsers.clear();
         memberships.clear();
     });
 
-    async function approve(key: string, machine = 'm1', contestId = String(tid)) {
+    async function approve(key?: string, machine = 'm1', contestId = String(tid)) {
         const handler = new (routes.get('vigil_temporary_user')!)();
         await handler.post({}, '001', '测试学生', machine, contestId, 2, key);
         return handler.response.body;
     }
+
+    it('creates a temporary account without writing vigil.oneshot.* when approvalId is omitted', async () => {
+        const result = await approve(undefined);
+        expect(result).to.deep.equal({ tempUserId: 100 });
+        expect(systemSets).to.deep.equal([]);
+        expect(audit).to.deep.equal(['vigil.temporary_user_created']);
+    });
 
     it('reuses only the enabled temporary account bound to the identical request', async () => {
         const key = `app_${new ObjectId()}`;

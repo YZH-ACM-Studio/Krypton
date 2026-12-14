@@ -295,7 +295,11 @@ export async function acknowledgeParticipantStatus(domainId: string, tid: Object
 export async function markRoundScoreDirty(domainId: string, tid: ObjectId, roundId: ObjectId): Promise<void> {
     const round = await rounds.findOne({ domainId, tid, _id: roundId });
     if (!round) deny('set_round_problem');
+    if (round.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
     await withSetParticipantBoundary(domainId, tid, round.participantKey, async () => {
+        const current = await rounds.findOne({ domainId, tid, _id: roundId });
+        if (!current) deny('set_round_conflict');
+        if (current.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
         const result = await rounds.updateOne({ domainId, tid, _id: roundId }, { $set: { scoreDirty: true } });
         if (result.matchedCount !== 1) deny('set_round_conflict');
     });

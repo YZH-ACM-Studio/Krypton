@@ -34,11 +34,18 @@ import { projectLiveExamRecord } from '../lib/exam-live-record';
 import { canViewVirtualContestRecord, isVirtualAttemptOpen } from '../lib/virtual-contest';
 import { buildPersonalPracticeRecordQuery } from '../lib/contest-problem-status';
 import { buildExamModeRecordCodePayload, shouldUseLiveClientRecordCodeOnly } from '../lib/exam-mode-record';
-import { assertSingleRecordRejudgeAllowed } from '../lib/rejudge-eligibility';
+import { assertSingleRecordRejudgeAllowed, filterRejudgeRecords } from '../lib/rejudge-eligibility';
 import { formatRecordJudgeMessages } from '../lib/record-judge-presentation';
 import { matchesRecordConnectionScope, RECORD_PRETEST_CONTEST_ID } from '../lib/record-connection-scope';
 import { recordDateRange, resolveRecordUserIds } from '../lib/record-list-filter';
-import { clientProblemConfig, parseProblemConfigObject } from '../lib/problem-config';
+import {
+    clientProblemConfig,
+    getProblemConfigErrorText,
+    parseProblemConfigObject,
+    parseStructuredRegionSubmission,
+    validateCompiledStructuredConfig,
+    validateStructuredCodeJudgeConfig,
+} from '../lib/problem-config';
 import { parseConfig } from '../lib/testdataConfig';
 import { PERM, PRIV, STATUS, STATUS_TEXTS } from '../model/builtin';
 import * as contest from '../model/contest';
@@ -53,9 +60,11 @@ import {
 import record from '../model/record';
 import {
     auditRecordScorePermissionRejection,
+    buildRecordScoreAction,
     cancelRecordScore,
     getRecordScoreAction,
     recoverCanceledRecord,
+    type RecordScoreAction,
 } from '../model/record-score-cancellation';
 import { langs } from '../model/setting';
 import storage from '../model/storage';
@@ -76,6 +85,181 @@ import { assertHomeworkAccessOrHide, ContestDetailBaseHandler, hideAssignRestric
 const logger = new Logger('record-handler');
 const INTERNAL_RECORD_FIELDS = ['scoreCancellation', 'setCodeOperation', 'setAutoSaveId', 'setAutoSaveHash'] as const;
 const NON_CONTEST_RECORD_SENTINELS = [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY];
+const SCORE_ACTION_PROBLEM_PROJECTION = [
+    'domainId',
+    'docId',
+    'pid',
+    'problemKind',
+    'codeEvaluationStatus',
+    'structureRevision',
+    'config',
+    'data',
+    'reference',
+] as const;
+
+function isExpectedScoreActionPreflightError(error: unknown): boolean {
+    return (
+        error instanceof ValidationError ||
+        error instanceof ProblemConfigError ||
+        error instanceof ProblemNotFoundError ||
+        Boolean(getProblemConfigErrorText(error))
+    );
+}
+
+/**
+ * Batch score-action preflight for the record list page:
+ * 1. Filters locked legacy / unbound set records per domain in one batch.
+ * 2. Loads and validates each distinct problem config once per page.
+ * 3. Fetches `code` on demand only for `program_fill` / `function` records missing `code`.
+ */
+export async function resolveRecordListScoreActions(rdocs: RecordDoc[]): Promise<Record<string, RecordScoreAction>> {
+    const candidates: Array<{ rdoc: RecordDoc; action: RecordScoreAction }> = [];
+    for (const rdoc of rdocs) {
+        const action = buildRecordScoreAction(rdoc, true);
+        if (action) candidates.push({ rdoc, action });
+    }
+    if (!candidates.length) return {};
+
+    const byDomain = new Map<string, Array<{ rdoc: RecordDoc; action: RecordScoreAction }>>();
+    for (const entry of candidates) {
+        const list = byDomain.get(entry.rdoc.domainId) || [];
+        list.push(entry);
+        byDomain.set(entry.rdoc.domainId, list);
+    }
+
+    const actions: Record<string, RecordScoreAction> = {};
+
+    for (const [candDomainId, domainEntries] of byDomain) {
+        const { eligible } = await filterRejudgeRecords(
+            candDomainId,
+            domainEntries.map((entry) => entry.rdoc),
+            { skipEndedContests: false },
+        );
+        const eligibleIds = new Set(eligible.map((rdoc) => rdoc._id.toHexString()));
+        const eligibleEntries = domainEntries.filter((entry) => eligibleIds.has(entry.rdoc._id.toHexString()));
+        if (!eligibleEntries.length) continue;
+
+        const byPid = new Map<number, Array<{ rdoc: RecordDoc; action: RecordScoreAction }>>();
+        for (const entry of eligibleEntries) {
+            const group = byPid.get(entry.rdoc.pid) || [];
+            group.push(entry);
+            byPid.set(entry.rdoc.pid, group);
+        }
+        const uniquePids = Array.from(byPid.keys());
+        const pdocs = await problem
+            .getMulti(candDomainId, { docId: { $in: uniquePids } }, [...SCORE_ACTION_PROBLEM_PROJECTION])
+            .toArray();
+        const pdocByPid = new Map<number, ProblemDoc>(pdocs.map((pdoc) => [pdoc.docId, pdoc]));
+
+        const refsByDomain = new Map<string, Set<number>>();
+        for (const pdoc of pdocs) {
+            if (pdoc.reference) {
+                const refSet = refsByDomain.get(pdoc.reference.domainId) || new Set<number>();
+                refSet.add(pdoc.reference.pid);
+                refsByDomain.set(pdoc.reference.domainId, refSet);
+            }
+        }
+        const refDocs = new Map<string, ProblemDoc>();
+        for (const [refDomainId, refPidSet] of refsByDomain) {
+            const fetched = await problem
+                .getMulti(refDomainId, { docId: { $in: Array.from(refPidSet) } }, [...SCORE_ACTION_PROBLEM_PROJECTION])
+                .toArray();
+            for (const refDoc of fetched) {
+                refDocs.set(`${refDomainId}/${refDoc.docId}`, refDoc);
+            }
+        }
+
+        const structuredChecks: Array<{
+            entry: { rdoc: RecordDoc; action: RecordScoreAction };
+            problemKind: 'program_fill' | 'function';
+            judgeConfig: any;
+        }> = [];
+        const missingCodeRids: ObjectId[] = [];
+
+        for (const [pid, group] of byPid) {
+            let pdoc = pdocByPid.get(pid);
+            if (!pdoc) continue;
+            if (pdoc.reference) {
+                pdoc = refDocs.get(`${pdoc.reference.domainId}/${pdoc.reference.pid}`);
+                if (!pdoc) continue;
+            }
+            let judgeConfig: any;
+            let problemKind: string;
+            try {
+                problem.assertProblemReadyForUse(pdoc, { actor: group[0].rdoc.uid, stage: 'judge-queue' });
+                judgeConfig =
+                    parseProblemConfigObject(pdoc) ??
+                    (pdoc.config == null || (typeof pdoc.config === 'string' && !pdoc.config.trim()) ? {} : null);
+                if (!judgeConfig) throw new ProblemConfigError();
+                problemKind = effectiveProblemKind(pdoc);
+                if (['program_fill', 'function'].includes(judgeConfig.type)) {
+                    validateStructuredCodeJudgeConfig(judgeConfig, problemKind as 'program_fill' | 'function');
+                }
+                validateCompiledStructuredConfig(problemKind, judgeConfig);
+            } catch (error) {
+                if (isExpectedScoreActionPreflightError(error)) continue;
+                logger.error(
+                    'Record list score action preflight failed unexpectedly domain=%s pid=%d error=%o',
+                    candDomainId,
+                    pid,
+                    error,
+                );
+                throw error;
+            }
+
+            if (['program_fill', 'function'].includes(judgeConfig.type) && ['program_fill', 'function'].includes(problemKind)) {
+                for (const entry of group) {
+                    structuredChecks.push({
+                        entry,
+                        problemKind: problemKind as 'program_fill' | 'function',
+                        judgeConfig,
+                    });
+                    if (entry.rdoc.code === undefined) {
+                        missingCodeRids.push(entry.rdoc._id);
+                    }
+                }
+            } else {
+                for (const entry of group) {
+                    actions[entry.rdoc._id.toHexString()] = entry.action;
+                }
+            }
+        }
+
+        if (structuredChecks.length) {
+            const codeByRid = new Map<string, string | undefined>();
+            if (missingCodeRids.length) {
+                const codeDocs = await record.coll
+                    .find({ domainId: candDomainId, _id: { $in: missingCodeRids } })
+                    .project<{ _id: ObjectId; code?: string }>({ _id: 1, code: 1 })
+                    .toArray();
+                for (const doc of codeDocs) {
+                    codeByRid.set(doc._id.toHexString(), doc.code);
+                }
+            }
+            for (const { entry, problemKind, judgeConfig } of structuredChecks) {
+                const code = entry.rdoc.code !== undefined ? entry.rdoc.code : codeByRid.get(entry.rdoc._id.toHexString());
+                try {
+                    parseStructuredRegionSubmission(problemKind, judgeConfig.template, code);
+                    const expectedLang = problemKind === 'program_fill' && judgeConfig.mode === 'text' ? '_' : judgeConfig.template?.lang;
+                    if (entry.rdoc.lang !== expectedLang) continue;
+                    actions[entry.rdoc._id.toHexString()] = entry.action;
+                } catch (error) {
+                    if (isExpectedScoreActionPreflightError(error)) continue;
+                    logger.error(
+                        'Record list structured score action preflight failed unexpectedly domain=%s rid=%s pid=%d error=%o',
+                        candDomainId,
+                        entry.rdoc._id.toHexString(),
+                        entry.rdoc.pid,
+                        error,
+                    );
+                    throw error;
+                }
+            }
+        }
+    }
+
+    return actions;
+}
 
 function canSearchRecordStudents(actor: Parameters<typeof canManageTeachContainer>[0], tdoc?: Tdoc) {
     return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
@@ -467,11 +651,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                   .limit(limit)
                   .toArray();
         const recordScoreActions = this.user.hasPerm(PERM.PERM_REJUDGE)
-            ? Object.fromEntries(
-                  (await Promise.all(rdocs.map(async (rdoc) => [rdoc._id.toHexString(), await getRecordScoreAction(rdoc, true)] as const))).filter(
-                      (entry) => entry[1],
-                  ),
-              )
+            ? await resolveRecordListScoreActions(rdocs)
             : {};
         rdocs = rdocs.map((rdoc) => omit(rdoc, INTERNAL_RECORD_FIELDS)) as RecordDoc[];
         if (tdoc && concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))) {
@@ -1019,6 +1199,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
     async postCancel(domainId: string, expectedStatus: number, expectedJudgeAt: string, reason: string | undefined, rid: ObjectId) {
         const judgeAt = new Date(expectedJudgeAt);
         if (Number.isNaN(judgeAt.getTime())) throw new ValidationError('expectedJudgeAt');
+        await assertSingleRecordRejudgeAllowed(domainId, this.rdoc);
         const result = await cancelRecordScore({
             domainId,
             rid,

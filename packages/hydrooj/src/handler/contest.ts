@@ -1996,6 +1996,7 @@ export class ContestEditHandler extends Handler {
         const setConfig = this.tdoc ? storedSetConfigOrNull(this.tdoc) : null;
         if (setConfig) {
             if (rule !== this.tdoc.rule) throw new ValidationError('rule', null, localizedErrorText`请在高级设置中调整计分方式。`);
+            if (rated) throw new ValidationError('rated', null, localizedErrorText`新版题目集暂不支持开启 Rated 计分。`);
         } else if (!Object.keys(contest.RULES).includes(rule) || contest.RULES[rule].hidden) throw new ValidationError('rule');
         if (audienceOnly && !setConfig) throw new ValidationError('setConfig');
         const effectiveParticipationMode = participationMode || (this.tdoc ? contest.getParticipationMode(this.tdoc) : 'individual');
@@ -2277,6 +2278,7 @@ export class ContestEditHandler extends Handler {
             rated = false;
         } else if (entryMode === 'client_required') vigilEnabled = true;
         else if (!vigilEnabled) entryMode = 'open';
+        if (setConfig) rated = false;
 
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
         if (tid) {

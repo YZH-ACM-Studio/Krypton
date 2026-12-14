@@ -223,4 +223,35 @@ describe('P3.13 problem testdata config boundary', () => {
         ].join('\n');
         assert.ok(Buffer.isBuffer(await normalizeProblemTestdataUpload('config.yaml', Buffer.from(splitSum))));
     });
+
+    it('rejects config declaring both non-empty top-level cases and subtasks', async () => {
+        const both = [
+            'type: default',
+            'cases:',
+            '  - input: 1.in',
+            '    output: 1.out',
+            'subtasks:',
+            '  - id: 1',
+            '    score: 100',
+            '    cases:',
+            '      - input: 2.in',
+            '        output: 2.out',
+            '',
+        ].join('\n');
+        await assert.rejects(
+            normalizeProblemTestdataUpload('config.yaml', Buffer.from(both)),
+            hasDetail('配置不能同时包含非空的 cases 与 subtasks'),
+        );
+
+        const casesOnlyWithEmptySubtasks = [
+            'type: default',
+            'subtasks: []',
+            'cases:',
+            '  - input: 1.in',
+            '    output: 1.out',
+            '    score: 100',
+            '',
+        ].join('\n');
+        assert.ok(Buffer.isBuffer(await normalizeProblemTestdataUpload('config.yaml', Buffer.from(casesOnlyWithEmptySubtasks))));
+    });
 });

@@ -3,6 +3,7 @@ import { STATUS } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ProblemConfigError, ProblemNotFoundError, ValidationError } from '../error';
 import type { RecordDoc } from '../interface';
+import { assertSingleRecordRejudgeAllowed } from '../lib/rejudge-eligibility';
 import * as document from './document';
 import * as contest from './contest';
 import * as oplog from './oplog';
@@ -91,6 +92,7 @@ export async function getRecordScoreAction(rdoc: RecordDoc, authorized: boolean)
     const action = buildRecordScoreAction(rdoc, authorized);
     if (!action) return null;
     try {
+        await assertSingleRecordRejudgeAllowed(rdoc.domainId, rdoc);
         await record.assertRejudgeable(rdoc.domainId, [rdoc]);
         return action;
     } catch (error) {
@@ -338,6 +340,7 @@ export async function cancelRecordScore(input: {
             throw error;
         }
         try {
+            await assertSingleRecordRejudgeAllowed(input.domainId, rdoc);
             await record.assertRejudgeable(input.domainId, [rdoc]);
         } catch (error) {
             await rejectAudit(auditId, 'rejudge_preflight', error);
@@ -454,6 +457,7 @@ export async function recoverCanceledRecord(input: { domainId: string; rid: Obje
         }
         canceled = rdoc;
         stage = 'rejudge_preflight';
+        await assertSingleRecordRejudgeAllowed(rdoc.domainId, rdoc);
         await record.assertRejudgeable(rdoc.domainId, [rdoc]);
         stage = 'priority';
         const priority = await record.submissionPriority(input.actor, -20);

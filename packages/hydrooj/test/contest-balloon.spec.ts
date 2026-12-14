@@ -270,7 +270,7 @@ try {
                 return {
                     __esModule: true,
                     default: {
-                        async updateStatus() { return true; },
+                        async updateStatus() { return { updated: true, firstAccepted: true }; },
                         async inc() { return null; },
                         async get() { return null; },
                     },

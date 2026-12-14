@@ -23,6 +23,24 @@ function propagateDependencyFailure(ctx: Context, subtask: NormalizedSubtask) {
     return true;
 }
 
+function cancelSubtaskCases(ctx: Context, subtask: NormalizedSubtask) {
+    if (ctx.config.detail === 'none') return;
+    for (const c of subtask.cases) {
+        ctx.next({
+            case: {
+                id: c.id,
+                status: STATUS.STATUS_CANCELED,
+                subtaskId: subtask.id,
+                score: 0,
+                time: 0,
+                memory: 0,
+                message: '',
+            },
+            addProgress: 100 / ctx.config.count,
+        });
+    }
+}
+
 function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) {
     return async (ctx: Context) => {
         subtask.type ||= 'min';
@@ -128,7 +146,35 @@ export const runFlow = async (ctx: Context, task: Task) => {
             ctx.end({ nop: true });
         }
     } else {
-        const results = await Promise.all(ctx.config.subtasks.map((value) => judgeSubtask(value, task.judgeCase)(ctx)));
+        const settled = new Map<number, { promise: Promise<void>; resolve: () => void }>();
+        for (const subtask of ctx.config.subtasks) {
+            let resolve!: () => void;
+            const promise = new Promise<void>((r) => {
+                resolve = r;
+            });
+            settled.set(subtask.id, { promise, resolve });
+        }
+        const results = await Promise.all(
+            ctx.config.subtasks.map(async (value) => {
+                const deps = (value.if || [])
+                    .map((id) => settled.get(id)?.promise)
+                    .filter((p): p is Promise<void> => Boolean(p));
+                try {
+                    if (deps.length) await Promise.all(deps);
+                    if (ctx.errored || propagateDependencyFailure(ctx, value)) {
+                        cancelSubtaskCases(ctx, value);
+                        return {
+                            type: value.type || 'min',
+                            score: 0,
+                            status: STATUS.STATUS_CANCELED,
+                        };
+                    }
+                    return await judgeSubtask(value, task.judgeCase)(ctx);
+                } finally {
+                    settled.get(value.id)?.resolve();
+                }
+            }),
+        );
         const infos = {};
         for (const [index, value] of ctx.config.subtasks.entries()) {
             if (propagateDependencyFailure(ctx, value)) continue;

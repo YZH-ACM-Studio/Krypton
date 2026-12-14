@@ -335,3 +335,57 @@ describe('admin live scoreboard versus the student board', () => {
         expect(row[2].studentDivergence).to.equal(undefined);
     });
 });
+
+describe('F15 legacy acm and homework scoreboard tie predicates', () => {
+    it('does not tie ACM participants with equal penalty time but different solved counts', async () => {
+        const tdoc = { ...contestDoc('acm'), pids: [11, 12] };
+        const pdict: any = {
+            11: { docId: 11, title: 'A', nAccept: 0, nSubmit: 0 },
+            12: { docId: 12, title: 'B', nAccept: 0, nSubmit: 0 },
+        };
+        const statuses = [
+            { uid: 1, domainId: 'system', accept: 2, time: 600, detail: {}, display: {} },
+            { uid: 2, domainId: 'system', accept: 1, time: 600, detail: {}, display: {} },
+            { uid: 3, domainId: 'system', accept: 1, time: 600, detail: {}, display: {} },
+        ];
+        const [rows] = await contestModel.RULES.acm.scoreboard(
+            { isExport: false, showDisplayName: false },
+            (text) => text,
+            tdoc,
+            pdict,
+            statuses as any,
+        );
+        expect(rowByUser(rows, 1)[0].value).to.equal('1');
+        expect(rowByUser(rows, 2)[0].value).to.equal('2');
+        expect(rowByUser(rows, 3)[0].value).to.equal('2');
+    });
+
+    it('ranks legacy homework ties by penaltyScore rather than raw score in scoreboard and ranked', async () => {
+        const tdoc = { ...contestDoc('homework'), pids: [11] };
+        const pdict: any = {
+            11: { docId: 11, title: 'A', nAccept: 0, nSubmit: 0 },
+        };
+        const statuses = [
+            { uid: 1, domainId: 'system', score: 100, penaltyScore: 100, time: 60, detail: {} },
+            { uid: 2, domainId: 'system', score: 100, penaltyScore: 80, time: 120, detail: {} },
+            { uid: 3, domainId: 'system', score: 80, penaltyScore: 80, time: 180, detail: {} },
+        ];
+        const [rows] = await contestModel.RULES.homework.scoreboard(
+            { isExport: false, showDisplayName: false },
+            (text) => text,
+            tdoc,
+            pdict,
+            statuses as any,
+        );
+        expect(rowByUser(rows, 1)[0].value).to.equal('1');
+        expect(rowByUser(rows, 2)[0].value).to.equal('2');
+        expect(rowByUser(rows, 3)[0].value).to.equal('2');
+
+        const ranked = await contestModel.RULES.homework.ranked(tdoc, statuses as any);
+        expect(ranked.map(([rank, doc]) => [rank, doc.uid])).to.deep.equal([
+            [1, 1],
+            [2, 2],
+            [2, 3],
+        ]);
+    });
+});

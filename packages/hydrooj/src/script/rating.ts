@@ -3,7 +3,7 @@
 import { NumericDictionary, unionWith } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
 import Schema from 'schemastery';
-import { Counter } from '@hydrooj/utils';
+import { Counter, Logger } from '@hydrooj/utils';
 import { Tdoc, Udoc } from '../interface';
 import { SUPERADMIN_UID } from '../lib/admin-account';
 import { contestRpRatingInput } from '../lib/contest-unrank';
@@ -27,6 +27,7 @@ interface RpDef {
     base: number;
 }
 
+const logger = new Logger('script/rating');
 const { log, max, min } = Math;
 
 export const RpTypes: Record<string, RpDef> = {
@@ -71,13 +72,32 @@ export const RpTypes: Record<string, RpDef> = {
             if (contests.length) await report({ message: `Found ${contests.length} contests in ${domainIds[0]}` });
             for (const tdoc of contests) {
                 const start = Date.now();
+                const ruleDef = Object.hasOwn(contest.RULES, tdoc.rule) ? contest.RULES[tdoc.rule] : null;
+                if (!ruleDef || typeof ruleDef.ranked !== 'function') {
+                    logger.error(
+                        'Rated contest has unsupported rule domain=%s tid=%s rule=%s',
+                        tdoc.domainId,
+                        tdoc.docId?.toHexString?.() ?? String(tdoc.docId),
+                        String(tdoc.rule),
+                    );
+                    await report({
+                        case: {
+                            status: STATUS.STATUS_SYSTEM_ERROR,
+                            message: `Contest ${tdoc.title} skipped: unsupported rule ${String(tdoc.rule)}`,
+                            time: Date.now() - start,
+                            memory: 0,
+                            score: 0,
+                        },
+                    });
+                    continue;
+                }
                 const query = {
                     docId: tdoc.docId,
                     journal: { $ne: null },
                 };
                 if (!(await contest.countStatus(tdoc.domainId, query))) continue;
-                const cursor = contest.getMultiStatus(tdoc.domainId, query).sort(contest.RULES[tdoc.rule].statusSort);
-                const rankedTsdocs = await contest.RULES[tdoc.rule].ranked(tdoc, cursor);
+                const cursor = contest.getMultiStatus(tdoc.domainId, query).sort(ruleDef.statusSort);
+                const rankedTsdocs = await ruleDef.ranked(tdoc, cursor);
                 const users = contestRpRatingInput(rankedTsdocs, udict);
                 // FIXME sum(rating.new) always less than sum(rating.old)
                 for (const udoc of rating(users)) udict[udoc.uid] = udoc.new;
@@ -116,7 +136,7 @@ export async function calcLevel(domainId: string, report: Report) {
     let rank = 0;
     let count = 0;
     const coll = db.collection('domain.user');
-    const filter = { rp: { $gt: 0 }, uid: { $nin: [0, 1, SUPERADMIN_UID], $gt: -1000 } };
+    const filter = { join: true, rp: { $gt: 0 }, uid: { $nin: [0, 1, SUPERADMIN_UID], $gt: -1000 } };
     const ducur = domain.getMultiUserInDomain(domainId, filter).project<{ _id: ObjectId; rp: number }>({ rp: 1 }).sort({ rp: -1 });
     let bulk = coll.initializeUnorderedBulkOp();
     for await (const dudoc of ducur) {
@@ -173,18 +193,41 @@ export async function run({ domainId }, report: Report) {
     if (!domainId) {
         const domains = await domain.getMulti().toArray();
         await report({ message: `Found ${domains.length} domains` });
-        for (const i in domains) {
+        const failedDomains: Array<{ domainId: string; error: string }> = [];
+        for (let i = 0; i < domains.length; i++) {
+            const currentDomainId = domains[i]._id;
             const start = Date.now();
-            await runInDomain(domains[i]._id, report);
+            try {
+                await runInDomain(currentDomainId, report);
+                await report({
+                    case: {
+                        status: STATUS.STATUS_ACCEPTED,
+                        message: `Domain ${currentDomainId} finished`,
+                        time: Date.now() - start,
+                        memory: 0,
+                        score: 0,
+                    },
+                    progress: Math.floor(((i + 1) / domains.length) * 100),
+                });
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                failedDomains.push({ domainId: currentDomainId, error: message });
+                logger.error('RP calculation failed for domain=%s error=%o', currentDomainId, error);
+                await report({
+                    case: {
+                        status: STATUS.STATUS_SYSTEM_ERROR,
+                        message: `Domain ${currentDomainId} failed: ${message}`,
+                        time: Date.now() - start,
+                        memory: 0,
+                        score: 0,
+                    },
+                    progress: Math.floor(((i + 1) / domains.length) * 100),
+                });
+            }
+        }
+        if (failedDomains.length) {
             await report({
-                case: {
-                    status: STATUS.STATUS_ACCEPTED,
-                    message: `Domain ${domains[i]._id} finished`,
-                    time: Date.now() - start,
-                    memory: 0,
-                    score: 0,
-                },
-                progress: Math.floor(((+i + 1) / domains.length) * 100),
+                message: `Failed domains (${failedDomains.length}): ${failedDomains.map((item) => `${item.domainId}(${item.error})`).join(', ')}`,
             });
         }
     } else await runInDomain(domainId, report);

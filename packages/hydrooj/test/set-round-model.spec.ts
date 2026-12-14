@@ -575,4 +575,6 @@ it('parses YAML program-fill mode before scoring and keeps a proven locked legac
     problems.clear();
     assert.equal((await model.projectParticipantStatus(domainId, tid, 1)).score, 80);
     await assert.rejects(model.projectParticipantStatus(domainId, tid, 1, undefined, closed._id), /legacy_score_locked/);
+    await assert.rejects(model.markRoundScoreDirty(domainId, tid, closed._id), /legacy_score_locked/);
+    assert.equal(closed.scoreDirty, false);
 });

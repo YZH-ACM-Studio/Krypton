@@ -17,6 +17,7 @@ const contestCalls: any[] = [];
 let raceOnWrite = false;
 let contestFailures = 0;
 let rejudgePreflightError: Error | null = null;
+let eligibilityError: Error | null = null;
 let recoveryRace = false;
 let judgeFailure: Error | null = null;
 let judgeCalls = 0;
@@ -222,6 +223,13 @@ const fakeOplog = {
 
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === modulePath) {
+        if (request === '../lib/rejudge-eligibility') {
+            return {
+                async assertSingleRecordRejudgeAllowed() {
+                    if (eligibilityError) throw eligibilityError;
+                },
+            };
+        }
         if (request === './document') return fakeDocument;
         if (request === './contest') return fakeContest;
         if (request === './oplog') return fakeOplog;
@@ -270,6 +278,7 @@ beforeEach(() => {
     raceOnWrite = false;
     contestFailures = 0;
     rejudgePreflightError = null;
+    eligibilityError = null;
     recoveryRace = false;
     judgeFailure = null;
     judgeCalls = 0;
@@ -307,6 +316,27 @@ describe('P2.40 record score cancellation', () => {
         expect((await cancellation.getRecordScoreAction(target, true))?.kind).to.equal('cancel');
         rejudgePreflightError = new ValidationError('rid', null, 'current problem configuration is invalid');
         expect(await cancellation.getRecordScoreAction(target, true)).to.equal(null);
+    });
+
+    it('withholds capability and rejects cancellation when the record belongs to a locked legacy round', async () => {
+        const target = record({ contest: new ObjectId(), setRoundId: new ObjectId() });
+        records.push(clone(target));
+        eligibilityError = new ValidationError('rid', null, '该提交属于已锁定的历史轮次，不能直接重测');
+        expect(await cancellation.getRecordScoreAction(target, true)).to.equal(null);
+
+        await assert.rejects(
+            () =>
+                cancellation.cancelRecordScore({
+                    domainId: target.domainId,
+                    rid: target._id,
+                    actor: 2,
+                    expectedStatus: target.status,
+                    expectedJudgeAt: target.judgeAt,
+                }),
+            ValidationError,
+        );
+        expect(records[0].status).to.equal(STATUS.STATUS_ACCEPTED);
+        expect(audits[0]).to.include({ outcome: 'rejected', failedStage: 'rejudge_preflight' });
     });
 
     it('does not hide unexpected capability preflight failures', async () => {

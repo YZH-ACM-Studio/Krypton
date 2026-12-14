@@ -14,7 +14,12 @@ function isMissingUploadFile(error: unknown): boolean {
 
 /** Check declared group scores against the same case allocation used at judging time. */
 export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void {
-    const subtasks = parsed.subtasks ?? (Array.isArray(parsed.cases) ? [{ type: 'sum', cases: parsed.cases }] : []);
+    const hasSubtasks = Array.isArray(parsed.subtasks) && parsed.subtasks.length > 0;
+    const hasCases = Array.isArray(parsed.cases) && parsed.cases.length > 0;
+    if (hasSubtasks && hasCases) {
+        throw new ValidationError('config', null, localizedErrorText`配置不能同时包含非空的 cases 与 subtasks，请仅保留其中一种`);
+    }
+    const subtasks = hasSubtasks ? parsed.subtasks : hasCases ? [{ type: 'sum', cases: parsed.cases }] : [];
     if (!Array.isArray(subtasks) || subtasks.length === 0) return;
 
     const inputs = subtasks.map((item: unknown, index) => {

@@ -34,7 +34,7 @@ import {
     rankCompletionItems,
     type ProfileCompletionItem,
 } from '../lib/user-profile-progress';
-import { getUserRecordStatistics, profileStatisticsPayload } from '../lib/user-record-statistics';
+import { getUserRecordStatistics, profileStatisticsPayload, userRecordStatisticsPipeline } from '../lib/user-record-statistics';
 import {
     ACCEPTED_SOLUTION_STATUS,
     pickProblemDictForSolutions,
@@ -666,9 +666,16 @@ class UserDetailHandler extends Handler {
             startDay.setDate(startDay.getDate() - 364);
             startDay.setHours(0, 0, 0, 0);
             const minId = ObjectId.createFromTime(Math.floor(startDay.getTime() / 1000));
+            const heatmapMatch = {
+                ...userRecordStatisticsPipeline(
+                    [RecordModel.RECORD_PRETEST, RecordModel.RECORD_GENERATE, RecordModel.RECORD_VERIFY],
+                    { domainId, uid },
+                )[0].$match,
+                _id: { $gte: minId },
+            };
             const rows = await RecordModel.coll
                 .aggregate([
-                    { $match: { domainId, uid, _id: { $gte: minId } } },
+                    { $match: heatmapMatch },
                     {
                         $group: {
                             _id: {

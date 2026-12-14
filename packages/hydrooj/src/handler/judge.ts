@@ -145,7 +145,7 @@ export class JudgeResultCallbackContext {
                 rdoc.domainId, rdoc.setPractice.tid, rdoc.setPractice.paperKey, rdoc.uid, rdoc.pid, rdoc._id, rdoc.status, rdoc.score);
         }
         const accept = rdoc.status === builtin.STATUS.STATUS_ACCEPTED;
-        const updated = await problem.updateStatus(rdoc.domainId, rdoc.pid, rdoc.uid, rdoc._id, rdoc.status, rdoc.score);
+        const { updated, firstAccepted } = await problem.updateStatus(rdoc.domainId, rdoc.pid, rdoc.uid, rdoc._id, rdoc.status, rdoc.score);
         if (rdoc.virtualAttemptId) {
             const virtualContest = global.Hydro?.model?.virtualContest?.virtualContestService;
             if (!virtualContest?.updateStatus) throw new TypeError('virtualContestService.updateStatus is unavailable');
@@ -158,7 +158,7 @@ export class JudgeResultCallbackContext {
                 result: rdoc,
             });
         } else if (rdoc.contest) await contest.updateStatus(rdoc.domainId, rdoc.contest, rdoc.uid, rdoc._id, rdoc.pid, rdoc);
-        else if (accept && updated) await domain.incUserInDomain(rdoc.domainId, rdoc.uid, 'nAccept', 1);
+        if (accept && firstAccepted) await domain.incUserInDomain(rdoc.domainId, rdoc.uid, 'nAccept', 1);
         const isNormalSubmission = ![
             STATUS.STATUS_ETC,
             STATUS.STATUS_HACK_SUCCESSFUL,
@@ -168,7 +168,7 @@ export class JudgeResultCallbackContext {
             STATUS.STATUS_CANCELED,
         ].includes(rdoc.status);
         const pdoc =
-            accept && updated
+            accept && firstAccepted
                 ? await problem.inc(rdoc.domainId, rdoc.pid, 'nAccept', 1)
                 : await problem.get(rdoc.domainId, rdoc.pid, undefined, true);
         // STATUS_SHORT_TEXTS 无 WAITING 等键——含主观题的待阅记录不计入

@@ -1,7 +1,18 @@
 import { ObjectId } from 'mongodb';
 import { recordDateRange } from './record-list-filter';
+import { userRecordStatisticsPipeline } from './user-record-statistics';
 
 export const ADMIN_STATS_MAX_TIME_MS = 5_000;
+export const EXCLUDED_STATS_CONTESTS: readonly ObjectId[] = Object.freeze([
+    new ObjectId('000000000000000000000000'),
+    new ObjectId('000000000000000000000001'),
+    new ObjectId('000000000000000000000002'),
+]);
+
+function formalRecordMatch(extra: Record<string, unknown>, scope?: { domainId: string; uid: number }) {
+    const base = userRecordStatisticsPipeline(EXCLUDED_STATS_CONTESTS, scope)[0].$match as Record<string, unknown>;
+    return { ...base, ...extra };
+}
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1_000;
 
@@ -92,8 +103,11 @@ export function contestStatsPipeline(
     timezone = 'Asia/Shanghai',
     uids?: readonly number[],
 ) {
-    const match: { domainId: string; contest: unknown; uid?: { $in: number[] } } = { domainId, contest: contestId };
-    if (uids) match.uid = { $in: [...uids] };
+    const match = formalRecordMatch({
+        domainId,
+        contest: { $eq: contestId, $nin: EXCLUDED_STATS_CONTESTS },
+        ...(uids ? { uid: { $gte: 0, $in: [...uids] } } : {}),
+    });
     return [
         { $match: match },
         {
@@ -188,7 +202,7 @@ export function userStatsPipeline(
         $dateToString: { format: '%Y-%m-%d', date: { $toDate: '$_id' }, timezone },
     };
     return [
-        { $match: { domainId, uid } },
+        { $match: formalRecordMatch({}, { domainId, uid }) },
         {
             $facet: {
                 overall: [
@@ -239,7 +253,7 @@ export function normalizeUserStats(rows: any[], expectedDays: string[] = []): Us
 
 export function groupUserStatsPipeline(domainId: string, uids: number[], acceptedStatus: number) {
     return [
-        { $match: { domainId, uid: { $in: uids } } },
+        { $match: formalRecordMatch({ domainId, uid: { $gte: 0, $in: uids } }) },
         {
             $group: {
                 _id: '$uid',
@@ -258,7 +272,7 @@ export function dashboardStatsPipeline(
     timezone = 'Asia/Shanghai',
 ) {
     return [
-        { $match: { domainId } },
+        { $match: formalRecordMatch({ domainId }) },
         {
             $facet: {
                 overall: [
@@ -330,7 +344,7 @@ export function problemStatsPipeline(
 ) {
     const countStatus = (status: number) => ({ $sum: { $cond: [{ $eq: ['$status', status] }, 1, 0] } });
     return [
-        { $match: { domainId, pid: { $in: pids } } },
+        { $match: formalRecordMatch({ domainId, pid: { $in: pids } }) },
         {
             $group: {
                 _id: '$pid',

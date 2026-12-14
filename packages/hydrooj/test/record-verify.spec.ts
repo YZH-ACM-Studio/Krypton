@@ -362,7 +362,7 @@ const judgeModule = loadModule(judgePath, (request) => {
         return {
             async updateStatus(...args: unknown[]) {
                 judgeCalls.updateStatus.push(args);
-                return true;
+                return { updated: true, firstAccepted: true };
             },
             async inc(...args: unknown[]) {
                 judgeCalls.inc.push(args);

@@ -124,7 +124,7 @@ class JudgeStuckHandler extends JudgeApiHandler {
 
 // ─── POST /api/judge/rejudge ─────────────────────────────────────────────────
 
-class JudgeRejudgeHandler extends JudgeApiHandler {
+export class JudgeRejudgeHandler extends JudgeApiHandler {
     @param('rids', Types.Any, true)
     @param('pid', Types.Int, true)
     @param('uid', Types.Int, true)
@@ -137,7 +137,7 @@ class JudgeRejudgeHandler extends JudgeApiHandler {
 
         // Build the selector. At least one narrowing selector is REQUIRED so a
         // misfired request can never rejudge the whole library.
-        const query: any = {
+        const baseExclusions: Record<string, any> = {
             contest: { $nin: [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY] },
             virtualAttemptId: { $exists: false },
             status: { $ne: STATUS.STATUS_CANCELED },
@@ -145,6 +145,7 @@ class JudgeRejudgeHandler extends JudgeApiHandler {
             manualPending: { $ne: true },
             manualGrade: { $exists: false },
         };
+        const selector: Record<string, any> = {};
         let hasSelector = false;
         if (Array.isArray(rids) && rids.length) {
             const oids: ObjectId[] = [];
@@ -156,27 +157,32 @@ class JudgeRejudgeHandler extends JudgeApiHandler {
                 this.response.body = { error: 'no_valid_rids' };
                 return;
             }
-            query._id = { $in: oids };
+            selector._id = { $in: oids };
             hasSelector = true;
         }
         if (Number.isSafeInteger(pid)) {
-            query.pid = pid;
+            selector.pid = pid;
             hasSelector = true;
         }
         if (Number.isSafeInteger(uid)) {
-            query.uid = uid;
+            selector.uid = uid;
             hasSelector = true;
         }
         if (Number.isSafeInteger(status)) {
-            query.status = status;
+            if (status === STATUS.STATUS_CANCELED) {
+                this.response.status = 400;
+                this.response.body = { error: 'canceled_status_not_rejudgeable' };
+                return;
+            }
+            selector.status = status;
             hasSelector = true;
         }
         if (stuckOnly === true) {
             // 与 stuck 清单同口径：已判完的「待人工评分」记录（WAITING 且
             // judgeAt 非空）绝不进批量重判，否则人工分被冲掉（Rev.12）。
-            delete query.status;
-            query.$or = PENDING_QUERY.$or;
-            query._id = { ...(query._id || {}), $lt: cutoffOid(STUCK_MIN) };
+            delete selector.status;
+            selector.$or = PENDING_QUERY.$or;
+            selector._id = { ...(selector._id || {}), $lt: cutoffOid(STUCK_MIN) };
             hasSelector = true;
         }
         if (!hasSelector) {
@@ -185,29 +191,36 @@ class JudgeRejudgeHandler extends JudgeApiHandler {
             return;
         }
 
-        if (dryRun === true) {
-            this.response.body = { dryRun: true, count: await record.count(domainId, query) };
-            return;
-        }
+        const query = { $and: [baseExclusions, selector] };
 
         const candidates = await record
             .getMulti(domainId, query)
             .project<RejudgeRecordCandidate>({ _id: 1, contest: 1, setRoundId: 1 })
             .limit(MAX_REJUDGE)
             .toArray();
+        // execute caps at MAX_REJUDGE; tell the client if more matched so it can
+        // re-run for the remainder instead of assuming everything was rejudged.
+        const capped = candidates.length >= MAX_REJUDGE;
+        const { eligible: rdocs, skippedLockedLegacy } = candidates.length
+            ? await filterRejudgeRecords(domainId, candidates, { skipEndedContests: false })
+            : { eligible: [] as RejudgeRecordCandidate[], skippedLockedLegacy: 0 };
+
+        if (dryRun === true) {
+            this.response.body = {
+                dryRun: true,
+                count: rdocs.length,
+                capped,
+                matched: capped ? await record.count(domainId, query) : candidates.length,
+                ...(skippedLockedLegacy > 0 ? { skippedLockedLegacy } : {}),
+            };
+            return;
+        }
+
         if (!candidates.length) {
             this.response.body = { dryRun: false, count: 0, capped: false, matched: 0 };
             return;
         }
-        const { eligible: rdocs, skippedLockedLegacy } = await filterRejudgeRecords(
-            domainId,
-            candidates,
-            { skipEndedContests: false },
-        );
         const ids = rdocs.map((r) => r._id);
-        // execute caps at MAX_REJUDGE; tell the client if more matched so it can
-        // re-run for the remainder instead of assuming everything was rejudged.
-        const capped = candidates.length >= MAX_REJUDGE;
         // Low priority so a big rejudge never crowds out live submissions.
         if (rdocs.length) {
             const priority = await record.submissionPriority(this.user._id, -10000 - rdocs.length * 5 - 50);

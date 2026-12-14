@@ -2,8 +2,10 @@ import { expect } from 'chai';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { STATUS } from '@hydrooj/common/status';
 import {
     ADMIN_STATS_MAX_TIME_MS,
+    EXCLUDED_STATS_CONTESTS,
     buildTrainingStats,
     contestStatsPipeline,
     dashboardStatsPipeline,
@@ -23,7 +25,14 @@ describe('admin statistics aggregation contracts', () => {
     it('builds one contest facet for all required dimensions and uses the provided accepted status', () => {
         const pipeline = contestStatsPipeline('system', 'contest-id', 12);
         expect(pipeline).to.have.lengthOf(2);
-        expect(pipeline[0]).to.deep.equal({ $match: { domainId: 'system', contest: 'contest-id' } });
+        expect(pipeline[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                uid: { $gte: 0 },
+                contest: { $eq: 'contest-id', $nin: EXCLUDED_STATS_CONTESTS },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
+        });
         const facet = (pipeline[1] as { $facet: Record<string, unknown> }).$facet;
         expect(Object.keys(facet)).to.deep.equal(['overall', 'byProblem', 'byHour', 'byLanguage']);
         const source = JSON.stringify(pipeline[1]);
@@ -38,9 +47,21 @@ describe('admin statistics aggregation contracts', () => {
 
     it('limits a contest facet to the supplied user ids', () => {
         const pipeline = contestStatsPipeline('system', 'contest-id', 12, 'Asia/Shanghai', [8, 4]);
-        expect(pipeline[0]).to.deep.equal({ $match: { domainId: 'system', contest: 'contest-id', uid: { $in: [8, 4] } } });
+        expect(pipeline[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                contest: { $eq: 'contest-id', $nin: EXCLUDED_STATS_CONTESTS },
+                uid: { $gte: 0, $in: [8, 4] },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
+        });
         expect(contestStatsPipeline('system', 'contest-id', 12, 'Asia/Shanghai', [])[0]).to.deep.equal({
-            $match: { domainId: 'system', contest: 'contest-id', uid: { $in: [] } },
+            $match: {
+                domainId: 'system',
+                contest: { $eq: 'contest-id', $nin: EXCLUDED_STATS_CONTESTS },
+                uid: { $gte: 0, $in: [] },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
         });
     });
 
@@ -129,7 +150,14 @@ describe('admin statistics aggregation contracts', () => {
 
     it('builds and normalizes per-user and dashboard facets', () => {
         const userPipeline = userStatsPipeline('system', 42, 1, 'since-id');
-        expect(userPipeline[0]).to.deep.equal({ $match: { domainId: 'system', uid: 42 } });
+        expect(userPipeline[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                uid: { $gte: 0, $eq: 42 },
+                contest: { $nin: EXCLUDED_STATS_CONTESTS },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
+        });
         expect(JSON.stringify(userPipeline[1])).to.include('activeDays');
         expect(JSON.stringify(userPipeline[1])).to.include('since-id');
         expect(normalizeUserStats([{
@@ -144,7 +172,14 @@ describe('admin statistics aggregation contracts', () => {
         });
 
         const dashboard = dashboardStatsPipeline('system', 1, 'since-id');
-        expect(dashboard[0]).to.deep.equal({ $match: { domainId: 'system' } });
+        expect(dashboard[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                uid: { $gte: 0 },
+                contest: { $nin: EXCLUDED_STATS_CONTESTS },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
+        });
         expect(JSON.stringify(dashboard[1])).to.include('activeUsers');
         expect(normalizeDashboardStats([{
             overall: [{ total: 10, accepted: 5, participants: 3 }],
@@ -188,7 +223,14 @@ describe('admin statistics aggregation contracts', () => {
 
     it('scopes group and problem aggregations and preserves error counts', () => {
         const groups = groupUserStatsPipeline('system', [2, 3], 1);
-        expect(groups[0]).to.deep.equal({ $match: { domainId: 'system', uid: { $in: [2, 3] } } });
+        expect(groups[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                uid: { $gte: 0, $in: [2, 3] },
+                contest: { $nin: EXCLUDED_STATS_CONTESTS },
+                status: { $ne: STATUS.STATUS_CANCELED },
+            },
+        });
         expect(JSON.stringify(groups[1])).to.include('accepted');
 
         const problems = problemStatsPipeline('system', [10, 11], {
@@ -197,7 +239,15 @@ describe('admin statistics aggregation contracts', () => {
             timeLimit: 3,
             compileError: 7,
         });
-        expect(problems[0]).to.deep.equal({ $match: { domainId: 'system', pid: { $in: [10, 11] } } });
+        expect(problems[0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                uid: { $gte: 0 },
+                contest: { $nin: EXCLUDED_STATS_CONTESTS },
+                status: { $ne: STATUS.STATUS_CANCELED },
+                pid: { $in: [10, 11] },
+            },
+        });
         expect(JSON.stringify(problems[1])).to.include('wrongAnswer');
         expect(JSON.stringify(problems[1])).to.include('timeLimit');
         expect(JSON.stringify(problems[1])).to.include('compileError');

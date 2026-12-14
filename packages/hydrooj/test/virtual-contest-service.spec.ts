@@ -279,4 +279,88 @@ describe('P4.1 virtual contest attempt machine', () => {
         const restarted = await svc.start({ domainId, sourceContestId: contestId, uid });
         expect(restarted.status).to.equal('active');
     });
+
+    it('sorts out-of-order journal updates by ascending rid before computing stats', async () => {
+        now = new Date(endAt);
+        const rows: any[] = [];
+        const seenOrders: string[][] = [];
+        const svc = new VirtualContestService({
+            attempts: memory(rows) as any,
+            now: () => now,
+            loadContest: async () => ({
+                domainId,
+                docId: contestId,
+                rule: 'oi',
+                beginAt,
+                endAt,
+                pids: [11],
+                title: 'OI Source',
+                participationMode: 'individual',
+            }) as any,
+            loadProblems: async () => [{ docId: 11, problemKind: 'programming' }],
+            scoreAttempt(_tdoc, journal) {
+                seenOrders.push(journal.map((entry) => entry.rid.toHexString()));
+                // OI last submission wins: later rid must remain last in journal.
+                const latest = journal[journal.length - 1];
+                return { score: latest?.score ?? 0, detail: {}, display: {} };
+            },
+        });
+        const attempt = await svc.start({ domainId, sourceContestId: contestId, uid });
+        const baseSec = Math.floor(attempt.startAt.getTime() / 1000) + 10;
+        const rid1 = ObjectId.createFromTime(baseSec);
+        const rid2 = ObjectId.createFromTime(baseSec + 5);
+        // Same-second pair with distinct hex suffixes
+        const sameSecHexPrefix = (baseSec + 10).toString(16).padStart(8, '0');
+        const rid3 = new ObjectId(`${sameSecHexPrefix}0000000000000001`);
+        const rid4 = new ObjectId(`${sameSecHexPrefix}0000000000000002`);
+
+        // S2 arrives before S1
+        await svc.updateStatus({
+            domainId,
+            attemptId: attempt._id,
+            uid,
+            rid: rid2,
+            pid: 11,
+            result: { status: STATUS.STATUS_ACCEPTED, score: 100 },
+        });
+        const afterS1 = await svc.updateStatus({
+            domainId,
+            attemptId: attempt._id,
+            uid,
+            rid: rid1,
+            pid: 11,
+            result: { status: STATUS.STATUS_WRONG_ANSWER, score: 20 },
+        });
+        expect(afterS1.journal.map((entry) => entry.rid.toHexString())).to.deep.equal([
+            rid1.toHexString(),
+            rid2.toHexString(),
+        ]);
+        expect(afterS1.score).to.equal(100);
+        expect(seenOrders[seenOrders.length - 1]).to.deep.equal([rid1.toHexString(), rid2.toHexString()]);
+
+        // Same-second S4 arrives before S3
+        await svc.updateStatus({
+            domainId,
+            attemptId: attempt._id,
+            uid,
+            rid: rid4,
+            pid: 11,
+            result: { status: STATUS.STATUS_WRONG_ANSWER, score: 60 },
+        });
+        const afterS3 = await svc.updateStatus({
+            domainId,
+            attemptId: attempt._id,
+            uid,
+            rid: rid3,
+            pid: 11,
+            result: { status: STATUS.STATUS_ACCEPTED, score: 90 },
+        });
+        expect(afterS3.journal.map((entry) => entry.rid.toHexString())).to.deep.equal([
+            rid1.toHexString(),
+            rid2.toHexString(),
+            rid3.toHexString(),
+            rid4.toHexString(),
+        ]);
+        expect(afterS3.score).to.equal(60);
+    });
 });

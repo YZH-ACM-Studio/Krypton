@@ -193,4 +193,53 @@ describe('subtask scoring', () => {
             }
         }
     });
+
+    it('gates dependent subtasks until prerequisites settle and emits STATUS_CANCELED without starting dependent cases', async () => {
+        for (const concurrency of [1, 2]) {
+            parallelism = concurrency;
+            const started: number[] = [];
+            const pushedCases: Array<{ id: number; subtaskId: number; status: number }> = [];
+            let result: Partial<JudgeResultBody>;
+            const tasks: SubtaskConfig[] = [
+                { id: 1, score: 40, type: SubtaskType.max, cases: [{ ...testcase, id: 1 }, { ...testcase, id: 2 }] },
+                { id: 2, score: 60, if: [1], cases: [{ ...testcase, id: 3 }, { ...testcase, id: 4 }] },
+            ];
+            const ctx: Partial<Context> = {
+                config: await load(tasks),
+                meta: { problemOwner: 1 },
+                next(body: Partial<JudgeResultBody>) {
+                    if (body.case) pushedCases.push({ id: body.case.id, subtaskId: body.case.subtaskId, status: body.case.status });
+                },
+                end(body: Partial<JudgeResultBody>) {
+                    result = body;
+                },
+                startChildSpan(name: string) {
+                    const span = trace.getTracer('test').startSpan(name);
+                    return Object.assign(span, { [Symbol.dispose]: () => span.end() });
+                },
+            };
+            await runFlow(ctx as Context, {
+                compile: async () => undefined,
+                judgeCase: ({ id }) => async () => {
+                    started.push(id);
+                    await setImmediate();
+                    if (id === 1 || id === 2) {
+                        return { id, time: 15, memory: 2048, message: '', status: STATUS.STATUS_WRONG_ANSWER, score: 0 };
+                    }
+                    // Dependent cases must never start; if they did, they would pollute time/memory.
+                    return { id, time: 9999, memory: 999999, message: '', status: STATUS.STATUS_ACCEPTED, score: 60 };
+                },
+            });
+            assert.deepEqual(started.filter((id) => id === 3 || id === 4), [], `parallelism=${concurrency}: dependent cases must never start`);
+            assert.equal(result.score, 0);
+            assert.equal(result.time, 30);
+            assert.equal(result.memory, 2048);
+            assert.equal(result.subtasks[2], undefined);
+            const canceledIds = pushedCases
+                .filter((item) => item.subtaskId === 2 && item.status === STATUS.STATUS_CANCELED)
+                .map((item) => item.id)
+                .sort((a, b) => a - b);
+            assert.deepEqual(canceledIds, [3, 4], `parallelism=${concurrency}: all dependent cases must emit STATUS_CANCELED`);
+        }
+    });
 });

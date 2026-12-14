@@ -509,7 +509,7 @@ const acm = buildContestRule({
         return row;
     },
     async scoreboard(config, _, tdoc, pdict, cursor) {
-        const rankedTsdocs = await db.ranked(cursor, (a, b) => (a.score || 0) === (b.score || 0) && (a.time || 0) === (b.time || 0));
+        const rankedTsdocs = await db.ranked(cursor, (a, b) => (a.accept || 0) === (b.accept || 0) && (a.time || 0) === (b.time || 0));
         const uids = rankedTsdocs.map(([, tsdoc]) => tsdoc.uid);
         const udict = await UserModel.getListForRender(tdoc.domainId, uids, config.showDisplayName ? ['displayName'] : []);
         // Find first accept
@@ -1104,7 +1104,7 @@ const homework = buildContestRule({
         return row;
     },
     async scoreboard(config, _, tdoc, pdict, cursor) {
-        const rankedTsdocs = await db.ranked(cursor, (a, b) => a.score === b.score);
+        const rankedTsdocs = await db.ranked(cursor, (a, b) => (a.penaltyScore ?? a.score ?? 0) === (b.penaltyScore ?? b.score ?? 0));
         const uids = rankedTsdocs.map(([, tsdoc]) => tsdoc.uid);
         const udict = await UserModel.getListForRender(tdoc.domainId, uids, config.showDisplayName ? ['displayName'] : []);
         const columns = await this.scoreboardHeader(config, _, tdoc, pdict);
@@ -1115,7 +1115,7 @@ const homework = buildContestRule({
         return [rows, udict];
     },
     async ranked(tdoc, cursor) {
-        return await db.ranked(cursor, (a, b) => a.score === b.score);
+        return await db.ranked(cursor, (a, b) => (a.penaltyScore ?? a.score ?? 0) === (b.penaltyScore ?? b.score ?? 0));
     },
 });
 

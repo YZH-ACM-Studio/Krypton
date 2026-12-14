@@ -80,8 +80,15 @@ export interface VirtualContestServiceOptions {
     scoreAttempt?: (tdoc: Tdoc, journal: VirtualContestJournalEntry[]) => Record<string, unknown>;
 }
 
+function compareJournalEntryByRid(left: VirtualContestJournalEntry, right: VirtualContestJournalEntry): number {
+    return (
+        left.rid.getTimestamp().getTime() - right.rid.getTimestamp().getTime() ||
+        left.rid.toHexString().localeCompare(right.rid.toHexString())
+    );
+}
+
 function journalOf(attempt: VirtualContestAttemptDoc): VirtualContestJournalEntry[] {
-    return [...(attempt.journal || [])].sort((left, right) => left.rid.getTimestamp().getTime() - right.rid.getTimestamp().getTime());
+    return [...(attempt.journal || [])].sort(compareJournalEntryByRid);
 }
 
 async function defaultLoadContest(domainId: string, tid: ObjectId): Promise<Tdoc> {
@@ -395,6 +402,7 @@ export class VirtualContestService {
                 subtasks: input.result.subtasks,
                 lang: input.result.lang,
             });
+            journal.sort(compareJournalEntryByRid);
             const stats = this.statsFor(current, journal, !isVirtualContestScoreFrozen(current, now), current.endedAt ?? current.endAt);
             const result = await this.attempts.findOneAndUpdate(
                 { _id: current._id, rev: current.rev, status: current.status },

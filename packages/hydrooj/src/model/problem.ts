@@ -5704,10 +5704,27 @@ export class ProblemModel {
         return keyBy(psdocs, 'docId');
     }
 
-    static async updateStatus(domainId: string, pid: number, uid: number, rid: ObjectId, status: number, score: number) {
+    static async updateStatus(
+        domainId: string,
+        pid: number,
+        uid: number,
+        rid: ObjectId,
+        status: number,
+        score: number,
+    ): Promise<{ updated: boolean; firstAccepted: boolean }> {
         const condition = status === STATUS.STATUS_ACCEPTED ? {} : { $or: [{ status: { $ne: STATUS.STATUS_ACCEPTED } }, { rid }] };
-        const res = await document.setStatusIfCondition(domainId, document.TYPE_PROBLEM, pid, uid, condition, { rid, status, score });
-        return !!res;
+        const before = await document.setStatusIfCondition(
+            domainId,
+            document.TYPE_PROBLEM,
+            pid,
+            uid,
+            condition,
+            { rid, status, score },
+            'before',
+        );
+        const updated = before !== false;
+        const firstAccepted = status === STATUS.STATUS_ACCEPTED && updated && before?.status !== STATUS.STATUS_ACCEPTED;
+        return { updated, firstAccepted };
     }
 
     static async updateManualStatusLatest(domainId: string, pid: number, uid: number, rid: ObjectId, status: number, score: number) {

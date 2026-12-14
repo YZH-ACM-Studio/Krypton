@@ -964,6 +964,7 @@ function FilesPanel() {
     <div className="flex flex-col gap-4">
       <Panel title="上传文件">
         <form method="post" encType="multipart/form-data" className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+          <input type="hidden" name="operation" value="upload_file" />
           <FormField label="选择文件" htmlFor="user-file">
             <input
               id="user-file"

@@ -2,7 +2,17 @@ import { writeHeapSnapshot } from 'v8';
 import { pick } from 'lodash';
 import { lookup } from 'mime-types';
 import { Context } from '../context';
-import { localizeError, AccessDeniedError, FileExistsError, FileLimitExceededError, FileUploadError, NotFoundError, ValidationError } from '../error';
+import {
+    localizeError,
+    AccessDeniedError,
+    FileExistsError,
+    FileLimitExceededError,
+    FileUploadError,
+    NotFoundError,
+    PrivilegeError,
+    UserNotFoundError,
+    ValidationError,
+} from '../error';
 import { PRIV } from '../model/builtin';
 import * as oplog from '../model/oplog';
 import storage from '../model/storage';
@@ -29,21 +39,43 @@ export class FilesHandler extends Handler {
     noCheckPermView = true;
     udoc: User;
 
+    private assertAuthenticatedUser() {
+        this.checkPriv(PRIV.PRIV_USER_PROFILE);
+        if (!this.user?._id || this.user._id <= 0) throw new PrivilegeError(PRIV.PRIV_USER_PROFILE);
+    }
+
+    private assertFileOwnerAccess(): User {
+        this.assertAuthenticatedUser();
+        const target = this.udoc || this.user;
+        if (!target?._id || target._id <= 0) throw new PrivilegeError(PRIV.PRIV_USER_PROFILE);
+        if (target._id !== this.user._id) this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
+        return target;
+    }
+
     @param('uid', Types.Int, true)
-    async prepare({ domainId }, uid: number) {
-        if (uid) {
-            this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
-            this.udoc = await (await user.getById(domainId, uid)).private();
+    async prepare({ domainId }, uid?: number) {
+        this.assertAuthenticatedUser();
+        if (uid !== undefined) {
+            if (uid <= 0) throw new UserNotFoundError(uid);
+            if (uid !== this.user._id) {
+                this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
+                const target = await user.getById(domainId, uid);
+                if (!target) throw new UserNotFoundError(uid);
+                this.udoc = await target.private();
+            } else {
+                this.udoc = this.user;
+            }
         } else {
             this.udoc = this.user;
         }
     }
 
     async get({}) {
-        if (!this.udoc._files?.length) this.checkPriv(PRIV.PRIV_CREATE_FILE);
+        const target = this.assertFileOwnerAccess();
+        if (!target._files?.length) this.checkPriv(PRIV.PRIV_CREATE_FILE);
         this.response.body = {
-            files: sortFiles(this.udoc._files),
-            urlForFile: (filename: string) => this.url('fs_download', { uid: this.udoc._id, filename }),
+            files: sortFiles(target._files || []),
+            urlForFile: (filename: string) => this.url('fs_download', { uid: target._id, filename }),
         };
         this.response.pjax = 'partials/files.html';
         this.response.template = 'home_files.html';
@@ -51,34 +83,40 @@ export class FilesHandler extends Handler {
 
     @post('filename', Types.Filename)
     async postUploadFile({}, filename: string) {
+        const target = this.assertFileOwnerAccess();
         this.checkPriv(PRIV.PRIV_CREATE_FILE);
-        if ((this.user._files?.length || 0) >= system.get('limit.user_files')) {
+        if (target._id !== this.user._id) throw new AccessDeniedError();
+        const currentFiles = this.user._files || [];
+        if (currentFiles.length >= system.get('limit.user_files')) {
             if (!this.user.hasPriv(PRIV.PRIV_UNLIMITED_QUOTA)) throw new FileLimitExceededError('count');
         }
         const file = this.request.files?.file;
         if (!file) throw new ValidationError('file');
-        const size = Math.sum((this.user._files || []).map((i) => i.size)) + file.size;
+        const size = Math.sum(currentFiles.map((i) => i.size)) + file.size;
         if (size >= system.get('limit.user_files_size')) {
             if (!this.user.hasPriv(PRIV.PRIV_UNLIMITED_QUOTA)) throw new FileLimitExceededError('size');
         }
-        if (this.user._files.find((i) => i.name === filename)) throw new FileExistsError(filename);
+        if (currentFiles.find((i) => i.name === filename)) throw new FileExistsError(filename);
         await storage.put(`user/${this.user._id}/${filename}`, file.filepath, this.user._id);
         const meta = await storage.getMeta(`user/${this.user._id}/${filename}`);
         const payload = { name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) };
         if (!meta) throw new FileUploadError();
-        this.user._files.push({ _id: filename, ...payload });
+        this.user._files = [...currentFiles, { _id: filename, ...payload }];
         await user.setById(this.user._id, { _files: this.user._files });
         this.back();
     }
 
     @post('files', Types.ArrayOf(Types.Filename))
     async postDeleteFiles({}, files: string[]) {
+        const target = this.assertFileOwnerAccess();
+        const currentFiles = target._files || [];
+        if (!currentFiles.length) this.checkPriv(PRIV.PRIV_CREATE_FILE);
         await Promise.all([
             storage.del(
-                files.map((t) => `user/${this.udoc._id}/${t}`),
+                files.map((t) => `user/${target._id}/${t}`),
                 this.user._id,
             ),
-            user.setById(this.udoc._id, { _files: this.udoc._files.filter((i) => !files.includes(i.name)) }),
+            user.setById(target._id, { _files: currentFiles.filter((i) => !files.includes(i.name)) }),
         ]);
         this.back();
     }
@@ -159,7 +197,7 @@ class HeapSnapshotHandler extends Handler {
 
 export async function apply(ctx: Context) {
     ctx.Route('switch_language', '/language/:lang', SwitchLanguageHandler);
-    ctx.Route('home_files', '/file', FilesHandler);
+    ctx.Route('home_files', '/file', FilesHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('fs_download', '/file/:uid/:filename', FSDownloadHandler);
     ctx.Route('storage', '/storage', StorageHandler);
     ctx.Route('switch_account', '/account/:uid', SwitchAccountHandler, PRIV.PRIV_EDIT_SYSTEM);

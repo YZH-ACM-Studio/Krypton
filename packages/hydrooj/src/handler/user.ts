@@ -249,7 +249,7 @@ class UserWebauthnHandler extends Handler {
         let uid = 0;
         if (!login) {
             const udoc = this.user._id ? this.user : (await user.getByEmail(domainId, uname)) || (await user.getByUname(domainId, uname));
-            if (!udoc._id) throw new UserNotFoundError(uname || 'user');
+            if (!udoc?._id) throw new UserNotFoundError(uname || 'user');
             if (!udoc.authn) throw new AuthOperationError('authn', 'disabled');
             allowCredentials = udoc._authenticators.map((authenticator) => ({
                 id: isoBase64URL.fromBuffer(new Uint8Array(authenticator.credentialID.buffer)),
@@ -270,6 +270,7 @@ class UserWebauthnHandler extends Handler {
         const signing = authSigningReturn(this);
         const challenge = this.session.challenge;
         if (!challenge) throw new ForbiddenError(localizedErrorText`no-challenge`);
+        if (!result || typeof result.id !== 'string') throw new ValidationError('result');
         const tdoc = await token.get(challenge, token.TYPE_WEBAUTHN);
         if (!tdoc) throw new InvalidTokenError(localizedErrorText`WebAuthn`);
         const udoc = await (tdoc.uid === 'login'
@@ -294,11 +295,17 @@ class UserWebauthnHandler extends Handler {
             },
         }).catch(() => null);
         if (!verification?.verified) throw new ValidationError('authenticator');
+        if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+            if (tdoc.uid === 'login') await token.del(challenge, token.TYPE_WEBAUTHN);
+            throw new BlacklistedError(udoc.uname, udoc.banReason);
+        }
         authenticator.counter = verification.authenticationInfo.newCounter;
         await user.setById(udoc._id, { authenticators: udoc._authenticators });
         if (tdoc.uid === 'login') {
             await token.del(challenge, token.TYPE_WEBAUTHN);
             const loginUser = await user.getById(domainId, udoc._id);
+            if (!loginUser) throw new UserNotFoundError(udoc._id);
+            if (!loginUser.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(loginUser.uname, loginUser.banReason);
             if (await blockNormalBrowserLoginIfNeeded.call(this, domainId, loginUser)) return;
             await successfulAuth.call(this, loginUser);
             this.response.redirect =
@@ -832,6 +839,9 @@ class OauthCallbackHandler extends Handler {
         const existing = await Promise.all(ids.map((id) => this.ctx.oauth.get(args.type, id)));
         if (!signing && this.session.oauthBind === args.type) {
             delete this.session.oauthBind;
+            if (!this.user?._id || !this.user.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+                throw new ForbiddenError();
+            }
             if (existing.some((id) => id && id !== this.user._id)) {
                 throw new BadRequestError(localizedErrorText`Already binded to another account`);
             }
@@ -843,15 +853,18 @@ class OauthCallbackHandler extends Handler {
 
         if (effective) {
             const udoc = await user.getById('system', effective);
-            if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || args.domainId || 'system', udoc)) return;
+            if (!udoc) throw new UserNotFoundError(effective);
+            if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(udoc.uname, udoc.banReason);
+            if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
             await successfulAuth.call(this, udoc);
             this.response.redirect = signingPath || '/';
             return;
         }
-        const udoc = await user.getByEmail('system', r.email);
+        const udoc = r.email ? await user.getByEmail('system', r.email) : null;
         if (udoc) {
+            if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(udoc.uname, udoc.banReason);
             await Promise.all(ids.map((i) => this.ctx.oauth.set(args.type, i, udoc._id)));
-            if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || args.domainId || 'system', udoc)) return;
+            if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
             await successfulAuth.call(this, udoc);
             this.response.redirect = signingPath || '/';
             return;
@@ -912,6 +925,14 @@ class ContestModeHandler extends Handler {
 
 export const inject = ['oauth'];
 
+function resolveApiUserDomainId(c: any, requestedDomainId?: string): string {
+    const authoritativeDomainId = typeof c?.domain?._id === 'string' && c.domain._id ? c.domain._id : undefined;
+    if (authoritativeDomainId && requestedDomainId && requestedDomainId !== authoritativeDomainId) {
+        throw new ForbiddenError(localizedErrorText`Cross-domain API access is forbidden.`);
+    }
+    return authoritativeDomainId || requestedDomainId;
+}
+
 const UserApi = {
     user: Query(
         Schema.object({
@@ -921,10 +942,11 @@ const UserApi = {
             domainId: Schema.string().required(),
         }),
         (c, arg) => {
-            if (arg.id) return user.getById(arg.domainId, arg.id);
-            if (arg.mail) return user.getByEmail(arg.domainId, arg.mail);
-            if (arg.uname) return user.getByUname(arg.domainId, arg.uname);
-            return user.getById(arg.domainId, c.user._id);
+            const domainId = resolveApiUserDomainId(c, arg.domainId);
+            if (arg.id) return user.getById(domainId, arg.id);
+            if (arg.mail) return user.getByEmail(domainId, arg.mail);
+            if (arg.uname) return user.getByUname(domainId, arg.uname);
+            return user.getById(domainId, c.user._id);
         },
     ),
     users: Query(
@@ -936,13 +958,14 @@ const UserApi = {
             exact: Schema.boolean(),
         }),
         async (c, arg) => {
+            const domainId = resolveApiUserDomainId(c, arg.domainId);
             const auto = (arg.ids?.length && arg.ids) || arg.auto || [];
             if (auto.length) {
                 const maybeId = auto.filter((i) => !Number.isNaN(+i));
                 const result = [];
                 if (maybeId.length) {
                     const udocs = await user.getList(
-                        arg.domainId,
+                        domainId,
                         maybeId.map((i) => +i),
                     );
                     for (const i in udocs) udocs[i].avatarUrl = avatar(udocs[i].avatar);
@@ -951,7 +974,7 @@ const UserApi = {
                 const notFound = auto.filter((i) => !result.find((j) => j._id === +i));
                 if (notFound.length > 50) return result; // reject if too many
                 for (const i of notFound) {
-                    const udoc = (await user.getByUname(arg.domainId, i.toString())) || (await user.getByEmail(arg.domainId, i.toString()));
+                    const udoc = (await user.getByUname(domainId, i.toString())) || (await user.getByEmail(domainId, i.toString()));
                     if (udoc) result.push(udoc);
                 }
                 return result;
@@ -960,23 +983,23 @@ const UserApi = {
             const limit = Math.min(arg.limit || 10, 10);
             const canViewStudentIdentity = c.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO);
             const udoc =
-                (await user.getById(arg.domainId, +arg.search)) ||
-                (await user.getByUname(arg.domainId, arg.search)) ||
-                (await user.getByEmail(arg.domainId, arg.search));
-            const udocs: User[] = arg.exact ? [] : await user.getPrefixList(arg.domainId, arg.search, limit);
+                (await user.getById(domainId, +arg.search)) ||
+                (await user.getByUname(domainId, arg.search)) ||
+                (await user.getByEmail(domainId, arg.search));
+            const udocs: User[] = arg.exact ? [] : await user.getPrefixList(domainId, arg.search, limit);
             if (udoc && !udocs.find((i) => i._id === udoc._id)) {
                 udocs.pop();
                 udocs.unshift(udoc);
             }
             const userbind = studentDirectory();
             if (!arg.exact && canViewStudentIdentity) {
-                const studentMatches = await userbind.searchBoundStudents(arg.domainId, arg.search, limit);
+                const studentMatches = await userbind.searchBoundStudents(domainId, arg.search, limit);
                 const missingUids = studentMatches
                     .map((student) => student.boundUserId)
                     .filter((uid) => !udocs.some((candidate) => candidate._id === uid))
                     .slice(0, Math.max(0, limit - udocs.length));
                 if (missingUids.length) {
-                    const matchedUsers = await user.getList(arg.domainId, missingUids);
+                    const matchedUsers = await user.getList(domainId, missingUids);
                     for (const uid of missingUids) {
                         if (matchedUsers[uid]?._id === uid) udocs.push(matchedUsers[uid]);
                     }
@@ -984,7 +1007,7 @@ const UserApi = {
             }
             const students = canViewStudentIdentity
                 ? await userbind.findStudentsByUserIds(
-                      arg.domainId,
+                      domainId,
                       udocs.map((candidate) => candidate._id),
                   )
                 : {};

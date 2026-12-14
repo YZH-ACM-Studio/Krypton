@@ -23,6 +23,7 @@ import {
     NotFoundError,
     OplogModel,
     param,
+    post,
     PRIV,
     requireServiceToken,
     type Tdoc,
@@ -288,18 +289,44 @@ class VigilExamNetworkProjectionHandler extends VigilApiHandler {
     }
 }
 
+function resolveVigilTargetDomain(
+    handler: Handler,
+    domainId: string | undefined,
+    targetDomainId: string | undefined,
+    fallbackDomainId: unknown,
+): string {
+    if (targetDomainId !== undefined) return targetDomainId;
+    if (domainId !== undefined) return domainId;
+    const body = handler.request?.body;
+    if (body && typeof body === 'object' && (Object.hasOwn(body, 'targetDomainId') || Object.hasOwn(body, 'domainId'))) {
+        throw new ValidationError('domainId');
+    }
+    if (typeof fallbackDomainId === 'string' && fallbackDomainId) return fallbackDomainId;
+    throw new ValidationError('domainId');
+}
+
 // ─── POST /api/vigil/resolve-contest-role ────────────────────────────────
 
 class VigilResolveContestRoleHandler extends VigilApiHandler {
-    @param('domainId', Types.String)
+    @post('domainId', Types.String, true)
     @param('contestId', Types.String)
     @param('uid', Types.Int)
     @param('machineId', Types.String, true)
     @param('sessionId', Types.String, true)
-    async post(_args: any, domainId: string, contestId: string, uid: number, machineId = '', sessionId = '') {
-        const role = await resolveVigilContestRole(domainId, contestId, uid);
+    @post('targetDomainId', Types.String, true)
+    async post(
+        _args: any,
+        domainId: string | undefined,
+        contestId: string,
+        uid: number,
+        machineId = '',
+        sessionId = '',
+        targetDomainId?: string,
+    ) {
+        const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId);
+        const role = await resolveVigilContestRole(resolvedDomainId, contestId, uid);
         await OplogModel.log(this as any, 'vigil.contest_role_resolved', {
-            domainId,
+            domainId: resolvedDomainId,
             contestId,
             uid,
             machineId,
@@ -319,14 +346,25 @@ class VigilResolveContestRoleHandler extends VigilApiHandler {
 // ─── POST /api/vigil/lookup-student ───────────────────────────────────────
 
 class VigilLookupStudentHandler extends VigilApiHandler {
-    @param('domainId', Types.String)
+    @post('domainId', Types.String, true)
     @param('studentId', Types.String)
     @param('realName', Types.String)
     @param('contestId', Types.String, true)
     @param('ojContestId', Types.String, true)
     @param('tid', Types.String, true)
-    async post(_args: any, domainId: string, studentId: string, realName: string, contestId?: string, ojContestId?: string, tid?: string) {
-        const result = await studentDirectory().lookupStudent(domainId, studentId, realName, {
+    @post('targetDomainId', Types.String, true)
+    async post(
+        _args: any,
+        domainId: string | undefined,
+        studentId: string,
+        realName: string,
+        contestId?: string,
+        ojContestId?: string,
+        tid?: string,
+        targetDomainId?: string,
+    ) {
+        const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId);
+        const result = await studentDirectory().lookupStudent(resolvedDomainId, studentId, realName, {
             contestId: contestId || ojContestId || tid,
         });
 
@@ -390,33 +428,36 @@ class VigilLookupStudentHandler extends VigilApiHandler {
 class VigilNotifySessionOpenedHandler extends VigilApiHandler {
     @param('sessionId', Types.String)
     @param('ojUserId', Types.Int)
-    @param('domainId', Types.String)
+    @post('domainId', Types.String, true)
     @param('tid', Types.String)
     @param('machineId', Types.String)
     @param('clientProtocolVersion', Types.Int, true)
     @param('clientVersion', Types.String, true)
+    @post('targetDomainId', Types.String, true)
     async post(
         _args: any,
         sessionId: string,
         ojUserId: number,
-        domainId: string,
+        domainId: string | undefined,
         tid: string,
         machineId: string,
         clientProtocolVersion = 0,
         clientVersion = '',
+        targetDomainId?: string,
     ) {
-        const role = await resolveVigilContestRole(domainId, tid, ojUserId);
+        const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId);
+        const role = await resolveVigilContestRole(resolvedDomainId, tid, ojUserId);
         const denied = roleAccessError(role, clientProtocolVersion);
         if (denied) {
             this.response.status = denied.status;
             this.response.body = denied;
             return;
         }
-        await activateVigilClientSession(sessionId, domainId, tid, ojUserId, machineId, clientProtocolVersion, clientVersion, role);
+        await activateVigilClientSession(sessionId, resolvedDomainId, tid, ojUserId, machineId, clientProtocolVersion, clientVersion, role);
         await OplogModel.log(this as any, 'vigil.session_opened', {
             sessionId,
             ojUserId,
-            domainId,
+            domainId: resolvedDomainId,
             tid,
             machineId,
             clientProtocolVersion,

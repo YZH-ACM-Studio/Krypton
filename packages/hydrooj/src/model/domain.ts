@@ -17,6 +17,36 @@ const collUser = db.collection('domain.user');
 const cache = new LRUCache<string, DomainDoc>({ max: 1000, ttl: 300 * 1000 });
 const logger = new Logger('model/domain');
 
+function normalizeHosts(host: string | string[] | undefined | null): string[] {
+    if (Array.isArray(host)) return host.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    if (typeof host === 'string' && host.length > 0) return [host];
+    return [];
+}
+
+function evictLocalDomainCache(domainId: string, extraHosts: string[] = []) {
+    const lower = domainId.toLowerCase();
+    const cached = cache.get(`id::${lower}`);
+    const hosts = new Set<string>(extraHosts);
+    for (const host of normalizeHosts(cached?.host)) hosts.add(host);
+    for (const [key, value] of cache.entries()) {
+        if (key.startsWith('host::') && value && (value.lower === lower || value._id?.toLowerCase() === lower)) {
+            cache.delete(key);
+        }
+    }
+    for (const host of hosts) {
+        cache.delete(`host::${host}`);
+    }
+    cache.delete(`id::${lower}`);
+}
+
+function invalidateDomainCache(domainId: string, extraHosts: string[] = []) {
+    const lower = domainId.toLowerCase();
+    const hosts = Array.from(new Set(normalizeHosts(extraHosts)));
+    evictLocalDomainCache(lower, hosts);
+    if (hosts.length) (bus.broadcast as any)('domain/delete-cache', lower, hosts);
+    else bus.broadcast('domain/delete-cache', lower);
+}
+
 interface DomainUserArg {
     _id: number;
     priv: number;
@@ -105,10 +135,20 @@ class DomainModel {
     static async edit(domainId: string, $set: Partial<DomainDoc>) {
         domainId = domainId.toLowerCase();
         await bus.parallel('domain/before-update', domainId, $set);
+        const before = Object.hasOwn($set, 'host')
+            ? await coll.findOne({ lower: domainId }, { projection: { host: 1 } })
+            : null;
         const result = await coll.findOneAndUpdate({ lower: domainId }, { $set }, { returnDocument: 'after' });
         if (result) {
+            const affectedHosts = Array.from(
+                new Set([
+                    ...normalizeHosts(before?.host),
+                    ...normalizeHosts(result.host),
+                    ...normalizeHosts($set.host),
+                ]),
+            );
             await bus.parallel('domain/update', domainId, $set, result);
-            bus.broadcast('domain/delete-cache', domainId);
+            invalidateDomainCache(domainId, affectedHosts);
         }
         return result;
     }
@@ -117,7 +157,7 @@ class DomainModel {
     static async inc(domainId: string, field: NumberKeys<DomainDoc>, n: number): Promise<number | null> {
         domainId = domainId.toLowerCase();
         const value = await coll.findOneAndUpdate({ _id: domainId }, { $inc: { [field]: n } as any }, { returnDocument: 'after' });
-        bus.broadcast('domain/delete-cache', domainId);
+        invalidateDomainCache(domainId);
         return value?.[field];
     }
 
@@ -152,11 +192,12 @@ class DomainModel {
             deleteUserCache(udoc);
             return res;
         }
+        const res = await collUser.updateMany({ domainId, uid: { $in: uid } }, update, { upsert: true });
         const affected = await UserModel.getMulti({ _id: { $in: uid } })
             .project<{ _id: number; mail: string; uname: string }>({ mail: 1, uname: 1 })
             .toArray();
         for (const udoc of affected) deleteUserCache(udoc);
-        return await collUser.updateMany({ domainId, uid: { $in: uid } }, update, { upsert: true });
+        return res;
     }
 
     static async setJoin(domainId: string, uid: MaybeArray<number>, join: boolean) {
@@ -200,12 +241,14 @@ class DomainModel {
 
     static async setRoles(domainId: string, roles: Dictionary<bigint | string>) {
         const current = await DomainModel.get(domainId);
+        const nextRoles = { ...current.roles };
         for (const role in roles) {
-            current.roles[role] = roles[role].toString();
+            nextRoles[role] = roles[role].toString();
         }
+        const res = await coll.updateOne({ _id: domainId }, { $set: { roles: nextRoles } });
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
-        return await coll.updateOne({ _id: domainId }, { $set: { roles: current.roles } });
+        invalidateDomainCache(domainId);
+        return res;
     }
 
     static async compareAndSetRolePermission(domainId: string, role: string, expected: bigint, next: bigint) {
@@ -220,7 +263,7 @@ class DomainModel {
         const result = await coll.updateOne(filter, { $set: { [path]: next.toString() } });
         if (!result.matchedCount) return { state: 'conflict' as const };
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
+        invalidateDomainCache(domainId);
         return { state: 'updated' as const };
     }
 
@@ -257,7 +300,7 @@ class DomainModel {
             return { state: 'conflict' };
         }
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
+        invalidateDomainCache(domainId);
         logger.info('Domain builtin role reset domain=%s role=%s stage=unset result=reset', domainId, role);
         return { state: 'reset' };
     }
@@ -284,7 +327,7 @@ class DomainModel {
             return { state: 'conflict' as const };
         }
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
+        invalidateDomainCache(domainId);
         return { state: 'created' as const };
     }
 
@@ -298,7 +341,7 @@ class DomainModel {
         );
         if (!removed.matchedCount) return { state: 'conflict' as const };
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
+        invalidateDomainCache(domainId);
         let reassigned;
         try {
             reassigned = await collUser.updateMany({ domainId, role }, { $set: { role: 'default' } });
@@ -311,25 +354,29 @@ class DomainModel {
             );
             throw error;
         }
+        deleteUserCache(domainId);
         return { state: 'deleted' as const, affectedUsers: reassigned.modifiedCount };
     }
 
     static async addRole(domainId: string, name: string, permission: bigint) {
         const current = await DomainModel.get(domainId);
-        current.roles[name] = permission.toString();
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
-        return await coll.updateOne({ _id: domainId }, { $set: { roles: current.roles } });
+        const nextRoles = { ...current.roles, [name]: permission.toString() };
+        const res = await coll.updateOne({ _id: domainId }, { $set: { roles: nextRoles } });
+        deleteUserCache(domainId);
+        invalidateDomainCache(domainId);
+        return res;
     }
 
     static async deleteRoles(domainId: string, roles: string[]) {
         const current = await DomainModel.get(domainId);
-        for (const role of roles) delete current.roles[role];
+        const nextRoles = { ...current.roles };
+        for (const role of roles) delete nextRoles[role];
         await Promise.all([
-            coll.updateOne({ _id: domainId }, { $set: current }),
+            coll.updateOne({ _id: domainId }, { $set: { ...current, roles: nextRoles } }),
             collUser.updateMany({ domainId, role: { $in: roles } }, { $set: { role: 'default' } }),
         ]);
         deleteUserCache(domainId);
-        bus.broadcast('domain/delete-cache', domainId.toLowerCase());
+        invalidateDomainCache(domainId);
     }
 
     static async getDomainUser(domainId: string, udoc: DomainUserArg) {
@@ -348,9 +395,10 @@ class DomainModel {
         return collUser.find({ domainId, uid: { $in: uids } });
     }
 
-    static setMultiUserInDomain(domainId: string, query: any, params: any) {
+    static async setMultiUserInDomain(domainId: string, query: any, params: any) {
+        const res = await collUser.updateMany({ domainId, ...query }, { $set: params }, { upsert: true });
         deleteUserCache(domainId);
-        return collUser.updateMany({ domainId, ...query }, { $set: params }, { upsert: true });
+        return res;
     }
 
     static getMultiUserInDomain(domainId: string, query: any = {}) {
@@ -358,15 +406,17 @@ class DomainModel {
     }
 
     static async setUserInDomain(domainId: string, uid: number, params: any) {
+        const res = await collUser.updateOne({ domainId, uid }, { $set: params }, { upsert: true });
         const udoc = await UserModel.getById(domainId, uid);
         deleteUserCache(udoc);
-        return await collUser.updateOne({ domainId, uid }, { $set: params }, { upsert: true });
+        return res;
     }
 
     static async updateUserInDomain(domainId: string, uid: number, update: any) {
+        const res = await collUser.updateOne({ domainId, uid }, update, { upsert: true });
         const udoc = await UserModel.getById(domainId, uid);
         deleteUserCache(udoc);
-        return await collUser.updateOne({ domainId, uid }, update, { upsert: true });
+        return res;
     }
 
     @ArgMethod
@@ -411,25 +461,25 @@ class DomainModel {
     @ArgMethod
     static async del(domainId: string) {
         await withDomainLifecycleDeletion(domainId, async () => {
+            const before = await coll.findOne({ _id: domainId }, { projection: { host: 1 } });
             await coll.deleteOne({ _id: domainId });
             await settleDeletedDomainOperations(
                 domainId,
                 () => collUser.deleteMany({ domainId }),
                 () => parallelAllSettled('domain/delete', domainId),
-                () => bus.broadcast('domain/delete-cache', domainId.toLowerCase()),
+                () => {
+                    deleteUserCache(domainId);
+                    invalidateDomainCache(domainId, normalizeHosts(before?.host));
+                },
             );
         });
     }
 }
 
 export async function apply(ctx: Context) {
-    ctx.on('domain/delete-cache', async (domainId: string) => {
-        const ddoc = await DomainModel.get(domainId);
-        if (!ddoc) return;
-        for (const host of ddoc.host || []) {
-            cache.delete(`host::${host}`);
-        }
-        cache.delete(`id::${ddoc.lower}`);
+    ctx.on('domain/delete-cache', (domainId: string, ...rest: unknown[]) => {
+        const extraHosts = Array.isArray(rest[0]) ? normalizeHosts(rest[0] as string[]) : [];
+        evictLocalDomainCache(domainId, extraHosts);
     });
     await Promise.all([
         db.ensureIndexes(coll, { key: { lower: 1 }, name: 'lower', unique: true }, { key: { host: 1 }, name: 'host', sparse: true }),

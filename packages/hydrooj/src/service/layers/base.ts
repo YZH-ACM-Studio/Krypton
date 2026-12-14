@@ -22,11 +22,12 @@ export const UiContextBase: UiContextBase = {
 export default async (ctx: KoaContext, next: Next) => {
     // Base Layer
     const { domainId, domainInfo } = ctx;
+    const authoritativeDomainId = domainInfo?._id || domainId;
     const args = {
-        domainId,
         ...ctx.params,
         ...ctx.query,
         ...ctx.request.body,
+        domainId: authoritativeDomainId,
         __start: Date.now(),
     };
     const UiContext: any = cloneDeep(UiContextBase);
@@ -37,7 +38,7 @@ export default async (ctx: KoaContext, next: Next) => {
         if (UiContext.ws_prefix.includes(',')) UiContext.ws_prefix = randomPick(UiContext.ws_prefix.split(','));
         UiContext.cdn_dynamic = system.get('server.cdn_dynamic');
     }
-    UiContext.domainId = domainId;
+    UiContext.domainId = authoritativeDomainId;
     UiContext.domain = domainInfo;
     ctx.HydroContext.UiContext = UiContext;
     ctx.HydroContext.domain = domainInfo;

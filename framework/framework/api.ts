@@ -1,7 +1,7 @@
 import { Context, Service } from 'cordis';
 import Schema from 'schemastery';
 import { param } from './decorators';
-import { localizeError, localizedErrorText, BadRequestError, MethodNotAllowedError, NotFoundError } from './error';
+import { localizeError, localizedErrorText, BadRequestError, ForbiddenError, MethodNotAllowedError, NotFoundError } from './error';
 import {} from './interface';
 import { ConnectionHandler, Handler } from './server';
 import { Types } from './validator';
@@ -204,6 +204,25 @@ declare module 'cordis' {
     }
 }
 
+function resolveAuthoritativeApiDomainId(handler: Handler | ConnectionHandler): string | undefined {
+    const domain = (handler as { domain?: { _id?: unknown } }).domain;
+    if (typeof domain?._id === 'string' && domain._id) return domain._id;
+    const context = handler.context as { HydroContext?: { domain?: { _id?: unknown } }; domainId?: unknown } | undefined;
+    const contextDomain = context?.HydroContext?.domain?._id ?? context?.domainId;
+    if (typeof contextDomain === 'string' && contextDomain) return contextDomain;
+    return typeof handler.args?.domainId === 'string' && handler.args.domainId ? handler.args.domainId : undefined;
+}
+
+function assertNoCrossDomainOverride(authoritativeDomainId: string | undefined, candidates: unknown[]) {
+    if (!authoritativeDomainId) return;
+    for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null || candidate === '') continue;
+        if (typeof candidate !== 'string' || candidate !== authoritativeDomainId) {
+            throw new ForbiddenError(localizedErrorText`Cross-domain API access is forbidden.`);
+        }
+    }
+}
+
 export class ApiHandler extends Handler {
     @param('op', Types.String)
     async all({}, op: string) {
@@ -218,6 +237,13 @@ export class ApiHandler extends Handler {
             throw new BadRequestError(localizedErrorText`Mutation operation cannot be called with GET method`);
         }
         handleArguments(this.args);
+        const authoritativeDomainId = resolveAuthoritativeApiDomainId(this);
+        const nestedArgs = this.args.args && typeof this.args.args === 'object' ? this.args.args : {};
+        assertNoCrossDomainOverride(authoritativeDomainId, [
+            this.request?.query?.domainId,
+            this.request?.body?.domainId,
+            (nestedArgs as Record<string, unknown>).domainId,
+        ]);
         // @ts-ignore
         await this.ctx.parallel('handler/api/before', this);
         // @ts-ignore
@@ -225,7 +251,7 @@ export class ApiHandler extends Handler {
         const result = await this.ctx.api.execute(
             this,
             op,
-            { domainId: this.args.domainId, ...this.args, ...(this.args.args || {}) },
+            { ...this.args, ...nestedArgs, ...(authoritativeDomainId ? { domainId: authoritativeDomainId } : {}) },
             (m, args) => (this.ctx.parallel as any)(m, args),
             this.args.projection,
         );
@@ -254,6 +280,13 @@ export class ApiConnectionHandler extends ConnectionHandler {
             throw new BadRequestError(localizedErrorText`Only subscription operations are supported`);
         }
         handleArguments(this.args);
+        const authoritativeDomainId = resolveAuthoritativeApiDomainId(this);
+        const nestedArgs = this.args.args && typeof this.args.args === 'object' ? this.args.args : {};
+        assertNoCrossDomainOverride(authoritativeDomainId, [
+            this.request?.query?.domainId,
+            this.request?.body?.domainId,
+            (nestedArgs as Record<string, unknown>).domainId,
+        ]);
         // @ts-ignore
         await this.ctx.parallel('handler/api/before', this);
         // @ts-ignore
@@ -261,7 +294,7 @@ export class ApiConnectionHandler extends ConnectionHandler {
         this.dispose = await this.ctx.api.execute(
             this,
             op,
-            { domainId: this.args.domainId, ...this.args, ...(this.args.args || {}) },
+            { ...this.args, ...nestedArgs, ...(authoritativeDomainId ? { domainId: authoritativeDomainId } : {}) },
             (m, args) => (this.ctx.parallel as any)(m, args),
             this.args.projection,
             (p) => this.send(p),
@@ -282,10 +315,20 @@ export class ApiConnectionHandler extends ConnectionHandler {
             throw new BadRequestError(localizedErrorText`Only subscription operations are supported`);
         }
         handleArguments(message);
+        const authoritativeDomainId = resolveAuthoritativeApiDomainId(this);
+        const nestedArgs = message.args && typeof message.args === 'object' ? message.args : {};
+        assertNoCrossDomainOverride(authoritativeDomainId, [
+            message.domainId,
+            (nestedArgs as Record<string, unknown>).domainId,
+        ]);
+        const executeArgs =
+            message.args && typeof message.args === 'object' && !Array.isArray(message.args)
+                ? { ...message.args, ...(authoritativeDomainId ? { domainId: authoritativeDomainId } : {}) }
+                : message.args;
         const result = await this.ctx.api.execute(
             this,
             message.op,
-            message.args,
+            executeArgs,
             (m, args) => (this.ctx.parallel as any)(m, args),
             message.projection,
         );

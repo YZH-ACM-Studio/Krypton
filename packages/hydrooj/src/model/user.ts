@@ -82,7 +82,7 @@ export class User {
     _files: FileInfo[];
     tfa: boolean;
     authn: boolean;
-    group?: string[];
+    group: string[];
     [key: string]: any;
 
     constructor(udoc: Udoc, dudoc, scope = PERM.PERM_ALL) {
@@ -110,7 +110,7 @@ export class User {
         this.domains = udoc.domains || [];
         this.tfa = !!udoc.tfa;
         this.authn = !!udoc.authenticators?.length;
-        if (dudoc.group) this.group = dudoc.group;
+        this.group = Array.isArray(dudoc.group) ? [...dudoc.group] : [];
         const load = (settings: Record<string, ReturnType<typeof setting.Setting>>, source: any) => {
             for (const key in settings) {
                 this[key] = source[key] ?? (settings[key].value || system.get(`preference.${key}`));
@@ -195,8 +195,19 @@ export function handleMailLower(mail: string) {
     return `${name.replace(/\./g, '')}@${d === 'googlemail.com' ? 'gmail.com' : d}`;
 }
 
+function normalizeScope(scope: bigint | string = PERM.PERM_ALL): bigint {
+    return typeof scope === 'string' ? BigInt(scope) : scope;
+}
+
 async function initializeUser(udoc: Udoc, dudoc, scope: bigint = PERM.PERM_ALL) {
     return new User(udoc, dudoc, scope).init();
+}
+
+async function loadInitializedUser(domainId: string, udoc: Udoc) {
+    const [dudoc, groups] = await Promise.all([domain.getDomainUser(domainId, udoc), UserModel.listGroup(domainId, udoc._id)]);
+    dudoc.group = groups.map((i) => i.name);
+    const initialized = await initializeUser(udoc, dudoc, PERM.PERM_ALL);
+    return { udoc, dudoc, initialized };
 }
 
 function cacheInitializedUser(udoc: Udoc, dudoc, res: User) {
@@ -234,20 +245,22 @@ class UserModel {
 
     @ArgMethod
     static async getById(domainId: string, _id: number, scope: bigint | string = PERM.PERM_ALL): Promise<User> {
-        if (cache.has(`id/${_id}/${domainId}`)) return cache.get(`id/${_id}/${domainId}`) || null;
-        if (typeof scope === 'string') scope = BigInt(scope);
-        return loadAndCommitWhenGenerationIsStable(
+        const normalizedScope = normalizeScope(scope);
+        const cached = cache.get(`id/${_id}/${domainId}`);
+        if (cached) {
+            return normalizedScope === PERM.PERM_ALL ? cached : await initializeUser(cached._udoc, cached._dudoc, normalizedScope);
+        }
+        const base = await loadAndCommitWhenGenerationIsStable(
             () => cacheGeneration.snapshot(`id/${_id}`, domainId),
             async () => {
                 const udoc = await (_id < -999 ? collV : coll).findOne({ _id });
                 if (!udoc) return null;
-                const [dudoc, groups] = await Promise.all([domain.getDomainUser(domainId, udoc), UserModel.listGroup(domainId, _id)]);
-                dudoc.group = groups.map((i) => i.name);
-                const initialized = await initializeUser(udoc, dudoc, scope);
-                return { udoc, dudoc, initialized };
+                return await loadInitializedUser(domainId, udoc);
             },
             (loaded) => (loaded ? cacheInitializedUser(loaded.udoc, loaded.dudoc, loaded.initialized) : null),
         );
+        if (!base) return null;
+        return normalizedScope === PERM.PERM_ALL ? base : await initializeUser(base._udoc, base._dudoc, normalizedScope);
     }
 
     static async getList(domainId: string, uids: number[]): Promise<Udict> {
@@ -269,9 +282,7 @@ class UserModel {
             async () => {
                 const udoc = (await coll.findOne({ unameLower })) || (await collV.findOne({ unameLower }));
                 if (!udoc) return null;
-                const dudoc = await domain.getDomainUser(domainId, udoc);
-                const initialized = await initializeUser(udoc, dudoc);
-                return { udoc, dudoc, initialized };
+                return await loadInitializedUser(domainId, udoc);
             },
             (loaded) => (loaded ? cacheInitializedUser(loaded.udoc, loaded.dudoc, loaded.initialized) : null),
         );
@@ -286,9 +297,7 @@ class UserModel {
             async () => {
                 const udoc = await coll.findOne({ mailLower });
                 if (!udoc) return null;
-                const dudoc = await domain.getDomainUser(domainId, udoc);
-                const initialized = await initializeUser(udoc, dudoc);
-                return { udoc, dudoc, initialized };
+                return await loadInitializedUser(domainId, udoc);
             },
             (loaded) => (loaded ? cacheInitializedUser(loaded.udoc, loaded.dudoc, loaded.initialized) : null),
         );
@@ -306,11 +315,8 @@ class UserModel {
         let identityBefore: Udoc | null = null;
         if (keys.has('mailLower') || keys.has('unameLower')) {
             identityBefore = await coll.findOne({ _id: uid });
-            deleteUserCache(identityBefore);
         }
         const res = await coll.findOneAndUpdate({ _id: uid }, op, { returnDocument: 'after' });
-        // Close the lookup/write race: an old identity can be cached again
-        // after the pre-write invalidation but before Mongo commits.
         if (identityBefore) deleteUserCache(identityBefore);
         deleteUserCache(res);
         return res;
@@ -539,14 +545,16 @@ class UserModel {
         return groups;
     }
 
-    static delGroup(domainId: string, name: string) {
+    static async delGroup(domainId: string, name: string) {
+        const res = await collGroup.deleteOne({ domainId, name });
         deleteUserCache(domainId);
-        return collGroup.deleteOne({ domainId, name });
+        return res;
     }
 
-    static updateGroup(domainId: string, name: string, uids: number[]) {
+    static async updateGroup(domainId: string, name: string, uids: number[]) {
+        const res = await collGroup.updateOne({ domainId, name }, { $set: { uids } }, { upsert: true });
         deleteUserCache(domainId);
-        return collGroup.updateOne({ domainId, name }, { $set: { uids } }, { upsert: true });
+        return res;
     }
 }
 

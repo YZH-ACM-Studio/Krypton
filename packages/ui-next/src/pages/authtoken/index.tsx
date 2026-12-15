@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { KeyRound, Plus, Copy, Check, Trash2, RefreshCw, Pencil } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { PRIV } from '@/lib/perms';
 import { registerAdminNavSection } from '@/lib/admin-nav-registry';
 import { AdminPage } from '@/components/admin/admin-page';
@@ -251,12 +252,10 @@ function IssueDialog({ open, onClose, onIssued }: { open: boolean; onClose: () =
 function RevealDialog({ token, onClose }: { token: string | null; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(token || '');
+    const ok = await copyTextToClipboard(token || '');
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch {
-      /* clipboard may be unavailable; the field is select-all as a fallback */
     }
   };
   return (

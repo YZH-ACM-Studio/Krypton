@@ -50,6 +50,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { type ImportResult, ImportResultPanel, RosterImporter } from '@/components/userbind/roster-importer';
 import { currentUserbindReturnTo, RenameEntityDialog, StudentRosterActions } from '@/components/userbind/roster-admin-actions';
 import { useBootstrap } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { domainPath } from '@/lib/domain-path';
 import { PRIV } from '@/lib/perms';
 
@@ -118,16 +119,12 @@ export const USERBIND_WORKSPACE_PROPS = {
   requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
 } as const;
 
-/** Clipboard is absent on http://oj. The URL stays on the page; a failed copy must say so. */
-function copyInviteLink(url: string): Promise<void> {
-  const clipboard = navigator.clipboard;
-  if (!clipboard?.writeText) {
-    return alertDialog('当前页面不能写入剪贴板，请选中链接手动复制。');
+/** Falls back to legacy copy on http://oj; a failed copy still tells the user to copy manually. */
+async function copyInviteLink(url: string): Promise<void> {
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    await alertDialog('当前页面不能写入剪贴板，请选中链接手动复制。');
   }
-  return clipboard.writeText(url).catch((error: unknown) => {
-    const detail = error instanceof Error && error.message ? error.message : '复制链接失败';
-    return alertDialog(detail);
-  });
 }
 
 type StudentLevel = 'all' | 'undergraduate' | 'postgraduate';

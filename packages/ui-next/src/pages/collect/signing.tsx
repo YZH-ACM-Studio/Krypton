@@ -19,7 +19,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { Input, SearchInput } from '@/components/ui/input';
-import { useBootstrap } from '@/lib/bootstrap';
+import { useBootstrap, type KryptonBrowserCompat } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { downloadZip } from '@/lib/download-zip';
@@ -48,6 +48,42 @@ const labels: Record<FieldKind, string> = { studentId: '学号', realName: '姓�
 const kinds = Object.keys(labels) as FieldKind[];
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const time = (value: string | null | undefined) => (value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—');
+const MIN_SIGNING_CHROME_MAJOR = 94;
+
+export function isUnsupportedSigningBrowser(userAgent?: string): boolean {
+  const ua = userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  if (!ua) return false;
+  if (/\b(?:MSIE|Trident)\b/i.test(ua)) return true;
+  const match = /\b(?:Chrome|Chromium|Edg|EdgA|EdgiOS|Edge|CriOS)\/(\d+)\b/i.exec(ua);
+  if (!match?.[1]) return false;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) && major < MIN_SIGNING_CHROME_MAJOR;
+}
+
+export function isPdfWorkerCompatError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return true;
+  const text = message(err).toLowerCase();
+  return (
+    text.includes('pdf.worker') ||
+    text.includes('fake worker') ||
+    text.includes('worker') ||
+    text.includes('unexpected token') ||
+    text.includes('syntaxerror')
+  );
+}
+
+function safeCompatDownloadUrl(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('..')) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
 
 async function post(url: string, body: Record<string, unknown> | FormData) {
   const response = await fetchHydroResponse(url, {
@@ -280,18 +316,23 @@ export function SigningPdfViewer({
   onMark,
   kind,
   onReady,
+  browserCompat,
 }: {
   url: string;
   fields?: Field[];
   onMark?: (field: Field) => void;
   kind?: FieldKind;
   onReady?: (ready: boolean) => void;
+  browserCompat?: KryptonBrowserCompat;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(600);
   const [zoom, setZoom] = useState(1);
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
   const [error, setError] = useState('');
+  const browserTooOld = isUnsupportedSigningBrowser();
+  const [workerCompatFailed, setWorkerCompatFailed] = useState(false);
+  const compatUnsupported = browserTooOld || workerCompatFailed;
   const pageReadiness = useRef(new Map<number, { ready: boolean; failed: boolean }>());
   const pageReady = useCallback(
     (number: number, ready: boolean, failed: boolean) => {
@@ -312,7 +353,11 @@ export function SigningPdfViewer({
     setDocument(null);
     pageReadiness.current.clear();
     setError('');
+    setWorkerCompatFailed(false);
     onReady?.(false);
+    if (browserTooOld) {
+      return;
+    }
     import('pdfjs-dist/legacy/build/pdf.mjs')
       .then(async (pdfjs) => {
         if (!active) return;
@@ -336,13 +381,58 @@ export function SigningPdfViewer({
         }
       })
       .catch((err: unknown) => {
-        if (active) setError(message(err));
+        if (!active) return;
+        if (isPdfWorkerCompatError(err)) {
+          setWorkerCompatFailed(true);
+        } else {
+          setError(message(err));
+        }
       });
     return () => {
       active = false;
       void destroy?.();
     };
-  }, [url, onReady]);
+  }, [url, onReady, browserTooOld]);
+  if (compatUnsupported) {
+    const win7Url = safeCompatDownloadUrl(browserCompat?.win7DownloadUrl);
+    const win10Url = safeCompatDownloadUrl(browserCompat?.win10DownloadUrl);
+    return (
+      <Alert
+        tone="warning"
+        title="当前浏览器内核版本过低"
+        action={
+          <>
+            {url ? (
+              <Button asChild variant="secondary" size="sm">
+                <a href={url} target="_blank" rel="noopener noreferrer">
+                  <FileDown />
+                  下载原始 PDF
+                </a>
+              </Button>
+            ) : null}
+            {win10Url ? (
+              <Button asChild variant="secondary" size="sm">
+                <a href={win10Url} target="_blank" rel="noopener noreferrer">
+                  <FileDown />
+                  下载校园离线浏览器（Win10/Win11）
+                </a>
+              </Button>
+            ) : null}
+            {win7Url ? (
+              <Button asChild variant="secondary" size="sm">
+                <a href={win7Url} target="_blank" rel="noopener noreferrer">
+                  <FileDown />
+                  下载校园离线浏览器（Win7）
+                </a>
+              </Button>
+            ) : null}
+          </>
+        }
+      >
+        当前浏览器内核版本过低（在线电子签名需 Chrome 94+），请使用现代浏览器或下载校园离线浏览器后打开。
+      </Alert>
+    );
+  }
   return (
     <div ref={host} className="min-w-0">
       <div className="mb-3 flex items-center justify-between gap-2 text-sm">
@@ -396,7 +486,8 @@ interface SignPageData {
 }
 
 export function CollectSigningPage() {
-  const data = useBootstrap().page.data as SignPageData;
+  const bs = useBootstrap();
+  const data = bs.page.data as SignPageData;
   const canvas = useRef<HTMLCanvasElement>(null);
   const attempt = useRef<string | null>(data.pendingAttemptId || null);
   const signature = useRef<string | null>(null);
@@ -502,7 +593,7 @@ export function CollectSigningPage() {
           <div className="space-y-6">
             <div className="min-w-0">
               {data.sourceUrl ? (
-                <SigningPdfViewer url={preview || domainPath(data.sourceUrl)} onReady={setDocumentReady} />
+                <SigningPdfViewer url={preview || domainPath(data.sourceUrl)} onReady={setDocumentReady} browserCompat={bs.browserCompat} />
               ) : (
                 <Alert tone="info">请先在管理页上传知情书。</Alert>
               )}
@@ -581,7 +672,8 @@ interface AdminData {
 }
 
 export function AdminCollectSigningPage() {
-  const data = useBootstrap().page.data as AdminData;
+  const bs = useBootstrap();
+  const data = bs.page.data as AdminData;
   const [school, setSchool] = useState(data.request?.schoolId || data.schools[0]?.id || '');
   const [fields, setFields] = useState<Field[]>(data.document?.fields || []);
   const [kind, setKind] = useState<FieldKind>('studentId');
@@ -924,6 +1016,7 @@ export function AdminCollectSigningPage() {
                         : undefined
                     }
                     kind={kind}
+                    browserCompat={bs.browserCompat}
                   />
                 </>
               )}

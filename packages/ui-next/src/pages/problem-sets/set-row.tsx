@@ -45,12 +45,12 @@ export function StudentSetRowItem({ row, now }: { row: StudentSetRow; now: numbe
   const view = studentSetRowView(row, now);
   const action = view.action;
   return (
-    <div className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-line-subtle px-3.5 py-3 transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover md:grid-cols-[auto_minmax(0,1fr)_12rem_7.5rem_auto] md:gap-4 md:px-4">
+    <div className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-line-subtle px-3.5 py-3 transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover md:gap-4 md:px-4">
       <a
         href={row.href}
         className={cn(
-          'grid min-w-0 grid-cols-1 content-center gap-y-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:grid-cols-subgrid md:items-center md:gap-4',
-          action ? 'md:col-span-4' : 'col-span-full',
+          'grid min-w-0 grid-cols-1 content-center gap-y-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:grid-cols-[auto_minmax(0,1fr)_12rem_7.5rem] md:items-center md:gap-4',
+          action ? undefined : 'col-span-full',
         )}
       >
         <div className="flex min-w-0 items-center gap-1.5 md:contents">

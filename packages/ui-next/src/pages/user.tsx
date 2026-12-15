@@ -36,8 +36,10 @@ import { Page, PageHeader } from '@/components/ui/page';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
 import { formatDateTime, makeInitials, replaceRouteTokens, toDate } from '@/lib/format';
+import { useColorMode } from '@/lib/use-color-mode';
 
 interface UserProfileDocument {
   _id?: string | number;
@@ -892,7 +894,27 @@ function ExternalRatingSiteBlock({
  * --surface-active at 25/50/75/100 percent. Quartile thresholds are local
  * so a low-activity user still gets a gradient.
  */
+const HEATMAP_LEGACY_LIGHT: Record<1 | 2 | 3 | 4, string> = {
+  1: '#c2cff1', // ds-allow DS003: Chrome < 111 不支持 color-mix，浅色热力图 25% 档静态回退
+  2: '#9cb3ee', // ds-allow DS003: Chrome < 111 不支持 color-mix，浅色热力图 50% 档静态回退
+  3: '#7896ea', // ds-allow DS003: Chrome < 111 不支持 color-mix，浅色热力图 75% 档静态回退
+  4: '#5577e5', // ds-allow DS003: Chrome < 111 不支持 color-mix，浅色热力图 100% 档静态回退
+};
+
+const HEATMAP_LEGACY_DARK: Record<1 | 2 | 3 | 4, string> = {
+  1: '#323d5a', // ds-allow DS003: Chrome < 111 不支持 color-mix，深色热力图 25% 档静态回退
+  2: '#465a90', // ds-allow DS003: Chrome < 111 不支持 color-mix，深色热力图 50% 档静态回退
+  3: '#5b78ca', // ds-allow DS003: Chrome < 111 不支持 color-mix，深色热力图 75% 档静态回退
+  4: '#7197ff', // ds-allow DS003: Chrome < 111 不支持 color-mix，深色热力图 100% 档静态回退
+};
+
+function supportsOklchColorMix(): boolean {
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('color', 'color-mix(in oklch, white, black)');
+}
+
 function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
+  const colorMode = useColorMode();
+  const hasColorMix = supportsOklchColorMix();
   // Build the 53×7 grid backwards from "today" so the rightmost column
   // contains the current day, with Sunday at row 0 and Saturday at row 6.
   const today = new Date();
@@ -946,6 +968,10 @@ function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
   function activityHeatStyle(level: 0 | 1 | 2 | 3 | 4): { className?: string; style?: { background: string } } {
     if (level === 0) return { className: 'bg-surface-active' };
     const mix = level === 1 ? 25 : level === 2 ? 50 : level === 3 ? 75 : 100;
+    if (!hasColorMix) {
+      const palette = colorMode === 'dark' ? HEATMAP_LEGACY_DARK : HEATMAP_LEGACY_LIGHT;
+      return { style: { background: palette[level] } };
+    }
     return {
       style: { background: `color-mix(in oklch, var(--chart-1) ${mix}%, var(--surface-active))` },
     };
@@ -1033,8 +1059,8 @@ function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
 function ContactRow({ label, value, icon }: { label: string; value: string; icon: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
-    if (!navigator.clipboard) return;
-    await navigator.clipboard.writeText(value);
+    const ok = await copyTextToClipboard(value);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };

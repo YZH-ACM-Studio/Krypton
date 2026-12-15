@@ -210,12 +210,22 @@ const kryptonHighlightStyle = HighlightStyle.define([
   { tag: [tags.deleted, tags.invalid], color: 'var(--danger-fg)' },
 ]);
 
-const editorThemeCache = new Map<boolean, Extension>();
+const editorThemeCache = new Map<string, Extension>();
+
+function supportsOklchColorMix(): boolean {
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('color', 'color-mix(in oklch, white, black)');
+}
 
 /** `isDark` selects CodeMirror chrome; painted colors stay on CSS variables. */
 export function kryptonEditorTheme(isDark: boolean): Extension {
-  const cached = editorThemeCache.get(isDark);
+  const hasColorMix = supportsOklchColorMix();
+  const cacheKey = `${isDark ? 'dark' : 'light'}:${hasColorMix ? 'mix' : 'fallback'}`;
+  const cached = editorThemeCache.get(cacheKey);
   if (cached) return cached;
+  const activeLineBackground = hasColorMix
+    ? 'color-mix(in oklch, var(--surface-hover) 40%, transparent)'
+    // ds-allow DS003: Chrome < 111 不支持 color-mix，降级半透明当前行高亮
+    : isDark ? 'rgba(148, 163, 184, 0.08)' : 'rgba(15, 23, 42, 0.035)';
   const theme: Extension = [
     EditorView.theme(
       {
@@ -226,7 +236,7 @@ export function kryptonEditorTheme(isDark: boolean): Extension {
           borderRight: '1px solid var(--line)',
         },
         '.cm-activeLineGutter': { backgroundColor: 'var(--surface-hover)' },
-        '.cm-activeLine': { backgroundColor: 'color-mix(in oklch, var(--surface-hover) 40%, transparent)' },
+        '.cm-activeLine': { backgroundColor: activeLineBackground },
         '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--fg)' },
         '& .cm-selectionBackground, ::selection': {
           backgroundColor: 'var(--selection)',
@@ -247,7 +257,7 @@ export function kryptonEditorTheme(isDark: boolean): Extension {
     ),
     syntaxHighlighting(kryptonHighlightStyle),
   ];
-  editorThemeCache.set(isDark, theme);
+  editorThemeCache.set(cacheKey, theme);
   return theme;
 }
 

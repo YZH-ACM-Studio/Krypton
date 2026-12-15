@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 import { readMessageResponse } from '@/lib/message-response';
 import { useBootstrap, type KryptonBootstrap } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
 import { ConversationList } from './conversation-list';
 import { MessageThread } from './thread';
@@ -350,17 +351,13 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
 
   const copyMessage = async (message: MessageDoc) => {
     const text = getMessagePreview(message);
-    if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      setMessageError('当前环境不支持复制');
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setMessageError('');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text);
-      setMessageError('');
-    } catch (error) {
-      console.error('[messages] Copy message failed', error);
-      setMessageError('复制消息失败，请手动选择文本后再试。');
-    }
+    console.error('[messages] Copy message failed');
+    setMessageError('复制消息失败，请手动选择文本后再试。');
   };
 
   const sendMessage = async () => {

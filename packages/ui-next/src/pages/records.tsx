@@ -33,6 +33,7 @@ import { scoreTone, STATUS_DISPLAY, statusDisplay, Verdict } from '@/components/
 import { KryptonIDE } from '@/components/krypton-ide';
 import { readTeamExamModeContext } from '@/components/team-exam-mode';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
 import { formatDateTime, replaceRouteTokens, toDate } from '@/lib/format';
 import {
@@ -397,33 +398,7 @@ function DiagnosticPanel({ title, texts }: { title: string; texts: string[] }) {
 
 async function copyRecordCode(text: string) {
   if (!text) throw new Error('没有可复制的代码');
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // Continue to the compatibility path; failure is surfaced below if it
-      // also cannot copy.
-    }
-  }
-  if (typeof document === 'undefined') throw new Error('当前环境不支持复制');
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-  document.body.appendChild(textarea);
-  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  textarea.focus();
-  textarea.select();
-  let copied = false;
-  try {
-    copied = document.execCommand('copy');
-  } finally {
-    document.body.removeChild(textarea);
-    active?.focus();
-  }
+  const copied = await copyTextToClipboard(text);
   if (!copied) throw new Error('浏览器拒绝了复制操作');
 }
 

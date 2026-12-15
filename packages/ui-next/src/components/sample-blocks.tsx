@@ -6,53 +6,11 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import { Check, ClipboardCopy, XCircle } from 'lucide-react';
 import type { AntiAiMarkerClientMarker } from '@/lib/anti-ai-marker';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import type { SampleCase } from '@/lib/samples';
 import { Button } from '@/components/ui/button';
 
 type CopyState = 'idle' | 'copied' | 'failed';
-
-function fallbackCopyText(text: string): boolean {
-  if (typeof document === 'undefined') return false;
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.top = '0';
-  textarea.style.left = '0';
-  textarea.style.width = '1px';
-  textarea.style.height = '1px';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-  document.body.appendChild(textarea);
-
-  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  textarea.focus();
-  textarea.select();
-  textarea.setSelectionRange(0, text.length);
-
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  } finally {
-    document.body.removeChild(textarea);
-    active?.focus?.();
-  }
-  return ok;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // HTTP / permission-blocked browsers fall back to the legacy path below.
-    }
-  }
-  return fallbackCopyText(text);
-}
 
 export interface SampleAntiAiMarker extends Pick<AntiAiMarkerClientMarker, 'id' | 'injectionText'> {
   offset: number;
@@ -131,7 +89,7 @@ export function SampleCopyButton({ label, content }: { label: string; content: s
   const handleCopy = async (e: MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    const ok = await copyText(content);
+    const ok = await copyTextToClipboard(content);
     setCopyState(ok ? 'copied' : 'failed');
     window.setTimeout(() => setCopyState('idle'), 1500);
   };

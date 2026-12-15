@@ -254,8 +254,15 @@
 
 /* scrollbars */
 :root {
-  --scroll-thumb: color-mix(in oklch, var(--fg-subtle) 28%, transparent);
-  --scroll-thumb-hover: color-mix(in oklch, var(--fg-subtle) 60%, transparent);
+  --scroll-thumb: var(--line-strong);
+  --scroll-thumb-hover: var(--fg-subtle);
+}
+
+@supports (color: color-mix(in oklch, white, black)) {
+  :root {
+    --scroll-thumb: color-mix(in oklch, var(--fg-subtle) 28%, transparent);
+    --scroll-thumb-hover: color-mix(in oklch, var(--fg-subtle) 60%, transparent);
+  }
 }
 
 @supports not selector(::-webkit-scrollbar) {
@@ -329,12 +336,23 @@
   background: linear-gradient(
       100deg,
       transparent 30%,
-      color-mix(in oklch, var(--surface) 70%, transparent) 50%,
+      var(--surface-hover) 50%,
       transparent 70%
     )
     var(--surface-active);
   background-size: 200% 100%;
   animation: kr-shimmer calc(var(--dur-4) * 4) linear infinite;
+
+  @supports (color: color-mix(in oklch, white, black)) {
+    background: linear-gradient(
+        100deg,
+        transparent 30%,
+        color-mix(in oklch, var(--surface) 70%, transparent) 50%,
+        transparent 70%
+      )
+      var(--surface-active);
+    background-size: 200% 100%;
+  }
 }
 
 @keyframes kr-spin {

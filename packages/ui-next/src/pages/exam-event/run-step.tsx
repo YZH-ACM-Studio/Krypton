@@ -11,6 +11,7 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { toast } from '@/components/ui/toast';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   DELIVERY_UNKNOWN_FAILURE_REASON,
   ENDPOINT_STATUS_LABELS,
@@ -132,11 +133,8 @@ function executionTechItems(execution: NetworkExecution): FactItem[] {
 }
 
 async function copyEndpointId(endpointId: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(endpointId);
-  } catch {
-    return;
-  }
+  const ok = await copyTextToClipboard(endpointId);
+  if (!ok) return;
   toast.success('已复制终端 ID');
 }
 

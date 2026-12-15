@@ -24,6 +24,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from '@/components/ui/toast';
 import { Difficulty } from '@/components/ui/verdict';
 import { cn } from '@/lib/cn';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { TEACH_KIND_LABEL, type TeachWorkbenchPayload } from './model';
 import { paperFromPayload, type PaperItem, type PaperStage } from './paper';
 import {
@@ -274,13 +275,10 @@ export function PracticeProblemsView({ payload }: { payload: TeachWorkbenchPaylo
       toast.info('本阶段暂无题目');
       return;
     }
-    if (!navigator.clipboard?.writeText) {
-      toast.error('当前环境不支持剪贴板写入');
-      return;
-    }
-    void navigator.clipboard.writeText(pids)
-      .then(() => { toast.success(`已复制「${stage.title}」题号`); })
-      .catch(() => { toast.error('复制题号失败'); });
+    void copyTextToClipboard(pids).then((ok) => {
+      if (ok) toast.success(`已复制「${stage.title}」题号`);
+      else toast.error('复制题号失败');
+    });
   };
 
   // Sibling navigation in the preview drawer

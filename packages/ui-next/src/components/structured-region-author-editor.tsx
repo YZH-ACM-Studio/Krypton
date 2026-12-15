@@ -15,6 +15,10 @@ export interface AuthorLineSelection {
   expanded: boolean;
 }
 
+function supportsSrgbColorMix(): boolean {
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('color', 'color-mix(in srgb, white, black)');
+}
+
 function selectedWholeLines(state: EditorState): AuthorLineSelection | null {
   const range = state.selection.main;
   if (range.empty) return null;
@@ -140,7 +144,9 @@ export function StructuredRegionAuthorEditor({
             height: '100%',
             fontSize: '13px',
             color: 'var(--fg)',
-            backgroundColor: 'color-mix(in srgb, var(--muted) 32%, var(--background))',
+            ...(supportsSrgbColorMix()
+              ? { backgroundColor: 'color-mix(in srgb, var(--muted) 32%, var(--background))' }
+              : { backgroundColor: 'var(--surface)' }),
           },
           '.cm-scroller': {
             height: '100%',
@@ -151,16 +157,30 @@ export function StructuredRegionAuthorEditor({
           '.cm-gutters': {
             minHeight: '100%',
             color: 'var(--fg-muted)',
-            backgroundColor: 'color-mix(in srgb, var(--muted) 68%, var(--background))',
+            ...(supportsSrgbColorMix()
+              ? { backgroundColor: 'color-mix(in srgb, var(--muted) 68%, var(--background))' }
+              : { backgroundColor: 'var(--surface-sunken)' }),
             borderRight: '1px solid var(--line)',
           },
           '.cm-gutter': { minHeight: '100%' },
           '.cm-content': { minHeight: '100%', padding: '12px 0', backgroundColor: 'transparent' },
-          '.cm-activeLineGutter': { backgroundColor: 'color-mix(in srgb, var(--brand-solid) 10%, transparent)' },
+          '.cm-activeLineGutter': supportsSrgbColorMix()
+            ? { backgroundColor: 'color-mix(in srgb, var(--brand-solid) 10%, transparent)' }
+            // ds-allow DS003: Chrome < 111 不支持 color-mix，降级半透明当前行号高亮
+            : { backgroundColor: 'rgba(85, 119, 229, 0.12)' },
           '.cm-lineNumbers .cm-gutterElement': { minWidth: '4.5rem', cursor: 'pointer' },
-          '.krypton-structured-line-public': { backgroundColor: 'color-mix(in srgb, var(--success-solid) 12%, transparent)' },
-          '.krypton-structured-line-answer': { backgroundColor: 'color-mix(in srgb, var(--brand-solid) 14%, transparent)' },
-          '.krypton-structured-line-invalid': { backgroundColor: 'color-mix(in srgb, var(--danger-solid) 20%, transparent)' },
+          '.krypton-structured-line-public': supportsSrgbColorMix()
+            ? { backgroundColor: 'color-mix(in srgb, var(--success-solid) 12%, transparent)' }
+            // ds-allow DS003: Chrome < 111 不支持 color-mix，降级公开区行高亮
+            : { backgroundColor: 'rgba(0, 145, 72, 0.14)' },
+          '.krypton-structured-line-answer': supportsSrgbColorMix()
+            ? { backgroundColor: 'color-mix(in srgb, var(--brand-solid) 14%, transparent)' }
+            // ds-allow DS003: Chrome < 111 不支持 color-mix，降级作答区行高亮
+            : { backgroundColor: 'rgba(85, 119, 229, 0.16)' },
+          '.krypton-structured-line-invalid': supportsSrgbColorMix()
+            ? { backgroundColor: 'color-mix(in srgb, var(--danger-solid) 20%, transparent)' }
+            // ds-allow DS003: Chrome < 111 不支持 color-mix，降级无效区行高亮
+            : { backgroundColor: 'rgba(205, 43, 49, 0.22)' },
         }),
       ],
     });

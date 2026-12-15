@@ -50,6 +50,7 @@ import {
   isAdminAccountDateField,
 } from '@/lib/admin-account-ui';
 import { useBootstrap } from '@/lib/bootstrap';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { formatDateTime, makeInitials } from '@/lib/format';
 import { PRIV } from '@/lib/perms';
@@ -710,7 +711,8 @@ function OneTimePasswordDialog({ result, onClose }: {
   const copy = async () => {
     if (!result) return;
     try {
-      await navigator.clipboard.writeText(result.password);
+      const ok = await copyTextToClipboard(result.password);
+      if (!ok) throw new Error('浏览器拒绝了复制操作');
       setCopied(true);
       setCopyError(null);
     } catch (error) {

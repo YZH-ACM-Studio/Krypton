@@ -113,6 +113,14 @@ export interface KryptonFooter {
   domainHtml?: string;
 }
 
+export type BrowserCompatTier = 'modern' | 'legacy' | 'unsupported';
+
+export interface KryptonBrowserCompat {
+  tier?: BrowserCompatTier;
+  win7DownloadUrl?: string;
+  win10DownloadUrl?: string;
+}
+
 export interface KryptonBootstrap {
   appName: string;
   siteName: string;
@@ -124,6 +132,7 @@ export interface KryptonBootstrap {
   urls: KryptonUrls;
   udict: Record<string, GenericUserDoc>;
   footer?: KryptonFooter;
+  browserCompat?: KryptonBrowserCompat;
   page: KryptonPage;
 }
 

@@ -62,8 +62,15 @@
   position: absolute;
   inset: 0 0 auto;
   padding: var(--inset-y) var(--inset-x) 2rem;
-  background: linear-gradient(var(--tint), color-mix(in srgb, var(--tint) 82%, transparent) 54%, transparent);
+  background: linear-gradient(var(--tint), transparent);
   @variant md { background: none; }
+}
+
+@supports (color: color-mix(in srgb, white, black)) {
+  .auth-brand {
+    background: linear-gradient(var(--tint), color-mix(in srgb, var(--tint) 82%, transparent) 54%, transparent);
+    @variant md { background: none; }
+  }
 }
 
 .auth-wordmark {

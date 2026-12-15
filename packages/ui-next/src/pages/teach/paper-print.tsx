@@ -19,30 +19,54 @@ import type { TeachPaperItem, TeachPaperSection } from './paper-export-model';
 const PRINT_NOTE = '用浏览器的「打印」可以另存为 PDF。';
 
 // tokens.css :root light values. .dark lives on html, so print inherits light text onto unprinted white paper.
+// Chrome < 111 treats modern color functions in custom properties as IACVT, so sRGB hex fallbacks
+// are declared first and the tokens.css overrides are gated behind @supports.
 const PRINT_LIGHT_CSS = [
   '@media print {',
   '  [data-paper-print] {',
   '    color-scheme: light;',
   '    background: white;',
   '    color: var(--fg);',
-  '    --bg: oklch(0.982 0.005 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --surface: oklch(1 0 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --surface-sunken: oklch(0.97 0.006 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --surface-active: oklch(0.942 0.008 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --line-subtle: oklch(0.944 0.006 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --line: oklch(0.915 0.007 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --line-strong: oklch(0.865 0.008 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --fg: oklch(0.205 0.015 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --fg-muted: oklch(0.45 0.015 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --fg-subtle: oklch(0.54 0.012 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
-  '    --brand-fg: oklch(0.5 0.162 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --brand-line: oklch(0.86 0.071 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --success-fg: oklch(0.5 0.143 152);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --warning-fg: oklch(0.5 0.143 75);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --danger-fg: oklch(0.5 0.181 25);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --info-fg: oklch(0.5 0.124 235);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --violet-fg: oklch(0.5 0.152 300);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
-  '    --orange-fg: oklch(0.5 0.152 48);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '    --bg: #f8f9fd;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --surface: #ffffff;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --surface-sunken: #f3f5f9;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --surface-active: #e9ecf1;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --line-subtle: #ebecf1;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --line: #e1e3e8;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --line-strong: #d0d2d8;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --fg: #14171e;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --fg-muted: #52555e;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --fg-subtle: #6c6f76;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的变量打出来看不见
+  '    --brand-fg: #3c59be;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --brand-line: #bdd0ff;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --success-fg: #007936;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --warning-fg: #915300;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --danger-fg: #b42128;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --info-fg: #006c9f;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --violet-fg: #7249ab;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '    --orange-fg: #a43f00;', // ds-allow DS003: Chrome < 111 打印白纸 sRGB 回退，深色主题的代码和链接打出来看不见
+  '  }',
+  '  @supports (color: oklch(0 0 0)) {', // ds-allow DS003: 仅支持 oklch 的现代浏览器启用浅色变量覆盖
+  '    [data-paper-print] {',
+  '      --bg: oklch(0.982 0.005 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --surface: oklch(1 0 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --surface-sunken: oklch(0.97 0.006 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --surface-active: oklch(0.942 0.008 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --line-subtle: oklch(0.944 0.006 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --line: oklch(0.915 0.007 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --line-strong: oklch(0.865 0.008 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --fg: oklch(0.205 0.015 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --fg-muted: oklch(0.45 0.015 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --fg-subtle: oklch(0.54 0.012 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的变量打出来看不见
+  '      --brand-fg: oklch(0.5 0.162 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --brand-line: oklch(0.86 0.071 268);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --success-fg: oklch(0.5 0.143 152);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --warning-fg: oklch(0.5 0.143 75);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --danger-fg: oklch(0.5 0.181 25);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --info-fg: oklch(0.5 0.124 235);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --violet-fg: oklch(0.5 0.152 300);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '      --orange-fg: oklch(0.5 0.152 48);', // ds-allow DS003: 打印白纸沿用 tokens.css 浅色，深色主题的代码和链接打出来看不见
+  '    }',
   '  }',
   '}',
 ].join('\n');

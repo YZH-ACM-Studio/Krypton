@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
 
 describe('P4.7 Vigil recording download contracts', () => {
-    it('mints a short one-time credential without putting the dashboard token in a URL', () => {
+    it('mints a short-lived scoped credential without putting the dashboard token in a URL', () => {
         const api = read('packages/ui-next/src/lib/vigil-api.ts');
         const server = read('ecosystems/KryptonVigilSystem/Server/app/api/recording_downloads.py');
 
@@ -15,6 +15,8 @@ describe('P4.7 Vigil recording download contracts', () => {
         expect(server).to.include('"actorUid": request.actor.uid');
         expect(server).to.include('require_dashboard_header_token');
         expect(server).to.include('"Cache-Control": "private, no-store"');
+        expect(server).to.include('"Accept-Ranges": "none"');
+        expect(server).to.include('methods=["GET", "HEAD"]');
         expect(api).to.include('requestRecordingDownload(');
         expect(api).to.match(/\?dl=\$\{encodeURIComponent\(token\.dl\)\}/);
         expect(api).not.to.match(/href=.*dashboardToken/);
@@ -37,7 +39,7 @@ describe('P4.7 Vigil recording download contracts', () => {
 
         expect(server).to.include('compression=ZIP_STORED');
         expect(server).to.include('StreamingResponse(');
-        expect(server).to.include('source.read(1024 * 1024)');
+        expect(server).to.include('local_file.read(1024 * 1024)');
         expect(server).to.include("filename*=UTF-8''");
         expect(server).to.include('120 - len(extension)');
         expect(server).to.include('raw_path.is_symlink()');

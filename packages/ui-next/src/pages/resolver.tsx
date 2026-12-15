@@ -169,6 +169,7 @@ const ProblemMinePage = lazyPage(() => import('@/pages/problem-mine'), 'ProblemM
 const ProblemPidNamespacesPage = lazyPage(() => import('@/pages/problem-pid-namespaces'), 'ProblemPidNamespacesPage');
 const ProblemSourceTemplatesPage = lazyPage(() => import('@/pages/problem-source-templates'), 'ProblemSourceTemplatesPage');
 const ProblemReviewPage = lazyPage(() => import('@/pages/problem-review'), 'ProblemReviewPage');
+const ProblemSelfCheckPage = lazyPage(() => import('@/pages/problem-self-check'), 'ProblemSelfCheckPage');
 const ProblemSubmitPage = lazyPage(() => import('@/pages/problem-submit'), 'ProblemSubmitPage');
 const ProblemsPage = lazyPage(() => import('@/pages/problems'), 'ProblemsPage');
 const PublicBoardPage = lazyPage(() => import('@/pages/public-board'), 'PublicBoardPage');
@@ -272,6 +273,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
   'problem_edit_function.html': FunctionProblemEditorPage,
   'problem_config.html': ProblemConfigPage,
   'problem_files.html': ProblemFilesPage,
+  'problem_self_check.html': ProblemSelfCheckPage,
   'problem_solution.html': ProblemSolutionPage,
   'problem_statistics.html': ProblemStatisticsPage,
   'problem_import.html': ProblemImportPage,

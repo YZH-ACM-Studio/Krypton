@@ -49,6 +49,7 @@ import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presente
 import { managedSourceFieldViews, managedSourceTagPreview } from '@/lib/managed-problem-source';
 import type { ManagedSourceMetaView, ManagedSourceTemplateOption, ManagedSourceTemplateConfig } from '@/lib/managed-problem-source';
 import { ProblemEditConflict, problemUploadRevision, readStatementImageUpload, saveProblemForm } from '@/lib/problem-save-response';
+import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import { requiresLegacyProgrammingTagNormalization, type ProgrammingTagState } from '@/lib/programming-tag-state';
 import { createRequestId } from '@/lib/request-id';
 
@@ -114,6 +115,9 @@ interface ProblemAuthoringCapabilities {
   canManageCollaborators?: boolean;
   canManageContributions?: boolean;
   canPublish?: boolean;
+  canViewSelfCheck?: boolean;
+  canEditReferenceSolution?: boolean;
+  canRunSelfCheck?: boolean;
   managed?: boolean;
 }
 
@@ -166,6 +170,8 @@ interface ProblemEditPageData {
   managedPendingContributions?: ManagedContributionSummary[];
   managedPendingContributionFingerprint?: string;
   managedContributionUdict?: Record<string, { _id: number; uname: string }>;
+  selfCheckEnabled?: boolean;
+  selfCheckSummary?: unknown;
 }
 
 interface ProgrammingTagPreview {
@@ -933,6 +939,9 @@ export function ProblemEditPage() {
   const canManageContributions = !isCreate && capabilities.canManageContributions === true;
   const canReviewManaged = managed && !isCreate && capabilities.canPublish === true;
   const collaborationEnabled = !isCreate && (canManageCollaborators || canManageContributions || canReviewManaged);
+  const selfCheckEnabled =
+    !isCreate && data.selfCheckEnabled !== false && (capabilities.canViewSelfCheck === true || data.selfCheckEnabled === true);
+  const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
   const requestedSection = typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('section');
   const showCollaboration = requestedSection === 'collaboration' && collaborationEnabled;
   const managedMetadataDraft = pdoc.managedAuthoring?.metadataStatus === 'draft';
@@ -1506,6 +1515,8 @@ export function ProblemEditPage() {
         isCreate={isCreate}
         editEnabled={isCreate || canEditContent || canEditTags}
         dataEnabled={canEditData}
+        selfCheckEnabled={selfCheckEnabled}
+        selfCheckSummary={selfCheckSummary}
         collaborationEnabled={collaborationEnabled}
         canSubmit={canSubmitProblem}
         status={showCollaboration || !canEditContent ? undefined : status}

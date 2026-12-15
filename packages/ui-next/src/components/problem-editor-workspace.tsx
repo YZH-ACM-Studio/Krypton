@@ -1,10 +1,12 @@
-import { ArrowLeft, Code2, FileArchive, FileText, FolderInput, Send, Settings2, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Code2, FileArchive, FileText, FlaskConical, FolderInput, Send, Settings2, ShieldCheck } from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
 import { SendProblemToCph } from '@/components/competitive-companion-bridge';
+import { ProblemSelfCheckBadge } from '@/components/problem-self-check-badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
+import type { ProblemSelfCheckSummaryView } from '@/lib/problem-self-check';
 
-export type ProblemEditorWorkspacePage = 'edit' | 'collaboration' | 'config' | 'files';
+export type ProblemEditorWorkspacePage = 'edit' | 'collaboration' | 'config' | 'files' | 'self-check';
 export type ProblemEditorFileSection = 'testdata' | 'additional';
 
 interface WorkspaceItem {
@@ -15,6 +17,7 @@ interface WorkspaceItem {
   icon: typeof FileText;
   disabled?: boolean;
   disabledReason?: string;
+  badge?: ReactNode;
 }
 
 export function ProblemEditorWorkspace({
@@ -26,6 +29,8 @@ export function ProblemEditorWorkspace({
   fileSection = 'testdata',
   editEnabled = true,
   dataEnabled = true,
+  selfCheckEnabled = false,
+  selfCheckSummary,
   collaborationEnabled = true,
   canSubmit = false,
   status,
@@ -40,6 +45,8 @@ export function ProblemEditorWorkspace({
   fileSection?: ProblemEditorFileSection;
   editEnabled?: boolean;
   dataEnabled?: boolean;
+  selfCheckEnabled?: boolean;
+  selfCheckSummary?: ProblemSelfCheckSummaryView | null;
   collaborationEnabled?: boolean;
   canSubmit?: boolean;
   status?: ReactNode;
@@ -78,6 +85,19 @@ export function ProblemEditorWorkspace({
         disabledReason: isCreate ? createDisabledReason : '当前角色没有评测数据权限',
       },
       {
+        key: 'self-check',
+        label: '标程与自检',
+        description: '维护标程、校验测试点与样例',
+        href: `${problemUrl}/self-check`,
+        icon: FlaskConical,
+        disabled: isCreate || !selfCheckEnabled,
+        disabledReason: isCreate ? createDisabledReason : '当前角色没有标程与自检权限',
+        badge:
+          !isCreate && selfCheckEnabled && selfCheckSummary ? (
+            <ProblemSelfCheckBadge summary={selfCheckSummary} compact />
+          ) : null,
+      },
+      {
         key: 'additional',
         label: '附加文件',
         description: '题面图片与选手可下载文件',
@@ -96,7 +116,7 @@ export function ProblemEditorWorkspace({
         disabledReason: isCreate ? createDisabledReason : '当前角色无协作管理权限',
       },
     ];
-  }, [collaborationEnabled, dataEnabled, editEnabled, isCreate, problemUrl]);
+  }, [collaborationEnabled, dataEnabled, editEnabled, isCreate, problemUrl, selfCheckEnabled, selfCheckSummary]);
 
   const activeKey = page === 'config' ? 'config' : page === 'files' ? fileSection : page;
 
@@ -112,8 +132,11 @@ export function ProblemEditorWorkspace({
     const content = (
       <>
         <item.icon className="size-4 shrink-0" aria-hidden="true" />
-        <span className={compact ? 'font-medium' : 'min-w-0'}>
-          <span className={compact ? 'block font-medium' : 'block min-w-0 truncate font-medium'}>{item.label}</span>
+        <span className={compact ? 'inline-flex items-center gap-1.5 font-medium' : 'min-w-0 flex-1'}>
+          <span className={compact ? 'inline-flex items-center gap-1.5 font-medium' : 'flex min-w-0 items-center justify-between gap-1.5 font-medium'}>
+            <span className="min-w-0 truncate">{item.label}</span>
+            {item.badge}
+          </span>
           {!compact ? <span className="mt-0.5 block text-2xs text-fg-subtle">{item.description}</span> : null}
         </span>
       </>

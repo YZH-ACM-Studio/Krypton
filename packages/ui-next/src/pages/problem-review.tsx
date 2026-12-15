@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Eye, Pencil } from 'lucide-react';
+import { Eye, FlaskConical, Pencil } from 'lucide-react';
 import { ManagedPublicationForm } from '@/components/managed-programming-authority';
 import { ProblemBankNav } from '@/components/problem-bank-nav';
+import { ProblemSelfCheckBadge } from '@/components/problem-self-check-badge';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -20,6 +21,7 @@ import {
   type ManagedSourceMetaView,
   type ManagedSourceTemplateOption,
 } from '@/lib/managed-problem-source';
+import { parseSelfCheckSummaryMap } from '@/lib/problem-self-check';
 
 type ReviewStatus = 'all' | 'draft' | 'confirmed';
 interface MindmapOption {
@@ -83,6 +85,7 @@ interface ProblemReviewPageData {
   pidNamespaceUrl?: string;
   sourceTemplateUrl?: string;
   canManagePidNamespaces?: boolean;
+  selfCheckSummaryByDocId?: unknown;
 }
 
 const REVIEW_STATUS_OPTIONS: Array<{ value: ReviewStatus; label: string; description: string }> = [
@@ -379,6 +382,7 @@ export function ProblemReviewPage() {
   const knowledgeMindmapOptions: MindmapOption[] = data.knowledgeMindmapOptions || [];
   const pidNamespaces: PidNamespaceOption[] = data.pidNamespaces || [];
   const canCorrectPidNamespaces = !!data.canCorrectPidNamespaces;
+  const selfCheckSummaryByDocId = parseSelfCheckSummaryMap(data.selfCheckSummaryByDocId);
   const pidNamespaceById = new Map(pidNamespaces.map((namespace) => [namespace.namespaceId, namespace]));
   if (!reviewUrl) throw new Error('Problem review URL is missing');
   const paginationBase = buildUrl(reviewUrl, { q: query, status });
@@ -460,6 +464,7 @@ export function ProblemReviewPage() {
             const pendingTraining = managedTrainingOptions.find((training) => training.id === String(pendingPlacement?.trainingId || ''));
             const pendingChapter = pendingTraining?.chapters?.find((chapter) => chapter.id === pendingPlacement?.chapterId);
             const pidNamespace = pidNamespaceById.get(String(pdoc.pidNamespaceId || ''));
+            const selfCheckSummary = selfCheckSummaryByDocId[docId];
             return (
               <li key={docId} className="rounded-lg border border-line bg-surface p-4 shadow-xs">
                 <article className="flex flex-col gap-4">
@@ -473,6 +478,7 @@ export function ProblemReviewPage() {
                           </Badge>
                         ) : null}
                         <span className="font-mono text-xs text-fg-subtle tabular">{displayPid}</span>
+                        <ProblemSelfCheckBadge summary={selfCheckSummary} prefix="标程自检" showStaleInline />
                       </div>
                       <p className="mt-2 text-xs text-fg-subtle">{metadataDraft ? '工作标题' : '正式标题'}</p>
                       <h2 className="mt-1 break-words text-lg font-semibold text-balance text-fg">{title}</h2>
@@ -509,6 +515,14 @@ export function ProblemReviewPage() {
                           编辑
                         </a>
                       </Button>
+                      {selfCheckSummary ? (
+                        <Button asChild variant="ghost" size="sm">
+                          <a href={`${detailUrl}/self-check`}>
+                            <FlaskConical />
+                            标程自检
+                          </a>
+                        </Button>
+                      ) : null}
                     </div>
                   </header>
 

@@ -1,5 +1,5 @@
 import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } from '@hydrooj/common';
-import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, PencilLine, Plus, Save, Trash2, Upload } from 'lucide-react';
+import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, FlaskConical, PencilLine, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import {
@@ -10,6 +10,7 @@ import {
   type ProblemDataWriteGuardState,
   type ProblemDataWriteOperation,
 } from '@/components/problem-data-write-guard';
+import { ProblemSelfCheckBadge } from '@/components/problem-self-check-badge';
 import { StructuredRegionAuthorEditor, type AuthorLineRange, type AuthorLineSelection } from '@/components/structured-region-author-editor';
 import { StructuredRegionInputs } from '@/components/structured-region-inputs';
 import {
@@ -33,6 +34,7 @@ import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDr
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { problemUploadRevision, saveProblemForm } from '@/lib/problem-save-response';
+import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import {
   markOverlappingStructuredLineRangesInvalid,
   mergePublicRanges,
@@ -95,7 +97,15 @@ interface StructuredEditorPageData {
   canUseCustomPid?: unknown;
   statementWriteGuard?: ProblemDataWriteGuardState;
   dataWriteGuard?: ProblemDataWriteGuardState;
-  problemAuthoringCapabilities?: { canArchive?: boolean; canDelete?: boolean };
+  selfCheckEnabled?: boolean;
+  selfCheckSummary?: unknown;
+  problemAuthoringCapabilities?: {
+    canArchive?: boolean;
+    canDelete?: boolean;
+    canViewSelfCheck?: boolean;
+    canEditReferenceSolution?: boolean;
+    canRunSelfCheck?: boolean;
+  };
 }
 interface RegionMeta {
   key: string;
@@ -336,6 +346,12 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   );
   const canDelete = !isCreate && data.problemAuthoringCapabilities?.canDelete === true;
   const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
+  const selfCheckEnabled =
+    !isCreate &&
+    compileMode &&
+    data.selfCheckEnabled !== false &&
+    (data.problemAuthoringCapabilities?.canViewSelfCheck === true || data.selfCheckEnabled === true);
+  const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
 
   const structuredConfig = useMemo(
     () => ({
@@ -691,9 +707,22 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       <Toolbar
         className="shrink-0 border-b border-line bg-surface px-4 py-2"
         end={(
-          <span className="text-xs text-fg-subtle tabular">
-            第 {activeStageIndex + 1} / {stages.length} 步
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {selfCheckEnabled ? (
+              <>
+                <ProblemSelfCheckBadge summary={selfCheckSummary} compact />
+                <Button asChild variant="secondary" size="sm">
+                  <a href={domainPath(`/p/${encodeURIComponent(pid)}/self-check`)}>
+                    <FlaskConical className="size-3.5" />
+                    标程与自检
+                  </a>
+                </Button>
+              </>
+            ) : null}
+            <span className="text-xs text-fg-subtle tabular">
+              第 {activeStageIndex + 1} / {stages.length} 步
+            </span>
+          </div>
         )}
       >
         <span className="min-w-0 truncate text-sm font-semibold text-fg">

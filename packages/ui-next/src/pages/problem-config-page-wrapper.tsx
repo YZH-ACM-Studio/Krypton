@@ -4,6 +4,7 @@ import { ProblemEditorWorkspace } from '@/components/problem-editor-workspace';
 import type { ProblemDataWriteGuardState } from '@/components/problem-data-write-guard';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
+import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import { ProblemConfigEditor } from './problem-config-editor';
 
 interface ProblemConfigDocument {
@@ -20,6 +21,9 @@ interface ProblemAuthoringCapabilities {
   canManageCollaborators?: boolean;
   canManageContributions?: boolean;
   canPublish?: boolean;
+  canViewSelfCheck?: boolean;
+  canEditReferenceSolution?: boolean;
+  canRunSelfCheck?: boolean;
 }
 
 interface ProblemConfigPageData {
@@ -28,6 +32,8 @@ interface ProblemConfigPageData {
   testdata?: Array<{ name?: string; size?: number }>;
   config?: string;
   dataWriteGuard?: ProblemDataWriteGuardState;
+  selfCheckEnabled?: boolean;
+  selfCheckSummary?: unknown;
 }
 
 export function ProblemConfigPage() {
@@ -39,6 +45,9 @@ export function ProblemConfigPage() {
   const config: string = data.config || '';
   const pid = pdoc.pid || pdoc.docId || '';
   const problemUrl = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pid) });
+  const selfCheckEnabled =
+    data.selfCheckEnabled !== false && (capabilities.canViewSelfCheck === true || data.selfCheckEnabled === true);
+  const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
 
   return (
     <ProblemEditorWorkspace
@@ -48,6 +57,8 @@ export function ProblemConfigPage() {
       pid={String(pid)}
       editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true}
       dataEnabled={capabilities.canEditData === true}
+      selfCheckEnabled={selfCheckEnabled}
+      selfCheckSummary={selfCheckSummary}
       collaborationEnabled={
         capabilities.canManageCollaborators === true || capabilities.canManageContributions === true || capabilities.canPublish === true
       }

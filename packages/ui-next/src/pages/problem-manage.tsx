@@ -48,6 +48,7 @@ import { type GenericUserDoc, useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { downloadProblemFiles } from '@/lib/problem-package';
+import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 
 type ProblemFileType = 'testdata' | 'additional_file';
 
@@ -65,6 +66,9 @@ interface ProblemManageCapabilities {
   canManageCollaborators?: boolean;
   canManageContributions?: boolean;
   canPublish?: boolean;
+  canViewSelfCheck?: boolean;
+  canEditReferenceSolution?: boolean;
+  canRunSelfCheck?: boolean;
 }
 
 interface ProblemManagedFile {
@@ -115,6 +119,8 @@ interface ProblemManagePageData {
   types?: string[];
   knowledgeMaps?: Array<{ id: string; title: string }>;
   canKeepOriginalAuthor?: boolean;
+  selfCheckEnabled?: boolean;
+  selfCheckSummary?: unknown;
 }
 
 function getUser(udict: Record<string, GenericUserDoc>, uid: string | number | undefined) {
@@ -334,6 +340,9 @@ export function ProblemFilesPage() {
     typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('section') === 'additional' ? 'additional' : 'testdata';
   const collaborationEnabled =
     capabilities.canManageCollaborators === true || capabilities.canManageContributions === true || capabilities.canPublish === true;
+  const selfCheckEnabled =
+    data.selfCheckEnabled !== false && (capabilities.canViewSelfCheck === true || data.selfCheckEnabled === true);
+  const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
 
   const [selectedTestdata, setSelectedTestdata] = useState<Set<string>>(new Set());
   const [selectedAdditional, setSelectedAdditional] = useState<Set<string>>(new Set());
@@ -416,6 +425,8 @@ export function ProblemFilesPage() {
       fileSection={fileSection}
       editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true}
       dataEnabled={capabilities.canEditData === true}
+      selfCheckEnabled={selfCheckEnabled}
+      selfCheckSummary={selfCheckSummary}
       collaborationEnabled={collaborationEnabled}
       canSubmit={capabilities.canSubmitProblem === true}
       actions={

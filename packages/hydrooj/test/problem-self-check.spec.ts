@@ -1261,7 +1261,9 @@ describe('problem-self-check backend', () => {
                 Route(name: string, path: string, cls: unknown) {
                     routes.push({ name, path, cls });
                 },
-                async inject() {},
+                async inject() {
+                    return undefined;
+                },
             } as any);
 
             assert.ok(routes.some((r) => r.name === 'problem_self_check' && r.path === '/p/:pid/self-check'));

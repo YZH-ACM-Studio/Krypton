@@ -155,7 +155,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('ProblemEditorWorkspace self-check navigation tab', () => {
+describe('problemEditorWorkspace self-check navigation tab', () => {
   it('places 标程与自检 strictly between 测试数据 and 附加文件 with correct href and badge', () => {
     const summary: ProblemSelfCheckSummaryView = {
       status: 'passed',
@@ -220,7 +220,7 @@ describe('ProblemEditorWorkspace self-check navigation tab', () => {
   });
 });
 
-describe('ProblemSelfCheckPage', () => {
+describe('problemSelfCheckPage', () => {
   it('registers problem_self_check.html in resolver.tsx', async () => {
     const resolverSrc = readFileSync(resolve(import.meta.dirname, '../src/pages/resolver.tsx'), 'utf8');
     expect(resolverSrc).toContain("'problem_self_check.html': ProblemSelfCheckPage");
@@ -688,7 +688,7 @@ describe('ProblemSelfCheckPage', () => {
   });
 });
 
-describe('ProblemReviewPage non-blocking self-check status badge', () => {
+describe('problemReviewPage non-blocking self-check status badge', () => {
   it('displays non-blocking self-check badges with stale reasons without blocking approve or return actions', () => {
     const reviewData = {
       pdocs: [
@@ -728,8 +728,8 @@ describe('ProblemReviewPage non-blocking self-check status badge', () => {
       status: 'all',
       problemReviewUrl: '/p/review',
       managedAuthorsByDocId: {
-        '3001': [{ _id: 10, uname: 'alice' }],
-        '3002': [{ _id: 11, uname: 'bob' }],
+        3001: [{ _id: 10, uname: 'alice' }],
+        3002: [{ _id: 11, uname: 'bob' }],
       },
       pendingContributionsByDocId: {},
       pendingContributionFingerprintByDocId: {},
@@ -739,7 +739,7 @@ describe('ProblemReviewPage non-blocking self-check status badge', () => {
       knowledgeMindmapOptions: [],
       pidNamespaces: [{ namespaceId: 'builtin:self', name: '自命题 P5', pidPattern: 'P5xxx', sourceTemplates: ['self'] }],
       selfCheckSummaryByDocId: {
-        '3001': {
+        3001: {
           status: 'failed',
           staleReasons: [],
           hasReferenceSolution: true,
@@ -749,7 +749,7 @@ describe('ProblemReviewPage non-blocking self-check status badge', () => {
           testdataState: 'failed',
           samplesState: 'passed',
         },
-        '3002': {
+        3002: {
           status: 'stale',
           staleReasons: ['测试数据', '样例'],
           hasReferenceSolution: true,

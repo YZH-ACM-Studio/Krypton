@@ -902,7 +902,7 @@ export function ProblemSelfCheckPage() {
                               <Verdict status={item.status} compact />
                             </TableCell>
                             <TableCell className="text-right text-xs tabular">
-                              {item.score != null ? item.score : '-'}
+                              {item.score ?? '-'}
                             </TableCell>
                             <TableCell className="text-right text-xs text-fg-muted tabular">
                               {formatTimeMs(item.timeMs)}

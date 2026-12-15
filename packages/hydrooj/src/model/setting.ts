@@ -372,6 +372,22 @@ SystemSetting(
     Setting('setting_server', 'server.language', 'zh_CN', langRange, 'server.language', 'Default display language'),
     ServerLangSettingNode,
     Setting(
+        'setting_server',
+        'ui.legacyBrowserDownloadUrlWin7',
+        '',
+        'text',
+        'ui.legacyBrowserDownloadUrlWin7',
+        'Optional intranet download URL for a Windows 7 compatible browser shown on unsupported or legacy browser notices.',
+    ),
+    Setting(
+        'setting_server',
+        'ui.legacyBrowserDownloadUrlWin10',
+        '',
+        'text',
+        'ui.legacyBrowserDownloadUrlWin10',
+        'Optional intranet download URL for a Windows 10/11 modern browser shown on unsupported or legacy browser notices.',
+    ),
+    Setting(
         'setting_vigil',
         'vigil.networkLockDefaultHosts',
         '',

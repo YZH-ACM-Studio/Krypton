@@ -16,6 +16,15 @@ import {
   resolveTeachCapability,
 } from './capabilities';
 import release from './release.cjs';
+import {
+  type BrowserCompatConfig,
+  type BrowserTier,
+  buildLegacyCssRescueScript,
+  buildUnsupportedBrowserBannerHtml,
+  classifyBrowserTier,
+  legacyCssFilename,
+  sanitizeLegacyDownloadUrl,
+} from './browser-compat';
 import { resolveUiLocale } from './ui-locale';
 
 interface ManifestChunk {
@@ -96,8 +105,13 @@ interface RenderedManifestAssets {
 const MAX_RELEASE_ASSET_CACHE_ENTRIES = 64;
 
 let cachedTemplate: { stat: StatFingerprint; html: string } | null = null;
-let cachedLegacyManifest: { stat: StatFingerprint; assets: RenderedManifestAssets | null } | null = null;
+let cachedLegacyManifest: { stat: StatFingerprint; byTier: Partial<Record<BrowserTier, RenderedManifestAssets | null>> } | null = null;
 const releaseAssetsCache = new Map<string, RenderedManifestAssets>();
+
+export function clearManifestAssetCaches() {
+  cachedLegacyManifest = null;
+  releaseAssetsCache.clear();
+}
 
 function sameStatFingerprint(a: StatFingerprint, b: StatFingerprint): boolean {
   return (
@@ -114,6 +128,7 @@ function applyReplacements(
   payload: {
     bootstrap: string;
     head: string;
+    bodyTop: string;
     entry: string;
   },
 ) {
@@ -122,6 +137,8 @@ function applyReplacements(
     .join(payload.bootstrap)
     .split('<!--KRYPTON_HEAD-->')
     .join(payload.head)
+    .split('<!--KRYPTON_BODY_TOP-->')
+    .join(payload.bodyTop)
     .split(templateEntryTag)
     .join(payload.entry);
 }
@@ -263,7 +280,30 @@ function renderUiNextMail(templateName: string, args: Record<string, any>, conte
 </html>`;
 }
 
-function buildBootstrap(templateName: string, args: Record<string, any>, context: Record<string, any>) {
+function readUserAgent(context: Record<string, any>): string {
+  const raw =
+    context.handler?.request?.headers?.['user-agent']
+    ?? context.handler?.context?.headers?.['user-agent']
+    ?? context.handler?.context?.get?.('user-agent')
+    ?? '';
+  if (Array.isArray(raw)) return String(raw[0] ?? '');
+  return typeof raw === 'string' ? raw : '';
+}
+
+function resolveBrowserCompat(context: Record<string, any>): BrowserCompatConfig {
+  return {
+    tier: classifyBrowserTier(readUserAgent(context)),
+    win7DownloadUrl: sanitizeLegacyDownloadUrl(safeSystemGet('ui.legacyBrowserDownloadUrlWin7')),
+    win10DownloadUrl: sanitizeLegacyDownloadUrl(safeSystemGet('ui.legacyBrowserDownloadUrlWin10')),
+  };
+}
+
+function buildBootstrap(
+  templateName: string,
+  args: Record<string, any>,
+  context: Record<string, any>,
+  browserCompat: BrowserCompatConfig = resolveBrowserCompat(context),
+) {
   const currentUser = context.UserContext || {};
   const uiLocale = resolveUiLocale(currentUser.viewLang);
   const domain = args.domain || context.handler?.domain || {};
@@ -442,6 +482,7 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
       systemHtml: systemFooterHtml,
       domainHtml: domainFooterHtml,
     },
+    browserCompat,
     page: {
       templateName,
       data: args,
@@ -449,12 +490,24 @@ function buildBootstrap(templateName: string, args: Record<string, any>, context
   };
 }
 
-function buildManifestAssets(base: string, manifest: Record<string, ManifestChunk>): RenderedManifestAssets | null {
+function hasSiblingLegacyCss(assetRootDir: string | undefined, file: string): string | null {
+  if (!assetRootDir) return null;
+  const legacyFile = legacyCssFilename(file);
+  if (legacyFile === file) return null;
+  return fs.existsSync(path.join(assetRootDir, legacyFile)) ? legacyFile : null;
+}
+
+function buildManifestAssets(
+  base: string,
+  manifest: Record<string, ManifestChunk>,
+  tier: BrowserTier = 'modern',
+  assetRootDir?: string,
+): RenderedManifestAssets | null {
   const assetPath = (file: string) => `${base}${file}`;
   const entryKey = manifest['index.html'] ? 'index.html' : Object.keys(manifest).find((key) => manifest[key].isEntry);
   if (!entryKey) return null;
 
-  const css = new Set<string>();
+  const entryCssFiles = new Set<string>();
   const preloads = new Set<string>();
   const visited = new Set<string>();
 
@@ -463,7 +516,7 @@ function buildManifestAssets(base: string, manifest: Record<string, ManifestChun
     visited.add(key);
     const chunk = manifest[key];
     if (!chunk) return;
-    for (const stylesheet of chunk.css || []) css.add(assetPath(stylesheet));
+    for (const stylesheet of chunk.css || []) entryCssFiles.add(stylesheet);
     for (const imported of chunk.imports || []) {
       const importedChunk = manifest[imported];
       if (importedChunk?.file) preloads.add(assetPath(importedChunk.file));
@@ -473,12 +526,49 @@ function buildManifestAssets(base: string, manifest: Record<string, ManifestChun
 
   visit(entryKey);
   const script = assetPath(manifest[entryKey].file);
-  const styles = Array.from(css);
   const preloadList = Array.from(preloads);
-  const head = [
+  const styles: string[] = [];
+  const styleTags: string[] = [];
+  let hasAnyLegacyCss = false;
+
+  for (const cssFile of entryCssFiles) {
+    const modernHref = assetPath(cssFile);
+    const siblingLegacyFile = hasSiblingLegacyCss(assetRootDir, cssFile);
+    const legacyHref = siblingLegacyFile ? assetPath(siblingLegacyFile) : null;
+    if (legacyHref) hasAnyLegacyCss = true;
+
+    if (tier !== 'modern' && legacyHref) {
+      styles.push(legacyHref);
+      styleTags.push(`<link rel="stylesheet" href="${legacyHref}" crossorigin>`);
+    } else if (tier === 'modern' && legacyHref) {
+      styles.push(modernHref);
+      styleTags.push(`<link rel="stylesheet" href="${modernHref}" data-krypton-legacy-href="${legacyHref}" crossorigin>`);
+    } else {
+      styles.push(modernHref);
+      styleTags.push(`<link rel="stylesheet" href="${modernHref}" crossorigin>`);
+    }
+  }
+
+  if (!hasAnyLegacyCss && assetRootDir) {
+    for (const chunk of Object.values(manifest)) {
+      for (const cssFile of chunk?.css || []) {
+        if (hasSiblingLegacyCss(assetRootDir, cssFile)) {
+          hasAnyLegacyCss = true;
+          break;
+        }
+      }
+      if (hasAnyLegacyCss) break;
+    }
+  }
+
+  const headParts = [
     ...preloadList.map((href) => `<link rel="modulepreload" href="${href}" crossorigin>`),
-    ...styles.map((href) => `<link rel="stylesheet" href="${href}" crossorigin>`),
-  ].join('\n');
+    ...styleTags,
+  ];
+  if (hasAnyLegacyCss) {
+    headParts.push(buildLegacyCssRescueScript({ forceLegacy: tier !== 'modern', assetPrefix: `${base}assets/` }));
+  }
+  const head = headParts.join('\n');
   const entry = `<script type="module" crossorigin src="${script}"></script>`;
   return {
     script,
@@ -489,14 +579,15 @@ function buildManifestAssets(base: string, manifest: Record<string, ManifestChun
   };
 }
 
-function resolveManifestAssets(
-  version?: { base: string; commit: string; artifactSha256: string; manifest: Record<string, ManifestChunk> },
+export function resolveManifestAssets(
+  version?: { base: string; commit: string; artifactSha256: string; manifest: Record<string, ManifestChunk>; directory?: string },
+  tier: BrowserTier = 'modern',
 ): RenderedManifestAssets | null {
   if (version) {
-    const cacheKey = `${version.commit}:${version.artifactSha256}`;
+    const cacheKey = `${version.commit}:${version.artifactSha256}:${tier}`;
     const cached = releaseAssetsCache.get(cacheKey);
     if (cached) return cached;
-    const assets = buildManifestAssets(version.base, version.manifest);
+    const assets = buildManifestAssets(version.base, version.manifest, tier, version.directory);
     if (!assets) return null;
     if (releaseAssetsCache.size >= MAX_RELEASE_ASSET_CACHE_ENTRIES) {
       const oldest = releaseAssetsCache.keys().next().value;
@@ -515,12 +606,16 @@ function resolveManifestAssets(
     throw error;
   }
   if (cachedLegacyManifest && sameStatFingerprint(cachedLegacyManifest.stat, stat)) {
-    return cachedLegacyManifest.assets;
+    if (Object.hasOwn(cachedLegacyManifest.byTier, tier)) {
+      return cachedLegacyManifest.byTier[tier] ?? null;
+    }
+  } else {
+    cachedLegacyManifest = { stat, byTier: {} };
   }
   try {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as Record<string, ManifestChunk>;
-    const assets = buildManifestAssets('/next/', manifest);
-    cachedLegacyManifest = { stat, assets };
+    const assets = buildManifestAssets('/next/', manifest, tier, path.dirname(manifestPath));
+    cachedLegacyManifest.byTier[tier] = assets;
     return assets;
   } catch (error) {
     cachedLegacyManifest = null;
@@ -569,21 +664,33 @@ async function renderApp(
   context.handler?.response?.addHeader?.('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   context.handler?.response?.addHeader?.('Pragma', 'no-cache');
   context.handler?.response?.addHeader?.('Expires', '0');
+  const existingVary = String(context.handler?.context?.response?.get?.('Vary') || '').trim();
+  if (!existingVary) {
+    context.handler?.response?.addHeader?.('Vary', 'User-Agent');
+  } else if (!existingVary.split(',').some((item) => item.trim().toLowerCase() === 'user-agent')) {
+    context.handler?.response?.addHeader?.('Vary', `${existingVary}, User-Agent`);
+  }
 
-  const bootstrap = buildBootstrap(templateName, args, context);
+  const browserCompat = resolveBrowserCompat(context);
+  const bootstrap = buildBootstrap(templateName, args, context, browserCompat);
   const serializedBootstrap = escapeForScript(bootstrap, context.handler);
+  const bodyTop = buildUnsupportedBrowserBannerHtml(browserCompat);
 
   if (vite) {
     const template = applyReplacements(readTemplate(), {
       bootstrap: serializedBootstrap,
       head: '',
+      bodyTop,
       entry: devEntryTag,
     });
     return await vite.transformIndexHtml('/', template);
   }
 
-  const version = releaseRoot ? release.selectRelease(releaseRoot, templateName, args, context.handler) : undefined;
-  const assets = resolveManifestAssets(version);
+  const selected = releaseRoot ? release.selectRelease(releaseRoot, templateName, args, context.handler) : undefined;
+  const version = selected && releaseRoot
+    ? { ...selected, directory: release.releaseDirectory(releaseRoot, selected.commit) }
+    : undefined;
+  const assets = resolveManifestAssets(version, browserCompat.tier);
   if (!assets) return renderMissingBuild(bootstrap);
   if (version) {
     context.handler?.response?.addHeader?.(release.releaseHeader, version.commit);
@@ -593,6 +700,7 @@ async function renderApp(
   return applyReplacements(readTemplate(), {
     bootstrap: serializedBootstrap,
     head: assets.head,
+    bodyTop,
     entry: assets.entry,
   });
 }

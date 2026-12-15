@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
@@ -29,6 +29,44 @@ export default defineConfig({
         }
       },
     },
+    {
+      name: 'legacy-css-emit',
+      apply: 'build',
+      async closeBundle() {
+        const assetsDir = path.join(outDir, 'assets');
+        if (!fs.existsSync(assetsDir)) return;
+        const legacyCssUrl = pathToFileURL(path.join(rootDir, 'legacy-css.mjs')).href;
+        const loaded: unknown = await import(/* @vite-ignore */ legacyCssUrl);
+        if (typeof loaded !== 'object' || loaded === null) {
+          throw new TypeError('legacy-css.mjs did not export a module object');
+        }
+        const legacyCssFilenameFn = Reflect.get(loaded, 'legacyCssFilename');
+        const transformToLegacyCssFn = Reflect.get(loaded, 'transformToLegacyCss');
+        if (typeof legacyCssFilenameFn !== 'function' || typeof transformToLegacyCssFn !== 'function') {
+          throw new TypeError('legacy-css.mjs must export legacyCssFilename and transformToLegacyCss');
+        }
+        const walk = (dir: string) => {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              walk(fullPath);
+              continue;
+            }
+            if (!entry.isFile() || !entry.name.endsWith('.css') || entry.name.endsWith('.legacy.css')) {
+              continue;
+            }
+            const source = fs.readFileSync(fullPath, 'utf8');
+            const transformed: unknown = Reflect.apply(transformToLegacyCssFn, undefined, [source, entry.name]);
+            const targetPath: unknown = Reflect.apply(legacyCssFilenameFn, undefined, [fullPath]);
+            if (typeof transformed !== 'string' || typeof targetPath !== 'string' || targetPath === fullPath) {
+              throw new TypeError(`Invalid legacy CSS transform output for ${fullPath}`);
+            }
+            fs.writeFileSync(targetPath, transformed, 'utf8');
+          }
+        };
+        walk(assetsDir);
+      },
+    },
   ],
   resolve: {
     alias: [
@@ -40,6 +78,8 @@ export default defineConfig({
     ],
   },
   build: {
+    target: 'chrome86',
+    cssTarget: ['chrome111', 'edge111', 'firefox114', 'safari16.4', 'ios16.4'],
     manifest: 'manifest.json',
     outDir,
     emptyOutDir: !releaseCommit,

@@ -141,6 +141,7 @@ const UINextConfig = {
         `packages/ui-next/vite.config.${ext}`,
         `packages/ui-next/vitest.config.${ext}`,
         `packages/ui-next/capabilities.${ext}`,
+        `packages/ui-next/browser-compat.${ext}`,
         `packages/ui-next/ui-locale.${ext}`,
     ]),
     compilerOptions: {
@@ -204,6 +205,7 @@ const CheckConfig = {
         'packages/ui-default/utils/error-presenter.ts',
         'packages/ui-next/index.ts',
         'packages/ui-next/capabilities.ts',
+        'packages/ui-next/browser-compat.ts',
         'packages/ui-next/ui-locale.ts',
     ],
     compilerOptions: {
@@ -318,6 +320,7 @@ const UINextPackageConfig = {
         'vite.config.ts',
         'vitest.config.ts',
         'capabilities.ts',
+        'browser-compat.ts',
         'ui-locale.ts',
     ],
     exclude: ['node_modules', 'public'],

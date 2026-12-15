@@ -98,6 +98,7 @@ import {
     canEditProblemContent as canEditProblemContentAccess,
     canEditProblemData as canEditProblemDataAccess,
     canEditProblemMetadata as canEditProblemMetadataAccess,
+    canEditProblemReferenceSolution as canEditProblemReferenceSolutionAccess,
     canEditProblemTags as canEditProblemTagsAccess,
     canManageProblemCollaborators as canManageProblemCollaboratorsAccess,
     canManageProblemContributions as canManageProblemContributionsAccess,
@@ -105,7 +106,9 @@ import {
     canMaintainProblem as canMaintainProblemAccess,
     canOpenProblemWorkspace as canOpenProblemWorkspaceAccess,
     canPublishProblem as canPublishProblemAccess,
+    canRunProblemSelfCheck as canRunProblemSelfCheckAccess,
     canSubmitProblem as canSubmitProblemAccess,
+    canViewProblemSelfCheck as canViewProblemSelfCheckAccess,
     canImportProblems as canImportProblemsAccess,
     canUseProblemWriteCapability,
     canViewProblem,
@@ -124,11 +127,13 @@ import {
     problemWriteCapabilityAllows,
     problemWriteClaimAllowsTestdataMutation,
     PROBLEM_ACL_INTERNAL_FIELDS,
+    PROBLEM_SELF_CHECK_PRIVATE_FIELDS,
     type ProblemAclUser,
     type ProblemWriteCapability,
     type ProblemWriteClaim,
     readStableMaintainableProblem,
     readStableProblemWithCapability,
+    readStableSelfCheckProblem,
     readStableViewableProblem,
     readStableViewableProblems,
     refreshProblemAcl as refreshProblemAclAccess,
@@ -434,6 +439,24 @@ function isSubmissionLockedPatch($set: Record<string, unknown>, $unset: Record<s
 function isEditorialPatch($set: Record<string, unknown>, $unset: Record<string, unknown> = {}) {
     return [...Object.keys($set), ...Object.keys($unset)].some(
         (field) => field === 'content' || field === 'programmingStatement' || field === 'antiAiMarkers' || field === 'additional_file',
+    );
+}
+
+function stripSelfCheckFieldsFromProjection(projection: Projection<ProblemDoc>): Projection<ProblemDoc> {
+    if (!Array.isArray(projection)) return projection;
+    return projection.filter((field) => !PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(field).split('.')[0])) as Projection<ProblemDoc>;
+}
+
+function stripSelfCheckFields<T extends Partial<ProblemDoc> | null | undefined>(pdoc: T): T {
+    if (!pdoc || typeof pdoc !== 'object') return pdoc;
+    delete pdoc.referenceSolution;
+    delete pdoc.authorSelfCheck;
+    return pdoc;
+}
+
+function touchesSelfCheckPrivateFields($set: Record<string, unknown>, $unset: Record<string, unknown> = {}): boolean {
+    return [...Object.keys($set || {}), ...Object.keys($unset || {})].some((field) =>
+        PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(field.split('.')[0]),
     );
 }
 
@@ -1049,6 +1072,18 @@ export class ProblemModel {
 
     static canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc) {
         return canEditProblemDataAccess(user, pdoc);
+    }
+
+    static canViewProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc) {
+        return canViewProblemSelfCheckAccess(user, pdoc);
+    }
+
+    static canEditProblemReferenceSolution(user: ProblemAclUser, pdoc: ProblemDoc) {
+        return canEditProblemReferenceSolutionAccess(user, pdoc);
+    }
+
+    static canRunProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc) {
+        return canRunProblemSelfCheckAccess(user, pdoc);
     }
 
     static canEditProblemTags(user: ProblemAclUser, pdoc: ProblemDoc) {
@@ -3366,19 +3401,21 @@ export class ProblemModel {
         // enterWith only reaches that caller when it runs before the first await.
         const schoolBankViews = openProblemSchoolBankViewScope();
         if (Number.isSafeInteger(+pid)) pid = +pid;
-        const requestedSchoolBank = (projection as readonly string[]).includes('schoolBank');
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedSchoolBank = (safeProjection as readonly string[]).includes('schoolBank');
         const ddoc = await DomainModel.get(domainId);
         const res =
             typeof pid === 'number'
-                ? await document.get(domainId, document.TYPE_PROBLEM, pid, projection)
+                ? await document.get(domainId, document.TYPE_PROBLEM, pid, safeProjection)
                 : (
                       await document
                           .getMulti(domainId, document.TYPE_PROBLEM, { sort: sortable(pid, ddoc?.namespaces), pid })
-                          .project(buildProjection(projection))
+                          .project(buildProjection(safeProjection))
                           .limit(1)
                           .toArray()
                   )[0];
         if (!res) return null;
+        stripSelfCheckFields(res);
         // A public statement must not load schoolBank: a dirty share would turn
         // a visible page into a 500. Hidden statements prove the share here,
         // then drop the field unless the caller asked for it.
@@ -3395,7 +3432,7 @@ export class ProblemModel {
             if (!requestedSchoolBank) delete (res as { schoolBank?: ProblemDoc['schoolBank'] }).schoolBank;
         }
         try {
-            if (!rawConfig && projection.includes('config')) res.config = await parseConfig(res.config, res.data?.map((i) => i.name) || []);
+            if (!rawConfig && safeProjection.includes('config')) res.config = await parseConfig(res.config, res.data?.map((i) => i.name) || []);
         } catch (e) {
             res.config = `Cannot parse: ${e.message}`;
         }
@@ -3432,7 +3469,8 @@ export class ProblemModel {
         rawConfig = false,
     ): Promise<ProblemDoc | null> {
         const schoolBankViews = openProblemSchoolBankViewScope();
-        const requestedFields = new Set<string>(projection as string[]);
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedFields = new Set<string>(safeProjection as string[]);
         const authorizationFields = [
             'domainId',
             'docId',
@@ -3444,7 +3482,7 @@ export class ProblemModel {
             'schoolBank',
         ] as Field[];
         const readProjection = Array.from(
-            new Set([...(projection as Field[]), ...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
+            new Set([...(safeProjection as Field[]), ...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
         ) as Projection<ProblemDoc>;
 
         const read = async (filter?: Filter<ProblemDoc>) => {
@@ -3471,7 +3509,7 @@ export class ProblemModel {
         for (const field of authorizationFields) {
             if (!requestedFields.has(field)) delete (pdoc as any)[field];
         }
-        return pdoc;
+        return stripSelfCheckFields(pdoc);
     }
 
     /**
@@ -3490,7 +3528,8 @@ export class ProblemModel {
     ): Promise<ProblemDict> {
         if (!pids?.length) return {};
         const schoolBankViews = openProblemSchoolBankViewScope();
-        const requestedFields = new Set<string>(projection as string[]);
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedFields = new Set<string>(safeProjection as string[]);
         const authorizationFields = [
             'domainId',
             'docId',
@@ -3502,7 +3541,7 @@ export class ProblemModel {
             'schoolBank',
         ] as Field[];
         const readProjection = Array.from(
-            new Set([...(projection as Field[]), ...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
+            new Set([...(safeProjection as Field[]), ...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
         ) as Projection<ProblemDoc>;
         const read = async (filter: Filter<ProblemDoc>) => {
             const docs = await document
@@ -3524,6 +3563,7 @@ export class ProblemModel {
         const byDocId: Record<number, ProblemDoc> = {};
         const byPublicId: Record<string, ProblemDoc> = {};
         for (const pdoc of pdocs) {
+            stripSelfCheckFields(pdoc);
             grantProblemSchoolBankView(schoolBankViews, domainId, pdoc);
             for (const field of authorizationFields) {
                 if (!requestedFields.has(field)) delete (pdoc as any)[field];
@@ -3546,12 +3586,13 @@ export class ProblemModel {
         projection: Projection<ProblemDoc> = ProblemModel.PROJECTION_PUBLIC,
         rawConfig = false,
     ): Promise<ProblemDoc | null> {
-        const requestedFields = new Set<string>(projection as string[]);
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedFields = new Set<string>(safeProjection as string[]);
         const authorizationFields = ['domainId', 'docId', 'owner', 'maintainer', 'authoringMode', 'pidNamespaceId', 'managedAuthoring'] as Field[];
         const identityProjection = Array.from(
             new Set([...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
         ) as Projection<ProblemDoc>;
-        const readProjection = Array.from(new Set([...(projection as Field[]), ...identityProjection])) as Projection<ProblemDoc>;
+        const readProjection = Array.from(new Set([...(safeProjection as Field[]), ...identityProjection])) as Projection<ProblemDoc>;
 
         const read = async (filter?: Filter<ProblemDoc>) => {
             // The first read establishes identity/revision only. Sensitive raw
@@ -3578,7 +3619,7 @@ export class ProblemModel {
         for (const field of authorizationFields) {
             if (!requestedFields.has(field)) delete (pdoc as any)[field];
         }
-        return pdoc;
+        return stripSelfCheckFields(pdoc);
     }
 
     /** Sensitive editor read for one exact workspace capability. */
@@ -3590,6 +3631,72 @@ export class ProblemModel {
         projection: Projection<ProblemDoc> = ProblemModel.PROJECTION_PUBLIC,
         rawConfig = false,
     ): Promise<ProblemDoc | null> {
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedFields = new Set<string>(safeProjection as string[]);
+        const authorizationFields = [
+            'domainId',
+            'docId',
+            'owner',
+            'maintainer',
+            'authoringMode',
+            'hidden',
+            'pidNamespaceId',
+            'managedAuthoring',
+        ] as Field[];
+        const identityProjection = Array.from(
+            new Set([...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
+        ) as Projection<ProblemDoc>;
+        const readProjection = Array.from(new Set([...(safeProjection as Field[]), ...identityProjection])) as Projection<ProblemDoc>;
+
+        const read = async (filter?: Filter<ProblemDoc>) => {
+            if (!filter) return ProblemModel.get(domainId, pid, identityProjection, true);
+            const [res] = await document
+                .getMulti(domainId, document.TYPE_PROBLEM, filter)
+                .project<ProblemDoc>(buildProjection(readProjection))
+                .limit(1)
+                .toArray();
+            if (!res) return null;
+            try {
+                if (!rawConfig && readProjection.includes('config')) {
+                    res.config = await parseConfig(res.config as string | ProblemConfigFile, res.data?.map((i) => i.name) || []);
+                }
+            } catch (e) {
+                res.config = `Cannot parse: ${e.message}`;
+            }
+            return res;
+        };
+
+        const pdoc = await readStableProblemWithCapability(domainId, user, read, capability);
+        if (!pdoc) return null;
+        for (const field of authorizationFields) {
+            if (!requestedFields.has(field)) delete (pdoc as any)[field];
+        }
+        return stripSelfCheckFields(pdoc);
+    }
+
+    /** Sensitive editor read for managed authors and legacy maintainers. */
+    static async getEditableAuthorized(
+        domainId: string,
+        pid: string | number,
+        user: User & ProblemAclUser,
+        projection: Projection<ProblemDoc> = ProblemModel.PROJECTION_PUBLIC,
+        rawConfig = false,
+    ): Promise<ProblemDoc | null> {
+        return ProblemModel.getCapabilityAuthorized(domainId, pid, user, 'content', projection, rawConfig);
+    }
+
+    /** Linearized self-check read (`data` or namespace `manager`), the only authorized read exposing `referenceSolution`/`authorSelfCheck`. */
+    static async getSelfCheckAuthorized(
+        domainId: string,
+        pid: string | number,
+        user: User & ProblemAclUser,
+        projection: Projection<ProblemDoc> = [
+            ...ProblemModel.PROJECTION_MANAGED_EDITOR,
+            'referenceSolution',
+            'authorSelfCheck',
+        ],
+        rawConfig = true,
+    ): Promise<ProblemDoc | null> {
         const requestedFields = new Set<string>(projection as string[]);
         const authorizationFields = [
             'domainId',
@@ -3598,6 +3705,7 @@ export class ProblemModel {
             'maintainer',
             'authoringMode',
             'hidden',
+            'archivedAt',
             'pidNamespaceId',
             'managedAuthoring',
         ] as Field[];
@@ -3624,7 +3732,7 @@ export class ProblemModel {
             return res;
         };
 
-        const pdoc = await readStableProblemWithCapability(domainId, user, read, capability);
+        const pdoc = await readStableSelfCheckProblem(domainId, user, read);
         if (!pdoc) return null;
         for (const field of authorizationFields) {
             if (!requestedFields.has(field)) delete (pdoc as any)[field];
@@ -3632,19 +3740,8 @@ export class ProblemModel {
         return pdoc;
     }
 
-    /** Sensitive editor read for managed authors and legacy maintainers. */
-    static async getEditableAuthorized(
-        domainId: string,
-        pid: string | number,
-        user: User & ProblemAclUser,
-        projection: Projection<ProblemDoc> = ProblemModel.PROJECTION_PUBLIC,
-        rawConfig = false,
-    ): Promise<ProblemDoc | null> {
-        return ProblemModel.getCapabilityAuthorized(domainId, pid, user, 'content', projection, rawConfig);
-    }
-
     static getMulti(domainId: string, query: Filter<ProblemDoc>, projection = ProblemModel.PROJECTION_LIST) {
-        return document.getMulti(domainId, document.TYPE_PROBLEM, query, projection).sort({ sort: 1 });
+        return document.getMulti(domainId, document.TYPE_PROBLEM, query, stripSelfCheckFieldsFromProjection(projection)).sort({ sort: 1 });
     }
 
     /** @deprecated */
@@ -3655,7 +3752,11 @@ export class ProblemModel {
         pageSize: number,
         projection = ProblemModel.PROJECTION_LIST,
     ): Promise<[ProblemDoc[], number, number]> {
-        return await db.paginate(document.getMulti(domainId, document.TYPE_PROBLEM, query, projection).sort({ sort: 1, docId: 1 }), page, pageSize);
+        return await db.paginate(
+            document.getMulti(domainId, document.TYPE_PROBLEM, query, stripSelfCheckFieldsFromProjection(projection)).sort({ sort: 1, docId: 1 }),
+            page,
+            pageSize,
+        );
     }
 
     static getStatus(domainId: string, docId: number, uid: number) {
@@ -3730,6 +3831,9 @@ export class ProblemModel {
         if (Object.hasOwn($set, 'antiAiMarkers') || Object.hasOwn($unset, 'antiAiMarkers')) {
             throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记只能通过题面授权写入口修改`);
         }
+        if (touchesSelfCheckPrivateFields($set as Record<string, unknown>, $unset)) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         const currentAntiAiMarkers =
             current.antiAiMarkers === undefined ? undefined : assertStoredAntiAiMarkers(current.antiAiMarkers, current as ProblemDoc);
         if (rawStatementTouched && currentAntiAiMarkers?.markers.length) {
@@ -3744,6 +3848,9 @@ export class ProblemModel {
         $set = canonicalizeProgrammingStatementPatch(current as ProblemDoc, $set, $unset);
         const confirmedProgrammingStatement = captureProgrammingStatementWrite($set);
         await bus.parallel('problem/before-edit', $set, $unset);
+        if (touchesSelfCheckPrivateFields($set as Record<string, unknown>, $unset)) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         assertProgrammingStatementWriteUnchanged(confirmedProgrammingStatement, $set, $unset);
         assertPublicProgrammingStatementReady(current as ProblemDoc, $set, $unset);
         if (preserveProgrammingTagPair && touchesProgrammingTagPair($set as Record<string, unknown>, $unset)) {
@@ -4400,6 +4507,9 @@ export class ProblemModel {
         if (Object.hasOwn($unset, 'antiAiMarkers')) {
             throw new ValidationError('antiAiMarkers', null, localizedErrorText`删除全部防 AI 标记必须提交空标记列表`);
         }
+        if (touchesSelfCheckPrivateFields($set as Record<string, unknown>, $unset)) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         const currentAntiAiMarkers =
             current.antiAiMarkers === undefined ? undefined : assertStoredAntiAiMarkers(current.antiAiMarkers, current as ProblemDoc);
         if (statementTouched && currentAntiAiMarkers?.markers.length && !antiAiMarkersTouched) {
@@ -4456,6 +4566,9 @@ export class ProblemModel {
                   }
                 : null;
         await bus.parallel('problem/before-edit', $set, $unset);
+        if (touchesSelfCheckPrivateFields($set as Record<string, unknown>, $unset)) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         assertProgrammingStatementWriteUnchanged(confirmedProgrammingStatement, $set, $unset);
         assertPublicProgrammingStatementReady(current as ProblemDoc, $set, $unset);
         if (
@@ -5127,18 +5240,27 @@ export class ProblemModel {
 
     static push<T extends ArrayKeys<ProblemDoc>>(domainId: string, _id: number, key: ArrayKeys<ProblemDoc>, value: ProblemDoc[T][0]) {
         assertNoCanonicalProblemPrimitiveMutation(String(key), { domainId, pid: _id, operation: 'problem-array-write' }, 'push');
+        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(key).split('.')[0])) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         if (key === 'data') throw new ValidationError('data', null, localizedErrorText`测试数据元数据只能由测试数据文件服务写入`);
         return document.push(domainId, document.TYPE_PROBLEM, _id, key, value);
     }
 
     static pull<T extends ArrayKeys<ProblemDoc>>(domainId: string, pid: number, key: ArrayKeys<ProblemDoc>, values: ProblemDoc[T][0][]) {
         assertNoCanonicalProblemPrimitiveMutation(String(key), { domainId, pid, operation: 'problem-array-write' }, 'pull');
+        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(key).split('.')[0])) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         if (key === 'data') throw new ValidationError('data', null, localizedErrorText`测试数据元数据只能由测试数据文件服务写入`);
         return document.deleteSub(domainId, document.TYPE_PROBLEM, pid, key, values);
     }
 
     static inc(domainId: string, _id: number, field: NumberKeys<ProblemDoc> | string, n: number): Promise<ProblemDoc> {
         assertNoCanonicalProblemPrimitiveMutation(String(field), { domainId, pid: _id, operation: 'problem-numeric-write' }, 'inc');
+        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(field).split('.')[0])) {
+            throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+        }
         return document.inc(domainId, document.TYPE_PROBLEM, _id, field as any, n);
     }
 
@@ -5686,17 +5808,19 @@ export class ProblemModel {
         indexByDocIdOnly = false,
     ): Promise<ProblemDict> {
         if (!pids?.length) return {};
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
         const r: Record<number, ProblemDoc> = {};
         const l: Record<string, ProblemDoc> = {};
         const q: any = { docId: { $in: pids } };
-        const projectionExpr = buildProjection(projection.includes('config') ? [...projection, 'data', 'reference'] : projection);
+        const projectionExpr = buildProjection(safeProjection.includes('config') ? [...safeProjection, 'data', 'reference'] : safeProjection);
         let pdocs = await document.getMulti(domainId, document.TYPE_PROBLEM, q).project<ProblemDoc>(projectionExpr).toArray();
         if (canViewHidden !== true) {
             pdocs = pdocs.filter((i) => i.owner === canViewHidden || !i.hidden);
         }
         await Promise.all(
             pdocs.map(async (pdoc) => {
-                if (projection.includes('config')) {
+                stripSelfCheckFields(pdoc);
+                if (safeProjection.includes('config')) {
                     if (pdoc.reference) {
                         const src = await ProblemModel.get(pdoc.reference.domainId, pdoc.reference.pid);
                         pdoc.config = src ? src.config : 'Cannot find source problem';
@@ -5708,8 +5832,8 @@ export class ProblemModel {
                         }
                     }
                 }
-                if (!projection.includes('data')) delete pdoc.data;
-                if (!projection.includes('reference')) delete pdoc.reference;
+                if (!safeProjection.includes('data')) delete pdoc.data;
+                if (!safeProjection.includes('reference')) delete pdoc.reference;
                 r[pdoc.docId] = pdoc;
                 if (pdoc.pid) l[pdoc.pid] = pdoc;
             }),

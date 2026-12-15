@@ -179,6 +179,84 @@ export interface ProblemConfig {
 
 export type Content = string | Record<string, string>;
 
+export interface ProblemReferenceSolution {
+    lang: string;
+    code: string;
+    updatedAt: Date;
+    updatedBy: number;
+}
+
+export type SelfCheckOverallStatus = 'not_run' | 'running' | 'passed' | 'failed' | 'stale' | 'incomplete';
+export type SelfCheckCheckerMode = 'default' | 'strict' | 'custom';
+export type SelfCheckTestdataState = 'missing' | 'skipped' | 'running' | 'passed' | 'failed';
+export type SelfCheckSamplesState = 'no_samples' | 'skipped' | 'running' | 'passed' | 'failed' | 'manual_review';
+
+export interface ProblemAuthorSelfCheckFingerprints {
+    solution: string;
+    testdata: string;
+    samples: string;
+    limits: string;
+}
+
+export interface ProblemAuthorSelfCheckTestdataCaseSnapshot {
+    id: number;
+    subtaskId?: number;
+    status: number;
+    score?: number;
+    time?: number;
+    memory?: number;
+    message?: string;
+}
+
+export interface ProblemAuthorSelfCheckTestdataSnapshot {
+    state: SelfCheckTestdataState;
+    rid?: ObjectId;
+    status?: number;
+    score?: number;
+    passedCount?: number;
+    totalCount?: number;
+    compilerTexts?: string[];
+    cases?: ProblemAuthorSelfCheckTestdataCaseSnapshot[];
+    message?: string;
+    finishedAt?: Date;
+}
+
+export interface ProblemAuthorSelfCheckSampleItemSnapshot {
+    id: number;
+    input: string;
+    expectedOutput: string;
+    actualOutput?: string;
+    stderr?: string;
+    status?: number;
+    timeMs?: number;
+    memoryKb?: number;
+    passed?: boolean;
+    manualReview?: boolean;
+}
+
+export interface ProblemAuthorSelfCheckSamplesSnapshot {
+    state: SelfCheckSamplesState;
+    rid?: ObjectId;
+    status?: number;
+    message?: string;
+    compilerTexts?: string[];
+    items: ProblemAuthorSelfCheckSampleItemSnapshot[];
+    finishedAt?: Date;
+}
+
+export interface ProblemAuthorSelfCheck {
+    status: Exclude<SelfCheckOverallStatus, 'not_run' | 'stale'>;
+    runId: string;
+    runAt: Date;
+    runBy: number;
+    lang: string;
+    checkerMode: SelfCheckCheckerMode;
+    fingerprints: ProblemAuthorSelfCheckFingerprints;
+    testdata: ProblemAuthorSelfCheckTestdataSnapshot;
+    samples: ProblemAuthorSelfCheckSamplesSnapshot;
+    updatedAt: Date;
+}
+
 export interface Document {
     _id: ObjectId;
     docId: any;
@@ -277,6 +355,11 @@ declare module './model/problem' {
         archivedAt?: Date;
         archivedBy?: number;
         archiveReason?: string;
+
+        /** Author-only private reference solution for programming problems; never include in public projections. */
+        referenceSolution?: ProblemReferenceSolution;
+        /** Author/reviewer-only self-check snapshots and 4-factor fingerprints; never include in public projections. */
+        authorSelfCheck?: ProblemAuthorSelfCheck;
 
         /** string (errormsg) */
         config: string | ProblemConfig;

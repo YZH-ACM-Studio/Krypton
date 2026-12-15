@@ -94,6 +94,8 @@ const DENY_ALL_PROBLEMS: Filter<ProblemDoc> = { docId: { $in: [] } };
 const logger = new Logger('problem-access');
 /** Persistent coordination fields that must never cross a problem read boundary. */
 export const PROBLEM_ACL_INTERNAL_FIELDS = new Set(['aclMutationRevision', 'aclMutationLocks', 'aclWriteClaim']);
+/** Author/reviewer-only self-check fields isolated from public projections and generic edits. */
+export const PROBLEM_SELF_CHECK_PRIVATE_FIELDS = new Set(['referenceSolution', 'authorSelfCheck']);
 const NARROW_CAPABILITY_FIELDS: Partial<Record<ProblemWriteCapability, ReadonlySet<string>>> = {
     data: new Set(['config', 'data', 'additional_file', 'codeEvaluationStatus']),
     tag: new Set(['tag', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring.selectedMindmapNodeIds']),
@@ -745,8 +747,11 @@ export async function commitProblemAclGuardedUpdate(
     // Declared below with the rest of the public capability helpers.
 
     if (!canMaintainProblem(user, authorizedPdoc)) return null;
-    if ([...Object.keys($set || {}), ...Object.keys($unset || {})].some((key) => PROBLEM_ACL_INTERNAL_FIELDS.has(key))) {
+    if ([...Object.keys($set || {}), ...Object.keys($unset || {})].some((key) => PROBLEM_ACL_INTERNAL_FIELDS.has(key.split('.')[0]))) {
         throw new TypeError('ACL mutation fields cannot be written through the problem metadata entrypoint');
+    }
+    if ([...Object.keys($set || {}), ...Object.keys($unset || {})].some((key) => PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(key.split('.')[0]))) {
+        throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
     }
     const rawRevision = (authorizedPdoc as any).aclMutationRevision;
     const revision = Number.isSafeInteger(rawRevision) && rawRevision >= 0 ? rawRevision : 0;
@@ -962,6 +967,9 @@ export async function commitProblemWriteClaimUpdate(
     const requestedFields = [...Object.keys($set || {}), ...Object.keys($unset || {})];
     if (requestedFields.some((key) => PROBLEM_ACL_INTERNAL_FIELDS.has(key.split('.')[0]))) {
         throw new TypeError('ACL mutation fields cannot be written through a problem write claim');
+    }
+    if (requestedFields.some((key) => PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(key.split('.')[0]))) {
+        throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
     }
     if (!problemWriteCapabilityAllows(claim.capability, requiredCapability)) {
         throw new TypeError(`problem write claim capability ${claim.capability} cannot perform ${requiredCapability}`);
@@ -1280,6 +1288,38 @@ function canEditProblemDataByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc)
 
 export function canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     return canEditProblemDataByProblemRole(user, pdoc) || pidNamespaceCapabilityForProblem(user, pdoc, 'data') === 'editAll';
+}
+
+function isPidNamespaceManagerForProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    return pidNamespaceCapabilityForProblem(user, pdoc, 'publish') === 'manager';
+}
+
+/**
+ * Self-check visibility: allowed for `data` editors (owner/maintainer/author/data-contributor/editAll/admin)
+ * and namespace `manager` reviewing hidden managed problems. Pure `verifier` permits are explicitly excluded.
+ */
+export function canViewProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    return canEditProblemData(user, pdoc) || isPidNamespaceManagerForProblem(user, pdoc);
+}
+
+/**
+ * Reference solution write access: strictly programming problems (non-referenced) with `data` capability.
+ * Namespace managers without `data` capability stay read-only and may only trigger `run_self_check`.
+ */
+export function canEditProblemReferenceSolution(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    if (pdoc.reference) return false;
+    if (pdoc.problemKind !== undefined && pdoc.problemKind !== 'programming') return false;
+    return canEditProblemData(user, pdoc);
+}
+
+/**
+ * Self-check execution access: `data` editors and namespace `manager`, explicitly excluding pure `verifier`.
+ */
+export function canRunProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    return canViewProblemSelfCheck(user, pdoc);
 }
 
 /** Mindmap selection plus its canonical materialized tags, and nothing else. */
@@ -1872,6 +1912,42 @@ export async function readStableEditableProblem(
     attempts = 2,
 ): Promise<ProblemDoc | null> {
     return readStableProblemWithCapability(authoritativeDomainId, user, read, 'content', attempts);
+}
+
+/** Stable sensitive read for self-check routes (`data` capability or namespace `manager`). */
+export async function readStableSelfCheckProblem(
+    authoritativeDomainId: string,
+    user: ProblemAclUser,
+    read: StableProblemRead,
+    attempts = 2,
+): Promise<ProblemDoc | null> {
+    if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 2) {
+        throw new TypeError('stable problem reads support one or two attempts');
+    }
+    for (let attempt = 0; attempt < attempts; attempt++) {
+        const initial = await read();
+        if (!initial || initial.domainId !== authoritativeDomainId) return null;
+
+        await refreshProblemAcl(user, authoritativeDomainId);
+        if (!canViewProblemSelfCheck(user, initial)) return null;
+
+        const filter: any = problemAclRevisionFilter(authoritativeDomainId, user, initial);
+        if (!isProblemBankAdmin(user)) {
+            if (canEditProblemData(user, initial)) {
+                applyCapabilityIdentityFilter(filter, user, initial, 'data');
+            } else if (isPidNamespaceManagerForProblem(user, initial)) {
+                applyCapabilityIdentityFilter(filter, user, initial, 'publish');
+            } else {
+                return null;
+            }
+        }
+
+        const stable = await read(filter);
+        if (!stable) continue;
+        if (!canViewProblemSelfCheck(user, stable)) return null;
+        return stripProblemAclInternalFields(stable);
+    }
+    return null;
 }
 
 /**

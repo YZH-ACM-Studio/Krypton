@@ -12,6 +12,7 @@ export * from './problem-kind';
 export * from './problem-source';
 export * from './pta';
 export * from './rapid-pass';
+export * from './samples';
 export * from './set-config';
 export * from './set-create';
 export * from './set-experience';

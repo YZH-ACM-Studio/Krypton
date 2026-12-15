@@ -38,7 +38,9 @@ import {
     FileLimitExceededError,
     FileTooLargeError,
     HackFailedError,
+    InvalidOperationError,
     ManagedProblemMetadataConflictError,
+    MethodNotAllowedError,
     NoProblemError,
     NotFoundError,
     PermissionError,
@@ -105,6 +107,15 @@ import {
     ProgrammingStatementValidationError,
 } from '../lib/programming-statement';
 import { parseStoredProblemReactions } from '../lib/problem-reaction';
+import {
+    buildProblemSelfCheckPageView,
+    buildProblemSelfCheckStatusView,
+    loadProblemSelfCheckSummariesByDocId,
+    loadProblemSelfCheckSummary,
+    loadReferenceSolutionFromTestdata,
+    runProblemSelfCheck,
+    saveProblemReferenceSolution,
+} from '../lib/problem-self-check';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import { PERM, PRIV, STATUS } from '../model/builtin';
 import { virtualContestService } from '../model/virtual-contest';
@@ -141,6 +152,11 @@ import {
     resolveInheritedPracticeEnforcement,
 } from '../model/practice-integrity-access';
 import problem from '../model/problem';
+import {
+    canEditProblemReferenceSolution,
+    canRunProblemSelfCheck,
+    canViewProblemSelfCheck,
+} from '../model/problem-access';
 import { listSchoolBankDocIds } from '../model/problem-school-bank';
 import {
     classifyLegacyProgrammingTags,
@@ -594,6 +610,10 @@ function validateProblemBulkDownloadFiles(
     return { names, metadata };
 }
 
+function handlerTranslator(handler: Handler): (message: string) => string {
+    return typeof handler.translate === 'function' ? (message: string) => handler.translate(message) : (message: string) => message;
+}
+
 function problemAuthoringCapabilities(udoc: User, pdoc: ProblemDoc) {
     return {
         managed: pdoc.authoringMode === 'managed',
@@ -610,6 +630,18 @@ function problemAuthoringCapabilities(udoc: User, pdoc: ProblemDoc) {
         canArchive: problem.canArchiveProblem(udoc, pdoc),
         canDelete: problem.canDeleteProblem(udoc, pdoc),
         canClone: problem.canCloneProblem(udoc, pdoc),
+        canViewSelfCheck:
+            typeof problem.canViewProblemSelfCheck === 'function'
+                ? problem.canViewProblemSelfCheck(udoc, pdoc)
+                : canViewProblemSelfCheck(udoc, pdoc),
+        canEditReferenceSolution:
+            typeof problem.canEditProblemReferenceSolution === 'function'
+                ? problem.canEditProblemReferenceSolution(udoc, pdoc)
+                : canEditProblemReferenceSolution(udoc, pdoc),
+        canRunSelfCheck:
+            typeof problem.canRunProblemSelfCheck === 'function'
+                ? problem.canRunProblemSelfCheck(udoc, pdoc)
+                : canRunProblemSelfCheck(udoc, pdoc),
     };
 }
 
@@ -688,6 +720,18 @@ async function requireStableCapabilityProblem(
     rawConfig = false,
 ): Promise<ProblemDoc> {
     const stable = await problem.getCapabilityAuthorized(pdoc.domainId, pdoc.docId, udoc, capability, projection, rawConfig);
+    if (!stable) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+    return stable;
+}
+
+async function requireStableSelfCheckProblem(udoc: User, pdoc: ProblemDoc): Promise<ProblemDoc> {
+    const stable = await problem.getSelfCheckAuthorized(
+        pdoc.domainId,
+        pdoc.docId,
+        udoc,
+        [...problem.PROJECTION_MANAGED_EDITOR, 'referenceSolution', 'authorSelfCheck'],
+        true,
+    );
     if (!stable) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
     return stable;
 }
@@ -1514,7 +1558,15 @@ export class ProblemReviewHandler extends Handler {
         const managedTrainingOptions = pdocs.some((pdoc) => pdoc.managedAuthoring?.pendingTrainingPlacement)
             ? await listManagedTrainingOptions(domainId)
             : [];
-        const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([listKnowledgeMapsForProblemSelection(), listKnowledgeMindmapOptions()]);
+        const [knowledgeMaps, knowledgeMindmapOptions, selfCheckSummaryByDocId] = await Promise.all([
+            listKnowledgeMapsForProblemSelection(),
+            listKnowledgeMindmapOptions(),
+            loadProblemSelfCheckSummariesByDocId(
+                domainId,
+                pdocs.map((pdoc) => pdoc.docId),
+                { translate: handlerTranslator(this) },
+            ),
+        ]);
 
         this.response.body = {
             page,
@@ -1528,6 +1580,7 @@ export class ProblemReviewHandler extends Handler {
             pendingContributionsByDocId: pendingContributionFacts.rowsByDocId,
             pendingContributionFingerprintByDocId: pendingContributionFacts.fingerprintByDocId,
             contributionUdict: pendingContributionFacts.udict,
+            selfCheckSummaryByDocId,
             managedSourceTemplates: await listManagedSourceTemplates(domainId),
             managedTrainingOptions,
             knowledgeMaps,
@@ -2225,6 +2278,8 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         ]);
         const responsePdoc: ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> } = { ...this.pdoc };
         delete responsePdoc.antiAiMarkers;
+        delete responsePdoc.referenceSolution;
+        delete responsePdoc.authorSelfCheck;
         if (responsePdoc.statementFormat === 'structured-v1') {
             try {
                 const view = programmingStatementClientView(responsePdoc.programmingStatement, responsePdoc.config);
@@ -3250,6 +3305,12 @@ export class ProblemManageHandler extends ProblemDetailHandler {
 export class ProblemEditHandler extends ProblemManageHandler {
     async get() {
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        if (capabilities.canViewSelfCheck) {
+            const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
+                translate: handlerTranslator(this),
+            });
+            if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
+        }
         if (capabilities.canEditData) {
             this.response.body.testdata = sortFiles(this.pdoc.data || []);
             this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
@@ -4100,6 +4161,10 @@ export class ProblemConfigHandler extends ProblemManageHandler {
         if (this.pdoc.reference) throw new ProblemIsReferencedError(localizedErrorText`edit config`);
         this.response.body.pdoc = this.pdoc;
         this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
+            translate: handlerTranslator(this),
+        });
+        if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
         this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
         const configFile = testdataConfigName(this.pdoc.data || []);
@@ -4139,6 +4204,10 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         // get different navigation merely because they changed routes.
         this.response.body.pdoc = this.pdoc;
         this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
+            translate: handlerTranslator(this),
+        });
+        if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
         this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
         this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
@@ -4421,6 +4490,120 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         );
         if (enqueueError) throw enqueueError;
         this.response.redirect = this.url('record_detail', { rid });
+    }
+}
+
+const SELF_CHECK_ALLOWED_OPERATIONS = new Set(['save_reference_solution', 'load_from_testdata', 'run_self_check']);
+
+export class ProblemSelfCheckHandler extends ProblemDetailHandler {
+    protected selfCheckPdoc: ProblemDoc;
+
+    async prepare() {
+        if (this.tdoc) throw new ContestNotEndedError();
+        this.selfCheckPdoc = await requireStableSelfCheckProblem(this.user, this.pdoc);
+    }
+
+    async post() {
+        const rawOperation =
+            this.request?.body && typeof this.request.body === 'object'
+                ? (this.request.body as Record<string, unknown>).operation
+                : undefined;
+        if (typeof rawOperation !== 'string' || !SELF_CHECK_ALLOWED_OPERATIONS.has(rawOperation)) {
+            throw new InvalidOperationError(typeof rawOperation === 'string' && rawOperation ? rawOperation : 'post');
+        }
+    }
+
+    async get() {
+        const capabilities = problemAuthoringCapabilities(this.user, this.selfCheckPdoc);
+        const safePdoc: ProblemDoc = {
+            ...this.selfCheckPdoc,
+            config: this.pdoc.config,
+        };
+        delete safePdoc.referenceSolution;
+        delete safePdoc.authorSelfCheck;
+        delete safePdoc.antiAiMarkers;
+
+        const selfCheck = await buildProblemSelfCheckPageView(this.selfCheckPdoc, this.domain, {
+            translate: handlerTranslator(this),
+        });
+
+        this.response.body.pdoc = safePdoc;
+        this.response.body.problemAuthoringCapabilities = capabilities;
+        this.response.body.selfCheckSummary = selfCheck.summary;
+        this.response.body.selfCheck = selfCheck;
+        this.response.template = 'problem_self_check.html';
+    }
+
+    @post('lang', Types.Any, true)
+    @post('code', Types.Any, true)
+    @post('clear', Types.Boolean, true)
+    async postSaveReferenceSolution(_domainId: string, lang?: unknown, code?: unknown, clear = false) {
+        const body = (this.request?.body && typeof this.request.body === 'object' ? this.request.body : {}) as Record<string, unknown>;
+        const effectiveLang = lang !== undefined ? lang : Object.hasOwn(body, 'lang') ? body.lang : undefined;
+        const effectiveCode = code !== undefined ? code : Object.hasOwn(body, 'code') ? body.code : undefined;
+        const result = await saveProblemReferenceSolution({
+            pdoc: this.selfCheckPdoc,
+            ddoc: this.domain,
+            actor: this.user,
+            lang: effectiveLang,
+            code: effectiveCode,
+            clear,
+            translate: handlerTranslator(this),
+        });
+        this.response.body = result;
+    }
+
+    @post('filename', Types.Any, true)
+    async postLoadFromTestdata(_domainId: string, filename?: unknown) {
+        const body = (this.request?.body && typeof this.request.body === 'object' ? this.request.body : {}) as Record<string, unknown>;
+        const effectiveFilename = filename !== undefined ? filename : Object.hasOwn(body, 'filename') ? body.filename : undefined;
+        const result = await loadReferenceSolutionFromTestdata({
+            pdoc: this.selfCheckPdoc,
+            ddoc: this.domain,
+            actor: this.user,
+            filename: effectiveFilename,
+        });
+        this.response.body = result;
+    }
+
+    @post('scope', Types.Any, true)
+    @post('lang', Types.Any, true)
+    @post('code', Types.Any, true)
+    async postRunSelfCheck(_domainId: string, scope?: unknown, lang?: unknown, code?: unknown) {
+        const body = (this.request?.body && typeof this.request.body === 'object' ? this.request.body : {}) as Record<string, unknown>;
+        const effectiveScope = scope !== undefined ? scope : Object.hasOwn(body, 'scope') ? body.scope : undefined;
+        const effectiveLang = lang !== undefined ? lang : Object.hasOwn(body, 'lang') ? body.lang : undefined;
+        const effectiveCode = code !== undefined ? code : Object.hasOwn(body, 'code') ? body.code : undefined;
+        await this.limitRate('add_record', 60, system.get('limit.submission_user'), '{{user}}');
+        const result = await runProblemSelfCheck({
+            pdoc: this.selfCheckPdoc,
+            ddoc: this.domain,
+            actor: this.user,
+            scope: effectiveScope,
+            lang: effectiveLang,
+            code: effectiveCode,
+            translate: handlerTranslator(this),
+        });
+        this.response.body = result;
+    }
+}
+
+export class ProblemSelfCheckStatusHandler extends ProblemDetailHandler {
+    protected selfCheckPdoc: ProblemDoc;
+
+    async prepare() {
+        if (this.tdoc) throw new ContestNotEndedError();
+        this.selfCheckPdoc = await requireStableSelfCheckProblem(this.user, this.pdoc);
+    }
+
+    async get() {
+        this.response.body = await buildProblemSelfCheckStatusView(this.selfCheckPdoc, this.domain, {
+            translate: handlerTranslator(this),
+        });
+    }
+
+    async post() {
+        throw localizeError(new MethodNotAllowedError('post'), 'Method {0} is not allowed.', 'post');
     }
 }
 
@@ -4791,6 +4974,9 @@ export class ProblemCreateProgrammingHandler extends Handler {
                 canArchive: false,
                 canDelete: false,
                 canClone: false,
+                canViewSelfCheck: false,
+                canEditReferenceSolution: false,
+                canRunSelfCheck: false,
             },
         };
     }
@@ -5013,6 +5199,8 @@ export async function apply(ctx: Context) {
     ctx.Route('problem_programming_tags_apply', '/p/:pid/tags/apply', ProblemProgrammingTagApplyHandler);
     ctx.Route('problem_config', '/p/:pid/config', ProblemConfigHandler);
     ctx.Route('problem_files', '/p/:pid/files', ProblemFilesHandler);
+    ctx.Route('problem_self_check', '/p/:pid/self-check', ProblemSelfCheckHandler);
+    ctx.Route('problem_self_check_status', '/p/:pid/self-check/status', ProblemSelfCheckStatusHandler);
     ctx.Route('problem_file_download', '/p/:pid/file/:filename', ProblemFileDownloadHandler);
     ctx.Route('problem_solution', '/p/:pid/solution', ProblemSolutionHandler);
     ctx.Route('problem_solution_detail', '/p/:pid/solution/:sid', ProblemSolutionHandler);

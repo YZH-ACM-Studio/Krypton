@@ -442,9 +442,30 @@ function isEditorialPatch($set: Record<string, unknown>, $unset: Record<string, 
     );
 }
 
+const FALLBACK_SELF_CHECK_PRIVATE_FIELDS: ReadonlySet<string> = new Set(['referenceSolution', 'authorSelfCheck']);
+
+function selfCheckPrivateFields(): ReadonlySet<string> {
+    const candidate: unknown = PROBLEM_SELF_CHECK_PRIVATE_FIELDS;
+    if (candidate instanceof Set) return candidate as ReadonlySet<string>;
+    if (Array.isArray(candidate)) return new Set(candidate.map(String));
+    if (
+        candidate &&
+        typeof candidate === 'object' &&
+        Symbol.iterator in candidate &&
+        typeof (candidate as Iterable<unknown>)[Symbol.iterator] === 'function'
+    ) {
+        return new Set(Array.from(candidate as Iterable<unknown>, String));
+    }
+    return FALLBACK_SELF_CHECK_PRIVATE_FIELDS;
+}
+
+function isSelfCheckPrivateField(field: unknown): boolean {
+    return selfCheckPrivateFields().has(String(field).split('.')[0]);
+}
+
 function stripSelfCheckFieldsFromProjection(projection: Projection<ProblemDoc>): Projection<ProblemDoc> {
     if (!Array.isArray(projection)) return projection;
-    return projection.filter((field) => !PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(field).split('.')[0])) as Projection<ProblemDoc>;
+    return projection.filter((field) => !isSelfCheckPrivateField(field)) as Projection<ProblemDoc>;
 }
 
 function stripSelfCheckFields<T extends Partial<ProblemDoc> | null | undefined>(pdoc: T): T {
@@ -455,9 +476,7 @@ function stripSelfCheckFields<T extends Partial<ProblemDoc> | null | undefined>(
 }
 
 function touchesSelfCheckPrivateFields($set: Record<string, unknown>, $unset: Record<string, unknown> = {}): boolean {
-    return [...Object.keys($set || {}), ...Object.keys($unset || {})].some((field) =>
-        PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(field.split('.')[0]),
-    );
+    return [...Object.keys($set || {}), ...Object.keys($unset || {})].some((field) => isSelfCheckPrivateField(field));
 }
 
 function statementPatchChangesCurrent(current: ProblemDoc, $set: Record<string, unknown>, $unset: Record<string, unknown>) {
@@ -5240,7 +5259,7 @@ export class ProblemModel {
 
     static push<T extends ArrayKeys<ProblemDoc>>(domainId: string, _id: number, key: ArrayKeys<ProblemDoc>, value: ProblemDoc[T][0]) {
         assertNoCanonicalProblemPrimitiveMutation(String(key), { domainId, pid: _id, operation: 'problem-array-write' }, 'push');
-        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(key).split('.')[0])) {
+        if (isSelfCheckPrivateField(key)) {
             throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
         }
         if (key === 'data') throw new ValidationError('data', null, localizedErrorText`测试数据元数据只能由测试数据文件服务写入`);
@@ -5249,7 +5268,7 @@ export class ProblemModel {
 
     static pull<T extends ArrayKeys<ProblemDoc>>(domainId: string, pid: number, key: ArrayKeys<ProblemDoc>, values: ProblemDoc[T][0][]) {
         assertNoCanonicalProblemPrimitiveMutation(String(key), { domainId, pid, operation: 'problem-array-write' }, 'pull');
-        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(key).split('.')[0])) {
+        if (isSelfCheckPrivateField(key)) {
             throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
         }
         if (key === 'data') throw new ValidationError('data', null, localizedErrorText`测试数据元数据只能由测试数据文件服务写入`);
@@ -5258,7 +5277,7 @@ export class ProblemModel {
 
     static inc(domainId: string, _id: number, field: NumberKeys<ProblemDoc> | string, n: number): Promise<ProblemDoc> {
         assertNoCanonicalProblemPrimitiveMutation(String(field), { domainId, pid: _id, operation: 'problem-numeric-write' }, 'inc');
-        if (PROBLEM_SELF_CHECK_PRIVATE_FIELDS.has(String(field).split('.')[0])) {
+        if (isSelfCheckPrivateField(field)) {
             throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
         }
         return document.inc(domainId, document.TYPE_PROBLEM, _id, field as any, n);

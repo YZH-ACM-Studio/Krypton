@@ -633,15 +633,21 @@ function problemAuthoringCapabilities(udoc: User, pdoc: ProblemDoc) {
         canViewSelfCheck:
             typeof problem.canViewProblemSelfCheck === 'function'
                 ? problem.canViewProblemSelfCheck(udoc, pdoc)
-                : canViewProblemSelfCheck(udoc, pdoc),
+                : typeof canViewProblemSelfCheck === 'function'
+                  ? canViewProblemSelfCheck(udoc, pdoc)
+                  : false,
         canEditReferenceSolution:
             typeof problem.canEditProblemReferenceSolution === 'function'
                 ? problem.canEditProblemReferenceSolution(udoc, pdoc)
-                : canEditProblemReferenceSolution(udoc, pdoc),
+                : typeof canEditProblemReferenceSolution === 'function'
+                  ? canEditProblemReferenceSolution(udoc, pdoc)
+                  : false,
         canRunSelfCheck:
             typeof problem.canRunProblemSelfCheck === 'function'
                 ? problem.canRunProblemSelfCheck(udoc, pdoc)
-                : canRunProblemSelfCheck(udoc, pdoc),
+                : typeof canRunProblemSelfCheck === 'function'
+                  ? canRunProblemSelfCheck(udoc, pdoc)
+                  : false,
     };
 }
 

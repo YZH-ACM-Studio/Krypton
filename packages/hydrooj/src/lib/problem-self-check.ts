@@ -35,19 +35,41 @@ import type {
     SelfCheckTestdataState,
 } from '../interface';
 import { Logger } from '../logger';
-import * as document from '../model/document';
-import {
-    canEditProblemReferenceSolution,
-    canRunProblemSelfCheck,
-    type ProblemAclUser,
-} from '../model/problem-access';
-import record from '../model/record';
-import * as setting from '../model/setting';
-import storage from '../model/storage';
-import system from '../model/system';
-import user from '../model/user';
+import type { ProblemAclUser } from '../model/problem-access';
 import { parseProblemConfigObject } from './problem-config';
 import { formatRecordJudgeMessages } from './record-judge-presentation';
+
+function unwrapDefault<T>(mod: unknown): T {
+    if (mod && (typeof mod === 'object' || typeof mod === 'function') && Object.hasOwn(mod, 'default')) {
+        const unwrapped = (mod as { default?: T }).default;
+        if (unwrapped !== undefined) return unwrapped;
+    }
+    return mod as T;
+}
+
+function createDeferredModel<T>(load: () => T): () => T {
+    let cached: T | undefined;
+    // Resolve while a test harness can still intercept require. Without an app
+    // bus the real model throws ReferenceError; keep the module loadable and retry later.
+    try {
+        cached = load();
+    } catch (error) {
+        cached = undefined;
+        if (!(error instanceof ReferenceError)) throw error;
+    }
+    return () => {
+        cached ??= load();
+        return cached;
+    };
+}
+
+const documentModel = createDeferredModel(() => require('../model/document') as typeof import('../model/document'));
+const problemAccessModel = createDeferredModel(() => require('../model/problem-access') as typeof import('../model/problem-access'));
+const recordModel = createDeferredModel(() => unwrapDefault<typeof import('../model/record').default>(require('../model/record')));
+const settingModel = createDeferredModel(() => require('../model/setting') as typeof import('../model/setting'));
+const storageModel = createDeferredModel(() => unwrapDefault<typeof import('../model/storage').default>(require('../model/storage')));
+const systemModel = createDeferredModel(() => unwrapDefault<typeof import('../model/system').default>(require('../model/system')));
+const userModel = createDeferredModel(() => unwrapDefault<typeof import('../model/user').default>(require('../model/user')));
 
 const logger = new Logger('problem-self-check');
 
@@ -741,7 +763,7 @@ export function resolveSelfCheckLangOptions(
     pdoc: Pick<ProblemDoc, 'problemKind' | 'config' | 'reference'>,
     rawConfig: Record<string, any> | null,
     ddoc: SelfCheckDomainScope,
-    langsConfig: Record<string, Partial<LangConfig> | undefined> = setting.langs,
+    langsConfig: Record<string, Partial<LangConfig> | undefined> = settingModel().langs,
 ): Array<{ id: string; display: string }> {
     const support = inspectProblemSelfCheckSupport(pdoc);
     if (!support.supported) return [];
@@ -830,7 +852,7 @@ export function validateSingleLevelTestdataFilename(value: unknown): string {
 export function inferLanguageForFilename(
     filename: string,
     langOptions: Array<{ id: string; display: string }>,
-    langsConfig: Record<string, Partial<LangConfig> | undefined> = setting.langs,
+    langsConfig: Record<string, Partial<LangConfig> | undefined> = settingModel().langs,
 ): string {
     if (!langOptions.length) return '';
     const allowedSet = new Set(langOptions.map((item) => item.id));
@@ -1150,7 +1172,7 @@ async function fetchPendingRecords(domainId: string, docs: Array<Pick<ProblemDoc
     }
     const result = new Map<string, RecordDoc>();
     if (!ridMap.size) return result;
-    const rdocs = await record
+    const rdocs = await recordModel()
         .getMulti(domainId, { _id: { $in: Array.from(ridMap.values()) } })
         .toArray();
     for (const rdoc of rdocs) {
@@ -1160,6 +1182,7 @@ async function fetchPendingRecords(domainId: string, docs: Array<Pick<ProblemDoc
 }
 
 async function persistReconciledSelfCheck(domainId: string, docId: number, reconciled: ProblemAuthorSelfCheck): Promise<void> {
+    const document = documentModel();
     if (typeof document.coll?.updateOne !== 'function') return;
     await document.coll.updateOne(
         {
@@ -1291,7 +1314,7 @@ async function resolveUserNames(domainId: string, uids: number[]): Promise<Map<n
     const unique = [...new Set(uids.filter((uid) => Number.isSafeInteger(uid) && uid > 0))];
     const map = new Map<number, string>();
     if (!unique.length) return map;
-    const udict = await user.getList(domainId, unique);
+    const udict = await userModel().getList(domainId, unique);
     for (const uid of unique) {
         const u = udict[uid];
         if (u && u._id === uid && typeof u.uname === 'string' && u.uname) {
@@ -1309,6 +1332,7 @@ export async function loadProblemSelfCheckSummariesByDocId(
     const uniqueDocIds = [...new Set(docIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
     if (!uniqueDocIds.length) return {};
 
+    const document = documentModel();
     const docs = (await document.coll
         .find(
             { domainId, docType: document.TYPE_PROBLEM, docId: { $in: uniqueDocIds } },
@@ -1509,7 +1533,7 @@ function validateReferenceCode(code: unknown): string {
     if (!normalized.trim()) {
         throw new ValidationError('code', null, localizedErrorText`标程代码不能为空`);
     }
-    const limit = Number(system.get('limit.codelength')) || 128 * 1024;
+    const limit = Number(systemModel().get('limit.codelength')) || 128 * 1024;
     if (normalized.length > limit) {
         throw new ValidationError('code', null, localizedErrorText`标程代码超过长度限制`);
     }
@@ -1533,14 +1557,14 @@ export async function saveProblemReferenceSolution(input: {
     detail: ProblemSelfCheckDetailView;
 }> {
     const { pdoc, ddoc, actor, clear } = input;
-    const langsConfig = input.langsConfig || setting.langs;
+    const langsConfig = input.langsConfig || settingModel().langs;
     const support = inspectProblemSelfCheckSupport(pdoc);
     assertSupported(support);
 
     if (support.solutionSource !== 'reference_solution') {
         throw new ValidationError('operation', null, localizedErrorText`当前题型不支持单独保存标程，请在评测配置中编辑完整代码模板`);
     }
-    if (!canEditProblemReferenceSolution(actor, pdoc)) {
+    if (!problemAccessModel().canEditProblemReferenceSolution(actor, pdoc)) {
         logger.warn(
             'Self-check reference solution write rejected domain=%s pid=%d actor=%d stage=save result=denied',
             pdoc.domainId,
@@ -1551,6 +1575,7 @@ export async function saveProblemReferenceSolution(input: {
     }
 
     const wantsClear = clear === true || (typeof input.code === 'string' && input.code === '');
+    const document = documentModel();
     let nextPdoc: ProblemDoc;
 
     if (wantsClear) {
@@ -1619,14 +1644,14 @@ export async function loadReferenceSolutionFromTestdata(input: {
     suggestedLang: string;
 }> {
     const { pdoc, ddoc, actor } = input;
-    const langsConfig = input.langsConfig || setting.langs;
+    const langsConfig = input.langsConfig || settingModel().langs;
     const support = inspectProblemSelfCheckSupport(pdoc);
     assertSupported(support);
 
     if (support.solutionSource !== 'reference_solution') {
         throw new ValidationError('operation', null, localizedErrorText`当前题型不支持单独保存标程，请在评测配置中编辑完整代码模板`);
     }
-    if (!canEditProblemReferenceSolution(actor, pdoc)) {
+    if (!problemAccessModel().canEditProblemReferenceSolution(actor, pdoc)) {
         logger.warn(
             'Self-check load-from-testdata rejected domain=%s pid=%d actor=%d stage=load-testdata result=denied',
             pdoc.domainId,
@@ -1642,14 +1667,14 @@ export async function loadReferenceSolutionFromTestdata(input: {
         throw new ValidationError('filename', null, localizedErrorText`测试数据中不存在文件：${filename}`);
     }
 
-    const limit = Number(system.get('limit.codelength')) || 128 * 1024;
+    const limit = Number(systemModel().get('limit.codelength')) || 128 * 1024;
     if (typeof meta.size === 'number' && meta.size > limit) {
         throw new ValidationError('filename', null, localizedErrorText`测试数据文件过大，超过标程代码长度限制`);
     }
 
     let buf: Buffer;
     try {
-        const raw = await storage.get(`problem/${pdoc.domainId}/${pdoc.docId}/testdata/${filename}`);
+        const raw = await storageModel().get(`problem/${pdoc.domainId}/${pdoc.docId}/testdata/${filename}`);
         buf = Buffer.isBuffer(raw) ? raw : await streamToBuffer(raw);
     } catch (error) {
         logger.error(
@@ -1712,11 +1737,11 @@ export async function runProblemSelfCheck(input: {
     }
 > {
     const { pdoc, ddoc, actor } = input;
-    const langsConfig = input.langsConfig || setting.langs;
+    const langsConfig = input.langsConfig || settingModel().langs;
     const support = inspectProblemSelfCheckSupport(pdoc);
     assertSupported(support);
 
-    if (!canRunProblemSelfCheck(actor, pdoc)) {
+    if (!problemAccessModel().canRunProblemSelfCheck(actor, pdoc)) {
         logger.warn(
             'Self-check run rejected domain=%s pid=%d actor=%d stage=run result=denied',
             pdoc.domainId,
@@ -1757,7 +1782,7 @@ export async function runProblemSelfCheck(input: {
     if (support.solutionSource === 'reference_solution') {
         const hasLangInput = input.lang !== undefined && input.lang !== '';
         const hasCodeInput = input.code !== undefined;
-        const canEditRef = canEditProblemReferenceSolution(actor, pdoc);
+        const canEditRef = problemAccessModel().canEditProblemReferenceSolution(actor, pdoc);
 
         if (!canEditRef) {
             if (hasLangInput || hasCodeInput) {
@@ -1816,6 +1841,8 @@ export async function runProblemSelfCheck(input: {
         submitCode = extracted.submitCode;
     }
 
+    const document = documentModel();
+    const record = recordModel();
     if (pendingReferenceSolution) {
         await document.coll.updateOne(
             { domainId: pdoc.domainId, docType: document.TYPE_PROBLEM, docId: pdoc.docId },

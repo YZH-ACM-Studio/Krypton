@@ -99,6 +99,7 @@ let claimOverride: Document | undefined;
 const manualIds: string[] = [];
 const persisted: Document[] = [];
 const claimed: number[] = [];
+let stripListedAnswers = false;
 
 const original = new Map<string, NodeModule | undefined>();
 function stub(path: string, exports: unknown) {
@@ -143,7 +144,11 @@ stub('../src/model/problem.ts', { __esModule: true, default: {
         problemReads.push(...pids);
         return Object.fromEntries(pids.map((pid) => {
             const problem = problems.get(pid)!;
-            return [pid, { ...clone(problem), docId: pid, config: { ...problem.config, maxScore: problem.config.answers?.main?.[1] ?? 100 } }];
+            const stored = problem.config && typeof problem.config === 'object' ? problem.config : {};
+            const config = stripListedAnswers
+                ? { type: stored.type, questions: [{ key: 'main', kind: 'single', score: stored.answers?.main?.[1] ?? 100 }], maxScore: stored.answers?.main?.[1] ?? 100 }
+                : { ...problem.config, maxScore: problem.config.answers?.main?.[1] ?? 100 };
+            return [pid, { ...clone(problem), docId: pid, config }];
         }));
     },
     get: async (domain: string, pid: number) => {
@@ -204,6 +209,7 @@ beforeEach(() => {
     failStatus = false;
     claimOverride = undefined;
     claimed.length = 0;
+    stripListedAnswers = false;
 });
 
 function round(roundNo = 1, state: 'open' | 'closed' = 'open', pids = [1, 2, 3]): RoundDoc {
@@ -363,6 +369,43 @@ it('retries a failed participant-status projection without rescanning judging fa
     assert.equal(persisted.at(-1)?.score, 100);
     assert.equal(opened.statusDirty, false);
     assert.equal(coll('record').reads.length, 0);
+});
+
+it('grades a true/false save from the stored answer after the list config drops it', async () => {
+    stripListedAnswers = true;
+    problems.set(1, { problemKind: 'true_false', config: {
+        type: 'objective', answers: { main: ['A', 100, { kind: 'single', presentation: 'truefalse' }] },
+    } });
+    const opened = round(1, 'open', [1]);
+    const saved = await model.saveOfficialKind({ ...save(opened), kind: 'true_false' });
+    assert.deepEqual(saved.changed, [1]);
+    assert.deepEqual(claimed, [1]);
+    const [row] = await model.getOfficialAnswers(domainId, opened);
+    assert.equal(row.rawScore, 100);
+    assert.deepEqual(row.judgeResult, { main: 'correct' });
+});
+
+it('rejects programming and function saves before locking their structure', async () => {
+    const opened = round(1, 'open', [2]);
+    const item = { pid: 2, body: { main: 'int main(){return 0;}' }, baseVersion: 0 };
+    problems.set(2, { problemKind: 'programming', config: { type: 'default' } });
+    await assert.rejects(
+        model.saveOfficialKind({ ...save(opened), kind: 'programming', items: [item] }),
+        (error: unknown) => {
+            assert.equal((error as { params?: unknown[] }).params?.[2], '这道题不在本轮试卷里。');
+            return true;
+        },
+    );
+    problems.set(2, { problemKind: 'function', config: { type: 'function', template: { source: 'secret' } } });
+    await assert.rejects(
+        model.saveOfficialKind({ ...save(opened), kind: 'function', operationId: 'function-save', items: [item] }),
+        (error: unknown) => {
+            assert.equal((error as { params?: unknown[] }).params?.[2], '这道题不在本轮试卷里。');
+            return true;
+        },
+    );
+    assert.deepEqual(claimed, []);
+    assert.equal(coll('record').docs.length, 0);
 });
 
 it('claims the canonical problem structure before grading and never regrades an accepted replay', async () => {

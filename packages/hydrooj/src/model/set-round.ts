@@ -402,8 +402,9 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
             const pdoc = pdict[item.pid];
             if (!pdoc) deny('set_round_problem');
             const fact = setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) });
+            // getList's config has been through parseConfig, which removes objective answers
+            // and private templates. Kind checks stay here; grading uses the canonical document.
             if (fact.kind !== input.kind || fact.judged) deny('set_round_problem');
-            gradeSetAnswer(pdoc, item.body);
         }
         const current = await getOfficialAnswers(input.domainId, round);
         const planned = planOfficialSave({ operationId: input.operationId, now: input.now, deadline,

@@ -11,7 +11,7 @@ import { Context } from '../context';
 import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
 import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
 import { parseProblemConfigObject } from '../lib/problem-config';
-import { gradeSetAnswer } from '../lib/set-answer-grading';
+import { gradeSetAnswer, validateSetAnswerPrecheck } from '../lib/set-answer-grading';
 import { setValidationError } from '../lib/set-config-error';
 import { judgedSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
@@ -403,8 +403,10 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
             if (!pdoc) deny('set_round_problem');
             const fact = setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) });
             // getList's config has been through parseConfig, which removes objective answers
-            // and private templates. Kind checks stay here; grading uses the canonical document.
+            // and private templates. Kind and stripped-surface prechecks reject bad saves
+            // before claiming any structure lock; grading still uses the canonical document.
             if (fact.kind !== input.kind || fact.judged) deny('set_round_problem');
+            validateSetAnswerPrecheck(pdoc, item.body);
         }
         const current = await getOfficialAnswers(input.domainId, round);
         const planned = planOfficialSave({ operationId: input.operationId, now: input.now, deadline,

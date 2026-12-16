@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, beforeEach, it } from 'node:test';
 import { ObjectId, type Document } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
+import { clientProblemConfig, templateSourceHash } from '../src/lib/problem-config';
 import type { RoundDoc } from '../src/model/set-round';
 
 function clone<T>(value: T): T {
@@ -145,10 +146,16 @@ stub('../src/model/problem.ts', { __esModule: true, default: {
         return Object.fromEntries(pids.map((pid) => {
             const problem = problems.get(pid)!;
             const stored = problem.config && typeof problem.config === 'object' ? problem.config : {};
-            const config = stripListedAnswers
-                ? { type: stored.type, questions: [{ key: 'main', kind: 'single', score: stored.answers?.main?.[1] ?? 100 }], maxScore: stored.answers?.main?.[1] ?? 100 }
-                : { ...problem.config, maxScore: problem.config.answers?.main?.[1] ?? 100 };
-            return [pid, { ...clone(problem), docId: pid, config }];
+            const stripped = stripListedAnswers && (stored.type === 'objective' || ['program_fill', 'function'].includes(stored.type))
+                ? clientProblemConfig(stored)
+                : { ...stored };
+            const listedConfig = {
+                ...stripped,
+                maxScore: Array.isArray(stripped.questions)
+                    ? stripped.questions.reduce((sum: number, q: { score: number }) => sum + q.score, 0)
+                    : (stored.answers?.main?.[1] ?? 100),
+            };
+            return [pid, { ...clone(problem), docId: pid, config: listedConfig }];
         }));
     },
     get: async (domain: string, pid: number) => {
@@ -383,6 +390,143 @@ it('grades a true/false save from the stored answer after the list config drops 
     const [row] = await model.getOfficialAnswers(domainId, opened);
     assert.equal(row.rawScore, 100);
     assert.deepEqual(row.judgeResult, { main: 'correct' });
+});
+
+it('grades blank, multi, subjective, and text program-fill saves after the list config strips secrets', async () => {
+    stripListedAnswers = true;
+    const r1 = 'r_abcdefghijkl';
+    const r2 = 'r_mnopqrstuvwx';
+    const source = ['int main() {', '  int x = 1;', '  return x;', '}'].join('\n');
+    const opened = round(1, 'open', [1, 3, 4, 5]);
+    problems.set(1, { problemKind: 'blank', config: {
+        type: 'objective', answers: { q1: ['42', 50, { kind: 'blank' }], q2: ['ok', 50, { kind: 'blank' }] },
+    } });
+    problems.set(3, { problemKind: 'multi', config: {
+        type: 'objective', answers: { main: [['A', 'C'], 100, { kind: 'multi', partialCreditPercent: 50 }] },
+    } });
+    problems.set(4, subjectiveProblem());
+    problems.set(5, { problemKind: 'program_fill', config: {
+        type: 'program_fill',
+        mode: 'text',
+        template: {
+            source,
+            sourceHash: templateSourceHash(source),
+            publicRanges: [{ startLine: 0, endLine: 1 }, { startLine: 3, endLine: 4 }],
+            regions: [{ id: r1, startLine: 1, endLine: 2 }, { id: r2, startLine: 2, endLine: 3 }],
+        },
+    } });
+
+    const blankSaved = await model.saveOfficialKind({
+        ...save(opened, 'op-blank'),
+        kind: 'blank',
+        items: [{ pid: 1, body: { q1: '42', q2: 'no' }, baseVersion: 0 }],
+    });
+    assert.deepEqual(blankSaved.changed, [1]);
+
+    const multiSaved = await model.saveOfficialKind({
+        ...save(opened, 'op-multi'),
+        kind: 'multi',
+        items: [{ pid: 3, body: { main: ['A'] }, baseVersion: 0 }],
+    });
+    assert.deepEqual(multiSaved.changed, [3]);
+
+    const subjSaved = await model.saveOfficialKind({
+        ...save(opened, 'op-subj'),
+        kind: 'subjective',
+        items: [{ pid: 4, body: { main: '书面推导过程' }, baseVersion: 0 }],
+    });
+    assert.deepEqual(subjSaved.changed, [4]);
+
+    const fillSaved = await model.saveOfficialKind({
+        ...save(opened, 'op-fill'),
+        kind: 'program_fill',
+        items: [{ pid: 5, body: { [r1]: 'int x = 1;', [r2]: 'return 0;' }, baseVersion: 0 }],
+    });
+    assert.deepEqual(fillSaved.changed, [5]);
+
+    const rows = await model.getOfficialAnswers(domainId, opened);
+    const byPid = new Map(rows.map((row) => [row.pid, row]));
+    assert.equal(byPid.get(1)?.rawScore, 50);
+    assert.deepEqual(byPid.get(1)?.judgeResult, { q1: 'correct', q2: 'wrong' });
+    assert.equal(byPid.get(3)?.rawScore, 50);
+    assert.deepEqual(byPid.get(3)?.judgeResult, { main: 'partial' });
+    assert.equal(byPid.get(4)?.status, STATUS.STATUS_WAITING);
+    assert.equal(byPid.get(5)?.rawScore, 50);
+    assert.deepEqual(byPid.get(5)?.judgeResult, { [r1]: 'correct', [r2]: 'wrong' });
+});
+
+it('rejects compile-mode program-fill and invalid answer bodies before locking structure', async () => {
+    stripListedAnswers = true;
+    const regionId = 'r_abcdefghijkl';
+    const source = ['int main() {', '  int x = 1;', '}'].join('\n');
+    const opened = round(1, 'open', [1, 2, 3, 4]);
+    problems.set(1, { problemKind: 'single', config: { type: 'objective', answers: { main: ['A', 100, { kind: 'single' }] } } });
+    problems.set(3, { problemKind: 'single', config: { type: 'objective', answers: { main: ['B', 100, { kind: 'single' }] } } });
+    problems.set(4, subjectiveProblem());
+    problems.set(2, { problemKind: 'program_fill', config: {
+        type: 'program_fill',
+        mode: 'compile',
+        langs: ['cc.cc17o2'],
+        cases: [{ input: '1.in', output: '1.out' }],
+        template: {
+            lang: 'cc.cc17o2',
+            source,
+            sourceHash: templateSourceHash(source),
+            publicRanges: [{ startLine: 0, endLine: 1 }, { startLine: 2, endLine: 3 }],
+            regions: [{ id: regionId, startLine: 1, endLine: 2 }],
+        },
+    } });
+    await assert.rejects(
+        model.saveOfficialKind({
+            ...save(opened, 'op-compile'),
+            kind: 'program_fill',
+            items: [{ pid: 2, body: { [regionId]: 'int x = 1;' }, baseVersion: 0 }],
+        }),
+    );
+
+    // Unknown question key in a multi-item batch must fail before locking ANY item.
+    await assert.rejects(
+        model.saveOfficialKind({
+            ...save(opened, 'op-bad-key'),
+            kind: 'single',
+            items: [
+                { pid: 1, body: { main: 'A' }, baseVersion: 0 },
+                { pid: 3, body: { forged: 'B' }, baseVersion: 0 },
+            ],
+        }),
+    );
+
+    // Non-string answer on subjective must fail before locking structure.
+    await assert.rejects(
+        model.saveOfficialKind({
+            ...save(opened, 'op-bad-subj'),
+            kind: 'subjective',
+            items: [{ pid: 4, body: { main: ['A'] }, baseVersion: 0 }],
+        }),
+    );
+
+    // Text program_fill with missing/multiline region must fail before locking structure.
+    problems.set(2, { problemKind: 'program_fill', config: {
+        type: 'program_fill',
+        mode: 'text',
+        template: {
+            source,
+            sourceHash: templateSourceHash(source),
+            publicRanges: [{ startLine: 0, endLine: 1 }, { startLine: 2, endLine: 3 }],
+            regions: [{ id: regionId, startLine: 1, endLine: 2 }],
+        },
+    } });
+    await assert.rejects(
+        model.saveOfficialKind({
+            ...save(opened, 'op-bad-fill'),
+            kind: 'program_fill',
+            items: [{ pid: 2, body: { [regionId]: 'a\nb' }, baseVersion: 0 }],
+        }),
+    );
+
+    assert.deepEqual(claimed, []);
+    assert.equal(coll('contest.answers').docs.length, 0);
+    assert.equal(coll('contest.answerOperations').docs.length, 0);
 });
 
 it('rejects programming and function saves before locking their structure', async () => {

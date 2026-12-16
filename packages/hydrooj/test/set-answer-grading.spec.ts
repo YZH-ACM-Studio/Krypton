@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test';
 import { expect } from 'chai';
 import { STATUS } from '@hydrooj/common';
-import { gradeProgramFillTextSubmission, templateSourceHash } from '../src/lib/problem-config';
-import { gradeSetAnswer } from '../src/lib/set-answer-grading';
+import { clientProblemConfig, gradeProgramFillTextSubmission, templateSourceHash } from '../src/lib/problem-config';
+import { gradeSetAnswer, validateSetAnswerPrecheck } from '../src/lib/set-answer-grading';
 
 describe('formal answer grading', () => {
     it('uses configured multi-select partial credit and preserves empty answers', () => {
@@ -51,5 +51,26 @@ describe('formal answer grading', () => {
         expect(() => gradeSetAnswer({ problemKind: 'program_fill', config }, { [first]: 'i++;' })).to.throw();
         expect(() => gradeSetAnswer({ problemKind: 'program_fill', config }, { ...body, [first]: 'i++;\n' })).to.throw();
         expect(result).not.to.have.property('source');
+    });
+
+    it('prechecks stripped objective and text program-fill configs without needing teacher answers', () => {
+        const strippedSingle = clientProblemConfig({ type: 'objective', answers: { q1: ['A', 100, { kind: 'single' }] } });
+        validateSetAnswerPrecheck({ problemKind: 'single', config: strippedSingle }, { q1: 'A' });
+        expect(() => validateSetAnswerPrecheck({ problemKind: 'single', config: strippedSingle }, { forged: 'A' })).to.throw();
+
+        const first = 'r_abcdefghijkl';
+        const source = ['int main() {', '  i++;', '}'].join('\n');
+        const strippedFill = clientProblemConfig({
+            type: 'program_fill',
+            mode: 'text',
+            template: {
+                source,
+                sourceHash: templateSourceHash(source),
+                publicRanges: [{ startLine: 0, endLine: 1 }, { startLine: 2, endLine: 3 }],
+                regions: [{ id: first, startLine: 1, endLine: 2 }],
+            },
+        });
+        validateSetAnswerPrecheck({ problemKind: 'program_fill', config: strippedFill }, { [first]: 'i++;' });
+        expect(() => validateSetAnswerPrecheck({ problemKind: 'program_fill', config: strippedFill }, { [first]: 'i++;\n' })).to.throw();
     });
 });

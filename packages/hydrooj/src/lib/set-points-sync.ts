@@ -91,7 +91,7 @@ function defaultDeps(): SetRawMaxSyncDeps {
         loadProblemRawMax: defaultLoadProblemRawMax,
         async listSetsWithPointEntry(domainId, pid) {
             return await docs.find(
-                { domainId, docType: 30, [`setPoints.${pid}`]: { $exists: true } },
+                { domainId, docType: 30, pids: pid, [`setPoints.${pid}`]: { $exists: true } },
                 { projection: { docId: 1, domainId: 1, title: 1, setPoints: 1, setConfig: 1 } },
             ).toArray() as unknown as Array<Pick<Tdoc, 'docId' | 'domainId' | 'title' | 'setPoints' | 'setConfig'>>;
         },

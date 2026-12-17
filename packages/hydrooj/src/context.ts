@@ -17,7 +17,7 @@ declare module 'cordis' {
         domain?: DomainDoc;
         loader: Loader;
         check: CheckService;
-        setImmediate: typeof setImmediate;
+        setImmediate: ApiMixin['setImmediate'];
         addScript: typeof addScript;
         provideModule: typeof provideModule;
         injectUI: typeof inject;
@@ -50,11 +50,37 @@ const T = <F extends (...args: any[]) => any>(origFunc: F, disposeFunc?) =>
 
 export class ApiMixin extends Service {
     addScript = T(addScript);
-    setImmediate = T(setImmediate, clearImmediate);
     provideModule = T(provideModule);
     injectUI = T(inject);
     broadcast = (event: keyof EventMap, ...payload) =>
         this.ctx.emit('bus/broadcast', event, payload, process.env.TRACE_BROADCAST ? new Error().stack : null);
+
+    setImmediate<TArgs extends any[]>(callback: (...args: TArgs) => void, ...args: TArgs): () => void {
+        let timer: NodeJS.Immediate | undefined;
+        let cb: ((...args: TArgs) => void) | undefined = callback;
+        let cbArgs: TArgs | undefined = args;
+        const dispose = this.ctx.effect(() => {
+            timer = setImmediate(() => {
+                timer = undefined;
+                const fn = cb;
+                const callArgs = cbArgs;
+                cb = undefined;
+                cbArgs = undefined;
+                dispose();
+                if (fn) fn(...(callArgs as TArgs));
+            });
+            return () => {
+                cb = undefined;
+                cbArgs = undefined;
+                if (timer !== undefined) {
+                    const current = timer;
+                    timer = undefined;
+                    clearImmediate(current);
+                }
+            };
+        }, 'ctx.setImmediate()');
+        return dispose;
+    }
 
     constructor(ctx) {
         super(ctx, '$api');

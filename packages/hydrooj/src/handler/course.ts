@@ -826,6 +826,33 @@ function parseChapterStructure(raw: string, previous: TrainingNode[]): TrainingN
     }
 }
 
+function assertChapterProblemSetStagesValid(
+    domainId: string,
+    chapterId: number,
+    problemSetId: ObjectId,
+    dag: readonly TrainingNode[],
+    stageIds: readonly number[],
+): void {
+    for (const stage of stageIds) {
+        try {
+            computePrerequisiteClosure(dag, stage);
+        } catch (error) {
+            if (!(error instanceof ProblemSetStageGraphError)) throw error;
+            logger.warn(
+                'Course chapter reference invalid domain=%s chapter=%s set=%s stage=%s reason=%s error=%o',
+                domainId,
+                chapterId,
+                problemSetId,
+                stage,
+                error.reason,
+                error,
+            );
+            if (error.reason === 'cycle') throw new ValidationError('stageIds', null, localizedErrorText`练习阶段数据无效。`);
+            throw new ValidationError('stageIds', null, localizedErrorText`选择的阶段不在这个题目集里。`);
+        }
+    }
+}
+
 async function parseChaptersJson(domainId: string, raw: string, previous: TrainingNode[] = []): Promise<TrainingNode[]> {
     const chapters = parseChapterStructure(raw, previous);
     const setIds = new Map<string, ObjectId>();
@@ -863,17 +890,7 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
             const set = byId.get(problemSetId.toHexString());
             if (!set) throw new TrainingNotFoundError(domainId, problemSetId);
             if (!isProblemSetKind(set.kind)) throw new ValidationError('problemSetId', null, localizedErrorText`引用的不是题集`);
-            for (const stage of stageIds || []) {
-                try {
-                    computePrerequisiteClosure(set.dag, stage);
-                } catch (error) {
-                    if (!(error instanceof ProblemSetStageGraphError)) throw error;
-                    logger.warn('Course chapter reference invalid domain=%s chapter=%s set=%s stage=%s reason=%s error=%o',
-                        domainId, _id, problemSetId, stage, error.reason, error);
-                    if (error.reason === 'cycle') throw new ValidationError('stageIds', null, localizedErrorText`练习阶段数据无效。`);
-                    throw new ValidationError('stageIds', null, localizedErrorText`选择的阶段不在这个题目集里。`);
-                }
-            }
+            assertChapterProblemSetStagesValid(domainId, _id, problemSetId, set.dag || [], stageIds || []);
         }
         for (const tid of tids || []) {
             if (!existingContests.has(tid.toHexString())) throw new ValidationError('tids', null, localizedErrorText`比赛不存在: ${tid}`);
@@ -1849,12 +1866,7 @@ class CourseEditHandler extends Handler {
         }
         const requestedStageIds = stageIds?.length ? Array.from(new Set(stageIds.map((id) => Number(id)))) : [];
         if (requestedStageIds.length) {
-            const published = new Set((setDoc.dag || []).map((item) => Number(item._id)));
-            for (const stageId of requestedStageIds) {
-                if (!published.has(stageId)) {
-                    throw new ValidationError('stageIds', null, localizedErrorText`选择的阶段不在这个题目集里。`);
-                }
-            }
+            assertChapterProblemSetStagesValid(authoritativeDomainId, chapter, problemSetId, setDoc.dag || [], requestedStageIds);
         }
         const dag = (course.dag || []).map((item) => {
             if (Number(item._id) !== chapter) return item;

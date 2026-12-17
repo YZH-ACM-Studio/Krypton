@@ -315,16 +315,25 @@ function hasKnownExtMagic(ext: string): boolean {
     ].includes(ext);
 }
 
-function assertUploadAllowed(filename: string, size: number, maxFileBytes: number, header: ArrayLike<number>): string {
+function assertUploadFilenameAllowed(filename: string): { originalName: string; ext: string } {
     const originalName = displayName(filename);
     const ext = normalizeExt(originalName);
     if (ext && isRejectedExt(ext)) rejectFile('不允许的文件类型');
+    return { originalName, ext };
+}
+
+function assertHeaderAllowed(header: ArrayLike<number>, ext: string): void {
+    if (isDangerousMagic(header)) rejectFile('不允许的文件类型');
+    if (hasKnownExtMagic(ext) && !claimedExtMagicMatches(header, ext)) rejectFile('文件内容与扩展名不符');
+}
+
+function assertUploadAllowed(filename: string, size: number, maxFileBytes: number, header: ArrayLike<number>): string {
+    const { originalName, ext } = assertUploadFilenameAllowed(filename);
     if (!isValidFileSize(size, maxFileBytes)) {
         if (!Number.isInteger(size) || size <= 0) rejectFile('空文件');
         rejectFile('文件过大');
     }
-    if (isDangerousMagic(header)) rejectFile('不允许的文件类型');
-    if (hasKnownExtMagic(ext) && !claimedExtMagicMatches(header, ext)) rejectFile('文件内容与扩展名不符');
+    assertHeaderAllowed(header, ext);
     return originalName;
 }
 
@@ -353,19 +362,30 @@ function takeHeader(chunk: Uint8Array, header: number[]): number[] {
     return header;
 }
 
-async function inspectPath(path: string, maxFileBytes: number): Promise<{ header: Uint8Array<ArrayBufferLike>; sha256: string; size: number }> {
+async function inspectPath(
+    path: string,
+    maxFileBytes: number,
+    ext: string,
+): Promise<{ header: Uint8Array<ArrayBufferLike>; sha256: string; size: number }> {
     const info = await stat(path);
     if (!info.isFile()) rejectFile('缺少文件内容');
     if (!Number.isInteger(info.size) || info.size <= 0) rejectFile('空文件');
     if (info.size > maxFileBytes || info.size > ADMIN_DROPBOX_HARD_MAX_FILE_BYTES) rejectFile('文件过大');
     const hash = createHash('sha256');
     const headerBytes: number[] = [];
+    let headerChecked = false;
     let size = 0;
     const stream = createReadStream(path);
     try {
         for await (const chunk of stream) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            takeHeader(buf, headerBytes);
+            if (headerBytes.length < HEADER_LEN) {
+                takeHeader(buf, headerBytes);
+                if (!headerChecked && headerBytes.length >= HEADER_LEN) {
+                    headerChecked = true;
+                    assertHeaderAllowed(headerBytes, ext);
+                }
+            }
             hash.update(buf);
             size += buf.length;
             if (size > maxFileBytes || size > ADMIN_DROPBOX_HARD_MAX_FILE_BYTES) rejectFile('文件过大');
@@ -374,13 +394,24 @@ async function inspectPath(path: string, maxFileBytes: number): Promise<{ header
         stream.destroy();
     }
     if (size !== info.size) rejectFile('文件大小不一致');
+    if (!headerChecked) {
+        assertHeaderAllowed(headerBytes, ext);
+    }
     return { header: Uint8Array.from(headerBytes), sha256: hash.digest('hex'), size };
 }
 
-async function materializeStream(stream: Readable, maxFileBytes: number): Promise<string> {
+async function materializeStream(
+    stream: Readable,
+    maxFileBytes: number,
+    ext: string,
+    actorUid: number,
+): Promise<InspectedUpload> {
     const path = join(tmpdir(), `krypton-admin-dropbox-${randomBytes(16).toString('hex')}`);
+    const hash = createHash('sha256');
+    const headerBytes: number[] = [];
+    let headerChecked = false;
     let size = 0;
-    const limiter = new Transform({
+    const inspector = new Transform({
         transform(chunk, _enc, cb) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             size += buf.length;
@@ -388,18 +419,55 @@ async function materializeStream(stream: Readable, maxFileBytes: number): Promis
                 cb(new AdminDropboxFileRejectedError('文件过大'));
                 return;
             }
+            if (headerBytes.length < HEADER_LEN) {
+                takeHeader(buf, headerBytes);
+                if (!headerChecked && headerBytes.length >= HEADER_LEN) {
+                    headerChecked = true;
+                    try {
+                        assertHeaderAllowed(headerBytes, ext);
+                    } catch (err) {
+                        cb(err instanceof Error ? err : new Error(String(err)));
+                        return;
+                    }
+                }
+            }
+            hash.update(buf);
             cb(null, buf);
+        },
+        flush(cb) {
+            if (size <= 0) {
+                cb(new AdminDropboxFileRejectedError('空文件'));
+                return;
+            }
+            if (!headerChecked) {
+                headerChecked = true;
+                try {
+                    assertHeaderAllowed(headerBytes, ext);
+                } catch (err) {
+                    cb(err instanceof Error ? err : new Error(String(err)));
+                    return;
+                }
+            }
+            cb();
         },
     });
     try {
-        await pipeline(stream, limiter, createWriteStream(path));
+        await pipeline(stream, inspector, createWriteStream(path));
     } catch (error) {
-        await unlink(path).catch((cleanupError) => {
-            if (!isNodeErrno(cleanupError, 'ENOENT')) throw cleanupError;
-        });
+        try {
+            await unlinkQuiet(path, actorUid, undefined, size);
+        } catch {
+            // unlinkQuiet already logged temp_cleanup_failed; preserve the original stream/validation error.
+        }
         throw error;
     }
-    return path;
+    return {
+        header: Uint8Array.from(headerBytes),
+        sha256: hash.digest('hex'),
+        size,
+        body: path,
+        ownedTempPath: path,
+    };
 }
 
 function normalizeInput(file: AdminDropboxFileInput): {
@@ -435,7 +503,12 @@ function normalizeInput(file: AdminDropboxFileInput): {
     return { bytes, stream, tempPath, claimedSize };
 }
 
-async function inspectUpload(file: AdminDropboxFileInput, maxFileBytes: number): Promise<InspectedUpload> {
+async function inspectUpload(
+    file: AdminDropboxFileInput,
+    maxFileBytes: number,
+    ext: string,
+    actorUid: number,
+): Promise<InspectedUpload> {
     const input = normalizeInput(file);
     if (input.bytes) {
         const buf = input.bytes;
@@ -444,8 +517,10 @@ async function inspectUpload(file: AdminDropboxFileInput, maxFileBytes: number):
             if (!Number.isInteger(buf.byteLength) || buf.byteLength <= 0) rejectFile('空文件');
             rejectFile('文件过大');
         }
+        const header = buf.subarray(0, Math.min(HEADER_LEN, buf.length));
+        assertHeaderAllowed(header, ext);
         return {
-            header: buf.subarray(0, Math.min(HEADER_LEN, buf.length)),
+            header,
             sha256: createHash('sha256').update(buf).digest('hex'),
             size: buf.byteLength,
             body: buf,
@@ -453,22 +528,23 @@ async function inspectUpload(file: AdminDropboxFileInput, maxFileBytes: number):
         };
     }
     if (input.tempPath) {
-        const inspected = await inspectPath(input.tempPath, maxFileBytes);
+        const inspected = await inspectPath(input.tempPath, maxFileBytes, ext);
         if (input.claimedSize != null && input.claimedSize !== inspected.size) rejectFile('文件大小不一致');
         return { ...inspected, body: input.tempPath, ownedTempPath: null };
     }
     if (input.stream) {
-        const ownedTempPath = await materializeStream(input.stream, maxFileBytes);
-        try {
-            const inspected = await inspectPath(ownedTempPath, maxFileBytes);
-            if (input.claimedSize != null && input.claimedSize !== inspected.size) rejectFile('文件大小不一致');
-            return { ...inspected, body: ownedTempPath, ownedTempPath };
-        } catch (error) {
-            await unlink(ownedTempPath).catch((cleanupError) => {
-                if (!isNodeErrno(cleanupError, 'ENOENT')) throw cleanupError;
-            });
-            throw error;
+        const inspected = await materializeStream(input.stream, maxFileBytes, ext, actorUid);
+        if (input.claimedSize != null && input.claimedSize !== inspected.size) {
+            if (inspected.ownedTempPath) {
+                try {
+                    await unlinkQuiet(inspected.ownedTempPath, actorUid, undefined, inspected.size);
+                } catch {
+                    // unlinkQuiet already logged temp_cleanup_failed; preserve the size mismatch rejection.
+                }
+            }
+            rejectFile('文件大小不一致');
         }
+        return inspected;
     }
     rejectFile('缺少文件内容');
 }
@@ -545,29 +621,33 @@ export async function create(
     const resolvedExpireAt = resolveExpireAt(expireAt, now);
     const resolvedNote = note === undefined ? null : note;
     if (!isValidNote(resolvedNote)) rejectFile('备注过长');
+    const { originalName: prevalidatedName, ext } = assertUploadFilenameAllowed(originalName);
     const maxFileBytes = configuredMaxFileBytes();
-    const inspected = await inspectUpload(file, maxFileBytes);
-    const name = assertUploadAllowed(originalName, inspected.size, maxFileBytes, inspected.header);
-    if (!isSha256Hex(inspected.sha256)) {
-        throw new TypeError('admin dropbox sha256 is invalid');
-    }
-    const _id = new ObjectId();
-    const storagePath = expectedStoragePath(actor.domainId, _id);
-    const doc: AdminDropboxFileDoc = {
-        _id,
-        domainId: actor.domainId,
-        ownerUid: actor._id,
-        originalName: name,
-        storagePath,
-        size: inspected.size,
-        sha256: inspected.sha256,
-        createdAt: now,
-        expireAt: resolvedExpireAt,
-        note: resolvedNote,
-    };
+    const inspected = await inspectUpload(file, maxFileBytes, ext, actor._id);
+    let _id: ObjectId | undefined;
+    let doc!: AdminDropboxFileDoc;
     let inserted = false;
+    let tryFailed = false;
     let cleanupError: unknown = null;
     try {
+        const name = assertUploadAllowed(prevalidatedName, inspected.size, maxFileBytes, inspected.header);
+        if (!isSha256Hex(inspected.sha256)) {
+            throw new TypeError('admin dropbox sha256 is invalid');
+        }
+        _id = new ObjectId();
+        const storagePath = expectedStoragePath(actor.domainId, _id);
+        doc = {
+            _id,
+            domainId: actor.domainId,
+            ownerUid: actor._id,
+            originalName: name,
+            storagePath,
+            size: inspected.size,
+            sha256: inspected.sha256,
+            createdAt: now,
+            expireAt: resolvedExpireAt,
+            note: resolvedNote,
+        };
         await withDropboxLock(dropboxFileLockKey(actor.domainId, String(_id)), async () => {
             logStage('put', actor._id, _id, inspected.size);
             await StorageModel.put(storagePath, inspected.body, actor._id);
@@ -587,18 +667,21 @@ export async function create(
             }
             logStage('insert', actor._id, _id, inspected.size);
         });
+    } catch (error) {
+        tryFailed = true;
+        throw error;
     } finally {
         if (inspected.ownedTempPath) {
             try {
                 await unlinkQuiet(inspected.ownedTempPath, actor._id, _id, inspected.size);
             } catch (error) {
-                // A cleanup failure must not mask the upload failure that caused it,
+                // A cleanup failure must not mask the upload or validation failure that caused it,
                 // and must not fail a request whose document was already stored.
                 cleanupError = error;
             }
         }
     }
-    if (cleanupError && !inserted) throw cleanupError;
+    if (cleanupError && !inserted && !tryFailed) throw cleanupError;
     return doc;
 }
 

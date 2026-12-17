@@ -151,4 +151,41 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
         assert.equal(unstarted.setPoints[3661].rawMax, 25);
         assert.equal(warnLogs.length, 1);
     });
+
+    it('includes pids: pid in default listSetsWithPointEntry filter so Mongo uses the contest pids index', async () => {
+        const dbPath = require.resolve('../src/service/db.ts');
+        const syncPath = require.resolve('../src/lib/set-points-sync.ts');
+        const previousDbCache = require.cache[dbPath];
+        const findFilters: Record<string, unknown>[] = [];
+        require.cache[dbPath] = {
+            id: dbPath,
+            filename: dbPath,
+            loaded: true,
+            exports: {
+                __esModule: true,
+                default: {
+                    collection: () => ({
+                        findOne: async () => ({ docId: 3661, problemKind: 'programming', config: { maxScore: 20 } }),
+                        find: (filter: Record<string, unknown>) => {
+                            findFilters.push(filter);
+                            return { toArray: async () => [] };
+                        },
+                        countDocuments: async () => 0,
+                        updateOne: async () => ({ matchedCount: 0 }),
+                    }),
+                },
+            },
+        } as NodeModule;
+        try {
+            delete require.cache[syncPath];
+            const loaded = require(syncPath) as typeof import('../src/lib/set-points-sync');
+            const result = await loaded.syncUnstartedSetRawMaxForProblem('system', 3661);
+            assert.deepEqual(result, { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] });
+            assert.deepEqual(findFilters, [{ domainId: 'system', docType: 30, pids: 3661, 'setPoints.3661': { $exists: true } }]);
+        } finally {
+            if (previousDbCache) require.cache[dbPath] = previousDbCache;
+            else delete require.cache[dbPath];
+            delete require.cache[syncPath];
+        }
+    });
 });

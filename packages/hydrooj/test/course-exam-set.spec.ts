@@ -17,7 +17,12 @@ let teamMode = false;
 let persists: Array<{ uid: number; team: ObjectId | null; projection: ReturnType<typeof setParticipantProjection> }> = [];
 let projectionCalls = 0;
 let problemKind = 'single';
-const doc = () => ({ domainId: 'course-test', docId: tid, rule: config.purpose, setConfig: config, beginAt, endAt, pids: [1] });
+let extraProblems: Array<{ docId: number; problemKind: string; config: Record<string, unknown> }> = [];
+let setPoints: Record<number, { rawMax: number; points: number; excluded?: true }> | undefined;
+const doc = () => ({
+    domainId: 'course-test', docId: tid, rule: config.purpose, setConfig: config, beginAt, endAt, pids: [1],
+    ...(setPoints ? { setPoints } : {}),
+});
 
 function round(roundNo: number, total: number, state: 'open' | 'closed' = 'closed'): RoundDoc {
     return {
@@ -50,9 +55,14 @@ function loadModule(): typeof import('../src/lib/course-exam-set') {
             }
             if (request === '../model/contest-team') return { getTeamByMember: async () => ({ teamId }) };
             if (request === '../model/problem') {
-                return { __esModule: true, default: { getMulti: () => ({ toArray: async () => [{
-                    docId: 1, problemKind, config: { type: problemKind === 'programming' ? 'default' : 'objective', answers: { main: ['A', 100] } },
-                }] }) } };
+                return { __esModule: true, default: { getMulti: (_domain: string, query?: { docId?: { $in?: number[] } }) => {
+                    const catalog = [
+                        { docId: 1, problemKind, config: { type: problemKind === 'programming' ? 'default' : 'objective', answers: { main: ['A', 100] } } },
+                        ...extraProblems,
+                    ];
+                    const wanted = query?.docId?.$in;
+                    return { toArray: async () => (wanted ? catalog.filter((item) => wanted.includes(item.docId)) : catalog) };
+                } } };
             }
             if (request === '../model/set-round') {
                 return {
@@ -104,6 +114,8 @@ beforeEach(() => {
     projectionCalls = 0;
     teamMode = false;
     problemKind = 'single';
+    extraProblems = [];
+    setPoints = undefined;
 });
 
 describe('configured course rounds', () => {
@@ -208,5 +220,45 @@ describe('configured course rounds', () => {
         assert.equal(await canShowFormalCourseScore(state.tdoc, config, state.chosen, 9, endAt), false);
         config.settings.authorization.defaults.problems = 'hidden';
         assert.equal(await canShowFormalCourseScore(state.tdoc, config, state.chosen, 9, now), false);
+    });
+
+    it('skips excluded problems on unlocked rounds when deciding formal total score visibility', async () => {
+        problemKind = 'single';
+        extraProblems = [{ docId: 2, problemKind: 'programming', config: { type: 'default' } }];
+        setPoints = {
+            1: { rawMax: 100, points: 50, excluded: true },
+            2: { rawMax: 100, points: 50 },
+        };
+        const unlockedRound: RoundDoc = {
+            ...round(1, 50),
+            paperPids: [1, 2],
+        };
+        rounds = [unlockedRound];
+        const state = await loadFormalCourseExamState('course-test', tid, 9, now);
+        // Problem 1 (objective, hidden before end) is excluded on an unlocked round; only problem 2 (programming, visible) counts.
+        assert.equal(await canShowFormalCourseScore(state.tdoc, config, state.chosen, 9, now), true);
+
+        // On a scoreLocked legacy round, excluded problems are NOT skipped.
+        const lockedRound: RoundDoc = {
+            ...unlockedRound,
+            legacy: { sourceRule: 'exam', sourceStatusId: new ObjectId(), missingRounds: 0, incompleteHistory: false, scoreLocked: true },
+        };
+        assert.equal(await canShowFormalCourseScore(state.tdoc, config, lockedRound, 9, now), false);
+
+        // When problem 1 is not excluded, hidden objective problem withholds the total score.
+        setPoints = {
+            1: { rawMax: 100, points: 50 },
+            2: { rawMax: 100, points: 50 },
+        };
+        const nonExcludedState = await loadFormalCourseExamState('course-test', tid, 9, now);
+        assert.equal(await canShowFormalCourseScore(nonExcludedState.tdoc, config, nonExcludedState.chosen, 9, now), false);
+
+        // When every paper problem is excluded on an unlocked round, total visibility matches set-student-state (true).
+        setPoints = {
+            1: { rawMax: 100, points: 50, excluded: true },
+            2: { rawMax: 100, points: 50, excluded: true },
+        };
+        const allExcludedState = await loadFormalCourseExamState('course-test', tid, 9, now);
+        assert.equal(await canShowFormalCourseScore(allExcludedState.tdoc, config, allExcludedState.chosen, 9, now), true);
     });
 });

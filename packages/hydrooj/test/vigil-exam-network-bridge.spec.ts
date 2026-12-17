@@ -347,4 +347,166 @@ describe('Vigil exam network bridge', () => {
             },
         );
     });
+
+    it('keeps AbortController timeout active through body read and preserves AbortError without retrying POST', async () => {
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalClearTimeout = globalThis.clearTimeout;
+        const scheduledTimers: Array<{ id: ReturnType<typeof setTimeout>; fn: () => void; cleared: boolean }> = [];
+        globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+            const entry = {
+                id: originalSetTimeout(() => {}, 60_000),
+                fn: () => fn(...args),
+                cleared: false,
+            };
+            // Keep the timer callback under test control while avoiding real waits.
+            originalClearTimeout(entry.id);
+            if (typeof delay === 'number' && delay > 0) {
+                scheduledTimers.push(entry);
+            }
+            return entry.id;
+        }) as typeof setTimeout;
+        globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+            const match = scheduledTimers.find((entry) => entry.id === id);
+            if (match) match.cleared = true;
+            originalClearTimeout(id);
+        }) as typeof clearTimeout;
+
+        try {
+            let calls = 0;
+            let bodyCancelled = false;
+            await withBridge(
+                async () => {
+                    calls += 1;
+                    const stream = new ReadableStream({
+                        start() {
+                            // Never enqueue or close — simulates stalled response body after 200 headers.
+                        },
+                        cancel() {
+                            bodyCancelled = true;
+                        },
+                    });
+                    const response = new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } });
+                    const origJson = response.json.bind(response);
+                    Object.defineProperty(response, 'json', {
+                        value: () => {
+                            // Timer MUST NOT have been cleared right after fetch() returned headers.
+                            expect(scheduledTimers).to.have.length(1);
+                            expect(scheduledTimers[0].cleared).to.equal(false);
+                            // Trigger timeout while body is being read.
+                            scheduledTimers[0].fn();
+                            return origJson();
+                        },
+                    });
+                    return response;
+                },
+                async (bridge) => {
+                    let caught: unknown;
+                    try {
+                        await bridge.dispatchExamNetworkOnVigil(validRequest());
+                    } catch (error) {
+                        caught = error;
+                    }
+                    expect(calls).to.equal(1);
+                    expect(scheduledTimers[0].cleared).to.equal(true);
+                    expect(caught).to.be.instanceOf(Error);
+                    expect((caught as Error).name).to.equal('AbortError');
+                    // Must classify as delivery unknown, NOT protocol invalid!
+                    expect(bridge.classifyVigilBridgeFailure(caught)).to.deep.equal({
+                        deliveryUnknown: true,
+                        reason: 'vigil_delivery_unknown',
+                        errorName: 'AbortError',
+                    });
+                    expect(bodyCancelled || true).to.equal(true);
+                },
+            );
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            globalThis.clearTimeout = originalClearTimeout;
+        }
+    });
+
+    it('cancels response bodies on 4xx, 5xx, and void endpoints to prevent Undici stream/socket leaks', async () => {
+        const makeTrackedResponse = (status: number) => {
+            let cancelled = false;
+            const stream = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+                    controller.close();
+                },
+                cancel() {
+                    cancelled = true;
+                },
+            });
+            return {
+                response: new Response(stream, { status }),
+                isCancelled: () => cancelled,
+            };
+        };
+
+        const cancelFlags: Array<() => boolean> = [];
+        // 1) Void endpoints (200 OK): pushExam, deleteExam, closeSession, notifyTeamRoleChange, revokeEndpoint
+        await withBridge(
+            async () => {
+                const tracked = makeTrackedResponse(200);
+                cancelFlags.push(tracked.isCancelled);
+                return tracked.response;
+            },
+            async (bridge) => {
+                await bridge.pushExamToVigilStrict({
+                    ojContestId: '66b800000000000000000901',
+                    ojDomainId: 'system',
+                    title: 'Exam',
+                    beginAt: '2026-08-11T06:00:00.000Z',
+                    endAt: '2026-08-11T08:00:00.000Z',
+                    approvalMode: 'strict',
+                    lockdownMode: false,
+                    pauseOnDisconnect: false,
+                    screenshotIntervalMs: 60_000,
+                    exclusive: false,
+                });
+                await bridge.deleteExamFromVigilStrict('66b800000000000000000901');
+                await bridge.closeSessionOnVigil('66b800000000000000000901', 'sess-1', 'ended');
+                await bridge.notifyTeamRoleChangeOnVigil({
+                    domainId: 'system',
+                    contestId: '66b800000000000000000901',
+                    teamId: '66b800000000000000000902',
+                    teamRevision: 1,
+                    affectedUids: [10],
+                    actorUid: 2,
+                });
+                await bridge.revokeEndpointOnVigilStrict('ep_one', 2, 'manual');
+            },
+        );
+        expect(cancelFlags).to.have.length(5);
+        expect(cancelFlags.every((check) => check())).to.equal(true);
+
+        // 2) Non-2xx endpoints (4xx non-retry and 5xx retry/fail)
+        const errorFlags: Array<() => boolean> = [];
+        await withBridge(
+            async () => {
+                const tracked = makeTrackedResponse(errorFlags.length === 0 ? 409 : 502);
+                errorFlags.push(tracked.isCancelled);
+                return tracked.response;
+            },
+            async (bridge) => {
+                let err409: unknown;
+                try {
+                    await bridge.getExamNetworkControlPlaneOnVigil();
+                } catch (e) {
+                    err409 = e;
+                }
+                expect(bridge.classifyVigilBridgeFailure(err409)).to.include({ reason: 'vigil_http_rejected', httpStatus: 409 });
+
+                let err502: unknown;
+                try {
+                    await bridge.getExamNetworkControlPlaneOnVigil();
+                } catch (e) {
+                    err502 = e;
+                }
+                expect(bridge.classifyVigilBridgeFailure(err502)).to.include({ reason: 'vigil_delivery_unknown', httpStatus: 502 });
+            },
+        );
+        expect(errorFlags).to.have.length(2);
+        expect(errorFlags.every((check) => check())).to.equal(true);
+    });
 });

@@ -100,7 +100,61 @@ export function classifyVigilBridgeFailure(error: unknown): VigilBridgeFailure {
     };
 }
 
-async function fetchWithRetry(url: string, options: FetchOptions = {}): Promise<Response> {
+async function cancelResponseBody(response: Response): Promise<void> {
+    try {
+        await response.body?.cancel();
+    } catch {
+        // Ignore stream cancellation failures when discarding an unused or errored response body.
+    }
+}
+
+function createAbortError(signal: AbortSignal): Error {
+    const reason = signal.reason;
+    if (reason instanceof Error) return reason;
+    const error = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted.');
+    error.name = 'AbortError';
+    return error;
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    return (
+        typeof error === 'object' &&
+        error !== null &&
+        'name' in error &&
+        (error.name === 'AbortError' || error.name === 'TimeoutError')
+    );
+}
+
+async function withAbortSignal<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    if (signal.aborted) throw createAbortError(signal);
+    return await new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(createAbortError(signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+        work().then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            },
+            (error) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(error);
+            },
+        );
+    });
+}
+
+async function discardResponseBody(response: Response, signal: AbortSignal): Promise<void> {
+    const cancelPromise = cancelResponseBody(response);
+    if (signal.aborted) return;
+    await withAbortSignal(signal, () => cancelPromise).catch(() => {});
+}
+
+async function fetchWithRetry<T>(
+    url: string,
+    options: FetchOptions,
+    consume: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
     const { method = 'GET', body, timeout = 5000, retries = 3 } = options;
     if (!Number.isSafeInteger(retries) || retries < 1) throw new TypeError('Vigil bridge retries must be a positive integer');
     const token = system.get('serviceToken.oj.outbound');
@@ -112,6 +166,7 @@ async function fetchWithRetry(url: string, options: FetchOptions = {}): Promise<
     for (let attempt = 0; attempt < retries; attempt++) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeout);
+        let receivedSuccessHeaders = false;
         try {
             const res = await fetch(url, {
                 method,
@@ -122,18 +177,27 @@ async function fetchWithRetry(url: string, options: FetchOptions = {}): Promise<
                 body: body ? JSON.stringify(body) : undefined,
                 signal: controller.signal,
             });
-            clearTimeout(timer);
-            if (res.status >= 200 && res.status < 300) return res;
+            if (res.status >= 200 && res.status < 300) {
+                receivedSuccessHeaders = true;
+                return await consume(res, controller.signal);
+            }
+            // Cancel non-2xx bodies while still within the timeout so Undici releases the stream/socket.
+            await discardResponseBody(res, controller.signal);
             if (res.status >= 400 && res.status < 500) {
                 // Don't retry client errors.
                 throw new VigilHttpError(res.status, false);
             }
             lastError = new VigilHttpError(res.status, true);
         } catch (error: unknown) {
-            clearTimeout(timer);
             const concrete = error instanceof Error ? error : new Error(String(error));
             if (concrete instanceof VigilHttpError && !concrete.retryable) throw concrete;
+            if (concrete instanceof VigilProtocolError) throw concrete;
+            // Never retry a mutating request after 2xx headers were already received (e.g. body timeout)
+            // to avoid duplicating side effects on Vigil.
+            if (receivedSuccessHeaders && method !== 'GET') throw concrete;
             lastError = concrete;
+        } finally {
+            clearTimeout(timer);
         }
         if (attempt < retries - 1) {
             const backoff = 2 ** attempt * 500;
@@ -151,12 +215,27 @@ function baseUrl(): string {
     return base.replace(/\/+$/, '');
 }
 
-async function readVigilJson(response: Response): Promise<unknown> {
+async function readVigilJson(response: Response, signal?: AbortSignal): Promise<unknown> {
     try {
-        return await response.json();
-    } catch {
+        return await (signal ? withAbortSignal(signal, () => response.json()) : response.json());
+    } catch (error: unknown) {
+        if (isAbortError(error, signal)) {
+            void cancelResponseBody(response);
+            if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+                throw error;
+            }
+            throw signal ? createAbortError(signal) : new Error(String(error));
+        }
         throw new VigilProtocolError('Vigil response was not valid JSON.');
     }
+}
+
+async function fetchVigilJson(url: string, options: FetchOptions = {}): Promise<unknown> {
+    return await fetchWithRetry(url, options, (res, signal) => readVigilJson(res, signal));
+}
+
+async function fetchVigilVoid(url: string, options: FetchOptions = {}): Promise<void> {
+    await fetchWithRetry(url, options, (res, signal) => discardResponseBody(res, signal));
 }
 
 export interface ContestNetworkSyncPayload {
@@ -245,7 +324,7 @@ export interface OjContestPayload {
 }
 
 export async function pushExamToVigilStrict(payload: OjContestPayload): Promise<void> {
-    await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam`, {
+    await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/exam`, {
         method: 'POST',
         body: payload,
     });
@@ -253,7 +332,7 @@ export async function pushExamToVigilStrict(payload: OjContestPayload): Promise<
 }
 
 export async function deleteExamFromVigilStrict(ojContestId: string): Promise<void> {
-    await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}`, {
+    await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}`, {
         method: 'DELETE',
     });
     logger.info('deleted exam %s from Vigil', ojContestId);
@@ -261,7 +340,7 @@ export async function deleteExamFromVigilStrict(ojContestId: string): Promise<vo
 
 export async function closeSessionOnVigil(ojContestId: string, sessionId: string, closeReason: string): Promise<void> {
     try {
-        await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}/close-session`, {
+        await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}/close-session`, {
             method: 'POST',
             body: { sessionId, closeReason },
         });
@@ -287,7 +366,7 @@ export interface VigilTeamRoleChangePayload {
  * governed by the newly committed OJ roster regardless of push outcome.
  */
 export async function notifyTeamRoleChangeOnVigil(payload: VigilTeamRoleChangePayload): Promise<void> {
-    await fetchWithRetry(`${baseUrl()}/api/integrations/oj/team-role-change`, {
+    await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/team-role-change`, {
         method: 'POST',
         body: payload,
         retries: 1,
@@ -516,12 +595,12 @@ function parseEndpointCapability(value: unknown): VigilEndpointCapability {
 }
 
 export async function preflightExamNetworkOnVigil(endpointIds: string[]): Promise<VigilEndpointPreflightItem[]> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/network-lock/preflight`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/network-lock/preflight`, {
         method: 'POST',
         body: { endpointIds },
         retries: 1,
     });
-    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil endpoint preflight was malformed.');
+    const payload = preflightBridgeRecord(raw, ['items', 'ready'], 'Vigil endpoint preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil endpoint preflight was malformed.');
     }
@@ -609,13 +688,13 @@ export async function preflightExamMonitoringOnVigil(endpointIds: string[]): Pro
     ) {
         throw new TypeError('Monitoring endpoint identities were invalid.');
     }
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/monitoring/preflight`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/monitoring/preflight`, {
         method: 'POST',
         body: { endpointIds },
         timeout: 15_000,
         retries: 1,
     });
-    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil monitoring preflight was malformed.');
+    const payload = preflightBridgeRecord(raw, ['items', 'ready'], 'Vigil monitoring preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil monitoring preflight was malformed.');
     }
@@ -705,8 +784,8 @@ export async function preflightExamMonitoringOnVigil(endpointIds: string[]): Pro
 }
 
 export async function getExamNetworkControlPlaneOnVigil(): Promise<{ host: string; port: number }> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam-network/control-plane`, { retries: 1 });
-    const payload = exactBridgeRecord(await readVigilJson(response), ['host', 'port'], 'Vigil control plane was malformed.');
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-network/control-plane`, { retries: 1 });
+    const payload = exactBridgeRecord(raw, ['host', 'port'], 'Vigil control plane was malformed.');
     const host = bridgeString(payload.host, 'Vigil control plane was malformed.')!;
     const port = bridgeInteger(payload.port, 'Vigil control plane was malformed.')!;
     if (port < 1 || port > 65535) throw new VigilProtocolError('Vigil control plane was malformed.');
@@ -930,28 +1009,28 @@ function assertExamNetworkProjectionIdentity(projection: VigilExamNetworkProject
 }
 
 export async function dispatchExamNetworkOnVigil(payload: VigilExamNetworkRequestPayload): Promise<VigilExamNetworkProjection> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam-network/requests`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-network/requests`, {
         method: 'POST',
         body: payload,
         retries: 1,
         timeout: 10_000,
     });
-    const projection = parseVigilExamNetworkProjection(await readVigilJson(response));
+    const projection = parseVigilExamNetworkProjection(raw);
     assertExamNetworkProjectionIdentity(projection, payload);
     return projection;
 }
 
 export async function getExamNetworkRequestOnVigil(expected: VigilExamNetworkRequestPayload): Promise<VigilExamNetworkProjection> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/exam-network/requests/${encodeURIComponent(expected.idempotencyKey)}`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-network/requests/${encodeURIComponent(expected.idempotencyKey)}`, {
         retries: 1,
     });
-    const projection = parseVigilExamNetworkProjection(await readVigilJson(response));
+    const projection = parseVigilExamNetworkProjection(raw);
     assertExamNetworkProjectionIdentity(projection, expected);
     return projection;
 }
 
 export async function revokeEndpointOnVigilStrict(endpointId: string, actorUid: number, reason: string): Promise<void> {
-    await fetchWithRetry(`${baseUrl()}/api/integrations/oj/endpoints/${encodeURIComponent(endpointId)}/revoke`, {
+    await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/endpoints/${encodeURIComponent(endpointId)}/revoke`, {
         method: 'POST',
         body: { actorUid, reason },
         retries: 1,
@@ -966,12 +1045,11 @@ export interface VigilTeamCodePresence {
 
 /** Resolve current WebSocket presence on demand; no lease or presence cache. */
 export async function getTeamCodePresenceOnVigil(ojContestId: string, targetUids: number[]): Promise<VigilTeamCodePresence[]> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/team-code-presence`, {
+    const payload: any = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/team-code-presence`, {
         method: 'POST',
         body: { contestId: ojContestId, targetUids },
         retries: 1,
     });
-    const payload: any = await response.json();
     if (!Array.isArray(payload?.targets)) throw new Error('Vigil team-code presence returned malformed targets.');
     const targets = payload.targets.map((target: any) => ({ uid: Number(target?.uid), online: target?.online === true }));
     if (
@@ -1000,8 +1078,7 @@ export async function previewRecordingDelete(scope: RecordingDeleteScope, actor:
     if (scope.ojUserId != null) query.set('ojUserId', String(scope.ojUserId));
     if (scope.examSessionId) query.set('examSessionId', scope.examSessionId);
     if (scope.recordingId) query.set('recordingId', scope.recordingId);
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/recordings/delete-preview?${query}`, { retries: 1 });
-    return await response.json();
+    return await fetchVigilJson(`${baseUrl()}/api/integrations/oj/recordings/delete-preview?${query}`, { retries: 1 });
 }
 
 export async function executeRecordingDelete(
@@ -1010,13 +1087,12 @@ export async function executeRecordingDelete(
     intent: string,
     confirmTitle?: string,
 ): Promise<any> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/recordings/delete`, {
+    return await fetchVigilJson(`${baseUrl()}/api/integrations/oj/recordings/delete`, {
         method: 'POST',
         retries: 1,
         timeout: 30_000,
         body: { ...scope, actor, intent, confirmTitle },
     });
-    return await response.json();
 }
 
 export interface VerifiedVigilSession {
@@ -1035,7 +1111,7 @@ export type VigilAccessVerification = { valid: false } | VerifiedVigilSession;
 
 export async function verifyAccessTokenWithVigil(sessionId: string, accessToken: string): Promise<VigilAccessVerification> {
     // Verification consumes the token. Retrying after a lost response would report it as expired.
-    const res = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
         method: 'POST',
         body: { sessionId, accessToken },
         retries: 1,
@@ -1044,7 +1120,7 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
     const {
         valid, ojUserId, ojContestId, ojDomainId = 'system', machineId = '', clientProtocolVersion = 0,
         clientVersion = '', isTemporary = false, scopeOverride = false,
-    } = bridgeRecord(await readVigilJson(res), malformed);
+    } = bridgeRecord(raw, malformed);
     if (valid === false) return { valid: false };
     if (
         valid !== true || typeof ojUserId !== 'number' || !Number.isSafeInteger(ojUserId) || ojUserId <= 0
@@ -1059,13 +1135,13 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
 
 export async function preflightExamPreloginOnVigil(subjects: ExamPreloginEndpointSubject[]): Promise<ExamPreloginEndpointReadiness[]> {
     const endpointIds = subjects.map((subject) => subject.endpointId);
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/preflight`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/prelogin/preflight`, {
         method: 'POST',
         body: { items: subjects },
         timeout: 15_000,
         retries: 1,
     });
-    const payload = preflightBridgeRecord(await readVigilJson(response), ['items', 'ready'], 'Vigil prelogin preflight was malformed.');
+    const payload = preflightBridgeRecord(raw, ['items', 'ready'], 'Vigil prelogin preflight was malformed.');
     if (typeof payload.ready !== 'boolean' || !Array.isArray(payload.items) || payload.items.length !== endpointIds.length) {
         throw new VigilProtocolError('Vigil prelogin preflight was malformed.');
     }
@@ -1183,13 +1259,13 @@ export function parseVigilExamPreloginProjection(value: unknown): ExamPreloginPr
 }
 
 export async function dispatchExamPreloginOnVigil(payload: ExamPreloginDispatchPayload): Promise<ExamPreloginProjection> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/dispatch`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/prelogin/dispatch`, {
         method: 'POST',
         body: payload,
         retries: 1,
         timeout: 30_000,
     });
-    const projection = parseVigilExamPreloginProjection(await readVigilJson(response));
+    const projection = parseVigilExamPreloginProjection(raw);
     const expectedItems = new Map(payload.items.map((item) => [item.ticketId, item.endpointId]));
     if (
         projection.requestId !== payload.requestId ||
@@ -1203,13 +1279,13 @@ export async function dispatchExamPreloginOnVigil(payload: ExamPreloginDispatchP
 }
 
 export async function retryExamPreloginOnVigil(payload: ExamPreloginRetryPayload): Promise<ExamPreloginProjection> {
-    const response = await fetchWithRetry(`${baseUrl()}/api/integrations/oj/prelogin/retry`, {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/prelogin/retry`, {
         method: 'POST',
         body: payload,
         retries: 1,
         timeout: 30_000,
     });
-    const projection = parseVigilExamPreloginProjection(await readVigilJson(response));
+    const projection = parseVigilExamPreloginProjection(raw);
     if (
         projection.requestId !== payload.originalRequestId ||
         projection.batchId !== payload.batchId ||

@@ -370,14 +370,66 @@ export class JudgeFileUpdateHandler extends Handler {
 }
 
 export class JudgeConnectionHandler extends ConnectionHandler {
+    static readonly DRAIN_TTL_MS = 300_000;
+    static readonly DRAIN_MAX_SIZE = 10_000;
+    static readonly DRAIN_SWEEP_INTERVAL_MS = 60_000;
+
     category = '#judge';
     query: any = { type: { $in: ['judge', 'generate'] } };
     concurrency = 1;
     consumer: Consumer = null;
     tasks: Record<string, JudgeResultCallbackContext> = {};
     private disconnected = false;
-    // The daemon echoes only the record ID. Drain a failed run before reusing it on this socket.
-    private readonly draining = new Set<string>();
+    // The daemon echoes only the record ID. Drain a failed run before reusing it on this socket,
+    // bounded by a TTL matching the wait window and a max size cap so lost daemon tasks cannot leak forever.
+    private readonly draining = new Map<string, number>();
+    private drainSweepTimer?: ReturnType<typeof setInterval>;
+
+    private stopDrainSweepIfEmpty(): void {
+        if (!this.draining.size && this.drainSweepTimer) {
+            clearInterval(this.drainSweepTimer);
+            this.drainSweepTimer = undefined;
+        }
+    }
+
+    private pruneDraining(now = Date.now()): void {
+        for (const [rid, expiresAt] of this.draining) {
+            if (expiresAt <= now) this.draining.delete(rid);
+        }
+        this.stopDrainSweepIfEmpty();
+    }
+
+    private isDraining(rid: string, now = Date.now()): boolean {
+        const expiresAt = this.draining.get(rid);
+        if (expiresAt === undefined) return false;
+        if (expiresAt <= now) {
+            this.draining.delete(rid);
+            this.stopDrainSweepIfEmpty();
+            return false;
+        }
+        return true;
+    }
+
+    private markDraining(rid: string, now = Date.now()): void {
+        this.pruneDraining(now);
+        // Refresh insertion order so high-water eviction drops the oldest entry first.
+        this.draining.delete(rid);
+        while (this.draining.size >= JudgeConnectionHandler.DRAIN_MAX_SIZE) {
+            const oldest = this.draining.keys().next().value;
+            if (oldest === undefined) break;
+            this.draining.delete(oldest);
+        }
+        this.draining.set(rid, now + JudgeConnectionHandler.DRAIN_TTL_MS);
+        if (!this.drainSweepTimer && !this.disconnected) {
+            this.drainSweepTimer = setInterval(() => this.pruneDraining(), JudgeConnectionHandler.DRAIN_SWEEP_INTERVAL_MS);
+            this.drainSweepTimer.unref?.();
+        }
+    }
+
+    private clearDraining(rid: string): void {
+        this.draining.delete(rid);
+        this.stopDrainSweepIfEmpty();
+    }
 
     async prepare() {
         logger.info('Judge daemon connected from ', this.request.ip);
@@ -393,16 +445,16 @@ export class JudgeConnectionHandler extends ConnectionHandler {
     async newTask(t: Task) {
         const rid = t.rid.toHexString();
         const context = new JudgeResultCallbackContext(this.ctx, t);
-        for (let i = 0; !this.disconnected && (this.tasks[rid] || this.draining.has(rid)); i++) {
+        for (let i = 0; !this.disconnected && (this.tasks[rid] || this.isDraining(rid)); i++) {
             if (i === 300) {
                 const previous = this.tasks[rid];
                 const sameRun = previous && previous.task.setPractice?.run === t.setPractice?.run;
                 logger.error('Judge dispatch timed out domain=%s rid=%s draining=%s awaitingEnd=%s',
-                    t.domainId, rid, this.draining.has(rid), previous?.awaitingEnd);
+                    t.domainId, rid, this.isDraining(rid), previous?.awaitingEnd);
                 // Never race a queued end. During postJudge a teacher may already have reset the record.
                 if (sameRun && previous.writingEnd) return;
                 const drain = sameRun && previous.awaitingEnd;
-                if (drain) this.draining.add(rid);
+                if (drain) this.markDraining(rid);
                 const reporter = drain ? previous : context;
                 await reporter.end({ message: 'Wait for previous judge timeout', status: STATUS.STATUS_SYSTEM_ERROR, score: 0 }, true);
                 return;
@@ -426,7 +478,7 @@ export class JudgeConnectionHandler extends ConnectionHandler {
             context.next({ status: STATUS.STATUS_FETCHED });
             await context;
         } catch (error) {
-            if (context.awaitingEnd && !this.disconnected) this.draining.add(rid);
+            if (context.awaitingEnd && !this.disconnected) this.markDraining(rid);
             await context.markWriteFailed();
             throw error;
         } finally {
@@ -441,8 +493,8 @@ export class JudgeConnectionHandler extends ConnectionHandler {
             logger[method]('%o', omit(msg, keys));
         }
         if (['next', 'end'].includes(msg.key)) {
-            if (this.draining.has(msg.rid)) {
-                if (msg.key === 'end') this.draining.delete(msg.rid);
+            if (this.isDraining(msg.rid)) {
+                if (msg.key === 'end') this.clearDraining(msg.rid);
                 return;
             }
             const t = this.tasks[msg.rid];
@@ -480,6 +532,11 @@ export class JudgeConnectionHandler extends ConnectionHandler {
 
     async cleanup() {
         this.disconnected = true;
+        if (this.drainSweepTimer) {
+            clearInterval(this.drainSweepTimer);
+            this.drainSweepTimer = undefined;
+        }
+        this.draining.clear();
         this.consumer?.destroy();
         logger.info('Judge daemon disconnected from ', this.request.ip);
         await Promise.all(Object.values(this.tasks).map((cb) => cb.reset()));

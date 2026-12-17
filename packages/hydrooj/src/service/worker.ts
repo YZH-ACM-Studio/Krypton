@@ -17,6 +17,7 @@ export default class WorkerService extends Service {
     consuming = true;
     running = null;
     promise: Promise<any> = null;
+    taskTimeoutMs = 1200000;
     coll = db.collection('schedule');
 
     constructor(ctx: Context) {
@@ -82,15 +83,25 @@ export default class WorkerService extends Service {
                 this.running = doc;
                 this.ctx.logger.debug('Worker task: %o', doc);
                 const start = Date.now();
-                this.promise = Promise.race([
-                    this.handlers[doc.subType](doc).catch((e) => {
+                let timer: ReturnType<typeof setTimeout> | null = null;
+                try {
+                    const timeoutPromise = new Promise<void>((resolve) => {
+                        timer = setTimeout(resolve, this.taskTimeoutMs);
+                        timer.unref?.();
+                    });
+                    const taskPromise = Promise.resolve(this.handlers[doc.subType](doc)).catch((e) => {
                         this.ctx.logger.error('Worker task fail: ', e);
                         this.ctx.logger.error('%o', doc);
-                    }),
-                    sleep(1200000),
-                ]);
-
-                await this.promise;
+                    });
+                    this.promise = Promise.race([taskPromise, timeoutPromise]);
+                    await this.promise;
+                } finally {
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    this.promise = null;
+                }
                 const spent = Date.now() - start;
                 if (spent > 500) this.ctx.logger.warn('Slow worker task (%d ms): %o', spent, doc);
                 this.running = null;

@@ -581,4 +581,43 @@ describe('training edit handler', () => {
         }
         expect(addCalls.length).to.equal(0);
     });
+
+    it('rejects 2-node and 3-node prerequisite cycles in training DAG while allowing diamond DAGs', async () => {
+        const handler = makeHandler(true);
+        const twoNodeCycle = await capture(postTraining(handler, {
+            title: '环练习',
+            dag: dagJson([
+                stage({ _id: 1, title: '阶段一', requireNids: [2], pids: [] }),
+                stage({ _id: 2, title: '阶段二', requireNids: [1], pids: [] }),
+            ]),
+        }));
+        expect(twoNodeCycle).to.be.instanceOf(ValidationError);
+        expect((twoNodeCycle as InstanceType<typeof ValidationError>).params[0]).to.equal('dag');
+        expect((twoNodeCycle as InstanceType<typeof ValidationError>).params[2]).to.equal('练习阶段数据无效。');
+        expect(addCalls.length).to.equal(0);
+
+        const threeNodeCycle = await capture(postTraining(handler, {
+            title: '三元环练习',
+            dag: dagJson([
+                stage({ _id: 1, title: '阶段一', requireNids: [3], pids: [] }),
+                stage({ _id: 2, title: '阶段二', requireNids: [1], pids: [] }),
+                stage({ _id: 3, title: '阶段三', requireNids: [2], pids: [] }),
+            ]),
+        }));
+        expect(threeNodeCycle).to.be.instanceOf(ValidationError);
+        expect((threeNodeCycle as InstanceType<typeof ValidationError>).params[2]).to.equal('练习阶段数据无效。');
+        expect(addCalls.length).to.equal(0);
+
+        const diamond = await capture(postTraining(handler, {
+            title: '菱形练习',
+            dag: dagJson([
+                stage({ _id: 1, title: '基础', requireNids: [], pids: [] }),
+                stage({ _id: 2, title: '分支A', requireNids: [1], pids: [] }),
+                stage({ _id: 3, title: '分支B', requireNids: [1], pids: [] }),
+                stage({ _id: 4, title: '汇总', requireNids: [2, 3], pids: [] }),
+            ]),
+        }));
+        expect(diamond, failureDetail(diamond)).to.equal(undefined);
+        expect(addCalls.length).to.equal(1);
+    });
 });

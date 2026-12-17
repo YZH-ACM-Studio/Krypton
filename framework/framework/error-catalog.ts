@@ -3708,6 +3708,8 @@ const CHINESE_ERROR_MESSAGE_ENGLISH_TRANSLATIONS: Readonly<Record<string, string
     '无效的用户 ID。': 'Invalid user ID.',
     '该账号仍拥有题目、比赛/作业、训练/课程或讨论节点等共享资产，请先转移所有权后再删除账号。':
         'This account still owns shared assets such as problems, contests/homework, courses/trainings, or discussion nodes. Transfer ownership before deleting the account.',
+    '评测状态同步失败（{0}），请打开提交记录查看最新结果。': 'Failed to sync judging status ({0}). Open Submissions to check the latest result.',
+    '评测等待超时，请打开提交记录查看最新结果。': 'Timed out waiting for judging. Open Submissions to check the latest result.',
 });
 
 export const ERROR_MESSAGE_TRANSLATIONS: Readonly<Record<string, ErrorMessageTranslation>> = Object.freeze({

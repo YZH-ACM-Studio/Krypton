@@ -470,6 +470,32 @@ describe('attach problem set to a course chapter', { concurrency: false }, () =>
         expectUntouched(before, course);
     });
 
+    it('rejects stage ids whose prerequisite closure contains a cycle or missing dependency', async () => {
+        const course = makeCourse([chapter(1, '第一章'), chapter(2, '第二章')]);
+        const cyclicSet = makeSet(ownerId);
+        cyclicSet.dag = [
+            { _id: 1, title: '阶段一', requireNids: [2], pids: [1] },
+            { _id: 2, title: '阶段二', requireNids: [1], pids: [2] },
+        ];
+        const before = course.dag.map((node) => view(node));
+        const handler = makeHandler(ownerUser(), course, { json: true });
+        const cycleError = await rejection(() => attach({ handler, course, problemSet: cyclicSet, chapterId: 2, stageIds: [1] }));
+        expect(cycleError).to.be.instanceOf(ValidationError);
+        expect((cycleError as InstanceType<typeof ValidationError>).params[0]).to.equal('stageIds');
+        expect((cycleError as InstanceType<typeof ValidationError>).params[2]).to.equal('练习阶段数据无效。');
+        expectUntouched(before, course);
+
+        const brokenPrereqSet = makeSet(ownerId);
+        brokenPrereqSet.dag = [
+            { _id: 1, title: '阶段一', requireNids: [999], pids: [1] },
+        ];
+        const brokenError = await rejection(() => attach({ handler, course, problemSet: brokenPrereqSet, chapterId: 2, stageIds: [1] }));
+        expect(brokenError).to.be.instanceOf(ValidationError);
+        expect((brokenError as InstanceType<typeof ValidationError>).params[0]).to.equal('stageIds');
+        expect((brokenError as InstanceType<typeof ValidationError>).params[2]).to.equal('选择的阶段不在这个题目集里。');
+        expectUntouched(before, course);
+    });
+
     it('calls back for an html request after writing the chapter', async () => {
         const referer = '/course/back';
         const course = makeCourse([chapter(1, '第一章'), chapter(2, '第二章'), chapter(3, '第三章')]);

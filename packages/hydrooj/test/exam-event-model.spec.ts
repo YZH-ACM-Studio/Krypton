@@ -150,11 +150,12 @@ describe('ExamEvent canonical model', () => {
             'examEventOwner',
             'examEventCollaborator',
             'examEventContest',
+            'examEventDomainUpdatedAt',
         ]);
-        expect(events.indexes.at(-1)?.options).to.deep.equal({
-            name: 'examEventContest',
-        });
-        expect(events.indexes.at(-1)?.key).to.deep.equal({ domainId: 1, contestId: 1, updatedAt: -1 });
+        const contestIndex = events.indexes.find((entry) => entry.options.name === 'examEventContest');
+        expect(contestIndex?.key).to.deep.equal({ domainId: 1, contestId: 1, updatedAt: -1 });
+        const domainUpdatedIndex = events.indexes.find((entry) => entry.options.name === 'examEventDomainUpdatedAt');
+        expect(domainUpdatedIndex?.key).to.deep.equal({ domainId: 1, updatedAt: -1 });
 
         const event = await service.create(createInput());
         expect(event).to.include({ lifecycle: 'draft', revision: 1, auditRef: `exam-event:${event._id}:1` });

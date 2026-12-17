@@ -68,7 +68,7 @@ async function _parseDagJson(domainId: string, _dag: string): Promise<Tdoc['dag'
         assert(dag.length, 'must have at least one node');
         assert(dag.length === ids.size, '_id must be unique');
         for (const node of dag) {
-            assert(node._id, 'each node should have a _id');
+            assert(node._id && Number.isFinite(+node._id), 'each node should have a _id');
             assert(typeof node.title === 'string', 'each node shoule have a title');
             assert(node.requireNids instanceof Array);
             assert(node.pids instanceof Array);
@@ -81,12 +81,31 @@ async function _parseDagJson(domainId: string, _dag: string): Promise<Tdoc['dag'
             const newNode = {
                 _id: +node._id,
                 title: node.title,
-                requireNids: Array.from(new Set(node.requireNids)),
+                requireNids: Array.from(new Set(node.requireNids.map((nid: unknown) => +nid))),
                 pids: normalizeProblemDocIds(node.pids),
             };
             parsed.push(newNode);
         }
+        const byId = new Map<number, (typeof parsed)[number]>();
+        for (const node of parsed) {
+            assert(!byId.has(node._id), '_id must be unique');
+            byId.set(node._id, node);
+        }
+        // Full directed-graph cycle check (3-color DFS) rejects arbitrary 2+ node prerequisite cycles.
+        const state = new Map<number, 1 | 2>();
+        const visit = (id: number) => {
+            const current = state.get(id);
+            if (current === 2) return;
+            if (current === 1) throw new ValidationError('dag', null, localizedErrorText`练习阶段数据无效。`);
+            state.set(id, 1);
+            const node = byId.get(id);
+            if (!node) throw new ValidationError('dag', null, localizedErrorText`练习阶段数据无效。`);
+            for (const required of node.requireNids) visit(required);
+            state.set(id, 2);
+        };
+        for (const node of parsed) visit(node._id);
     } catch (e) {
+        if (e instanceof ValidationError) throw e;
         throw localizeErrorParameter(new ValidationError('dag', null, e.message), 2, 'The training structure is invalid: {0}', e.message);
     }
     return parsed;

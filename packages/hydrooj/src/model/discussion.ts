@@ -14,6 +14,7 @@ import { assertSetDiscussion, isSetManager } from '../lib/set-permissions';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { decideContainerVisibility } from '../lib/container-visibility';
 import * as document from './document';
+import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 import problem from './problem';
 import { assertHomeworkAccess, canBypassHomeworkAccess } from './homework-access';
 import { problemSetAccessService } from './problem-set-access';
@@ -132,25 +133,44 @@ export function inc(domainId: string, did: ObjectId, key: NumberKeys<DiscussionD
 }
 
 export async function del(domainId: string, did: ObjectId): Promise<void> {
-    const [ddoc, drdocs] = (await Promise.all([
+    const [ddoc, drdocs] = await Promise.all([
         document.get(domainId, document.TYPE_DISCUSSION, did),
         document
             .getMulti(domainId, document.TYPE_DISCUSSION_REPLY, {
                 parentType: document.TYPE_DISCUSSION,
                 parentId: did,
             })
-            .project({ _id: 1, 'reply._id': 1 })
+            .project<{ _id: ObjectId; docId?: ObjectId; reply?: Array<{ _id: ObjectId }> }>({ _id: 1, docId: 1, 'reply._id': 1 })
             .toArray(),
-    ])) as any;
-    (await Promise.all([
+    ]);
+    const historyIdsByKey = new Map<string, ObjectId>();
+    const addHistoryId = (id: ObjectId | undefined | null) => {
+        if (id) historyIdsByKey.set(String(id), id);
+    };
+    if (ddoc?._id) addHistoryId(ddoc._id);
+    if (ddoc?.docId) addHistoryId(ddoc.docId);
+    addHistoryId(did);
+    const drids: ObjectId[] = [];
+    for (const drdoc of drdocs) {
+        addHistoryId(drdoc._id);
+        if (drdoc.docId) addHistoryId(drdoc.docId);
+        drids.push(drdoc.docId ?? drdoc._id);
+        for (const tail of drdoc.reply || []) addHistoryId(tail._id);
+    }
+    const historyDocIds = Array.from(historyIdsByKey.values());
+    const ops: Promise<unknown>[] = [
+        // document.deleteOne already deletes matching document.status rows for TYPE_DISCUSSION.
         document.deleteOne(domainId, document.TYPE_DISCUSSION, did),
         document.deleteMulti(domainId, document.TYPE_DISCUSSION_REPLY, {
             parentType: document.TYPE_DISCUSSION,
             parentId: did,
         }),
-        document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION, { docId: did }),
-        coll.deleteMany({ domainId, docId: { $in: [ddoc._id, ...(drdocs.reply?.map((i) => i._id) || [])] } }),
-    ])) as any;
+        coll.deleteMany({ domainId, docId: { $in: historyDocIds } }),
+    ];
+    if (drids.length) {
+        ops.push(document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION_REPLY, { docId: { $in: drids } }));
+    }
+    await Promise.all(ops);
 }
 
 export function count(domainId: string, query: Filter<DiscussionDoc>) {
@@ -507,22 +527,56 @@ export function checkVNodeVisibility(type: number, vnode: any, user: User) {
 }
 
 export function apply(ctx: Context) {
+    ctx.on('domain/delete', (domainId: string) =>
+        settleDomainCleanupOperations(domainId, [
+            () => document.deleteMulti(domainId, document.TYPE_DISCUSSION),
+            () => document.deleteMulti(domainId, document.TYPE_DISCUSSION_REPLY),
+            () => document.deleteMulti(domainId, document.TYPE_DISCUSSION_NODE),
+            () => document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION),
+            () => document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION_REPLY),
+            () => coll.deleteMany({ domainId }),
+        ]),
+    );
     ctx.on('problem/delete', async (domainId, docId) => {
-        const dids = await document
+        const ddocs = await document
             .getMulti(domainId, document.TYPE_DISCUSSION, { parentType: document.TYPE_PROBLEM, parentId: docId })
-            .project({ docId: 1 })
-            .map((ddoc) => ddoc.docId)
+            .project<{ _id: ObjectId; docId: ObjectId }>({ _id: 1, docId: 1 })
             .toArray();
-        const drids = await document
+        if (!ddocs.length) return [];
+        const dids = ddocs.map((ddoc) => ddoc.docId);
+        const drdocs = await document
             .getMulti(domainId, document.TYPE_DISCUSSION_REPLY, { parentType: document.TYPE_DISCUSSION, parentId: { $in: dids } })
-            .project({ docId: 1 })
-            .map((drdoc) => drdoc.docId)
+            .project<{ _id: ObjectId; docId?: ObjectId; reply?: Array<{ _id: ObjectId }> }>({ _id: 1, docId: 1, 'reply._id': 1 })
             .toArray();
-        return await Promise.all([
+        const drids = drdocs.map((drdoc) => drdoc.docId ?? drdoc._id);
+        const historyIdsByKey = new Map<string, ObjectId>();
+        const addHistoryId = (id: ObjectId | undefined | null) => {
+            if (id) historyIdsByKey.set(String(id), id);
+        };
+        for (const ddoc of ddocs) {
+            addHistoryId(ddoc._id);
+            addHistoryId(ddoc.docId);
+        }
+        for (const drdoc of drdocs) {
+            addHistoryId(drdoc._id);
+            addHistoryId(drdoc.docId);
+            for (const tail of drdoc.reply || []) addHistoryId(tail._id);
+        }
+        const historyDocIds = Array.from(historyIdsByKey.values());
+        const ops: Promise<unknown>[] = [
             document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION, { docId: { $in: dids } }),
             document.deleteMulti(domainId, document.TYPE_DISCUSSION, { docId: { $in: dids } }),
-            document.deleteMulti(domainId, document.TYPE_DISCUSSION_REPLY, { docId: { $in: drids } }),
-        ]);
+        ];
+        if (drids.length) {
+            ops.push(
+                document.deleteMultiStatus(domainId, document.TYPE_DISCUSSION_REPLY, { docId: { $in: drids } }),
+                document.deleteMulti(domainId, document.TYPE_DISCUSSION_REPLY, { docId: { $in: drids } }),
+            );
+        }
+        if (historyDocIds.length) {
+            ops.push(coll.deleteMany({ domainId, docId: { $in: historyDocIds } }));
+        }
+        return await Promise.all(ops);
     });
     ctx.on('problem/edit', async (result) => {
         const dids = await document

@@ -140,6 +140,7 @@ export class ExamEventService {
             this.events.createIndex({ domainId: 1, ownerUid: 1, updatedAt: -1 }, { name: 'examEventOwner' }),
             this.events.createIndex({ domainId: 1, collaboratorUids: 1, updatedAt: -1 }, { name: 'examEventCollaborator' }),
             this.events.createIndex({ domainId: 1, contestId: 1, updatedAt: -1 }, { name: 'examEventContest' }),
+            this.events.createIndex({ domainId: 1, updatedAt: -1 }, { name: 'examEventDomainUpdatedAt' }),
         ]).then(() => undefined);
         return this.indexesPromise;
     }

@@ -99,29 +99,161 @@ export function isClass(obj: any, strict = false): obj is new (...args: any) => 
 }
 
 function isSuperagentRequest(t: NodeJS.ReadableStream | superagent.Request): t is superagent.Request {
-    return 'req' in t;
+    return typeof t === 'object' && t !== null && 'req' in t;
 }
 export function streamToBuffer(input: NodeJS.ReadableStream | superagent.Request, maxSize = 0): Promise<Buffer> {
-    let stream: NodeJS.ReadableStream;
-    if (isSuperagentRequest(input)) {
-        const s = new PassThrough();
-        input.pipe(s);
-        stream = s;
-    } else stream = input;
+    const isRequest = isSuperagentRequest(input);
+    const passThrough = isRequest ? new PassThrough() : null;
+    const stream: NodeJS.ReadableStream = isRequest ? passThrough! : input;
+
     return new Promise((resolve, reject) => {
-        const buffers = [];
+        const buffers: Buffer[] = [];
         let length = 0;
-        function onData(data) {
-            buffers.push(data);
-            length += data.length;
-            if (maxSize && length > maxSize) {
-                stream.removeListener('data', onData);
-                reject(new Error('buffer length exceeded'));
+        let settled = false;
+
+        const cleanupListeners = () => {
+            stream.removeListener('data', onData);
+            stream.removeListener('end', onEnd);
+            stream.removeListener('error', onError);
+            stream.removeListener('close', onClose);
+            if (isRequest) {
+                (input as any).removeListener?.('error', onRequestError);
+                (input as any).removeListener?.('abort', onRequestAbort);
+                (input as any).removeListener?.('close', onRequestClose);
+            }
+        };
+
+        const attachTeardownErrorGuard = (target: any) => {
+            if (!target || typeof target.once !== 'function') return;
+            if (typeof target.listenerCount === 'function' && target.listenerCount('error') > 0) return;
+            const swallowTeardownError = () => {
+                target.removeListener?.('close', cleanupGuard);
+            };
+            const cleanupGuard = () => {
+                target.removeListener?.('error', swallowTeardownError);
+            };
+            target.once('error', swallowTeardownError);
+            target.once('close', cleanupGuard);
+        };
+
+        const destroyUnderlying = () => {
+            if (isRequest) {
+                const reqInput = input as any;
+                try {
+                    reqInput.unpipe?.(passThrough);
+                } catch {}
+                attachTeardownErrorGuard(reqInput);
+                try {
+                    if (typeof reqInput.abort === 'function') reqInput.abort();
+                    if (typeof reqInput.destroy === 'function' && !reqInput.destroyed) reqInput.destroy();
+                } catch {
+                    // ignore teardown errors
+                }
+            }
+            const destroyable = stream as NodeJS.ReadableStream & {
+                destroy?: () => void;
+                destroyed?: boolean;
+                listenerCount?: (event: string) => number;
+            };
+            if (typeof destroyable.destroy === 'function' && !destroyable.destroyed) {
+                attachTeardownErrorGuard(destroyable);
+                try {
+                    destroyable.destroy();
+                } catch {
+                    // ignore teardown errors
+                }
+            }
+        };
+
+        const settleError = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanupListeners();
+            buffers.length = 0;
+            destroyUnderlying();
+            reject(err);
+        };
+
+        const settleSuccess = () => {
+            if (settled) return;
+            settled = true;
+            cleanupListeners();
+            const result = Buffer.concat(buffers, length);
+            buffers.length = 0;
+            resolve(result);
+        };
+
+        function onData(chunk: Buffer | Uint8Array | string) {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            length += buf.length;
+            if (maxSize > 0 && length > maxSize) {
+                settleError(new Error('buffer length exceeded'));
+                return;
+            }
+            buffers.push(buf);
+        }
+
+        function onEnd() {
+            settleSuccess();
+        }
+
+        function onError(err: unknown) {
+            settleError(err);
+        }
+
+        function onClose() {
+            if (!settled) {
+                settleError(new Error('stream closed prematurely'));
             }
         }
-        stream.on('error', reject);
+
+        function onRequestError(err: unknown) {
+            if (settled) return;
+            if (passThrough && !passThrough.destroyed) {
+                passThrough.emit('error', err);
+            } else {
+                settleError(err);
+            }
+        }
+
+        function onRequestAbort() {
+            settleError(new Error('request aborted'));
+        }
+
+        function onRequestClose() {
+            if (!settled && passThrough && !passThrough.writableEnded) {
+                settleError(new Error('stream closed prematurely'));
+            }
+        }
+
+        stream.on('error', onError);
         stream.on('data', onData);
-        stream.on('end', () => resolve(Buffer.concat(buffers)));
+        stream.on('end', onEnd);
+        stream.on('close', onClose);
+
+        if (isRequest && passThrough) {
+            (input as any).on?.('error', onRequestError);
+            (input as any).once?.('abort', onRequestAbort);
+            (input as any).once?.('close', onRequestClose);
+            try {
+                input.pipe(passThrough);
+            } catch (err) {
+                settleError(err);
+                return;
+            }
+        }
+
+        const readableState = (stream as any)._readableState;
+        if (!settled) {
+            if ((stream as any).errored && (!readableState || readableState.errorEmitted)) {
+                settleError((stream as any).errored);
+            } else if ((stream as any).readableEnded) {
+                settleSuccess();
+            } else if ((stream as any).destroyed && (!readableState || readableState.closeEmitted)) {
+                settleError(new Error('stream closed prematurely'));
+            }
+        }
     });
 }
 

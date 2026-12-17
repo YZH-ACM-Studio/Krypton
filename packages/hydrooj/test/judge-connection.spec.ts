@@ -411,3 +411,50 @@ it('finishes a built-in no-op rejudge without counting the score again', { timeo
     await handle(job());
     assert.equal(post.mock.callCount(), 0);
 });
+
+it('expires stale draining entries after TTL so a dropped daemon task does not block rejudge forever', { timeout: 2000 }, async (t) => {
+    let now = 1_700_000_000_000;
+    t.mock.method(Date, 'now', () => now);
+    const sleepCalls = t.mock.method(clock, 'sleep', async () => {});
+    const handler = connection();
+    const task = job();
+    const post = t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const { state, writes } = recordWrites(t);
+    writes.mock.mockImplementationOnce(async () => { throw new Error('write failed'); });
+    await assert.rejects(handler.newTask(task), /write failed/);
+
+    // Advance past the drain TTL without ever receiving a daemon end message.
+    now += judge.JudgeConnectionHandler.DRAIN_TTL_MS + 1;
+    Object.assign(state, { judgeAt: null, status: STATUS.STATUS_WAITING, score: 0 });
+    const rejudge = handler.newTask({ ...job(), rid: task.rid });
+    await handler.message({ key: 'end', rid: String(task.rid), status: STATUS.STATUS_ACCEPTED, score: 100 });
+    await rejudge;
+
+    // Must dispatch immediately without sleeping/waiting 300s.
+    assert.equal(sleepCalls.mock.callCount(), 0);
+    assert.equal(state.status, STATUS.STATUS_ACCEPTED);
+    assert.equal(state.score, 100);
+    assert.equal(post.mock.callCount(), 2);
+    await handler.cleanup();
+});
+
+it('caps draining map size by evicting oldest entries and clears draining state on cleanup', { timeout: 2000 }, async (t) => {
+    let now = 1_700_000_000_000;
+    t.mock.method(Date, 'now', () => now);
+    const handler = connection();
+    const draining = Reflect.get(handler, 'draining') as Map<string, number>;
+    const markDraining = Reflect.get(handler, 'markDraining') as (rid: string, ts?: number) => void;
+    const cap = judge.JudgeConnectionHandler.DRAIN_MAX_SIZE;
+
+    for (let i = 0; i < cap + 5; i++) {
+        markDraining.call(handler, `rid-${i}`, now + i);
+    }
+    assert.equal(draining.size, cap);
+    assert.equal(draining.has('rid-0'), false);
+    assert.equal(draining.has('rid-4'), false);
+    assert.equal(draining.has('rid-5'), true);
+    assert.equal(draining.has(`rid-${cap + 4}`), true);
+
+    await handler.cleanup();
+    assert.equal(draining.size, 0);
+});

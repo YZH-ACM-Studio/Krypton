@@ -42,7 +42,7 @@ import * as contest from '../model/contest';
 import { getMultiBatch, getPendingInvitesForUser, getTeamByMember } from '../model/contest-team-batch';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { getTeamByMember as getContestTeamByMember } from '../model/contest-team';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { listRounds, listSubmittedPids, participantKey, type RoundDoc } from '../model/set-round';
 import { createSetPermissionReader, type SetPermissionReader } from './set-permissions';
 import { canShowFormalSetScore } from './set-round-score-visible';
@@ -252,7 +252,7 @@ async function participantRounds(domainId: string, uid: number, docs: readonly T
         }
     }
     await Promise.all(docs.filter((doc) => getParticipationMode(doc) === 'team' && !isTeamBatchFinalizationPending(doc)).map((doc) =>
-        withContestTeamBoundary(domainId, doc.docId, async () => {
+        withContestTeamReadBoundary(domainId, doc.docId, async () => {
             const team = await getContestTeamByMember(domainId, doc.docId, uid);
             if (team) bySet.set(doc.docId.toHexString(), await listRounds(domainId, doc.docId, participantKey(uid, team.teamId)));
         })));

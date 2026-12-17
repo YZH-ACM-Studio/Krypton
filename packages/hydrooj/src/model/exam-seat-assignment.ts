@@ -1540,7 +1540,12 @@ function duplicateKey(error: unknown): boolean {
     return (error as { code?: unknown })?.code === 11000;
 }
 
+const REVISION_CACHE_MAX_ENTRIES = 64;
+
 export class ExamSeatAssignmentService {
+    private readonly revisionCache = new Map<string, ExamSeatAssignmentRevisionDoc>();
+    private readonly revisionInFlight = new Map<string, Promise<ExamSeatAssignmentRevisionDoc | null>>();
+
     constructor(
         private readonly assignments: AssignmentCollection<ExamSeatAssignmentRevisionDoc>,
         private readonly publications: AssignmentCollection<ExamSeatAssignmentPublicationDoc>,
@@ -1773,13 +1778,81 @@ export class ExamSeatAssignmentService {
         return target;
     }
 
+    private revisionCacheKey(domainId: string, eventId: ObjectId, revision: number): string {
+        return `${domainId}\u0000${eventId.toHexString()}\u0000${revision}`;
+    }
+
+    private setCachedRevision(key: string, doc: ExamSeatAssignmentRevisionDoc): void {
+        if (this.revisionCache.has(key)) {
+            this.revisionCache.delete(key);
+        } else if (this.revisionCache.size >= REVISION_CACHE_MAX_ENTRIES) {
+            const oldest = this.revisionCache.keys().next().value;
+            if (oldest !== undefined) this.revisionCache.delete(oldest);
+        }
+        this.revisionCache.set(key, doc);
+    }
+
+    private async loadRevision(
+        domainId: string,
+        eventId: ObjectId,
+        revision: number,
+        key: string,
+    ): Promise<ExamSeatAssignmentRevisionDoc | null> {
+        const cached = this.revisionCache.get(key);
+        if (cached) {
+            const meta = await this.assignments.findOne(
+                { domainId, eventId, revision },
+                { projection: { _id: 1, fingerprint: 1 } },
+            );
+            if (
+                meta &&
+                meta._id instanceof ObjectId &&
+                meta._id.equals(cached._id) &&
+                typeof meta.fingerprint === 'string' &&
+                meta.fingerprint === cached.fingerprint
+            ) {
+                this.revisionCache.delete(key);
+                this.revisionCache.set(key, cached);
+                return cached;
+            }
+            this.revisionCache.delete(key);
+            if (!meta) return null;
+        }
+        const doc = await this.assignments.findOne({ domainId, eventId, revision });
+        if (!doc) {
+            this.revisionCache.delete(key);
+            return null;
+        }
+        assertExamSeatAssignmentIntegrity(doc);
+        this.setCachedRevision(key, doc);
+        return doc;
+    }
+
+    evictDomainCache(domainId: string): void {
+        const prefix = `${domainId}\u0000`;
+        for (const key of this.revisionCache.keys()) {
+            if (key.startsWith(prefix)) this.revisionCache.delete(key);
+        }
+    }
+
     async getRevision(domainId: string, eventId: ObjectId, revision: number): Promise<ExamSeatAssignmentRevisionDoc | null> {
         assertDomainId(domainId);
         assertObjectId(eventId, 'eventId');
         assertRevision(revision);
-        const doc = await this.assignments.findOne({ domainId, eventId, revision });
-        if (doc) assertExamSeatAssignmentIntegrity(doc);
-        return doc;
+        const key = this.revisionCacheKey(domainId, eventId, revision);
+        const pending = this.revisionInFlight.get(key);
+        if (pending) {
+            const doc = await pending;
+            return doc ? { ...doc } : null;
+        }
+        const run = this.loadRevision(domainId, eventId, revision, key);
+        this.revisionInFlight.set(key, run);
+        try {
+            const doc = await run;
+            return doc ? { ...doc } : null;
+        } finally {
+            if (this.revisionInFlight.get(key) === run) this.revisionInFlight.delete(key);
+        }
     }
 
     async latestRevision(domainId: string, eventId: ObjectId): Promise<ExamSeatAssignmentRevisionDoc | null> {
@@ -1817,6 +1890,7 @@ export const examSeatAssignmentService = new ExamSeatAssignmentService(examSeatA
 export async function apply(ctx: any): Promise<void> {
     await examSeatAssignmentService.ensureIndexes();
     ctx.on('domain/delete', async (domainId: string) => {
+        examSeatAssignmentService.evictDomainCache(domainId);
         await settleDomainCleanupOperations(domainId, [
             () => examSeatAssignmentColl.deleteMany({ domainId }),
             () => examSeatAssignmentPublicationColl.deleteMany({ domainId }),

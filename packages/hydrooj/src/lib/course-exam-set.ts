@@ -6,7 +6,7 @@ import type { Tdoc } from '../interface';
 import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { getTeamByMember } from '../model/contest-team';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { handInRound, participantKey, projectParticipantStatus, settleParticipant, settleParticipantRounds, type RoundDoc } from '../model/set-round';
 import { courseRoundComplete } from './set-public-score';
 import { withSetParticipantBoundary } from './set-participant-boundary';
@@ -50,7 +50,7 @@ export async function loadFormalCourseExamState(domainId: string, tid: ObjectId,
 
 /** Old privileged and student finalizers close accepted work without reading drafts. */
 export async function finalizeFormalSetForUser(domainId: string, tid: ObjectId, uid: number, forced = false, now = new Date()): Promise<void> {
-    await withContestTeamBoundary(domainId, tid, async () => {
+    await withContestTeamReadBoundary(domainId, tid, async () => {
         const tdoc = await contest.get(domainId, tid);
         const config = readStoredSetConfig(tdoc);
         if (config.publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);

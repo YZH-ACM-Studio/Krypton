@@ -4,7 +4,7 @@ import { beforeEach, describe, it } from 'node:test';
 import { createDraftConfig } from '@hydrooj/common';
 import { answersWithManualGrades } from '../src/lib/set-judged-attempts';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
-import { withContestTeamBoundary } from '../src/model/contest-team-gate';
+import { withContestTeamBoundary, withContestTeamReadBoundary } from '../src/model/contest-team-gate';
 
 const Module = require('module');
 const modelPath = require.resolve('../src/model/manual-grade.ts');
@@ -115,7 +115,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             get: async () => ({ docId: tid, rule: setConfig ? 'contest' : 'exam', pids: [7], ...(setConfig ? { setConfig } : {}) }),
             updateStatus: async (...args: any[]) => {
                 if (lockContestProjection) {
-                    return withContestTeamBoundary(args[0], args[1], () =>
+                    return withContestTeamReadBoundary(args[0], args[1], () =>
                         withSetParticipantBoundary(args[0], args[1], `u:${args[2]}`, async () => {
                             contestUpdates.push(args);
                             return contestProjectionResult;

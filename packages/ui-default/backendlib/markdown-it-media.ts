@@ -29,7 +29,43 @@ function preziParser(url: string) {
   const match = url.match(preziRegex);
   return match ? match[1] : url;
 }
-const EMBED_REGEX = /@\[([a-zA-Z].+?)\]\((.*?)\)/;
+const EMBED_REGEX = /@\[([a-zA-Z][^\]\n]{0,64})\]\(([^)\n]*)\)/y;
+const mediaLineScanCache = new WeakMap<object, { from: number; nextClose: number; nextNewline: number }>();
+
+function hasSameLineClosingParen(state: { src: string; posMax: number }, from: number): boolean {
+  let entry = mediaLineScanCache.get(state);
+  if (!entry || from < entry.from) {
+    entry = {
+      from,
+      nextClose: state.src.indexOf(')', from),
+      nextNewline: state.src.indexOf('\n', from),
+    };
+    mediaLineScanCache.set(state, entry);
+  } else {
+    entry.from = from;
+    if (entry.nextClose !== -1 && entry.nextClose < from) {
+      entry.nextClose = state.src.indexOf(')', from);
+    }
+    if (entry.nextNewline !== -1 && entry.nextNewline < from) {
+      entry.nextNewline = state.src.indexOf('\n', from);
+    }
+  }
+  if (entry.nextClose === -1 || entry.nextClose >= state.posMax) return false;
+  if (entry.nextNewline !== -1 && entry.nextNewline < entry.nextClose) return false;
+  return true;
+}
+
+function findEmbedOpenParen(src: string, oldPos: number, posMax: number): number {
+  const limit = Math.min(posMax - 2, oldPos + 67);
+  for (let i = oldPos + 3; i <= limit; i += 1) {
+    const ch = src.charCodeAt(i);
+    if (ch === 0x0a /* \n */) return -1;
+    if (ch === 0x5d /* ] */) {
+      return src.charCodeAt(i + 1) === 0x28 /* ( */ ? i + 1 : -1;
+    }
+  }
+  return -1;
+}
 function extractVideoParameters(url: string) {
   const parameterMap = new Map();
   const params = url.replace(/&amp;/gi, '&').split(/[#?&]/);
@@ -136,11 +172,16 @@ export function Media(md: MarkdownIt, { pdfToolbar = false }: { pdfToolbar?: boo
   md.inline.ruler.before('emphasis', 'video', (state, silent) => {
     const theState = state;
     const oldPos = state.pos;
-    if (state.src.charCodeAt(oldPos) !== 0x40 || /* @ */ state.src.charCodeAt(oldPos + 1) !== 0x5b /* [ */) {
+    if (oldPos + 1 >= state.posMax || state.src.charCodeAt(oldPos) !== 0x40 || /* @ */ state.src.charCodeAt(oldPos + 1) !== 0x5b /* [ */) {
       return false;
     }
-    const match = EMBED_REGEX.exec(state.src.slice(state.pos, state.src.length));
-    if (!match || match.length < 3) return false;
+    const openParen = findEmbedOpenParen(state.src, oldPos, state.posMax);
+    if (openParen === -1 || !hasSameLineClosingParen(state, openParen + 1)) {
+      return false;
+    }
+    EMBED_REGEX.lastIndex = oldPos;
+    const match = EMBED_REGEX.exec(state.src);
+    if (!match || match.length < 3 || oldPos + match[0].length > state.posMax) return false;
     let [, service, src] = match;
     service = service.toLowerCase();
     if (service === 'youtube') src = youtubeParser(src);
@@ -159,7 +200,7 @@ export function Media(md: MarkdownIt, { pdfToolbar = false }: { pdfToolbar?: boo
       token.attrPush(['url', match[2]]);
       token.level = theState.level;
     }
-    theState.pos += theState.src.indexOf(')', theState.pos);
+    theState.pos = oldPos + match[0].length;
     return true;
   });
 }

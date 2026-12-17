@@ -73,7 +73,10 @@ export interface PracticeContextDoc {
     expiresAt: Date;
 }
 
-type RevisionCollection = Pick<Collection<PracticeIntegrityRevisionDoc>, 'createIndex' | 'findOne' | 'find' | 'insertOne' | 'updateOne'>;
+type RevisionCollection = Pick<
+    Collection<PracticeIntegrityRevisionDoc>,
+    'aggregate' | 'createIndex' | 'findOne' | 'find' | 'insertOne' | 'updateOne'
+>;
 type ContextCollection = Pick<Collection<PracticeContextDoc>, 'createIndex' | 'findOne' | 'insertOne'>;
 
 export class PracticeIntegrityConflictError extends Error {
@@ -314,16 +317,25 @@ export class PracticeIntegrityService {
 
     async listLatestPublished(domainId: string): Promise<PracticeIntegrityRevisionDoc[]> {
         if (!domainId) throw new TypeError('invalid practice container identity');
-        const published = await this.revisions.find({ domainId, state: 'published' }).sort({ revision: -1 }).toArray();
-        const latest = new Map<string, PracticeIntegrityRevisionDoc>();
-        for (const revision of published) {
+        const latest = await this.revisions
+            .aggregate<PracticeIntegrityRevisionDoc>([
+                { $match: { domainId, state: 'published' } },
+                { $sort: { revision: -1 } },
+                {
+                    $group: {
+                        _id: { containerKind: '$containerKind', containerId: '$containerId' },
+                        latest: { $first: '$$ROOT' },
+                    },
+                },
+                { $replaceRoot: { newRoot: '$latest' } },
+            ])
+            .toArray();
+        for (const revision of latest) {
             if (!['course', 'problemSet'].includes(revision.containerKind) || !(revision.containerId instanceof ObjectId)) {
                 throw new TypeError(`invalid published practice integrity revision ${revision._id}`);
             }
-            const key = `${revision.containerKind}:${revision.containerId.toHexString()}`;
-            if (!latest.has(key)) latest.set(key, revision);
         }
-        return [...latest.values()];
+        return latest;
     }
 
     async getPolicyState(domainId: string, containerKind: PracticeContainerKind, containerId: ObjectId) {

@@ -258,25 +258,90 @@ export async function loadCurrentExamSeatAssignmentV2TicketFact(
     const matches = assignment.assignments.filter((mapping) => mapping.boundUserId === uid);
     if (matches.length !== 1) changed('roster', event, assignment, { uid });
     const mapping = matches[0];
+    const detail = {
+        classroomId: mapping.seat.classroomId.toHexString(),
+        sourceSeatId: mapping.seat.sourceSeatId,
+        uid,
+    };
     const classroomRef = assignment.classrooms.find((classroom) => classroom.classroomId.equals(mapping.seat.classroomId));
-    if (!classroomRef) {
-        changed('classroom', event, assignment, {
-            classroomId: mapping.seat.classroomId.toHexString(),
-            sourceSeatId: mapping.seat.sourceSeatId,
-            uid,
-        });
-    }
+    if (!classroomRef) changed('classroom', event, assignment, detail);
+
     const seatKey = examSeatIdentityKey(mapping.seat);
-    const assignedUidBySeat = new Map([[seatKey, uid]]);
-    const currentBySeat = await loadCurrentClassroomSeatFacts(event, assignment, classroomRef, new Set([seatKey]), assignedUidBySeat);
-    return currentMapping(
-        event,
-        assignment,
-        mapping,
-        new Map(assignment.seatFacts.map((fact) => [examSeatIdentityKey(fact), fact])),
-        currentBySeat,
-        new Map(assignment.participants.map((participant) => [participant.boundUserId, participant])),
+    const participant = assignment.participants.find((item) => item.boundUserId === uid);
+    if (!participant) changed('roster', event, assignment, detail);
+
+    const frozen = assignment.seatFacts.find(
+        (fact) => fact.classroomId.equals(mapping.seat.classroomId) && fact.sourceSeatId === mapping.seat.sourceSeatId,
     );
+    if (!frozen || !classroomRef.candidateSeatIds.includes(mapping.seat.sourceSeatId)) {
+        changed('seat', event, assignment, detail);
+    }
+    if (!frozen.enabled) changed('seat_disabled', event, assignment, detail);
+    if (frozen.bindingId === null || frozen.bindingRevision === null) changed('binding', event, assignment, detail);
+    if (frozen.endpointId === null) changed('endpoint', event, assignment, detail);
+
+    const [classroomResult, profileResult, bindingResult] = await Promise.allSettled([
+        examClassroomService.get(event.domainId, classroomRef.classroomId),
+        examSeatOperationalProfileService.getCurrent(event.domainId, classroomRef.classroomId),
+        endpointSeatBindingService.getBindingById(event.domainId, frozen.bindingId),
+    ]);
+
+    if (classroomResult.status === 'rejected') throw classroomResult.reason;
+    const classroom = classroomResult.value;
+    if (!classroom || !classroom.schoolId.equals(event.schoolId) || classroom.layoutRevision !== classroomRef.layoutRevision) {
+        changed('classroom', event, assignment, { classroomId: classroomRef.classroomId.toHexString() });
+    }
+    const layout = examClassroomService.layout(classroom, classroom.layoutRevision).snapshot;
+    if (layout.fingerprint !== classroomRef.layoutFingerprint) {
+        changed('layout', event, assignment, { classroomId: classroomRef.classroomId.toHexString() });
+    }
+
+    if (profileResult.status === 'rejected') throw profileResult.reason;
+    const profile = profileResult.value;
+    if (
+        !profile.schoolId.equals(event.schoolId) ||
+        profile.layoutRevision !== classroomRef.layoutRevision ||
+        profile.layoutFingerprint !== classroomRef.layoutFingerprint
+    ) {
+        changed('profile', event, assignment, { classroomId: classroomRef.classroomId.toHexString() });
+    }
+
+    const layoutSeat = layout.seats.find((seat) => seat.sourceSeatId === mapping.seat.sourceSeatId);
+    const profileSeat = profile.entries.find((entry) => entry.sourceSeatId === mapping.seat.sourceSeatId);
+    if (!layoutSeat || !profileSeat) changed('seat', event, assignment, detail);
+
+    if (bindingResult.status === 'rejected') throw bindingResult.reason;
+    const binding = bindingResult.value;
+    if (
+        !binding ||
+        binding.status !== 'active' ||
+        binding.domainId !== event.domainId ||
+        !binding.schoolId.equals(event.schoolId) ||
+        !binding.classroomId.equals(classroomRef.classroomId) ||
+        binding.sourceSeatId !== mapping.seat.sourceSeatId
+    ) {
+        changed('binding', event, assignment, detail);
+    }
+    if (!binding.endpointId) changed('endpoint', event, assignment, detail);
+    if (!profileSeat.enabled) changed('seat_disabled', event, assignment, detail);
+    if (!binding._id.equals(frozen.bindingId) || binding.revision !== frozen.bindingRevision) {
+        changed('binding', event, assignment, detail);
+    }
+    if (binding.endpointId !== frozen.endpointId) {
+        changed('endpoint', event, assignment, detail);
+    }
+
+    return {
+        uid: mapping.boundUserId,
+        studentRecordId: new ObjectId(participant.studentRecordId),
+        classroomId: new ObjectId(mapping.seat.classroomId),
+        sourceSeatId: mapping.seat.sourceSeatId,
+        seatKey,
+        bindingId: new ObjectId(binding._id),
+        bindingRevision: binding.revision,
+        endpointId: binding.endpointId,
+        facingChanged: profileSeat.facing !== frozen.facing,
+    };
 }
 
 export async function inspectCurrentExamSeatAssignmentV2Roster(event: ExamEventDoc, assignment: ExamSeatAssignmentV2Doc): Promise<ExamRosterDrift> {

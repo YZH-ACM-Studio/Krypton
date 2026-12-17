@@ -24,11 +24,17 @@ const containers: Record<string, any> = {};
 let studentGroups: ObjectId[] = [];
 let enrolled = false;
 let setAccessible = false;
-let livePids: number[] = [];
 let getError: Error | null = null;
+const queryCounts = {
+    containerFinds: [] as Array<Record<string, unknown>>,
+    statusFinds: [] as Array<Record<string, unknown>>,
+    evaluateMany: [] as string[][],
+    studentLookups: 0,
+};
 
 class InheritGroupDirectory extends InMemoryStudentDirectory {
     async findStudentByUserId(domainId: string, userId: number) {
+        queryCounts.studentLookups++;
         return studentRecord({ domainId, boundUserId: userId, groupIds: studentGroups });
     }
 }
@@ -40,6 +46,35 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     const fromLiveRef = parent?.filename?.includes('course-live-ref');
     const fromCourseAccess = parent?.filename?.includes('/lib/course-access');
     if (fromAccess && request === './builtin') return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1 } };
+    if (fromAccess && request === './document') {
+        return {
+            TYPE_TRAINING: 40,
+            coll: {
+                find(filter: any) {
+                    queryCounts.containerFinds.push(filter);
+                    return {
+                        async toArray() {
+                            if (getError) throw getError;
+                            const ids = (filter?.docId?.$in || []).map((id: ObjectId) => String(id));
+                            return ids.map((id: string) => containers[id]).filter(Boolean);
+                        },
+                    };
+                },
+            },
+            collStatus: {
+                find(filter: any) {
+                    queryCounts.statusFinds.push(filter);
+                    return {
+                        async toArray() {
+                            if (!enrolled) return [];
+                            const ids = (filter?.docId?.$in || []) as ObjectId[];
+                            return ids.map((docId) => ({ docId, enroll: 1 }));
+                        },
+                    };
+                },
+            },
+        };
+    }
     if (fromAccess && request === '../error') {
         return {
             localizedErrorText: (value: unknown) => value,
@@ -63,6 +98,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             problemSetAccessService: {
                 async evaluate() {
                     return { accessible: setAccessible };
+                },
+                async evaluateMany(_domainId: string, _user: unknown, tdocs: Array<{ docId: ObjectId }>) {
+                    queryCounts.evaluateMany.push(tdocs.map((doc) => String(doc.docId)));
+                    return new Map(tdocs.map((doc) => [String(doc.docId), { accessible: setAccessible }]));
                 },
                 async hasActiveEntitlement() {
                     return true;
@@ -103,7 +142,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromAccess && request === '../lib/course-live-ref') {
         return {
             async liveReferencedPids() {
-                return livePids;
+                return [];
             },
         };
     }
@@ -147,8 +186,11 @@ describe('inherited practice enforcement resolver', () => {
         studentGroups = [groupId];
         enrolled = false;
         setAccessible = false;
-        livePids = [];
         getError = null;
+        queryCounts.containerFinds.length = 0;
+        queryCounts.statusFinds.length = 0;
+        queryCounts.evaluateMany.length = 0;
+        queryCounts.studentLookups = 0;
         containers[String(courseId)] = {
             docId: courseId,
             kind: 'course',
@@ -252,12 +294,85 @@ describe('inherited practice enforcement resolver', () => {
             prohibitExternalCodeInjection: false,
             removeIndependentSubmitForm: false,
         });
-        livePids = [8];
+        containers[String(setId)].dag = [{ _id: 1, pids: [8] }];
         containers[String(courseId)].dag = [{ _id: 1, pids: [], sections: [], problemSetId: setId }];
         expect(await resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser() as any, pid: 8 })).to.deep.equal({
             prohibitExternalCodeInjection: true,
             removeIndependentSubmitForm: true,
         });
+    });
+
+    it('batches container, referenced-set, enrollment, and problem-set queries across multiple containers', async () => {
+        const openCourseId = new ObjectId('66c200000000000000000010');
+        const refCourseId = new ObjectId('66c200000000000000000011');
+        const refSetId = new ObjectId('66c200000000000000000012');
+        const secondSetId = new ObjectId('66c200000000000000000013');
+
+        containers[String(openCourseId)] = {
+            docId: openCourseId,
+            kind: 'course',
+            owner: 9,
+            courseGroupIds: [],
+            dag: [{ _id: 1, pids: [7], sections: [] }],
+        };
+        containers[String(refCourseId)] = {
+            docId: refCourseId,
+            kind: 'course',
+            owner: 9,
+            courseGroupIds: [],
+            dag: [{ _id: 1, pids: [], sections: [], problemSetId: refSetId }],
+        };
+        containers[String(refSetId)] = {
+            docId: refSetId,
+            kind: 'problem_set',
+            owner: 9,
+            dag: [{ _id: 1, pids: [7] }],
+        };
+        containers[String(secondSetId)] = {
+            docId: secondSetId,
+            kind: 'problem_set',
+            owner: 9,
+            dag: [{ _id: 1, pids: [7] }],
+        };
+
+        published.push(
+            {
+                containerKind: 'course',
+                containerId: courseId,
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: false, antiAiCopyInjection: false },
+            },
+            {
+                containerKind: 'course',
+                containerId: openCourseId,
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                containerKind: 'course',
+                containerId: refCourseId,
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                containerKind: 'problemSet',
+                containerId: setId,
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                containerKind: 'problemSet',
+                containerId: secondSetId,
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+        );
+        setAccessible = true;
+
+        expect(await resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser() as any, pid: 7 })).to.deep.equal({
+            prohibitExternalCodeInjection: true,
+            removeIndependentSubmitForm: true,
+        });
+        expect(queryCounts.containerFinds).to.have.length(2);
+        expect(queryCounts.studentLookups).to.equal(1);
+        expect(queryCounts.statusFinds).to.have.length(1);
+        expect(queryCounts.evaluateMany).to.have.length(1);
+        expect(queryCounts.evaluateMany[0]).to.deep.equal([String(setId), String(secondSetId)]);
     });
 
     it('skips a missing published container and rethrows unexpected load failures', async () => {

@@ -11,6 +11,7 @@ function sameValue(left: unknown, right: unknown): boolean {
 class MemoryCollection<T extends { _id: ObjectId }> {
     docs: T[] = [];
     indexes: Array<{ key: Record<string, number>; options: Record<string, unknown> }> = [];
+    aggregatePipelines: Array<Array<Record<string, unknown>>> = [];
     nextInsertError: Error | null = null;
 
     async createIndex(key: Record<string, number>, options: Record<string, unknown> = {}) {
@@ -35,6 +36,48 @@ class MemoryCollection<T extends { _id: ObjectId }> {
                     toArray: async () => values,
                 };
             },
+        };
+    }
+
+    aggregate(pipeline: Array<Record<string, any>>) {
+        this.aggregatePipelines.push(pipeline);
+        let rows: any[] = this.docs.map((doc) => ({ ...doc }));
+        for (const stage of pipeline) {
+            if (stage.$match) {
+                rows = rows.filter((doc) => this.matches(doc, stage.$match));
+            } else if (stage.$sort) {
+                const [field, direction] = Object.entries(stage.$sort)[0] as [string, number];
+                rows = [...rows].sort((left, right) => direction * (Number(left[field]) - Number(right[field])));
+            } else if (stage.$group) {
+                const { _id: idSpec, ...accumulators } = stage.$group;
+                const groups = new Map<string, Record<string, any>>();
+                for (const doc of rows) {
+                    const idValue: Record<string, unknown> = {};
+                    const keyParts: string[] = [];
+                    for (const [k, expr] of Object.entries(idSpec as Record<string, string>)) {
+                        const field = expr.startsWith('$') ? expr.slice(1) : expr;
+                        const val = doc[field];
+                        idValue[k] = val;
+                        keyParts.push(`${k}=${val instanceof ObjectId ? val.toHexString() : String(val)}`);
+                    }
+                    const key = keyParts.join('\0');
+                    if (!groups.has(key)) {
+                        const acc: Record<string, any> = { _id: idValue };
+                        for (const [field, spec] of Object.entries(accumulators as Record<string, Record<string, string>>)) {
+                            if (spec.$first === '$$ROOT') acc[field] = doc;
+                        }
+                        groups.set(key, acc);
+                    }
+                }
+                rows = [...groups.values()];
+            } else if (stage.$replaceRoot) {
+                const rootExpr = String(stage.$replaceRoot.newRoot || '');
+                const field = rootExpr.startsWith('$') ? rootExpr.slice(1) : rootExpr;
+                rows = rows.map((row) => row[field]);
+            }
+        }
+        return {
+            toArray: async () => rows,
         };
     }
 
@@ -424,6 +467,58 @@ describe('practice integrity canonical model', () => {
         });
         expect(await service.listLatestPublished('system')).to.have.length(1);
         expect(await service.listLatestPublished('other')).to.have.length(1);
+    });
+
+    it('aggregates latest published revisions server-side and rejects corrupted container identity', async () => {
+        const { service, revisions } = makeService();
+        const draft = await service.saveDraft({
+            domainId: 'system',
+            containerKind: 'course',
+            containerId: courseId,
+            policy: strictPolicy,
+            actorUid: 2,
+            expectedDraftVersion: 0,
+        });
+        await service.publishDraft({
+            domainId: 'system',
+            containerKind: 'course',
+            containerId: courseId,
+            actorUid: 2,
+            expectedDraftVersion: draft.draftVersion!,
+        });
+        const listed = await service.listLatestPublished('system');
+        expect(listed).to.have.length(1);
+        expect(revisions.aggregatePipelines).to.have.length(1);
+        expect(revisions.aggregatePipelines[0]).to.deep.equal([
+            { $match: { domainId: 'system', state: 'published' } },
+            { $sort: { revision: -1 } },
+            {
+                $group: {
+                    _id: { containerKind: '$containerKind', containerId: '$containerId' },
+                    latest: { $first: '$$ROOT' },
+                },
+            },
+            { $replaceRoot: { newRoot: '$latest' } },
+        ]);
+
+        revisions.docs.push({
+            _id: new ObjectId(),
+            domainId: 'system',
+            containerKind: 'bogus' as any,
+            containerId: courseId,
+            revision: 1,
+            state: 'published',
+            policy: strictPolicy,
+            createdBy: 2,
+            createdAt: new Date(),
+            updatedBy: 2,
+            updatedAt: new Date(),
+            publishedBy: 2,
+            publishedAt: new Date(),
+        });
+        const invalidError = await capture(() => service.listLatestPublished('system'));
+        expect(invalidError).to.be.instanceOf(TypeError);
+        expect(invalidError?.message).to.include('invalid published practice integrity revision');
     });
 
     it('combines nested policies by taking the stricter OR result', () => {

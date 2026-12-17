@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, recalcChunks, roundPersonalEnd, type SetPurpose, type SetSettings } from '@hydrooj/common';
+import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, roundPersonalEnd, type SetPurpose, type SetSettings } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -80,7 +80,7 @@ import {
     usesAcmScoring,
 } from './contest-participation';
 import type { ContestTeamDoc } from './contest-team';
-import { withContestTeamBoundary } from './contest-team-gate';
+import { withContestTeamBoundary, withContestTeamReadBoundary } from './contest-team-gate';
 import * as contestTeamStatus from './contest-team-status';
 import * as document from './document';
 import MessageModel from './message';
@@ -317,7 +317,7 @@ export async function resolveTeamSubmissionCapability(
         if (!usesAcmScoring(tdoc)) throw new ValidationError('participationMode');
         const [tsdoc, currentTeam] = await Promise.all([
             getStatus(domainId, tid, uid),
-            withContestTeamBoundary(domainId, tid, () => collTeam.findOne({ domainId, contestId: tid, memberUids: uid, active: true })),
+            withContestTeamReadBoundary(domainId, tid, () => collTeam.findOne({ domainId, contestId: tid, memberUids: uid, active: true })),
         ]);
         team = currentTeam;
         if (!tsdoc?.attend) throw new ContestTeamConflictError('not_attended');
@@ -1395,7 +1395,7 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>,
             throw error;
         }
         const recordCount = await RecordModel.coll.countDocuments({ domainId, contest: tid });
-        activeTeamCount = await withContestTeamBoundary(domainId, tid, () => collTeam.countDocuments({ domainId, contestId: tid, active: true }));
+        activeTeamCount = await withContestTeamReadBoundary(domainId, tid, () => collTeam.countDocuments({ domainId, contestId: tid, active: true }));
         let transition;
         try {
             transition = planParticipationModeTransition({
@@ -1787,17 +1787,17 @@ function legacyContestStats(tdoc: Tdoc, journal: unknown[]) {
 
 export async function updateStatus(domainId: string, tid: ObjectId, uid: number, rid: ObjectId, pid: number, result: Partial<RecordDoc> & { manual?: boolean } = {}) {
     let pendingBalloon: PendingBalloonTask | null = null;
-    const updatedStatus = await withContestTeamBoundary(domainId, tid, async () => {
+    const updatedStatus = await withContestTeamReadBoundary(domainId, tid, async () => {
         const { status = STATUS.STATUS_WAITING, score = 0, subtasks, lang, manual } = result;
         const tdoc = await get(domainId, tid);
         if (storedSetConfigOrNull(tdoc)) {
-            const incoming = await RecordModel.get(domainId, rid);
-            if (!incoming || incoming.uid !== uid || incoming.pid !== pid || !incoming.contest?.equals(tid) || !incoming.setRoundId) {
-                throw new ValidationError('record');
-            }
             const { acknowledgeParticipantStatus, participantKey, projectParticipantStatus } = require('./set-round') as typeof import('./set-round');
-            return withSetParticipantBoundary(domainId, tid, participantKey(uid, incoming.contestTeamId), async () => {
-                if (getParticipationMode(tdoc) === 'team') {
+            if (getParticipationMode(tdoc) === 'team') {
+                const incoming = await RecordModel.get(domainId, rid);
+                if (!incoming || incoming.uid !== uid || incoming.pid !== pid || !incoming.contest?.equals(tid) || !incoming.setRoundId) {
+                    throw new ValidationError('record');
+                }
+                return withSetParticipantBoundary(domainId, tid, participantKey(uid, incoming.contestTeamId), async () => {
                     const current = await RecordModel.get(domainId, rid);
                     if (!current || current.uid !== uid || current.pid !== pid || !current.contest?.equals(tid)
                         || !current.contestTeamId || !current.setRoundId) throw new ValidationError('record');
@@ -1808,10 +1808,15 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
                         pendingBalloon = { domainId, tid, uid, rid, pid, contestTeamId: current.contestTeamId };
                     }
                     return updated;
-                }
-                if (incoming.contestTeamId) throw new ValidationError('contestTeamId');
+                });
+            }
+            return withSetParticipantBoundary(domainId, tid, participantKey(uid), async () => {
                 const currentRecord = await RecordModel.get(domainId, rid);
-                if (!currentRecord) throw new ValidationError('record');
+                if (!currentRecord || currentRecord.uid !== uid || currentRecord.pid !== pid || !currentRecord.contest?.equals(tid)
+                    || !currentRecord.setRoundId) {
+                    throw new ValidationError('record');
+                }
+                if (currentRecord.contestTeamId) throw new ValidationError('contestTeamId');
                 const tsdoc = await document.revPushStatus(domainId, document.TYPE_CONTEST, tid, uid, 'journal', {
                     rid, pid, status: currentRecord.status, score: currentRecord.score,
                     subtasks: currentRecord.subtasks, lang: currentRecord.lang,
@@ -2179,7 +2184,7 @@ export type TeamScoreboardEntry = contestTeamStatus.TeamScoreboardEntry;
 export async function getTeamScoreboardEntries(tdoc: Tdoc): Promise<TeamScoreboardEntry[]> {
     if (getParticipationMode(tdoc) !== 'team' || !usesAcmScoring(tdoc)) throw new ValidationError('participationMode');
     const [teams, statuses] = await Promise.all([
-        withContestTeamBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
+        withContestTeamReadBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
         contestTeamStatus.getMulti(tdoc.domainId, tdoc.docId).toArray(),
     ]);
     return contestTeamStatus.mergeScoreboardEntries(tdoc, teams, statuses);
@@ -2212,34 +2217,35 @@ async function setScoreboardReadOptions(tdoc: Tdoc, settings: SetSettings, confi
 async function getTeamScoreboard(this: Handler, tdoc: Tdoc, config: ScoreboardConfig, pdict: ProblemDict, columnPids = tdoc.pids): Promise<[ScoreboardRow[], BaseUserDict]> {
     const setConfig = storedSetConfigOrNull(tdoc);
     if (setConfig) {
-        const { createParticipantScoreReader } = require('./set-round') as typeof import('./set-round');
+        const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
         const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, canViewHiddenScoreboard.call(this, tdoc));
-        const readScore = createParticipantScoreReader(tdoc, options);
         const [teams, statuses] = await Promise.all([
-            withContestTeamBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
+            withContestTeamReadBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
             contestTeamStatus.getMulti(tdoc.domainId, tdoc.docId).toArray(),
         ]);
         const statusByTeam = new Map(statuses.map((status) => [status.teamId.toHexString(), status]));
         const scoreboardTeams = teams.filter((team) => team.active || statusByTeam.has(team.teamId.toHexString()));
         const memberUids = Array.from(new Set(scoreboardTeams.flatMap((team) => team.memberUids)));
-        const udict = await UserModel.getListForRender(tdoc.domainId, memberUids, config.showDisplayName ? ['displayName'] : []);
-        const scores: SetBoardParticipant[] = [];
-        for (const chunk of recalcChunks(scoreboardTeams)) {
-            scores.push(...await Promise.all(chunk.map(async (team) => {
-                const score = await readScore(team.captainUid, team.teamId);
-                return {
-                    ...score,
-                    uid: team.captainUid,
-                    uname: team.name,
-                    unrank: team.unrank === true,
-                    team: {
-                        name: team.name,
-                        captainUid: team.captainUid,
-                        memberUids: team.memberUids,
-                    },
-                };
-            })));
-        }
+        const teamKeys = scoreboardTeams.map((team) => participantKey(team.captainUid, team.teamId));
+        const [udict, scoresByKey] = await Promise.all([
+            UserModel.getListForRender(tdoc.domainId, memberUids, config.showDisplayName ? ['displayName'] : []),
+            readSetScoreboardParticipants(tdoc, teamKeys, options),
+        ]);
+        const scores: SetBoardParticipant[] = scoreboardTeams.map((team, index) => {
+            const score = scoresByKey.get(teamKeys[index]);
+            if (!score) throw new Error(`set_scoreboard_participant_missing:${teamKeys[index]}`);
+            return {
+                ...score,
+                uid: team.captainUid,
+                uname: team.name,
+                unrank: team.unrank === true,
+                team: {
+                    name: team.name,
+                    captainUid: team.captainUid,
+                    memberUids: team.memberUids,
+                },
+            };
+        });
         const rows = setScoreboardWithCounts(columnPids, scores, pdict, setConfig.settings.codePolicy, isSetManager(tdoc, this.user));
         return [rows, udict];
     }
@@ -2302,23 +2308,24 @@ async function individualScoreboard(
 ): Promise<[ScoreboardRow[], BaseUserDict]> {
     const setConfig = storedSetConfigOrNull(tdoc);
     if (setConfig) {
-        const { createParticipantScoreReader } = require('./set-round') as typeof import('./set-round');
+        const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
         const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, privileged);
-        const readScore = createParticipantScoreReader(tdoc, options);
         const statuses = await getMultiStatus(domainId, { docId: tid }).project({ _id: 0, uid: 1, unrank: 1 }).toArray();
-        const udict = await UserModel.getListForRender(
-            domainId,
-            statuses.map((tsdoc) => tsdoc.uid),
-            config.showDisplayName ? ['displayName'] : [],
-        );
-        const scores: SetBoardParticipant[] = [];
-        for (const chunk of recalcChunks(statuses)) {
-            scores.push(...await Promise.all(chunk.map(async (tsdoc) => {
-                const score = await readScore(tsdoc.uid);
-                practiceRounds?.set(tsdoc.uid, score.setRoundId);
-                return { ...score, uid: tsdoc.uid, uname: udict[tsdoc.uid]?.uname || `UID ${tsdoc.uid}`, unrank: tsdoc.unrank === true };
-            })));
-        }
+        const participantKeys = statuses.map((tsdoc) => participantKey(tsdoc.uid));
+        const [udict, scoresByKey] = await Promise.all([
+            UserModel.getListForRender(
+                domainId,
+                statuses.map((tsdoc) => tsdoc.uid),
+                config.showDisplayName ? ['displayName'] : [],
+            ),
+            readSetScoreboardParticipants(tdoc, participantKeys, options),
+        ]);
+        const scores: SetBoardParticipant[] = statuses.map((tsdoc, index) => {
+            const score = scoresByKey.get(participantKeys[index]);
+            if (!score) throw new Error(`set_scoreboard_participant_missing:${participantKeys[index]}`);
+            practiceRounds?.set(tsdoc.uid, score.setRoundId);
+            return { ...score, uid: tsdoc.uid, uname: udict[tsdoc.uid]?.uname || `UID ${tsdoc.uid}`, unrank: tsdoc.unrank === true };
+        });
         const rows = setScoreboardWithCounts(columnPids, scores, pdict, setConfig.settings.codePolicy, showRowCounts);
         return [rows, udict];
     }
@@ -2600,7 +2607,7 @@ export async function apply(ctx: Context) {
         const [actor, team, tdoc, pdoc] = await Promise.all([
             UserModel.getById(domainId, bdoc.uid),
             bdoc.contestTeamId
-                ? withContestTeamBoundary(domainId, tid, () => collTeam.findOne({ domainId, contestId: tid, teamId: bdoc.contestTeamId }))
+                ? withContestTeamReadBoundary(domainId, tid, () => collTeam.findOne({ domainId, contestId: tid, teamId: bdoc.contestTeamId }))
                 : Promise.resolve(null),
             get(domainId, tid),
             ProblemModel.get(domainId, bdoc.pid),

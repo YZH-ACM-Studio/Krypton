@@ -17,7 +17,7 @@ import {
 import db from '../service/db';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { canSubmitSetPractice, setProblemFact } from '../lib/set-problem-fact';
-import { withContestTeamBoundary } from './contest-team-gate';
+import { withContestTeamReadBoundary } from './contest-team-gate';
 import { MaybeArray, NumberKeys } from '../typeutils';
 import { ArgMethod, buildProjection, Time } from '../utils';
 import { STATUS } from './builtin';
@@ -241,7 +241,7 @@ export default class RecordModel {
     static async add(...input: Parameters<typeof RecordModel.addInsideTeamBoundary>) {
         const context = input[6]?.contestContext || input[6]?.contest;
         if (context && ![RecordModel.RECORD_PRETEST, RecordModel.RECORD_GENERATE, RecordModel.RECORD_VERIFY].some((sentinel) => sentinel.equals(context))) {
-            return withContestTeamBoundary(input[0], context, () => RecordModel.addInsideTeamBoundary(...input));
+            return withContestTeamReadBoundary(input[0], context, () => RecordModel.addInsideTeamBoundary(...input));
         }
         return RecordModel.addInsideTeamBoundary(...input);
     }

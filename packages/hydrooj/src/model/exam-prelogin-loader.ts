@@ -6,11 +6,11 @@ import { examClassroomService } from './exam-classroom';
 import { examPreloginTicketId, ExamPreloginBatchDoc, ExamPreloginDispatchRecovery, ExamPreloginPreparation } from './exam-prelogin';
 import { compileExamPreloginPreparation, ExamPreloginEndpointPreflight } from './exam-prelogin-resolver';
 import { loadCurrentExamSeatAssignmentV2Facts, loadCurrentExamSeatAssignmentV2TicketFact } from './exam-seat-assignment-readiness';
-import { assertExamSeatAssignmentIntegrity, examSeatAssignmentService, examSeatIdentityKey, isExamSeatAssignmentV2 } from './exam-seat-assignment';
+import { examSeatAssignmentService, examSeatIdentityKey, isExamSeatAssignmentV2 } from './exam-seat-assignment';
 import type { ExamPreloginDiagnosticCode, ExamPreloginTicketDoc } from './exam-prelogin';
 import type { ExamEventDoc } from './exam-event';
 import { endpointSeatBindingService } from './endpoint-seat-binding';
-import { assertExamRosterRevisionIntegrity, assertExamSeatPlanIntegrity, examSeatPlanService, isExamSeatPlanV2 } from './exam-seat-plan';
+import { examSeatPlanService, isExamSeatPlanV2 } from './exam-seat-plan';
 import UserModel from './user';
 import { studentDirectory } from '../service/student-directory';
 
@@ -139,7 +139,6 @@ export async function loadExamPreloginPreparation(
         examSeatAssignmentService.getPublication(event.domainId, event._id),
     ]);
     if (!assignment) throw new TypeError('exam_prelogin_assignment_not_found');
-    assertExamSeatAssignmentIntegrity(assignment);
     if (
         !publication ||
         !publication.assignment.assignmentId.equals(assignment._id) ||
@@ -188,9 +187,7 @@ export async function loadExamPreloginPreparation(
             endpointSeatBindingService.listClassroomBindings(event.domainId, assignment.classroomId),
         ]);
         if (!seatPlan || !roster || !classroom) throw new TypeError('exam_prelogin_assignment_reference_changed');
-        assertExamSeatPlanIntegrity(seatPlan);
         if (isExamSeatPlanV2(seatPlan)) throw new TypeError('exam_prelogin_assignment_reference_changed');
-        assertExamRosterRevisionIntegrity(roster);
         const rosterUids = roster.entries.map((entry) => entry.boundUserId).sort((left, right) => left - right);
         const assignmentUids = assignment.assignments.map((entry) => entry.boundUserId).sort((left, right) => left - right);
         if (
@@ -328,7 +325,6 @@ export async function loadExamPreloginDispatchRecovery(
     }
     const assignment = await examSeatAssignmentService.getRevision(batch.domainId, batch.eventId, batch.assignment.revision);
     if (!assignment) throw new TypeError('exam_prelogin_dispatch_recovery_invalid');
-    assertExamSeatAssignmentIntegrity(assignment);
     if (!isExamSeatAssignmentV2(assignment)) return null;
     if (
         !assignment._id.equals(batch.assignment.assignmentId) ||
@@ -339,7 +335,6 @@ export async function loadExamPreloginDispatchRecovery(
     }
     const roster = await examSeatPlanService.getRosterRevision(batch.domainId, batch.eventId, assignment.roster.revision);
     if (!roster) throw new TypeError('exam_prelogin_dispatch_recovery_invalid');
-    assertExamRosterRevisionIntegrity(roster);
     if (
         !roster._id.equals(assignment.roster.rosterId) ||
         roster.fingerprint !== assignment.roster.fingerprint ||
@@ -404,7 +399,6 @@ export async function validateExamPreloginTicketCurrent(
         examSeatAssignmentService.getPublication(event.domainId, event._id),
     ]);
     if (!assignment) throw new TypeError('exam_prelogin_activity_changed');
-    assertExamSeatAssignmentIntegrity(assignment);
     if (
         !assignment._id.equals(ticket.assignment.assignmentId) ||
         assignment.revision !== ticket.assignment.revision ||

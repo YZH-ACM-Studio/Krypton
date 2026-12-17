@@ -7,7 +7,7 @@ import { storedSetConfigOrNull } from '../lib/set-publication';
 import bus from '../service/bus';
 import { STATUS } from './builtin';
 import * as contest from './contest';
-import { withContestTeamBoundary } from './contest-team-gate';
+import { withContestTeamReadBoundary } from './contest-team-gate';
 import * as OplogModel from './oplog';
 import problem from './problem';
 import record from './record';
@@ -102,7 +102,7 @@ export async function gradeLatestManualRecord(input: ManualGradeInput): Promise<
         if (!target || !(target.setRoundId instanceof ObjectId) || !Number.isSafeInteger(target.setAnswerVersion)
             || target.setAnswerVersion < 1) throw new ManualGradeConflictError();
         const { participantKey } = require('./set-round') as typeof import('./set-round');
-        return withContestTeamBoundary(input.domainId, input.tid, () =>
+        return withContestTeamReadBoundary(input.domainId, input.tid, () =>
             withSetParticipantBoundary(input.domainId, input.tid, participantKey(input.uid, target.contestTeamId),
                 () => gradeManualRecordInside(input, true)));
     }

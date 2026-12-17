@@ -64,6 +64,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     const fromAccess = parent?.filename?.includes('practice-integrity-access');
     const fromLiveRef = parent?.filename?.includes('course-live-ref');
     if (fromAccess && request === './builtin') return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1 } };
+    if (fromAccess && request === './document') return { TYPE_TRAINING: 40, coll: {}, collStatus: {} };
     if ((fromAccess && request === '../error') || (fromLiveRef && request === '../error')) {
         return {
             localizedErrorText: (value: unknown) => value,

@@ -8,7 +8,7 @@ import db from '../service/db';
 import { notifyTeamRoleChangeOnVigil } from '../service/vigil-bridge';
 import { PERM, PRIV } from './builtin';
 import * as contest from './contest';
-import { withContestTeamBoundary } from './contest-team-gate';
+import { withContestTeamBoundary, withContestTeamReadBoundary } from './contest-team-gate';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 import * as oplog from './oplog';
 import UserModel, { type User } from './user';
@@ -1083,15 +1083,15 @@ export function getPendingInvitesForUser(domainId: string, contestId: ObjectId, 
 }
 
 export async function getTeam(domainId: string, contestId: ObjectId, teamId: ObjectId): Promise<ContestTeamDoc | null> {
-    return await withContestTeamBoundary(domainId, contestId, () => coll.findOne({ domainId, contestId, teamId, active: true }));
+    return await withContestTeamReadBoundary(domainId, contestId, () => coll.findOne({ domainId, contestId, teamId, active: true }));
 }
 
 export async function getTeamByMember(domainId: string, contestId: ObjectId, uid: number): Promise<ContestTeamDoc | null> {
-    return await withContestTeamBoundary(domainId, contestId, () => findActiveTeamByMember(domainId, contestId, uid));
+    return await withContestTeamReadBoundary(domainId, contestId, () => findActiveTeamByMember(domainId, contestId, uid));
 }
 
 export async function listTeams(domainId: string, contestId: ObjectId, query: Filter<ContestTeamDoc> = {}): Promise<ContestTeamDoc[]> {
-    return await withContestTeamBoundary(domainId, contestId, () =>
+    return await withContestTeamReadBoundary(domainId, contestId, () =>
         coll
             .find({ ...query, domainId, contestId, active: true })
             .sort({ nameKey: 1, teamId: 1 })
@@ -1106,13 +1106,13 @@ export async function paginateTeams(
     page: number,
     pageSize: number,
 ): Promise<[ContestTeamDoc[], number, number]> {
-    return await withContestTeamBoundary(domainId, contestId, () =>
+    return await withContestTeamReadBoundary(domainId, contestId, () =>
         db.paginate(coll.find({ ...query, domainId, contestId, active: true }).sort({ nameKey: 1, teamId: 1 }), page, pageSize),
     );
 }
 
 export async function countActiveTeams(domainId: string, contestId: ObjectId): Promise<number> {
-    return await withContestTeamBoundary(domainId, contestId, () => coll.countDocuments({ domainId, contestId, active: true }));
+    return await withContestTeamReadBoundary(domainId, contestId, () => coll.countDocuments({ domainId, contestId, active: true }));
 }
 
 export async function apply(ctx: Context) {

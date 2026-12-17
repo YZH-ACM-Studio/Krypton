@@ -521,6 +521,13 @@ export async function apply(ctx: Context) {
         },
         { key: { domainId: 1, docType: 1, beginAt: -1, docId: -1 }, name: 'contestBeginAt', ...onlyFor(TYPE_CONTEST) },
         { key: { domainId: 1, docType: 1, endAt: -1, docId: -1 }, name: 'contestEndAt', ...onlyFor(TYPE_CONTEST) },
+        { key: { docType: 1, docId: 1 }, name: 'contestDocId', ...onlyFor(TYPE_CONTEST) },
+        {
+            key: { docType: 1, vigilEnabled: 1, endAt: 1, beginAt: 1 },
+            name: 'contestGlobalVigilEnabled',
+            partialFilterExpression: { docType: TYPE_CONTEST, vigilEnabled: true },
+        },
+        { key: { docType: 1, beginAt: -1, docId: -1 }, name: 'contestGlobalBeginAt', ...onlyFor(TYPE_CONTEST) },
         // For training
         { key: { domainId: 1, docType: 1, 'dag.pids': 1 }, name: 'training', sparse: true },
         { key: { domainId: 1, docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },

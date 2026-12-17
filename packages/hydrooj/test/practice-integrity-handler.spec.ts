@@ -56,6 +56,10 @@ const calls = {
     problemViews: [] as any[],
     trainingHooks: [] as any[],
     logs: [] as any[],
+    docCollFind: [] as any[],
+    docStatusFind: [] as any[],
+    studentLookup: [] as any[],
+    evaluateMany: [] as any[],
 };
 
 const containerId = new ObjectId('66b700000000000000000010');
@@ -65,8 +69,12 @@ let currentContainer: any;
 let extraContainers: Record<string, any> = {};
 let currentPolicyState: any;
 let latestRevision: any;
+let latestPublishedList: any[] = [];
 let setPublished: any;
 let groupIds: ObjectId[] = [];
+let enrolledCourseIds: ObjectId[] = [];
+let accessibleSetIds: Set<string> = new Set();
+let docCollError: Error | null = null;
 let problemVisible = true;
 let problemAuthor = false;
 let problemMaintainer = false;
@@ -76,6 +84,7 @@ let publishError: Error | null = null;
 
 class PracticeGroupDirectory extends InMemoryStudentDirectory {
     async findStudentByUserId(domainId: string, userId: number) {
+        calls.studentLookup.push([domainId, userId]);
         return studentRecord({ domainId, boundUserId: userId, groupIds });
     }
 }
@@ -122,6 +131,9 @@ const practiceIntegrityService = {
         calls.latest.push(args);
         if (args[1] === 'problemSet' && setPublished !== undefined) return setPublished;
         return latestRevision;
+    },
+    async listLatestPublished() {
+        return latestPublishedList;
     },
     async saveDraft(input: any) {
         if (saveError) throw saveError;
@@ -229,6 +241,40 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         };
     }
     if ((fromHandler && request === '../model/builtin') || (fromPracticeAccess && request === './builtin')) return { PERM, PRIV };
+    if (fromPracticeAccess && request === './document') {
+        return {
+            TYPE_TRAINING: 40,
+            coll: {
+                find(filter: any) {
+                    calls.docCollFind.push(filter);
+                    return {
+                        async toArray() {
+                            if (docCollError) throw docCollError;
+                            const ids = (filter?.docId?.$in || []).map((id: ObjectId) => String(id));
+                            const allDocs: Record<string, any> = {
+                                ...(currentContainer?.docId ? { [String(currentContainer.docId)]: currentContainer } : {}),
+                                ...extraContainers,
+                            };
+                            return ids.map((id: string) => allDocs[id]).filter(Boolean);
+                        },
+                    };
+                },
+            },
+            collStatus: {
+                find(filter: any, options?: any) {
+                    calls.docStatusFind.push([filter, options]);
+                    return {
+                        async toArray() {
+                            const wanted = new Set((filter?.docId?.$in || []).map((id: ObjectId) => String(id)));
+                            return enrolledCourseIds
+                                .filter((id) => wanted.has(String(id)))
+                                .map((docId) => ({ docId, enroll: 1 }));
+                        },
+                    };
+                },
+            },
+        };
+    }
     if (fromHandler && request === '../model/oplog') {
         return {
             async log(...args: any[]) {
@@ -263,6 +309,21 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 async hasActiveEntitlement() {
                     return false;
                 },
+                async evaluateMany(domainId: string, user: any, tdocs: any[], enrollments?: ReadonlyMap<string, boolean>) {
+                    calls.evaluateMany.push([domainId, user._id, tdocs.map((doc) => String(doc.docId)), enrollments]);
+                    const map = new Map();
+                    for (const doc of tdocs) {
+                        const accessible = accessibleSetIds.has(String(doc.docId));
+                        map.set(String(doc.docId), {
+                            discoverable: accessible,
+                            accessible,
+                            enrolled: false,
+                            sources: accessible ? [{ kind: 'public' }] : [],
+                            stageAccess: accessible ? 'all' : [],
+                        });
+                    }
+                    return map;
+                },
             },
         };
     }
@@ -283,6 +344,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     return originalLoad.call(this, request, parent, isMain);
 };
 
+let resolveInheritedPracticeEnforcement: typeof import('../src/model/practice-integrity-access').resolveInheritedPracticeEnforcement;
 try {
     const handlerPath = require.resolve('../src/handler/practice-integrity.ts');
     const accessModulePath = require.resolve('../src/model/practice-integrity-access.ts');
@@ -290,6 +352,7 @@ try {
     delete require.cache[handlerPath];
     delete require.cache[accessModulePath];
     delete require.cache[liveRefPath];
+    ({ resolveInheritedPracticeEnforcement } = require(accessModulePath) as typeof import('../src/model/practice-integrity-access'));
     const module = require(handlerPath) as typeof import('../src/handler/practice-integrity');
     void module.apply({
         Route(name: string, _path: string, HandlerClass: any) {
@@ -344,8 +407,12 @@ async function capture(run: () => Promise<unknown>) {
 beforeEach(() => {
     for (const entries of Object.values(calls)) entries.length = 0;
     extraContainers = {};
+    latestPublishedList = [];
     setPublished = undefined;
     groupIds = [];
+    enrolledCourseIds = [];
+    accessibleSetIds = new Set();
+    docCollError = null;
     problemVisible = true;
     problemAuthor = false;
     problemMaintainer = false;
@@ -690,5 +757,223 @@ describe('practice integrity handlers', () => {
         expect(error?.message).to.equal(`practice integrity published revision identity mismatch: ${revisionId}`);
         expect(calls.issue).to.deep.equal([]);
         expect(calls.logs.filter(([level]) => level === 'warn').at(-1)?.at(-1)).to.equal('published-revision-invalid');
+    });
+});
+
+describe('inherited practice enforcement batching (PERF-009)', () => {
+    it('early-returns with zero container queries when no published revision enables paste or IDE-only', async () => {
+        latestPublishedList = [
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId,
+                revision: 1,
+                state: 'published',
+                policy: {
+                    prohibitExternalCodeInjection: false,
+                    removeIndependentSubmitForm: false,
+                    antiAiCopyInjection: true,
+                },
+            },
+        ];
+        const result = await resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser(), pid: 42 });
+        expect(result).to.deep.equal({ prohibitExternalCodeInjection: false, removeIndependentSubmitForm: false });
+        expect(calls.docCollFind).to.have.length(0);
+        expect(calls.docStatusFind).to.have.length(0);
+        expect(calls.studentLookup).to.have.length(0);
+        expect(calls.evaluateMany).to.have.length(0);
+    });
+
+    it('batches container loading, referenced problem sets, open course enrollments, and problem-set evaluation', async () => {
+        const groupId = new ObjectId('66b700000000000000000050');
+        const groupedCourseId = new ObjectId('66b700000000000000000051');
+        const openCourseId = new ObjectId('66b700000000000000000052');
+        const refCourseId = new ObjectId('66b700000000000000000053');
+        const referencedSetId = new ObjectId('66b700000000000000000054');
+        const standaloneSetId = new ObjectId('66b700000000000000000055');
+        const missingCourseId = new ObjectId('66b700000000000000000056');
+
+        extraContainers[String(groupedCourseId)] = {
+            docId: groupedCourseId,
+            kind: 'course',
+            owner: 7,
+            courseGroupIds: [groupId],
+            dag: [{ _id: 1, pids: [42] }],
+        };
+        extraContainers[String(openCourseId)] = {
+            docId: openCourseId,
+            kind: 'course',
+            owner: 7,
+            courseGroupIds: [],
+            dag: [{ _id: 1, pids: [42] }],
+        };
+        extraContainers[String(refCourseId)] = {
+            docId: refCourseId,
+            kind: 'course',
+            owner: 7,
+            courseGroupIds: [],
+            dag: [{ _id: 1, pids: [], problemSetId: referencedSetId, stageIds: [2] }],
+        };
+        extraContainers[String(referencedSetId)] = {
+            docId: referencedSetId,
+            kind: 'problem_set',
+            owner: 7,
+            dag: [{ _id: 1, pids: [99] }, { _id: 2, pids: [42] }],
+        };
+        extraContainers[String(standaloneSetId)] = {
+            docId: standaloneSetId,
+            kind: 'problem_set',
+            owner: 7,
+            dag: [{ _id: 1, pids: [42] }],
+        };
+
+        latestPublishedList = [
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: missingCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: groupedCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: false, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: openCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: refCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'problemSet',
+                containerId: standaloneSetId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+        ];
+
+        groupIds = [groupId];
+        enrolledCourseIds = [];
+        accessibleSetIds = new Set([String(standaloneSetId)]);
+
+        const result = await resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser(), pid: 42 });
+        expect(result).to.deep.equal({
+            prohibitExternalCodeInjection: true,
+            removeIndependentSubmitForm: true,
+        });
+        expect(calls.docCollFind).to.have.length(2);
+        expect(calls.studentLookup).to.have.length(1);
+        expect(calls.docStatusFind).to.have.length(1);
+        expect(calls.evaluateMany).to.have.length(1);
+        expect(calls.evaluateMany[0][2]).to.deep.equal([String(standaloneSetId)]);
+    });
+
+    it('short-circuits remaining audience queries once both enforcement flags are already true', async () => {
+        const groupId = new ObjectId('66b700000000000000000060');
+        const groupedCourseId = new ObjectId('66b700000000000000000061');
+        const openCourseId = new ObjectId('66b700000000000000000062');
+        const standaloneSetId = new ObjectId('66b700000000000000000063');
+
+        extraContainers[String(groupedCourseId)] = {
+            docId: groupedCourseId,
+            kind: 'course',
+            owner: 7,
+            courseGroupIds: [groupId],
+            dag: [{ _id: 1, pids: [42] }],
+        };
+        extraContainers[String(openCourseId)] = {
+            docId: openCourseId,
+            kind: 'course',
+            owner: 7,
+            courseGroupIds: [],
+            dag: [{ _id: 1, pids: [42] }],
+        };
+        extraContainers[String(standaloneSetId)] = {
+            docId: standaloneSetId,
+            kind: 'problem_set',
+            owner: 7,
+            dag: [{ _id: 1, pids: [42] }],
+        };
+
+        latestPublishedList = [
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: groupedCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId: openCourseId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'problemSet',
+                containerId: standaloneSetId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: true, antiAiCopyInjection: false },
+            },
+        ];
+
+        groupIds = [groupId];
+        const result = await resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser(), pid: 42 });
+        expect(result).to.deep.equal({
+            prohibitExternalCodeInjection: true,
+            removeIndependentSubmitForm: true,
+        });
+        expect(calls.studentLookup).to.have.length(1);
+        expect(calls.docStatusFind).to.have.length(0);
+        expect(calls.evaluateMany).to.have.length(0);
+    });
+
+    it('fails closed when the batched container query rejects unexpectedly', async () => {
+        latestPublishedList = [
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                containerKind: 'course',
+                containerId,
+                revision: 1,
+                state: 'published',
+                policy: { prohibitExternalCodeInjection: true, removeIndependentSubmitForm: false, antiAiCopyInjection: false },
+            },
+        ];
+        docCollError = new Error('ECONNRESET');
+        const err = await capture(() => resolveInheritedPracticeEnforcement({ domainId: 'system', user: makeUser(), pid: 42 }));
+        expect(err?.message).to.equal('ECONNRESET');
     });
 });

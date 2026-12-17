@@ -12,7 +12,7 @@ import * as setting from '../model/setting';
 import SystemModel from '../model/system';
 import task from '../model/task';
 import type { Handler } from '../service/server';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { parsePracticeConfigObject, parseStructuredRegionSubmission } from './problem-config';
 import { practiceLangAllowed } from './set-practice-lang';
 import { requirePracticePaper, type PracticePaper } from './set-practice';
@@ -69,7 +69,7 @@ export async function acceptPracticePretest(handler: Handler, tid: ObjectId, pid
     if (code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
     const domainId = handler.domain._id;
     const uid = handler.user._id;
-    return withContestTeamBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, `u:${uid}`, async () => {
+    return withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, `u:${uid}`, async () => {
         const tdoc = await contest.get(domainId, tid);
         const paper = await requirePracticePaper(handler, tdoc, pid);
         if (paperKey !== paper.key) throw new ValidationError('paperKey');
@@ -130,7 +130,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
     const submittedLang = raw.lang;
     const submittedPaperKey = raw.paperKey;
     const participant = `u:${uid}`;
-    const rid = await withContestTeamBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
+    const rid = await withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
         const existing = await record.coll.findOne({ domainId, uid, 'setPractice.tid': tid, 'setPractice.operationId': operationId });
         if (existing) {
             // Structured answers use the template's language recorded at acceptance.

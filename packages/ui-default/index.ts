@@ -11,6 +11,7 @@ import {
   SystemModel,
   Types,
   UserModel,
+  ValidationError,
 } from 'hydrooj';
 import convert from 'schemastery-jsonschema';
 import markdown from './backendlib/markdown';
@@ -32,7 +33,11 @@ class MarkdownHandler extends Handler {
   noCheckPermView = true;
 
   async post({ text, inline = false }) {
-    this.response.body = inline ? markdown.renderInline(text) : markdown.render(text);
+    await this.limitRate('markdown_render', 60, 60);
+    if (typeof text !== 'string' || text.length > 64 * 1024) throw new ValidationError('text');
+    if ((text.match(/\$/g)?.length ?? 0) > 400) throw new ValidationError('text');
+    const useInline = Boolean(inline);
+    this.response.body = useInline ? markdown.renderInline(text) : markdown.render(text);
     this.response.type = 'text/html';
     this.response.status = 200;
   }

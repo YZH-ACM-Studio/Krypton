@@ -594,10 +594,107 @@ export interface SetScoreReadOptions {
     visibility?: (round: RoundDoc, pid: number) => Pick<SetResultVisibility, 'score' | 'verdict'>;
 }
 
-async function answersAt(round: RoundDoc, records: readonly RecordDoc[], cutoff: Date | undefined,
-    verdictPids: ReadonlySet<number>, counts: ParticipantProblemCounts) {
-    const current = await answers.find({ domainId: round.domainId, roundId: round._id },
-        { projection: { pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1 } }).toArray();
+export type SetParticipantScoreResult = SetParticipantProjection & { problemStats: ParticipantProblemCounts };
+
+interface LegacyStatusJournalDoc {
+    _id: ObjectId;
+    journal?: { pid: number; rid: ObjectId; status: number }[];
+}
+
+interface SetScoreFacts {
+    metadata: Awaited<ReturnType<typeof loadPaperProblemFacts>>;
+    codePids: Set<number>;
+    weights: Map<number, number>;
+}
+
+interface PreparedScoreboardRound {
+    viewRound: RoundDoc;
+    originalClosedAt: Date | null;
+    nextRound: RoundDoc | undefined;
+    paperPids: number[];
+    verdictPids: Set<number>;
+    problemInclusions: { pid: number; countable: boolean; incomplete: boolean }[];
+}
+
+const SCOREBOARD_RECORD_PROJECTION = {
+    _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1, subtasks: 1,
+} as const;
+
+const SCOREBOARD_ANSWER_PROJECTION = {
+    roundId: 1, pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1,
+} as const;
+
+const SCOREBOARD_OPERATION_PROJECTION = {
+    roundId: 1, participantKey: 1,
+    'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.acceptedAt': 1,
+    'planned.changed.rawScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1,
+} as const;
+
+async function loadSetScoreFacts(tdoc: Tdoc): Promise<SetScoreFacts> {
+    const metadata = await loadPaperProblemFacts(ProblemModel, tdoc.domainId, tdoc.pids);
+    return {
+        metadata,
+        codePids: judgedProblemIds(metadata),
+        weights: new Map(tdoc.pids.map((pid) => [pid, tdoc.score?.[pid] ?? 100])),
+    };
+}
+
+function emptyParticipantScore(revision: number): SetParticipantScoreResult {
+    return { ...setParticipantProjection(null, revision), problemStats: new Map() };
+}
+
+function prepareScoreboardRoundView(
+    tdoc: Tdoc,
+    config: ReturnType<typeof readStoredSetConfig>,
+    facts: SetScoreFacts,
+    round: RoundDoc,
+    nextRound: RoundDoc | undefined,
+    viewAt: Date,
+    options: SetScoreReadOptions,
+): PreparedScoreboardRound {
+    const originalClosedAt = round.closedAt;
+    const viewRound: RoundDoc = { ...round };
+    if (config.settings.codePolicy !== 'acm') {
+        const maxPoints = scoreboardRoundMaximum(tdoc, viewRound, (pid) => facts.metadata.get(pid)?.rawMax);
+        if (maxPoints === undefined) delete viewRound.maxPoints;
+        else viewRound.maxPoints = maxPoints;
+    }
+    if (viewRound.closedAt && viewRound.closedAt > viewAt) {
+        viewRound.state = 'open';
+        viewRound.closedAt = null;
+    }
+    const deadline = roundPersonalEnd(config.settings, tdoc.endAt, viewRound.startedAt);
+    if (viewRound.state === 'open' && viewAt >= deadline) {
+        viewRound.state = 'closed';
+        viewRound.closedAt = deadline;
+    }
+    const verdictPids = new Set<number>();
+    const problemInclusions: { pid: number; countable: boolean; incomplete: boolean }[] = [];
+    const incomplete = (viewRound.legacy?.missingRounds ?? 0) > 0;
+    const paperPids = viewRound.paperPids.filter((pid) => {
+        if (!viewRound.legacy?.scoreLocked && tdoc.setPoints?.[pid]?.excluded) return false;
+        const visibility = options.visibility?.(viewRound, pid);
+        const scored = !visibility || visibility.score || (config.settings.codePolicy === 'acm' && visibility.verdict);
+        const countable = scored && (!visibility || visibility.verdict);
+        if (countable) verdictPids.add(pid);
+        problemInclusions.push({ pid, countable, incomplete });
+        return scored;
+    });
+    return { viewRound, originalClosedAt, nextRound, paperPids, verdictPids, problemInclusions };
+}
+
+function needsAnswerHistory(current: readonly ScoreAnswer[], cutoff: Date | undefined, verdictPids: ReadonlySet<number>): boolean {
+    return current.some((answer) => answer.version > 1 && ((cutoff && answer.acceptedAt > cutoff) || (!answer.rid && verdictPids.has(answer.pid))));
+}
+
+function resolveAnswersAt(
+    current: readonly ScoreAnswer[],
+    history: readonly Pick<AnswerOperationDoc, 'planned'>[],
+    records: readonly RecordDoc[],
+    cutoff: Date | undefined,
+    verdictPids: ReadonlySet<number>,
+    counts: ParticipantProblemCounts,
+): ScoreAnswer[] {
     const byPid = new Map<number, ScoreAnswer>(current.filter((answer) => !cutoff || answer.acceptedAt <= cutoff)
         .map((answer) => [answer.pid, answer]));
     const versions = new Set<string>();
@@ -609,34 +706,34 @@ async function answersAt(round: RoundDoc, records: readonly RecordDoc[], cutoff:
         countSetSubmission(counts, answer.pid, answer.status ?? (answer.rawScore >= 100 ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER));
     };
     for (const answer of byPid.values()) visit(answer);
-    // The current answer suffices unless a previous version can affect the frozen score or the submission counts.
-    if (current.some((answer) => answer.version > 1 && ((cutoff && answer.acceptedAt > cutoff) || (!answer.rid && verdictPids.has(answer.pid))))) {
-        const history = await operations.find({ domainId: round.domainId, tid: round.tid, roundId: round._id,
-            participantKey: round.participantKey, state: 'complete', ...(cutoff ? { acceptedAt: { $lte: cutoff } } : {}) },
-        { projection: { 'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.acceptedAt': 1,
-            'planned.changed.rawScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1 } }).toArray();
-        for (const operation of history) {
-            for (const answer of operation.planned.changed) {
-                visit(answer);
-                if (cutoff && (byPid.get(answer.pid)?.version ?? 0) < answer.version) byPid.set(answer.pid, answer);
-            }
+    for (const operation of history) {
+        for (const answer of operation.planned.changed) {
+            visit(answer);
+            if (cutoff && (byPid.get(answer.pid)?.version ?? 0) < answer.version) byPid.set(answer.pid, answer);
         }
     }
     return answersWithManualGrades([...byPid.values()], records);
 }
 
-/** A locked migrated round keeps its original journal even when individual Records were lost. */
-async function countLockedHistory(round: RoundDoc, next: RoundDoc | undefined, closedAt: Date | null, cutoff: Date | undefined,
-    pids: Set<number>, counts: ParticipantProblemCounts) {
-    if (!pids.size) return;
+function legacyJournalLookupTarget(round: RoundDoc, closedAt: Date | null, pids: ReadonlySet<number>) {
+    if (!pids.size) return null;
     const legacy = round.legacy!;
-    const team = round.participantKey.startsWith('t:');
-    const source = legacy.missingRounds === 0 && closedAt && legacy.sourceStatusId instanceof ObjectId
-        ? await db.collection<{ journal?: { pid: number; rid: ObjectId; status: number }[] }>(team ? 'contest.teamStatuses' : 'document.status')
-            .findOne({ _id: legacy.sourceStatusId, domainId: round.domainId, [team ? 'contestId' : 'docId']: round.tid },
-                { projection: { 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } })
-        : null;
-    if (!source?.journal) {
+    if (legacy.missingRounds !== 0 || !closedAt || !(legacy.sourceStatusId instanceof ObjectId)) return null;
+    return { team: round.participantKey.startsWith('t:'), sourceStatusId: legacy.sourceStatusId };
+}
+
+/** Apply counts from a locked migrated round's journal when available, or mark affected problems incomplete. */
+function applyLockedHistory(
+    round: RoundDoc,
+    next: RoundDoc | undefined,
+    closedAt: Date | null,
+    cutoff: Date | undefined,
+    pids: ReadonlySet<number>,
+    source: Pick<LegacyStatusJournalDoc, 'journal'> | null | undefined,
+    counts: ParticipantProblemCounts,
+) {
+    if (!pids.size) return;
+    if (!closedAt || !source?.journal) {
         for (const pid of pids) includeRoundProblem(counts, pid, true, true);
         return;
     }
@@ -665,84 +762,282 @@ async function countLockedHistory(round: RoundDoc, next: RoundDoc | undefined, c
     }
 }
 
+/** A locked migrated round keeps its original journal even when individual Records were lost. */
+async function countLockedHistory(round: RoundDoc, next: RoundDoc | undefined, closedAt: Date | null, cutoff: Date | undefined,
+    pids: Set<number>, counts: ParticipantProblemCounts) {
+    const target = legacyJournalLookupTarget(round, closedAt, pids);
+    const source = target
+        ? await db.collection<LegacyStatusJournalDoc>(target.team ? 'contest.teamStatuses' : 'document.status')
+            .findOne({ _id: target.sourceStatusId, domainId: round.domainId, [target.team ? 'contestId' : 'docId']: round.tid },
+                { projection: { 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } })
+        : null;
+    applyLockedHistory(round, next, closedAt, cutoff, pids, source, counts);
+}
+
+function projectLockedRound(
+    round: RoundDoc,
+    paperPids: number[],
+    codePolicy: SetSettings['codePolicy'],
+    cutoff: Date | undefined,
+): RoundDoc {
+    const detail = Object.fromEntries(Object.entries(round.detail ?? {}).filter(([pid, value]) =>
+        paperPids.includes(Number(pid)) && (!cutoff || (value.acceptedAt instanceof Date && value.acceptedAt <= cutoff))));
+    const total = !cutoff && paperPids.length === round.paperPids.length ? round.total
+        : Object.values(detail).reduce((sum, item) => sum + item.score, 0);
+    return {
+        ...round,
+        paperPids,
+        detail,
+        total,
+        accept: codePolicy === 'acm' ? total : 0,
+        penaltySeconds: codePolicy === 'acm'
+            ? Object.values(detail).filter((item) => item.score === 1).reduce((sum, item) => sum + (item.penalty ?? 0) + (item.real ?? 0), 0)
+            : 0,
+    };
+}
+
+function projectScoredRound(
+    tdoc: Tdoc,
+    config: ReturnType<typeof readStoredSetConfig>,
+    facts: SetScoreFacts,
+    prepared: PreparedScoreboardRound,
+    roundRecords: readonly RecordDoc[],
+    roundAnswers: readonly ScoreAnswer[],
+    roundHistory: readonly Pick<AnswerOperationDoc, 'planned'>[],
+    cutoff: Date | undefined,
+    problemStats: ParticipantProblemCounts,
+): RoundDoc {
+    const { viewRound, paperPids, verdictPids } = prepared;
+    for (const submission of roundRecords) {
+        if (!verdictPids.has(submission.pid)) continue;
+        if (cutoff && setRecordAcceptedAt(submission._id, submission.setAcceptedAt) > cutoff) continue;
+        countSetSubmission(problemStats, submission.pid, submission.status);
+    }
+    const attempts = judgedSetAttempts(roundRecords).filter((attempt) => !cutoff || attempt.acceptedAt <= cutoff);
+    const saved = resolveAnswersAt(roundAnswers, roundHistory, roundRecords, cutoff, verdictPids, problemStats);
+    const scored = roundTotal(config.settings, paperPids, saved, attempts,
+        facts.weights, facts.codePids, viewRound.scoreStartedAt ?? viewRound.startedAt, pointsForIssuedRound(tdoc.setPoints, viewRound));
+    return {
+        ...viewRound,
+        paperPids,
+        total: scored.total,
+        accept: scored.accept,
+        penaltySeconds: scored.penaltySeconds,
+        detail: setRoundDetail(scored),
+        scoreRevision: config.revision,
+    };
+}
+
 /** Share paper metadata for one scoreboard request. Each participant's results still come from live, eligible records. */
 function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
     const { domainId, docId: tid } = tdoc;
     const config = readStoredSetConfig(tdoc);
-    const loadFacts = async () => {
-        const metadata = await loadPaperProblemFacts(ProblemModel, domainId, tdoc.pids);
-        return {
-            metadata,
-            codePids: judgedProblemIds(metadata),
-            weights: new Map(tdoc.pids.map((pid) => [pid, tdoc.score?.[pid] ?? 100])),
-        };
-    };
-    let factLoad: ReturnType<typeof loadFacts> | undefined;
-    return async (key: string, selectedRound?: ObjectId | null) => {
+    let factLoad: Promise<SetScoreFacts> | undefined;
+    return async (key: string, selectedRound?: ObjectId | null): Promise<SetParticipantScoreResult> => {
         const existing = await listRounds(domainId, tid, key);
-        if (!existing.length) return { ...setParticipantProjection(null, config.revision), problemStats: new Map() as ParticipantProblemCounts };
-        const facts = await (factLoad ??= loadFacts());
+        if (!existing.length) return emptyParticipantScore(config.revision);
+        const facts = await (factLoad ??= loadSetScoreFacts(tdoc));
         const publicRounds: RoundDoc[] = [];
         const problemStats: ParticipantProblemCounts = new Map();
         const viewAt = options.cutoff ?? new Date();
         for (const [index, round] of existing.entries()) {
             if (options.cutoff && round.startedAt > options.cutoff) continue;
-            const closedAt = round.closedAt;
-            if (config.settings.codePolicy !== 'acm') {
-                const maxPoints = scoreboardRoundMaximum(tdoc, round, (pid) => facts.metadata.get(pid)?.rawMax);
-                if (maxPoints === undefined) delete round.maxPoints;
-                else round.maxPoints = maxPoints;
-            }
-            if (round.closedAt && round.closedAt > viewAt) {
-                round.state = 'open';
-                round.closedAt = null;
-            }
-            const deadline = roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt);
-            if (round.state === 'open' && viewAt >= deadline) {
-                round.state = 'closed';
-                round.closedAt = deadline;
-            }
-            const verdictPids = new Set<number>();
-            const paperPids = round.paperPids.filter((pid) => {
-                if (!round.legacy?.scoreLocked && tdoc.setPoints?.[pid]?.excluded) return false;
-                const visibility = options.visibility?.(round, pid);
-                const scored = !visibility || visibility.score || (config.settings.codePolicy === 'acm' && visibility.verdict);
-                const countable = scored && (!visibility || visibility.verdict);
-                if (countable) verdictPids.add(pid);
-                includeRoundProblem(problemStats, pid, countable, (round.legacy?.missingRounds ?? 0) > 0);
-                return scored;
-            });
-            if (round.legacy?.scoreLocked) {
-                await countLockedHistory(round, existing[index + 1], closedAt, options.cutoff, verdictPids, problemStats);
-                const detail = Object.fromEntries(Object.entries(round.detail ?? {}).filter(([pid, value]) =>
-                    paperPids.includes(Number(pid)) && (!options.cutoff || (value.acceptedAt instanceof Date && value.acceptedAt <= options.cutoff))));
-                const total = !options.cutoff && paperPids.length === round.paperPids.length ? round.total
-                    : Object.values(detail).reduce((sum, item) => sum + item.score, 0);
-                publicRounds.push({ ...round, paperPids, detail, total,
-                    accept: config.settings.codePolicy === 'acm' ? total : 0,
-                    penaltySeconds: config.settings.codePolicy === 'acm'
-                        ? Object.values(detail).filter((item) => item.score === 1).reduce((sum, item) => sum + (item.penalty ?? 0) + (item.real ?? 0), 0) : 0 });
+            const prepared = prepareScoreboardRoundView(tdoc, config, facts, round, existing[index + 1], viewAt, options);
+            for (const item of prepared.problemInclusions) includeRoundProblem(problemStats, item.pid, item.countable, item.incomplete);
+            if (prepared.viewRound.legacy?.scoreLocked) {
+                await countLockedHistory(prepared.viewRound, prepared.nextRound, prepared.originalClosedAt, options.cutoff, prepared.verdictPids, problemStats);
+                publicRounds.push(projectLockedRound(prepared.viewRound, prepared.paperPids, config.settings.codePolicy, options.cutoff));
                 continue;
             }
-            const records = await record.coll.find({ domainId, setRoundId: round._id }, {
-                projection: { _id: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1, subtasks: 1 },
-            }).toArray();
-            for (const submission of records) {
-                if (!verdictPids.has(submission.pid)) continue;
-                if (options.cutoff && setRecordAcceptedAt(submission._id, submission.setAcceptedAt) > options.cutoff) continue;
-                countSetSubmission(problemStats, submission.pid, submission.status);
-            }
-            const attempts = judgedSetAttempts(records).filter((attempt) => !options.cutoff || attempt.acceptedAt <= options.cutoff);
-            const saved = await answersAt(round, records, options.cutoff, verdictPids, problemStats);
-            const scored = roundTotal(config.settings, paperPids, saved, attempts,
-                facts.weights, facts.codePids, round.scoreStartedAt ?? round.startedAt, pointsForIssuedRound(tdoc.setPoints, round));
-            publicRounds.push({ ...round, paperPids, total: scored.total, accept: scored.accept,
-                penaltySeconds: scored.penaltySeconds, detail: setRoundDetail(scored), scoreRevision: config.revision });
+            const [records, current] = await Promise.all([
+                record.coll.find({ domainId, setRoundId: prepared.viewRound._id }, {
+                    projection: { _id: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1, subtasks: 1 },
+                }).toArray(),
+                answers.find({ domainId: prepared.viewRound.domainId, roundId: prepared.viewRound._id },
+                    { projection: { pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1 } }).toArray(),
+            ]);
+            // The current answer suffices unless a previous version can affect the frozen score or the submission counts.
+            const history = needsAnswerHistory(current, options.cutoff, prepared.verdictPids)
+                ? await operations.find({ domainId: prepared.viewRound.domainId, tid: prepared.viewRound.tid, roundId: prepared.viewRound._id,
+                    participantKey: prepared.viewRound.participantKey, state: 'complete', ...(options.cutoff ? { acceptedAt: { $lte: options.cutoff } } : {}) },
+                { projection: { 'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.acceptedAt': 1,
+                    'planned.changed.rawScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1 } }).toArray()
+                : [];
+            publicRounds.push(projectScoredRound(tdoc, config, facts, prepared, records, current, history, options.cutoff, problemStats));
         }
         const selected = selectedRound === undefined ? selectRound(config.settings, publicRounds)
             : publicRounds.find((round) => round._id.equals(selectedRound)) ?? null;
         return { ...setParticipantProjection(selected, config.revision), problemStats };
     };
+}
+
+/** Batch scoreboard scoring across all unique participants in a fixed bounded number of queries. */
+export async function readSetScoreboardParticipants(
+    tdoc: Tdoc,
+    participantKeys: readonly string[],
+    options: SetScoreReadOptions = {},
+): Promise<Map<string, SetParticipantScoreResult>> {
+    const { domainId, docId: tid } = tdoc;
+    const config = readStoredSetConfig(tdoc);
+    const uniqueKeys = Array.from(new Set(participantKeys));
+    const results = new Map<string, SetParticipantScoreResult>();
+    if (!uniqueKeys.length) return results;
+
+    const allRounds = await rounds.find({ domainId, tid, participantKey: { $in: uniqueKeys } }).sort({ roundNo: 1 }).toArray();
+    const roundsByKey = new Map<string, RoundDoc[]>();
+    for (const round of allRounds) {
+        let list = roundsByKey.get(round.participantKey);
+        if (!list) {
+            list = [];
+            roundsByKey.set(round.participantKey, list);
+        }
+        list.push(round);
+    }
+    for (const key of uniqueKeys) {
+        if (!roundsByKey.has(key)) results.set(key, emptyParticipantScore(config.revision));
+    }
+    if (!allRounds.length) return results;
+
+    const facts = await loadSetScoreFacts(tdoc);
+    const viewAt = options.cutoff ?? new Date();
+    const preparedByKey = new Map<string, PreparedScoreboardRound[]>();
+    const nonLockedIds: ObjectId[] = [];
+    const roundOwnerById = new Map<string, string>();
+    const teamStatusIds = new Map<string, ObjectId>();
+    const individualStatusIds = new Map<string, ObjectId>();
+
+    for (const key of uniqueKeys) {
+        const existing = roundsByKey.get(key);
+        if (!existing?.length) continue;
+        const preparedList: PreparedScoreboardRound[] = [];
+        for (const [index, round] of existing.entries()) {
+            if (options.cutoff && round.startedAt > options.cutoff) continue;
+            const prepared = prepareScoreboardRoundView(tdoc, config, facts, round, existing[index + 1], viewAt, options);
+            preparedList.push(prepared);
+            if (prepared.viewRound.legacy?.scoreLocked) {
+                const target = legacyJournalLookupTarget(prepared.viewRound, prepared.originalClosedAt, prepared.verdictPids);
+                if (target) {
+                    const idHex = target.sourceStatusId.toHexString();
+                    if (target.team) teamStatusIds.set(idHex, target.sourceStatusId);
+                    else individualStatusIds.set(idHex, target.sourceStatusId);
+                }
+            } else {
+                nonLockedIds.push(prepared.viewRound._id);
+                roundOwnerById.set(prepared.viewRound._id.toHexString(), key);
+            }
+        }
+        preparedByKey.set(key, preparedList);
+    }
+
+    const [allRecords, allAnswers] = nonLockedIds.length
+        ? await Promise.all([
+            record.coll.find({ domainId, setRoundId: { $in: nonLockedIds } }, { projection: SCOREBOARD_RECORD_PROJECTION }).toArray(),
+            answers.find({ domainId, roundId: { $in: nonLockedIds } }, { projection: SCOREBOARD_ANSWER_PROJECTION }).toArray(),
+        ])
+        : [[], []];
+
+    const recordsByRound = new Map<string, RecordDoc[]>();
+    for (const submission of allRecords) {
+        if (!(submission.setRoundId instanceof ObjectId)) continue;
+        const id = submission.setRoundId.toHexString();
+        let list = recordsByRound.get(id);
+        if (!list) {
+            list = [];
+            recordsByRound.set(id, list);
+        }
+        list.push(submission);
+    }
+
+    const answersByRound = new Map<string, StoredAnswer[]>();
+    for (const answer of allAnswers) {
+        const id = answer.roundId.toHexString();
+        let list = answersByRound.get(id);
+        if (!list) {
+            list = [];
+            answersByRound.set(id, list);
+        }
+        list.push(answer);
+    }
+
+    const historyRoundIds: ObjectId[] = [];
+    for (const preparedList of preparedByKey.values()) {
+        for (const prepared of preparedList) {
+            if (prepared.viewRound.legacy?.scoreLocked) continue;
+            const roundAnswers = answersByRound.get(prepared.viewRound._id.toHexString()) ?? [];
+            if (needsAnswerHistory(roundAnswers, options.cutoff, prepared.verdictPids)) {
+                historyRoundIds.push(prepared.viewRound._id);
+            }
+        }
+    }
+
+    const [historyOps, teamStatusDocs, individualStatusDocs] = await Promise.all([
+        historyRoundIds.length
+            ? operations.find(
+                { domainId, tid, roundId: { $in: historyRoundIds }, state: 'complete', ...(options.cutoff ? { acceptedAt: { $lte: options.cutoff } } : {}) },
+                { projection: SCOREBOARD_OPERATION_PROJECTION },
+            ).toArray()
+            : Promise.resolve([] as AnswerOperationDoc[]),
+        teamStatusIds.size
+            ? db.collection<LegacyStatusJournalDoc>('contest.teamStatuses')
+                .find({ _id: { $in: Array.from(teamStatusIds.values()) }, domainId, contestId: tid },
+                    { projection: { _id: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } })
+                .toArray()
+            : Promise.resolve([] as LegacyStatusJournalDoc[]),
+        individualStatusIds.size
+            ? db.collection<LegacyStatusJournalDoc>('document.status')
+                .find({ _id: { $in: Array.from(individualStatusIds.values()) }, domainId, docId: tid },
+                    { projection: { _id: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } })
+                .toArray()
+            : Promise.resolve([] as LegacyStatusJournalDoc[]),
+    ]);
+
+    const historyByRound = new Map<string, Pick<AnswerOperationDoc, 'planned'>[]>();
+    for (const operation of historyOps) {
+        const id = operation.roundId.toHexString();
+        if (operation.participantKey !== roundOwnerById.get(id)) continue;
+        let list = historyByRound.get(id);
+        if (!list) {
+            list = [];
+            historyByRound.set(id, list);
+        }
+        list.push(operation);
+    }
+
+    const teamStatusesById = new Map(teamStatusDocs.map((doc) => [doc._id.toHexString(), doc]));
+    const individualStatusesById = new Map(individualStatusDocs.map((doc) => [doc._id.toHexString(), doc]));
+
+    for (const [key, preparedList] of preparedByKey) {
+        const publicRounds: RoundDoc[] = [];
+        const problemStats: ParticipantProblemCounts = new Map();
+        for (const prepared of preparedList) {
+            for (const item of prepared.problemInclusions) includeRoundProblem(problemStats, item.pid, item.countable, item.incomplete);
+            if (prepared.viewRound.legacy?.scoreLocked) {
+                const target = legacyJournalLookupTarget(prepared.viewRound, prepared.originalClosedAt, prepared.verdictPids);
+                const source = target
+                    ? (target.team ? teamStatusesById : individualStatusesById).get(target.sourceStatusId.toHexString()) ?? null
+                    : null;
+                applyLockedHistory(prepared.viewRound, prepared.nextRound, prepared.originalClosedAt, options.cutoff, prepared.verdictPids, source, problemStats);
+                publicRounds.push(projectLockedRound(prepared.viewRound, prepared.paperPids, config.settings.codePolicy, options.cutoff));
+                continue;
+            }
+            const id = prepared.viewRound._id.toHexString();
+            publicRounds.push(projectScoredRound(
+                tdoc,
+                config,
+                facts,
+                prepared,
+                recordsByRound.get(id) ?? [],
+                answersByRound.get(id) ?? [],
+                historyByRound.get(id) ?? [],
+                options.cutoff,
+                problemStats,
+            ));
+        }
+        const selected = selectRound(config.settings, publicRounds);
+        results.set(key, { ...setParticipantProjection(selected, config.revision), problemStats });
+    }
+
+    return results;
 }
 
 export function createParticipantScoreReader(tdoc: Tdoc, options: SetScoreReadOptions = {}) {

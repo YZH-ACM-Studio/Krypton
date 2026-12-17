@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { describe, it } from 'node:test';
+import MarkdownIt from 'markdown-it';
+import { Media } from '../backendlib/markdown-it-media';
+
+(globalThis as any).Hydro = (globalThis as any).Hydro || { module: {} };
+
+function createMarkdown(pdfToolbar = false) {
+  const md = new MarkdownIt({ linkify: true, html: true });
+  md.use(Media, { pdfToolbar });
+  return md;
+}
+
+describe('PERF-001 markdown-it-media sticky bounded regex & ReDoS immunity', () => {
+  it('handles pathological unclosed media prefixes in linear time without backtracking', () => {
+    const md = createMarkdown();
+    const payloads = [
+      '@[a'.repeat(10_000),
+      '@[youtube]('.repeat(10_000),
+      `${'@[youtube]('.repeat(5_000)}\n)`,
+      `${'@[a'.repeat(5_000)}](${'x'.repeat(5_000)}`,
+      `@[${'a'.repeat(10_000)}](https://example.com)`,
+    ];
+    for (const payload of payloads) {
+      const start = performance.now();
+      const html = md.render(payload);
+      const elapsedMs = performance.now() - start;
+      assert.equal(typeof html, 'string');
+      assert.ok(elapsedMs < 100, `Expected linear-time render (<100ms), took ${elapsedMs.toFixed(1)}ms`);
+    }
+  });
+
+  it('preserves valid youtube, pdf, url, and video embeds and inline cursor advancement', () => {
+    const md = createMarkdown();
+
+    const yt = md.render('before @[youtube](https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42) after');
+    assert.ok(yt.includes('src="https://www.youtube.com/embed/dQw4w9WgXcQ?start=42"'));
+    assert.ok(yt.includes('before '));
+    assert.ok(yt.includes(' after'));
+
+    const localPdf = md.render('@[pdf](./slides.pdf)');
+    assert.ok(localPdf.includes('type="application/pdf"'));
+    assert.ok(localPdf.includes('./slides.pdf?noDisposition=1'));
+
+    const externalPdf = md.render('@[pdf](https://example.com/slides.pdf)');
+    assert.ok(externalPdf.includes('Embedding an external PDF is no longer supported.'));
+    assert.ok(externalPdf.includes('href="https://example.com/slides.pdf"'));
+
+    const mp4 = md.render('@[url](https://cdn.example.com/clip.mp4)');
+    assert.ok(mp4.includes('<video width="100%" controls>'));
+    assert.ok(mp4.includes('type="video/mp4"'));
+
+    const ogg = md.render('@[video](https://cdn.example.com/clip.ogg)');
+    assert.ok(ogg.includes('<video width="100%" controls>'));
+    assert.ok(ogg.includes('type="video/ogg"'));
+  });
+
+  it('rejects overlong service names, newlines, and unclosed parens cleanly', () => {
+    const md = createMarkdown();
+    const overlong = `@[${'a'.repeat(66)}](https://example.com/a.mp4)`;
+    assert.ok(!md.render(overlong).includes('<div data-'));
+
+    const multiline = '@[video\n](https://example.com/a.mp4)';
+    assert.ok(!md.render(multiline).includes('<video'));
+
+    const unclosed = '@[video](https://example.com/a.mp4';
+    assert.ok(!md.render(unclosed).includes('<video'));
+
+    // Nested inline slice boundary (posMax < src.length) and silent-pass rewind must stay safe.
+    const nested = '*@[youtube](dQw4w9WgXcQ)* tail';
+    const rendered = md.render(nested);
+    assert.ok(rendered.includes('<em>'));
+    assert.ok(rendered.includes('https://www.youtube.com/embed/dQw4w9WgXcQ'));
+    assert.ok(rendered.includes('tail'));
+
+    const withRewind = '[label @[youtube](dQw4w9WgXcQ) end](https://example.com) @[youtube](unclosed';
+    const rewound = md.render(withRewind);
+    assert.ok(rewound.includes('https://www.youtube.com/embed/dQw4w9WgXcQ'));
+    assert.ok(rewound.includes('href="https://example.com"'));
+  });
+});
+
+describe('PERF-012 MarkdownHandler rate limit and payload bounds', () => {
+  function loadMarkdownHandler() {
+    const Module = require('node:module');
+    const originalLoad = Module._load;
+    const indexPath = require.resolve('../index.ts');
+
+    class ValidationError extends Error {
+      field: string;
+
+      constructor(field: string) {
+        super(`ValidationError:${field}`);
+        this.name = 'ValidationError';
+        this.field = field;
+      }
+    }
+
+    class FakeHandler {
+      response: { body?: unknown; type?: string; status?: number } = {};
+      rateLimitCalls: Array<[string, number, number]> = [];
+      failRateLimit = false;
+
+      async limitRate(op: string, periodSecs: number, maxOperations: number) {
+        this.rateLimitCalls.push([op, periodSecs, maxOperations]);
+        if (this.failRateLimit) throw new Error('rate_limit_exceeded');
+      }
+    }
+
+    const hydroojStub = {
+      ContestModel: {},
+      Context: class {},
+      Handler: FakeHandler,
+      ObjectId: class {},
+      param: () => () => undefined,
+      PERM: {},
+      PRIV: { PRIV_EDIT_SYSTEM: 1 },
+      ProblemModel: {},
+      Schema: {
+        object: () => ({ description: () => ({ experimental: () => ({}) }) }),
+        string: () => ({ default: () => ({}) }),
+        array: () => ({ default: () => ({}) }),
+      },
+      SystemModel: { get: () => '' },
+      Types: { Boolean: 'Boolean' },
+      UserModel: {},
+      ValidationError,
+    };
+
+    const routes: Record<string, new () => FakeHandler & { post: (args: { text: unknown; inline?: unknown }) => Promise<void> }> = {};
+
+    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+      if (parent?.filename === indexPath) {
+        if (request === 'hydrooj') return hydroojStub;
+        if (request === 'schemastery-jsonschema') return { __esModule: true, default: () => ({}) };
+        if (request === './backendlib/template') return { TemplateService: {} };
+        if (request === './backendlib/builder') return {};
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      delete require.cache[indexPath];
+      const mod = require(indexPath) as typeof import('../index');
+      const prevCli = process.env.HYDRO_CLI;
+      delete process.env.HYDRO_CLI;
+      try {
+        mod.apply(
+          {
+            inject: () => undefined,
+            Route: (name: string, _path: string, Cls: any) => {
+              routes[name] = Cls;
+            },
+            on: () => undefined,
+            plugin: () => undefined,
+            server: { renderers: { next: true } },
+          } as any,
+          { serviceWorker: { preload: '', assets: [], domains: [] } } as any,
+        );
+      } finally {
+        if (prevCli !== undefined) process.env.HYDRO_CLI = prevCli;
+      }
+    } finally {
+      Module._load = originalLoad;
+      delete require.cache[indexPath];
+    }
+
+    assert.ok(routes.markdown, 'markdown route must be registered');
+    return { MarkdownHandler: routes.markdown, ValidationError };
+  }
+
+  it('enforces markdown_render rate limit, 64KB cap, 400 dollar cap, and Boolean(inline)', async () => {
+    const { MarkdownHandler, ValidationError } = loadMarkdownHandler();
+
+    const okBlock = new MarkdownHandler();
+    await okBlock.post({ text: 'hello **world**' });
+    assert.deepEqual(okBlock.rateLimitCalls, [['markdown_render', 60, 60]]);
+    assert.equal(okBlock.response.status, 200);
+    assert.equal(okBlock.response.type, 'text/html');
+    assert.equal(okBlock.response.body, '<p>hello <strong>world</strong></p>\n');
+
+    const okInline = new MarkdownHandler();
+    await okInline.post({ text: 'hello **world**', inline: 1 });
+    assert.equal(okInline.response.body, 'hello <strong>world</strong>');
+
+    const okFalsyInline = new MarkdownHandler();
+    await okFalsyInline.post({ text: 'hello', inline: '' });
+    assert.equal(okFalsyInline.response.body, '<p>hello</p>\n');
+
+    const rateLimited = new MarkdownHandler();
+    rateLimited.failRateLimit = true;
+    await assert.rejects(() => rateLimited.post({ text: 'hello' }), /rate_limit_exceeded/);
+
+    const nonString = new MarkdownHandler();
+    await assert.rejects(() => nonString.post({ text: 123 }), (err: unknown) => err instanceof ValidationError && err.field === 'text');
+
+    const atCap = new MarkdownHandler();
+    await atCap.post({ text: 'a'.repeat(64 * 1024) });
+    assert.equal(atCap.response.status, 200);
+
+    const overCap = new MarkdownHandler();
+    await assert.rejects(
+      () => overCap.post({ text: 'a'.repeat(64 * 1024 + 1) }),
+      (err: unknown) => err instanceof ValidationError && err.field === 'text',
+    );
+
+    const atDollarCap = new MarkdownHandler();
+    await atDollarCap.post({ text: '$'.repeat(400) });
+    assert.equal(atDollarCap.response.status, 200);
+
+    const overDollarCap = new MarkdownHandler();
+    await assert.rejects(
+      () => overDollarCap.post({ text: '$'.repeat(401) }),
+      (err: unknown) => err instanceof ValidationError && err.field === 'text',
+    );
+  });
+});

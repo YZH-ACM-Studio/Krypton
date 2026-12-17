@@ -169,7 +169,10 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
             }
             if (request === './contest-team-status') return {};
             if (request === './contest-team') return {};
-            if (request === './contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: unknown, fn: () => unknown) => fn() };
+            if (request === './contest-team-gate') {
+                const runBoundary = async (_d: string, _t: unknown, fn: () => unknown) => fn();
+                return { withContestTeamBoundary: runBoundary, withContestTeamReadBoundary: runBoundary };
+            }
             if (request === './document') {
                 return {
                     TYPE_CONTEST: 30,
@@ -244,28 +247,36 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
                 return { canUseSetCapability: async () => true, isSetManager: () => false };
             }
             if (request === './set-round') {
-                return {
-                    createParticipantScoreReader(_tdoc: any, options: any) {
-                        const privileged = !options?.visibility;
-                        return async (uid: number) => {
-                            roundReaderCalls.push({ privileged, uid });
-                            if (!privileged) {
-                                return {
-                                    score: 60,
-                                    setRoundId: maskedRoundId,
-                                    detail: { 102: { score: 60, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
-                                    solved: 1,
-                                    penalty: 10,
-                                };
-                            }
+                const createParticipantScoreReader = (_tdoc: any, options: any) => {
+                    const privileged = !options?.visibility;
+                    return async (uid: number) => {
+                        roundReaderCalls.push({ privileged, uid });
+                        if (!privileged) {
                             return {
-                                score: 100,
-                                setRoundId: unmaskedRoundId,
-                                detail: { 101: { score: 100, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
+                                score: 60,
+                                setRoundId: maskedRoundId,
+                                detail: { 102: { score: 60, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
                                 solved: 1,
-                                penalty: 5,
+                                penalty: 10,
                             };
+                        }
+                        return {
+                            score: 100,
+                            setRoundId: unmaskedRoundId,
+                            detail: { 101: { score: 100, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
+                            solved: 1,
+                            penalty: 5,
                         };
+                    };
+                };
+                return {
+                    participantKey: (uid: number, teamId?: ObjectId | null) => (teamId ? `t:${teamId.toHexString()}` : `u:${uid}`),
+                    createParticipantScoreReader,
+                    async readSetScoreboardParticipants(tdoc: any, keys: readonly string[], options?: any) {
+                        const read = createParticipantScoreReader(tdoc, options);
+                        const entries = new Map<string, any>();
+                        for (const key of keys) entries.set(key, await read(Number(key.slice(2))));
+                        return entries;
                     },
                     async scoringRoundPapers() {
                         return [{ _id: maskedRoundId, participantKey: 'u:7', paperPids: [102] }];
@@ -278,34 +289,42 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
 
     try {
         delete require.cache[contestPath];
+        const cachedCreateParticipantScoreReader = (_tdoc: any, options: any) => {
+            const privileged = !options?.visibility;
+            return async (uid: number) => {
+                roundReaderCalls.push({ privileged, uid });
+                if (!privileged) {
+                    return {
+                        score: 60,
+                        setRoundId: maskedRoundId,
+                        problemStats: new Map([[102, { nAccept: 1, nSubmit: 1 }]]),
+                        detail: { 102: { score: 60, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
+                        solved: 1,
+                        penalty: 10,
+                    };
+                }
+                return {
+                    score: 100,
+                    setRoundId: unmaskedRoundId,
+                    problemStats: new Map([[101, { nAccept: 1, nSubmit: 1 }]]),
+                    detail: { 101: { score: 100, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
+                    solved: 1,
+                    penalty: 5,
+                };
+            };
+        };
         require.cache[setRoundPath] = {
             id: setRoundPath,
             filename: setRoundPath,
             loaded: true,
             exports: {
-                createParticipantScoreReader(_tdoc: any, options: any) {
-                    const privileged = !options?.visibility;
-                    return async (uid: number) => {
-                        roundReaderCalls.push({ privileged, uid });
-                        if (!privileged) {
-                            return {
-                                score: 60,
-                                setRoundId: maskedRoundId,
-                                problemStats: new Map([[102, { nAccept: 1, nSubmit: 1 }]]),
-                                detail: { 102: { score: 60, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
-                                solved: 1,
-                                penalty: 10,
-                            };
-                        }
-                        return {
-                            score: 100,
-                            setRoundId: unmaskedRoundId,
-                            problemStats: new Map([[101, { nAccept: 1, nSubmit: 1 }]]),
-                            detail: { 101: { score: 100, status: STATUS.STATUS_ACCEPTED, rid: new ObjectId() } },
-                            solved: 1,
-                            penalty: 5,
-                        };
-                    };
+                participantKey: (uid: number, teamId?: ObjectId | null) => (teamId ? `t:${teamId.toHexString()}` : `u:${uid}`),
+                createParticipantScoreReader: cachedCreateParticipantScoreReader,
+                async readSetScoreboardParticipants(tdoc: any, keys: readonly string[], options?: any) {
+                    const read = cachedCreateParticipantScoreReader(tdoc, options);
+                    const entries = new Map<string, any>();
+                    for (const key of keys) entries.set(key, await read(Number(key.slice(2))));
+                    return entries;
                 },
                 async scoringRoundPapers() {
                     return [{ _id: maskedRoundId, participantKey: 'u:7', paperPids: [102] }];
@@ -571,11 +590,13 @@ describe('legacy client_required exam formal window boundary in paper handlers (
                     };
                 }
                 if (request === '../model/contest-team-gate') {
+                    const runBoundary = async (_d: string, _t: unknown, work: () => Promise<unknown>) => {
+                        boundaryCalls += 1;
+                        return work();
+                    };
                     return {
-                        async withContestTeamBoundary(_d: string, _t: unknown, work: () => Promise<unknown>) {
-                            boundaryCalls += 1;
-                            return work();
-                        },
+                        withContestTeamBoundary: runBoundary,
+                        withContestTeamReadBoundary: runBoundary,
                     };
                 }
                 if (request === './contest') {

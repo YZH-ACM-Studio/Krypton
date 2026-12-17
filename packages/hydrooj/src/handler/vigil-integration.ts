@@ -381,7 +381,7 @@ class VigilLookupStudentHandler extends VigilApiHandler {
         if (result.found && result.eligibleContestIds.length > 0) {
             const tdocs = await db
                 .collection('document')
-                .find({ docId: { $in: result.eligibleContestIds } })
+                .find({ docType: document.TYPE_CONTEST, docId: { $in: result.eligibleContestIds }, vigilEnabled: true })
                 .toArray();
             eligibleContests = tdocs
                 // Only contests that opted into Vigil (or are legacy

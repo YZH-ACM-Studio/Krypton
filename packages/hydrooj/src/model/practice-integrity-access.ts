@@ -1,7 +1,7 @@
 import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, PermissionError, TrainingNotFoundError, ValidationError } from '../error';
-import type { TrainingNode, User } from '../interface';
+import type { TrainingDoc, TrainingNode, User } from '../interface';
 import { assertCourseAccessible, courseAccessibleTo, courseUserGroupIds, isCourseHidden } from '../lib/course-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { liveReferencedPids } from '../lib/course-live-ref';
@@ -13,6 +13,7 @@ import {
 import { selectPracticeIssueTargets, type PracticeIssueSelection } from '../lib/practice-issue-targets';
 import { isCourseKind, isProblemSetKind } from '../lib/training-kind';
 import { PERM, PRIV, STATUS } from './builtin';
+import * as document from './document';
 import { problemSetAccessService } from './problem-set-access';
 import {
     canonicalPracticePolicy,
@@ -329,30 +330,6 @@ export async function practiceContainerContainsPid(
     return false;
 }
 
-function isExpectedMissingPracticeContainer(error: unknown): boolean {
-    return error instanceof TrainingNotFoundError || error instanceof ValidationError;
-}
-
-async function isInheritedAudience(
-    domainId: string,
-    user: User,
-    tdoc: Awaited<ReturnType<typeof loadPracticeContainer>>,
-    containerKind: PracticeContainerKind,
-): Promise<boolean> {
-    if (containerKind === 'course') {
-        const groups = tdoc.courseGroupIds || [];
-        if (groups.length) {
-            const student = await studentDirectory().findStudentByUserId(domainId, user._id);
-            const studentGroups = new Set((student?.groupIds || []).map((groupId: ObjectId) => String(groupId)));
-            return groups.some((groupId: ObjectId) => studentGroups.has(String(groupId)));
-        }
-        const status = await training.getStatus(domainId, tdoc.docId, user._id);
-        return Number(status?.enroll) === 1;
-    }
-    const decision = await problemSetAccessService.evaluate(domainId, user, tdoc);
-    return decision.accessible === true;
-}
-
 export async function resolveInheritedPracticeEnforcement(input: {
     domainId: string;
     user: User;
@@ -362,33 +339,217 @@ export async function resolveInheritedPracticeEnforcement(input: {
         return emptyInheritedPracticeEnforcement();
     }
     const published = await practiceIntegrityService.listLatestPublished(input.domainId);
-    const matched: InheritedPracticeEnforcement[] = [];
+    const activeCandidates: Array<{
+        revision: PracticeIntegrityRevisionDoc;
+        enforcement: InheritedPracticeEnforcement;
+    }> = [];
     for (const revision of published) {
-        let tdoc: Awaited<ReturnType<typeof loadPracticeContainer>>;
-        try {
-            tdoc = await loadPracticeContainer(input.domainId, revision.containerKind, revision.containerId);
-        } catch (error) {
-            if (!isExpectedMissingPracticeContainer(error)) throw error;
+        const policy = canonicalPracticePolicy(revision.policy);
+        if (!policy.prohibitExternalCodeInjection && !policy.removeIndependentSubmitForm) continue;
+        activeCandidates.push({
+            revision,
+            enforcement: {
+                prohibitExternalCodeInjection: policy.prohibitExternalCodeInjection,
+                removeIndependentSubmitForm: policy.removeIndependentSubmitForm,
+            },
+        });
+    }
+    if (!activeCandidates.length) return emptyInheritedPracticeEnforcement();
+
+    const uniqueContainerIdMap = new Map<string, ObjectId>();
+    for (const candidate of activeCandidates) {
+        uniqueContainerIdMap.set(candidate.revision.containerId.toHexString(), candidate.revision.containerId);
+    }
+    const containerDocs = (await document.coll
+        .find({
+            domainId: input.domainId,
+            docType: document.TYPE_TRAINING,
+            docId: { $in: Array.from(uniqueContainerIdMap.values()) },
+        })
+        .toArray()) as TrainingDoc[];
+    const containersById = new Map<string, TrainingDoc>();
+    for (const doc of containerDocs) {
+        if (doc?.docId) containersById.set(String(doc.docId), doc);
+    }
+
+    interface LoadedCandidate {
+        revision: PracticeIntegrityRevisionDoc;
+        enforcement: InheritedPracticeEnforcement;
+        tdoc: TrainingDoc;
+    }
+
+    const nonManaged: LoadedCandidate[] = [];
+    for (const candidate of activeCandidates) {
+        const { revision } = candidate;
+        const tdoc = containersById.get(revision.containerId.toHexString());
+        const matchesIdentity = Boolean(tdoc && String(tdoc.docId) === revision.containerId.toHexString());
+        const matchesKind = Boolean(
+            tdoc && (revision.containerKind === 'course' ? isCourseKind(tdoc.kind) : isProblemSetKind(tdoc.kind)),
+        );
+        if (!matchesIdentity || !matchesKind || !tdoc) {
             logger.warn(
                 'Inherited practice enforcement skipped missing container domain=%s container=%s/%s pid=%d stage=inherit result=skipped error=%s',
                 input.domainId,
                 revision.containerKind,
                 revision.containerId,
                 input.pid,
-                error instanceof Error ? error.message : 'unknown',
+                !matchesIdentity ? 'container_not_found' : 'container_kind_mismatch',
             );
             continue;
         }
         if (canManagePracticeContainer(input.user, tdoc, revision.containerKind)) continue;
-        const containsPid = await practiceContainerContainsPid(input.domainId, tdoc, revision.containerKind, input.pid);
-        if (!containsPid) continue;
-        if (!(await isInheritedAudience(input.domainId, input.user, tdoc, revision.containerKind))) continue;
-        const policy = canonicalPracticePolicy(revision.policy);
-        matched.push({
-            prohibitExternalCodeInjection: policy.prohibitExternalCodeInjection,
-            removeIndependentSubmitForm: policy.removeIndependentSubmitForm,
-        });
+        nonManaged.push({ ...candidate, tdoc });
     }
+    if (!nonManaged.length) return emptyInheritedPracticeEnforcement();
+
+    const containing: LoadedCandidate[] = [];
+    const unmatchedCoursesWithRefs: Array<{
+        candidate: LoadedCandidate;
+        chapters: Array<{ problemSetId: ObjectId; stageIds?: number[] }>;
+    }> = [];
+    const missingRefIdMap = new Map<string, ObjectId>();
+
+    for (const candidate of nonManaged) {
+        const { revision, tdoc } = candidate;
+        if (revision.containerKind === 'problemSet') {
+            const pids = training.getPids((tdoc.dag || []) as TrainingNode[]).map(Number);
+            if (pids.includes(input.pid)) containing.push(candidate);
+            continue;
+        }
+        let directHit = false;
+        const refChapters: Array<{ problemSetId: ObjectId; stageIds?: number[] }> = [];
+        for (const node of tdoc.dag || []) {
+            const chapter = node as { pids?: number[]; sections?: { pids?: number[] }[]; problemSetId?: ObjectId | string; stageIds?: number[] };
+            if (courseNodePids(chapter).map(Number).includes(input.pid)) {
+                directHit = true;
+                break;
+            }
+            if (chapter.problemSetId) {
+                const refId = chapter.problemSetId instanceof ObjectId ? chapter.problemSetId : new ObjectId(String(chapter.problemSetId));
+                refChapters.push({ problemSetId: refId, stageIds: chapter.stageIds });
+            }
+        }
+        if (directHit) {
+            containing.push(candidate);
+        } else if (refChapters.length) {
+            unmatchedCoursesWithRefs.push({ candidate, chapters: refChapters });
+            for (const chapter of refChapters) {
+                const hex = chapter.problemSetId.toHexString();
+                if (!containersById.has(hex)) missingRefIdMap.set(hex, chapter.problemSetId);
+            }
+        }
+    }
+
+    if (unmatchedCoursesWithRefs.length) {
+        const refDocsById = new Map<string, TrainingDoc>(containersById);
+        if (missingRefIdMap.size) {
+            const refDocs = (await document.coll
+                .find({
+                    domainId: input.domainId,
+                    docType: document.TYPE_TRAINING,
+                    docId: { $in: Array.from(missingRefIdMap.values()) },
+                })
+                .toArray()) as TrainingDoc[];
+            for (const doc of refDocs) {
+                if (doc?.docId) refDocsById.set(String(doc.docId), doc);
+            }
+        }
+        for (const { candidate, chapters } of unmatchedCoursesWithRefs) {
+            let refHit = false;
+            for (const chapter of chapters) {
+                const setDoc = refDocsById.get(chapter.problemSetId.toHexString());
+                if (!setDoc || !isProblemSetKind(setDoc.kind)) continue;
+                const stages =
+                    Array.isArray(chapter.stageIds) && chapter.stageIds.length
+                        ? (setDoc.dag || []).filter((stage) => chapter.stageIds!.map(Number).includes(Number(stage._id)))
+                        : setDoc.dag || [];
+                if (training.getPids(stages as TrainingNode[]).map(Number).includes(input.pid)) {
+                    refHit = true;
+                    break;
+                }
+            }
+            if (refHit) containing.push(candidate);
+        }
+    }
+
+    if (!containing.length) return emptyInheritedPracticeEnforcement();
+
+    const groupedCourses: LoadedCandidate[] = [];
+    const openCourses: LoadedCandidate[] = [];
+    const problemSets: LoadedCandidate[] = [];
+    for (const candidate of containing) {
+        if (candidate.revision.containerKind === 'course') {
+            if ((candidate.tdoc.courseGroupIds || []).length) groupedCourses.push(candidate);
+            else openCourses.push(candidate);
+        } else {
+            problemSets.push(candidate);
+        }
+    }
+
+    const matched: InheritedPracticeEnforcement[] = [];
+    let prohibit = false;
+    let removeSubmit = false;
+    const recordMatch = (enforcement: InheritedPracticeEnforcement): boolean => {
+        matched.push(enforcement);
+        prohibit = prohibit || enforcement.prohibitExternalCodeInjection;
+        removeSubmit = removeSubmit || enforcement.removeIndependentSubmitForm;
+        return prohibit && removeSubmit;
+    };
+    const canContribute = (enforcement: InheritedPracticeEnforcement): boolean =>
+        (!prohibit && enforcement.prohibitExternalCodeInjection) || (!removeSubmit && enforcement.removeIndependentSubmitForm);
+
+    if (groupedCourses.length) {
+        const student = await studentDirectory().findStudentByUserId(input.domainId, input.user._id);
+        const studentGroups = new Set((student?.groupIds || []).map((groupId: ObjectId) => String(groupId)));
+        for (const candidate of groupedCourses) {
+            if (!canContribute(candidate.enforcement)) continue;
+            const groups = candidate.tdoc.courseGroupIds || [];
+            if (groups.some((groupId: ObjectId) => studentGroups.has(String(groupId)))) {
+                if (recordMatch(candidate.enforcement)) return combineInheritedPracticeEnforcement(matched);
+            }
+        }
+    }
+
+    const remainingOpenCourses = openCourses.filter((candidate) => canContribute(candidate.enforcement));
+    if (remainingOpenCourses.length) {
+        const statusDocs = await document.collStatus
+            .find(
+                {
+                    domainId: input.domainId,
+                    docType: document.TYPE_TRAINING,
+                    uid: input.user._id,
+                    docId: { $in: remainingOpenCourses.map((candidate) => candidate.tdoc.docId) },
+                    enroll: 1,
+                },
+                { projection: { docId: 1, enroll: 1 } },
+            )
+            .toArray();
+        const enrolledIds = new Set(statusDocs.filter((row) => Number(row.enroll) === 1).map((row) => String(row.docId)));
+        for (const candidate of remainingOpenCourses) {
+            if (!canContribute(candidate.enforcement)) continue;
+            if (enrolledIds.has(String(candidate.tdoc.docId))) {
+                if (recordMatch(candidate.enforcement)) return combineInheritedPracticeEnforcement(matched);
+            }
+        }
+    }
+
+    const remainingProblemSets = problemSets.filter((candidate) => canContribute(candidate.enforcement));
+    if (remainingProblemSets.length) {
+        const enrollments = new Map(remainingProblemSets.map((candidate) => [String(candidate.tdoc.docId), false]));
+        const decisions = await problemSetAccessService.evaluateMany(
+            input.domainId,
+            input.user,
+            remainingProblemSets.map((candidate) => candidate.tdoc),
+            enrollments,
+        );
+        for (const candidate of remainingProblemSets) {
+            if (!canContribute(candidate.enforcement)) continue;
+            if (decisions.get(String(candidate.tdoc.docId))?.accessible === true) {
+                if (recordMatch(candidate.enforcement)) return combineInheritedPracticeEnforcement(matched);
+            }
+        }
+    }
+
     return combineInheritedPracticeEnforcement(matched);
 }
 

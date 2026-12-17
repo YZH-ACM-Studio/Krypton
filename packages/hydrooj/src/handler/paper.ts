@@ -49,7 +49,7 @@ import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { participantKey, readParticipantRound } from '../model/set-round';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import {
     allowsPostContestView,
     canUsePostContestPractice,
@@ -1155,7 +1155,7 @@ class PaperDraftUpsertHandler extends PaperBaseHandler {
             lang = validated.lang;
         }
         const fp = problemFingerprint(config);
-        const draft = await withContestTeamBoundary(domainId, this.tid, async () => {
+        const draft = await withContestTeamReadBoundary(domainId, this.tid, async () => {
             const current = await contest.get(domainId, this.tid);
             const endAt = current.legacyDeadline ? formalSetEnd(current.legacyDeadline.late, current.endAt) : current.endAt;
             const acceptedAt = new Date();
@@ -1273,7 +1273,7 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
         }
         const operation = typeof id === 'string' ? { id,
             hash: createHash('sha256').update(JSON.stringify([values.roundId, pid, submittedLang, submittedCode])).digest('hex') } : null;
-        return withContestTeamBoundary(domainId, this.tid, async () => {
+        return withContestTeamReadBoundary(domainId, this.tid, async () => {
             const live = await contest.get(domainId, this.tid);
             const access = await assertSetParticipation(this, live, true);
             if (automatic && !readStoredSetConfig(live).settings.experience?.autoSaveBeforeEnd) throw new ValidationError('autoSaveId');
@@ -1342,7 +1342,7 @@ class PaperStartHandler extends PaperBaseHandler {
         if (!this.tsdoc?.attend) {
             throw new ContestNotAttendedError(this.tid);
         }
-        const { tsdoc, formal } = await withContestTeamBoundary(domainId, this.tid, async () => {
+        const { tsdoc, formal } = await withContestTeamReadBoundary(domainId, this.tid, async () => {
             const current = await contest.get(domainId, this.tid);
             if (!current) throw new NotFoundError(localizedErrorText`Contest`);
             let latest = await contest.getStatus(domainId, this.tid, this.user._id);
@@ -1502,7 +1502,7 @@ class PaperFinalizeHandler extends PaperBaseHandler {
         if (this.examPaperAdminPreview) {
             throw new ValidationError('contest', null, localizedErrorText`预览考试不能交卷`);
         }
-        const rids = await withContestTeamBoundary(domainId, this.tid, async () => {
+        const rids = await withContestTeamReadBoundary(domainId, this.tid, async () => {
             const current = await contest.get(domainId, this.tid);
             if (!current) throw new NotFoundError(localizedErrorText`Contest`);
             const latest = await contest.getStatus(domainId, this.tid, this.user._id);

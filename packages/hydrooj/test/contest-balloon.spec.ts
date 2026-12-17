@@ -3,7 +3,7 @@ import { after, beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
-import { withContestTeamBoundary } from '../src/model/contest-team-gate';
+import { withContestTeamBoundary, withContestTeamReadBoundary } from '../src/model/contest-team-gate';
 
 const Module = require('node:module');
 const originalLoad = Module._load;
@@ -254,7 +254,7 @@ try {
             if (request === './document') return documentStub;
             if (request === './record') return { __esModule: true, default: recordModelStub };
             if (request === './set-round') return setRoundStub;
-            if (request === './contest-team-gate') return { withContestTeamBoundary };
+            if (request === './contest-team-gate') return { withContestTeamBoundary, withContestTeamReadBoundary };
             if (request === '../lib/set-participant-boundary') return { withSetParticipantBoundary };
             if (request === '../service/student-directory') return { studentDirectory: {} };
             if (request === './message') return { __esModule: true, default: {} };

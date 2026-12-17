@@ -547,8 +547,14 @@ export function planDocumentFingerprint(doc: ExamSeatPlanWithoutFingerprint): st
     });
 }
 
+const REVISION_CACHE_MAX_ENTRIES = 64;
+
 export class ExamSeatPlanService {
     private indexesPromise?: Promise<void>;
+    private readonly rosterCache = new Map<string, ExamRosterRevisionDoc>();
+    private readonly rosterInFlight = new Map<string, Promise<ExamRosterRevisionDoc | null>>();
+    private readonly seatPlanCache = new Map<string, ExamSeatPlanDoc>();
+    private readonly seatPlanInFlight = new Map<string, Promise<ExamSeatPlanDoc | null>>();
 
     constructor(
         private readonly rosters: RevisionCollection<ExamRosterRevisionDoc>,
@@ -797,22 +803,123 @@ export class ExamSeatPlanService {
         return doc;
     }
 
+    private revisionCacheKey(domainId: string, eventId: ObjectId, revision: number): string {
+        return `${domainId}\u0000${eventId.toHexString()}\u0000${revision}`;
+    }
+
+    private setCachedEntry<T>(cache: Map<string, T>, key: string, doc: T): void {
+        if (cache.has(key)) {
+            cache.delete(key);
+        } else if (cache.size >= REVISION_CACHE_MAX_ENTRIES) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(key, doc);
+    }
+
+    private async loadVerifiedRevision<T extends { _id: ObjectId; fingerprint: string }>(
+        collection: RevisionCollection<T>,
+        cache: Map<string, T>,
+        verify: (doc: unknown) => asserts doc is T,
+        domainId: string,
+        eventId: ObjectId,
+        revision: number,
+        key: string,
+    ): Promise<T | null> {
+        const cached = cache.get(key);
+        if (cached) {
+            const meta = await collection.findOne(
+                { domainId, eventId, revision } as never,
+                { projection: { _id: 1, fingerprint: 1 } },
+            );
+            if (
+                meta &&
+                meta._id instanceof ObjectId &&
+                meta._id.equals(cached._id) &&
+                typeof meta.fingerprint === 'string' &&
+                meta.fingerprint === cached.fingerprint
+            ) {
+                cache.delete(key);
+                cache.set(key, cached);
+                return cached;
+            }
+            cache.delete(key);
+            if (!meta) return null;
+        }
+        const doc = await collection.findOne({ domainId, eventId, revision } as never);
+        if (!doc) {
+            cache.delete(key);
+            return null;
+        }
+        verify(doc);
+        this.setCachedEntry(cache, key, doc);
+        return doc;
+    }
+
+    evictDomainCache(domainId: string): void {
+        const prefix = `${domainId}\u0000`;
+        for (const key of this.rosterCache.keys()) {
+            if (key.startsWith(prefix)) this.rosterCache.delete(key);
+        }
+        for (const key of this.seatPlanCache.keys()) {
+            if (key.startsWith(prefix)) this.seatPlanCache.delete(key);
+        }
+    }
+
     async getRosterRevision(domainId: string, eventId: ObjectId, revision: number): Promise<ExamRosterRevisionDoc | null> {
         assertDomainId(domainId);
         assertObjectId(eventId, 'eventId');
         assertRevision(revision);
-        const roster = await this.rosters.findOne({ domainId, eventId, revision });
-        if (roster) assertExamRosterRevisionIntegrity(roster);
-        return roster;
+        const key = this.revisionCacheKey(domainId, eventId, revision);
+        const pending = this.rosterInFlight.get(key);
+        if (pending) {
+            const doc = await pending;
+            return doc ? { ...doc } : null;
+        }
+        const run = this.loadVerifiedRevision(
+            this.rosters,
+            this.rosterCache,
+            assertExamRosterRevisionIntegrity,
+            domainId,
+            eventId,
+            revision,
+            key,
+        );
+        this.rosterInFlight.set(key, run);
+        try {
+            const doc = await run;
+            return doc ? { ...doc } : null;
+        } finally {
+            if (this.rosterInFlight.get(key) === run) this.rosterInFlight.delete(key);
+        }
     }
 
     async getSeatPlanRevision(domainId: string, eventId: ObjectId, revision: number): Promise<ExamSeatPlanDoc | null> {
         assertDomainId(domainId);
         assertObjectId(eventId, 'eventId');
         assertRevision(revision);
-        const plan = await this.seatPlans.findOne({ domainId, eventId, revision });
-        if (plan) assertExamSeatPlanIntegrity(plan);
-        return plan;
+        const key = this.revisionCacheKey(domainId, eventId, revision);
+        const pending = this.seatPlanInFlight.get(key);
+        if (pending) {
+            const doc = await pending;
+            return doc ? { ...doc } : null;
+        }
+        const run = this.loadVerifiedRevision(
+            this.seatPlans,
+            this.seatPlanCache,
+            assertExamSeatPlanIntegrity,
+            domainId,
+            eventId,
+            revision,
+            key,
+        );
+        this.seatPlanInFlight.set(key, run);
+        try {
+            const doc = await run;
+            return doc ? { ...doc } : null;
+        } finally {
+            if (this.seatPlanInFlight.get(key) === run) this.seatPlanInFlight.delete(key);
+        }
     }
 
     async latestSeatPlanRevision(domainId: string, eventId: ObjectId): Promise<ExamSeatPlanDoc | null> {
@@ -1225,6 +1332,7 @@ export const examSeatPlanService = new ExamSeatPlanService(examRosterRevisionCol
 export async function apply(ctx: any): Promise<void> {
     await examSeatPlanService.ensureIndexes();
     ctx.on('domain/delete', async (domainId: string) => {
+        examSeatPlanService.evictDomainCache(domainId);
         await settleDomainCleanupOperations(domainId, [
             () => examRosterRevisionColl.deleteMany({ domainId }),
             () => examSeatPlanColl.deleteMany({ domainId }),

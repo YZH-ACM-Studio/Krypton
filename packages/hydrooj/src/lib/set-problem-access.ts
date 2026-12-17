@@ -1,7 +1,7 @@
 import type { Tdoc } from '../interface';
 import { ValidationError } from '../error';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { storedSetConfigOrNull } from './set-publication';
 import { projectStudentContestTdoc } from './exam-paper';
 import { createSetPermissionReader } from './set-permissions';
@@ -15,7 +15,7 @@ export async function currentSetProblemPids(tdoc: Tdoc, uid: number, manager: bo
     const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
     const permissions = await permissionsFor(config);
     if (permissions && (permissions.problems === 'hidden' || (Date.now() >= tdoc.endAt.getTime() && !permissions.afterEnd))) return [];
-    return withContestTeamBoundary(tdoc.domainId, tdoc.docId, async () => {
+    return withContestTeamReadBoundary(tdoc.domainId, tdoc.docId, async () => {
         let teamId;
         if (getParticipationMode(tdoc) === 'team') {
             if (isTeamBatchFinalizationPending(tdoc)) return [];

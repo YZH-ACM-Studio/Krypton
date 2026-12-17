@@ -1373,9 +1373,18 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         this.throttleQueueClear = throttle(() => this.queueClear().catch((error) => this.onerror(error)), 100, { trailing: true });
     }
 
-    async message(msg: { rids: string[] }) {
-        if (!(msg.rids instanceof Array)) return;
-        const rids = msg.rids.map((id) => new ObjectId(id));
+    async message(msg: { rids: unknown[] }) {
+        if (!Array.isArray(msg?.rids)) return;
+        const rids: ObjectId[] = [];
+        const seen = new Set<string>();
+        for (const id of msg.rids.slice(0, 100)) {
+            if (typeof id !== 'string' || !/^[0-9a-fA-F]{24}$/.test(id) || !ObjectId.isValid(id)) continue;
+            const normalized = id.toLowerCase();
+            if (seen.has(normalized)) continue;
+            seen.add(normalized);
+            rids.push(new ObjectId(normalized));
+        }
+        if (!rids.length) return;
         const rdocs = await record
             .getMulti(this.args.domainId, { _id: { $in: rids }, setPractice: { $exists: false }, setPracticePretest: { $exists: false } })
             .project<RecordDoc>({ ...buildProjection(record.PROJECTION_LIST), input: 1 })
@@ -1386,17 +1395,21 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
     @subscribe('record/change')
     async onRecordChange(rdoc: RecordDoc) {
         if (rdoc.setPractice || rdoc.setPracticePretest) return;
+        if (typeof this.pid === 'number' && rdoc.pid !== this.pid) return;
+        if (typeof this.uid === 'number' && rdoc.uid !== this.uid) return;
         if (this.searchUids && !this.searchUids.includes(rdoc.uid)) return;
-        if (this.applyProjection && this.tdoc?.setConfig && rdoc.contest?.equals(this.tdoc.docId)) {
-            this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
-            if (typeof this.status === 'number' && !await contest.canFilterRecordStatus(this.tdoc, false, this.pid)) {
-                this.close(4003, 'Record verdict filter is no longer public');
-                return;
-            }
-        }
         if (this.dateRange?.$gte && rdoc._id.toHexString() < this.dateRange.$gte.toHexString()) return;
         if (this.dateRange?.$lt && rdoc._id.toHexString() >= this.dateRange.$lt.toHexString()) return;
         const contestId = rdoc.contest?.toString();
+        const checkStatusFilterAfterAuth = Boolean(
+            typeof this.status === 'number'
+            && this.applyProjection
+            && this.tdoc?.setConfig
+            && !this.practice
+            && !this.pretest
+            && !this.virtualAttemptId
+            && rdoc.contest?.equals(this.tdoc.docId),
+        );
         if (
             !matchesRecordConnectionScope(
                 {
@@ -1412,7 +1425,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     tid: this.tid,
                     virtualAttemptId: this.virtualAttemptId,
                     lang: this.lang,
-                    status: this.status,
+                    status: checkStatusFilterAfterAuth ? undefined : this.status,
                     pretest: this.pretest,
                     all: this.all,
                     allDomain: this.allDomain,
@@ -1432,10 +1445,20 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         ) {
             return;
         }
+        if (!this.allDomain && !this.all && this.tid && contestId !== RECORD_PRETEST_CONTEST_ID && this.teamId) {
+            if (!(rdoc.contestTeamId instanceof ObjectId) || !rdoc.contestTeamId.equals(this.teamId)) return;
+        }
+        if (checkStatusFilterAfterAuth) {
+            this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
+            if (!this.tdoc || !(await contest.canFilterRecordStatus(this.tdoc, false, this.pid))) {
+                this.close(4003, 'Record verdict filter is no longer public');
+                return;
+            }
+            if (rdoc.status !== this.status) return;
+        }
         if (!this.allDomain && !this.all) {
             if (this.tid && contestId !== RECORD_PRETEST_CONTEST_ID) {
                 if (this.teamId) {
-                    if (!(rdoc.contestTeamId instanceof ObjectId) || !rdoc.contestTeamId.equals(this.teamId)) return;
                     const team = await contestTeam.getTeam(this.args.domainId, this.tdoc.docId, this.teamId);
                     if (!team?.memberUids.includes(this.user._id)) {
                         this.close(4003, 'Team record access revoked');
@@ -1448,8 +1471,6 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                 }
             }
         }
-        if (typeof this.pid === 'number' && rdoc.pid !== this.pid) return;
-        if (typeof this.uid === 'number' && rdoc.uid !== this.uid) return;
 
         const recordScoreAction = this.user.hasPerm(PERM.PERM_REJUDGE) ? await getRecordScoreAction(rdoc, true) : null;
         const [udoc, pdoc] = await Promise.all([
@@ -1457,17 +1478,10 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             rdoc.contest || this.practice ? problem.get(rdoc.domainId, rdoc.pid) : problem.getViewableAuthorized(rdoc.domainId, rdoc.pid, this.user),
         ]);
         const tdoc = this.tid || this.practice ? this.tdoc : null;
-        const studentTdoc = tdoc
-            ? await projectCurrentSetTdoc(
-                  tdoc,
-                  this.user._id,
-                  this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
-                  this.practiceTsdoc
-                      ? { startAt: this.practiceTsdoc.startAt, examPaperPids: this.practiceTsdoc.examPaperPids }
-                      : undefined,
-              )
-            : tdoc;
-        if (this.applyProjection && rdoc.contest?.toString() !== '0'.repeat(24)) rdoc = await contest.applyProjection(tdoc, rdoc, this.user);
+        const deferSetProjection = Boolean(this.tdoc?.setConfig && !this.practice && !this.pretest && !this.virtualAttemptId);
+        if (this.applyProjection && !deferSetProjection && rdoc.contest?.toString() !== '0'.repeat(24)) {
+            rdoc = await contest.applyProjection(tdoc, rdoc, this.user);
+        }
         if (tdoc && pdoc && concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
             && !homeworkKindRevealsVerdict(effectiveProblemKind(pdoc))) {
             rdoc = concealObjectiveRecord(rdoc);
@@ -1481,17 +1495,30 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         } else if (this.noTemplate) {
             this.queueSend(rdoc._id.toHexString(), async (visibleRecord = rdoc) => ({ rdoc: visibleRecord, recordScoreAction }), rdoc);
         } else {
-            this.queueSend(rdoc._id.toHexString(), async (visibleRecord = rdoc) => ({
-                html: await this.renderHTML('record_main_tr.html', {
-                    rdoc: visibleRecord,
-                    udoc,
-                    pdoc: await projectRecordProblem(this.tdoc, this.user, pdoc),
-                    tdoc: studentTdoc,
-                    recordDetailTid: this.practice ? this.practiceTid : undefined,
-                    allDomain: this.allDomain,
-                    recordScoreActions: recordScoreAction ? { [rdoc._id.toHexString()]: recordScoreAction } : {},
-                }),
-            }), rdoc);
+            this.queueSend(rdoc._id.toHexString(), async (visibleRecord = rdoc) => {
+                const activeTdoc = this.tid || this.practice ? this.tdoc : null;
+                const studentTdoc = activeTdoc
+                    ? await projectCurrentSetTdoc(
+                          activeTdoc,
+                          this.user._id,
+                          this.user.own(activeTdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
+                          this.practiceTsdoc
+                              ? { startAt: this.practiceTsdoc.startAt, examPaperPids: this.practiceTsdoc.examPaperPids }
+                              : undefined,
+                      )
+                    : activeTdoc;
+                return {
+                    html: await this.renderHTML('record_main_tr.html', {
+                        rdoc: visibleRecord,
+                        udoc,
+                        pdoc: await projectRecordProblem(this.tdoc, this.user, pdoc),
+                        tdoc: studentTdoc,
+                        recordDetailTid: this.practice ? this.practiceTid : undefined,
+                        allDomain: this.allDomain,
+                        recordScoreActions: recordScoreAction ? { [rdoc._id.toHexString()]: recordScoreAction } : {},
+                    }),
+                };
+            }, rdoc);
         }
     }
 
@@ -1507,7 +1534,6 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         this.queue.set(rid, async () => {
             let visibleRecord = rdoc;
             if (this.tdoc?.setConfig && !this.practice && !this.pretest && !this.virtualAttemptId) {
-                this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
                 if (!await recheckSetRecordParticipation(this, this.tdoc, rdoc._id)) return null;
                 const own = rdoc.uid === this.user._id
                     || (!!this.teamId && await canAccessCurrentTeamRecord(this.args.domainId, rdoc, this.user._id));
@@ -1529,8 +1555,16 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         // Keep updates arriving during permission checks in the next batch, in send order.
         const batch = [...this.queue.values()];
         this.queue.clear();
+        if (!batch.length) return;
         this.sending = true;
         try {
+            if (this.tdoc?.setConfig && !this.practice && !this.pretest && !this.virtualAttemptId) {
+                this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
+                if (!this.tdoc) {
+                    this.close(4003, 'Problem set record access revoked');
+                    return;
+                }
+            }
             await Promise.all(batch.map(async (fn) => {
                 const payload = await fn();
                 if (payload !== null) this.send(payload);

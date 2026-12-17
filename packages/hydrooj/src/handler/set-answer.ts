@@ -14,7 +14,7 @@ import { PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import * as contestTeam from '../model/contest-team';
-import { withContestTeamBoundary } from '../model/contest-team-gate';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import ProblemModel from '../model/problem';
 import { handInRound, openOrResumeRound, participantKey, projectParticipantStatus, readParticipantRound, saveOfficialKind, wasOfficialSaveAccepted } from '../model/set-round';
 import { Handler } from '../service/server';
@@ -71,7 +71,7 @@ class SetRoundHandler extends Handler {
             return withSetParticipantBoundary(loaded.domainId, loaded.tid, participantKey(loaded.uid, loaded.contestTeamId), () => work(loaded));
         };
         return getParticipationMode(tdoc) === 'team'
-            ? withContestTeamBoundary(this.domain._id, tdoc.docId, execute) : execute();
+            ? withContestTeamReadBoundary(this.domain._id, tdoc.docId, execute) : execute();
     }
 }
 
@@ -150,7 +150,7 @@ class SetRoundSaveHandler extends SetRoundHandler {
             }
         });
         const result = tdoc.setConfig?.purpose === 'homework' || tdoc.setConfig?.purpose === 'exam'
-            ? await withContestTeamBoundary(this.domain._id, tid, accept) : await accept();
+            ? await withContestTeamReadBoundary(this.domain._id, tid, accept) : await accept();
         if (!result) return;
         const { loaded, round, saved } = result;
         await withSetParticipantBoundary(loaded.domainId, tid, participantKey(loaded.uid, loaded.contestTeamId), async () => {

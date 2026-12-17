@@ -4,6 +4,8 @@ import { expect } from 'chai';
 import { MongoClient, ObjectId, type Collection } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import * as framework from '@hydrooj/framework';
+import { param } from '@hydrooj/framework/decorators';
+import { Types } from '@hydrooj/framework/validator';
 
 const tempUid = 9000001;
 const realUid = 1234;
@@ -29,7 +31,23 @@ describe('temporary account claims', () => {
     let users: Collection<{ _id: number; claimedAt?: Date; claimedBy?: number; pendingClaimUid?: number } & Partial<typeof temporaryUser>>;
     let records: Collection<{ uid: number; pid: number }>;
     let requests: Collection;
+    let schools: Collection;
+    let students: Collection;
     let binding: typeof import('../src/binding');
+    let ClaimHandlerClass: new () => {
+        user: { _id: number; parentSchoolId?: ObjectId[]; hasPriv?: (priv: number) => boolean };
+        response: { template?: string; body?: any; redirect?: string };
+        url: (name: string) => string;
+        get: (args: { domainId: string }) => Promise<void>;
+        post: (
+            args: { domainId: string },
+            action: string,
+            studentIdInput?: string,
+            realNameInput?: string,
+            tempUserId?: number,
+            schoolId?: ObjectId,
+        ) => Promise<void>;
+    };
 
     before(async () => {
         server = await MongoMemoryServer.create();
@@ -38,13 +56,15 @@ describe('temporary account claims', () => {
         users = db.collection('user');
         records = db.collection('record');
         requests = db.collection('userbind.binding_requests');
+        schools = db.collection('userbind.schools');
+        students = db.collection('userbind.students');
         const DocumentModel = { TYPE_CONTEST: 30, coll: db.collection('document') };
         await DocumentModel.coll.insertMany([
             { docId: contestId, docType: 30, domainId: 'system' },
             { docId: otherContestId, docType: 30, domainId: 'other' },
         ]);
-        await db.collection('userbind.schools').insertOne({ _id: schoolId, domainId: 'system' });
-        await db.collection('userbind.students').insertOne({
+        await schools.insertOne({ _id: schoolId, domainId: 'system', name: '第一学院', createdAt: new Date(), createdBy: reviewer });
+        await students.insertOne({
             domainId: 'system',
             schoolId,
             studentId: identity.studentIdInput,
@@ -53,16 +73,54 @@ describe('temporary account claims', () => {
             boundUserId: realUid,
         });
 
+        class StubHandler {
+            user: any = { _id: realUid, hasPriv: () => true };
+            response: any = {};
+            checkPriv() {}
+            url(name: string) {
+                return `/${name}`;
+            }
+        }
+
         const Module = require('module');
         const originalLoad = Module._load;
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-            if (request === 'hydrooj') return { ...framework, db, ObjectId, DocumentModel, UserModel: { coll: users } };
+            if (request === 'hydrooj') {
+                return {
+                    ...framework,
+                    db,
+                    ObjectId,
+                    DocumentModel,
+                    UserModel: { coll: users },
+                    Handler: StubHandler,
+                    Context: class Context {},
+                    OplogModel: { log: async () => undefined },
+                    PRIV: { PRIV_USER_PROFILE: 4, PRIV_EDIT_SYSTEM: 1 },
+                    param,
+                    Types,
+                    isSchoolInStaffScope: () => false,
+                };
+            }
             if (request === 'hydrooj/src/model/record') return { __esModule: true, default: { coll: records } };
+            if (request === 'hydrooj/src/lib/collect-signing-return') {
+                return {
+                    collectSigningReturnFromPath: () => null,
+                    parseCollectSigningReturn: () => null,
+                    withCollectSigningReturn: (path: string) => path,
+                };
+            }
             if (request === './binding-notification') return { notifyBindingRequest: async () => true };
             return originalLoad.call(this, request, parent, isMain);
         };
         try {
             binding = require('../src/binding');
+            const handlerMod = require('../src/handler') as typeof import('../src/handler');
+            handlerMod.applyHandlers({
+                Route(name: string, _path: string, HandlerCtor: any) {
+                    if (name === 'user_bind_claim') ClaimHandlerClass = HandlerCtor;
+                },
+                on() {},
+            } as any);
         } finally {
             Module._load = originalLoad;
         }
@@ -168,5 +226,66 @@ describe('temporary account claims', () => {
         t.mock.method(users, 'updateOne', async () => ({ acknowledged: true, matchedCount: 0, modifiedCount: 0 }));
         await rejects(binding.approveBindingRequest(requestId, reviewer), /temporary account/i);
         expect(await requests.findOne({ _id: requestId })).to.include({ status: 'pending' });
+    });
+
+    it('locks claim school from canonical domain binding and rejects mismatched submit schoolId', async () => {
+        const secondSchoolId = new ObjectId();
+        await schools.insertOne({ _id: secondSchoolId, domainId: 'system', name: '第二学院', createdAt: new Date(), createdBy: reviewer });
+        await students.updateOne(
+            { domainId: 'system', studentId: identity.studentIdInput },
+            { $set: { schoolId, boundUserId: realUid } },
+        );
+        await requests.deleteMany({});
+
+        try {
+            const boundHandler = new ClaimHandlerClass();
+            // Even if legacy parentSchoolId is absent or points elsewhere, canonical userbind wins.
+            boundHandler.user = { _id: realUid, parentSchoolId: [secondSchoolId] };
+            await boundHandler.get({ domainId: 'system' });
+            expect(boundHandler.response.body.schoolLocked).to.equal(true);
+            expect(boundHandler.response.body.schools.map((s: any) => s._id.toHexString())).to.deep.equal([schoolId.toHexString()]);
+
+            await boundHandler.post({ domainId: 'system' }, 'lookup', identity.studentIdInput, identity.realNameInput);
+            expect(boundHandler.response.body.step).to.equal(2);
+            expect(boundHandler.response.body.schoolLocked).to.equal(true);
+            expect(boundHandler.response.body.schools.map((s: any) => s._id.toHexString())).to.deep.equal([schoolId.toHexString()]);
+
+            // Submitting a spoofed schoolId must fail closed without creating a request.
+            await rejects(
+                boundHandler.post(
+                    { domainId: 'system' },
+                    'submit',
+                    identity.studentIdInput,
+                    identity.realNameInput,
+                    tempUid,
+                    secondSchoolId,
+                ),
+                framework.ValidationError,
+            );
+            expect(await requests.countDocuments({ userId: realUid })).to.equal(0);
+
+            // Submitting the locked school succeeds.
+            await boundHandler.post(
+                { domainId: 'system' },
+                'submit',
+                identity.studentIdInput,
+                identity.realNameInput,
+                tempUid,
+                schoolId,
+            );
+            expect(await requests.countDocuments({ userId: realUid, schoolId })).to.equal(1);
+
+            // Unbound user (even with legacy parentSchoolId set) sees all domain schools unlocked.
+            const unboundHandler = new ClaimHandlerClass();
+            unboundHandler.user = { _id: 5555, parentSchoolId: [secondSchoolId] };
+            await unboundHandler.get({ domainId: 'system' });
+            expect(unboundHandler.response.body.schoolLocked).to.equal(false);
+            expect(unboundHandler.response.body.schools.map((s: any) => s._id.toHexString())).to.have.members([
+                schoolId.toHexString(),
+                secondSchoolId.toHexString(),
+            ]);
+        } finally {
+            await schools.deleteOne({ _id: secondSchoolId });
+        }
     });
 });

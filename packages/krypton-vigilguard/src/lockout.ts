@@ -81,17 +81,20 @@ const WHITELIST_PATHS = [
     '/bind*',
     '/claim*',
     '/oauth*',
-    '/d/system/login',
-    '/d/system/logout',
-    '/d/system/bind*',
-    '/d/system/claim*',
 ];
 
-function matchesWhitelist(path: string): boolean {
+function hasDomainPrefix(path: string, domainId: string): boolean {
+    const prefix = `/d/${encodeURIComponent(domainId)}`;
+    return path === prefix || path.startsWith(`${prefix}/`);
+}
+
+function matchesWhitelist(path: string, domainId: string): boolean {
+    const normalized = requestPathInsideDomain(path, domainId);
     for (const pat of WHITELIST_PATHS) {
         if (pat.endsWith('*')) {
-            if (path === pat.slice(0, -1) || path.startsWith(pat.slice(0, -1))) return true;
-        } else if (path === pat) return true;
+            const prefix = pat.slice(0, -1);
+            if (path.startsWith(prefix) || normalized.startsWith(prefix)) return true;
+        } else if (path === pat || normalized === pat) return true;
     }
     return false;
 }
@@ -207,10 +210,12 @@ export async function getBrowserLockoutDecision(domainId: string, uid: number): 
     }
 }
 
-async function resolveLegacyAssignMatch(domainId: string, tdoc: Tdoc, uid: number): Promise<boolean> {
+async function resolveLegacyAssignMatch(
+    tdoc: Tdoc,
+    loadLegacyGroupNames: () => Promise<string[]>,
+): Promise<boolean> {
     if ((tdoc as any).assign?.length) {
-        const groups = await userModel.listGroup(domainId, uid);
-        const groupNames = groups.map((g: any) => g.name);
+        const groupNames = await loadLegacyGroupNames();
         return (tdoc as any).assign.some((name: string) => groupNames.includes(name));
     }
     return true;
@@ -242,6 +247,47 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
 
     let best: LockoutCacheEntry['decision'] = null;
     let expiresAt = now + LOCKOUT_CACHE_TTL_MS;
+
+    let studentRecordPromise: Promise<{ schoolId?: { toString(): string }; groupIds?: Array<{ toString(): string }> } | null> | null = null;
+    const loadStudentRecord = () => {
+        if (!studentRecordPromise) {
+            const userbind = (global as any).Hydro?.model?.userbind;
+            studentRecordPromise = userbind?.findStudentsByUserIds
+                ? Promise.resolve(userbind.findStudentsByUserIds(domainId, [uid])).then((dict: Record<string, any>) => dict?.[String(uid)] || null)
+                : Promise.resolve(null);
+        }
+        return studentRecordPromise;
+    };
+
+    const matchesParticipantScope = async (tdoc: Tdoc): Promise<boolean> => {
+        if (!contest.hasParticipantScope(tdoc)) return true;
+        const userbind = (global as any).Hydro?.model?.userbind;
+        if (!userbind?.findStudentsByUserIds) {
+            return hitsParticipantScope(domainId, tdoc, uid);
+        }
+        const record = await loadStudentRecord();
+        if (!record) return false;
+        if ((tdoc as any).participantScopeMode === 'schools') {
+            const wantIds = ((tdoc as any).participantSchoolIds || []).map((o: { toString(): string }) => o.toString());
+            const have = record.schoolId?.toString();
+            return !!have && wantIds.includes(have);
+        }
+        if ((tdoc as any).participantScopeMode === 'groups') {
+            const wantIds = ((tdoc as any).participantGroupIds || []).map((o: { toString(): string }) => o.toString());
+            const have = record.groupIds || [];
+            return have.some((g) => wantIds.includes(g.toString()));
+        }
+        return true;
+    };
+
+    let legacyGroupNamesPromise: Promise<string[]> | null = null;
+    const loadLegacyGroupNames = () => {
+        if (!legacyGroupNamesPromise) {
+            legacyGroupNamesPromise = userModel.listGroup(domainId, uid).then((groups) => groups.map((g: any) => g.name));
+        }
+        return legacyGroupNamesPromise;
+    };
+
     for await (const t of cursor) {
         const tdoc = t as any as Tdoc;
         if (tdoc.owner === uid || (tdoc.maintainer || []).includes(uid)) continue;
@@ -251,16 +297,27 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
         if (!window) continue;
         const blockStart = window.blockStart.getTime();
         const blockEnd = window.blockEnd.getTime();
-        if (now >= blockEnd) continue;
+        if (now >= blockEnd || blockStart >= blockEnd) continue;
+        if (blockStart >= expiresAt) continue;
+        if (best && now >= blockStart && blockEnd >= best.blockEnd) continue;
 
         const participationMode = contest.getParticipationMode(tdoc);
         const teamFinalizationPending = participationMode === 'team' && contest.isTeamBatchFinalizationPending(tdoc);
-        const team = participationMode === 'team' && !teamFinalizationPending ? await contestTeam.getTeamByMember(domainId, tdoc.docId, uid) : null;
+        if (participationMode === 'team' && teamFinalizationPending) continue;
+
+        const team = participationMode === 'team' ? await contestTeam.getTeamByMember(domainId, tdoc.docId, uid) : null;
+        if (participationMode === 'team' && !team) continue;
+
         const hasExplicitParticipantScope = contest.hasParticipantScope(tdoc);
         const participantScopeMatches =
-            participationMode === 'team' || !hasExplicitParticipantScope ? true : await hitsParticipantScope(domainId, tdoc, uid);
+            participationMode === 'team' || !hasExplicitParticipantScope ? true : await matchesParticipantScope(tdoc);
+        if (participationMode === 'individual' && hasExplicitParticipantScope && !participantScopeMatches) continue;
+
         const hasLegacyAssign = !!(tdoc as any).assign?.length;
-        const legacyAssignMatches = participationMode === 'team' || !hasLegacyAssign ? true : await resolveLegacyAssignMatch(domainId, tdoc, uid);
+        const legacyAssignMatches =
+            participationMode === 'team' || !hasLegacyAssign ? true : await resolveLegacyAssignMatch(tdoc, loadLegacyGroupNames);
+        if (participationMode === 'individual' && hasLegacyAssign && !legacyAssignMatches) continue;
+
         const hasInviteCode = !!(tdoc as any)._code;
         const needsAttendance = participationMode === 'individual' && (hasInviteCode || (!hasExplicitParticipantScope && !hasLegacyAssign));
         const attended = needsAttendance ? !!(await contest.getStatus(domainId, tdoc.docId, uid))?.attend : false;
@@ -361,7 +418,7 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
     // Login/binding recovery routes bypass only the ordinary-browser
     // lockout. A live Client session must not turn `/logout`, `/bind`, or an
     // OAuth page into a route out of the bound exam workspace.
-    if (matchesWhitelist(path)) {
+    if (matchesWhitelist(path, domainId)) {
         await next();
         return;
     }
@@ -390,7 +447,11 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         ctx.session.uid = 0;
         ctx.session.scope = PERM.PERM_ALL.toString();
     }
-    const notice = `/client-required-notice?tid=${encodeURIComponent(decision.contestId)}`;
+    const rawPath = (ctx as any).originalPath || hctx.request?.originalPath || path;
+    const noticePath = hasDomainPrefix(rawPath, domainId)
+        ? domainPath(domainId, '/client-required-notice')
+        : '/client-required-notice';
+    const notice = `${noticePath}?tid=${encodeURIComponent(decision.contestId)}`;
     (ctx as any).status = 302;
     (ctx as any).redirect(notice);
 };

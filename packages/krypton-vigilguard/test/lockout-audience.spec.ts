@@ -81,6 +81,10 @@ const legacyGroups = new Map<number, string[]>();
 const activeTeamMembers = new Set<number>();
 const clientSessions = new Map<string, { uid: number; domainId: string; contestId: ObjectId }>();
 let contestScanCount = 0;
+let teamLookupCount = 0;
+let legacyGroupLookupCount = 0;
+let statusLookupCount = 0;
+let scopeHelperCallCount = 0;
 let beforeStatusReturn: ((attendedAtRead: boolean) => Promise<void>) | null = null;
 const originalDateNow = Date.now;
 let clockNow = originalDateNow();
@@ -104,6 +108,7 @@ const contestModel = {
     isTeamBatchFinalizationPending: (tdoc: any) => tdoc.participationMode === 'team' && !!tdoc.plannedTeamBatchId && !tdoc.teamBatchId,
     hasParticipantScope: (tdoc: any) => tdoc.participantScopeMode === 'schools' || tdoc.participantScopeMode === 'groups',
     getStatus: async (_domainId: string, tid: ObjectId, uid: number) => {
+        statusLookupCount += 1;
         const attendedAtRead = attended.has(`${tid.toHexString()}:${uid}`);
         const hook = beforeStatusReturn;
         beforeStatusReturn = null;
@@ -127,12 +132,17 @@ const documentModel = {
 };
 
 const contestTeamModel = {
-    getTeamByMember: async (_domainId: string, _tid: ObjectId, uid: number) =>
-        activeTeamMembers.has(uid) ? { active: true, memberUids: [uid] } : null,
+    getTeamByMember: async (_domainId: string, _tid: ObjectId, uid: number) => {
+        teamLookupCount += 1;
+        return activeTeamMembers.has(uid) ? { active: true, memberUids: [uid] } : null;
+    },
 };
 
 const userModel = {
-    listGroup: async (_domainId: string, uid: number) => (legacyGroups.get(uid) || []).map((name) => ({ name })),
+    listGroup: async (_domainId: string, uid: number) => {
+        legacyGroupLookupCount += 1;
+        return (legacyGroups.get(uid) || []).map((name) => ({ name }));
+    },
 };
 
 const lockoutPath = require.resolve('../src/lockout.ts');
@@ -153,7 +163,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             return {
                 clientSessionKeyFromSession: (session: any) => session?.sid || '',
                 currentClientSession: async (sid: string) => clientSessions.get(sid) || null,
-                hitsParticipantScope: async (_domainId: string, tdoc: any) => tdoc.scopeMatches !== false,
+                hitsParticipantScope: async (_domainId: string, tdoc: any) => {
+                    scopeHelperCallCount += 1;
+                    return tdoc.scopeMatches !== false;
+                },
             };
         }
     }
@@ -245,6 +258,8 @@ function ordinaryBrowserRequestContext(
         domainId?: string;
         hasPriv?: boolean;
         hasPerm?: boolean;
+        originalPath?: string;
+        hydroOriginalPath?: string;
     } = {},
 ) {
     const redirects: string[] = [];
@@ -252,11 +267,17 @@ function ordinaryBrowserRequestContext(
     const uid = options.uid ?? 70;
     const context = {
         request: { path, method, query: options.query || {} },
+        originalPath: options.originalPath,
         query: options.query || {},
         session: { uid },
         status: null as number | null,
         HydroContext: {
-            request: { path, method: method.toLowerCase(), json: options.json === true },
+            request: {
+                path,
+                method: method.toLowerCase(),
+                json: options.json === true,
+                originalPath: options.hydroOriginalPath,
+            },
             user: { _id: uid, hasPriv: () => options.hasPriv === true, hasPerm: () => options.hasPerm === true },
             domain: { _id: options.domainId || 'system' },
         },
@@ -292,6 +313,10 @@ beforeEach(() => {
     activeTeamMembers.clear();
     clientSessions.clear();
     contestScanCount = 0;
+    teamLookupCount = 0;
+    legacyGroupLookupCount = 0;
+    statusLookupCount = 0;
+    scopeHelperCallCount = 0;
     beforeStatusReturn = null;
     lockout.invalidateLockoutCache();
 });
@@ -719,13 +744,14 @@ describe('P2.9 file-collect lockout isolation', () => {
     it('drops ordinary-browser collect requests to the lockout notice', async () => {
         contests.push(contestDoc());
         attended.add(`${contestId.toHexString()}:70`);
-        const notice = `/client-required-notice?tid=${contestId.toHexString()}`;
+        const rootNotice = `/client-required-notice?tid=${contestId.toHexString()}`;
+        const domainNotice = `/d/system/client-required-notice?tid=${contestId.toHexString()}`;
         const denied = [
-            ...COLLECT_LOCKOUT_REQUESTS,
-            { path: '/d/system/collect' },
-            { path: '/d/system/admin/collect' },
-            { path: '/d/system/api/collect/pending' },
-            { path: `/d/system/collect/${collectRequestId}`, method: 'POST' as const },
+            ...COLLECT_LOCKOUT_REQUESTS.map((spec) => ({ ...spec, expectedNotice: rootNotice })),
+            { path: '/d/system/collect', expectedNotice: domainNotice },
+            { path: '/d/system/admin/collect', expectedNotice: domainNotice },
+            { path: '/d/system/api/collect/pending', expectedNotice: domainNotice },
+            { path: `/d/system/collect/${collectRequestId}`, method: 'POST' as const, expectedNotice: domainNotice },
         ];
         for (const spec of denied) {
             const request = ordinaryBrowserRequestContext(spec.path, {
@@ -736,7 +762,7 @@ describe('P2.9 file-collect lockout isolation', () => {
             });
             expect(await runOrdinaryBrowserRequest(request)).to.deep.equal({ continued: false });
             expect(request.context.status).to.equal(302);
-            expect(request.redirects).to.deep.equal([notice]);
+            expect(request.redirects).to.deep.equal([spec.expectedNotice]);
             expect(request.context.session.uid).to.equal(0);
             expect(request.context.session.scope).to.equal(PERM.PERM_ALL.toString());
         }
@@ -746,5 +772,166 @@ describe('P2.9 file-collect lockout isolation', () => {
         expect(recovery.redirects).to.deep.equal([]);
         expect(recovery.context.session.uid).to.equal(70);
         expect(recovery.context.status).to.equal(null);
+    });
+
+    it('bypasses /d/:domainId recovery routes and preserves domain prefix on lockout redirect (ARCH-185)', async () => {
+        contests.push(contestDoc({ domainId: 'schoolA' }));
+        attended.add(`${contestId.toHexString()}:71`);
+
+        for (const path of [
+            '/d/schoolA/login',
+            '/d/schoolA/logout',
+            '/d/schoolA/register',
+            '/d/schoolA/lostpass',
+            '/d/schoolA/bind',
+            '/d/schoolA/bind/token-1',
+            '/d/schoolA/claim',
+            '/d/schoolA/claim/step2',
+            '/d/schoolA/oauth/callback',
+            '/d/schoolA/client-required-notice',
+            '/d/system/client-required-notice',
+            '/d/system/register',
+            '/d/system/lostpass',
+            '/d/system/oauth/authorize',
+        ]) {
+            const domainId = path.startsWith('/d/schoolA/') ? 'schoolA' : 'system';
+            const recovery = ordinaryBrowserRequestContext(path, { uid: 71, domainId });
+            expect(await runOrdinaryBrowserRequest(recovery)).to.deep.equal({ continued: true });
+            expect(recovery.redirects).to.deep.equal([]);
+            expect(recovery.context.session.uid).to.equal(71);
+        }
+
+        const domainBlocked = ordinaryBrowserRequestContext('/d/schoolA/record', { uid: 71, domainId: 'schoolA' });
+        expect(await runOrdinaryBrowserRequest(domainBlocked)).to.deep.equal({ continued: false });
+        expect(domainBlocked.context.status).to.equal(302);
+        expect(domainBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+
+        // Production domainLayer strips /d/:domainId from ctx.request.path and keeps ctx.originalPath.
+        const strippedDomainBlocked = ordinaryBrowserRequestContext('/record', {
+            uid: 71,
+            domainId: 'schoolA',
+            originalPath: '/d/schoolA/record',
+        });
+        expect(await runOrdinaryBrowserRequest(strippedDomainBlocked)).to.deep.equal({ continued: false });
+        expect(strippedDomainBlocked.context.status).to.equal(302);
+        expect(strippedDomainBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+
+        const hydroOriginalBlocked = ordinaryBrowserRequestContext('/record', {
+            uid: 71,
+            domainId: 'schoolA',
+            hydroOriginalPath: '/d/schoolA/record',
+        });
+        expect(await runOrdinaryBrowserRequest(hydroOriginalBlocked)).to.deep.equal({ continued: false });
+        expect(hydroOriginalBlocked.context.status).to.equal(302);
+        expect(hydroOriginalBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+
+        // Stripped notice path under /d/schoolA/client-required-notice passes through without redirect loop.
+        const strippedNoticeRecovery = ordinaryBrowserRequestContext('/client-required-notice', {
+            uid: 71,
+            domainId: 'schoolA',
+            originalPath: '/d/schoolA/client-required-notice',
+        });
+        expect(await runOrdinaryBrowserRequest(strippedNoticeRecovery)).to.deep.equal({ continued: true });
+        expect(strippedNoticeRecovery.redirects).to.deep.equal([]);
+        expect(strippedNoticeRecovery.context.session.uid).to.equal(71);
+
+        // Standalone custom domain has no /d/:domainId prefix in originalPath and stays on root path.
+        const rootBlocked = ordinaryBrowserRequestContext('/record', {
+            uid: 71,
+            domainId: 'schoolA',
+            originalPath: '/record',
+        });
+        expect(await runOrdinaryBrowserRequest(rootBlocked)).to.deep.equal({ continued: false });
+        expect(rootBlocked.context.status).to.equal(302);
+        expect(rootBlocked.redirects).to.deep.equal([`/client-required-notice?tid=${contestId.toHexString()}`]);
+    });
+
+    it('prunes out-of-window contests before DB queries and memoizes student record and legacy groups (PERF-358)', async () => {
+        const farStart = clockNow + 60 * 60 * 1000;
+        contests.push(
+            contestDoc({
+                _id: new ObjectId(),
+                docId: new ObjectId(),
+                participationMode: 'team',
+                teamBatchId: new ObjectId(),
+                blockStart: farStart,
+                blockEnd: farStart + 3600_000,
+            }),
+            contestDoc({
+                _id: new ObjectId(),
+                docId: new ObjectId(),
+                participantScopeMode: 'schools',
+                assign: ['class-a'],
+                _code: 'invite',
+                blockStart: farStart,
+                blockEnd: farStart + 3600_000,
+            }),
+        );
+
+        expect(await lockout.getBrowserLockoutDecision('system', 80)).to.equal(null);
+        expect(teamLookupCount).to.equal(0);
+        expect(scopeHelperCallCount).to.equal(0);
+        expect(legacyGroupLookupCount).to.equal(0);
+        expect(statusLookupCount).to.equal(0);
+
+        // Multiple active contests in-window memoize both userbind student lookup and legacy userModel.listGroup.
+        contests.length = 0;
+        const schoolA = new ObjectId();
+        const schoolB = new ObjectId();
+        const cid1 = new ObjectId();
+        const cid2 = new ObjectId();
+        const cid3 = new ObjectId();
+        contests.push(
+            contestDoc({
+                _id: cid1,
+                docId: cid1,
+                participantScopeMode: 'schools',
+                participantSchoolIds: [schoolB],
+                assign: ['class-x'],
+                blockStart: clockNow - 60_000,
+                blockEnd: clockNow + 50_000,
+            }),
+            contestDoc({
+                _id: cid2,
+                docId: cid2,
+                participantScopeMode: 'schools',
+                participantSchoolIds: [schoolA],
+                assign: ['class-a'],
+                blockStart: clockNow - 60_000,
+                blockEnd: clockNow + 30_000,
+            }),
+            contestDoc({
+                _id: cid3,
+                docId: cid3,
+                participantScopeMode: 'schools',
+                participantSchoolIds: [schoolA],
+                assign: ['class-b'],
+                blockStart: clockNow - 60_000,
+                blockEnd: clockNow + 40_000,
+            }),
+        );
+        legacyGroups.set(81, ['class-a', 'class-b']);
+
+        const prevHydro = (global as any).Hydro;
+        let findStudentCalls = 0;
+        (global as any).Hydro = {
+            model: {
+                userbind: {
+                    findStudentsByUserIds: async (_domainId: string, uids: number[]) => {
+                        findStudentCalls += 1;
+                        return { [String(uids[0])]: { schoolId: schoolA, groupIds: [] } };
+                    },
+                },
+            },
+        };
+        try {
+            lockout.invalidateLockoutCache('system', 81);
+            const decision = await lockout.getBrowserLockoutDecision('system', 81);
+            expect(decision?.contestId).to.equal(cid2.toHexString());
+            expect(findStudentCalls).to.equal(1);
+            expect(legacyGroupLookupCount).to.equal(1);
+        } finally {
+            (global as any).Hydro = prevHydro;
+        }
     });
 });

@@ -265,6 +265,44 @@ describe('P2.9 listStudents DB boundary', () => {
             boundUserId: { $gt: 0 },
         });
     });
+
+    it('runs countDocuments and find().toArray() concurrently via Promise.all', async () => {
+        let countStarted = false;
+        let findStarted = false;
+        let resolveCount!: (value: number) => void;
+        let resolveFind!: (value: any[]) => void;
+        const collection = {
+            countDocuments: () => {
+                countStarted = true;
+                return new Promise<number>((resolve) => {
+                    resolveCount = resolve;
+                });
+            },
+            find: () => {
+                const cursor: any = {
+                    sort: () => cursor,
+                    skip: () => cursor,
+                    limit: () => cursor,
+                    toArray: () => {
+                        findStarted = true;
+                        return new Promise<any[]>((resolve) => {
+                            resolveFind = resolve;
+                        });
+                    },
+                };
+                return cursor;
+            },
+        };
+
+        const pending = listStudentsFromCollection(collection, 'system', {});
+        expect(countStarted).to.equal(true);
+        expect(findStarted).to.equal(true);
+        resolveCount(2);
+        resolveFind([{ studentId: '2024001' }, { studentId: '2024002' }]);
+        const result = await pending;
+        expect(result.total).to.equal(2);
+        expect(result.docs).to.have.lengthOf(2);
+    });
 });
 
 describe('P2.9 UI and index source contracts', () => {
@@ -297,5 +335,11 @@ describe('P2.9 UI and index source contracts', () => {
         }
         expect(dbSource.match(/enrollmentYear:\s*1,\s*boundUserId:\s*1,\s*createdAt:\s*-1/g)).to.have.lengthOf(2);
         expect(dbSource.match(/enrollmentYear:\s*1,\s*boundUserId:\s*1,\s*boundAt:\s*-1/g)).to.have.lengthOf(2);
+    });
+
+    it('declares compound indexes matching { studentId: 1, _id: 1 } sort order', () => {
+        expect(dbSource).to.include('ensureIndexSafe(studentsColl, { domainId: 1, studentId: 1, _id: 1 })');
+        expect(dbSource).to.include('ensureIndexSafe(studentsColl, { domainId: 1, schoolId: 1, studentId: 1, _id: 1 })');
+        expect(dbSource).to.include('ensureIndexSafe(studentsColl, { domainId: 1, groupIds: 1, studentId: 1, _id: 1 })');
     });
 });

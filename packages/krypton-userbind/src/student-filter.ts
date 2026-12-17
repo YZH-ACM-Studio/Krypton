@@ -224,12 +224,14 @@ export async function listStudentsFromCollection(
     filter: ListStudentsFilter = {},
 ): Promise<{ docs: StudentRecord[]; total: number }> {
     const mongoFilter = buildStudentsMongoFilter(domainId, filter);
-    const total = await collection.countDocuments(mongoFilter);
-    const docs = await collection
-        .find(mongoFilter)
-        .sort({ studentId: 1, _id: 1 })
-        .skip(filter.skip || 0)
-        .limit(filter.limit || 100)
-        .toArray();
+    const [total, docs] = await Promise.all([
+        collection.countDocuments(mongoFilter),
+        collection
+            .find(mongoFilter)
+            .sort({ studentId: 1, _id: 1 })
+            .skip(filter.skip || 0)
+            .limit(filter.limit || 100)
+            .toArray(),
+    ]);
     return { docs, total };
 }

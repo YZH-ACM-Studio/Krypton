@@ -1237,4 +1237,90 @@ describe('teacher administration api', { concurrency: false }, () => {
         expect(roleOf(carlUid)).to.equal('default');
         assertNoWrite(undefined, beforeStaff);
     });
+
+    it('updates teacher schools incrementally: adds new schools before removing old ones and never wipes kept schools', async () => {
+        const schoolsColl = collection('userbind.schools');
+        const ops: Array<{ op: 'add' | 'remove'; filter: Record<string, unknown> }> = [];
+        const origUpdateOne = schoolsColl.updateOne.bind(schoolsColl);
+        const origUpdateMany = schoolsColl.updateMany.bind(schoolsColl);
+        schoolsColl.updateOne = async (filter, update, options) => {
+            ops.push({ op: 'add', filter });
+            return origUpdateOne(filter, update, options);
+        };
+        schoolsColl.updateMany = async (filter, update) => {
+            ops.push({ op: 'remove', filter });
+            return origUpdateMany(filter, update);
+        };
+
+        try {
+            // Keep alpha, add beta: alpha must not be pulled at all.
+            const keepAndAdd = await openPage();
+            const added = await submit(keepAndAdd, {
+                operation: 'set_schools',
+                password: goodPassword,
+                uid: String(beaUid),
+                schoolIds: `${fx.alpha.toHexString()},${fx.beta.toHexString()}`,
+            });
+            assertOk(keepAndAdd, added);
+            expect(staffOf(fx.alpha)).to.deep.equal([beaUid]);
+            expect(staffOf(fx.beta)).to.deep.equal([beaUid]);
+            expect(ops.map((entry) => entry.op)).to.deep.equal(['add']);
+            expect(hexOf(ops[0].filter._id)).to.equal(fx.beta.toHexString());
+
+            // Move from [alpha, beta] to [beta] (remove only alpha): no add, remove targets only alpha.
+            ops.length = 0;
+            const removeAlpha = await openPage();
+            const removed = await submit(removeAlpha, {
+                operation: 'set_schools',
+                password: goodPassword,
+                uid: String(beaUid),
+                schoolIds: fx.beta.toHexString(),
+            });
+            assertOk(removeAlpha, removed);
+            expect(staffOf(fx.alpha)).to.deep.equal([]);
+            expect(staffOf(fx.beta)).to.deep.equal([beaUid]);
+            expect(ops.map((entry) => entry.op)).to.deep.equal(['remove']);
+            expect(((ops[0].filter._id as { $in?: ObjectId[] })?.$in || []).map((id) => id.toHexString())).to.deep.equal([
+                fx.alpha.toHexString(),
+            ]);
+
+            // Swap [beta] -> [alpha]: add alpha FIRST, then remove beta ONLY after add succeeds.
+            ops.length = 0;
+            const swap = await openPage();
+            const swapped = await submit(swap, {
+                operation: 'set_schools',
+                password: goodPassword,
+                uid: String(beaUid),
+                schoolIds: fx.alpha.toHexString(),
+            });
+            assertOk(swap, swapped);
+            expect(staffOf(fx.alpha)).to.deep.equal([beaUid]);
+            expect(staffOf(fx.beta)).to.deep.equal([]);
+            expect(ops.map((entry) => entry.op)).to.deep.equal(['add', 'remove']);
+            expect(hexOf(ops[0].filter._id)).to.equal(fx.alpha.toHexString());
+            expect(((ops[1].filter._id as { $in?: ObjectId[] })?.$in || []).map((id) => id.toHexString())).to.deep.equal([
+                fx.beta.toHexString(),
+            ]);
+
+            // If adding the new school fails, existing authorization on alpha is preserved.
+            ops.length = 0;
+            schoolsColl.updateOne = async () => ({ matchedCount: 0, modifiedCount: 0 });
+            const failing = await openPage();
+            const err = await rejectionOf(() =>
+                submit(failing, {
+                    operation: 'set_schools',
+                    password: goodPassword,
+                    uid: String(beaUid),
+                    schoolIds: fx.beta.toHexString(),
+                }),
+            );
+            expect(err.name).to.equal('ValidationError');
+            expect(staffOf(fx.alpha)).to.deep.equal([beaUid]);
+            expect(staffOf(fx.beta)).to.deep.equal([]);
+            expect(ops).to.deep.equal([]);
+        } finally {
+            schoolsColl.updateOne = origUpdateOne;
+            schoolsColl.updateMany = origUpdateMany;
+        }
+    });
 });

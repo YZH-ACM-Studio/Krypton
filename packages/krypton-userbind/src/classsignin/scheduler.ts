@@ -27,6 +27,7 @@ const activeSyncLocks = new Map<string, Promise<SyncRunResult>>();
 const activePushLocks = new Map<string, Promise<PushRunResult>>();
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulerRunning = false;
+let schedulerGeneration = 0;
 
 export function isSyncRunning(domainId = 'system'): boolean {
     return activeSyncLocks.has(domainId);
@@ -136,26 +137,39 @@ async function listActiveSyncDomains(): Promise<string[]> {
     return domains.map((d) => String(d));
 }
 
-async function runPeriodicTick(): Promise<void> {
+function clearPollTimer(): void {
+    if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+    }
+}
+
+async function runPeriodicTick(gen: number): Promise<void> {
+    if (!schedulerRunning || gen !== schedulerGeneration) return;
     const config = getClassSigninConfig();
     if (config.mode === 'disabled') return;
     const domains = await listActiveSyncDomains();
+    if (!schedulerRunning || gen !== schedulerGeneration) return;
     for (const domainId of domains) {
+        if (!schedulerRunning || gen !== schedulerGeneration) return;
         await runSyncNow(domainId, { coalesce: true });
     }
 }
 
-function scheduleNextPoll(): void {
-    if (!schedulerRunning) return;
+function scheduleNextPoll(gen: number): void {
+    if (!schedulerRunning || gen !== schedulerGeneration) return;
+    clearPollTimer();
     const intervalMs = getClassSigninConfig().pollIntervalSeconds * 1000;
     pollTimer = setTimeout(() => {
         pollTimer = null;
-        runPeriodicTick()
+        if (!schedulerRunning || gen !== schedulerGeneration) return;
+        runPeriodicTick(gen)
             .catch((err) => {
                 logger.warn('periodic sync tick failed: %s', err instanceof Error ? err.message : String(err));
             })
             .finally(() => {
-                scheduleNextPoll();
+                if (!schedulerRunning || gen !== schedulerGeneration) return;
+                scheduleNextPoll(gen);
             });
     }, intervalMs);
     if (typeof (pollTimer as { unref?: () => void }).unref === 'function') {
@@ -166,21 +180,24 @@ function scheduleNextPoll(): void {
 export function startClassSigninScheduler(ctx?: SchedulerContextLike): () => void {
     if (schedulerRunning) return stopClassSigninScheduler;
     schedulerRunning = true;
+    schedulerGeneration += 1;
+    const gen = schedulerGeneration;
+    clearPollTimer();
 
     const kickOff = () => {
-        if (!schedulerRunning) return;
+        if (!schedulerRunning || gen !== schedulerGeneration) return;
         if (getClassSigninConfig().mode !== 'disabled') {
-            runPeriodicTick().catch((err) => {
+            runPeriodicTick(gen).catch((err) => {
                 logger.warn('initial sync tick failed: %s', err instanceof Error ? err.message : String(err));
             });
         }
-        if (!pollTimer) scheduleNextPoll();
+        if (!pollTimer && schedulerRunning && gen === schedulerGeneration) scheduleNextPoll(gen);
     };
 
     if (ctx?.on) {
         ctx.on('app/started', kickOff);
     } else {
-        scheduleNextPoll();
+        scheduleNextPoll(gen);
     }
 
     if (ctx?.effect) {
@@ -192,10 +209,8 @@ export function startClassSigninScheduler(ctx?: SchedulerContextLike): () => voi
 
 export function stopClassSigninScheduler(): void {
     schedulerRunning = false;
-    if (pollTimer) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-    }
+    schedulerGeneration += 1;
+    clearPollTimer();
 }
 
 export { getSyncSummary, isSchoolSynced, resolveStudentConflict };

@@ -71,6 +71,7 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
     let syncMod: typeof import('../src/classsignin/sync-engine');
     let studentWritesMod: typeof import('../src/student-writes');
     let migrateDomainMod: typeof import('../src/migrate-domain');
+    let schedulerMod: typeof import('../src/classsignin/scheduler');
 
     const sysSettings = new Map<string, unknown>();
     let previousHydro: unknown;
@@ -122,6 +123,7 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
             syncMod = require('../src/classsignin/sync-engine');
             studentWritesMod = require('../src/student-writes');
             migrateDomainMod = require('../src/migrate-domain');
+            schedulerMod = require('../src/classsignin/scheduler');
 
             schoolsColl = dbMod.schoolsColl;
             userGroupsColl = dbMod.userGroupsColl;
@@ -136,6 +138,7 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
     });
 
     after(async () => {
+        schedulerMod?.stopClassSigninScheduler();
         (global as any).Hydro = previousHydro;
         await mongoClient?.close();
         await server?.stop();
@@ -1400,5 +1403,80 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
         const insertedGroup = await userGroupsColl.findOne({ domainId: 'target_domain', name: '迁移班级' });
         expect(insertedGroup).to.not.equal(null);
         expect(insertedGroup?.origin).to.equal('local');
+    });
+
+    it('guards scheduler ticks and timer re-arming with monotonic generation across stop/start', async () => {
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'shadow');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pollIntervalSeconds, 600);
+
+        const listeners: Array<() => void> = [];
+        const ctx = {
+            on(_event: string, listener: () => void) {
+                listeners.push(listener);
+            },
+        };
+
+        let releaseDistinct!: (domains: string[]) => void;
+        let distinctCalls = 0;
+        const origDistinct = mappingsColl.distinct.bind(mappingsColl);
+        mappingsColl.distinct = ((() => {
+            distinctCalls += 1;
+            return new Promise<string[]>((resolve) => {
+                releaseDistinct = resolve;
+            });
+        }) as unknown) as typeof mappingsColl.distinct;
+
+        const scheduledCallbacks: Array<{ fn: () => void; cleared: boolean }> = [];
+        const origSetTimeout = global.setTimeout;
+        const origClearTimeout = global.clearTimeout;
+        (global as any).setTimeout = ((fn: () => void) => {
+            const handle = { fn, cleared: false, unref() {} };
+            scheduledCallbacks.push(handle);
+            return handle as unknown as ReturnType<typeof setTimeout>;
+        }) as unknown as typeof setTimeout;
+        (global as any).clearTimeout = ((handle: any) => {
+            if (handle && typeof handle === 'object') handle.cleared = true;
+        }) as unknown as typeof clearTimeout;
+
+        try {
+            schedulerMod.stopClassSigninScheduler();
+            schedulerMod.startClassSigninScheduler(ctx);
+            expect(listeners).to.have.lengthOf(1);
+            const staleKickOff = listeners[0];
+
+            // Fire generation-1 app/started: starts an in-flight tick and arms timer #1.
+            staleKickOff();
+            expect(distinctCalls).to.equal(1);
+            expect(scheduledCallbacks).to.have.lengthOf(1);
+            const gen1Timer = scheduledCallbacks[0];
+
+            // Stop and immediately restart (generation advances twice): timer #1 is cleared and timer #2 is armed.
+            schedulerMod.stopClassSigninScheduler();
+            expect(gen1Timer.cleared).to.equal(true);
+            schedulerMod.startClassSigninScheduler();
+            expect(scheduledCallbacks).to.have.lengthOf(2);
+            const gen3Timer = scheduledCallbacks[1];
+            expect(gen3Timer.cleared).to.equal(false);
+
+            // Releasing the stale generation-1 async tick must NOT run sync or arm a duplicate timer.
+            releaseDistinct(['system']);
+            await new Promise((resolve) => origSetTimeout(resolve, 20));
+            expect(scheduledCallbacks).to.have.lengthOf(2);
+            expect(gen3Timer.cleared).to.equal(false);
+
+            // Firing a stale generation-1 timer callback or stale app/started listener is a complete no-op.
+            gen1Timer.fn();
+            staleKickOff();
+            await new Promise((resolve) => origSetTimeout(resolve, 20));
+            expect(distinctCalls).to.equal(1);
+            expect(scheduledCallbacks).to.have.lengthOf(2);
+        } finally {
+            schedulerMod.stopClassSigninScheduler();
+            mappingsColl.distinct = origDistinct;
+            global.setTimeout = origSetTimeout;
+            global.clearTimeout = origClearTimeout;
+        }
     });
 });

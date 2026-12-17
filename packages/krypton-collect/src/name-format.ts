@@ -25,10 +25,12 @@ export const COLLECT_DEFAULT_PACK_LAYOUT: CollectPackLayout = 'nested';
 export const COLLECT_MISSING_STEM = '未交';
 
 const TEMPLATE_MAX = 200;
-const TOKEN_RE = /\{([A-Za-z]+)\}/g;
+const TOKEN_PATTERN = '\\{([A-Za-z]+)\\}';
 const ALLOWED_TOKENS = new Set<string>(COLLECT_NAME_TOKENS);
 // eslint-disable-next-line no-control-regex
-const INVALID_ZIP_PART_CHARS = /[\\/:*?"<>|\x00-\x1F]/g;
+const INVALID_ZIP_PART_CHAR_RE = /[\\/:*?"<>|\x00-\x1F]/;
+// eslint-disable-next-line no-control-regex
+const INVALID_ZIP_PART_CHARS_GLOBAL = /[\\/:*?"<>|\x00-\x1F]/g;
 
 export interface CollectNameContext {
     uid: number;
@@ -45,7 +47,7 @@ function reject(message: string): never {
 }
 
 export function sanitizeZipPart(value: string): string {
-    const sanitized = value.replace(INVALID_ZIP_PART_CHARS, '_').replace(/\s+/g, ' ').trim();
+    const sanitized = value.replace(INVALID_ZIP_PART_CHARS_GLOBAL, '_').replace(/\s+/g, ' ').trim();
     if (!sanitized || sanitized === '.' || sanitized === '..') return '_';
     return sanitized;
 }
@@ -69,20 +71,17 @@ export function parseFileNameTemplate(raw: unknown): string {
     const template = raw.trim();
     if (!template) reject('文件名格式不能为空');
     if (template.length > TEMPLATE_MAX) reject('文件名格式过长');
-    TOKEN_RE.lastIndex = 0;
     let cursor = 0;
-    const re = new RegExp(TOKEN_RE.source, 'g');
+    const re = new RegExp(TOKEN_PATTERN, 'g');
     for (const match of template.matchAll(re)) {
         const literal = template.slice(cursor, match.index);
-        if (INVALID_ZIP_PART_CHARS.test(literal)) reject('文件名格式含有非法字符');
-        INVALID_ZIP_PART_CHARS.lastIndex = 0;
+        if (INVALID_ZIP_PART_CHAR_RE.test(literal)) reject('文件名格式含有非法字符');
         if (literal.includes('{')) reject('文件名格式不合法');
         if (!ALLOWED_TOKENS.has(match[1])) reject(`未知文件名变量 {${match[1]}}`);
         cursor = match.index + match[0].length;
     }
     const tail = template.slice(cursor);
-    if (INVALID_ZIP_PART_CHARS.test(tail)) reject('文件名格式含有非法字符');
-    INVALID_ZIP_PART_CHARS.lastIndex = 0;
+    if (INVALID_ZIP_PART_CHAR_RE.test(tail)) reject('文件名格式含有非法字符');
     if (tail.includes('{')) reject('文件名格式不合法');
     return template;
 }
@@ -131,7 +130,7 @@ export function applyRealExt(name: string, ext: string): string {
 
 export function renderAssignedFileName(template: string, ctx: CollectNameContext): string {
     const resolved = requestFileNameTemplate(template);
-    const replaced = resolved.replace(new RegExp(TOKEN_RE.source, 'g'), (_all, token: string) => (
+    const replaced = resolved.replace(new RegExp(TOKEN_PATTERN, 'g'), (_all, token: string) => (
         ALLOWED_TOKENS.has(token) ? tokenValue(token as CollectNameToken, ctx) : ''
     ));
     return applyRealExt(sanitizeZipPart(replaced), ctx.ext);

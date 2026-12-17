@@ -152,6 +152,7 @@ function applyUpdate(doc: Document, update: Record<string, unknown>) {
 
 const collections = new Map<string, FakeCollection>();
 const usersColl = new FakeCollection();
+const deletedUserCaches: unknown[] = [];
 
 function collection(name: string): FakeCollection {
     let coll = collections.get(name);
@@ -170,7 +171,15 @@ function loadRosterAdminModules() {
             return {
                 db: { collection: (name: string) => collection(name) },
                 ObjectId,
-                UserModel: { coll: usersColl, getMulti: () => ({ toArray: async () => [] }), getById: async () => null },
+                UserModel: {
+                    coll: usersColl,
+                    getMulti: () => ({ toArray: async () => [] }),
+                    getById: async () => null,
+                    _deleteUserCache: (arg: unknown) => {
+                        deletedUserCaches.push(arg);
+                        return true;
+                    },
+                },
                 ValidationError,
                 NotFoundError,
                 SystemError,
@@ -197,7 +206,8 @@ function loadRosterAdminModules() {
         }
         const model = require('../src/model');
         const binding = require('../src/binding');
-        return { ...model, ...binding, userBindModel: model.userBindModel };
+        const studentWrites = require('../src/student-writes');
+        return { ...model, ...binding, ...studentWrites, userBindModel: model.userBindModel };
     } finally {
         Module._load = originalLoad;
     }
@@ -213,6 +223,7 @@ const {
     deleteStudent,
     removeStudentsFromGroup,
     updateStudent,
+    acquireStudentWrites,
 } = loadRosterAdminModules();
 
 const domainId = 'system';
@@ -486,6 +497,8 @@ describe('removeStudentsFromGroup', () => {
 describe('updateStudent enrollment year clear', () => {
     beforeEach(async () => {
         for (const coll of collections.values()) coll.clear();
+        usersColl.clear();
+        deletedUserCaches.length = 0;
         schoolId = new ObjectId();
     });
 
@@ -496,6 +509,61 @@ describe('updateStudent enrollment year clear', () => {
         const stored = await students.findOne({ _id: record._id });
         expect(stored.realName).to.equal('李四');
         expect(stored.enrollmentYear).to.equal(null);
+        expect(deletedUserCaches).to.deep.equal([]);
+    });
+
+    it('syncs bound user realName and invalidates user cache inside student write lock', async () => {
+        const record = studentRecord({ boundUserId: 11, boundAt: new Date('2026-08-01T00:00:00Z') });
+        await students.insertOne(record);
+        await usersColl.insertOne({
+            _id: 11,
+            uname: 'stu11',
+            mail: 'stu11@example.com',
+            studentId: record.studentId,
+            realName: '张三',
+            boundStudentRecordId: record._id,
+        });
+
+        const release = await acquireStudentWrites([record._id]);
+        let completed = false;
+        const pending = updateStudent(domainId, record._id, { realName: '王五' }).then(() => {
+            completed = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(completed).to.equal(false);
+        expect((await students.findOne({ _id: record._id })).realName).to.equal('张三');
+        expect((await usersColl.findOne({ _id: 11 })).realName).to.equal('张三');
+
+        release();
+        await pending;
+        expect(completed).to.equal(true);
+        expect((await students.findOne({ _id: record._id })).realName).to.equal('王五');
+        expect((await usersColl.findOne({ _id: 11 })).realName).to.equal('王五');
+        expect(deletedUserCaches).to.have.lengthOf(1);
+        expect(deletedUserCaches[0]).to.include({ _id: 11, uname: 'stu11', mail: 'stu11@example.com' });
+
+        // No-op realName update does not touch user cache again.
+        await updateStudent(domainId, record._id, { realName: '王五', enrollmentYear: 2025 });
+        expect(deletedUserCaches).to.have.lengthOf(1);
+    });
+
+    it('does not overwrite a user whose boundStudentRecordId belongs to another student record', async () => {
+        const record = studentRecord({ boundUserId: 12, boundAt: new Date('2026-08-01T00:00:00Z') });
+        const otherRecordId = new ObjectId();
+        await students.insertOne(record);
+        await usersColl.insertOne({
+            _id: 12,
+            uname: 'stu12',
+            mail: 'stu12@example.com',
+            studentId: '240999999',
+            realName: '另一条记录姓名',
+            boundStudentRecordId: otherRecordId,
+        });
+
+        await updateStudent(domainId, record._id, { realName: '新姓名' });
+        expect((await students.findOne({ _id: record._id })).realName).to.equal('新姓名');
+        expect((await usersColl.findOne({ _id: 12 })).realName).to.equal('另一条记录姓名');
+        expect(deletedUserCaches).to.deep.equal([]);
     });
 });
 

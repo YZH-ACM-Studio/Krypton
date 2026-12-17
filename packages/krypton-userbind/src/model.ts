@@ -1185,34 +1185,63 @@ export async function updateStudent(
         enrollmentYear?: number | null;
     },
 ): Promise<void> {
-    const doc = await studentsColl.findOne({ domainId, _id: id });
-    if (doc && doc.sourceBinding?.sourceSystem === 'classsignin' && (await isSchoolSynced(domainId, doc.schoolId))) {
-        if ((patch as Record<string, unknown>).studentId !== undefined) {
-            throw new ValidationError('studentId', null, localizedErrorText`来自签到系统的同步学生学号只读，请在签到系统修改后同步`);
+    await withStudentWrites([id], async () => {
+        const doc = await studentsColl.findOne({ domainId, _id: id });
+        if (doc && doc.sourceBinding?.sourceSystem === 'classsignin' && (await isSchoolSynced(domainId, doc.schoolId))) {
+            if ((patch as Record<string, unknown>).studentId !== undefined) {
+                throw new ValidationError('studentId', null, localizedErrorText`来自签到系统的同步学生学号只读，请在签到系统修改后同步`);
+            }
+            if (typeof patch.realName === 'string' && (patch.realName.trim() !== doc.realName || patch.enrollmentYear === undefined)) {
+                throw new ValidationError('realName', null, localizedErrorText`来自签到系统的同步学生姓名只读，请在签到系统修改后同步`);
+            }
         }
-        if (typeof patch.realName === 'string' && (patch.realName.trim() !== doc.realName || patch.enrollmentYear === undefined)) {
-            throw new ValidationError('realName', null, localizedErrorText`来自签到系统的同步学生姓名只读，请在签到系统修改后同步`);
+        const $set: Partial<StudentRecord> = {};
+        if (typeof patch.realName === 'string') {
+            const trimmed = patch.realName.trim();
+            if (!isValidRealName(trimmed)) {
+                throw new ValidationError('realName', null, localizedErrorText`姓名格式非法`);
+            }
+            $set.realName = trimmed;
         }
-    }
-    const $set: Partial<StudentRecord> = {};
-    if (typeof patch.realName === 'string') {
-        const trimmed = patch.realName.trim();
-        if (!isValidRealName(trimmed)) {
-            throw new ValidationError('realName', null, localizedErrorText`姓名格式非法`);
+        if (patch.enrollmentYear !== undefined) {
+            if (
+                patch.enrollmentYear !== null &&
+                (!Number.isInteger(patch.enrollmentYear) || patch.enrollmentYear < 1900 || patch.enrollmentYear > 2099)
+            ) {
+                throw new ValidationError('enrollmentYear', null, localizedErrorText`年份范围必须在 1900–2099`);
+            }
+            $set.enrollmentYear = patch.enrollmentYear;
         }
-        $set.realName = trimmed;
-    }
-    if (patch.enrollmentYear !== undefined) {
+        if (Object.keys($set).length === 0) return;
+        const updateResult = await studentsColl.updateOne({ domainId, _id: id }, { $set });
         if (
-            patch.enrollmentYear !== null &&
-            (!Number.isInteger(patch.enrollmentYear) || patch.enrollmentYear < 1900 || patch.enrollmentYear > 2099)
+            doc &&
+            typeof doc.boundUserId === 'number' &&
+            doc.boundUserId > 0 &&
+            typeof $set.realName === 'string' &&
+            $set.realName !== doc.realName &&
+            updateResult.matchedCount > 0
         ) {
-            throw new ValidationError('enrollmentYear', null, localizedErrorText`年份范围必须在 1900–2099`);
+            const userUpdate = await UserModel.coll.updateOne(
+                {
+                    _id: doc.boundUserId,
+                    $or: [{ boundStudentRecordId: id }, { boundStudentRecordId: null }],
+                } as any,
+                { $set: { realName: $set.realName } },
+            );
+            if (userUpdate.matchedCount > 0 && typeof UserModel._deleteUserCache === 'function') {
+                const updatedUser = await UserModel.coll.findOne(
+                    { _id: doc.boundUserId },
+                    { projection: { _id: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1 } },
+                );
+                if (updatedUser && typeof updatedUser.uname === 'string' && typeof updatedUser.mail === 'string') {
+                    UserModel._deleteUserCache(updatedUser);
+                } else {
+                    UserModel._deleteUserCache(domainId);
+                }
+            }
         }
-        $set.enrollmentYear = patch.enrollmentYear;
-    }
-    if (Object.keys($set).length === 0) return;
-    await studentsColl.updateOne({ domainId, _id: id }, { $set });
+    });
 }
 
 export async function deleteStudent(domainId: string, id: ObjectId): Promise<void> {

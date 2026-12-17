@@ -26,13 +26,20 @@ function userIsTemporary(user: Handler['user'] | undefined): boolean {
     return rec.isTemporary === true || rec._udoc?.isTemporary === true;
 }
 
-async function currentCanonicalBinding(domainId: string, userId: number) {
+async function currentCanonicalBindingWithSchool(domainId: string, userId: number) {
     const student = await userBindModel.findStudentByUserId(domainId, userId);
     return {
-        alreadyBound: !!student,
-        currentStudentId: student?.studentId || null,
-        currentRealName: student?.realName || null,
+        binding: {
+            alreadyBound: !!student,
+            currentStudentId: student?.studentId || null,
+            currentRealName: student?.realName || null,
+        },
+        lockedSchoolId: student?.schoolId || null,
     };
+}
+
+async function currentCanonicalBinding(domainId: string, userId: number) {
+    return (await currentCanonicalBindingWithSchool(domainId, userId)).binding;
 }
 
 function safeUserbindReturnTo(raw: string | undefined, fallback: string): string {
@@ -1389,15 +1396,16 @@ class UserBindClaimHandler extends Handler {
 
     async get({ domainId }: { domainId: string }) {
         // Show step 1 form (no candidates yet).
-        const userSchoolId = (this.user as any).parentSchoolId?.[0] || null;
-        const schools = userSchoolId ? await schoolsColl.find({ _id: userSchoolId }).toArray() : await userBindModel.listSchools(domainId);
+        const { binding, lockedSchoolId } = await currentCanonicalBindingWithSchool(domainId, this.user._id);
+        const lockedSchool = lockedSchoolId ? await userBindModel.getSchool(domainId, lockedSchoolId) : null;
+        const schools = lockedSchoolId ? (lockedSchool ? [lockedSchool] : []) : await userBindModel.listSchools(domainId);
         this.response.template = 'user_bind_claim.html';
         this.response.body = {
             step: 1,
             schools,
-            schoolLocked: !!userSchoolId,
+            schoolLocked: !!lockedSchoolId,
             candidates: null,
-            ...(await currentCanonicalBinding(domainId, this.user._id)),
+            ...binding,
         };
     }
 
@@ -1418,24 +1426,31 @@ class UserBindClaimHandler extends Handler {
             const sid = (studentIdInput || '').trim();
             const name = (realNameInput || '').trim();
             if (!sid || !name) throw new ValidationError('input', null, localizedErrorText`请填写学号和姓名`);
-            const candidates = await userBindModel.findClaimCandidates(domainId, sid, name);
-            const userSchoolId = (this.user as any).parentSchoolId?.[0] || null;
-            const schools = userSchoolId ? await schoolsColl.find({ _id: userSchoolId }).toArray() : await userBindModel.listSchools(domainId);
+            const [candidates, { binding, lockedSchoolId }] = await Promise.all([
+                userBindModel.findClaimCandidates(domainId, sid, name),
+                currentCanonicalBindingWithSchool(domainId, this.user._id),
+            ]);
+            const lockedSchool = lockedSchoolId ? await userBindModel.getSchool(domainId, lockedSchoolId) : null;
+            const schools = lockedSchoolId ? (lockedSchool ? [lockedSchool] : []) : await userBindModel.listSchools(domainId);
             this.response.template = 'user_bind_claim.html';
             this.response.body = {
                 step: 2,
                 schools,
-                schoolLocked: !!userSchoolId,
+                schoolLocked: !!lockedSchoolId,
                 candidates,
                 studentIdInput: sid,
                 realNameInput: name,
-                ...(await currentCanonicalBinding(domainId, this.user._id)),
+                ...binding,
             };
             return;
         }
         if (action === 'submit') {
             if (!tempUserId || !schoolId || !studentIdInput || !realNameInput) {
                 throw new ValidationError('input', null, localizedErrorText`请补全所有字段`);
+            }
+            const { lockedSchoolId } = await currentCanonicalBindingWithSchool(domainId, this.user._id);
+            if (lockedSchoolId && !schoolId.equals(lockedSchoolId)) {
+                throw new ValidationError('schoolId', null, localizedErrorText`学校参数无效`);
             }
             const req = await userBindModel.submitBindingRequest(domainId, this.user._id, schoolId, studentIdInput, realNameInput, {
                 claimTempUserId: tempUserId,

@@ -297,6 +297,7 @@ async function addStaff(domainId: string, schoolId: ObjectId, uid: number): Prom
 }
 
 async function removeStaff(domainId: string, uid: number, schoolIds?: ObjectId[]): Promise<void> {
+    if (schoolIds && schoolIds.length === 0) return;
     const filter = schoolIds ? { domainId, _id: { $in: schoolIds } } : { domainId };
     await schoolsColl.updateMany(filter, { $pull: { staffUids: uid } });
 }
@@ -332,8 +333,13 @@ async function setSchools(handler: Handler, domainId: string, raw: Record<string
     const schoolIds = await resolveSchools(domainId, raw.schoolIds);
     await requireTeacher(domainId, actorUid, uid);
     await runStage(domainId, actorUid, uid, 'replace_staff', async () => {
-        await removeStaff(domainId, uid);
-        for (const schoolId of schoolIds) await addStaff(domainId, schoolId, uid);
+        const currentDocs = await schoolsColl.find({ domainId, staffUids: uid }).toArray();
+        const currentHex = new Set(currentDocs.map((school) => school._id.toHexString()));
+        const targetHex = new Set(schoolIds.map((id) => id.toHexString()));
+        const toAdd = schoolIds.filter((id) => !currentHex.has(id.toHexString()));
+        const toRemove = currentDocs.filter((school) => !targetHex.has(school._id.toHexString())).map((school) => school._id);
+        for (const schoolId of toAdd) await addStaff(domainId, schoolId, uid);
+        if (toRemove.length > 0) await removeStaff(domainId, uid, toRemove);
     });
     const schoolHex = schoolIds.map((id) => id.toHexString());
     await runStage(domainId, actorUid, uid, 'oplog', () => OplogModel.log(handler, 'userbind.admin.set_schools', {

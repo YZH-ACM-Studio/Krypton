@@ -227,6 +227,9 @@ export async function ensureIndexes(force = false): Promise<void> {
         }),
         ensureIndexSafe(studentsColl, { domainId: 1, boundUserId: 1 }),
         ensureIndexSafe(studentsColl, { domainId: 1, groupIds: 1 }),
+        ensureIndexSafe(studentsColl, { domainId: 1, studentId: 1, _id: 1 }),
+        ensureIndexSafe(studentsColl, { domainId: 1, schoolId: 1, studentId: 1, _id: 1 }),
+        ensureIndexSafe(studentsColl, { domainId: 1, groupIds: 1, studentId: 1, _id: 1 }),
         ensureIndexSafe(studentsColl, { domainId: 1, studentId: 1, realName: 1 }),
         ensureIndexSafe(studentsColl, {
             domainId: 1,

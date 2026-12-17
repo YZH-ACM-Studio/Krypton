@@ -198,4 +198,14 @@ describe('collect name-format illegal template', () => {
         expectRejected(() => parsePackLayout('tree'), '打包目录格式不合法');
         expectRejected(() => parsePackLayout('nested-flat'), '打包目录格式不合法');
     });
+
+    it('never leaks regex lastIndex across consecutive illegal-character rejections', () => {
+        expectRejected(() => parseFileNameTemplate('a/b'), '非法字符');
+        expectRejected(() => parseFileNameTemplate('/{studentId}'), '非法字符');
+        expectRejected(() => parseFileNameTemplate('/'), '非法字符');
+        expectRejected(() => parseFileNameTemplate('a\\b'), '非法字符');
+        expectRejected(() => parseFileNameTemplate('\\{studentId}'), '非法字符');
+        expectRejected(() => parseFileNameTemplate('{studentId}/'), '非法字符');
+        expect(parseFileNameTemplate('{studentId}_{realName}')).to.equal('{studentId}_{realName}');
+    });
 });

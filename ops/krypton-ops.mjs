@@ -18,7 +18,10 @@ const usage = `Usage: node ops/krypton-ops.mjs <command> [options]
   publish --root <release-dir> --origin <site-origin> --release <commit>
   rollback --root <release-dir> --origin <site-origin>
   status --root <release-dir> --origin <site-origin>
-KRYPTON_UI_RELEASE_DIR and KRYPTON_UI_ORIGIN can supply --root and --origin. Results are printed as JSON.`;
+  maintenance <on|off|status> [--maintenance-dir <dir>] [--reason <text>]
+KRYPTON_UI_RELEASE_DIR, KRYPTON_UI_ORIGIN, and KRYPTON_MAINTENANCE_DIR can supply defaults. Results are printed as JSON.`;
+
+const DEFAULT_MAINTENANCE_DIR = '/data/krypton-maintenance';
 
 function git(...args) {
     return execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
@@ -187,16 +190,74 @@ async function activate(root, origin, state, expected) {
     }
 }
 
+function resolveMaintenanceDir(value) {
+    return path.resolve(value ?? process.env.KRYPTON_MAINTENANCE_DIR ?? DEFAULT_MAINTENANCE_DIR);
+}
+
+function readMaintenanceStatus(dir) {
+    const flagFile = path.join(dir, 'enabled');
+    const htmlFile = path.join(dir, '503.html');
+    const enabled = fs.existsSync(flagFile);
+    const htmlPresent = fs.existsSync(htmlFile);
+    let enabledAt = null;
+    let reason = null;
+    if (enabled) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(flagFile, 'utf8'));
+            if (parsed && typeof parsed.enabledAt === 'string') enabledAt = parsed.enabledAt;
+            if (parsed && typeof parsed.reason === 'string' && parsed.reason) reason = parsed.reason;
+        } catch {
+            // Plain sentinel file without JSON metadata still enables maintenance mode.
+        }
+    }
+    return { schema: 1, enabled, flagFile, htmlFile, htmlPresent, enabledAt, reason };
+}
+
+function runMaintenance(action, values) {
+    if (!['on', 'off', 'status'].includes(action)) {
+        throw new Error('Usage: krypton-ops maintenance <on|off|status> [--maintenance-dir <dir>] [--reason <text>]');
+    }
+    const dir = resolveMaintenanceDir(values['maintenance-dir']);
+    if (action === 'status') return readMaintenanceStatus(dir);
+    if (action === 'on') {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+        const payload = {
+            schema: 1,
+            enabled: true,
+            enabledAt: new Date().toISOString(),
+            ...(values.reason ? { reason: String(values.reason) } : {}),
+        };
+        temporary(dir, 'maint', (tmpDir) => {
+            const tmpFlag = path.join(tmpDir, 'enabled');
+            writeJson(tmpFlag, payload);
+            fs.chmodSync(tmpFlag, 0o644);
+            fs.renameSync(tmpFlag, path.join(dir, 'enabled'));
+        });
+        return readMaintenanceStatus(dir);
+    }
+    fs.rmSync(path.join(dir, 'enabled'), { force: true });
+    return readMaintenanceStatus(dir);
+}
+
 async function main() {
     const { values, positionals } = parseArgs({
         allowPositionals: true,
-        options: Object.fromEntries(['base', 'out', 'root', 'artifact', 'origin', 'release'].map((key) => [key, { type: 'string' }])),
+        options: Object.fromEntries(
+            ['base', 'out', 'root', 'artifact', 'origin', 'release', 'maintenance-dir', 'reason'].map((key) => [key, { type: 'string' }]),
+        ),
     });
     if (!positionals.length || positionals[0] === 'help') {
         console.log(usage);
         return;
     }
-    const [command] = positionals;
+    const [command, subcommand] = positionals;
+    if (command === 'maintenance') {
+        if (positionals.length !== 2) {
+            throw new Error('Usage: krypton-ops maintenance <on|off|status> [--maintenance-dir <dir>] [--reason <text>]');
+        }
+        console.log(JSON.stringify(runMaintenance(subcommand, values), null, 2));
+        return;
+    }
     if (positionals.length !== 1 || !['build', 'stage', 'init', 'verify', 'publish', 'rollback', 'status'].includes(command)) {
         throw new Error(usage);
     }

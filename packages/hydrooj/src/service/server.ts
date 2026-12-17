@@ -132,6 +132,17 @@ export async function apply(ctx: Context) {
             );
         }
 
+        server.addServerLayer('healthz', async (c, next) => {
+            const method = String(c.method || '').toUpperCase();
+            if ((method === 'GET' || method === 'HEAD') && (c.path === '/healthz' || /^\/d\/[^/]+\/healthz$/.test(c.path))) {
+                c.status = 200;
+                c.type = 'application/json; charset=utf-8';
+                c.set('Cache-Control', 'no-store');
+                c.body = method === 'HEAD' ? '' : '{"ok":true}';
+                return;
+            }
+            await next();
+        });
         server.addServerLayer('domain', domainLayer);
         server.addWSLayer('domain', domainLayer);
         server.addLayer('base', baseLayer);

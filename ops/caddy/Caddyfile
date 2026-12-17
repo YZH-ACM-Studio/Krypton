@@ -1,3 +1,47 @@
+(krypton_maintenance_response) {
+    @maint_html {
+        method GET
+        header Accept *text/html*
+        not header Accept application/json*
+        not header X-Hydro-Inject *
+        not path /api/* /healthz /d/*/api/* /d/*/healthz
+        not header X-Service-Token *
+        not header X-Requested-With XMLHttpRequest
+        not header Upgrade websocket
+    }
+    handle @maint_html {
+        @maint_html_file file {
+            root /data/krypton-maintenance
+            try_files /503.html
+        }
+        handle @maint_html_file {
+            header Content-Type "text/html; charset=utf-8"
+            header Cache-Control "no-store, no-cache, must-revalidate"
+            header Retry-After "5"
+            header X-Krypton-Maintenance "1"
+            rewrite * /503.html
+            file_server {
+                root /data/krypton-maintenance
+                status 503
+            }
+        }
+        handle {
+            header Content-Type "text/html; charset=utf-8"
+            header Cache-Control "no-store, no-cache, must-revalidate"
+            header Retry-After "5"
+            header X-Krypton-Maintenance "1"
+            respond "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta http-equiv='refresh' content='5'><title>Krypton OJ 正在升级重启</title><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>Krypton OJ 正在升级重启</h2><p>通常在 10–30 秒内自动恢复，请勿关闭页面或考试客户端，作答记录不会丢失。</p><script>setTimeout(function(){location.reload();},4000);</script></body></html>" 503
+        }
+    }
+    handle {
+        header Content-Type "application/json; charset=utf-8"
+        header Cache-Control "no-store, no-cache, must-revalidate"
+        header Retry-After "5"
+        header X-Krypton-Maintenance "1"
+        respond `{"error":{"name":"ServiceRestartingError","errorCode":"SERVICE_RESTARTING","code":503,"status":503,"params":[],"message":"OJ 正在升级重启，请稍等几秒后重试，当前页面草稿不会丢失。"}}` 503
+    }
+}
+
 :80 {
     encode zstd gzip
 
@@ -96,11 +140,31 @@
         }
     }
 
+    # ── Manual maintenance gate (toggled by `krypton-ops maintenance on|off`) ──
+    @maintenance_flag file {
+        root /data/krypton-maintenance
+        try_files /enabled
+    }
+    handle @maintenance_flag {
+        import krypton_maintenance_response
+    }
+
     # ── Everything else → hydrooj ───────────────────────────────────────
     handle {
         reverse_proxy http://127.0.0.1:8888 {
             header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
             header_up X-Real-IP {http.request.header.X-Forwarded-For}
+        }
+    }
+
+    # ── Automatic friendly maintenance page when hydrooj is restarting/down ──
+    handle_errors {
+        @oj_upstream_down {
+            expression {err.status_code} in [502, 503, 504]
+            not path /vigil-hls/* /live-nodvr/* /live-record/* /recordings/* /vigil-flv/*
+        }
+        handle @oj_upstream_down {
+            import krypton_maintenance_response
         }
     }
 

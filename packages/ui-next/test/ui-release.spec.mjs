@@ -292,3 +292,39 @@ it('invalidates cached state immediately on rewrite, atomic rename, or deletion,
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+it('toggles manual maintenance mode cleanly and reports flag and 503.html presence', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krypton-maintenance-cli-'));
+  const maintCmd = async (...args) => {
+    const { stdout } = await run(process.execPath, [cli, 'maintenance', ...args, '--maintenance-dir', tmp]);
+    return JSON.parse(stdout);
+  };
+  try {
+    const initial = await maintCmd('status');
+    expect(initial.enabled).toBe(false);
+    expect(initial.htmlPresent).toBe(false);
+    expect(initial.enabledAt).toBeNull();
+
+    fs.writeFileSync(path.join(tmp, '503.html'), '<html>maintenance</html>');
+    const enabled = await maintCmd('on', '--reason', '重启测试');
+    expect(enabled.enabled).toBe(true);
+    expect(enabled.htmlPresent).toBe(true);
+    expect(enabled.reason).toBe('重启测试');
+    expect(typeof enabled.enabledAt).toBe('string');
+    expect(fs.existsSync(path.join(tmp, 'enabled'))).toBe(true);
+
+    const statusOn = await maintCmd('status');
+    expect(statusOn.enabled).toBe(true);
+    expect(statusOn.reason).toBe('重启测试');
+
+    const disabled = await maintCmd('off');
+    expect(disabled.enabled).toBe(false);
+    expect(fs.existsSync(path.join(tmp, 'enabled'))).toBe(false);
+
+    // Idempotent second off
+    const disabledAgain = await maintCmd('off');
+    expect(disabledAgain.enabled).toBe(false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -3,6 +3,9 @@ set -euo pipefail
 
 source /etc/krypton-ui-release.conf
 export KRYPTON_UI_RELEASE_DIR KRYPTON_UI_ORIGIN
+if [[ -n ${KRYPTON_MAINTENANCE_DIR:-} ]]; then
+    export KRYPTON_MAINTENANCE_DIR
+fi
 export PATH="${KRYPTON_NODE_BIN:?}:/usr/local/bin:/usr/bin:/bin"
 tools=/usr/local/lib/krypton-ops/current
 

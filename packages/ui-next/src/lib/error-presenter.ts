@@ -1,4 +1,10 @@
 import { parseHydroErrorPayload, presentHydroErrorEnvelope, type HydroClientErrorPayload } from '@hydrooj/common';
+import {
+  isMaintenanceResponse,
+  notifyMaintenanceActive,
+  notifyServiceHealthy,
+  registerMaintenanceHealthProbe,
+} from './maintenance-state';
 import { createRequestId } from './request-id';
 
 export interface ErrorPresenterDiagnostic {
@@ -91,7 +97,11 @@ export async function presentHydroResponseError(
     parseFailure = error;
     // See formatHydroErrorResponse: malformed transport data fails closed.
   }
-  return presentBody(body, response.status, fallback, options, parseFailure);
+  const presented = presentBody(body, response.status, fallback, options, parseFailure);
+  if (isMaintenanceResponse(response)) {
+    notifyMaintenanceActive(presented.payload?.message);
+  }
+  return presented;
 }
 
 export async function readHydroResponseError(response: Response, fallback: string, options: ErrorPresenterOptions = {}): Promise<string> {
@@ -110,7 +120,13 @@ export async function fetchHydroResponse(
   options: ErrorPresenterOptions = {},
 ): Promise<Response> {
   try {
-    return await fetch(input, init);
+    const response = await fetch(input, init);
+    if (isMaintenanceResponse(response)) {
+      notifyMaintenanceActive();
+    } else if (response.ok) {
+      notifyServiceHealthy();
+    }
+    return response;
   } catch (cause) {
     if (cause !== null && typeof cause === 'object' && 'name' in cause && cause.name === 'AbortError') {
       throw cause;
@@ -122,6 +138,18 @@ export async function fetchHydroResponse(
     throw new Error(fallback, { cause: diagnostic });
   }
 }
+
+registerMaintenanceHealthProbe(async (signal) => {
+  const response = await fetch(`/healthz?_t=${Date.now()}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+    signal,
+  });
+  const isMaintenance = isMaintenanceResponse(response);
+  await response.body?.cancel().catch(() => {});
+  return { status: response.status, isMaintenance };
+});
 
 /** Present the canonical payload embedded in a server-rendered error page. */
 export function presentHydroErrorPayload(payload: unknown, fallback: string, options: ErrorPresenterOptions = {}): string {

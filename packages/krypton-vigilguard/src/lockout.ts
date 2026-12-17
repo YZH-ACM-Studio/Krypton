@@ -74,6 +74,7 @@ interface BoundClientAuthority {
  */
 const WHITELIST_PATHS = [
     '/client-required-notice',
+    '/healthz',
     '/login',
     '/logout',
     '/register',

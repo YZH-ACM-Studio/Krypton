@@ -13,6 +13,12 @@ sudo krypton-ops publish --release "$ui_sha"
 krypton-ops status
 # 需要回退时
 sudo krypton-ops rollback
+
+# 需要重启 OJ 或做大升级时（先切临时维护页再停服，完成后关闭）
+sudo krypton-ops maintenance on --reason "OJ 升级维护"
+# ... 停止并升级 hydrooj ...
+sudo krypton-ops maintenance off
+krypton-ops maintenance status
 ```
 
 源码保存在 OJ 的 `/var/lib/krypton-build/source.git`。后续提交可通过团队仓库生成 Git bundle，复制到 OJ 后，由维护者执行 `sudo git -C /var/lib/krypton-build/source.git fetch /path/to/update.bundle refs/heads/krypton:refs/heads/krypton` 并核对目标提交。构建在专用非登录账号、独立网络和临时目录中运行，从锁文件 SHA-256 对应的只读 Linux 依赖副本准备 checkout。更改锁文件时，先在团队管理的联网 Linux x86_64 环境准备相应的 Bun 依赖，核对工具链、工作区链接及锁文件后再导入。正式应用账号和构建账号各自使用自己的目录。

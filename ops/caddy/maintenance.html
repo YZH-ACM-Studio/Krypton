@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <title>Krypton OJ 正在升级重启</title>
+  <noscript><meta http-equiv="refresh" content="6"></noscript>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: #f8fafc;
+      color: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      min-height: 100vh;
+      display: -webkit-box;
+      display: -ms-flexbox;
+      display: flex;
+      -webkit-box-align: center;
+      -ms-flex-align: center;
+      align-items: center;
+      -webkit-box-pack: center;
+      -ms-flex-pack: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background-color: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 28px 28px 24px;
+      box-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.08), 0 2px 6px -2px rgba(15, 23, 42, 0.04);
+    }
+    .badge {
+      display: inline-flex;
+      -webkit-box-align: center;
+      -ms-flex-align: center;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background-color: #fef3c7;
+      border: 1px solid #fde68a;
+      color: #92400e;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.4;
+      margin-bottom: 16px;
+    }
+    .badge.recovered {
+      background-color: #dcfce7;
+      border-color: #bbf7d0;
+      color: #166534;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: #d97706;
+      margin-right: 7px;
+      -webkit-animation: k-pulse 1.6s ease-in-out infinite;
+      animation: k-pulse 1.6s ease-in-out infinite;
+    }
+    .badge.recovered .dot {
+      background-color: #16a34a;
+      -webkit-animation: none;
+      animation: none;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 20px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: #0f172a;
+    }
+    .desc {
+      margin: 0 0 18px;
+      font-size: 14px;
+      line-height: 1.65;
+      color: #475569;
+    }
+    .progress-track {
+      width: 100%;
+      height: 4px;
+      background-color: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .progress-bar {
+      width: 42%;
+      height: 100%;
+      background-color: #2563eb;
+      border-radius: 999px;
+      -webkit-animation: k-indeterminate 1.8s ease-in-out infinite;
+      animation: k-indeterminate 1.8s ease-in-out infinite;
+    }
+    .progress-bar.recovered {
+      width: 100%;
+      background-color: #16a34a;
+      -webkit-animation: none;
+      animation: none;
+      -webkit-transform: translateX(0);
+      transform: translateX(0);
+    }
+    .meta {
+      background-color: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #334155;
+      margin-bottom: 18px;
+    }
+    .meta-row {
+      display: -webkit-box;
+      display: -ms-flexbox;
+      display: flex;
+      -webkit-box-pack: justify;
+      -ms-flex-pack: justify;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .meta-row:last-child { margin-bottom: 0; }
+    .meta-label { color: #64748b; }
+    .meta-value {
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+    }
+    .actions {
+      display: -webkit-box;
+      display: -ms-flexbox;
+      display: flex;
+      -webkit-box-align: center;
+      -ms-flex-align: center;
+      align-items: center;
+      -webkit-box-pack: justify;
+      -ms-flex-pack: justify;
+      justify-content: space-between;
+    }
+    .btn {
+      display: inline-block;
+      padding: 8px 16px;
+      font-size: 14px;
+      font-weight: 500;
+      color: #ffffff;
+      background-color: #2563eb;
+      border: 1px solid #1d4ed8;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .btn:hover { background-color: #1d4ed8; }
+    .btn:focus { outline: 2px solid #93c5fd; outline-offset: 2px; }
+    .hint {
+      font-size: 12px;
+      color: #64748b;
+      margin-left: 12px;
+    }
+    @-webkit-keyframes k-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    @keyframes k-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    @-webkit-keyframes k-indeterminate {
+      0% { -webkit-transform: translateX(-110%); transform: translateX(-110%); }
+      100% { -webkit-transform: translateX(250%); transform: translateX(250%); }
+    }
+    @keyframes k-indeterminate {
+      0% { -webkit-transform: translateX(-110%); transform: translateX(-110%); }
+      100% { -webkit-transform: translateX(250%); transform: translateX(250%); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dot, .progress-bar {
+        -webkit-animation: none;
+        animation: none;
+      }
+      .progress-bar { width: 100%; opacity: 0.55; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <main class="card" role="status" aria-live="polite">
+      <div class="badge" id="status-badge">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="badge-text">系统短时重启中</span>
+      </div>
+      <h1>Krypton OJ 正在升级重启</h1>
+      <p class="desc">
+        服务重启通常在 10–30 秒内完成，页面将在后端就绪后自动恢复。<br>
+        请勿关闭浏览器或考试客户端，您的作答记录与草稿不会丢失。
+      </p>
+      <div class="progress-track" aria-hidden="true">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+      <div class="meta">
+        <div class="meta-row">
+          <span class="meta-label">当前状态</span>
+          <span class="meta-value" id="probe-status">正在等待后端就绪…</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">已等待时间</span>
+          <span class="meta-value" id="elapsed-time">0 秒</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">自动检测次数</span>
+          <span class="meta-value" id="probe-count">0 次</span>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" id="reload-btn">立即刷新页面</button>
+        <span class="hint">自动探测只检查服务状态，不会消耗考试链接</span>
+      </div>
+    </main>
+  </div>
+  <script>
+    (function () {
+      var startedAt = new Date().getTime();
+      var probes = 0;
+      var recovering = false;
+      var elapsedEl = document.getElementById('elapsed-time');
+      var countEl = document.getElementById('probe-count');
+      var statusEl = document.getElementById('probe-status');
+      var badgeEl = document.getElementById('status-badge');
+      var badgeTextEl = document.getElementById('badge-text');
+      var progressEl = document.getElementById('progress-bar');
+      var reloadBtn = document.getElementById('reload-btn');
+
+      function updateElapsed() {
+        var secs = Math.max(0, Math.floor((new Date().getTime() - startedAt) / 1000));
+        if (elapsedEl) elapsedEl.textContent = secs + ' 秒';
+      }
+
+      function markRecovered() {
+        if (recovering) return;
+        recovering = true;
+        if (badgeEl) badgeEl.className = 'badge recovered';
+        if (badgeTextEl) badgeTextEl.textContent = '服务已就绪';
+        if (progressEl) progressEl.className = 'progress-bar recovered';
+        if (statusEl) statusEl.textContent = '系统已恢复，正在为您重新加载…';
+        var stagger = Math.floor(Math.random() * 1500);
+        window.setTimeout(function () {
+          window.location.reload();
+        }, stagger);
+      }
+
+      function scheduleNextProbe() {
+        if (recovering) return;
+        var delay = 3000 + Math.floor(Math.random() * 1000);
+        window.setTimeout(runProbe, delay);
+      }
+
+      function runProbe() {
+        if (recovering) return;
+        probes += 1;
+        if (countEl) countEl.textContent = probes + ' 次';
+        try {
+          var xhr = new XMLHttpRequest();
+          xhr.open('GET', '/healthz?_t=' + new Date().getTime(), true);
+          xhr.timeout = 2500;
+          xhr.setRequestHeader('Accept', 'application/json');
+          xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 4 || recovering) return;
+            var maint = xhr.getResponseHeader('X-Krypton-Maintenance');
+            if (xhr.status === 200 && maint !== '1') {
+              markRecovered();
+              return;
+            }
+            if (statusEl) statusEl.textContent = '仍在升级重启中，稍后继续自动检测…';
+            scheduleNextProbe();
+          };
+          xhr.ontimeout = function () {
+            if (statusEl && !recovering) statusEl.textContent = '连接超时，稍后继续自动检测…';
+            scheduleNextProbe();
+          };
+          xhr.onerror = function () {
+            if (statusEl && !recovering) statusEl.textContent = '服务尚未响应，稍后继续自动检测…';
+            scheduleNextProbe();
+          };
+          xhr.send();
+        } catch (e) {
+          scheduleNextProbe();
+        }
+      }
+
+      if (reloadBtn) {
+        reloadBtn.onclick = function () {
+          window.location.reload();
+        };
+      }
+
+      window.setInterval(updateElapsed, 1000);
+      window.setTimeout(runProbe, 2000 + Math.floor(Math.random() * 1000));
+    })();
+  </script>
+</body>
+</html>

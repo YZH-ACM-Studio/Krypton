@@ -17,6 +17,12 @@ function sliceBetween(text: string, startMarker: string, endMarker: string) {
   return text.slice(start, end);
 }
 
+function sliceFrom(text: string, startMarker: string) {
+  const start = text.indexOf(startMarker);
+  expect(start, `missing ${startMarker}`).to.be.at.least(0);
+  return text.slice(start);
+}
+
 function infersBindingFromProfile(text: string) {
   return /(?:bs\.user|user)\.studentId/.test(text) || /role\s*===\s*['"]teacher['"]/.test(text);
 }
@@ -43,7 +49,7 @@ describe('force-bind homepage banner contracts', () => {
   const router = source('packages/ui-next/src/router.tsx');
   const examShell = source('packages/ui-next/src/components/layout/exam-shell.tsx');
   const appShell = sliceBetween(router, 'function AppShell()', 'function DefaultAppShell()');
-  const defaultShell = sliceBetween(router, 'function DefaultAppShell()', 'const rootRoute');
+  const defaultShell = sliceFrom(router, 'function DefaultAppShell()');
   const standalone = router.match(/const STANDALONE_TEMPLATES = new Set\(\[([^\]]*)\]\)/)?.[1] ?? '';
 
   it('renders the bindRequired homepage banner inside DefaultAppShell', () => {

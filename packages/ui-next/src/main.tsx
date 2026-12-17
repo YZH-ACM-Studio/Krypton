@@ -2,11 +2,10 @@ import '@/lib/legacy-polyfills';
 // Side-effect: register built-in admin nav sections.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { RouterProvider } from '@tanstack/react-router';
 import { MotionConfig } from 'motion/react';
 import { BootstrapProvider, getBootstrapFromWindow } from '@/lib/bootstrap';
 import { preloadTemplate } from '@/pages/resolver';
-import { router } from '@/router';
+import { AppShell } from '@/router';
 // Side-effect: register built-in admin nav sections.
 import '@/lib/admin-nav-builtins';
 import './styles.css';
@@ -18,7 +17,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <MotionConfig reducedMotion="user">
       <BootstrapProvider bootstrap={bootstrap}>
-        <RouterProvider router={router} />
+        <AppShell />
       </BootstrapProvider>
     </MotionConfig>
   </StrictMode>,

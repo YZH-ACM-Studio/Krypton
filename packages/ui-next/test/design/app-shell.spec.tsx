@@ -2,11 +2,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { RouterProvider } from '@tanstack/react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expectGateClean } from './helpers.ts';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap';
-import { router } from '../../src/router';
+import { AppShell } from '../../src/router';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const SHELL_FILES = [
@@ -124,11 +123,10 @@ function installFetch(): void {
   globalThis.fetch = fetchMock as typeof fetch;
 }
 
-async function renderShell(bootstrap = shellBootstrap()): Promise<void> {
-  await router.load();
+function renderShell(bootstrap = shellBootstrap()): void {
   render(
     <BootstrapProvider bootstrap={bootstrap}>
-      <RouterProvider router={router} />
+      <AppShell />
     </BootstrapProvider>,
   );
 }
@@ -195,7 +193,7 @@ describe('independent account entry', () => {
     const bs = shellBootstrap();
     bs.user.signedIn = false;
     bs.page = { templateName, data };
-    await renderShell(bs);
+    renderShell(bs);
     await screen.findByRole('link', { name: 'Krypton 首页' });
   }
 
@@ -287,13 +285,13 @@ describe('independent account entry', () => {
 describe('logout', () => {
   const logout = '/d/class/logout';
 
-  async function renderAccountPage(templateName: string, signedIn = true) {
+  function renderAccountPage(templateName: string, signedIn = true) {
     installMatchMedia(1366);
     const bs = shellBootstrap();
     bs.user.signedIn = signedIn;
     bs.urls.logout = logout;
     bs.page = { templateName, data: {} };
-    await renderShell(bs);
+    renderShell(bs);
   }
 
   function expectLogoutPost(control: HTMLElement) {
@@ -314,7 +312,7 @@ describe('logout', () => {
   }
 
   it('posts from the avatar menu without navigating to a confirmation page', async () => {
-    await renderAccountPage('main.html');
+    renderAccountPage('main.html');
     fireEvent.click(screen.getByRole('button', { name: 'root' }));
     const action = await screen.findByRole('menuitem', { name: '退出登录' });
     expect(action.tagName).toBe('BUTTON');
@@ -322,7 +320,7 @@ describe('logout', () => {
   });
 
   it('keeps direct visits on a standalone confirmation page', async () => {
-    await renderAccountPage('user_logout.html');
+    renderAccountPage('user_logout.html');
     await screen.findByRole('heading', { name: '确认退出登录？' });
     expect(screen.getByRole('link', { name: '取消' }).getAttribute('href')).toBe('/');
     expect(screen.getByRole('link', { name: 'Krypton 首页' })).toBeTruthy();
@@ -331,21 +329,21 @@ describe('logout', () => {
   });
 
   it('posts directly from the client notice when signed in', async () => {
-    await renderAccountPage('client_required_notice.html');
+    renderAccountPage('client_required_notice.html');
     expectLogoutPost(await screen.findByRole('button', { name: '退出登录' }));
   });
 
   it('hides logout on the client notice when the session is already cleared', async () => {
-    await renderAccountPage('client_required_notice.html', false);
+    renderAccountPage('client_required_notice.html', false);
     await screen.findByText('该时间段禁止普通网页登录');
     expect(screen.queryByText('退出登录')).toBeNull();
   });
 });
 
 describe('default app shell', () => {
-  it('shows the system theme control and applies dark from the dark control', async () => {
+  it('shows the system theme control and applies dark from the dark control', () => {
     installMatchMedia(1280);
-    await renderShell();
+    renderShell();
     expect(screen.getAllByLabelText('跟随系统').length).toBeGreaterThan(0);
     const darkControl = screen.getAllByLabelText('暗色')[0];
     if (!(darkControl instanceof HTMLElement)) {
@@ -356,35 +354,35 @@ describe('default app shell', () => {
     expect(localStorage.getItem(THEME_KEY)).toBe('dark');
   });
 
-  it('expands the sidebar at 1280px when no preference is stored', async () => {
+  it('expands the sidebar at 1280px when no preference is stored', () => {
     installMatchMedia(1280);
-    await renderShell();
+    renderShell();
     expect(visibleHomeLabels().length).toBeGreaterThan(0);
   });
 
-  it('collapses the sidebar between 1024px and 1279px when no preference is stored', async () => {
+  it('collapses the sidebar between 1024px and 1279px when no preference is stored', () => {
     installMatchMedia(1024);
-    await renderShell();
+    renderShell();
     expect(visibleHomeLabels().length).toBe(0);
   });
 
-  it('lets a stored collapsed preference override the wide default', async () => {
+  it('lets a stored collapsed preference override the wide default', () => {
     localStorage.setItem(SIDEBAR_KEY, '1');
     installMatchMedia(1280);
-    await renderShell();
+    renderShell();
     expect(visibleHomeLabels().length).toBe(0);
   });
 
-  it('lets a stored expanded preference override the tablet default', async () => {
+  it('lets a stored expanded preference override the tablet default', () => {
     localStorage.setItem(SIDEBAR_KEY, '0');
     installMatchMedia(1024);
-    await renderShell();
+    renderShell();
     expect(visibleHomeLabels().length).toBeGreaterThan(0);
   });
 
-  it('sets --workspace-h from 48px before the first measurement', async () => {
+  it('sets --workspace-h from 48px before the first measurement', () => {
     installMatchMedia(1280);
-    await renderShell();
+    renderShell();
     const styled = document.querySelector('[style*="--workspace-h"]');
     expect(styled).toBeInstanceOf(HTMLElement);
     expect(styled?.getAttribute('style') ?? '').toContain('calc(100dvh - 48px)');

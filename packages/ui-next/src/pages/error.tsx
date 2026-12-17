@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Page } from '@/components/ui/page';
 import { useBootstrap } from '@/lib/bootstrap';
-import { examModeTidFromPath } from '@/components/layout/exam-shell';
+import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { presentHydroErrorPayload } from '@/lib/error-presenter';
 
 interface ErrorPageData {

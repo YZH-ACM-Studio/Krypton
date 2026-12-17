@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, CircleDot, Clock3, Code2, Loader2, Send, Users } from 'lucide-react';
-import { KryptonIDE } from '@/components/krypton-ide';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -15,6 +14,8 @@ import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { formatDateTime } from '@/lib/format';
 import { createLatestRequestGate } from '@/lib/latest-request';
+
+const LazyKryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
 
 export interface TeamCodeUser {
   uid: number;
@@ -429,15 +430,17 @@ export function TeamCodeSnapshotDrawer({
                   <div className="min-w-2 flex-1" />
                   {detailLoading ? <Loader2 className="size-3.5 shrink-0 animate-spin text-fg-subtle" /> : null}
                 </div>
-                <KryptonIDE
-                  mode="readonly"
-                  teamReadOnlyView
-                  langs={[]}
-                  defaultLang={detail.language}
-                  value={detail.code}
-                  minHeight={0}
-                  className="min-h-0 flex-1 rounded-none border-0"
-                />
+                <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-fg-muted">正在加载代码视图…</div>}>
+                  <LazyKryptonIDE
+                    mode="readonly"
+                    teamReadOnlyView
+                    langs={[]}
+                    defaultLang={detail.language}
+                    value={detail.code}
+                    minHeight={0}
+                    className="min-h-0 flex-1 rounded-none border-0"
+                  />
+                </Suspense>
               </>
             ) : (
               <div className="flex flex-1 items-center justify-center px-6 text-center text-sm text-fg-muted">

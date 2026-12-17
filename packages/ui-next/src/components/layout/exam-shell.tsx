@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Bell, ClipboardList, Code2, ListOrdered, MessageSquare, Monitor, Moon, Printer, Sun, Swords, Trophy, type LucideIcon } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
+import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { examServerClock } from '@/lib/exam-server-clock';
 import { cn } from '@/lib/cn';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
@@ -137,10 +138,7 @@ function rememberCountdownWarn(contestKey: string, slot: CountdownWarnSlot): voi
   }
 }
 
-export function examModeTidFromPath(pathname: string): string | null {
-  const match = /^\/exam-mode\/([a-fA-F0-9]{24})(?:\/|$)/.exec(pathname);
-  return match?.[1] ?? null;
-}
+export { examModeTidFromPath };
 
 function formatRemaining(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '00:00:00';

@@ -1,4 +1,3 @@
-import { createRootRoute, createRoute, createRouter, Outlet } from '@tanstack/react-router';
 import {
   Eye,
   LogOut,
@@ -16,7 +15,6 @@ import {
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { AnnouncementPopover } from '@/components/announcement-popover';
-import { ExamContestShell, examModeTidFromPath } from '@/components/layout/exam-shell';
 import { CollectPendingBadge } from '@/components/collect-pending-badge';
 import { KryptonFooter } from '@/components/layout/footer';
 import { Sidebar } from '@/components/layout/sidebar';
@@ -31,11 +29,13 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ToastProvider } from '@/components/ui/toast';
 import { SimpleTooltip } from '@/components/ui/tooltip';
 import { useBootstrap } from '@/lib/bootstrap';
+import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
 import { AUTH_PAGES, PageContent, PageResolver } from '@/pages/resolver';
 
 const AuthShell = lazy(() => import('@/components/layout/auth-shell'));
+const ExamContestShell = lazy(() => import('@/components/layout/exam-shell').then((mod) => ({ default: mod.ExamContestShell })));
 // A rejected form POST renders a shared error template at its original URL.
 const AUTH_PATH = /^\/(?:d\/[^/]+\/)?(?:login|logout|(?:register|lostpass)(?:\/[^/]+)?|oauth\/[^/]+\/(?:login|callback))\/?$/;
 
@@ -213,7 +213,7 @@ function UserMenu({ smUp, setPreference }: { smUp: boolean; setPreference: (pref
   );
 }
 
-function AppShell() {
+export function AppShell() {
   const bs = useBootstrap();
   // Exam-mode pages bring their own shell. Paper print does not, and #root is
   // height:100% + overflow:hidden, so a long paper and window.print() clip.
@@ -246,9 +246,11 @@ function AppShell() {
   const examTid = examModeTidFromPath(pathname);
   if (examTid && isError) {
     return (
-      <ExamContestShell>
-        <PageResolver />
-      </ExamContestShell>
+      <Suspense fallback={<div className="h-full bg-bg" aria-busy="true" />}>
+        <ExamContestShell>
+          <PageResolver />
+        </ExamContestShell>
+      </Suspense>
     );
   }
   if (Object.hasOwn(AUTH_PAGES, bs.page.templateName) || (isError && AUTH_PATH.test(pathname))) {
@@ -390,7 +392,7 @@ function DefaultAppShell() {
           >
             <main className="flex min-w-0 flex-1 flex-col">
               <div className="min-w-0 flex-1 p-3 sm:p-6 xl:p-8 has-[>[data-slot=page]]:p-0 has-[>[data-slot=workspace]]:p-0">
-                <Outlet />
+                <PageResolver />
               </div>
               <KryptonFooter />
             </main>
@@ -399,27 +401,4 @@ function DefaultAppShell() {
       </div>
     </ToastProvider>
   );
-}
-
-const rootRoute = createRootRoute({
-  component: AppShell,
-});
-
-const indexRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/$',
-  component: PageResolver,
-});
-
-const routeTree = rootRoute.addChildren([indexRoute]);
-
-export const router = createRouter({
-  routeTree,
-  defaultPreload: false,
-});
-
-declare module '@tanstack/react-router' {
-  interface Register {
-    router: typeof router;
-  }
 }

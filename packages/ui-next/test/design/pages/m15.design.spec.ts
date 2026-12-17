@@ -69,7 +69,7 @@ function elementClose(source: string, open: number): number {
   return -1;
 }
 
-/** 壳层 padding 只在 Outlet 的直接父节点用直接子选择器命中 page slot 时取消。选择器本身含 `>`，必须按引号跳过。 */
+/** 壳层 padding 只在 PageResolver 的直接父节点用直接子选择器命中 page slot 时取消。选择器本身含 `>`，必须按引号跳过。 */
 function shellDropsPaddingForPageSlot(source: string): boolean {
   const marker = 'has-[>[data-slot=page]]:p-0';
   let from = 0;
@@ -83,8 +83,8 @@ function shellDropsPaddingForPageSlot(source: string): boolean {
     }
     const close = elementClose(source, open);
     if (close < 0) return false;
-    const directOutlet = /^\s*<Outlet\b/.test(source.slice(close + 1));
-    if (source.slice(open, close).includes(marker) && directOutlet) return true;
+    const directPageResolver = /^\s*<PageResolver\b/.test(source.slice(close + 1));
+    if (source.slice(open, close).includes(marker) && directPageResolver) return true;
     from = open + 4;
   }
   return false;

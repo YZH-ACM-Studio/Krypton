@@ -158,7 +158,7 @@ export const xss = new FilterXSS({
     if (name === 'class') {
       return value
         .split(' ')
-        .filter((i) => whitelistClasses.includes(i) || i.startsWith('language-'))
+        .filter((i) => whitelistClasses.includes(i) || /^language-[a-z0-9_+-]+$/i.test(i))
         .join(' ');
     }
     return safeAttrValue(tag, name, value, CssFilter);

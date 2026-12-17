@@ -448,7 +448,7 @@ class HomeSecurityHandler extends Handler {
     }
 
     async postDeleteAllTokens() {
-        await token.delByUid(this.user._id);
+        await token.delByUid(this.user._id, token.TYPE_SESSION);
         this.response.redirect = this.url('user_login');
     }
 
@@ -463,8 +463,9 @@ class HomeSecurityHandler extends Handler {
     }
 
     getAuthnHost() {
-        return system.get('authn.host') && this.request.hostname.includes(system.get('authn.host'))
-            ? system.get('authn.host')
+        const host = system.get('authn.host');
+        return host && (this.request.hostname === host || this.request.hostname.endsWith(`.${host}`))
+            ? host
             : this.request.hostname;
     }
 
@@ -496,15 +497,25 @@ class HomeSecurityHandler extends Handler {
     @param('name', Types.String)
     async postEnableAuthn({}, name: string) {
         if (!this.session.webauthnVerify) throw new InvalidTokenError(localizedErrorText`WebAuthn`);
+        const expectedOrigins = new Set<string>();
+        if (this.request.hostname) {
+            expectedOrigins.add(`https://${this.request.hostname}`);
+            expectedOrigins.add(`http://${this.request.hostname}`);
+        }
+        if (this.request.host && this.request.host !== this.request.hostname) {
+            expectedOrigins.add(`https://${this.request.host}`);
+            expectedOrigins.add(`http://${this.request.host}`);
+        }
         const verification = await verifyRegistrationResponse({
             response: this.args.result,
             expectedChallenge: this.session.webauthnVerify,
-            expectedOrigin: this.request.headers.origin,
+            expectedOrigin: [...expectedOrigins],
             expectedRPID: this.getAuthnHost(),
         }).catch(() => {
             throw new ValidationError('verify');
         });
         if (!verification.verified) throw new ValidationError('verify');
+        this.session.webauthnVerify = null;
         const info = verification.registrationInfo;
         const id = isoBase64URL.toBuffer(info.credential.id);
         if (this.user._authenticators.find((c) => c.credentialID.buffer.toString() === id.toString())) throw new ValidationError('authenticator');

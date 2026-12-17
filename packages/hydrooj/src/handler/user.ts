@@ -104,6 +104,45 @@ async function successfulAuth(this: Handler, udoc: User) {
     if (udoc._id !== 0) await oplog.log(this, 'user.loginSuccess', { uid: udoc._id });
 }
 
+export function safeRedirect(redirect: unknown, fallback: string): string {
+    return typeof redirect === 'string' && /^\/(?:[^/\\]|$)/.test(redirect) ? redirect : fallback;
+}
+
+function safeRefererFallback(handler: Handler): string {
+    const homepage = handler.url('homepage');
+    const ref = handler.request.referer;
+    if (!ref || ref.endsWith('/login')) return homepage;
+    if (/^\/(?:[^/\\]|$)/.test(ref)) return ref;
+    try {
+        const parsed = new URL(ref);
+        const allowedHosts = new Set([handler.request.host, handler.request.hostname].filter(Boolean));
+        if (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            (allowedHosts.has(parsed.host) || allowedHosts.has(parsed.hostname))
+        ) {
+            if (parsed.pathname.endsWith('/login')) return homepage;
+            const pathWithQuery = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+            return /^\/(?:[^/\\]|$)/.test(pathWithQuery) ? pathWithQuery : homepage;
+        }
+    } catch {
+        // Malformed referer falls back to homepage.
+    }
+    return homepage;
+}
+
+function expectedWebauthnOrigins(request: { hostname?: string; host?: string }): string[] {
+    const origins = new Set<string>();
+    if (request.hostname) {
+        origins.add(`https://${request.hostname}`);
+        origins.add(`http://${request.hostname}`);
+    }
+    if (request.host && request.host !== request.hostname) {
+        origins.add(`https://${request.host}`);
+        origins.add(`http://${request.host}`);
+    }
+    return [...origins];
+}
+
 async function blockNormalBrowserLoginIfNeeded(this: Handler, domainId: string, udoc: User) {
     if (!udoc?._id || udoc.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST)) return false;
     const vg = (global as any).Hydro?.model?.vigilguard;
@@ -169,7 +208,7 @@ class UserLoginHandler extends Handler {
         if (await blockNormalBrowserLoginIfNeeded.call(this, domainId, udoc)) return;
         await successfulAuth.call(this, udoc);
         this.session.save = rememberme;
-        this.response.redirect = signing?.path || redirect || ((this.request.referer || '/login').endsWith('/login') ? this.url('homepage') : this.request.referer);
+        this.response.redirect = signing?.path || safeRedirect(redirect, safeRefererFallback(this));
     }
 }
 
@@ -238,8 +277,9 @@ class UserWebauthnHandler extends Handler {
     noCheckPermView = true;
 
     getAuthnHost() {
-        return system.get('authn.host') && this.request.hostname.includes(system.get('authn.host'))
-            ? system.get('authn.host')
+        const host = system.get('authn.host');
+        return host && (this.request.hostname === host || this.request.hostname.endsWith(`.${host}`))
+            ? host
             : this.request.hostname;
     }
 
@@ -287,7 +327,7 @@ class UserWebauthnHandler extends Handler {
         const verification = await verifyAuthenticationResponse({
             response: result,
             expectedChallenge: challenge,
-            expectedOrigin: this.request.headers.origin,
+            expectedOrigin: expectedWebauthnOrigins(this.request),
             expectedRPID: this.getAuthnHost(),
             credential: {
                 ...authenticator,
@@ -296,6 +336,7 @@ class UserWebauthnHandler extends Handler {
             },
         }).catch(() => null);
         if (!verification?.verified) throw new ValidationError('authenticator');
+        this.session.challenge = null;
         if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) {
             if (tdoc.uid === 'login') await token.del(challenge, token.TYPE_WEBAUTHN);
             throw new BlacklistedError(udoc.uname, udoc.banReason);
@@ -303,14 +344,33 @@ class UserWebauthnHandler extends Handler {
         authenticator.counter = verification.authenticationInfo.newCounter;
         await user.setById(udoc._id, { authenticators: udoc._authenticators });
         if (tdoc.uid === 'login') {
-            await token.del(challenge, token.TYPE_WEBAUTHN);
+            if (!system.get('server.login')) {
+                await token.del(challenge, token.TYPE_WEBAUTHN);
+                throw new BuiltinLoginError();
+            }
             const loginUser = await user.getById(domainId, udoc._id);
-            if (!loginUser) throw new UserNotFoundError(udoc._id);
-            if (!loginUser.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(loginUser.uname, loginUser.banReason);
+            if (!loginUser) {
+                await token.del(challenge, token.TYPE_WEBAUTHN);
+                throw new UserNotFoundError(udoc._id);
+            }
+            if (!loginUser.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+                await token.del(challenge, token.TYPE_WEBAUTHN);
+                throw new BlacklistedError(loginUser.uname, loginUser.banReason);
+            }
+            if (system.get('system.contestmode') && !loginUser.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+                if (loginUser._loginip && loginUser._loginip !== this.request.ip) throw new ValidationError('ip');
+                if (system.get('system.contestmode') === 'strict') {
+                    const udocs = await user.getMulti({ loginip: this.request.ip, _id: { $ne: loginUser._id } }).toArray();
+                    if (udocs.length) throw new ValidationError('ip');
+                }
+            }
+            await this.limitRate('user_login', 60, 30);
+            await this.limitRate('user_login_id', 60, 5, String(loginUser._id));
+            await oplog.log(this, 'user.login', { redirect });
+            await token.del(challenge, token.TYPE_WEBAUTHN);
             if (await blockNormalBrowserLoginIfNeeded.call(this, domainId, loginUser)) return;
             await successfulAuth.call(this, loginUser);
-            this.response.redirect =
-                signing?.path || redirect || ((this.request.referer || '/login').endsWith('/login') ? this.url('homepage') : this.request.referer);
+            this.response.redirect = signing?.path || safeRedirect(redirect, safeRefererFallback(this));
         } else {
             await token.update(challenge, token.TYPE_WEBAUTHN, 60, { verified: true });
             this.back();

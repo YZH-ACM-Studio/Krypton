@@ -43,6 +43,7 @@ class TokenModel {
 
     @ArgMethod
     static async get(tokenId: string, tokenType: number): Promise<TokenDoc | null> {
+        if (typeof tokenId !== 'string' || !tokenId) return null;
         return await TokenModel.coll.findOne({ _id: tokenId, tokenType });
     }
 
@@ -51,10 +52,12 @@ class TokenModel {
     }
 
     static async consume(tokenId: string, tokenType: number, scope: Filter<TokenDoc>) {
+        if (typeof tokenId !== 'string' || !tokenId) return null;
         return await TokenModel.coll.findOneAndDelete({ ...scope, _id: tokenId, tokenType, expireAt: { $gt: new Date() } });
     }
 
     static async update(tokenId: string, tokenType: number, expireSeconds: number, data: object) {
+        if (typeof tokenId !== 'string' || !tokenId) return null;
         const now = new Date();
         const res = await TokenModel.coll.findOneAndUpdate(
             { _id: tokenId, tokenType },
@@ -73,6 +76,7 @@ class TokenModel {
 
     @ArgMethod
     static async del(tokenId: string, tokenType: number) {
+        if (typeof tokenId !== 'string' || !tokenId) return false;
         const result = await TokenModel.coll.deleteOne({ _id: tokenId, tokenType });
         return !!result.deletedCount;
     }
@@ -109,8 +113,10 @@ class TokenModel {
     }
 
     @ArgMethod
-    static delByUid(uid: number) {
-        return TokenModel.coll.deleteMany({ uid });
+    static delByUid(uid: number, tokenType?: number) {
+        const filter: Filter<TokenDoc> = { uid };
+        if (tokenType !== undefined) filter.tokenType = tokenType;
+        return TokenModel.coll.deleteMany(filter);
     }
 
     /** Revoke owned tokens plus any proxy session whose original actor is this account. */

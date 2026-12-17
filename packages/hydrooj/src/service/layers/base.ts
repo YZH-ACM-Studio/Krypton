@@ -47,7 +47,8 @@ export default async (ctx: KoaContext, next: Next) => {
     const sid = header
         ? header.split(' ')[1] // Accept bearer token
         : ctx.cookies.get('sid') || ctx.query.sid; // FIXME maybe a better way for shared conn?
-    const session = sid ? await token.get(sid instanceof Array ? sid[0] : sid, token.TYPE_SESSION) : null;
+    const rawSid = sid instanceof Array ? sid[0] : sid;
+    const session = typeof rawSid === 'string' && rawSid ? await token.get(rawSid, token.TYPE_SESSION) : null;
     ctx.session = Object.create(session || { uid: 0, scope: PERM.PERM_ALL.toString() });
     await next();
     const request = ctx.HydroContext.request;
@@ -69,6 +70,7 @@ export default async (ctx: KoaContext, next: Next) => {
     if (ctx.session._id && !ctx.session.recreate) {
         await token.update(ctx.session._id, token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
     } else {
+        if (ctx.session._id) await token.del(ctx.session._id, token.TYPE_SESSION);
         Object.assign(ctx.session, { createIp: request.ip, createUa: ua, createHost: request.host });
         [ctx.session._id] = await token.add(token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
     }

@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
 import MarkdownIt from 'markdown-it';
 import { Media } from '../backendlib/markdown-it-media';
+import { xss } from '../backendlib/markdown-it-xss';
 
 (globalThis as any).Hydro = (globalThis as any).Hydro || { module: {} };
 
@@ -214,5 +215,28 @@ describe('PERF-012 MarkdownHandler rate limit and payload bounds', () => {
       () => overDollarCap.post({ text: '$'.repeat(401) }),
       (err: unknown) => err instanceof ValidationError && err.field === 'text',
     );
+  });
+});
+
+describe('CVE-2026-126800 markdown-it-xss class filtering & media service sanitization', () => {
+  it('strips quote/attribute-injection language classes while preserving valid language-* classes', () => {
+    const cleaned = xss.process('<code class=\'language-js" onmouseover="alert(1)\'>ok</code>');
+    assert.ok(!cleaned.includes('onmouseover'), `unexpected onmouseover in: ${cleaned}`);
+    assert.ok(!cleaned.includes('alert(1)'), `unexpected alert in: ${cleaned}`);
+
+    const valid = xss.process('<code class="language-cpp language-c++ language-python3 typo">code</code>');
+    assert.ok(valid.includes('language-cpp'));
+    assert.ok(valid.includes('language-c++'));
+    assert.ok(valid.includes('language-python3'));
+    assert.ok(valid.includes('typo'));
+  });
+
+  it('strips non-alphanumeric characters from richmedia service names', () => {
+    const md = new MarkdownIt({ linkify: true, html: true });
+    md.use(Media);
+    const rendered = md.render('@[foo onclick=alert(1)](https://example.com/a.mp4)');
+    assert.ok(rendered.includes('<div data-fooonclickalert1>'));
+    assert.ok(!rendered.includes('='));
+    assert.ok(!rendered.includes('('));
   });
 });

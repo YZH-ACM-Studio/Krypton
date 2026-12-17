@@ -69,7 +69,7 @@ export class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     }
 
     async message(payload: any) {
-        if (this.disposed) return;
+        if (this.disposed || !payload || typeof payload !== 'object') return;
         try {
             if (['resume', 'subscribe'].includes(payload.operation)) await this.subscribe(payload);
             if (payload.operation === 'unsubscribe') await this.unsubscribe(payload);
@@ -79,7 +79,9 @@ export class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     }
 
     async unsubscribe(payload: any) {
-        for (const channel of payload.channels || []) {
+        const channels = Array.isArray(payload?.channels) ? payload.channels : [];
+        for (const channel of channels) {
+            if (typeof channel !== 'string') continue;
             try {
                 if (!this.channels.has(channel)) continue;
                 this.channels.delete(channel);
@@ -95,7 +97,11 @@ export class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     async subscribe(payload: any) {
         const accept = [];
         const reject = [];
-        const session = payload.credential ? await TokenModel.get(payload.credential, TokenModel.TYPE_SESSION) : null;
+        // credential must be a plain string so MongoDB query operators cannot be injected.
+        const session =
+            typeof payload.credential === 'string' && payload.credential
+                ? await TokenModel.get(payload.credential, TokenModel.TYPE_SESSION)
+                : null;
         if (this.disposed) return;
         const op = payload.operation || '';
         if (op === 'resume' && !this.privileged) {
@@ -104,8 +110,13 @@ export class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
         }
         const user = op === 'resume' ? null : await UserModel.getById('system', session?.uid || 0);
         if (this.disposed) return;
-        for (const channel of payload.channels || []) {
+        const channels = Array.isArray(payload.channels) ? payload.channels : [];
+        for (const channel of channels) {
             if (this.disposed) return;
+            if (typeof channel !== 'string') {
+                reject.push(channel);
+                continue;
+            }
             try {
                 const result =
                     op === 'resume'

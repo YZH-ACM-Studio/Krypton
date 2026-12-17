@@ -109,6 +109,7 @@ const systemStub = {
         if (key === 'limit.user_files') return 10;
         if (key === 'limit.user_files_size') return 1024 * 1024;
         if (key === 'authn.host') return '';
+        if (key === 'server.login') return true;
         if (key === 'session.unsaved_expire_seconds') return 3600;
         return '';
     },

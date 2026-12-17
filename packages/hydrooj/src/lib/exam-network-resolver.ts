@@ -215,16 +215,30 @@ export async function resolveExamTargetSources(input: ExamTargetResolverInput): 
     );
     const endpointIds = sourceFacts.map((fact) => fact.endpointId).sort(canonicalCompare);
     if (!endpointIds.length) throw new ExamNetworkConfigError('empty_target');
-    if (new Set(endpointIds).size !== endpointIds.length) {
+    const endpointIdSet = new Set(endpointIds);
+    if (endpointIdSet.size !== endpointIds.length) {
         throw new ExamNetworkConfigError('duplicate_endpoint');
     }
     const [batches, registrations] = await Promise.all([
-        endpointEnrollmentBatchColl.find({ 'claims.endpointId': { $in: endpointIds } }).toArray(),
+        endpointEnrollmentBatchColl
+            .find(
+                { 'claims.endpointId': { $in: endpointIds } },
+                {
+                    projection: {
+                        _id: 1,
+                        domainId: 1,
+                        'claims.claimId': 1,
+                        'claims.endpointId': 1,
+                        'claims.finalizedAt': 1,
+                    },
+                },
+            )
+            .toArray(),
         endpointRegistrationColl.find({ endpointId: { $in: endpointIds } }).toArray(),
     ]);
     const legacyOwnershipFacts = batches.flatMap((batch) =>
         batch.claims
-            .filter((claim) => claim.endpointId && endpointIds.includes(claim.endpointId))
+            .filter((claim) => claim.endpointId && endpointIdSet.has(claim.endpointId))
             .map((claim) => ({
                 endpointId: claim.endpointId!,
                 domainId: batch.domainId,
@@ -267,7 +281,7 @@ export async function resolveExamTargetSources(input: ExamTargetResolverInput): 
     const preflight = await preflightExamNetworkOnVigil(endpointIds);
     if (
         preflight.length !== endpointIds.length ||
-        preflight.some((item) => !endpointIds.includes(item.endpointId)) ||
+        preflight.some((item) => !endpointIdSet.has(item.endpointId)) ||
         new Set(preflight.map((item) => item.endpointId)).size !== endpointIds.length
     ) {
         throw new ExamNetworkConfigError('endpoint_preflight_invalid');

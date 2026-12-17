@@ -9,7 +9,7 @@ import type {
     ProblemTagBackfillVerificationItem,
 } from '../../lib/problem-tag-backfill';
 import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../../lib/problem-tag-backfill';
-import { normalizeProblemTagBackfillMindmapFacts, problemTagBackfillMindmapFingerprint } from '../../lib/problem-tag-backfill-facts';
+import { normalizeProblemTagBackfillMindmapRows, problemTagBackfillMindmapFingerprint } from '../../lib/problem-tag-backfill-facts';
 import { canonicalJson, sha256 } from '../../lib/problem-batch-import';
 import { commitProblemWriteClaimUpdate, inspectProblemWriteClaim } from '../../model/problem-access';
 import * as document from '../../model/document';
@@ -68,11 +68,10 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
                 .toArray(),
             db
                 .collection<Record<string, any>>('mindmap.maps')
-                .find({}, { projection: { _id: 1, title: 1 } })
+                .find({}, { projection: { _id: 1, title: 1, rootNodeId: 1, visibility: 1 } })
                 .toArray(),
         ]);
-        const titleById = new Map(maps.map((map) => [String(map._id), map.title]));
-        return normalizeProblemTagBackfillMindmapFacts(rows.map((row) => ({ ...row, mapTitle: titleById.get(String(row.mapId)) })));
+        return normalizeProblemTagBackfillMindmapRows(rows, maps);
     }
 
     private async permitCount(domainId: string, docId: number): Promise<number> {
@@ -115,6 +114,7 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
         return previewProgrammingTagNormalization({
             domainId: snapshot.domainId,
             docId: snapshot.docId,
+            problemKind: snapshot.nonTagFacts.problemKindPresent ? snapshot.nonTagFacts.problemKind : undefined,
             structureRevision: snapshot.structureRevisionPresent ? Number(snapshot.structureRevision) : undefined,
             currentTags: snapshot.tag,
             currentKnowledgeMapId: snapshot.knowledgeMapId,

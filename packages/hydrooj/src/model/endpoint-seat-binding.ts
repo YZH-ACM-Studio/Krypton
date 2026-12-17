@@ -1871,7 +1871,20 @@ async function loadProductionClassroomSeats(
 
 async function loadProductionEndpointOwnership(endpointId: string, observedAt: Date): Promise<EndpointOwnership | null> {
     const [batches, registrations] = await Promise.all([
-        endpointEnrollmentBatchColl.find({ 'claims.endpointId': endpointId }).toArray(),
+        endpointEnrollmentBatchColl
+            .find(
+                { 'claims.endpointId': endpointId },
+                {
+                    projection: {
+                        _id: 0,
+                        domainId: 1,
+                        replacesEndpointId: 1,
+                        'claims.endpointId': 1,
+                        'claims.finalizedAt': 1,
+                    },
+                },
+            )
+            .toArray(),
         endpointRegistrationColl.find({ endpointId }).toArray(),
     ]);
     const facts = [

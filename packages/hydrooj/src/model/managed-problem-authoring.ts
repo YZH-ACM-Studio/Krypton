@@ -1,11 +1,11 @@
 import { isPlainObject } from '@hydrooj/common/object-guards';
 import { getManagedSourceTemplate, listManagedSourceTemplates } from './problem-source-template';
 import { ObjectId } from 'mongodb';
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ManagedProblemMetadataConflictError, ValidationError } from '../error';
 import type { ProblemDoc, TrainingNode } from '../interface';
+import { computeProgrammingTagNormalizationPreview } from '../lib/problem-tag-backfill-facts';
 import {
     deriveProgrammingStatementContent,
     emptyProgrammingStatement,
@@ -20,7 +20,6 @@ import db from '../service/db';
 import * as document from './document';
 import {
     deriveManagedSourceTags,
-    isCanonicalManagedSourceTag,
     isManagedAnnualSourceTag,
     managedFixedSourceTags,
     normalizeManagedSourceMeta,
@@ -420,45 +419,21 @@ export async function previewProgrammingTagNormalization(input: {
     const currentKnowledgeMapId = normalizeMapId(input.currentKnowledgeMapId);
     if (!currentKnowledgeMapId) throw new ManagedProblemMetadataConflictError(localizedErrorText`题目缺少所属导图，请先完成站点迁移`);
     const templates = await listManagedSourceTemplates(input.domainId);
-    const sourceTags =
-        input.problemKind === undefined || input.problemKind === 'programming'
-            ? currentTags.filter((tag) => isCanonicalManagedSourceTag(tag, templates))
-            : [];
-    const nextTags = [...new Set([...sourceTags, ...knowledge.tags])];
-    const currentSet = new Set(currentTags);
-    const nextSet = new Set(nextTags);
-    const retainedTags = currentTags.filter((tag) => nextSet.has(tag));
-    const addedTags = nextTags.filter((tag) => !currentSet.has(tag));
-    const removedTags = currentTags.filter((tag) => !nextSet.has(tag));
-    const fingerprint = createHash('sha256')
-        .update(
-            JSON.stringify({
-                domainId: input.domainId,
-                docId: input.docId,
-                problemKind: input.problemKind ?? 'programming',
-                structureRevision: input.structureRevision ?? null,
-                currentTags,
-                currentKnowledgeMapId: currentKnowledgeMapId.toHexString(),
-                currentKnowledgeNodeIds,
-                targetKnowledgeMapId: knowledge.mapId.toHexString(),
-                selectedNodeIds: knowledge.nodeIds.map(String),
-                nextTags,
-                mindmapPathVersion: knowledge.pathVersion,
-            }),
-        )
-        .digest('hex');
-    return {
-        knowledgeMapId: knowledge.mapId,
+    return computeProgrammingTagNormalizationPreview({
+        domainId: input.domainId,
+        docId: input.docId,
+        problemKind: input.problemKind,
+        structureRevision: input.structureRevision ?? null,
+        currentTags,
+        currentKnowledgeMapId,
+        currentKnowledgeNodeIds,
+        targetKnowledgeMapId: knowledge.mapId,
         knowledgeMapTitle: knowledge.mapTitle,
-        sourceTags,
         selectedNodeIds: knowledge.nodeIds,
-        nextTags,
-        retainedTags,
-        addedTags,
-        removedTags,
-        fingerprint,
+        knowledgeTags: knowledge.tags,
         mindmapPathVersion: knowledge.pathVersion,
-    };
+        sourceTemplates: templates,
+    });
 }
 
 /**

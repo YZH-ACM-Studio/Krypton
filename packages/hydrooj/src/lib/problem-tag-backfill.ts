@@ -1,4 +1,4 @@
-import { MANAGED_SOURCE_TEMPLATES } from '../model/managed-problem-source';
+import type { SourceTemplateDefinition } from '@hydrooj/common';
 import fs from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { ProgrammingTagNormalizationPreview } from '../model/managed-problem-authoring';
@@ -156,6 +156,7 @@ export interface ProblemTagBackfillPlanFacts {
     problems: ProblemTagBackfillProblemSnapshot[];
     mindmapOptions: KnowledgeMindmapOption[];
     mindmapFingerprint: string;
+    sourceTemplatesByDomain: Record<string, readonly SourceTemplateDefinition[]>;
 }
 
 export interface ProblemTagBackfillPlanAdapter {
@@ -311,6 +312,7 @@ function skippedEntry(
 async function planOne(
     snapshot: ProblemTagBackfillProblemSnapshot,
     mindmapOptions: KnowledgeMindmapOption[],
+    sourceTemplates: readonly SourceTemplateDefinition[],
     adapter: ProblemTagBackfillPlanAdapter,
 ): Promise<ProblemTagBackfillPlanEntry> {
     if (!Array.isArray(snapshot.tag) || snapshot.tag.some((tag) => typeof tag !== 'string')) {
@@ -372,7 +374,7 @@ async function planOne(
         }
     }
     if (!snapshot.tag.length) return skippedEntry(snapshot, 'empty-tags');
-    const classification = classifyLegacyProgrammingTags(snapshot.tag, scopedMindmapOptions, MANAGED_SOURCE_TEMPLATES);
+    const classification = classifyLegacyProgrammingTags(snapshot.tag, scopedMindmapOptions, sourceTemplates);
     const classificationFacts = {
         sourceTags: classification.sourceTags,
         suggestions: classification.suggestions,
@@ -475,7 +477,17 @@ export async function planProblemTagBackfill(adapter: ProblemTagBackfillPlanAdap
     }
     const problems = [...facts.problems].sort((left, right) => left.domainId.localeCompare(right.domainId) || left.docId - right.docId);
     const entries: ProblemTagBackfillPlanEntry[] = [];
-    for (const snapshot of problems) entries.push(await planOne(snapshot, facts.mindmapOptions, adapter));
+    for (const snapshot of problems) {
+        const sourceTemplates = facts.sourceTemplatesByDomain?.[snapshot.domainId];
+        if (!Array.isArray(sourceTemplates)) {
+            throw new ProblemTagBackfillError(
+                `source template catalog is missing for domain ${snapshot.domainId}`,
+                'PROBLEM_TAG_BACKFILL_SOURCE_TEMPLATES_MISSING',
+                { domainId: snapshot.domainId },
+            );
+        }
+        entries.push(await planOne(snapshot, facts.mindmapOptions, sourceTemplates, adapter));
+    }
     const unsigned = {
         schemaVersion: PROBLEM_TAG_BACKFILL_SCHEMA_VERSION as 1,
         generatedAt: now.toISOString(),

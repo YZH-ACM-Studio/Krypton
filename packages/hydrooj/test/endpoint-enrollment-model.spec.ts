@@ -241,6 +241,7 @@ describe('endpoint enrollment batch canonical model', () => {
         expect(batches.indexes).to.deep.equal([
             { key: { codeDigest: 1 }, options: { name: 'endpointEnrollmentCode', unique: true } },
             { key: { 'claims.claimId': 1 }, options: { name: 'endpointEnrollmentClaim', unique: true, sparse: true } },
+            { key: { 'claims.endpointId': 1 }, options: { name: 'endpointEnrollmentEndpoint', sparse: true } },
             { key: { domainId: 1, status: 1, updatedAt: -1 }, options: { name: 'endpointEnrollmentAdminList' } },
         ]);
 

@@ -209,6 +209,7 @@ export class EndpointEnrollmentBatchService {
         this.indexesPromise ||= Promise.all([
             this.batches.createIndex({ codeDigest: 1 }, { name: 'endpointEnrollmentCode', unique: true }),
             this.batches.createIndex({ 'claims.claimId': 1 }, { name: 'endpointEnrollmentClaim', unique: true, sparse: true }),
+            this.batches.createIndex({ 'claims.endpointId': 1 }, { name: 'endpointEnrollmentEndpoint', sparse: true }),
             this.batches.createIndex({ domainId: 1, status: 1, updatedAt: -1 }, { name: 'endpointEnrollmentAdminList' }),
         ]).then(() => undefined);
         return this.indexesPromise;

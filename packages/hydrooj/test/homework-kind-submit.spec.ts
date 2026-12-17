@@ -1,9 +1,11 @@
+import { createDraftConfig, type SetConfig } from '@hydrooj/common';
 import { Time } from '@hydrooj/utils/lib/utils';
 import { expect } from 'chai';
 import yaml from 'js-yaml';
 import { ObjectId } from 'mongodb';
 import path from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
+import { requirePublishedForStudent } from '../src/lib/set-publication';
 
 const hydroHost = globalThis as unknown as {
     Hydro?: { model: Record<string, unknown> };
@@ -14,8 +16,9 @@ if (!hydroHost.Hydro.model) hydroHost.Hydro.model = {};
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
 };
-const { PERM } = require('../src/model/builtin') as {
-    PERM: { PERM_ATTEND_HOMEWORK: bigint };
+const { PERM, PRIV } = require('../src/model/builtin') as {
+    PERM: { PERM_ATTEND_HOMEWORK: bigint; PERM_EDIT_HOMEWORK: bigint };
+    PRIV: { PRIV_EDIT_SYSTEM: number };
 };
 const { ContestNotFoundError } = require('../src/error') as {
     ContestNotFoundError: new (domainId: string, contestId: ObjectId) => Error;
@@ -41,6 +44,7 @@ interface ClockDoc {
     beginAt: Date;
     endAt: Date;
     duration?: number;
+    setConfig?: SetConfig;
 }
 
 interface StatusDoc {
@@ -187,6 +191,7 @@ let status: StatusDoc = { attend: 1 };
 let hideHomework = false;
 let draftRows: StoredDraft[] = [];
 const contestGets: IdCall[] = [];
+const publishedChecks: Array<{ tid: ObjectId; manager: boolean }> = [];
 const statusGets: IdCall[] = [];
 const accessCalls: IdCall[] = [];
 const attendCalls: IdCall[] = [];
@@ -292,6 +297,7 @@ function seen(value: unknown, expected: unknown): boolean {
 
 function clearWrites(): void {
     contestGets.length = 0;
+    publishedChecks.length = 0;
     statusGets.length = 0;
     accessCalls.length = 0;
     attendCalls.length = 0;
@@ -331,6 +337,11 @@ class CapturingLogger {
 }
 
 const contestStub = {
+    requirePublishedForStudent(tdoc: ClockDoc, manager: boolean) {
+        publishedChecks.push({ tid: tdoc.docId, manager });
+        trace.push('published');
+        return requirePublishedForStudent(tdoc as never, manager);
+    },
     async get(domainId: string, id: ObjectId) {
         contestGets.push({ domainId, tid: id });
         trace.push('get');
@@ -937,5 +948,118 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         ]);
         expect(handler.response.body).to.deep.equal({ rids: [recordRids[0].toHexString()], count: 1 });
         expectLogged('subjective', 1);
+    });
+
+    it('hides draft and inaccessible configured problem-set homeworks as 404 before rejecting authorized access with ValidationError', async () => {
+        const publishedSet: SetConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        const draftSet: SetConfig = createDraftConfig('homework');
+        const studentUser: TestUser = {
+            _id: UID,
+            hasPerm: (perm: bigint) => perm === PERM.PERM_ATTEND_HOMEWORK,
+            hasPriv: () => false,
+            own: () => false,
+        };
+
+        // 1. Regular student hitting a draft configured homework gets 404 via real requirePublishedForStudent (no existence leak)
+        for (const routeName of ['homework_draft_list', 'homework_draft_upsert', 'homework_submit_kind'] as const) {
+            clearWrites();
+            current = openHomework({ setConfig: draftSet });
+            const handler = await openHandler(routeName);
+            handler.user = studentUser;
+            const err = await catchError(() => handler.prepare(FORGED_DOMAIN, tid));
+            expect(err).to.be.instanceOf(ContestNotFoundError);
+            expect(publishedChecks).to.deep.equal([{ tid, manager: false }]);
+            expect(accessCalls).to.have.length(0);
+            expect(permChecks).to.have.length(0);
+            expect(statusGets).to.have.length(0);
+            expectNoWrites();
+        }
+
+        // 2. Unauthorized student hitting a published configured homework gets 404 via assertHomeworkAccessOrHide
+        for (const routeName of ['homework_draft_list', 'homework_draft_upsert', 'homework_submit_kind'] as const) {
+            clearWrites();
+            hideHomework = true;
+            current = openHomework({ setConfig: publishedSet });
+            const handler = await openHandler(routeName);
+            handler.user = studentUser;
+            const err = await catchError(() => handler.prepare(FORGED_DOMAIN, tid));
+            expect(err).to.be.instanceOf(ContestNotFoundError);
+            expect(publishedChecks).to.deep.equal([{ tid, manager: false }]);
+            expect(accessCalls).to.deep.equal([{ domainId: DOMAIN, tid, uid: UID }]);
+            expect(permChecks).to.have.length(0);
+            expect(statusGets).to.have.length(0);
+            expectNoWrites();
+        }
+        hideHomework = false;
+
+        // 3. Authorized student hitting a published configured homework is rejected by storedSetConfigOrNull with ValidationError
+        for (const routeName of ['homework_draft_list', 'homework_draft_upsert', 'homework_submit_kind'] as const) {
+            clearWrites();
+            current = openHomework({ setConfig: publishedSet });
+            const handler = await openHandler(routeName);
+            handler.user = studentUser;
+            const err = errorView(await catchError(() => handler.prepare(FORGED_DOMAIN, tid)));
+            expect(err).to.deep.equal({
+                name: 'ValidationError',
+                field: 'round',
+                text: '请使用题目集作答入口保存或提交答案。',
+            });
+            expect(publishedChecks).to.deep.equal([{ tid, manager: false }]);
+            expect(accessCalls).to.deep.equal([{ domainId: DOMAIN, tid, uid: UID }]);
+            expect(permChecks).to.have.length(0);
+            expect(statusGets).to.have.length(0);
+            expectNoWrites();
+        }
+
+        // 4. Manager / owner / admin pass publication and access gates for both draft and published sets, then hit ValidationError('round')
+        const managers: TestUser[] = [
+            { _id: UID, hasPerm: (perm: bigint) => perm === PERM.PERM_EDIT_HOMEWORK, hasPriv: () => false, own: () => false },
+            { _id: UID, hasPerm: () => false, hasPriv: () => false, own: () => true },
+            { _id: UID, hasPerm: () => false, hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM, own: () => false },
+        ];
+        for (const setConfig of [draftSet, publishedSet]) {
+            for (const actor of managers) {
+                clearWrites();
+                current = openHomework({ setConfig });
+                const handler = await openHandler('homework_submit_kind');
+                handler.user = actor;
+                const err = errorView(await catchError(() => handler.prepare(FORGED_DOMAIN, tid)));
+                expect(err).to.deep.equal({
+                    name: 'ValidationError',
+                    field: 'round',
+                    text: '请使用题目集作答入口保存或提交答案。',
+                });
+                expect(publishedChecks).to.deep.equal([{ tid, manager: true }]);
+                expect(accessCalls).to.deep.equal([{ domainId: DOMAIN, tid, uid: UID }]);
+                expect(permChecks).to.have.length(0);
+                expect(statusGets).to.have.length(0);
+                expectNoWrites();
+            }
+        }
+    });
+
+    it('invokes requirePublishedForStudent before access check with accurate manager flag on legacy homeworks', async () => {
+        const studentHandler = await openHandler('homework_draft_list');
+        studentHandler.user = {
+            _id: UID,
+            hasPerm: (perm: bigint) => perm === PERM.PERM_ATTEND_HOMEWORK,
+            hasPriv: () => false,
+            own: () => false,
+        };
+        await studentHandler.prepare(FORGED_DOMAIN, tid);
+        expect(publishedChecks).to.deep.equal([{ tid, manager: false }]);
+        expect(trace.indexOf('get')).to.be.lessThan(trace.indexOf('published'));
+        expect(trace.indexOf('published')).to.be.lessThan(trace.indexOf('access'));
+
+        clearWrites();
+        const editorHandler = await openHandler('homework_draft_list');
+        editorHandler.user = {
+            _id: UID,
+            hasPerm: (perm: bigint) => perm === PERM.PERM_EDIT_HOMEWORK || perm === PERM.PERM_ATTEND_HOMEWORK,
+            hasPriv: () => false,
+            own: () => false,
+        };
+        await editorHandler.prepare(FORGED_DOMAIN, tid);
+        expect(publishedChecks).to.deep.equal([{ tid, manager: true }]);
     });
 });

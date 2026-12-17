@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ManagedProblemMetadataConflictError } from '../error';
+import { localizedErrorText, ManagedProblemMetadataConflictError, ValidationError } from '../error';
 import type { ProblemDoc } from '../interface';
 import type { ObjectId } from 'mongodb';
 import { withProblemSetKind } from '../lib/training-kind';
@@ -8,6 +9,25 @@ import * as document from './document';
 import type { ManagedSourceMeta, ManagedTrainingPlacement } from './managed-problem-authoring';
 
 const logger = new Logger('managed-problem-publication');
+
+export type CommittedManagedAuthoring = NonNullable<ProblemDoc['managedAuthoring']> & {
+    lastPublicationRequestId?: string;
+};
+
+class ManagedProblemPublicationCasError extends Error {
+    constructor(domainId: string, docId: number) {
+        super(`managed publication CAS failed: ${domainId}/${docId}`);
+        this.name = 'ManagedProblemPublicationCasError';
+    }
+}
+
+function isDefinitePublicationFailure(error: unknown): boolean {
+    if (error instanceof ManagedProblemMetadataConflictError) return true;
+    if (error instanceof ManagedProblemPublicationCasError) return true;
+    if (error instanceof TypeError || error instanceof RangeError) return true;
+    if (typeof ValidationError === 'function' && error instanceof ValidationError) return true;
+    return false;
+}
 
 export interface ManagedPublicationClaim {
     requestId: string;
@@ -77,6 +97,13 @@ function claimedDraftFilter(input: ManagedProblemPublicationCommit) {
     };
 }
 
+function stampedManagedAuthoring(input: ManagedProblemPublicationCommit): CommittedManagedAuthoring {
+    return {
+        ...input.managedAuthoring,
+        lastPublicationRequestId: input.claim.requestId,
+    };
+}
+
 function publicationUpdate(input: ManagedProblemPublicationCommit) {
     return {
         $set: {
@@ -86,7 +113,7 @@ function publicationUpdate(input: ManagedProblemPublicationCommit) {
             knowledgeMapId: input.knowledgeMapId,
             knowledgeNodeIds: input.knowledgeNodeIds,
             sourceMeta: input.sourceMeta,
-            managedAuthoring: input.managedAuthoring,
+            managedAuthoring: stampedManagedAuthoring(input),
             hidden: input.finalHidden === true,
         },
         $unset: {
@@ -222,27 +249,50 @@ async function updateProblem(input: ManagedProblemPublicationCommit, session?: a
 }
 
 async function confirmPublished(input: ManagedProblemPublicationCommit): Promise<ProblemDoc | null> {
-    return document.coll.findOne({
+    const expectedManagedAuthoring = stampedManagedAuthoring(input);
+    const doc = (await document.coll.findOne({
         domainId: input.domainId,
         docType: document.TYPE_PROBLEM,
         docId: input.docId,
+        problemKind: 'programming',
+        authoringMode: 'managed',
+        archivedAt: { $exists: false },
         hidden: input.finalHidden === true,
         title: input.title,
         difficulty: input.difficulty,
         tag: input.tags,
         knowledgeMapId: input.knowledgeMapId,
         knowledgeNodeIds: input.knowledgeNodeIds,
-        authoringMode: 'managed',
+        sourceMeta: input.sourceMeta,
+        managedAuthoring: expectedManagedAuthoring,
         'managedAuthoring.metadataStatus': 'confirmed',
         'managedAuthoring.approvedBy': input.managedAuthoring.approvedBy,
         'managedAuthoring.approvedAt': input.managedAuthoring.approvedAt,
+        'managedAuthoring.lastPublicationRequestId': input.claim.requestId,
+        pidNamespaceReview: { $exists: false },
         structureRevision: input.expectedStructureRevision,
         'aclWriteClaim.requestId': input.claim.requestId,
         'aclWriteClaim.actor': input.claim.actor,
         'aclWriteClaim.operation': input.claim.operation,
         'aclWriteClaim.capability': input.claim.capability,
         'aclWriteClaim.state': 'active',
-    }) as Promise<ProblemDoc | null>;
+    })) as ProblemDoc | null;
+    if (!doc) return null;
+    if (Object.hasOwn(doc, 'pidNamespaceReview') && (doc as unknown as { pidNamespaceReview?: unknown }).pidNamespaceReview !== undefined) {
+        return null;
+    }
+    if (doc.hidden !== (input.finalHidden === true) || doc.title !== input.title || doc.difficulty !== input.difficulty) return null;
+    if (!isDeepStrictEqual(doc.tag, input.tags)) return null;
+    if (String(doc.knowledgeMapId) !== String(input.knowledgeMapId)) return null;
+    if (!Array.isArray(doc.knowledgeNodeIds) || !isDeepStrictEqual(doc.knowledgeNodeIds.map(String), input.knowledgeNodeIds.map(String))) return null;
+    if (!isDeepStrictEqual(doc.sourceMeta, input.sourceMeta)) return null;
+    if (!isDeepStrictEqual(doc.managedAuthoring, expectedManagedAuthoring)) return null;
+    if ((doc.managedAuthoring as CommittedManagedAuthoring | undefined)?.lastPublicationRequestId !== input.claim.requestId) return null;
+    if (input.pendingTrainingPlacement) {
+        const trainingState = await readTrainingChapter(input);
+        if (!trainingState.exists || !trainingState.containsProblem) return null;
+    }
+    return doc;
 }
 
 async function confirmAfterWriteError(input: ManagedProblemPublicationCommit, writeError: unknown): Promise<ProblemDoc | null> {
@@ -282,19 +332,24 @@ async function commitWithTransaction(input: ManagedProblemPublicationCommit): Pr
         await session.withTransaction(async () => {
             await attachToTraining(input, session);
             published = await updateProblem(input, session);
-            if (!published) throw new Error(`managed publication CAS failed: ${input.domainId}/${input.docId}`);
+            if (!published) throw new ManagedProblemPublicationCasError(input.domainId, input.docId);
         });
     } catch (error) {
-        try {
-            const confirmed = await confirmAfterWriteError(input, error);
-            if (confirmed) published = confirmed;
-            else {
-                transactionFailed = true;
-                transactionError = error;
-            }
-        } catch (confirmationError) {
+        if (isDefinitePublicationFailure(error)) {
             transactionFailed = true;
-            transactionError = confirmationError;
+            transactionError = error;
+        } else {
+            try {
+                const confirmed = await confirmAfterWriteError(input, error);
+                if (confirmed) published = confirmed;
+                else {
+                    transactionFailed = true;
+                    transactionError = error;
+                }
+            } catch (confirmationError) {
+                transactionFailed = true;
+                transactionError = confirmationError;
+            }
         }
     }
     let sessionFinalizationError: unknown;
@@ -330,12 +385,13 @@ async function commitWithCompensation(input: ManagedProblemPublicationCommit): P
     try {
         published = await updateProblem(input);
     } catch (error) {
+        if (isDefinitePublicationFailure(error)) return compensateTraining(input, error);
         const confirmed = await confirmAfterWriteError(input, error);
         if (confirmed) return confirmed;
         return compensateTraining(input, error);
     }
     if (published) return published;
-    return compensateTraining(input, new Error(`managed publication CAS failed: ${input.domainId}/${input.docId}`));
+    return compensateTraining(input, new ManagedProblemPublicationCasError(input.domainId, input.docId));
 }
 
 async function commitProblemOnly(input: ManagedProblemPublicationCommit): Promise<ProblemDoc> {
@@ -343,17 +399,21 @@ async function commitProblemOnly(input: ManagedProblemPublicationCommit): Promis
         const published = await updateProblem(input);
         if (published) return published;
     } catch (error) {
+        if (isDefinitePublicationFailure(error)) throw error;
         const confirmed = await confirmAfterWriteError(input, error);
         if (confirmed) return confirmed;
         throw error;
     }
-    throw new Error(`managed publication CAS failed: ${input.domainId}/${input.docId}`);
+    throw new ManagedProblemPublicationCasError(input.domainId, input.docId);
 }
 
 /** Commit only metadata/training visibility; ACL cleanup and audit remain in the caller's single publish service. */
 export async function commitManagedProblemPublication(input: ManagedProblemPublicationCommit): Promise<ProblemDoc> {
     if (input.claim.operation !== 'managed-review-publish') {
         throw new TypeError(`managed publication requires managed-review-publish claim, received ${input.claim.operation}`);
+    }
+    if (!input.claim.requestId || typeof input.claim.requestId !== 'string' || !input.claim.requestId.trim()) {
+        throw new TypeError('managed publication requires a non-empty claim.requestId');
     }
     const usesTransaction = !!input.pendingTrainingPlacement && transactionCapable();
     logger.info(

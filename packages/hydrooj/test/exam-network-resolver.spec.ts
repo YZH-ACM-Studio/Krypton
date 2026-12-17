@@ -33,6 +33,7 @@ async function loadResolver(
         publication?: unknown;
         registrations?: unknown[];
         event?: unknown;
+        onBatchFind?: (filter: unknown, options?: unknown) => void;
         v2Readiness?:
             | ReadinessError
             | {
@@ -59,7 +60,10 @@ async function loadResolver(
         if (parent?.filename === resolverPath && request === '../model/endpoint-enrollment') {
             return {
                 endpointEnrollmentBatchColl: {
-                    find: () => ({ toArray: async () => batches }),
+                    find: (filter: unknown, findOptions?: unknown) => {
+                        options.onBatchFind?.(filter, findOptions);
+                        return { toArray: async () => batches };
+                    },
                 },
                 endpointRegistrationColl: {
                     find: () => ({ toArray: async () => options.registrations || [] }),
@@ -718,5 +722,52 @@ describe('exam endpoint target resolver', () => {
             reason = (error as ConfigError).reason;
         }
         expect(reason).to.equal('endpoint_not_owned');
+    });
+
+    it('requests minimal projection when querying endpoint enrollment batches', async () => {
+        const calls: Array<{ filter: unknown; options: unknown }> = [];
+        const resolver = await loadResolver(
+            [
+                {
+                    _id: new ObjectId('66b800000000000000000a03'),
+                    domainId: 'system',
+                    claims: [
+                        {
+                            claimId: 'claim_one',
+                            endpointId: 'ep_one',
+                            finalizedAt: new Date('2026-08-11T01:00:00.000Z'),
+                        },
+                    ],
+                },
+            ],
+            async () => [
+                {
+                    endpointId: 'ep_one',
+                    credentialStatus: 'active',
+                    compatible: true,
+                    capabilities: [{ name: 'network.policy', version: 1, commands: networkCommands }],
+                },
+            ],
+            {
+                onBatchFind: (filter, findOptions) => {
+                    calls.push({ filter, options: findOptions });
+                },
+            },
+        );
+        await resolver.resolveExamTargetSources(input());
+        expect(calls).to.deep.equal([
+            {
+                filter: { 'claims.endpointId': { $in: ['ep_one'] } },
+                options: {
+                    projection: {
+                        _id: 1,
+                        domainId: 1,
+                        'claims.claimId': 1,
+                        'claims.endpointId': 1,
+                        'claims.finalizedAt': 1,
+                    },
+                },
+            },
+        ]);
     });
 });

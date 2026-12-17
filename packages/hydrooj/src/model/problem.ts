@@ -5638,38 +5638,49 @@ export class ProblemModel {
     }
 
     static async addTestdataWithClaim(claim: ProblemWriteClaim, name: string, f: Readable | Buffer | string, operator = 1) {
-        ProblemModel.assertClaimedTestdataWriteClaim(claim, 'upload');
-        name = name.trim();
-        if (!name) throw new ValidationError('name');
-        const claimed = await ProblemModel.getClaimedProblemFiles(claim, 'data', [name]);
-        const state = claimed.doc;
-        name = testdataUploadName(state.data, name);
-        assertCodeEvaluationFileMutationWithTrace(state, { type: 'upload', filename: name }, { actor: claim.actor, stage: 'file-upload' });
-        const current = state.data;
-        f = await normalizeProblemTestdataUpload(name, f);
-        const configMirror = normalizedConfigMirror(name, f, 'upload');
-        await storage.put(`problem/${claim.domainId}/${claim.pid}/testdata/${name}`, f, operator);
-        const meta = await storage.getMeta(`problem/${claim.domainId}/${claim.pid}/testdata/${name}`);
-        if (!meta) throw new FileUploadError();
-        const payload = { name, ...pick(meta, ['size', 'lastModified', 'etag']) } as any;
-        payload.lastModified ||= new Date();
-        const next = current.filter((item) => item.name !== name);
-        next.push({ _id: name, ...payload });
-        await ProblemModel.commitClaimedTestdataState(claim, state, next, 'upload', claimed.snapshot, configMirror);
-        await waitForProblemTestdataObservers(
-            {
-                domainId: claim.domainId,
-                pid: claim.pid,
-                actor: operator,
-                operation: 'upload',
-                mode: 'claimed',
-                files: [name],
-                requestId: claim.requestId,
-            },
-            async () => {
-                await parallelAllSettled('problem/addTestdata', claim.domainId, claim.pid, name, payload, claim);
-            },
-        );
+        const inputStream = f instanceof Readable ? f : null;
+        try {
+            if (inputStream?.errored) throw inputStream.errored;
+            ProblemModel.assertClaimedTestdataWriteClaim(claim, 'upload');
+            name = name.trim();
+            if (!name) throw new ValidationError('name');
+            const claimed = await ProblemModel.getClaimedProblemFiles(claim, 'data', [name]);
+            const state = claimed.doc;
+            name = testdataUploadName(state.data, name);
+            assertCodeEvaluationFileMutationWithTrace(state, { type: 'upload', filename: name }, { actor: claim.actor, stage: 'file-upload' });
+            const current = state.data;
+            if (inputStream?.errored) throw inputStream.errored;
+            f = await normalizeProblemTestdataUpload(name, f);
+            const configMirror = normalizedConfigMirror(name, f, 'upload');
+            if (f instanceof Readable && f.errored) throw f.errored;
+            await storage.put(`problem/${claim.domainId}/${claim.pid}/testdata/${name}`, f, operator);
+            const meta = await storage.getMeta(`problem/${claim.domainId}/${claim.pid}/testdata/${name}`);
+            if (!meta) throw new FileUploadError();
+            const payload = { name, ...pick(meta, ['size', 'lastModified', 'etag']) } as any;
+            payload.lastModified ||= new Date();
+            const next = current.filter((item) => item.name !== name);
+            next.push({ _id: name, ...payload });
+            await ProblemModel.commitClaimedTestdataState(claim, state, next, 'upload', claimed.snapshot, configMirror);
+            await waitForProblemTestdataObservers(
+                {
+                    domainId: claim.domainId,
+                    pid: claim.pid,
+                    actor: operator,
+                    operation: 'upload',
+                    mode: 'claimed',
+                    files: [name],
+                    requestId: claim.requestId,
+                },
+                async () => {
+                    await parallelAllSettled('problem/addTestdata', claim.domainId, claim.pid, name, payload, claim);
+                },
+            );
+        } catch (error) {
+            if (inputStream && !inputStream.destroyed) {
+                inputStream.destroy();
+            }
+            throw error;
+        }
     }
 
     static async renameTestdataWithClaim(claim: ProblemWriteClaim, file: string, newName: string, operator = 1) {

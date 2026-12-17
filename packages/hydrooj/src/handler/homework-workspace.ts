@@ -8,7 +8,8 @@ import {
 } from '../error';
 import { selectKindSubmissions, type HomeworkKindDraft } from '../lib/homework-kind-submit';
 import { parseProblemConfigObject, problemFingerprint } from '../lib/problem-config';
-import { PERM } from '../model/builtin';
+import { storedSetConfigOrNull } from '../lib/set-publication';
+import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { markManualPending } from '../model/manual-grade';
 import { getDraftsForUser, markDraftSubmitted, upsertDraft } from '../model/paper-draft';
@@ -50,7 +51,14 @@ class HomeworkWorkspaceHandler extends Handler {
         const domainId = String(this.domain?._id);
         this.tdoc = await contest.get(domainId, tid);
         if (!this.tdoc || this.tdoc.rule !== 'homework') throw new ContestNotFoundError(domainId, tid);
+        const homeworkManager = this.user.own(this.tdoc)
+            || this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK)
+            || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        contest.requirePublishedForStudent(this.tdoc, homeworkManager);
         await assertHomeworkAccessOrHide(domainId, this.tdoc, this.user);
+        if (storedSetConfigOrNull(this.tdoc)) {
+            throw new ValidationError('round', null, localizedErrorText`请使用题目集作答入口保存或提交答案。`);
+        }
         this.checkPerm(PERM.PERM_ATTEND_HOMEWORK);
         this.tsdoc = await contest.getStatus(domainId, tid, this.user._id);
     }

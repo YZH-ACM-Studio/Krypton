@@ -3704,6 +3704,10 @@ const CHINESE_ERROR_MESSAGE_ENGLISH_TRANSLATIONS: Readonly<Record<string, string
     '代码评测题草稿尚未完成，请先保存有效完整模板与测试数据后再运行自检': 'This code-evaluation draft is incomplete. Save a valid complete template and testdata before running self-check.',
     '代码模板配置无效，无法提取作答区标程': 'The code template configuration is invalid and cannot be extracted for self-check.',
     自检评测记录创建失败: 'Failed to create the self-check judging record.',
+    '请使用题目集作答入口保存或提交答案。': 'Use the problem set workspace to save or submit your answers.',
+    '无效的用户 ID。': 'Invalid user ID.',
+    '该账号仍拥有题目、比赛/作业、训练/课程或讨论节点等共享资产，请先转移所有权后再删除账号。':
+        'This account still owns shared assets such as problems, contests/homework, courses/trainings, or discussion nodes. Transfer ownership before deleting the account.',
 });
 
 export const ERROR_MESSAGE_TRANSLATIONS: Readonly<Record<string, ErrorMessageTranslation>> = Object.freeze({

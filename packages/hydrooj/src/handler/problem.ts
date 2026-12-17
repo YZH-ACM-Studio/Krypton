@@ -1,10 +1,10 @@
 import { readStoredSetConfig } from '@hydrooj/common';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
-import { createReadStream } from 'fs';
+import * as fsPromises from 'node:fs/promises';
 import { basename } from 'path';
-import { PassThrough, Readable, Writable } from 'stream';
-import { Entry, ZipReader } from '@zip.js/zip.js';
+import { PassThrough, Writable } from 'stream';
+import { Entry, FileEntry, Reader, ZipReader } from '@zip.js/zip.js';
 import { readFile } from 'fs-extra';
 import { escapeRegExp, flattenDeep, intersection, pick } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
@@ -4195,6 +4195,99 @@ export class ProblemConfigHandler extends ProblemManageHandler {
     }
 }
 
+export class FileHandleZipReader extends Reader<fsPromises.FileHandle> {
+    size = 0;
+
+    constructor(private readonly fh: fsPromises.FileHandle) {
+        super(fh);
+    }
+
+    async init(): Promise<void> {
+        const stat = await this.fh.stat();
+        this.size = stat.size;
+        await super.init?.();
+    }
+
+    async readUint8Array(index: number, length: number): Promise<Uint8Array> {
+        if (!Number.isFinite(index) || index < 0 || !Number.isFinite(length) || index >= this.size || length <= 0) {
+            return new Uint8Array(0);
+        }
+        const toRead = Math.min(length, this.size - index);
+        const out = new Uint8Array(toRead);
+        let offset = 0;
+        while (offset < toRead) {
+            const { bytesRead } = await this.fh.read(out, offset, toRead - offset, index + offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+        }
+        return offset === toRead ? out : out.slice(0, offset);
+    }
+}
+
+class LazyZipEntryStream extends PassThrough {
+    private started = false;
+    private finished = false;
+    private readonly controller = new AbortController();
+    private extraction: Promise<void> | null = null;
+    private extractionError: unknown = null;
+
+    constructor(private readonly fileEntry: FileEntry) {
+        super();
+        const abortExtraction = () => {
+            if (this.started && !this.finished && !this.writableFinished && !this.controller.signal.aborted) {
+                this.controller.abort();
+            }
+        };
+        this.once('close', abortExtraction);
+    }
+
+    override _read(size: number): void {
+        if (!this.started && !this.destroyed) {
+            this.startExtraction();
+        }
+        super._read(size);
+    }
+
+    private startExtraction(): void {
+        if (this.started) return;
+        this.started = true;
+        this.extraction = this.fileEntry
+            .getData(Writable.toWeb(this), { signal: this.controller.signal })
+            .then(() => {
+                this.finished = true;
+            })
+            .catch((error) => {
+                this.finished = true;
+                if (this.controller.signal.aborted) {
+                    if (!this.destroyed) this.destroy();
+                    return;
+                }
+                const normalized = error instanceof Error ? error : new Error(String(error));
+                this.extractionError = normalized;
+                if (!this.destroyed) {
+                    this.destroy(normalized);
+                }
+            });
+    }
+
+    async cleanup(failed: boolean): Promise<void> {
+        if (!this.started) {
+            if (!this.destroyed) this.destroy();
+            return;
+        }
+        if (failed || (!this.finished && !this.writableEnded)) {
+            if (!this.controller.signal.aborted) this.controller.abort();
+            if (!this.destroyed) this.destroy();
+        }
+        if (this.extraction) {
+            await this.extraction;
+        }
+        if (!failed && this.extractionError) {
+            throw this.extractionError;
+        }
+    }
+}
+
 export class ProblemFilesHandler extends ProblemDetailHandler {
     notUsage = true;
 
@@ -4290,77 +4383,125 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                 throw new ValidationError('filename', null, localizedErrorText`结构化编译题请直接上传测试数据文件`);
             }
         }
-        const files = [];
-        if (filename.toLowerCase().endsWith('.zip') && type === 'testdata') {
-            const zip = new ZipReader(Readable.toWeb(createReadStream(file.filepath)));
-            let entries: Entry[];
-            try {
-                entries = await zip.getEntries();
-            } catch (e) {
-                throw localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message);
-            }
-            for (const entry of entries) {
-                if (!entry.filename || entry.directory === true) continue;
-                files.push({
-                    type,
-                    name: sanitize(basename(entry.filename.replaceAll('\\', '/'))).trim(),
-                    source: entry.filename,
-                    size: entry.uncompressedSize,
-                    data: () => {
-                        const pass = new PassThrough();
-                        entry.getData(Writable.toWeb(pass)).catch((error) => pass.destroy(error));
-                        return pass;
-                    },
-                });
-            }
-            assertDistinctFileTargets(files);
-            const config = testdataConfigName(files);
-            if (config) {
-                testdataConfigName(this.pdoc.data || []);
-                // Validate and persist the sole configuration before writing other archive entries.
-                const index = files.findIndex((entry) => entry.name === config);
-                files.unshift(...files.splice(index, 1));
-            }
-        } else {
-            files.push({
-                type,
-                name: filename,
-                size: file.size,
-                data: () => file.filepath,
-            });
-        }
-        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
-            if (
-                (this.pdoc.data?.length || 0) + (this.pdoc.additional_file?.length || 0) + files.length >=
-                this.ctx.setting.get('limit.problem_files_max')
-            ) {
-                throw new FileLimitExceededError('count');
-            }
-            const size = Math.sum(
+        const isZipTestdata = filename.toLowerCase().endsWith('.zip') && type === 'testdata';
+        if (isZipTestdata && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+            const maxFileSize = this.ctx.setting.get('limit.problem_files_max_size');
+            const existingSize = Math.sum(
                 (this.pdoc.data || []).map((i) => i.size),
                 (this.pdoc.additional_file || []).map((i) => i.size),
-                files.map((i) => i.size),
             );
-            if (size >= this.ctx.setting.get('limit.problem_files_max_size')) {
+            if (existingSize + (file.size || 0) >= maxFileSize) {
                 throw new FileLimitExceededError('size');
             }
         }
-        await problem.withAuthorizedDataWriteClaim(
-            domainId,
-            this.pdoc.docId,
-            this.user,
-            'files-upload',
-            async (claim) => {
-                for (const entry of files) {
-                    if (entry.type === 'testdata') {
-                        await problem.addTestdataWithClaim(claim, entry.name, entry.data(), this.user._id);
-                    } else {
-                        await problem.addAdditionalFileWithClaim(claim, entry.name, entry.data(), this.user._id);
-                    }
+        interface PreparedUploadEntry {
+            type: string;
+            name: string;
+            source: string;
+            size: number;
+            open: () => {
+                data: PassThrough | string;
+                cleanup: (failed: boolean) => Promise<void>;
+            };
+        }
+        const files: PreparedUploadEntry[] = [];
+        let zipHandle: fsPromises.FileHandle | null = null;
+        let zipReader: ZipReader<fsPromises.FileHandle> | null = null;
+        try {
+            if (isZipTestdata) {
+                let entries: Entry[];
+                try {
+                    zipHandle = await fsPromises.open(file.filepath, 'r');
+                    zipReader = new ZipReader(new FileHandleZipReader(zipHandle));
+                    entries = await zipReader.getEntries();
+                } catch (e: any) {
+                    throw localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message);
                 }
-            },
-            { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
-        );
+                for (const entry of entries) {
+                    if (!entry.filename || entry.directory === true || !entry.getData) continue;
+                    const fileEntry = entry;
+                    files.push({
+                        type,
+                        name: sanitize(basename(fileEntry.filename.replaceAll('\\', '/'))).trim(),
+                        source: fileEntry.filename,
+                        size: fileEntry.uncompressedSize,
+                        open: () => {
+                            const stream = new LazyZipEntryStream(fileEntry);
+                            return {
+                                data: stream,
+                                cleanup: (failed: boolean) => stream.cleanup(failed),
+                            };
+                        },
+                    });
+                }
+                assertDistinctFileTargets(files);
+                const config = testdataConfigName(files);
+                if (config) {
+                    testdataConfigName(this.pdoc.data || []);
+                    // Validate and persist the sole configuration before writing other archive entries.
+                    const index = files.findIndex((entry) => entry.name === config);
+                    files.unshift(...files.splice(index, 1));
+                }
+            } else {
+                files.push({
+                    type,
+                    name: filename,
+                    source: filename,
+                    size: file.size,
+                    open: () => ({
+                        data: file.filepath,
+                        cleanup: async () => undefined,
+                    }),
+                });
+            }
+            if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+                if (
+                    (this.pdoc.data?.length || 0) + (this.pdoc.additional_file?.length || 0) + files.length >=
+                    this.ctx.setting.get('limit.problem_files_max')
+                ) {
+                    throw new FileLimitExceededError('count');
+                }
+                const size = Math.sum(
+                    (this.pdoc.data || []).map((i) => i.size),
+                    (this.pdoc.additional_file || []).map((i) => i.size),
+                    files.map((i) => i.size),
+                );
+                if (size >= this.ctx.setting.get('limit.problem_files_max_size')) {
+                    throw new FileLimitExceededError('size');
+                }
+            }
+            await problem.withAuthorizedDataWriteClaim(
+                domainId,
+                this.pdoc.docId,
+                this.user,
+                'files-upload',
+                async (claim) => {
+                    for (const entry of files) {
+                        const opened = entry.open();
+                        let failed = false;
+                        try {
+                            if (entry.type === 'testdata') {
+                                await problem.addTestdataWithClaim(claim, entry.name, opened.data, this.user._id);
+                            } else {
+                                await problem.addAdditionalFileWithClaim(claim, entry.name, opened.data, this.user._id);
+                            }
+                        } catch (error) {
+                            failed = true;
+                            throw error;
+                        } finally {
+                            await opened.cleanup(failed);
+                        }
+                    }
+                },
+                { activeContainerConfirmation: await resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation) },
+            );
+        } finally {
+            try {
+                if (zipReader) await zipReader.close();
+            } finally {
+                if (zipHandle) await zipHandle.close();
+            }
+        }
         const includeTests = type === 'testdata';
         if (includeTests || (type === 'additional_file' && this.pdoc.problemKind !== undefined)) {
             const latest = await problem.get(domainId, this.pdoc.docId, includeTests ? ['structureRevision', 'data'] : ['structureRevision'], true);

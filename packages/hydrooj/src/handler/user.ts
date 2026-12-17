@@ -61,6 +61,7 @@ import system from '../model/system';
 import token from '../model/token';
 import * as training from '../model/training';
 import user, { deleteUserCache } from '../model/user';
+import { assertUserHasNoSharedAssets } from '../script/deleteUser';
 import { Handler, param, post, Query, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
 
@@ -793,7 +794,7 @@ class UserSolutionListHandler extends Handler {
     }
 }
 
-class UserDeleteHandler extends Handler {
+export class UserDeleteHandler extends Handler {
     async get() {
         if (this.user.del) {
             this.response.template = 'user_delete_pending.html';
@@ -816,6 +817,7 @@ class UserDeleteHandler extends Handler {
             this.response.template = 'user_delete_pending.html';
             return;
         }
+        await assertUserHasNoSharedAssets(this.user._id);
         const tid = await ScheduleModel.add({
             executeAfter: moment().add(7, 'days').toDate(),
             type: 'schedule',

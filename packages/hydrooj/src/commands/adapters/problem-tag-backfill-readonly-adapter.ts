@@ -1,3 +1,4 @@
+import type { SourceTemplateDefinition } from '@hydrooj/common';
 import type { Db } from 'mongodb';
 import { MongoClient } from 'mongodb';
 import mongoUri from 'mongodb-uri';
@@ -5,7 +6,8 @@ import type { ProblemTagBackfillPlanAdapter, ProblemTagBackfillPlanFacts, Proble
 import { createProblemTagBackfillSnapshot, ProblemTagBackfillError } from '../../lib/problem-tag-backfill';
 import {
     knowledgeMindmapOptionsFromFacts,
-    normalizeProblemTagBackfillMindmapFacts,
+    normalizeProblemTagBackfillMindmapRows,
+    normalizeProblemTagBackfillSourceTemplateCatalog,
     previewProblemTagNormalizationFromFacts,
     problemTagBackfillMindmapFingerprint,
     type ProblemTagBackfillMindmapFact,
@@ -46,6 +48,7 @@ function mongoUrl(options: HydroMongoOptions): string {
 
 export class ReadonlyProblemTagBackfillAdapter implements ProblemTagBackfillPlanAdapter {
     private mindmapFacts: ProblemTagBackfillMindmapFact[] | null = null;
+    private sourceTemplatesByDomain: Record<string, SourceTemplateDefinition[]> | null = null;
 
     constructor(
         private readonly db: Db,
@@ -63,11 +66,41 @@ export class ReadonlyProblemTagBackfillAdapter implements ProblemTagBackfillPlan
                 .find({}, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, updatedAt: 1 } })
                 .toArray(),
             this.collection('mindmap.maps')
-                .find({}, { projection: { _id: 1, title: 1 } })
+                .find({}, { projection: { _id: 1, title: 1, rootNodeId: 1, visibility: 1 } })
                 .toArray(),
         ]);
-        const titleById = new Map(maps.map((map) => [String(map._id), map.title]));
-        return normalizeProblemTagBackfillMindmapFacts(rows.map((row) => ({ ...row, mapTitle: titleById.get(String(row.mapId)) })));
+        return normalizeProblemTagBackfillMindmapRows(rows, maps);
+    }
+
+    private async loadSourceTemplatesByDomain(domainIds: readonly string[]): Promise<Record<string, SourceTemplateDefinition[]>> {
+        if (!domainIds.length) return {};
+        const rows = await this.db
+            .collection<{ _id: string; revision: number; templates: unknown[] }>(collectionName(this.options, 'problem.source_templates'))
+            .find({ _id: { $in: [...domainIds] } }, { projection: { _id: 1, revision: 1, templates: 1 } })
+            .toArray();
+        const byId = new Map(rows.map((row) => [String(row._id), row]));
+        const result: Record<string, SourceTemplateDefinition[]> = {};
+        for (const domainId of domainIds) {
+            const doc = byId.get(domainId);
+            if (!doc) {
+                throw new ProblemTagBackfillError(
+                    `source template catalog is not initialized for domain ${domainId}`,
+                    'PROBLEM_TAG_BACKFILL_SOURCE_TEMPLATES_MISSING',
+                    { domainId },
+                );
+            }
+            try {
+                result[domainId] = normalizeProblemTagBackfillSourceTemplateCatalog(domainId, doc);
+            } catch (error) {
+                throw new ProblemTagBackfillError(
+                    error instanceof Error ? error.message : String(error),
+                    'PROBLEM_TAG_BACKFILL_SOURCE_TEMPLATES_INVALID',
+                    { domainId },
+                    { cause: error },
+                );
+            }
+        }
+        return result;
     }
 
     async loadPlanFacts(): Promise<ProblemTagBackfillPlanFacts> {
@@ -107,12 +140,6 @@ export class ReadonlyProblemTagBackfillAdapter implements ProblemTagBackfillPlan
                 .find({ active: { $in: [true, null] } }, { projection: { domainId: 1, pid: 1 } })
                 .toArray(),
         ]);
-        const mindmapAfter = await this.loadMindmapFacts();
-        const beforeFingerprint = problemTagBackfillMindmapFingerprint(mindmapBefore);
-        const afterFingerprint = problemTagBackfillMindmapFingerprint(mindmapAfter);
-        if (beforeFingerprint !== afterFingerprint) {
-            throw new ProblemTagBackfillError('mindmap changed while the read-only plan was loading', 'PROBLEM_TAG_BACKFILL_PLAN_DRIFT');
-        }
         const permitCounts = new Map<string, number>();
         for (const row of permitRows) {
             const key = `${row.domainId}/${row.pid}`;
@@ -121,17 +148,39 @@ export class ReadonlyProblemTagBackfillAdapter implements ProblemTagBackfillPlan
         const problems = problemRows
             .filter((row) => !row.archivedAt && (row.problemKind === undefined || row.problemKind === 'programming'))
             .map((row) => createProblemTagBackfillSnapshot(row, permitCounts.get(`${row.domainId}/${row.docId}`) || 0));
+        const domainIds = [...new Set(problems.map((problem) => problem.domainId))].sort();
+        const [sourceTemplatesByDomain, mindmapAfter] = await Promise.all([
+            this.loadSourceTemplatesByDomain(domainIds),
+            this.loadMindmapFacts(),
+        ]);
+        const beforeFingerprint = problemTagBackfillMindmapFingerprint(mindmapBefore);
+        const afterFingerprint = problemTagBackfillMindmapFingerprint(mindmapAfter);
+        if (beforeFingerprint !== afterFingerprint) {
+            throw new ProblemTagBackfillError('mindmap changed while the read-only plan was loading', 'PROBLEM_TAG_BACKFILL_PLAN_DRIFT');
+        }
         this.mindmapFacts = mindmapAfter;
+        this.sourceTemplatesByDomain = sourceTemplatesByDomain;
         return {
             problems,
             mindmapOptions: knowledgeMindmapOptionsFromFacts(mindmapAfter),
             mindmapFingerprint: afterFingerprint,
+            sourceTemplatesByDomain,
         };
     }
 
     async preview(snapshot: ProblemTagBackfillProblemSnapshot, selectedNodeIds: string[]) {
-        if (!this.mindmapFacts) throw new ProblemTagBackfillError('plan facts must be loaded before preview', 'PROBLEM_TAG_BACKFILL_PLAN_INVALID');
-        return previewProblemTagNormalizationFromFacts(snapshot, selectedNodeIds, this.mindmapFacts);
+        if (!this.mindmapFacts || !this.sourceTemplatesByDomain) {
+            throw new ProblemTagBackfillError('plan facts must be loaded before preview', 'PROBLEM_TAG_BACKFILL_PLAN_INVALID');
+        }
+        const sourceTemplates = this.sourceTemplatesByDomain[snapshot.domainId];
+        if (!Array.isArray(sourceTemplates)) {
+            throw new ProblemTagBackfillError(
+                `source template catalog is missing for domain ${snapshot.domainId}`,
+                'PROBLEM_TAG_BACKFILL_SOURCE_TEMPLATES_MISSING',
+                { domainId: snapshot.domainId },
+            );
+        }
+        return previewProblemTagNormalizationFromFacts(snapshot, selectedNodeIds, this.mindmapFacts, sourceTemplates);
     }
 
     close(): Promise<void> {

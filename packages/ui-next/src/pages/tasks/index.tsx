@@ -105,20 +105,14 @@ interface TaskParamRefs {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function timeMs(value?: string | null): number | null {
   if (!value) return null;
   const t = new Date(value).getTime();
   return Number.isNaN(t) ? null : t;
-}
-
-function useLiveNow(enabled = true) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!enabled) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [enabled]);
-  return now;
 }
 
 function formatCountdown(totalMs: number): string {
@@ -250,13 +244,11 @@ function TaskTimeBlock({
   task,
   status,
   assignedAt,
-  now,
   compact = false,
 }: {
   task: TaskDoc;
   status: AssignmentStatus | 'not-claimed';
   assignedAt?: string | null;
-  now: number;
   compact?: boolean;
 }) {
   return (
@@ -284,7 +276,7 @@ function TaskTimeBlock({
           </>
         }
       />
-      <TaskCountdownNotice task={task} status={status} now={now} />
+      <TaskCountdownNotice task={task} status={status} />
     </div>
   );
 }
@@ -299,8 +291,83 @@ function TimeRow({ icon: Icon, label, value }: { icon: LucideIcon; label: string
   );
 }
 
-function TaskCountdownNotice({ task, status, now }: { task: TaskDoc; status: AssignmentStatus | 'not-claimed'; now: number }) {
+function scheduleLocalTarget(targetMs: number, onReach: () => void): () => void {
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => {
+    if (cancelled) return;
+    const remaining = targetMs - Date.now();
+    if (remaining <= 0) {
+      onReach();
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      arm();
+    }, Math.max(1, Math.min(remaining, MAX_TIMEOUT_MS)));
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
+
+function nextTaskCountdownDelayMs(remaining: number): number {
+  if (remaining > DAY_MS) {
+    const untilOneDay = remaining - DAY_MS;
+    const nextMinute = (remaining % MINUTE_MS) + 1;
+    return Math.max(1, Math.min(MAX_TIMEOUT_MS, untilOneDay + 1, nextMinute));
+  }
+  if (remaining === DAY_MS || remaining <= 0) {
+    return 1;
+  }
+  const modSecond = remaining % 1000;
+  return Math.max(1, Math.min(remaining, modSecond === 0 ? 1000 : modSecond));
+}
+
+function TaskCountdownNotice({ task, status }: { task: TaskDoc; status: AssignmentStatus | 'not-claimed' }) {
+  const [now, setNow] = useState(() => Date.now());
   const notice = countdownNoticeFor(task, status, now);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const arm = () => {
+      if (cancelled) return;
+      const current = Date.now();
+      const currentNotice = countdownNoticeFor(task, status, current);
+      if (!currentNotice || currentNotice.target === undefined) {
+        setNow((prev) => {
+          const prevNotice = countdownNoticeFor(task, status, prev);
+          if (!prevNotice || prevNotice.target === undefined) return prev;
+          return current;
+        });
+        return;
+      }
+      const delay = nextTaskCountdownDelayMs(currentNotice.target - current);
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        setNow(Date.now());
+        arm();
+      }, delay);
+    };
+
+    arm();
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+  }, [task, status]);
+
   if (!notice) return null;
   const toneClass = {
     info: 'border-info-line bg-info-soft text-info-fg',
@@ -535,8 +602,44 @@ export function TaskCenterPage() {
     tasks: TaskDoc[];
     assignmentMap: Partial<Record<string, AssignmentSummary>>;
   };
-  const { tasks } = data;
-  const now = useLiveNow(tasks.length > 0);
+  const { tasks, assignmentMap } = data;
+  const [claimBoundaryNow, setClaimBoundaryNow] = useState(() => Date.now());
+
+  const nextClaimBoundaryMs = useMemo(() => {
+    let earliest: number | null = null;
+    const consider = (at: number) => {
+      if (earliest === null || at < earliest) earliest = at;
+    };
+    for (const task of tasks) {
+      if (assignmentMap[task._id] || !task.isActive) continue;
+      const start = timeMs(task.claimStartAt);
+      if (start !== null && claimBoundaryNow < start) {
+        consider(start);
+      }
+      const end = timeMs(task.claimEndAt);
+      if (end !== null && claimBoundaryNow <= end) {
+        consider(end + 1);
+      }
+    }
+    return earliest;
+  }, [tasks, assignmentMap, claimBoundaryNow]);
+
+  useEffect(() => {
+    if (nextClaimBoundaryMs === null) return undefined;
+    return scheduleLocalTarget(nextClaimBoundaryMs, () => setClaimBoundaryNow(Date.now()));
+  }, [nextClaimBoundaryMs]);
+
+  const taskCards = useMemo(
+    () =>
+      tasks.map((task) => {
+        const assignment = assignmentMap[task._id];
+        const status: AssignmentStatus | 'not-claimed' = assignment?.status ?? 'not-claimed';
+        const claimState = claimStateFor(task, status !== 'not-claimed', claimBoundaryNow);
+        const taskNodeCount = (task.graph?.nodes || []).filter((n) => n.type === 'task').length;
+        return { task, status, assignedAt: assignment?.assignedAt || null, claimState, taskNodeCount };
+      }),
+    [tasks, assignmentMap, claimBoundaryNow],
+  );
 
   return (
     <Page width="wide">
@@ -568,60 +671,55 @@ export function TaskCenterPage() {
         <EmptyState icon={<ClipboardList />} title={data.q || data.tag ? '没有匹配的任务' : '当前没有可用的任务'} compact />
       ) : (
         <div className="grid w-full min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {tasks.map((task) => {
-            const a = data.assignmentMap[task._id];
-            const status = a?.status ?? 'not-claimed';
-            const claimState = claimStateFor(task, status !== 'not-claimed');
-            return (
-              <Card
-                key={task._id}
-                className="h-full transition-[box-shadow,opacity] w-full min-w-0 duration-(--dur-2) ease-(--ease-out) hover:border-line-strong hover:shadow-sm motion-reduce:transition-none"
-              >
-                <CardContent className="flex h-full flex-col gap-3">
-                  <div className="flex min-h-10 min-w-0 items-start justify-between gap-2">
-                    <h3 className="min-w-0 flex-1 break-words text-md font-semibold text-balance text-fg line-clamp-2">{task.title}</h3>
-                    <div className="shrink-0">
-                      <AssignmentBadge status={status} />
-                    </div>
+          {taskCards.map(({ task, status, assignedAt, claimState, taskNodeCount }) => (
+            <Card
+              key={task._id}
+              className="h-full transition-[box-shadow,opacity] w-full min-w-0 duration-(--dur-2) ease-(--ease-out) hover:border-line-strong hover:shadow-sm motion-reduce:transition-none"
+            >
+              <CardContent className="flex h-full flex-col gap-3">
+                <div className="flex min-h-10 min-w-0 items-start justify-between gap-2">
+                  <h3 className="min-w-0 flex-1 break-words text-md font-semibold text-balance text-fg line-clamp-2">{task.title}</h3>
+                  <div className="shrink-0">
+                    <AssignmentBadge status={status} />
                   </div>
-                  {task.description ? <p className="line-clamp-2 text-xs text-fg-subtle">{task.description}</p> : null}
-                  <div className="flex flex-wrap gap-1.5">
-                    {!task.isActive && (
-                      <Badge variant="outline" tone="neutral" size="sm">
-                        已停用
-                      </Badge>
-                    )}
+                </div>
+                {task.description ? <p className="line-clamp-2 text-xs text-fg-subtle">{task.description}</p> : null}
+                <div className="flex flex-wrap gap-1.5">
+                  {!task.isActive && (
                     <Badge variant="outline" tone="neutral" size="sm">
-                      <Network className="size-3" />
-                      {(task.graph?.nodes || []).filter((n) => n.type === 'task').length} 个节点
+                      已停用
                     </Badge>
-                    {task.admissionMode === 'quota' && (
-                      <Badge variant="outline" tone="neutral" size="sm">
-                        <UserCheck className="size-3" />
-                        配额
-                      </Badge>
-                    )}
-                    <AccessPill access={task.access} />
-                    {status === 'not-claimed' && claimState.badge}
-                    {task.tags?.slice(0, 2).map((tag) => (
-                      <Badge key={tag} tone="neutral" size="sm">
-                        {tag}
-                      </Badge>
-                    ))}
-                  </div>
-                  <TaskTimeBlock task={task} status={status} assignedAt={a?.assignedAt || null} now={now} compact />
-                  <div className="mt-auto pt-1">
-                    <Button asChild className="w-full" variant="secondary" size="sm">
-                      <a href={`/tasks/${task._id}`}>
-                        {status === 'not-claimed' ? '查看详情' : '查看进度'}
-                        <ChevronRight />
-                      </a>
-                    </Button>
-                  </div>
-                </CardContent>
-              </Card>
-            );
-          })}
+                  )}
+                  <Badge variant="outline" tone="neutral" size="sm">
+                    <Network className="size-3" />
+                    {taskNodeCount} 个节点
+                  </Badge>
+                  {task.admissionMode === 'quota' && (
+                    <Badge variant="outline" tone="neutral" size="sm">
+                      <UserCheck className="size-3" />
+                      配额
+                    </Badge>
+                  )}
+                  <AccessPill access={task.access} />
+                  {status === 'not-claimed' && claimState.badge}
+                  {task.tags?.slice(0, 2).map((tag) => (
+                    <Badge key={tag} tone="neutral" size="sm">
+                      {tag}
+                    </Badge>
+                  ))}
+                </div>
+                <TaskTimeBlock task={task} status={status} assignedAt={assignedAt} compact />
+                <div className="mt-auto pt-1">
+                  <Button asChild className="w-full" variant="secondary" size="sm">
+                    <a href={`/tasks/${task._id}`}>
+                      {status === 'not-claimed' ? '查看详情' : '查看进度'}
+                      <ChevronRight />
+                    </a>
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
         </div>
       )}
       <TaskListPagination data={data} />
@@ -637,18 +735,42 @@ export function TaskMyPage() {
     assignments: TaskAssignment[];
     tasks: Record<string, TaskDoc>;
   };
-  const assignments = data.assignments || [];
-  const now = useLiveNow(assignments.length > 0);
+  const assignments = useMemo(() => data.assignments || [], [data.assignments]);
 
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'cancelled'>('all');
-  const filtered = assignments.filter((a) => filter === 'all' || a.status === filter);
 
-  const counts = {
-    all: assignments.length,
-    pending: assignments.filter((a) => a.status === 'pending').length,
-    completed: assignments.filter((a) => a.status === 'completed').length,
-    cancelled: assignments.filter((a) => a.status === 'cancelled').length,
-  };
+  const counts = useMemo(() => {
+    let pending = 0;
+    let completed = 0;
+    let cancelled = 0;
+    for (const a of assignments) {
+      if (a.status === 'pending') pending += 1;
+      else if (a.status === 'completed') completed += 1;
+      else if (a.status === 'cancelled') cancelled += 1;
+    }
+    return { all: assignments.length, pending, completed, cancelled };
+  }, [assignments]);
+
+  const assignmentViews = useMemo(
+    () =>
+      assignments.map((a) => {
+        const task = data.tasks[a.taskId] ?? null;
+        if (!task) {
+          return { assignment: a, task: null, completedPoints: 0, totalPoints: 0, pct: 0 };
+        }
+        const taskNodes = (task.graph?.nodes || []).filter((n) => n.type === 'task');
+        const completedPoints = taskNodes.filter((n) => a.progress?.[n.id]?.completed).length;
+        const totalPoints = taskNodes.length;
+        const pct = totalPoints > 0 ? Math.round((completedPoints / totalPoints) * 100) : 0;
+        return { assignment: a, task, completedPoints, totalPoints, pct };
+      }),
+    [assignments, data.tasks],
+  );
+
+  const filtered = useMemo(
+    () => (filter === 'all' ? assignmentViews : assignmentViews.filter((item) => item.assignment.status === filter)),
+    [assignmentViews, filter],
+  );
 
   return (
     <Page width="wide">
@@ -701,13 +823,8 @@ export function TaskMyPage() {
         />
       ) : (
         <div className="flex flex-col gap-3">
-          {filtered.map((a) => {
-            const task = data.tasks[a.taskId];
+          {filtered.map(({ assignment: a, task, completedPoints, totalPoints, pct }) => {
             if (!task) return null;
-            const taskNodes = (task.graph?.nodes || []).filter((n) => n.type === 'task');
-            const completedPoints = taskNodes.filter((n) => a.progress?.[n.id]?.completed).length;
-            const totalPoints = taskNodes.length;
-            const pct = totalPoints > 0 ? Math.round((completedPoints / totalPoints) * 100) : 0;
             return (
               <Panel key={a._id}>
                 <div className="flex flex-col gap-3">
@@ -732,7 +849,7 @@ export function TaskMyPage() {
                       {completedPoints}/{totalPoints} · {pct}%
                     </span>
                   </div>
-                  <TaskTimeBlock task={task} status={a.status} assignedAt={a.assignedAt} now={now} />
+                  <TaskTimeBlock task={task} status={a.status} assignedAt={a.assignedAt} />
                   {a.completedAt && (
                     <div className="flex items-center gap-1.5 text-xs text-fg-subtle">
                       <CheckCircle2 className="size-3" />

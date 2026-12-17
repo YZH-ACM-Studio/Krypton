@@ -71,6 +71,37 @@ interface OpenDialogEntry {
 const openDialogs: OpenDialogEntry[] = [];
 const originalInert = new Map<Element, boolean>();
 let originalBodyOverflow: string | null = null;
+let outsideFocusTrackerCount = 0;
+let lastOutsideFocusTarget: HTMLElement | null = null;
+
+function rememberOutsideFocusTarget(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement) || !target.isConnected) return;
+  if (target === document.body || target === document.documentElement) return;
+  if (target.closest('[data-krypton-dialog-root="true"]')) return;
+  lastOutsideFocusTarget = target;
+}
+
+function handleDocumentFocusIn(event: FocusEvent) {
+  rememberOutsideFocusTarget(event.target);
+}
+
+function retainOutsideFocusTracker(): () => void {
+  if (outsideFocusTrackerCount === 0) {
+    document.addEventListener('focusin', handleDocumentFocusIn);
+  }
+  rememberOutsideFocusTarget(document.activeElement);
+  outsideFocusTrackerCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    outsideFocusTrackerCount = Math.max(0, outsideFocusTrackerCount - 1);
+    if (outsideFocusTrackerCount === 0) {
+      document.removeEventListener('focusin', handleDocumentFocusIn);
+      lastOutsideFocusTarget = null;
+    }
+  };
+}
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',
@@ -275,17 +306,7 @@ export function Dialog({ open, onOpenChange, children, closeOnOverlayClick = tru
   useEffect(() => {
     onOpenChangeRef.current = onOpenChange;
   }, [onOpenChange]);
-  useEffect(() => {
-    if (open) return;
-    const rememberOutsideFocus = (event?: FocusEvent) => {
-      const target = event?.target || document.activeElement;
-      if (!(target instanceof HTMLElement) || target.closest('[data-krypton-dialog-root="true"]')) return;
-      restoreFocusRef.current = target;
-    };
-    rememberOutsideFocus();
-    document.addEventListener('focusin', rememberOutsideFocus);
-    return () => document.removeEventListener('focusin', rememberOutsideFocus);
-  }, [open]);
+  useEffect(() => retainOutsideFocusTracker(), []);
   useEffect(() => {
     if (!open) return;
     const root = rootRef.current;
@@ -293,9 +314,21 @@ export function Dialog({ open, onOpenChange, children, closeOnOverlayClick = tru
     const dialog = root.querySelector<HTMLElement>('[role="dialog"]');
     if (!dialog) throw new Error('DialogContent is required inside Dialog');
 
-    if (document.activeElement instanceof HTMLElement && !root.contains(document.activeElement)) {
-      restoreFocusRef.current = document.activeElement;
+    const initialActive = document.activeElement;
+    let initialRestoreTarget: HTMLElement | null = null;
+    if (
+      initialActive instanceof HTMLElement
+      && initialActive !== document.body
+      && initialActive !== document.documentElement
+      && !root.contains(initialActive)
+    ) {
+      initialRestoreTarget = initialActive;
+    } else if (lastOutsideFocusTarget?.isConnected && !root.contains(lastOutsideFocusTarget)) {
+      initialRestoreTarget = lastOutsideFocusTarget;
+    } else if (initialActive instanceof HTMLElement && !root.contains(initialActive)) {
+      initialRestoreTarget = initialActive;
     }
+    restoreFocusRef.current = initialRestoreTarget;
     registerDialogRoot(root, restoreFocusRef.current);
 
     if (!dialog.contains(document.activeElement)) {

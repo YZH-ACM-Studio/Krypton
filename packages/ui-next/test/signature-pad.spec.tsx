@@ -5,7 +5,18 @@ import { SignaturePad, signaturePoint } from '../src/pages/collect/signature-pad
 
 const contexts = new Map<
   HTMLCanvasElement,
-  { stroke: ReturnType<typeof vi.fn>; drawImage: ReturnType<typeof vi.fn>; clearRect: ReturnType<typeof vi.fn>; lineTo: ReturnType<typeof vi.fn> }
+  {
+    stroke: ReturnType<typeof vi.fn>;
+    drawImage: ReturnType<typeof vi.fn>;
+    clearRect: ReturnType<typeof vi.fn>;
+    lineTo: ReturnType<typeof vi.fn>;
+    beginPath: ReturnType<typeof vi.fn>;
+    moveTo: ReturnType<typeof vi.fn>;
+    lineWidth: number;
+    lineCap: CanvasLineCap;
+    lineJoin: CanvasLineJoin;
+    strokeStyle: string;
+  }
 >();
 
 function touch(canvas: HTMLCanvasElement, type: string, id: number, clientX: number, clientY: number) {
@@ -59,10 +70,21 @@ beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
     let ctx = contexts.get(this);
     if (!ctx) {
-      ctx = { stroke: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), lineTo: vi.fn() };
+      ctx = {
+        stroke: vi.fn(),
+        drawImage: vi.fn(),
+        clearRect: vi.fn(),
+        lineTo: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineWidth: 0,
+        lineCap: 'butt',
+        lineJoin: 'miter',
+        strokeStyle: '',
+      };
       contexts.set(this, ctx);
     }
-    return { ...ctx, beginPath: vi.fn(), moveTo: vi.fn() } as unknown as CanvasRenderingContext2D;
+    return ctx as unknown as CanvasRenderingContext2D;
   });
 });
 
@@ -183,5 +205,94 @@ describe('signature confirmation flow', () => {
     expect(signaturePoint(rect, 320, 30, true)).toEqual({ x: 0, y: 0 });
     expect(signaturePoint(rect, 20, 830, true)).toEqual({ x: 1600, y: 600 });
     expect(signaturePoint(rect, 245, 230, true)).toEqual({ x: 400, y: 150 });
+  });
+
+  it('caches bounding rect per stroke, invalidates on scroll/resize, and strokes incremental single segments', () => {
+    resizeDesktop(true);
+    let currentRect: DOMRect = {
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 300,
+      bottom: 300,
+      right: 800,
+      toJSON: () => ({}),
+    };
+    const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockImplementation(() => currentRect);
+
+    render(<SignaturePad canvasRef={createRef<HTMLCanvasElement>()} disabled={false} onChange={vi.fn()} />);
+    const pad = screen.getByLabelText('手写签名区域，请用鼠标写下完整姓名') as HTMLCanvasElement;
+    const pointer = (type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { clientX, clientY, button: 0, bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerType: { value: 'mouse' }, pointerId: { value: 5 }, isPrimary: { value: true } });
+      fireEvent(pad, event);
+    };
+
+    rectSpy.mockClear();
+    pointer('pointerdown', 10, 10);
+    pointer('pointermove', 50, 40);
+    pointer('pointermove', 100, 75);
+    pointer('pointermove', 200, 150);
+
+    // Only a single getBoundingClientRect call in begin() across 3 pointermove events.
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+
+    const ctx = contexts.get(pad)!;
+    expect(ctx.lineCap).toBe('round');
+    expect(ctx.lineJoin).toBe('round');
+    expect(ctx.strokeStyle).toBe('black');
+    expect(ctx.lineWidth).toBe(4);
+    expect(ctx.beginPath).toHaveBeenCalledTimes(3);
+    expect(ctx.moveTo.mock.calls).toEqual([
+      [20, 20],
+      [100, 80],
+      [200, 150],
+    ]);
+    expect(ctx.lineTo.mock.calls).toEqual([
+      [100, 80],
+      [200, 150],
+      [400, 300],
+    ]);
+    expect(ctx.stroke).toHaveBeenCalledTimes(3);
+
+    // Mid-stroke scroll invalidates cached rect and re-measures once on next move.
+    currentRect = {
+      x: 100,
+      y: 50,
+      left: 100,
+      top: 50,
+      width: 800,
+      height: 300,
+      bottom: 350,
+      right: 900,
+      toJSON: () => ({}),
+    };
+    fireEvent.scroll(window);
+    pointer('pointermove', 300, 200);
+    expect(rectSpy).toHaveBeenCalledTimes(2);
+    expect(ctx.moveTo).toHaveBeenLastCalledWith(400, 300);
+    expect(ctx.lineTo).toHaveBeenLastCalledWith(400, 300);
+
+    // Mid-stroke resize invalidates cached rect and updates lineWidth for the new size.
+    currentRect = {
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      width: 400,
+      height: 150,
+      bottom: 150,
+      right: 400,
+      toJSON: () => ({}),
+    };
+    fireEvent(window, new Event('resize'));
+    pointer('pointermove', 200, 75);
+    expect(rectSpy).toHaveBeenCalledTimes(3);
+    expect(ctx.lineWidth).toBe(8);
+    expect(ctx.lineTo).toHaveBeenLastCalledWith(800, 300);
+
+    pointer('pointerup', 200, 75);
   });
 });

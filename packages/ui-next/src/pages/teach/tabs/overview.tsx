@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TeachTab } from '@hydrooj/common';
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { useClockMinuteNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatDateTime } from '@/lib/format';
 import { Button } from '@/components/ui/button';
 import { Progress, Stat } from '@/components/ui/display';
@@ -376,17 +377,67 @@ function QuickLinkControl({
   );
 }
 
+function activeWindowEndMs(container: TeachContainerSummary): number | null {
+  if (container.type === 'practice') return null;
+  if (container.type === 'homework') {
+    if (container.endAt === null) return null;
+    return homeworkDeadlineMs(container);
+  }
+  if (container.beginAt === null || container.endAt === null) return null;
+  requireInstant(container.beginAt, 'beginAt');
+  return requireInstant(container.endAt, 'endAt');
+}
+
+function MinuteClockBridge({ clock, onTick }: { clock: ExamServerClock; onTick: (now: number) => void }) {
+  const minuteNow = useClockMinuteNow(clock);
+  useEffect(() => {
+    onTick(minuteNow);
+  }, [minuteNow, onTick]);
+  return null;
+}
+
+function OverviewStatsPanel({
+  payload,
+  generatedAt,
+}: {
+  payload: TeachWorkbenchPayload;
+  generatedAt: string;
+}) {
+  const clock = useExamClock(generatedAt);
+  const activeEndMs = useMemo(() => activeWindowEndMs(payload.container), [payload.container]);
+  const [now, setNow] = useState(() => clock.now());
+  const prevClockRef = useRef(clock);
+  if (prevClockRef.current !== clock) {
+    prevClockRef.current = clock;
+    setNow(clock.now());
+  }
+  const active = activeEndMs !== null && now < activeEndMs;
+  const entries = useMemo(() => statEntries(payload, now), [payload, now]);
+  return (
+    <Panel flush>
+      {active ? <MinuteClockBridge clock={clock} onTick={setNow} /> : null}
+      <div className="grid grid-cols-2 gap-x-6 gap-y-6 p-4 md:grid-cols-4 md:divide-x md:divide-line-subtle [&>*]:md:pl-6 [&>*:first-child]:md:pl-0">
+        {entries.map((entry) => (
+          <Stat key={entry.label} label={entry.label} value={entry.value} />
+        ))}
+      </div>
+    </Panel>
+  );
+}
+
 export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
-  const rates = passRows(payload);
+  const rates = useMemo(() => passRows(payload), [payload]);
+  const readiness = useMemo(() => readinessItems(payload), [payload]);
+  const targets = useMemo(() => quickTargets(payload), [payload]);
+  const info = useMemo(() => infoItems(payload.container, bootstrap.locale), [payload.container, bootstrap.locale]);
   return (
     // ds-allow DS004: 详情页主栏加 20rem 侧栏，间距档写不出这条轨道
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="flex min-w-0 flex-col gap-6">
         <Panel title="准备情况" description={READINESS_DESCRIPTION}>
           <ul className="flex flex-col gap-3">
-            {readinessItems(payload).map((item) => {
+            {readiness.map((item) => {
               const Icon = READINESS_ICON[item.state];
               const tab = item.tab;
               return (
@@ -406,13 +457,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
             })}
           </ul>
         </Panel>
-        <Panel flush>
-          <div className="grid grid-cols-2 gap-x-6 gap-y-6 p-4 md:grid-cols-4 md:divide-x md:divide-line-subtle [&>*]:md:pl-6 [&>*:first-child]:md:pl-0">
-            {statEntries(payload, now).map((entry) => (
-              <Stat key={entry.label} label={entry.label} value={entry.value} />
-            ))}
-          </div>
-        </Panel>
+        <OverviewStatsPanel payload={payload} generatedAt={bootstrap.generatedAt} />
         {rates ? (
           <Panel
             title="各题通过率"
@@ -441,7 +486,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
       <aside className="flex flex-col gap-4">
         <Panel title="快捷入口">
           <div className="flex flex-col gap-1">
-            {quickTargets(payload).map((target) => (
+            {targets.map((target) => (
               <QuickLinkControl key={target.label} target={target} onNavigateTab={onNavigateTab} />
             ))}
           </div>
@@ -454,7 +499,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
             </Button>
           )}
         >
-          <DescriptionList items={infoItems(payload.container, bootstrap.locale)} />
+          <DescriptionList items={info} />
         </Panel>
       </aside>
     </div>

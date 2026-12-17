@@ -20,21 +20,39 @@ function useSignatureInput(ref: RefObject<HTMLCanvasElement | null>, disabled: b
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('浏览器无法创建签名画板');
     let active: { type: 'pointer' | 'touch'; id: number } | null = null;
-    const begin = (clientX: number, clientY: number) => {
-      const rect = canvas.getBoundingClientRect();
-      const point = signaturePoint(rect, clientX, clientY, rotated);
-      ctx.beginPath();
-      ctx.moveTo(point.x, point.y);
+    let cachedRect: DOMRect | null = null;
+    let prevPoint: { x: number; y: number } | null = null;
+    const applyStrokeStyle = (rect: Pick<DOMRect, 'width' | 'height'>) => {
       ctx.lineWidth = (2 * WIDTH) / (rotated ? rect.height : rect.width);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       // Exported handwriting is always black on transparent, independent of theme.
       ctx.strokeStyle = 'black';
     };
+    const invalidateRect = () => {
+      cachedRect = null;
+    };
+    const resetStroke = () => {
+      active = null;
+      prevPoint = null;
+      cachedRect = null;
+    };
+    const begin = (clientX: number, clientY: number) => {
+      cachedRect = canvas.getBoundingClientRect();
+      prevPoint = signaturePoint(cachedRect, clientX, clientY, rotated);
+      applyStrokeStyle(cachedRect);
+    };
     const move = (clientX: number, clientY: number) => {
-      const point = signaturePoint(canvas.getBoundingClientRect(), clientX, clientY, rotated);
+      const remeasured = cachedRect === null;
+      const rect = cachedRect ?? (cachedRect = canvas.getBoundingClientRect());
+      if (remeasured) applyStrokeStyle(rect);
+      const point = signaturePoint(rect, clientX, clientY, rotated);
+      const from = prevPoint ?? point;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
       ctx.lineTo(point.x, point.y);
       ctx.stroke();
+      prevPoint = point;
       onChange(true);
     };
     const down = (event: globalThis.PointerEvent) => {
@@ -50,7 +68,7 @@ function useSignatureInput(ref: RefObject<HTMLCanvasElement | null>, disabled: b
       if (active?.type === 'pointer' && active.id === event.pointerId) move(event.clientX, event.clientY);
     };
     const pointerEnd = (event: globalThis.PointerEvent) => {
-      if (active?.type === 'pointer' && active.id === event.pointerId) active = null;
+      if (active?.type === 'pointer' && active.id === event.pointerId) resetStroke();
     };
     const touchStart = (event: TouchEvent) => {
       event.preventDefault();
@@ -67,7 +85,7 @@ function useSignatureInput(ref: RefObject<HTMLCanvasElement | null>, disabled: b
     };
     const touchEnd = (event: TouchEvent) => {
       event.preventDefault();
-      if (active?.type === 'touch' && Array.from(event.changedTouches).some((item) => item.identifier === active?.id)) active = null;
+      if (active?.type === 'touch' && Array.from(event.changedTouches).some((item) => item.identifier === active?.id)) resetStroke();
     };
     canvas.addEventListener('pointerdown', down);
     canvas.addEventListener('pointermove', pointerMove);
@@ -78,7 +96,10 @@ function useSignatureInput(ref: RefObject<HTMLCanvasElement | null>, disabled: b
     canvas.addEventListener('touchmove', touchMove, { passive: false });
     canvas.addEventListener('touchend', touchEnd, { passive: false });
     canvas.addEventListener('touchcancel', touchEnd, { passive: false });
+    window.addEventListener('resize', invalidateRect, { passive: true });
+    window.addEventListener('scroll', invalidateRect, { capture: true, passive: true });
     return () => {
+      resetStroke();
       canvas.removeEventListener('pointerdown', down);
       canvas.removeEventListener('pointermove', pointerMove);
       canvas.removeEventListener('pointerup', pointerEnd);
@@ -88,6 +109,8 @@ function useSignatureInput(ref: RefObject<HTMLCanvasElement | null>, disabled: b
       canvas.removeEventListener('touchmove', touchMove);
       canvas.removeEventListener('touchend', touchEnd);
       canvas.removeEventListener('touchcancel', touchEnd);
+      window.removeEventListener('resize', invalidateRect);
+      window.removeEventListener('scroll', invalidateRect, true);
     };
   }, [ref, disabled, rotated, onChange]);
 }

@@ -30,12 +30,19 @@ export function StudentRosterActions({
   showInviteToken?: boolean;
 }) {
   const [editOpen, setEditOpen] = useState(false);
+  const [editMounted, setEditMounted] = useState(false);
   const bound = !!(student.boundUserId && student.boundUserId > 0);
 
   return (
     <>
       <TableActions className="flex-wrap">
-        <TableAction onClick={() => setEditOpen(true)} icon={Pencil}>
+        <TableAction
+          onClick={() => {
+            setEditMounted(true);
+            setEditOpen(true);
+          }}
+          icon={Pencil}
+        >
           编辑
         </TableAction>
         {bound ? (
@@ -76,7 +83,9 @@ export function StudentRosterActions({
           </>
         )}
       </TableActions>
-      <EditStudentDialog open={editOpen} onClose={() => setEditOpen(false)} student={student} returnTo={returnTo} />
+      {editMounted ? (
+        <EditStudentDialog open={editOpen} onClose={() => setEditOpen(false)} student={student} returnTo={returnTo} />
+      ) : null}
     </>
   );
 }
@@ -168,6 +177,11 @@ export function RenameEntityDialog({
   fieldLabel: string;
 }) {
   const [name, setName] = useState(currentName);
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) {
+    setMounted(true);
+  }
+  if (!mounted) return null;
   return (
     <Dialog
       open={open}

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Compartment } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CollectHomeBlock } from '../src/components/collect-home-block';
@@ -166,5 +167,66 @@ describe('frontend performance guards', () => {
       </BootstrapProvider>,
     );
     expect(await screen.findByText('404')).toBeInTheDocument();
+  });
+
+  it('caches KryptonIDE typography EditorView.theme modules across remounts and repeated font-size toggles', () => {
+    // Warm the default theme cache once before asserting zero additional StyleModule allocations.
+    const warm = render(
+      <KryptonIDE
+        mode="readonly"
+        teamReadOnlyView
+        langs={['cc.cc17']}
+        defaultCode="int main() { return 0; }"
+        minHeight={120}
+      />,
+    );
+    warm.unmount();
+
+    const themeSpy = vi.spyOn(EditorView, 'theme');
+    const styleCountAfterWarm = document.head.querySelectorAll('style').length;
+
+    // Repeated mount/unmount with the same normalized typography reuses cached themes.
+    for (let i = 0; i < 4; i++) {
+      const view = render(
+        <KryptonIDE
+          mode="readonly"
+          teamReadOnlyView
+          langs={['cc.cc17']}
+          defaultCode={`int main() { return ${i}; }`}
+          minHeight={120}
+        />,
+      );
+      view.unmount();
+    }
+    expect(themeSpy).not.toHaveBeenCalled();
+    expect(document.head.querySelectorAll('style').length).toBe(styleCountAfterWarm);
+
+    // Toggling font size up and back down allocates at most once per unseen size, never repeatedly.
+    const toggleView = render(
+      <KryptonIDE
+        mode="readonly"
+        teamReadOnlyView
+        langs={['cc.cc17']}
+        defaultCode="int main() { return 0; }"
+        minHeight={120}
+      />,
+    );
+    const zoomIn = screen.getByRole('button', { name: '放大只读代码字号' });
+    const zoomOut = screen.getByRole('button', { name: '缩小只读代码字号' });
+
+    fireEvent.click(zoomIn); // 14 -> 15 (allocates at most once)
+    const callsAfterFirstZoomIn = themeSpy.mock.calls.length;
+    const styleCountAfterFirstZoomIn = document.head.querySelectorAll('style').length;
+    expect(callsAfterFirstZoomIn).toBeLessThanOrEqual(1);
+
+    fireEvent.click(zoomOut); // 15 -> 14 (cached)
+    fireEvent.click(zoomIn); // 14 -> 15 (cached)
+    fireEvent.click(zoomOut); // 15 -> 14 (cached)
+    fireEvent.click(zoomIn); // 14 -> 15 (cached)
+    fireEvent.click(zoomOut); // 15 -> 14 (cached)
+
+    expect(themeSpy).toHaveBeenCalledTimes(callsAfterFirstZoomIn);
+    expect(document.head.querySelectorAll('style').length).toBe(styleCountAfterFirstZoomIn);
+    toggleView.unmount();
   });
 });

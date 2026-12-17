@@ -1,5 +1,5 @@
 import { isRecord } from '@hydrooj/common';
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowRight, Calendar, Compass, MessageSquare } from 'lucide-react';
 import { AnnouncementHomeBlock } from '@/components/announcement-home-block';
 import { CollectHomeBlock } from '@/components/collect-home-block';
@@ -16,7 +16,7 @@ import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { scheduleClockTarget, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import {
   parseStudentCalendar,
@@ -38,6 +38,7 @@ const UPCOMING_LIMIT = 3;
 const SETS_FAILED = '题目集暂时不能查看。';
 const CALENDAR_FAILED = '本周安排暂时不能查看。';
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+const EMPTY_CONTEST_ROWS: readonly ContestRow[] = [];
 
 type PracticeTab = 'recent' | 'starred';
 
@@ -277,7 +278,79 @@ function RemainText({ ms, warn }: { ms: number; warn: boolean }) {
   );
 }
 
-function FocusCard({ row, now }: { row: ContestRow; now: number }) {
+function LiveRemainText({
+  clock,
+  targetMs,
+  warn,
+  onReach,
+}: {
+  clock: ExamServerClock;
+  targetMs: number;
+  warn: boolean;
+  onReach: () => void;
+}) {
+  const [now, setNow] = useState(() => clock.now());
+  const onReachRef = useRef(onReach);
+  onReachRef.current = onReach;
+
+  useEffect(() => {
+    let cancelled = false;
+    let cancelPending: (() => void) | null = null;
+
+    const arm = () => {
+      if (cancelled) return;
+      const current = clock.now();
+      setNow((prev) => (prev === current ? prev : current));
+      const rem = targetMs - current;
+      if (rem <= 0) {
+        onReachRef.current();
+        return;
+      }
+      if (rem <= DAY_MS) {
+        const id = setInterval(() => {
+          if (cancelled) return;
+          const next = clock.now();
+          setNow(next);
+          if (next >= targetMs) {
+            clearInterval(id);
+            cancelPending = null;
+            onReachRef.current();
+          }
+        }, 1000);
+        cancelPending = () => clearInterval(id);
+        return;
+      }
+      const delayToBoundary = (rem % HOUR_MS) + 1;
+      const delayToDay = rem - DAY_MS + 1;
+      const delay = Math.max(1, Math.min(delayToBoundary, delayToDay));
+      cancelPending = scheduleClockTarget(clock, current + delay, () => {
+        cancelPending = null;
+        arm();
+      });
+    };
+
+    arm();
+    return () => {
+      cancelled = true;
+      cancelPending?.();
+      cancelPending = null;
+    };
+  }, [clock, targetMs]);
+
+  return <RemainText ms={targetMs - now} warn={warn} />;
+}
+
+function FocusCard({
+  row,
+  now,
+  clock,
+  onScheduleChange,
+}: {
+  row: ContestRow;
+  now: number;
+  clock: ExamServerClock;
+  onScheduleChange: () => void;
+}) {
   const view = studentSetRowView(row, now);
   const action = requireAction(row, view);
   const deadline = instant(deadlineIso(row), `${row.id} deadline`);
@@ -296,7 +369,7 @@ function FocusCard({ row, now }: { row: ContestRow; now: number }) {
       </div>
       <p className="min-w-0 text-xl font-semibold tracking-tight text-fg">{row.title}</p>
       <div>
-        <RemainText ms={remain} warn={urgent} />
+        <LiveRemainText clock={clock} targetMs={deadline} warn={urgent} onReach={onScheduleChange} />
         <p className="text-sm text-fg-muted">{`后截止 · ${relativeDay(deadline, now)} ${clockOf(deadline)}`}</p>
       </div>
       {progressText === '' ? null : (
@@ -317,11 +390,15 @@ function FocusCard({ row, now }: { row: ContestRow; now: number }) {
 function EmptyFocus({
   next,
   now,
+  clock,
   setsUrl,
+  onScheduleChange,
 }: {
   next: ContestRow | null;
   now: number;
+  clock: ExamServerClock;
   setsUrl: string;
+  onScheduleChange: () => void;
 }) {
   const begin = next === null ? null : instant(next.beginAt, `${next.id} begin`);
   return (
@@ -332,7 +409,12 @@ function EmptyFocus({
       ) : (
         <>
           <p className="text-sm text-fg-muted">{`下一项是「${next.title}」，${relativeDay(begin, now)} ${clockOf(begin)} 开始。`}</p>
-          <RemainText ms={begin - now} warn={begin - now > 0 && begin - now <= DAY_MS} />
+          <LiveRemainText
+            clock={clock}
+            targetMs={begin}
+            warn={begin - now > 0 && begin - now <= DAY_MS}
+            onReach={onScheduleChange}
+          />
           <p className="text-sm text-fg-muted">后开始</p>
         </>
       )}
@@ -380,21 +462,23 @@ function SideList({ title, rows, now }: { title: string; rows: readonly ContestR
 }
 
 function WeekStrip({ rows, now, setsUrl }: { rows: readonly ContestRow[]; now: number; setsUrl: string }) {
-  const start = schoolWeekStart(now);
-  const today = shanghaiParts(now);
-  const days = Array.from({ length: 7 }, (_, index) => {
-    const at = start + index * DAY_MS;
-    const parts = shanghaiParts(at);
-    const isToday = parts.year === today.year && parts.month === today.month && parts.day === today.day;
-    const events = eventsOnDay(rows, at, at + DAY_MS, now);
-    return {
-      at,
-      parts,
-      isToday,
-      events,
-      name: isToday ? '今天' : weekdayName(parts.weekday),
-    };
-  });
+  const days = useMemo(() => {
+    const start = schoolWeekStart(now);
+    const today = shanghaiParts(now);
+    return Array.from({ length: 7 }, (_, index) => {
+      const at = start + index * DAY_MS;
+      const parts = shanghaiParts(at);
+      const isToday = parts.year === today.year && parts.month === today.month && parts.day === today.day;
+      const events = eventsOnDay(rows, at, at + DAY_MS, now);
+      return {
+        at,
+        parts,
+        isToday,
+        events,
+        name: isToday ? '今天' : weekdayName(parts.weekday),
+      };
+    });
+  }, [rows, now]);
   return (
     <div className="grid grid-cols-7 gap-1 border-t border-line-subtle pt-3" aria-label="本周">
       {days.map((day) => {
@@ -439,20 +523,84 @@ function WeekStrip({ rows, now, setsUrl }: { rows: readonly ContestRow[]; now: n
   );
 }
 
+function nextScheduleTransition(
+  running: readonly ContestRow[],
+  upcoming: readonly ContestRow[],
+  now: number,
+): number | null {
+  let earliest: number | null = null;
+  const consider = (at: number) => {
+    if (at <= now) return;
+    if (earliest === null || at < earliest) earliest = at;
+  };
+  for (const row of running) {
+    const deadline = instant(deadlineIso(row), `${row.id} deadline`);
+    consider(deadline);
+    consider(deadline - DAY_MS);
+    consider(instant(row.endAt, `${row.id} end`));
+  }
+  for (const row of upcoming) {
+    const begin = instant(row.beginAt, `${row.id} begin`);
+    consider(begin);
+    consider(begin - DAY_MS);
+  }
+  return earliest;
+}
+
 function InProgressPanel({
-  now,
+  clock,
   setsUrl,
   sets,
   calendar,
 }: {
-  now: number;
+  clock: ExamServerClock;
   setsUrl: string;
   sets: Load<ContestRow[]>;
   calendar: Load<ContestRow[]>;
 }) {
-  if (sets.status === 'loading' && calendar.status === 'loading') return null;
-  const { running, upcoming } = homeSchedule(sets.status === 'ready' ? sets.data : [], now);
+  const [scheduleNow, setScheduleNow] = useState(() => clock.now());
+  const prevClockRef = useRef(clock);
+  if (prevClockRef.current !== clock) {
+    prevClockRef.current = clock;
+    setScheduleNow(clock.now());
+  }
+  const refreshSchedule = useCallback(() => {
+    setScheduleNow(clock.now());
+  }, [clock]);
+
+  const setsRows = sets.status === 'ready' ? sets.data : EMPTY_CONTEST_ROWS;
+  const { running, upcoming } = useMemo(
+    () => homeSchedule(setsRows, scheduleNow),
+    [setsRows, scheduleNow],
+  );
   const [focus, ...rest] = running;
+  const activeLeafTargetMs = useMemo(() => {
+    if (sets.status !== 'ready') return null;
+    if (focus) return instant(deadlineIso(focus), `${focus.id} deadline`);
+    if (upcoming[0]) return instant(upcoming[0].beginAt, `${upcoming[0].id} begin`);
+    return null;
+  }, [sets.status, focus, upcoming]);
+
+  const nextTransitionMs = useMemo(() => {
+    if (sets.status !== 'ready') return null;
+    const candidate = nextScheduleTransition(running, upcoming, scheduleNow);
+    if (candidate === null) return null;
+    if (
+      activeLeafTargetMs !== null
+      && candidate === activeLeafTargetMs
+      && activeLeafTargetMs - scheduleNow <= DAY_MS
+    ) {
+      return null;
+    }
+    return candidate;
+  }, [sets.status, running, upcoming, scheduleNow, activeLeafTargetMs]);
+
+  useEffect(() => {
+    if (nextTransitionMs === null) return undefined;
+    return scheduleClockTarget(clock, nextTransitionMs, refreshSchedule);
+  }, [clock, nextTransitionMs, refreshSchedule]);
+
+  if (sets.status === 'loading' && calendar.status === 'loading') return null;
   return (
     <Panel
       title={sets.status === 'ready' ? `正在进行 ${running.length} 项` : '正在进行'}
@@ -462,17 +610,27 @@ function InProgressPanel({
       {sets.status === 'ready' ? (
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="min-w-0">
-            {focus ? <FocusCard row={focus} now={now} /> : <EmptyFocus next={upcoming[0] ?? null} now={now} setsUrl={setsUrl} />}
+            {focus ? (
+              <FocusCard row={focus} now={scheduleNow} clock={clock} onScheduleChange={refreshSchedule} />
+            ) : (
+              <EmptyFocus
+                next={upcoming[0] ?? null}
+                now={scheduleNow}
+                clock={clock}
+                setsUrl={setsUrl}
+                onScheduleChange={refreshSchedule}
+              />
+            )}
           </div>
           <div className="flex min-w-0 flex-col gap-3">
             {rest.length === 0 && upcoming.length === 0 ? <p className="text-sm text-fg-muted">近一周没有其它安排</p> : null}
-            <SideList title="也在进行" rows={rest} now={now} />
-            <SideList title="即将开始" rows={upcoming} now={now} />
+            <SideList title="也在进行" rows={rest} now={scheduleNow} />
+            <SideList title="即将开始" rows={upcoming} now={scheduleNow} />
           </div>
         </div>
       ) : null}
       {calendar.status === 'error' ? <Alert tone="danger">{calendar.message}</Alert> : null}
-      {calendar.status === 'ready' ? <WeekStrip rows={calendar.data} now={now} setsUrl={setsUrl} /> : null}
+      {calendar.status === 'ready' ? <WeekStrip rows={calendar.data} now={scheduleNow} setsUrl={setsUrl} /> : null}
     </Panel>
   );
 }
@@ -518,18 +676,19 @@ function PracticeList({ problems, detailUrl }: { problems: readonly ProblemRef[]
 
 export function StudentHomePage() {
   const bs = useBootstrap();
-  const now = useExamNow(bs.generatedAt);
+  const clock = useExamClock(bs.generatedAt);
+  const initialNow = useMemo(() => clock.now(), [clock]);
   const signedIn = bs.user.signedIn;
   const canSearch = bs.user.canBrowseProblemBank === true;
-  const parts = shanghaiParts(now);
+  const parts = useMemo(() => shanghaiParts(initialNow), [initialNow]);
   const dateText = `${parts.month}月${parts.day}日 ${weekdayName(parts.weekday)}`;
   const meta = signedIn ? `${greetingFor(parts.hour)}，${bs.user.name} · ${dateText}` : dateText;
   const setsUrl = bs.urls.training;
-  const weekStart = schoolWeekStart(now);
+  const weekStart = useMemo(() => schoolWeekStart(initialNow), [initialNow]);
   const domainId = bs.domain.id;
-  const { sections, errors: sectionErrors } = readHomeSections(bs.page.data);
-  const recent = readProblemSection(sections, 'recent_problems');
-  const starred = readProblemSection(sections, 'starred_problems');
+  const { sections, errors: sectionErrors } = useMemo(() => readHomeSections(bs.page.data), [bs.page.data]);
+  const recent = useMemo(() => readProblemSection(sections, 'recent_problems'), [sections]);
+  const starred = useMemo(() => readProblemSection(sections, 'starred_problems'), [sections]);
   const [practiceTab, setPracticeTab] = useState<PracticeTab>('recent');
   const [query, setQuery] = useState('');
   const [sets, setSets] = useState<Load<ContestRow[]>>({ status: 'loading' });
@@ -558,11 +717,13 @@ export function StudentHomePage() {
 
   const keyword = query.trim().toLowerCase();
   const practiceRecord = practiceTab === 'recent' ? recent : starred;
-  const practiceSource = practiceRecord ?? [];
-  const practiceRows = (keyword === ''
-    ? practiceSource
-    : practiceSource.filter((problem) => problem.docId.toLowerCase().includes(keyword) || problem.title.toLowerCase().includes(keyword))
-  ).slice(0, PRACTICE_LIMIT);
+  const practiceRows = useMemo(() => {
+    const practiceSource = practiceRecord ?? [];
+    return (keyword === ''
+      ? practiceSource
+      : practiceSource.filter((problem) => problem.docId.toLowerCase().includes(keyword) || problem.title.toLowerCase().includes(keyword))
+    ).slice(0, PRACTICE_LIMIT);
+  }, [practiceRecord, keyword]);
   const practiceEmpty = keyword === ''
     ? (practiceTab === 'recent' ? '还没有最近做过的题' : '还没有收藏的题')
     : '没有匹配的题目';
@@ -606,7 +767,7 @@ export function StudentHomePage() {
       />
 
       {signedIn
-        ? <InProgressPanel now={now} setsUrl={setsUrl} sets={sets} calendar={calendar} />
+        ? <InProgressPanel clock={clock} setsUrl={setsUrl} sets={sets} calendar={calendar} />
         : <GuestPrompt login={bs.urls.login} register={bs.urls.register} />}
 
       <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">

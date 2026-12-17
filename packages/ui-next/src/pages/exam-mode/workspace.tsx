@@ -12,6 +12,7 @@
  * true, we show a banner explaining "this is preview, no Vigil session
  * created" and disable any action button that would write data.
  */
+import { useEffect, useMemo, useState } from 'react';
 import { BookOpen, ChevronRight, Clock, Code, ListChecks, MessageCircle, Printer, Trophy, Users } from 'lucide-react';
 import { ExamHomeShell } from '@/components/layout/exam-shell';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -24,7 +25,7 @@ import { StatusDot } from '@/components/ui/display';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { getContestProblemStatus } from '@/lib/contest-exam-display';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { scheduleClockTarget, useExamClock } from '@/lib/exam-server-clock';
 
 function getAlphabeticId(index: number) {
   if (index < 0) return '?';
@@ -76,6 +77,40 @@ const RULE_LABEL: Record<string, string> = {
   homework: '作业',
 };
 
+type WorkspacePhase = 'not_started' | 'in_window' | 'ended' | 'unknown';
+
+function workspacePhaseAt(now: number, begin: number, end: number): WorkspacePhase {
+  if (Number.isFinite(begin) && now < begin) return 'not_started';
+  if (Number.isFinite(begin) && Number.isFinite(end) && begin <= now && now < end) return 'in_window';
+  if (Number.isFinite(end) && now >= end) return 'ended';
+  return 'unknown';
+}
+
+function useWorkspacePhase(generatedAt: string, beginAt: string, endAt: string): WorkspacePhase {
+  const clock = useExamClock(generatedAt);
+  const begin = useMemo(() => new Date(beginAt).getTime(), [beginAt]);
+  const end = useMemo(() => new Date(endAt).getTime(), [endAt]);
+  const [phase, setPhase] = useState<WorkspacePhase>(() => workspacePhaseAt(clock.now(), begin, end));
+
+  useEffect(() => {
+    const current = workspacePhaseAt(clock.now(), begin, end);
+    setPhase(current);
+    if (current === 'not_started' && Number.isFinite(begin)) {
+      return scheduleClockTarget(clock, begin, () => {
+        setPhase(workspacePhaseAt(clock.now(), begin, end));
+      });
+    }
+    if (current === 'in_window' && Number.isFinite(end)) {
+      return scheduleClockTarget(clock, end, () => {
+        setPhase(workspacePhaseAt(clock.now(), begin, end));
+      });
+    }
+    return undefined;
+  }, [clock, begin, end, phase]);
+
+  return phase;
+}
+
 export function ContestWorkspaceContent() {
   const bs = useBootstrap();
   const data = bs.page.data as WorkspaceData;
@@ -96,12 +131,10 @@ export function ContestWorkspaceContent() {
   const adminPreview = previewMode || teamContext?.teamRole === 'admin_preview';
 
   const ruleLabel = RULE_LABEL[tdoc.rule] || tdoc.rule;
-  const now = useExamNow(bs.generatedAt);
-  const begin = new Date(tdoc.beginAt).getTime();
-  const end = new Date(tdoc.endAt).getTime();
-  const inWindow = begin <= now && now < end;
-  const notStarted = now < begin;
-  const ended = now >= end;
+  const phase = useWorkspacePhase(bs.generatedAt, tdoc.beginAt, tdoc.endAt);
+  const inWindow = phase === 'in_window';
+  const notStarted = phase === 'not_started';
+  const ended = phase === 'ended';
 
   return (
     <div className="space-y-6">

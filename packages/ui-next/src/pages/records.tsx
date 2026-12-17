@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -1177,6 +1177,17 @@ function readRecordStatusPayload(value: unknown): {
   };
 }
 
+const NON_RECOVERABLE_EXAM_POLL_STATUSES = new Set([401, 403, 404]);
+
+function isExamRecordJudging(
+  record: Pick<RecordDocument, 'judging' | 'status'>,
+  statusVisible: boolean,
+): boolean {
+  return typeof record.judging === 'boolean'
+    ? record.judging
+    : statusVisible && !isTerminalJudgeStatus(record.status);
+}
+
 function ExamRecordStatus({
   visible,
   rdoc,
@@ -1316,36 +1327,79 @@ export function RecordDetailPage() {
     disabled: !rdoc._id || detailMode === 'exam-code',
   });
 
+  const examPollSeqRef = useRef(0);
+  const examStatusVisibleRef = useRef(examRecordStatusVisible);
+  examStatusVisibleRef.current = examRecordStatusVisible;
+  const isExamJudging = detailMode === 'exam-code' && isExamRecordJudging(rdoc, examRecordStatusVisible);
+
   useEffect(() => {
-    if (detailMode !== 'exam-code') return undefined;
-    const judging = typeof rdoc.judging === 'boolean'
-      ? rdoc.judging
-      : examRecordStatusVisible && !isTerminalJudgeStatus(rdoc.status);
-    if (!judging) return undefined;
+    if (!isExamJudging) return undefined;
     let stopped = false;
+    let inFlight = false;
+    let timer: number | undefined;
+    let activeController: AbortController | null = null;
+
+    const scheduleNext = () => {
+      if (stopped || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void refresh();
+      }, 2000);
+    };
+
     const refresh = async () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      const seq = ++examPollSeqRef.current;
+      const controller = new AbortController();
+      activeController = controller;
       try {
         const response = await fetchHydroResponse(recordUrl, {
           headers: { Accept: 'application/json' },
           credentials: 'same-origin',
+          signal: controller.signal,
         });
-        if (!response.ok || stopped) return;
+        if (stopped || controller.signal.aborted || seq !== examPollSeqRef.current) return;
+        if (NON_RECOVERABLE_EXAM_POLL_STATUSES.has(response.status)) {
+          stopped = true;
+          console.warn('[RecordDetailPage] Exam record polling stopped on non-recoverable status', {
+            recordUrl,
+            status: response.status,
+          });
+          return;
+        }
+        if (!response.ok) return;
         const next = readRecordStatusPayload(await response.json());
-        if (!next || stopped) return;
+        if (!next || stopped || controller.signal.aborted || seq !== examPollSeqRef.current) return;
+        const nextStatusVisible = next.statusVisible ?? examStatusVisibleRef.current;
         setRdoc((current) => ({ ...current, ...next.rdoc }));
         if (next.statusVisible !== undefined) setExamRecordStatusVisible(next.statusVisible);
-      } catch {
+        if (!isExamRecordJudging(next.rdoc, nextStatusVisible)) {
+          stopped = true;
+        }
+      } catch (error) {
+        if (stopped || controller.signal.aborted || seq !== examPollSeqRef.current) return;
+        if (error instanceof Error && error.name === 'AbortError') return;
         // The next tick retries. A failed refresh must not wipe the status already shown.
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
+        if (!stopped) scheduleNext();
       }
     };
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 2000);
+
+    scheduleNext();
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      examPollSeqRef.current += 1;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+      activeController?.abort();
+      activeController = null;
     };
-  }, [examRecordStatusVisible, detailMode, rdoc.status, rdoc.judging, recordUrl]);
+  }, [isExamJudging, recordUrl]);
 
   const handleCopyCode = async () => {
     try {

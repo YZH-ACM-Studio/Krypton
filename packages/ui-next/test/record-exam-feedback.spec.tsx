@@ -6,8 +6,12 @@ import { RecordDetailPage } from '../src/pages/records';
 const RID = '507f1f77bcf86cd799439011';
 const RECORD_URL = `/exam-mode/set-1/record/${RID}`;
 
-function renderExamRecord(record: Record<string, unknown>, statusVisible = false) {
-  const bootstrap: KryptonBootstrap = {
+function makeExamBootstrap(
+  record: Record<string, unknown>,
+  statusVisible = false,
+  recordUrlTemplate = '/exam-mode/set-1/record/__RID__',
+): KryptonBootstrap {
+  return {
     appName: 'Krypton',
     siteName: 'Krypton OJ',
     locale: 'zh-CN',
@@ -20,7 +24,7 @@ function renderExamRecord(record: Record<string, unknown>, statusVisible = false
     page: {
       templateName: 'record_detail.html',
       data: {
-        examMode: { urls: { record: '/exam-mode/set-1/record/__RID__', problem: '/paper/set-1/problem/__PID__', records: '/exam-mode/set-1/records' } },
+        examMode: { urls: { record: recordUrlTemplate, problem: '/paper/set-1/problem/__PID__', records: '/exam-mode/set-1/records' } },
         examRecordStatusVisible: statusVisible,
         examRecordDownloadAvailable: false,
         pdoc: { title: '程序填空', config: { type: 'default', maxScore: 100 } },
@@ -29,14 +33,17 @@ function renderExamRecord(record: Record<string, unknown>, statusVisible = false
       },
     },
   };
-  return render(<BootstrapProvider bootstrap={bootstrap}><RecordDetailPage /></BootstrapProvider>);
+}
+
+function renderExamRecord(record: Record<string, unknown>, statusVisible = false) {
+  return render(<BootstrapProvider bootstrap={makeExamBootstrap(record, statusVisible)}><RecordDetailPage /></BootstrapProvider>);
 }
 
 describe('exam record feedback projection', () => {
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     fetchMock.mockReset();
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -44,6 +51,7 @@ describe('exam record feedback projection', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('renders an explicitly public zero score while the verdict is hidden', () => {
@@ -63,7 +71,9 @@ describe('exam record feedback projection', () => {
     await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(screen.getByText('40')).toBeVisible();
     expect(fetchMock).toHaveBeenNthCalledWith(1, RECORD_URL, {
-      headers: { Accept: 'application/json' }, credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+      signal: expect.any(AbortSignal),
     });
     await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(screen.getByText('80')).toBeVisible();
@@ -175,5 +185,129 @@ describe('exam record feedback projection', () => {
     expect(screen.getByRole('link', { name: '选择题一' })).toHaveAttribute('href', '/paper/set-1?section=problems&q=1001');
     expect(screen.queryByText('240001')).not.toBeInTheDocument();
     expect(screen.queryByText('张三')).not.toBeInTheDocument();
+  });
+
+  it('serializes in-flight exam record polls with a chained timer instead of overlapping requests', async () => {
+    let resolveFirst!: (value: Response) => void;
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rdoc: { score: 100, judging: false } })));
+
+    renderExamRecord({ score: 0, judging: true });
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(new Response(JSON.stringify({ rdoc: { score: 40, judging: true } })));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('40')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(1999));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('100')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts an in-flight exam record poll and cancels pending timers on unmount', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let resolveFirst!: (value: Response) => void;
+    fetchMock.mockImplementationOnce((_input, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => { resolveFirst = resolve; });
+    });
+
+    const view = renderExamRecord({ score: 10, judging: true });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    view.unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveFirst(new Response(JSON.stringify({ rdoc: { score: 90, judging: true } })));
+      await Promise.resolve();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards out-of-order late exam poll responses using the monotonic request sequence', async () => {
+    let resolveStale!: (value: Response) => void;
+    let staleSignal: AbortSignal | undefined;
+    fetchMock
+      .mockImplementationOnce((_input, init) => {
+        staleSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => { resolveStale = resolve; });
+      })
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rdoc: { score: 90, judging: false } })));
+
+    const view = renderExamRecord({ score: 0, judging: true }, false);
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <BootstrapProvider bootstrap={makeExamBootstrap({ score: 0, judging: true }, false, '/exam-mode/set-2/record/__RID__')}>
+        <RecordDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(staleSignal?.aborted).toBe(true);
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('90')).toBeVisible();
+
+    // Even if a transport ignores AbortSignal and resolves late, the stale seq is dropped.
+    await act(async () => {
+      resolveStale(new Response(JSON.stringify({ rdoc: { score: 15, judging: true } })));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('90')).toBeVisible();
+    expect(screen.queryByText('15')).not.toBeInTheDocument();
+
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([401, 403, 404])('stops exam record polling cleanly on HTTP %i without wiping displayed score', async (status) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'denied' } }), { status }));
+
+    renderExamRecord({ score: 40, judging: true });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('40')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries exam record polling after a transient HTTP 500 without wiping displayed score', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('Internal Server Error', { status: 500 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rdoc: { score: 85, judging: false } })));
+
+    renderExamRecord({ score: 40, judging: true });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('40')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('85')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

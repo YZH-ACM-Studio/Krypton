@@ -157,6 +157,7 @@ function TableActionForm({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const [dialogMounted, setDialogMounted] = useState(false);
   const formRef = useRef<HTMLFormElement | null>(null);
   return (
     <>
@@ -169,6 +170,7 @@ function TableActionForm({
         onSubmit={(event) => {
           if (confirm && !open) {
             event.preventDefault();
+            setDialogMounted(true);
             setOpen(true);
           }
         }}
@@ -186,7 +188,7 @@ function TableActionForm({
           {children}
         </Button>
       </form>
-      {confirm ? (
+      {confirm && dialogMounted ? (
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent size="sm">
             <DialogHeader>

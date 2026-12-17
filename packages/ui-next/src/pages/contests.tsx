@@ -1,5 +1,5 @@
 import { practiceScoreText, type PracticeScore } from '@/lib/scoreboard-practice';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { readProblemCounts } from '@/lib/scoreboard-problem-counts';
 import {
   ArrowRight,
@@ -196,7 +196,7 @@ function contestState(c: ContestDoc) {
   const end = toDate(c.endAt)?.getTime() || 0;
   if (!begin || !end) return { label: '待发布', phase: 'draft' as const };
   if (now < begin) return { label: '即将开始', phase: 'upcoming' as const };
-  if (now > end) return { label: '已结束', phase: 'ended' as const };
+  if (now >= end) return { label: '已结束', phase: 'ended' as const };
   return { label: '进行中', phase: 'running' as const };
 }
 
@@ -235,12 +235,27 @@ function teamWorkspaceUrl(c: ContestDoc): string {
   return `/contest/${encodeURIComponent(String(c.docId))}/teams`;
 }
 
-/** Live countdown that re-renders every second while the contest matters. */
-function useCountdown(target: number | null) {
+/** Live countdown that re-renders every second while the contest matters, and stops immediately once expired. */
+function useCountdown(target: number | null, onReach?: () => void) {
   const [now, setNow] = useState(() => Date.now());
+  const onReachRef = useRef(onReach);
+  onReachRef.current = onReach;
   useEffect(() => {
     if (!target) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
+    const current = Date.now();
+    if (target - current <= 0) {
+      setNow((prev) => (target - prev <= 0 ? prev : current));
+      onReachRef.current?.();
+      return;
+    }
+    const t = setInterval(() => {
+      const next = Date.now();
+      setNow(next);
+      if (target - next <= 0) {
+        clearInterval(t);
+        onReachRef.current?.();
+      }
+    }, 1000);
     return () => clearInterval(t);
   }, [target]);
   if (!target) return null;
@@ -289,13 +304,16 @@ function CountdownStrip({
   phase,
   beginAt,
   endAt,
-  cd,
+  onTargetReached,
 }: {
   phase: ReturnType<typeof contestState>['phase'];
   beginAt: number;
   endAt: number;
-  cd: ReturnType<typeof useCountdown>;
+  onTargetReached?: () => void;
 }) {
+  const countdownTarget = phase === 'upcoming' ? beginAt : phase === 'running' ? endAt : null;
+  const liveCd = useCountdown(countdownTarget, onTargetReached);
+  const cd = liveCd || (phase === 'ended' ? { expired: true, days: 0, hours: 0, minutes: 0, seconds: 0, total: 0 } : null);
   const isRunning = phase === 'running';
   const isUpcoming = phase === 'upcoming';
   const progress = countdownProgress(phase, beginAt, endAt);
@@ -612,9 +630,13 @@ function RuleBadge({ rule }: { rule?: string }) {
 
 const CONTEST_CARD = 'group flex h-full flex-col gap-3 rounded-lg border border-line bg-surface p-4 shadow-xs transition-[border-color,box-shadow] duration-(--dur-2) hover:border-line-strong hover:shadow-sm';
 
+function RunningCountdown({ endAt }: { endAt: number }) {
+  const cd = useCountdown(endAt);
+  return <>剩余 {fmtCountdown(cd)}</>;
+}
+
 function RunningContestCard({ c, bs, tsdict }: { c: ContestDoc; bs: ReturnType<typeof useBootstrap>; tsdict: Record<string, ContestStatusDoc> }) {
   const endAt = toDate(c.endAt)?.getTime() || 0;
-  const cd = useCountdown(endAt);
   const tsdoc: ContestStatusDoc = tsdict[String(c.docId)] || {};
   const detailUrl = replaceRouteTokens(bs.urls.contestDetail, { TID: String(c.docId) });
   return (
@@ -632,7 +654,7 @@ function RunningContestCard({ c, bs, tsdict }: { c: ContestDoc; bs: ReturnType<t
         <div className="mt-auto flex items-center justify-between gap-2 text-xs text-fg-subtle">
           <span className="inline-flex items-center gap-1 tabular">
             <Clock className="size-3.5" />
-            剩余 {fmtCountdown(cd)}
+            <RunningCountdown endAt={endAt} />
           </span>
           <span className="inline-flex items-center gap-1 tabular">
             <Users className="size-3.5" />
@@ -787,6 +809,10 @@ function ContestTable({
 export function ContestDetailPage() {
   const bs = useBootstrap();
   const data = bs.page.data as ContestsPageData;
+  const [, setPhaseTick] = useState(0);
+  const handlePhaseReached = useCallback(() => {
+    setPhaseTick((tick) => tick + 1);
+  }, []);
   if (isExamRule(data.tdoc?.rule)) return <ExamContestDetailPage />;
   const tdoc: ContestDoc = data.tdoc || {};
   const pids: (string | number)[] = data.pids || tdoc.pids || [];
@@ -814,9 +840,7 @@ export function ContestDetailPage() {
   const detailUrl = replaceRouteTokens(bs.urls.contestDetail, { TID: tid });
   const beginAt = toDate(tdoc.beginAt)?.getTime() || 0;
   const endAt = toDate(tdoc.endAt)?.getTime() || 0;
-  const countdownTarget = st.phase === 'upcoming' ? beginAt : st.phase === 'running' ? endAt : null;
-  const cd = useCountdown(countdownTarget);
-  const cdForStrip = cd || (st.phase === 'ended' ? { expired: true, days: 0, hours: 0, minutes: 0, seconds: 0, total: 0 } : null);
+  const showCountdownStrip = st.phase === 'ended' || (st.phase === 'upcoming' && beginAt > 0) || (st.phase === 'running' && endAt > 0);
   const participantEntryUrl = postContestProblemEntryUrl({
     rule: String(tdoc.rule || ''),
     clientRequired: isClientRequired,
@@ -955,7 +979,9 @@ export function ContestDetailPage() {
         )}
       />
 
-      {cdForStrip ? <CountdownStrip phase={st.phase} beginAt={beginAt} endAt={endAt} cd={cdForStrip} /> : null}
+      {showCountdownStrip ? (
+        <CountdownStrip phase={st.phase} beginAt={beginAt} endAt={endAt} onTargetReached={handlePhaseReached} />
+      ) : null}
 
       {/* ds-allow DS004: 详情侧栏用 rem 网格，没有 17.5rem 的组件宽度档 */}
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17.5rem]">

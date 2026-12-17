@@ -230,6 +230,12 @@ interface IdeConfig {
 const IDE_CONFIG_KEY = 'krypton:ide-config';
 const LANG_KEY = 'krypton:ide-lang';
 const FONT_SIZE_OPTIONS = [12, 13, 14, 15, 16, 18, 20, 22, 24];
+const FONT_OPTIONS = ['JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SF Mono', 'Menlo', 'Consolas'];
+const POLL_BASE_INTERVAL_MS = 1000;
+const POLL_MAX_BACKOFF_MS = 16000;
+const MAX_POLL_ATTEMPTS = 120;
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+const FATAL_POLL_STATUSES = new Set([401, 403, 404]);
 
 const DEFAULT_CONFIG: IdeConfig = {
   fontSize: 14,
@@ -238,6 +244,36 @@ const DEFAULT_CONFIG: IdeConfig = {
   fontFamily: 'JetBrains Mono',
 };
 
+const editorTypographyThemeCache = new Map<string, Extension>();
+
+function normalizeEditorFontSize(fontSize: number): number {
+  if (FONT_SIZE_OPTIONS.includes(fontSize)) return fontSize;
+  if (Number.isFinite(fontSize)) return Math.min(24, Math.max(12, Math.round(fontSize)));
+  return DEFAULT_CONFIG.fontSize;
+}
+
+function normalizeEditorFontFamily(fontFamily: string | undefined): string {
+  return typeof fontFamily === 'string' && FONT_OPTIONS.includes(fontFamily) ? fontFamily : DEFAULT_CONFIG.fontFamily;
+}
+
+function kryptonEditorTypographyTheme(fontSize: number, fontFamily: string): Extension {
+  const normalizedFontSize = normalizeEditorFontSize(fontSize);
+  const normalizedFontFamily = normalizeEditorFontFamily(fontFamily);
+  const cacheKey = `${normalizedFontSize}:${normalizedFontFamily}`;
+  const cached = editorTypographyThemeCache.get(cacheKey);
+  if (cached) return cached;
+  const fontCSS = `"${normalizedFontFamily}", "JetBrains Mono", "Fira Code", "SF Mono", "Cascadia Code", "Menlo", monospace`;
+  /* Fix: make .cm-editor fill the container so ALL lines have background */
+  const theme = EditorView.theme({
+    '&': { height: '100%', fontSize: `${normalizedFontSize}px` },
+    '.cm-scroller': { overflow: 'auto' },
+    '.cm-content': { fontFamily: fontCSS },
+    '.cm-gutters': { fontFamily: fontCSS },
+  });
+  editorTypographyThemeCache.set(cacheKey, theme);
+  return theme;
+}
+
 function normalizeConfig(value: Partial<IdeConfig> = {}): IdeConfig {
   const fontSize = Number(value.fontSize);
   const tabSize = Number(value.tabSize);
@@ -245,7 +281,7 @@ function normalizeConfig(value: Partial<IdeConfig> = {}): IdeConfig {
     fontSize: FONT_SIZE_OPTIONS.includes(fontSize) ? fontSize : DEFAULT_CONFIG.fontSize,
     tabSize: [2, 4, 8].includes(tabSize) ? tabSize : DEFAULT_CONFIG.tabSize,
     wordWrap: typeof value.wordWrap === 'boolean' ? value.wordWrap : DEFAULT_CONFIG.wordWrap,
-    fontFamily: value.fontFamily || DEFAULT_CONFIG.fontFamily,
+    fontFamily: normalizeEditorFontFamily(value.fontFamily),
   };
 }
 
@@ -287,8 +323,6 @@ function SettingRow({ label, children }: { label: string; children: React.ReactN
 /* ================================================================== */
 /*  Settings dialog                                                    */
 /* ================================================================== */
-
-const FONT_OPTIONS = ['JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SF Mono', 'Menlo', 'Consolas'];
 
 function LanguageMenuList({
   langs,
@@ -630,6 +664,9 @@ export function KryptonIDE({
   const pretestRef = useRef<() => void>(() => {});
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollTokenRef = useRef(0);
 
   /* ── state ── */
   const langKey = draftStorage && cacheKey ? `krypton:code-lang:${cacheKey}` : LANG_KEY;
@@ -715,7 +752,6 @@ export function KryptonIDE({
   const langEntry = getLangEntry(selectedLang);
   const langGrammar = langEntry.grammar;
   const extensions = useMemo((): Extension[] => {
-    const fontCSS = `"${config.fontFamily}", "JetBrains Mono", "Fira Code", "SF Mono", "Cascadia Code", "Menlo", monospace`;
     return [
       lineNumbers(),
       highlightActiveLineGutter(),
@@ -817,13 +853,7 @@ export function KryptonIDE({
             ],
       ),
       editorTheme,
-      /* Fix: make .cm-editor fill the container so ALL lines have background */
-      EditorView.theme({
-        '&': { height: '100%', fontSize: `${config.fontSize}px` },
-        '.cm-scroller': { overflow: 'auto' },
-        '.cm-content': { fontFamily: fontCSS },
-        '.cm-gutters': { fontFamily: fontCSS },
-      }),
+      kryptonEditorTypographyTheme(config.fontSize, config.fontFamily),
       ...(config.wordWrap ? [EditorView.lineWrapping] : []),
       EditorState.tabSize.of(config.tabSize),
       indentUnit.of(' '.repeat(config.tabSize)),
@@ -990,32 +1020,127 @@ export function KryptonIDE({
     });
   }, [value]);
 
-  /* ── Poll a submitted record for final status ── */
-  const pollRecord = useCallback(async (rid: string, url: string) => {
-    for (let i = 0; i < 120; i++) {
-      await new Promise((r) => setTimeout(r, 1000));
-      if (!mountedRef.current) return;
-      try {
-        const res = await fetchHydroResponse(url, {
-          headers: { Accept: 'application/json' },
-          credentials: 'same-origin',
-        });
-        if (!res.ok) throw new Error(await readHydroResponseError(res, '加载提交状态失败'));
-        const rdoc = parseRecordResponse(await res.json());
-        const s = rdoc.status;
-        setRecords((prev) => prev.map((r) => (r.rid === rid ? { ...r, status: s, score: rdoc.score, time: rdoc.time, memory: rdoc.memory } : r)));
-        if (isTerminalJudgeStatus(s)) return;
-      } catch (error) {
-        console.error('Problem record polling failed', {
-          rid,
-          url,
-          attempt: i + 1,
-          error,
-        });
-      }
+  const cancelActivePoll = useCallback(() => {
+    pollTokenRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
-    console.error('Problem record polling timed out', { rid, url, attempts: 120 });
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
   }, []);
+
+  /* ── Poll a submitted record for final status ── */
+  const pollRecord = useCallback(
+    async (rid: string, url: string) => {
+      cancelActivePoll();
+      if (!mountedRef.current) return;
+      const activeToken = pollTokenRef.current;
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+
+      const isPollActive = () =>
+        mountedRef.current && activeToken === pollTokenRef.current && !controller.signal.aborted;
+
+      const waitPollDelay = (ms: number): Promise<boolean> =>
+        new Promise((resolve) => {
+          if (!isPollActive()) {
+            resolve(false);
+            return;
+          }
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const onAbort = () => {
+            if (timer !== null) {
+              clearTimeout(timer);
+              if (pollTimerRef.current === timer) pollTimerRef.current = null;
+              timer = null;
+            }
+            resolve(false);
+          };
+          timer = setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            if (pollTimerRef.current === timer) pollTimerRef.current = null;
+            timer = null;
+            resolve(isPollActive());
+          }, ms);
+          pollTimerRef.current = timer;
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
+
+      let consecutiveFailures = 0;
+      let nextDelayMs = POLL_BASE_INTERVAL_MS;
+      try {
+        for (let i = 0; i < MAX_POLL_ATTEMPTS; i++) {
+          const shouldContinue = await waitPollDelay(nextDelayMs);
+          if (!shouldContinue || !isPollActive()) return;
+          try {
+            const res = await fetchHydroResponse(url, {
+              headers: { Accept: 'application/json' },
+              credentials: 'same-origin',
+              signal: controller.signal,
+            });
+            if (!isPollActive()) return;
+            if (!res.ok) {
+              const fatal = FATAL_POLL_STATUSES.has(res.status);
+              const message = await readHydroResponseError(res, '加载提交状态失败');
+              if (!isPollActive()) return;
+              if (fatal) {
+                console.error('Problem record polling stopped on fatal status', {
+                  rid,
+                  url,
+                  status: res.status,
+                  attempt: i + 1,
+                });
+                setSubmitError(message);
+                return;
+              }
+              throw new Error(message);
+            }
+            const payload: unknown = await res.json();
+            if (!isPollActive()) return;
+            const rdoc = parseRecordResponse(payload);
+            consecutiveFailures = 0;
+            nextDelayMs = POLL_BASE_INTERVAL_MS;
+            const s = rdoc.status;
+            setRecords((prev) =>
+              prev.map((r) => (r.rid === rid ? { ...r, status: s, score: rdoc.score, time: rdoc.time, memory: rdoc.memory } : r)),
+            );
+            if (isTerminalJudgeStatus(s)) return;
+          } catch (error) {
+            if (!isPollActive()) return;
+            if (error instanceof Error && error.name === 'AbortError') return;
+            consecutiveFailures += 1;
+            console.error('Problem record polling failed', {
+              rid,
+              url,
+              attempt: i + 1,
+              consecutiveFailures,
+              error,
+            });
+            if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+              const detail = error instanceof Error && error.message ? error.message : '网络异常';
+              console.error('Problem record polling stopped after consecutive failures', {
+                rid,
+                url,
+                consecutiveFailures,
+              });
+              setSubmitError(`评测状态同步失败（${detail}），请打开提交记录查看最新结果。`);
+              return;
+            }
+            nextDelayMs = Math.min(POLL_MAX_BACKOFF_MS, POLL_BASE_INTERVAL_MS * 2 ** (consecutiveFailures - 1));
+          }
+        }
+        if (!isPollActive()) return;
+        console.error('Problem record polling timed out', { rid, url, attempts: MAX_POLL_ATTEMPTS });
+        setSubmitError('评测等待超时，请打开提交记录查看最新结果。');
+      } finally {
+        if (pollAbortRef.current === controller) pollAbortRef.current = null;
+      }
+    },
+    [cancelActivePoll],
+  );
 
   const resolveRecordUrl = useCallback(
     (rid: string, fallback?: string) => {
@@ -1054,6 +1179,7 @@ export function KryptonIDE({
 
     if (!code.trim()) return;
 
+    cancelActivePoll();
     setSubmitting(true);
     setSubmitError('');
     try {
@@ -1070,11 +1196,13 @@ export function KryptonIDE({
         credentials: 'same-origin',
         redirect: 'manual',
       }, UNCONFIRMED_SUBMISSION);
+      if (!mountedRef.current) return;
       if (res.status === 409 && reloadOnConflict) {
         window.location.reload();
         return;
       }
       const { rid, url: responseUrl } = await readProblemSubmission(res);
+      if (!mountedRef.current) return;
       if (rid) {
         const url = sameOriginSubmissionUrl(resolveRecordUrl(rid, responseUrl || `/record/${rid}`));
         const entry: RecordEntry = {
@@ -1088,11 +1216,12 @@ export function KryptonIDE({
         setShowRecords(true);
         onOpenRecords?.();
         setSubmitCooldown(3);
-        pollRecord(rid, url);
+        void pollRecord(rid, url);
         return;
       }
       window.location.href = responseUrl;
     } catch (error) {
+      if (!mountedRef.current) return;
       const message = error instanceof Error && error.message ? error.message : '提交失败，请检查网络后重试';
       setSubmitError(message);
       console.error('Problem submission failed', {
@@ -1101,7 +1230,7 @@ export function KryptonIDE({
         error,
       });
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   }, [
     submitUrl,
@@ -1112,6 +1241,7 @@ export function KryptonIDE({
     onOpenRecords,
     submitting,
     submitCooldown,
+    cancelActivePoll,
     pollRecord,
     reloadOnConflict,
     resolveRecordUrl,
@@ -1146,8 +1276,9 @@ export function KryptonIDE({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cancelActivePoll();
     };
-  }, []);
+  }, [cancelActivePoll]);
 
   /* ── Escape exits fullscreen. An open language popover consumes Escape first. ── */
   useEffect(() => {

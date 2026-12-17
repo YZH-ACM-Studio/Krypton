@@ -3,7 +3,7 @@
  * 列表模板 teacher_user_groups.html，详情模板 teacher_user_group_detail.html。
  * 字段名与服务端 payload 一致；这里不做权限判断。
  */
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -398,6 +398,13 @@ function TeacherGroupSyncToggleForm({
   );
 }
 
+interface PendingConfirm {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  form: HTMLFormElement;
+}
+
 function ConfirmedPostForm({
   action,
   operation,
@@ -408,6 +415,7 @@ function ConfirmedPostForm({
   confirmLabel,
   triggerVariant = 'danger-soft',
   size = 'md',
+  onRequestConfirm,
 }: {
   action: string;
   operation: string;
@@ -418,54 +426,29 @@ function ConfirmedPostForm({
   confirmLabel: string;
   triggerVariant?: 'danger-soft' | 'secondary';
   size?: 'md' | 'sm';
+  onRequestConfirm: (pending: PendingConfirm) => void;
 }) {
   const formRef = useRef<HTMLFormElement>(null);
-  const [open, setOpen] = useState(false);
   return (
-    <>
-      <form
-        ref={formRef}
-        method="post"
-        action={action}
-        onSubmit={(event) => {
-          event.preventDefault();
-          setOpen(true);
-        }}
-      >
-        <input type="hidden" name="operation" value={operation} />
-        {fields.map((field) => (
-          <input key={field.name} type="hidden" name={field.name} value={field.value} />
-        ))}
-        <Button type="submit" variant={triggerVariant} size={size}>
-          {triggerLabel}
-        </Button>
-      </form>
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription>{message}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="secondary" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button
-              type="button"
-              variant="danger"
-              onClick={() => {
-                const form = formRef.current;
-                if (!form) throw new Error('确认提交时找不到表单');
-                setOpen(false);
-                form.submit();
-              }}
-            >
-              {confirmLabel}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+    <form
+      ref={formRef}
+      method="post"
+      action={action}
+      onSubmit={(event) => {
+        event.preventDefault();
+        const form = formRef.current;
+        if (!form) throw new Error('确认提交时找不到表单');
+        onRequestConfirm({ title, message, confirmLabel, form });
+      }}
+    >
+      <input type="hidden" name="operation" value={operation} />
+      {fields.map((field) => (
+        <input key={field.name} type="hidden" name={field.name} value={field.value} />
+      ))}
+      <Button type="submit" variant={triggerVariant} size={size}>
+        {triggerLabel}
+      </Button>
+    </form>
   );
 }
 
@@ -533,7 +516,7 @@ function ArchiveGroupForm({ archived, action }: { archived: boolean; action: str
 
 export function TeacherUserGroupsPage() {
   const data: unknown = useBootstrap().page.data;
-  const payload = readTeacherGroupListPayload(data);
+  const payload = useMemo(() => readTeacherGroupListPayload(data), [data]);
   if (payload.noScopeMessage !== null && payload.noScopeMessage.length > 0) {
     return (
       <Page width="wide">
@@ -688,7 +671,11 @@ export function TeacherUserGroupsPage() {
 
 export function TeacherUserGroupDetailPage() {
   const data: unknown = useBootstrap().page.data;
-  const payload = readTeacherGroupDetailPayload(data);
+  const payload = useMemo(() => readTeacherGroupDetailPayload(data), [data]);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const retainedConfirmRef = useRef<PendingConfirm | null>(null);
+  if (pendingConfirm) retainedConfirmRef.current = pendingConfirm;
+  const shownConfirm = pendingConfirm ?? retainedConfirmRef.current;
   const action = teacherGroupPath(payload.group._id);
   const isReadonly = isReadonlyGroup(payload.group);
   const courseMeta = groupCourseMeta(payload.group);
@@ -812,6 +799,7 @@ export function TeacherUserGroupDetailPage() {
               message={`确认删除用户组「${payload.group.name}」？该操作无法恢复。`}
               triggerLabel="删除用户组"
               confirmLabel="确认删除用户组"
+              onRequestConfirm={setPendingConfirm}
             />
           </div>
         </div>
@@ -827,6 +815,7 @@ export function TeacherUserGroupDetailPage() {
             message={`确认清空用户组「${payload.group.name}」的全部成员？学生记录不会被删除。`}
             triggerLabel="清空成员"
             confirmLabel="确认清空成员"
+            onRequestConfirm={setPendingConfirm}
           />
         )}
       >
@@ -880,6 +869,7 @@ export function TeacherUserGroupDetailPage() {
                           triggerLabel="删除这条记录"
                           confirmLabel="确认删除记录"
                           size="sm"
+                          onRequestConfirm={setPendingConfirm}
                         />
                       ) : null}
                     </TableCell>
@@ -958,6 +948,33 @@ export function TeacherUserGroupDetailPage() {
           {payload.importReport !== null ? <TeacherGroupImportReportView report={payload.importReport} /> : null}
         </div>
       </Panel>
+      {shownConfirm ? (
+        <Dialog open={pendingConfirm !== null} onOpenChange={(open) => !open && setPendingConfirm(null)}>
+          <DialogContent size="sm">
+            <DialogHeader>
+              <DialogTitle>{shownConfirm.title}</DialogTitle>
+              <DialogDescription>{shownConfirm.message}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button type="button" variant="secondary" onClick={() => setPendingConfirm(null)}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                onClick={() => {
+                  const form = pendingConfirm?.form;
+                  if (!form) throw new Error('确认提交时找不到表单');
+                  setPendingConfirm(null);
+                  form.submit();
+                }}
+              >
+                {shownConfirm.confirmLabel}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </Page>
   );
 }

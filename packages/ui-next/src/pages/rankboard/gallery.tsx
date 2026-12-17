@@ -49,11 +49,22 @@ interface YearBucket {
   icpc: GalleryCard[];
 }
 
-function TeamCard({ card, canUpload, uid, onLightbox }: { card: GalleryCard; canUpload: boolean; uid: number; onLightbox: (url: string) => void }) {
+function TeamCard({
+  card,
+  canUpload,
+  uid,
+  onLightbox,
+  onUploadError,
+}: {
+  card: GalleryCard;
+  canUpload: boolean;
+  uid: number;
+  onLightbox: (url: string) => void;
+  onUploadError?: (message: string) => void;
+}) {
   const [imageUrls, setImageUrls] = useState<string[]>(card.imageUrls);
   const [uploading, setUploading] = useState(false);
   const [uploadSucceeded, setUploadSucceeded] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
   const cover = imageUrls[card.coverIndex] || imageUrls[0] || null;
   const teamRankStatus = card.kind === 'icpc' ? card.teamRankStatus : null;
   const teamRankLabel = card.kind === 'icpc' ? formatGalleryTeamRank(card.teamRankStatus, card.teamRank) : null;
@@ -61,7 +72,6 @@ function TeamCard({ card, canUpload, uid, onLightbox }: { card: GalleryCard; can
   const upload = async (file: File) => {
     setUploading(true);
     setUploadSucceeded(false);
-    setErrorMessage('');
     try {
       const url = await uploadUserFile(file, uid);
       const attach = await fetchHydroResponse('/rankboard/gallery', {
@@ -93,7 +103,7 @@ function TeamCard({ card, canUpload, uid, onLightbox }: { card: GalleryCard; can
     } catch (error) {
       setUploadSucceeded(false);
       const message = (error as { message?: unknown } | null)?.message;
-      setErrorMessage(typeof message === 'string' && message ? message : '图片上传失败');
+      onUploadError?.(typeof message === 'string' && message ? message : '图片上传失败');
     } finally {
       setUploading(false);
     }
@@ -251,29 +261,23 @@ function TeamCard({ card, canUpload, uid, onLightbox }: { card: GalleryCard; can
           ) : null}
         </div>
       </div>
-      <Dialog open={!!errorMessage} onOpenChange={(open) => !open && setErrorMessage('')}>
-        <DialogContent onClose={() => setErrorMessage('')}>
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <AlertCircle className="size-4 text-danger-fg" />
-              照片上传失败
-            </DialogTitle>
-          </DialogHeader>
-          <DialogBody>
-            <p className="text-sm text-fg-muted">{errorMessage}</p>
-          </DialogBody>
-          <DialogFooter>
-            <Button type="button" variant="primary" onClick={() => setErrorMessage('')}>
-              知道了
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </Panel>
   );
 }
 
-function GalleryGrid({ cards, canUpload, uid, onLightbox }: { cards: GalleryCard[]; canUpload: boolean; uid: number; onLightbox: (url: string) => void }) {
+function GalleryGrid({
+  cards,
+  canUpload,
+  uid,
+  onLightbox,
+  onUploadError,
+}: {
+  cards: GalleryCard[];
+  canUpload: boolean;
+  uid: number;
+  onLightbox: (url: string) => void;
+  onUploadError?: (message: string) => void;
+}) {
   return (
     <div className="grid w-full min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {cards.map((card, index) => (
@@ -283,6 +287,7 @@ function GalleryGrid({ cards, canUpload, uid, onLightbox }: { cards: GalleryCard
           canUpload={canUpload}
           uid={uid}
           onLightbox={onLightbox}
+          onUploadError={onUploadError}
         />
       ))}
     </div>
@@ -294,7 +299,22 @@ export function RankBoardGalleryPage() {
   const data = bs.page.data as { years: YearBucket[]; canUpload: boolean };
   const years: YearBucket[] = data.years || [];
   const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightboxMounted, setLightboxMounted] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [displayedUploadError, setDisplayedUploadError] = useState('');
+  const [uploadErrorMounted, setUploadErrorMounted] = useState(false);
   const description = `按年展示天梯赛团队与 ICPC / CCPC 队伍的获奖照片和成绩${data.canUpload ? '。点卡片上的相机图标可直接上传照片。' : ''}`;
+
+  const openLightbox = (url: string) => {
+    setLightboxMounted(true);
+    setLightbox(url);
+  };
+
+  const reportUploadError = (message: string) => {
+    setUploadErrorMounted(true);
+    setDisplayedUploadError(message);
+    setUploadError(message);
+  };
 
   return (
     <Page width="full">
@@ -325,7 +345,13 @@ export function RankBoardGalleryPage() {
                   <Trophy className="size-3.5" />
                   天梯赛（团队）
                 </h3>
-                <GalleryGrid cards={bucket.ladder} canUpload={data.canUpload} uid={bs.user.id} onLightbox={setLightbox} />
+                <GalleryGrid
+                  cards={bucket.ladder}
+                  canUpload={data.canUpload}
+                  uid={bs.user.id}
+                  onLightbox={openLightbox}
+                  onUploadError={data.canUpload ? reportUploadError : undefined}
+                />
               </div>
             ) : null}
             {bucket.icpc.length > 0 ? (
@@ -334,23 +360,52 @@ export function RankBoardGalleryPage() {
                   <AwardIcon className="size-3.5" />
                   ICPC / CCPC（队伍）
                 </h3>
-                <GalleryGrid cards={bucket.icpc} canUpload={data.canUpload} uid={bs.user.id} onLightbox={setLightbox} />
+                <GalleryGrid
+                  cards={bucket.icpc}
+                  canUpload={data.canUpload}
+                  uid={bs.user.id}
+                  onLightbox={openLightbox}
+                  onUploadError={data.canUpload ? reportUploadError : undefined}
+                />
               </div>
             ) : null}
           </section>
         ))
       )}
 
-      <Dialog open={lightbox !== null} onOpenChange={(open) => !open && setLightbox(null)}>
-        <DialogContent size="xl" onClose={() => setLightbox(null)}>
-          <DialogHeader>
-            <DialogTitle className="sr-only">照片</DialogTitle>
-          </DialogHeader>
-          <DialogBody>
-            {lightbox ? <img src={lightbox} alt="" className="w-full object-contain" /> : null}
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+      {lightboxMounted ? (
+        <Dialog open={lightbox !== null} onOpenChange={(open) => !open && setLightbox(null)}>
+          <DialogContent size="xl" onClose={() => setLightbox(null)}>
+            <DialogHeader>
+              <DialogTitle className="sr-only">照片</DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              {lightbox ? <img src={lightbox} alt="" className="w-full object-contain" /> : null}
+            </DialogBody>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
+      {data.canUpload && uploadErrorMounted ? (
+        <Dialog open={!!uploadError} onOpenChange={(open) => !open && setUploadError('')}>
+          <DialogContent onClose={() => setUploadError('')}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <AlertCircle className="size-4 text-danger-fg" />
+                照片上传失败
+              </DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              <p className="text-sm text-fg-muted">{displayedUploadError}</p>
+            </DialogBody>
+            <DialogFooter>
+              <Button type="button" variant="primary" onClick={() => setUploadError('')}>
+                知道了
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </Page>
   );
 }

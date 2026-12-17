@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Plus, Users } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
@@ -22,7 +22,7 @@ import {
   TeamDialogFooter,
 } from '@/components/team-dialog';
 import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { useExamDayNow } from '@/lib/exam-server-clock';
 
 const PAGE_TITLE = '组队批次';
 const PAGE_DESCRIPTION = '学生在「题目集」里看到开放中的批次并自己组队';
@@ -277,9 +277,11 @@ function CreateBatchDialog({ open, onOpenChange }: { open: boolean; onOpenChange
 
 export function TeamBatchesPage() {
   const bs = useBootstrap();
-  const data = parseTeamBatchesPage(bs.page.data);
-  const now = useExamNow(bs.generatedAt);
+  const data = useMemo(() => parseTeamBatchesPage(bs.page.data), [bs.page.data]);
+  const now = useExamDayNow(bs.generatedAt);
+  const columns = useMemo(() => batchColumns(bs.user.id, now), [bs.user.id, now]);
   const [createOpen, setCreateOpen] = useState(false);
+  const [createMounted, setCreateMounted] = useState(false);
 
   return (
     <Page width="wide">
@@ -288,7 +290,14 @@ export function TeamBatchesPage() {
         title={PAGE_TITLE}
         description={PAGE_DESCRIPTION}
         actions={data.canManage ? (
-          <Button type="button" variant="primary" onClick={() => setCreateOpen(true)}>
+          <Button
+            type="button"
+            variant="primary"
+            onClick={() => {
+              setCreateMounted(true);
+              setCreateOpen(true);
+            }}
+          >
             <Plus />
             {CREATE_LABEL}
           </Button>
@@ -307,10 +316,10 @@ export function TeamBatchesPage() {
             description="点「新建批次」，学生就能在题目集里自己组队。"
           />
         ) : (
-          <DataTable mobile="stack" rows={data.batches} rowKey={(row) => row.batchId} columns={batchColumns(bs.user.id, now)} />
+          <DataTable mobile="stack" rows={data.batches} rowKey={(row) => row.batchId} columns={columns} />
         )}
       </Panel>
-      {data.canManage ? <CreateBatchDialog open={createOpen} onOpenChange={setCreateOpen} /> : null}
+      {data.canManage && createMounted ? <CreateBatchDialog open={createOpen} onOpenChange={setCreateOpen} /> : null}
     </Page>
   );
 }

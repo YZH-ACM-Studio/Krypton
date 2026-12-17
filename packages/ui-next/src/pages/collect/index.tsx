@@ -43,14 +43,50 @@ import {
 type CollectListTab = 'pending' | 'submitted' | 'closed';
 type CountdownTone = 'info' | 'warning' | 'danger' | 'muted';
 
-function useLiveNow(enabled = true) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!enabled) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [enabled]);
-  return now;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function scheduleLocalTarget(targetMs: number, onReach: () => void): () => void {
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => {
+    if (cancelled) return;
+    const remaining = targetMs - Date.now();
+    if (remaining <= 0) {
+      onReach();
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      arm();
+    }, Math.min(remaining, MAX_TIMEOUT_MS));
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
+
+function nextCollectDelayMs(remaining: number, alwaysShowRemaining: boolean): number | null {
+  if (remaining <= 0) return null;
+  if (!alwaysShowRemaining && remaining > 7 * DAY_MS) {
+    return Math.max(1, Math.min(MAX_TIMEOUT_MS, remaining - 7 * DAY_MS));
+  }
+  if (remaining > DAY_MS) {
+    const untilOneDay = remaining - DAY_MS;
+    const nextMinute = (remaining % MINUTE_MS) + 1;
+    return Math.max(1, Math.min(MAX_TIMEOUT_MS, untilOneDay + 1, nextMinute));
+  }
+  if (remaining === DAY_MS) {
+    return 1;
+  }
+  const modSecond = remaining % 1000;
+  return Math.max(1, Math.min(remaining, modSecond === 0 ? 1000 : modSecond));
 }
 
 function formatCountdown(totalMs: number): string {
@@ -100,15 +136,44 @@ function collectCountdownNotice(
 
 function CollectCountdownNotice({
   dueAtMs,
-  now,
   closed,
   alwaysShowRemaining = false,
 }: {
   dueAtMs: number;
-  now: number;
   closed: boolean;
   alwaysShowRemaining?: boolean;
 }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (closed) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const arm = () => {
+      if (cancelled) return;
+      const current = Date.now();
+      const delay = nextCollectDelayMs(dueAtMs - current, alwaysShowRemaining);
+      if (delay === null) {
+        setNow((prev) => (prev >= dueAtMs ? prev : current));
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        setNow(Date.now());
+        arm();
+      }, delay);
+    };
+    arm();
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+  }, [dueAtMs, closed, alwaysShowRemaining]);
+
   const notice = collectCountdownNotice(dueAtMs, now, closed, alwaysShowRemaining);
   if (!notice) return null;
   const tone = notice.tone === 'muted' ? 'neutral' : notice.tone;
@@ -168,22 +233,42 @@ function historyBySlot(history: CollectHistoryFileView[]): Array<{ slotId: strin
 
 export function CollectListPage() {
   const bs = useBootstrap();
-  const parsed = parseCollectListPayload(bs.page.data);
-  const now = useLiveNow(parsed.ok && parsed.value.requests.length > 0);
+  const parsed = useMemo(() => parseCollectListPayload(bs.page.data), [bs.page.data]);
+  const [boundaryNow, setBoundaryNow] = useState(() => Date.now());
   const [tab, setTab] = useState<CollectListTab>('pending');
+
+  const nextDeadlineMs = useMemo(() => {
+    if (!parsed.ok) return null;
+    let earliest: number | null = null;
+    for (const item of parsed.value.requests) {
+      if (item.submitted) continue;
+      const dueAtMs = collectDueMs(item.dueAt);
+      if (dueAtMs === null || isCollectWindowClosed(item.status, dueAtMs, boundaryNow)) continue;
+      if (earliest === null || dueAtMs < earliest) earliest = dueAtMs;
+    }
+    return earliest;
+  }, [parsed, boundaryNow]);
+
+  useEffect(() => {
+    if (nextDeadlineMs === null) return undefined;
+    return scheduleLocalTarget(nextDeadlineMs, () => setBoundaryNow(Date.now()));
+  }, [nextDeadlineMs]);
 
   const counts = useMemo(() => {
     const empty = { pending: 0, submitted: 0, closed: 0 };
     if (!parsed.ok) return empty;
     return parsed.value.requests.reduce((acc, item) => {
-      acc[classifyListItem(item, now)] += 1;
+      acc[classifyListItem(item, boundaryNow)] += 1;
       return acc;
     }, empty);
-  }, [parsed, now]);
+  }, [parsed, boundaryNow]);
+
+  const filtered = useMemo(() => {
+    if (!parsed.ok) return [];
+    return parsed.value.requests.filter((item) => classifyListItem(item, boundaryNow) === tab);
+  }, [parsed, boundaryNow, tab]);
 
   if (!parsed.ok) return <PayloadError message={parsed.error} />;
-
-  const filtered = parsed.value.requests.filter((item) => classifyListItem(item, now) === tab);
 
   return (
     <Page width="wide">
@@ -225,7 +310,7 @@ export function CollectListPage() {
         <div className="grid w-full min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((item) => {
             const dueAtMs = collectDueMs(item.dueAt);
-            const closed = dueAtMs === null || isCollectWindowClosed(item.status, dueAtMs, now);
+            const closed = dueAtMs === null || isCollectWindowClosed(item.status, dueAtMs, boundaryNow);
             return (
               <Panel key={item._id} as="div" className="h-full">
                 <div className="flex h-full flex-col gap-3">
@@ -253,7 +338,7 @@ export function CollectListPage() {
                         <DateTime value={item.dueAt} mode="datetime" />
                       </span>
                     </div>
-                    {dueAtMs !== null ? <CollectCountdownNotice dueAtMs={dueAtMs} now={now} closed={closed} /> : null}
+                    {dueAtMs !== null ? <CollectCountdownNotice dueAtMs={dueAtMs} closed={closed} /> : null}
                   </div>
                   <div className="mt-auto pt-1">
                     <Button
@@ -416,18 +501,26 @@ function CollectHistory({
 
 export function CollectDetailPage() {
   const bs = useBootstrap();
-  const parsed = parseCollectDetailPayload(bs.page.data);
-  const now = useLiveNow(parsed.ok);
+  const parsed = useMemo(() => parseCollectDetailPayload(bs.page.data), [bs.page.data]);
+  const [boundaryNow, setBoundaryNow] = useState(() => Date.now());
   const [actionError, setActionError] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [replacingFileId, setReplacingFileId] = useState<string | null>(null);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
 
+  const detailDueAtMs = parsed.ok ? collectDueMs(parsed.value.dueAt) : null;
+  const detailClosed = !parsed.ok || detailDueAtMs === null || isCollectWindowClosed(parsed.value.status, detailDueAtMs, boundaryNow);
+
+  useEffect(() => {
+    if (detailClosed || detailDueAtMs === null) return undefined;
+    return scheduleLocalTarget(detailDueAtMs, () => setBoundaryNow(Date.now()));
+  }, [detailClosed, detailDueAtMs]);
+
   if (!parsed.ok) return <PayloadError message={parsed.error} />;
 
   const data = parsed.value;
-  const dueAtMs = collectDueMs(data.dueAt);
-  const closed = dueAtMs === null || isCollectWindowClosed(data.status, dueAtMs, now);
+  const dueAtMs = detailDueAtMs;
+  const closed = detailClosed;
   const open = !closed && data.member;
   const examLocked = data.examGate.locked;
   const writable = open && !examLocked;
@@ -513,7 +606,7 @@ export function CollectDetailPage() {
             </>
           )}
         />
-        {dueAtMs !== null ? <CollectCountdownNotice dueAtMs={dueAtMs} now={now} closed={closed} alwaysShowRemaining /> : null}
+        {dueAtMs !== null ? <CollectCountdownNotice dueAtMs={dueAtMs} closed={closed} alwaysShowRemaining /> : null}
         {closed ? <Alert tone="neutral">收集已截止</Alert> : null}
         {examLocked ? (
           <Alert tone="warning">

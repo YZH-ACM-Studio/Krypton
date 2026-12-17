@@ -11,9 +11,23 @@ declare global {
 
 const defaultDict = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890';
 
+function randomInt(min: number, max: number) {
+    const range = max - min + 1;
+    if (range <= 1) return min;
+    const maxValid = Math.floor(4294967296 / range) * range;
+    const array = new Uint32Array(1);
+    let value: number;
+    do {
+        crypto.getRandomValues(array);
+        value = array[0];
+    } while (value >= maxValid);
+    return min + (value % range);
+}
+
 export function randomstring(digit = 32, dict = defaultDict) {
+    if (!dict.length) return '';
     let str = '';
-    for (let i = 1; i <= digit; i++) str += dict[Math.floor(Math.random() * dict.length)];
+    for (let i = 1; i <= digit; i++) str += dict[randomInt(0, dict.length - 1)];
     return str;
 }
 
@@ -201,7 +215,9 @@ export function sortFiles(files: Record<string, any>[] | string[], key = '_id') 
     if (!files?.length) return [];
     const isString = typeof files[0] === 'string';
     const result = files
-        .map((i: any) => (isString ? { name: i, _weights: i.match(fSortR) } : { ...i, _weights: (i[key] || i.name).match(fSortR) }))
+        .map((i: any) =>
+            isString ? { name: i, _weights: i.match(fSortR) || [] } : { ...i, _weights: (i[key] || i.name || '').match(fSortR) || [] },
+        )
         .sort((a, b) => {
             let pos = 0;
             const weightsA = a._weights;
@@ -216,7 +232,7 @@ export function sortFiles(files: Record<string, any>[] | string[], key = '_id') 
                 weightA = weightsA[pos];
                 weightB = weightsB[pos];
             }
-            return weightA ? 1 : -1;
+            return weightA ? 1 : weightB ? -1 : 0;
         });
     return result.map((x) => (isString ? x.name : delete x._weights && x));
 }

@@ -239,4 +239,81 @@ describe('CVE-2026-126800 markdown-it-xss class filtering & media service saniti
     assert.ok(!rendered.includes('='));
     assert.ok(!rendered.includes('('));
   });
+
+  it('enforces pdfUrlKind schemes, preserves #fragment before noDisposition, and escapes HTML attributes', () => {
+    const md = createMarkdown();
+
+    const dataPdf = md.render('@[pdf](data:application/pdf;base64,JVBERi0=)');
+    assert.ok(dataPdf.includes('type="application/pdf"'));
+    assert.ok(dataPdf.includes('value="data:application/pdf;base64,JVBERi0="'));
+    assert.ok(!dataPdf.includes('noDisposition=1'));
+
+    const filePdf = md.render('@[pdf](file:///tmp/handout.pdf)');
+    assert.ok(filePdf.includes('value="file:///tmp/handout.pdf?noDisposition=1"'));
+
+    const rootPdf = md.render('@[pdf](/static/handout.pdf)');
+    assert.ok(rootPdf.includes('value="/static/handout.pdf?noDisposition=1"'));
+
+    const fragPdf = md.render('@[pdf](./slides.pdf#page=2)');
+    assert.ok(fragPdf.includes('value="./slides.pdf?noDisposition=1#page=2"'));
+
+    const queryFragPdf = md.render('@[pdf](./slides.pdf?a=1#page=2)');
+    assert.ok(queryFragPdf.includes('value="./slides.pdf?a=1&amp;noDisposition=1#page=2"'));
+
+    const externalPdf = md.render('@[pdf](https://evil.example/a.pdf"onclick="x)');
+    assert.ok(externalPdf.includes('Embedding an external PDF is no longer supported.'));
+    assert.ok(externalPdf.includes('href="https://evil.example/a.pdf&quot;onclick=&quot;x"'));
+    assert.ok(!externalPdf.includes('"onclick="'));
+
+    for (const invalidUrl of [
+      'javascript:x',
+      '//evil.example/a.pdf',
+      'data:text/html,<script>x</script>',
+      'vbscript:msg',
+    ]) {
+      const rendered = md.render(`@[pdf](${invalidUrl})`);
+      assert.ok(rendered.includes('<p>Embedding this PDF URL is not supported.</p>'));
+      assert.ok(!rendered.includes('<embed'));
+      assert.ok(!rendered.includes('<object'));
+    }
+
+    const vid = md.render('@[video](https://cdn.example.com/a.mp4"onerror="x)');
+    assert.ok(vid.includes('src="https://cdn.example.com/a.mp4&quot;onerror=&quot;x"'));
+    assert.ok(!vid.includes('"onerror="'));
+
+    const urlOgg = md.render('@[url](https://cdn.example.com/a"autofocus="1.ogg)');
+    assert.ok(urlOgg.includes('type="video/ogg"'));
+    assert.ok(urlOgg.includes('src="https://cdn.example.com/a&quot;autofocus=&quot;1.ogg"'));
+    assert.ok(!urlOgg.includes('"autofocus="'));
+
+    const prezi = md.render('@[prezi](https://prezi.com/abc"onload="x)');
+    assert.ok(prezi.includes('src="https://prezi.com/embed/abc&quot;onload=&quot;x/?bgcolor=ffffff&amp;lock_to_path=0'));
+    assert.ok(!prezi.includes('&amp;amp;'));
+    assert.ok(!prezi.includes('"onload="'));
+  });
+
+  it('creates a fresh AnsiUp instance per ansiToHtml render so unclosed ANSI state does not leak', () => {
+    const Module = require('node:module');
+    const originalLoad = Module._load;
+    const miscPath = require.resolve('../backendlib/misc.ts');
+    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+      if (parent?.filename === miscPath && request === 'hydrooj') {
+        return { formatSeconds: () => '', size: () => '' };
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    let ansiToHtml: (str: string, whiteToBlack?: boolean) => string;
+    try {
+      delete require.cache[miscPath];
+      ({ ansiToHtml } = require(miscPath));
+    } finally {
+      Module._load = originalLoad;
+      delete require.cache[miscPath];
+    }
+
+    const first = ansiToHtml('\u001B[31mred without reset');
+    assert.ok(first.includes('<span'));
+    const second = ansiToHtml('plain second call');
+    assert.equal(second, 'plain second call');
+  });
 });

@@ -101,7 +101,7 @@ export class JudgeTask {
                     memory: 0,
                 });
             } else if (e instanceof FormatError) {
-                this.next({ message: 'Testdata configuration incorrect.' });
+                this.next({ message: { message: 'Testdata configuration incorrect.', params: [] } });
                 this.next({ message: { message: e.message, params: e.params } });
                 this.end({
                     status: STATUS.STATUS_FORMAT_ERROR,
@@ -159,7 +159,7 @@ export class JudgeTask {
             if (filenames.length) {
                 span.setAttribute('files', filenames);
                 logger.info(`Getting problem data: ${this.session?.config.host || 'local'}/${source}`);
-                this.next({ message: 'Syncing testdata, please wait...' });
+                this.next({ message: { message: 'Syncing testdata, please wait...', params: [] } });
                 this.mainContext = trace.setSpan(context.active(), span);
                 await this.session.fetchFile(
                     source,
@@ -291,7 +291,7 @@ export class JudgeTask {
                 if (lang) break;
             }
         } else lang = this.session.getLang(langId, false);
-        if (!lang) throw new FormatError(`Unknown ${type} language.`);
+        if (!lang) throw new FormatError(`Unknown ${type} language: ${langId}.`);
         span.setAttribute('lang', langId);
         // TODO cache compiled binary
         const result = await compile(lang, { src: file }, copyIn);

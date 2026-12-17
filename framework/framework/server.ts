@@ -13,7 +13,7 @@ import Compress from 'koa-compress';
 import Schema from 'schemastery';
 import { Shorty } from 'shorty.js';
 import { WebSocket, WebSocketServer } from 'ws';
-import { Counter, isClass, Logger, parseMemoryMB } from '@hydrooj/utils/lib/utils';
+import { Counter, isClass, Logger, parseMemoryMB, unwrapAggregateError } from '@hydrooj/utils/lib/utils';
 import base from './base';
 import * as decorators from './decorators';
 import { lookupErrorMessageTranslation } from './error-catalog';
@@ -408,6 +408,7 @@ export class Handler extends HandlerCommon {
     }
 
     async onerror(error: HydroError) {
+        error = unwrapAggregateError(error);
         const transport = this.resolveErrorTransport(error, this.request.json ? 'api' : 'legacy-ui');
         if (transport.traceId) {
             console.error(`Error on user request [${transport.traceId}]\n`, error, transport.internalError);
@@ -453,6 +454,7 @@ export class ConnectionHandler extends HandlerCommon {
     }
 
     async onerror(err: HydroError) {
+        err = unwrapAggregateError(err);
         const transport = this.resolveErrorTransport(err, 'websocket');
         if (err instanceof UserFacingError) err.stack = this.request.path;
         else console.error(`Error on user websocket [${transport.traceId}]:`, err, transport.internalError);
@@ -597,9 +599,9 @@ export class WebService extends Service<never> {
                         c.set('Access-Control-Allow-Headers', corsAllowHeaders);
                         if (c.request.headers.origin) {
                             c.set('Access-Control-Allow-Origin', c.request.headers.origin);
-                            c.set('Vary', 'Origin');
+                            c.vary('Origin');
                         } else {
-                            c.set('Vary', 'Referer');
+                            c.vary('Referer');
                         }
                         c.cors = true;
                     }
@@ -808,23 +810,24 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
                 } else current++;
             }
         } catch (e) {
+            const error = unwrapAggregateError(e);
             const surface: ErrorSurface = h.request.json ? 'api' : 'legacy-ui';
             try {
                 // FIXME: should pass type check
-                await (this.ctx.serial as any)(`handler/error/${name}`, h, e);
-                await (this.ctx.serial as any)('handler/error', h, e);
-                await h.onerror(e);
+                await (this.ctx.serial as any)(`handler/error/${name}`, h, error);
+                await (this.ctx.serial as any)('handler/error', h, error);
+                await h.onerror(error);
             } catch (errorHandlerFailure) {
                 const transport = preferResolvedClientErrorTransport(
-                    e,
+                    error,
                     errorHandlerFailure,
-                    (error) => h.resolveErrorTransport(error, surface),
+                    (err) => h.resolveErrorTransport(err, surface),
                     clientErrorTransportFromHttpResponse(h.response),
                     'HTTP error handler failed',
                 );
                 logger.error(
                     transport.traceId ? `[${transport.traceId}] HTTP error handler failed` : 'HTTP error handler failed',
-                    e,
+                    error,
                     errorHandlerFailure,
                     transport.internalError,
                 );
@@ -973,7 +976,7 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
             }
         } catch (e) {
             // error during initialization (prepare, hooks)
-            await clean(e);
+            await clean(unwrapAggregateError(e));
         }
     }
 

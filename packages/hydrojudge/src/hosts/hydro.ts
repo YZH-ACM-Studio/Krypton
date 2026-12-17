@@ -280,6 +280,7 @@ export default class Hydro implements Session {
             uname: this.config.uname,
             password: this.config.password,
             rememberme: 'on',
+            judge: 'on',
         });
         const setCookie = res.headers['set-cookie'];
         await this.setCookie(Array.isArray(setCookie) ? setCookie.join(';') : setCookie);

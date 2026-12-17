@@ -2153,7 +2153,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 if (postContestProblemMode === 'none') throw new ProblemNotFoundError(domainId, pid);
             }
             // Delete problem-related info in contest mode
-            this.pdoc.tag.length = 0;
+            if (this.pdoc.tag) this.pdoc.tag.length = 0;
             delete this.pdoc.nAccept;
             delete this.pdoc.nSubmit;
             if (!this.tdoc.setConfig || !readStoredSetConfig(this.tdoc).settings.experience?.showDifficulty) delete this.pdoc.difficulty;

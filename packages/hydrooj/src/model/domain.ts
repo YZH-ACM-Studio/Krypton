@@ -192,12 +192,21 @@ class DomainModel {
             deleteUserCache(udoc);
             return res;
         }
-        const res = await collUser.updateMany({ domainId, uid: { $in: uid } }, update, { upsert: true });
-        const affected = await UserModel.getMulti({ _id: { $in: uid } })
+        if (!uid.length) return undefined;
+        const uniqueUids = [...new Set(uid)];
+        const affected = await UserModel.getMulti({ _id: { $in: uniqueUids } })
             .project<{ _id: number; mail: string; uname: string }>({ mail: 1, uname: 1 })
             .toArray();
         for (const udoc of affected) deleteUserCache(udoc);
-        return res;
+        return await collUser.bulkWrite(
+            uniqueUids.map((id) => ({
+                updateOne: {
+                    filter: { domainId, uid: id },
+                    update,
+                    upsert: true,
+                },
+            })),
+        );
     }
 
     static async setJoin(domainId: string, uid: MaybeArray<number>, join: boolean) {

@@ -3313,6 +3313,7 @@ export interface ScoreboardView<T extends { [key: string]: keyof BuiltinInput | 
     cacheTime?: number; // in seconds
     args: T;
     display: (this: ContestScoreboardHandler, args: ParseArgs<T>) => Promise<void>;
+    checker?: (this: ContestScoreboardHandler) => boolean;
 }
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -3530,10 +3531,12 @@ class ScoreboardService extends Service {
             display,
             supportedRules,
             cacheTime,
+            checker,
         }: {
             display: (this: ContestScoreboardHandler, args: ParseArgs<T>) => Promise<void>;
             supportedRules: string[];
             cacheTime?: number;
+            checker?: (this: ContestScoreboardHandler) => boolean;
         },
     ) {
         if (this.views[id]) throw new Error(`View ${id} already exists`);
@@ -3545,6 +3548,7 @@ class ScoreboardService extends Service {
                 display,
                 supportedRules,
                 cacheTime,
+                checker,
             };
             return () => {
                 delete this.views[id];
@@ -3552,10 +3556,14 @@ class ScoreboardService extends Service {
         });
     }
 
-    getAvailableViews(rule: string) {
+    getAvailableViews(rule: string, handler?: ContestScoreboardHandler) {
         return Object.fromEntries(
             Object.values(this.views)
-                .filter((i) => i.supportedRules.includes(rule) || i.supportedRules.includes('*'))
+                .filter(
+                    (i) =>
+                        (i.supportedRules.includes(rule) || i.supportedRules.includes('*')) &&
+                        (!i.checker || !handler || i.checker.call(handler)),
+                )
                 .map((i) => [i.id, i.name]),
         );
     }
@@ -3622,7 +3630,7 @@ export async function apply(ctx: Context) {
                     delete studentTdoc.unrankRosterUids;
 
                     const page_name = tdoc.rule === 'homework' ? 'homework_scoreboard' : 'contest_scoreboard';
-                    const availableViews = scoreboard.getAvailableViews(tdoc.rule);
+                    const availableViews = scoreboard.getAvailableViews(tdoc.rule, this);
                     // 学号 / 姓名只给这场的管理者。普通参赛者拿不到这份字典，前端也就不画这两列。
                     let canSeeStudents = false;
                     try {

@@ -92,7 +92,10 @@ function tokenSigningReturn(document: TokenDoc) {
 }
 
 async function successfulAuth(this: Handler, udoc: User) {
-    if (udoc._id !== 0) await user.setById(udoc._id, { loginat: new Date(), loginip: this.request.ip });
+    if (udoc._id !== 0) {
+        await this.ctx.serial?.('auth/before-login', this, udoc);
+        await user.setById(udoc._id, { loginat: new Date(), loginip: this.request.ip });
+    }
     this.context.HydroContext.user = udoc;
     this.session.viewLang = '';
     this.session.uid = udoc._id;
@@ -101,7 +104,10 @@ async function successfulAuth(this: Handler, udoc: User) {
     this.session.scope = PERM.PERM_ALL.toString();
     this.session.oauthBind = null;
     this.session.recreate = true;
-    if (udoc._id !== 0) await oplog.log(this, 'user.loginSuccess', { uid: udoc._id });
+    if (udoc._id !== 0) {
+        await oplog.log(this, 'user.loginSuccess', { uid: udoc._id });
+        await this.ctx.serial?.('auth/login', this, udoc);
+    }
 }
 
 export function safeRedirect(redirect: unknown, fallback: string): string {
@@ -161,12 +167,15 @@ async function blockNormalBrowserLoginIfNeeded(this: Handler, domainId: string, 
 
 class UserLoginHandler extends Handler {
     noCheckPermView = true;
-    async prepare() {
-        if (!system.get('server.login')) throw new BuiltinLoginError();
-    }
 
-    async get() {
+    @param('redirect', Types.String, true)
+    async get(_domainId: string, redirect = '') {
         this.response.template = 'user_login.html';
+        this.response.body = {
+            redirect,
+            builtInLogin: system.get('server.login'),
+            loginMethods: this.loginMethods,
+        };
         authSigningReturn(this);
     }
 
@@ -176,10 +185,13 @@ class UserLoginHandler extends Handler {
     @param('redirect', Types.String, true)
     @param('tfa', Types.String, true)
     @param('authnChallenge', Types.String, true)
-    async post(domainId: string, uname: string, password: string, rememberme = false, redirect = '', tfa = '', authnChallenge = '') {
+    @param('judge', Types.Boolean, true)
+    async post(domainId: string, uname: string, password: string, rememberme = false, redirect = '', tfa = '', authnChallenge = '', judge = false) {
         const signing = authSigningReturn(this);
+        if (!judge && !system.get('server.login')) throw new BuiltinLoginError();
         let udoc = await user.getByEmail(domainId, uname);
         udoc ||= await user.getByUname(domainId, uname);
+        if (judge && !system.get('server.login') && !udoc?.hasPriv(PRIV.PRIV_JUDGE)) throw new BuiltinLoginError();
         if (!udoc) throw new UserNotFoundError(uname);
         if (system.get('system.contestmode') && !udoc.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
             if (udoc._loginip && udoc._loginip !== this.request.ip) throw new ValidationError('ip');
@@ -452,8 +464,12 @@ class UserRegisterWithCodeHandler extends Handler {
     }
 
     async get() {
+        const provider = this.ctx.oauth.providers[this.tdoc.identity.provider];
         this.response.template = 'user_register_with_code.html';
-        this.response.body = { ...this.tdoc };
+        this.response.body = {
+            ...this.tdoc,
+            lockUsername: !!provider?.lockUsername,
+        };
         if (this.signingReturn) exposeSigningReturn(this, this.signingReturn.path);
     }
 
@@ -465,7 +481,7 @@ class UserRegisterWithCodeHandler extends Handler {
         const providerName = String(this.tdoc.identity.provider);
         const provider = this.ctx.oauth.providers[this.tdoc.identity.provider];
         if (!provider) throw localizeError(new NotFoundError(providerName), 'Resource {0} not found.', providerName);
-        if (provider.lockUsername) uname = this.tdoc.identity.username;
+        if (provider.lockUsername) uname = this.tdoc.username;
         if (!Types.Username[1](uname)) throw new ValidationError('uname');
         if (password !== verify) throw new VerifyPasswordError();
         const mail = this.tdoc.mail || `${randomstring(12)}@invalid.local`; // some random email to remove in the future
@@ -894,8 +910,10 @@ class OauthHandler extends Handler {
     noCheckPermView = true;
 
     @param('type', Types.Key)
-    async get(domainId: string, type: string) {
+    @param('redirect', Types.String, true)
+    async get(domainId: string, type: string, redirect = '') {
         const signing = authSigningReturn(this);
+        if (!signing) this.session.oauthRedirect = safeRedirect(redirect, '');
         await this.ctx.oauth.providers[type]?.get.call(this);
         if (signing) {
             if (typeof this.response.redirect !== 'string') {
@@ -927,6 +945,8 @@ class OauthCallbackHandler extends Handler {
         const r = await provider.callback.call(this, args);
         const ids = Array.isArray(r._id) ? r._id : [r._id];
         const existing = await Promise.all(ids.map((id) => this.ctx.oauth.get(args.type, id)));
+        const oauthRedirect = this.session.oauthRedirect;
+        delete this.session.oauthRedirect;
         if (!signing && this.session.oauthBind === args.type) {
             delete this.session.oauthBind;
             if (!this.user?._id || !this.user.hasPriv(PRIV.PRIV_USER_PROFILE)) {
@@ -935,7 +955,7 @@ class OauthCallbackHandler extends Handler {
             if (existing.some((id) => id && id !== this.user._id)) {
                 throw new BadRequestError(localizedErrorText`Already binded to another account`);
             }
-            this.response.redirect = '/home/security';
+            this.response.redirect = safeRedirect(oauthRedirect, this.url('home_security'));
             await Promise.all(ids.map((i) => this.ctx.oauth.set(args.type, i, this.user._id)));
             return;
         }
@@ -947,7 +967,7 @@ class OauthCallbackHandler extends Handler {
             if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(udoc.uname, udoc.banReason);
             if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
             await successfulAuth.call(this, udoc);
-            this.response.redirect = signingPath || '/';
+            this.response.redirect = signingPath || safeRedirect(oauthRedirect, this.url('homepage'));
             return;
         }
         const udoc = r.email ? await user.getByEmail('system', r.email) : null;
@@ -956,7 +976,7 @@ class OauthCallbackHandler extends Handler {
             await Promise.all(ids.map((i) => this.ctx.oauth.set(args.type, i, udoc._id)));
             if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
             await successfulAuth.call(this, udoc);
-            this.response.redirect = signingPath || '/';
+            this.response.redirect = signingPath || safeRedirect(oauthRedirect, this.url('homepage'));
             return;
         }
         if (!provider.canRegister) throw new ForbiddenError(localizedErrorText`No binded account found`);

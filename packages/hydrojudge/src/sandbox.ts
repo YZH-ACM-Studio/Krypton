@@ -46,8 +46,9 @@ export interface Parameter {
     filename?: string;
 }
 
-interface SandboxAdaptedResult {
+interface SandboxAdaptedResult extends AsyncDisposable {
     status: number;
+    exitOrder?: number;
     code: number;
     signalled: boolean;
     /** in miliseconds */
@@ -118,14 +119,27 @@ function proc(params: Parameter): Cmd {
 
 function adaptResult(result: SandboxResult, params: Parameter): SandboxAdaptedResult {
     const rate = getConfig('rate') as number;
+    let disposed = false;
     // FIXME: Signalled?
     const ret: SandboxAdaptedResult = {
         status: statusMap.get(result.status) || STATUS.STATUS_ACCEPTED,
+        exitOrder: result.exitOrder,
         signalled: result.status === SandboxStatus.Signalled,
         time: result.time / 1000000 / rate,
         memory: result.memory / 1024,
         files: result.files,
         code: result.exitStatus,
+        [Symbol.asyncDispose]: () => {
+            if (disposed) return Promise.resolve([]);
+            disposed = true;
+            const ids = Array.from(
+                new Set(
+                    [...(ownedFileIdsByResult.get(ret) || []), ...Object.values(ret.fileIds || {})]
+                        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+                ),
+            );
+            return Promise.allSettled(ids.map(del)) as Promise<any>;
+        },
     };
     if (ret.time > (params.time || 16000)) {
         ret.status = STATUS.STATUS_TIME_LIMIT_EXCEEDED;
@@ -142,7 +156,7 @@ function adaptResult(result: SandboxResult, params: Parameter): SandboxAdaptedRe
     ret.fileIds = { ...rawFileIds };
     if (ret.fileIds[outname]) ret.fileIds.stdout = ret.fileIds[outname];
     ownedFileIdsByResult.set(ret, ownedFileIds);
-    if (params.filename && !ret.fileIds[outname] && !ret.files[outname]) {
+    if (params.filename && !ret.fileIds[outname] && typeof ret.files[outname] !== 'string') {
         result.error = 'Output file not found';
         ret.status = STATUS.STATUS_RUNTIME_ERROR;
     }
@@ -169,7 +183,7 @@ export async function runPiped(
         const body = {
             cmd: execute.map((exe) => proc({ ...exe, ...params })),
             pipeMapping: pipeMapping.map((pipe) => ({
-                proxy: true,
+                proxy: getConfig('pipe_proxy') ?? true,
                 max: 1024 * 1024 * size,
                 ...pipe,
             })),
@@ -246,6 +260,8 @@ export async function versionCheck(reportWarn: (str: string) => void, reportErro
     let sandboxVersion: string;
     let sandboxCgroup: number;
     let sandboxCgroupControllers: string[] | null;
+    let sandboxSeccomp: boolean | undefined;
+    let memorySwapLimitEnabled: boolean | undefined;
     let fixSymlinkEscape: boolean;
     try {
         const version = await client.version();
@@ -253,6 +269,8 @@ export async function versionCheck(reportWarn: (str: string) => void, reportErro
         const config = await client.config();
         sandboxCgroup = config.runnerConfig?.cgroupType || 0;
         sandboxCgroupControllers = config.runnerConfig?.cgroupControllers || null;
+        sandboxSeccomp = config.runnerConfig?.seccomp;
+        memorySwapLimitEnabled = config.runnerConfig?.memorySwapLimitEnabled;
         fixSymlinkEscape = config.fixSymlinkEscape ?? false;
     } catch (e) {
         if (e?.code === 'ECONNREFUSED') reportError('Failed to connect to sandbox, please check sandbox_host config and if your sandbox is running.');
@@ -260,6 +278,12 @@ export async function versionCheck(reportWarn: (str: string) => void, reportErro
         return false;
     }
     const { osinfo } = await sysinfo.get();
+    if (sandboxSeccomp !== true) {
+        reportWarn('Seccomp is not enabled in go-judge. This reduces sandbox isolation.');
+    }
+    if (memorySwapLimitEnabled !== true) {
+        reportWarn('go-judge swap limits are unavailable. Memory limits may not restrict swap use, and memory usage measurements may be inaccurate.');
+    }
     if (sandboxCgroup === 2) {
         const kernelVersion = osinfo.kernel.match(/^\d+\.\d+\.\d+/)[0];
         if (!gte(kernelVersion, '5.19.0') || !gte(sandboxVersion, '1.6.10')) {

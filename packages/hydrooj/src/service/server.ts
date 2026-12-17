@@ -180,19 +180,17 @@ export async function apply(ctx: Context) {
                 }
                 try {
                     const { anchor } = args;
-                    let withDomainId = args.domainId || false;
-                    const domainId = this.args.domainId;
                     const host = this.domain?.host;
-                    if (
-                        domainId !== 'system' &&
-                        (!this.request.host || (host instanceof Array ? !host.includes(this.request.host) : this.request.host !== host))
-                    ) {
-                        withDomainId ||= domainId;
-                    }
+                    const target = args.domainId || this.args.domainId;
+                    const matchesCustomHost = Boolean(
+                        this.request.host &&
+                        (Array.isArray(host) ? host.includes(this.request.host) : Boolean(host) && this.request.host === host),
+                    );
+                    const rootDomainId = matchesCustomHost ? this.args.domainId : 'system';
                     delete args.query;
                     res = server.router.url(name, args, { query }).toString();
                     if (anchor) res = `${res}#${anchor}`;
-                    if (withDomainId) res = `/d/${withDomainId}${res}`;
+                    if (target && target !== rootDomainId) res = `/d/${target}${res}`;
                 } catch (e) {
                     logger.warn(e.message);
                     logger.info('%s %o', name, args);

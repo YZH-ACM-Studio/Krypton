@@ -299,7 +299,7 @@ AccountSetting(
         'Choose the background image in your profile page.',
     ),
     Setting('setting_storage', 'unreadMsg', 0, 'number', 'Unread Message Count', null, FLAG_DISABLED | FLAG_HIDDEN),
-    Setting('setting_storage', 'badge', '', 'text', 'badge info', null, FLAG_DISABLED | FLAG_HIDDEN),
+    Setting('setting_storage', 'badge', '', 'text', 'badge info', null, FLAG_DISABLED | FLAG_HIDDEN | FLAG_PUBLIC),
     Setting('setting_storage', 'banReason', '', 'text', 'ban reason', null, FLAG_DISABLED | FLAG_HIDDEN),
     Setting('setting_storage', 'pinnedDomains', [], 'json', 'pinned domains', null, FLAG_DISABLED | FLAG_HIDDEN),
 );
@@ -348,6 +348,7 @@ SystemSetting(
         }).extra('family', 'setting_smtp'),
         server: Schema.object({
             allowInvite: Schema.boolean().default(true).description('Allow invite users'),
+            showDefaultRole: Schema.boolean().default(false).description('Show default role users in domain user management'),
             center: Schema.string().default('https://hydro.ac/center').description('Server Center').role('url').hidden(),
             name: Schema.string().default('Hydro').description('Server Name'),
             url: Schema.string().default('/').description('Server BaseURL'),

@@ -1,4 +1,4 @@
-import { isOnePerPageKind } from '@hydrooj/common';
+import { isOnePerPageKind, isRecord } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
 import {
   Braces,
@@ -12,7 +12,7 @@ import {
   TextCursorInput,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import {
@@ -179,25 +179,103 @@ function cellText(ws: SetWorkspace, item: WsItem, index: number): string {
   return String(index + 1);
 }
 
+function flagPrefix(tid: string): string {
+  return `ws-flag:${tid}:`;
+}
+
 function flagKey(tid: string, pid: number): string {
-  return `ws-flag:${tid}:${pid}`;
+  return `${flagPrefix(tid)}${pid}`;
 }
 
-function isFlagged(tid: string, pid: number): boolean {
-  return localStorage.getItem(flagKey(tid, pid)) !== null;
+function parseFlagPid(prefix: string, key: string): number | null {
+  if (!key.startsWith(prefix)) return null;
+  const rest = key.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(rest)) return null;
+  const pid = Number(rest);
+  return Number.isSafeInteger(pid) ? pid : null;
 }
 
-function useFlagRevision(): void {
-  const [, setRevision] = useState(0);
+function readFlaggedPids(ws: SetWorkspace): Set<number> {
+  const flagged = new Set<number>();
+  for (const group of ws.groups) {
+    for (const item of group.items) {
+      if (localStorage.getItem(flagKey(ws.tid, item.pid)) !== null) {
+        flagged.add(item.pid);
+      }
+    }
+  }
+  return flagged;
+}
+
+function samePidSet(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const pid of a) {
+    if (!b.has(pid)) return false;
+  }
+  return true;
+}
+
+function applyFlagDelta(current: ReadonlySet<number>, pid: number, flagged: boolean): ReadonlySet<number> {
+  const had = current.has(pid);
+  if (had === flagged) return current;
+  const next = new Set(current);
+  if (flagged) next.add(pid);
+  else next.delete(pid);
+  return next;
+}
+
+function readStorageDetail(detail: unknown): { key: string; value: unknown } | null {
+  if (!isRecord(detail)) return null;
+  const key = detail.key;
+  if (typeof key !== 'string') return null;
+  return { key, value: detail.value };
+}
+
+function useFlaggedPids(ws: SetWorkspace): ReadonlySet<number> {
+  const [flagged, setFlagged] = useState<ReadonlySet<number>>(() => readFlaggedPids(ws));
+  const wsRef = useRef(ws);
+  const syncedTidRef = useRef(ws.tid);
+  wsRef.current = ws;
+
   useEffect(() => {
-    const refresh = () => setRevision((value) => value + 1);
-    window.addEventListener('ws-storage', refresh);
-    window.addEventListener('storage', refresh);
-    return () => {
-      window.removeEventListener('ws-storage', refresh);
-      window.removeEventListener('storage', refresh);
+    if (syncedTidRef.current !== ws.tid) {
+      syncedTidRef.current = ws.tid;
+      const rescanned = readFlaggedPids(ws);
+      setFlagged((current) => (samePidSet(current, rescanned) ? current : rescanned));
+    }
+    const prefix = flagPrefix(ws.tid);
+    const onCustom = (event: Event) => {
+      if (event instanceof CustomEvent) {
+        const detail = readStorageDetail(event.detail);
+        if (detail) {
+          const pid = parseFlagPid(prefix, detail.key);
+          if (pid === null) return;
+          setFlagged((current) => applyFlagDelta(current, pid, detail.value !== null && detail.value !== undefined));
+          return;
+        }
+      }
+      const rescanned = readFlaggedPids(wsRef.current);
+      setFlagged((current) => (samePidSet(current, rescanned) ? current : rescanned));
     };
-  }, []);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null) {
+        const rescanned = readFlaggedPids(wsRef.current);
+        setFlagged((current) => (samePidSet(current, rescanned) ? current : rescanned));
+        return;
+      }
+      const pid = parseFlagPid(prefix, event.key);
+      if (pid === null) return;
+      setFlagged((current) => applyFlagDelta(current, pid, event.newValue !== null));
+    };
+    window.addEventListener('ws-storage', onCustom);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('ws-storage', onCustom);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [ws.tid]);
+
+  return flagged;
 }
 
 function cellTone(state: CellState): string {
@@ -229,46 +307,48 @@ function legendEntries(kind: WsKind): LegendEntry[] {
   return entries;
 }
 
-function ProblemCell({
-  ws,
-  item,
-  index,
+function ProblemCellImpl({
+  locked,
+  state,
+  flagged,
   current,
   chip,
-  drafts,
+  text,
+  href,
+  label,
   onNavigate,
 }: {
-  ws: SetWorkspace;
-  item: WsItem;
-  index: number;
+  locked: boolean;
+  state: CellState;
+  flagged: boolean;
   current: boolean;
   chip: boolean;
-  drafts: DraftMap;
+  text: string;
+  href: string;
+  label: string;
   onNavigate?: (href: string) => void;
 }) {
-  const locked = ws.locked !== null;
-  const state = displayState(ws, item, drafts);
-  const flagged = isFlagged(ws.tid, item.pid);
   const className = [
     'inline-flex items-center justify-center rounded-sm font-mono text-xs',
     chip ? 'h-8 w-8 shrink-0' : 'h-8 w-full',
     cellTone(state),
     cellClass(state, flagged, current),
   ].filter((token) => token.length > 0).join(' ');
-  const text = cellText(ws, item, index);
   if (locked) {
     return (
-      <span className={className} aria-label={item.label}>
+      <span className={className} aria-label={label}>
         {text}
       </span>
     );
   }
   return (
-    <a className={className} href={cellHref(ws, item)} aria-label={item.label} onClick={(event) => navigateLink(event, onNavigate)}>
+    <a className={className} href={href} aria-label={label} onClick={(event) => navigateLink(event, onNavigate)}>
       {text}
     </a>
   );
 }
+
+const ProblemCell = memo(ProblemCellImpl);
 
 function GroupRow({
   ws,
@@ -344,6 +424,7 @@ function CellList({
   currentPid,
   chip,
   drafts,
+  flaggedPids,
   onNavigate,
 }: {
   ws: SetWorkspace;
@@ -351,24 +432,28 @@ function CellList({
   currentPid: number | null;
   chip: boolean;
   drafts: DraftMap;
+  flaggedPids: ReadonlySet<number>;
   onNavigate?: (href: string) => void;
 }) {
+  const locked = ws.locked !== null;
   return group.items.map((item, index) => (
     <ProblemCell
       key={item.pid}
-      ws={ws}
-      item={item}
-      index={index}
+      locked={locked}
+      state={displayState(ws, item, drafts)}
+      flagged={flaggedPids.has(item.pid)}
       current={item.pid === currentPid}
       chip={chip}
-      drafts={drafts}
+      text={cellText(ws, item, index)}
+      href={cellHref(ws, item)}
+      label={item.label}
       onNavigate={onNavigate}
     />
   ));
 }
 
-export function AnswerColumn({ ws, currentKind, currentPid, drafts, onNavigate }: AnswerColumnProps) {
-  useFlagRevision();
+function AnswerColumnImpl({ ws, currentKind, currentPid, drafts, onNavigate }: AnswerColumnProps) {
+  const flaggedPids = useFlaggedPids(ws);
   const [legendOpen, setLegendOpen] = useState(false);
   const selected = selectGroup(ws, currentKind);
   const total = selected?.items.length ?? 0;
@@ -399,7 +484,7 @@ export function AnswerColumn({ ws, currentKind, currentPid, drafts, onNavigate }
           </div>
           {legendOpen ? <Legend kind={ws.kind} /> : null}
           <div className="grid min-h-0 flex-1 grid-cols-5 content-start gap-2 overflow-y-auto px-4 pt-1 pb-3.5">
-            <CellList ws={ws} group={selected} currentPid={currentPid} chip={false} drafts={drafts} onNavigate={onNavigate} />
+            <CellList ws={ws} group={selected} currentPid={currentPid} chip={false} drafts={drafts} flaggedPids={flaggedPids} onNavigate={onNavigate} />
           </div>
         </>
       ) : null}
@@ -410,13 +495,16 @@ export function AnswerColumn({ ws, currentKind, currentPid, drafts, onNavigate }
   );
 }
 
-export function AnswerChips({ ws, currentKind, currentPid, drafts, onNavigate }: AnswerColumnProps) {
-  useFlagRevision();
+function AnswerChipsImpl({ ws, currentKind, currentPid, drafts, onNavigate }: AnswerColumnProps) {
+  const flaggedPids = useFlaggedPids(ws);
   const selected = selectGroup(ws, currentKind);
   if (!selected) return null;
   return (
     <div className="flex min-w-0 w-full gap-2 overflow-x-auto p-1 scrollbar-none">
-      <CellList ws={ws} group={selected} currentPid={currentPid} chip drafts={drafts} onNavigate={onNavigate} />
+      <CellList ws={ws} group={selected} currentPid={currentPid} chip drafts={drafts} flaggedPids={flaggedPids} onNavigate={onNavigate} />
     </div>
   );
 }
+
+export const AnswerColumn = memo(AnswerColumnImpl);
+export const AnswerChips = memo(AnswerChipsImpl);

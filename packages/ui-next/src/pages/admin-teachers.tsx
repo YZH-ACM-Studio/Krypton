@@ -23,7 +23,7 @@ import { Switch } from '@/components/ui/switch';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { useClockMinuteNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { resolveUiLocale } from '@/lib/format';
 import { getJson, postForm } from '@/pages/teach/api';
 
@@ -279,12 +279,23 @@ function avatarLetter(uname: string): string {
   return letter.toLocaleUpperCase('zh-CN');
 }
 
+const relativeTimeFormatters = new Map<string, Intl.RelativeTimeFormat>();
+
+function getRelativeTimeFormatter(locale: string): Intl.RelativeTimeFormat {
+  let formatter = relativeTimeFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+    relativeTimeFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
 function formatLoginAt(value: string | null, nowMs: number): string {
   if (value === null) return '从未登录';
   const at = Date.parse(value);
   if (!Number.isFinite(at)) throw new TypeError('loginAt is not a time');
   const diffMinutes = Math.round((at - nowMs) / 60000);
-  const relative = new Intl.RelativeTimeFormat(resolveUiLocale(undefined), { numeric: 'auto' });
+  const relative = getRelativeTimeFormatter(resolveUiLocale(undefined));
   if (Math.abs(diffMinutes) < 60) return relative.format(diffMinutes, 'minute');
   const diffHours = Math.round(diffMinutes / 60);
   if (Math.abs(diffHours) < 24) return relative.format(diffHours, 'hour');
@@ -293,6 +304,18 @@ function formatLoginAt(value: string | null, nowMs: number): string {
   const diffMonths = Math.round(diffDays / 30);
   if (Math.abs(diffMonths) < 12) return relative.format(diffMonths, 'month');
   return relative.format(Math.round(diffMonths / 12), 'year');
+}
+
+function LiveLoginAtCell({ loginAt, clock }: { loginAt: string; clock: ExamServerClock }) {
+  const now = useClockMinuteNow(clock);
+  return <span className="whitespace-nowrap text-fg-muted tabular">{formatLoginAt(loginAt, now)}</span>;
+}
+
+function LoginAtCell({ loginAt, clock }: { loginAt: string | null; clock: ExamServerClock }) {
+  if (loginAt === null) {
+    return <span className="whitespace-nowrap text-fg-muted tabular">从未登录</span>;
+  }
+  return <LiveLoginAtCell loginAt={loginAt} clock={clock} />;
 }
 
 function readTeachersTab(): TeachersTab {
@@ -696,13 +719,13 @@ function PasswordActionDialog({
 function TeacherRoster({
   teachers,
   schools,
-  now,
+  clock,
   onEditSchools,
   onUnset,
 }: {
   teachers: readonly TeacherRow[];
   schools: readonly SchoolRow[];
-  now: number;
+  clock: ExamServerClock;
   onEditSchools: (teacher: TeacherRow) => void;
   onUnset: (teacher: TeacherRow) => void;
 }) {
@@ -749,7 +772,7 @@ function TeacherRoster({
     {
       key: 'login',
       header: '最近登录',
-      cell: (teacher) => <span className="whitespace-nowrap text-fg-muted tabular">{formatLoginAt(teacher.loginAt, now)}</span>,
+      cell: (teacher) => <LoginAtCell loginAt={teacher.loginAt} clock={clock} />,
     },
     {
       key: 'actions',
@@ -879,7 +902,7 @@ function CapabilityPanel({
 
 export function AdminTeachersPage() {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
+  const clock = useExamClock(bootstrap.generatedAt);
   const domainId = bootstrap.domain.id;
   const permissionUrl = bootstrap.urls.domainPermission;
   if (domainId.trim() === '') throw new TypeError('admin teachers page is missing a domain id');
@@ -925,7 +948,7 @@ export function AdminTeachersPage() {
         <TeacherRoster
           teachers={payload.teachers}
           schools={payload.schools}
-          now={now}
+          clock={clock}
           onEditSchools={(teacher) => setDialog({ kind: 'schools', teacher })}
           onUnset={(teacher) => setDialog({ kind: 'unset', teacher })}
         />

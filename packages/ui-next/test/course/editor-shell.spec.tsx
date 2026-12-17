@@ -360,4 +360,48 @@ describe('course editor shell', () => {
     expect(screen.getByText('1 章 · 0 个视频 · 0 个题目集')).toBeTruthy();
     expect(screen.getByRole('button', { name: '大纲' })).toBeTruthy();
   });
+
+  it('does not scan FormData on chapter keystrokes and reflects dirty state when switching to settings', async () => {
+    const user = userEvent.setup();
+    renderEditor(editData({ canCreate: true }));
+
+    const formDataSpy = vi.spyOn(globalThis, 'FormData');
+    const titleInput = screen.getByRole('textbox', { name: '章节标题' });
+    await user.type(titleInput, '新增内容');
+    expect(formDataSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('tab', { name: '设置' }));
+    expect(screen.getByText(/请先保存课程修改/)).toBeInTheDocument();
+    expect(formDataSpy).not.toHaveBeenCalled();
+  });
+
+  it('reads chapter exam gate via form elements without scanning FormData', async () => {
+    const user = userEvent.setup();
+    renderEditor(editData({
+      tdoc: {
+        _id: 'course-1',
+        docId: 'course-1',
+        title: '消防课程',
+        courseGroupIds: ['group-a'],
+        courseHidden: false,
+        courseExam: { contestId: EXAM_ID, gate: 'chapter', chapterId: 1 },
+      },
+      chapters: JSON.stringify([
+        { _id: 1, title: '第一章', content: '', pids: [], tids: [] },
+        { _id: 2, title: '第二章', content: '', pids: [], tids: [] },
+      ]),
+    }));
+
+    const formDataSpy = vi.spyOn(globalThis, 'FormData');
+    await user.click(screen.getByRole('button', { name: '第一章的操作' }));
+    expect(screen.getByRole('menuitem', { name: '删除' })).toBeDisabled();
+
+    await user.click(screen.getByRole('tab', { name: '结业考试' }));
+    await user.click(screen.getByRole('radio', { name: /全部章/ }));
+    await user.click(screen.getByRole('tab', { name: '章节' }));
+
+    await user.click(screen.getByRole('button', { name: '第一章的操作' }));
+    expect(screen.getByRole('menuitem', { name: '删除' })).toBeEnabled();
+    expect(formDataSpy).not.toHaveBeenCalled();
+  });
 });

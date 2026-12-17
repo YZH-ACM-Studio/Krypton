@@ -3,7 +3,7 @@
  */
 
 import { isRecord } from '@hydrooj/common';
-import { type FormEvent, useCallback, useState } from 'react';
+import { type FormEvent, lazy, Suspense, useCallback, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -23,7 +23,6 @@ import {
 import { AdminPage } from '@/components/admin/admin-page';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { ProblemEditorWorkspace } from '@/components/problem-editor-workspace';
-import { ProblemTestdataFileDialog } from '@/components/problem-testdata-file-dialog';
 import {
   type ProblemDataWriteGuardState,
   type ProblemDataWriteOperation,
@@ -49,6 +48,10 @@ import { cn } from '@/lib/cn';
 import { formatDateTime, formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { downloadProblemFiles } from '@/lib/problem-package';
 import { parseSelfCheckSummary } from '@/lib/problem-self-check';
+
+const ProblemTestdataFileDialog = lazy(() =>
+  import('@/components/problem-testdata-file-dialog').then((mod) => ({ default: mod.ProblemTestdataFileDialog })),
+);
 
 type ProblemFileType = 'testdata' | 'additional_file';
 
@@ -587,12 +590,14 @@ export function ProblemFilesPage() {
         ) : null}
       </Page>
       {previewingTestdataFile ? (
-        <ProblemTestdataFileDialog
-          file={previewingTestdataFile}
-          problemUrl={problemUrl}
-          onClose={() => setPreviewingTestdataFile(null)}
-          confirmWrite={dataGuard.confirm}
-        />
+        <Suspense fallback={null}>
+          <ProblemTestdataFileDialog
+            file={previewingTestdataFile}
+            problemUrl={problemUrl}
+            onClose={() => setPreviewingTestdataFile(null)}
+            confirmWrite={dataGuard.confirm}
+          />
+        </Suspense>
       ) : null}
       {dataGuard.dialog}
     </ProblemEditorWorkspace>

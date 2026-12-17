@@ -6,6 +6,7 @@ import { useBreakpoint, useMediaQuery } from '@/components/ui/media';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { useMotionTokens } from '@/components/ui/motion';
 import { cn } from '@/lib/cn';
+import { useClockMinuteNow, type ExamServerClock } from '@/lib/exam-server-clock';
 import { getJson } from '@/pages/teach/api';
 import { CalendarAgenda } from './calendar-agenda';
 import {
@@ -235,7 +236,7 @@ function CalendarBody({
   return <CalendarMonth cells={monthGrid(snapshot.rows, snapshot.offset, now).cells} onPickWeek={onPickWeek} />;
 }
 
-export function CalendarView({ now, endpoint = '/problem-sets', teacher = false }: { now: number; endpoint?: string; teacher?: boolean }) {
+function CalendarViewBody({ now, endpoint = '/problem-sets', teacher = false }: { now: number; endpoint?: string; teacher?: boolean }) {
   const wide = useBreakpoint('sm');
   const [mode, setMode] = useState<CalendarMode>('week');
   const [offset, setOffset] = useState(0);
@@ -373,4 +374,29 @@ export function CalendarView({ now, endpoint = '/problem-sets', teacher = false 
       <p className="text-xs text-fg-subtle">{teacher ? '练习没有时间，不在日历里；去「列表 › 练习」查看。' : FOOTER}</p>
     </div>
   );
+}
+
+function ClockCalendarView({ clock, endpoint, teacher }: { clock: ExamServerClock; endpoint?: string; teacher?: boolean }) {
+  const now = useClockMinuteNow(clock);
+  return <CalendarViewBody now={now} endpoint={endpoint} teacher={teacher} />;
+}
+
+export function CalendarView({
+  now,
+  clock,
+  endpoint = '/problem-sets',
+  teacher = false,
+}: {
+  now?: number;
+  clock?: ExamServerClock;
+  endpoint?: string;
+  teacher?: boolean;
+}) {
+  if (clock !== undefined) {
+    return <ClockCalendarView clock={clock} endpoint={endpoint} teacher={teacher} />;
+  }
+  if (typeof now !== 'number' || !Number.isFinite(now)) {
+    throw new TypeError(`calendar view requires a finite timestamp or clock, received ${String(now)}`);
+  }
+  return <CalendarViewBody now={now} endpoint={endpoint} teacher={teacher} />;
 }

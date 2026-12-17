@@ -1,11 +1,10 @@
-import { ExternalLink, FolderOpen, Globe, HelpCircle, LogOut, Settings, Star, UserPlus } from 'lucide-react';
+import { ExternalLink, Globe, HelpCircle, LogOut, Settings, Star, UserPlus } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { confirmFormSubmit } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { formatPlainTextSummary } from '@/lib/format';
 
@@ -21,13 +20,6 @@ interface DomainsPageData {
   domains?: DomainSummary[];
   canManage?: Record<string, boolean>;
   role?: Record<string, string>;
-}
-
-interface ManagedFile {
-  _id?: string | number;
-  name?: string;
-  filename?: string;
-  size?: number;
 }
 
 export function DomainsPage() {
@@ -148,68 +140,6 @@ export function DomainsPage() {
           })}
         </div>
       )}
-    </Page>
-  );
-}
-
-export function FilesPage() {
-  const bs = useBootstrap();
-  const { files = [] } = bs.page.data as { files?: ManagedFile[] };
-
-  return (
-    <Page width="wide">
-      <PageHeader
-        title={
-          <span className="inline-flex items-center gap-1.5">
-            <FolderOpen className="size-5 text-fg-subtle" />
-            文件管理
-          </span>
-        }
-      />
-
-      <Panel title="上传文件">
-        <form method="post" encType="multipart/form-data" className="flex flex-wrap items-center gap-2">
-          <input type="file" name="file" className="text-sm" />
-          <Button type="submit" variant="primary" size="sm">
-            上传
-          </Button>
-        </form>
-      </Panel>
-
-      <Panel flush>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>文件名</TableHead>
-              <TableHead className="w-24 text-right">大小</TableHead>
-              <TableHead className="w-20 text-center">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {files.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={3} className="py-8 text-center text-sm text-fg-muted">
-                  暂无文件
-                </TableCell>
-              </TableRow>
-            ) : (
-              files.map((file) => (
-                <TableRow key={String(file.name || file._id)}>
-                  <TableCell className="font-medium">{file.name || file.filename}</TableCell>
-                  <TableCell className="text-right text-sm tabular text-fg-subtle">
-                    {file.size ? `${Math.round(file.size / 1024)} KB` : '—'}
-                  </TableCell>
-                  <TableCell className="text-center">
-                    <Button asChild variant="ghost" size="sm">
-                      <a href={`/file/${bs.user.id}/${file.name || file.filename}`}>下载</a>
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </Panel>
     </Page>
   );
 }

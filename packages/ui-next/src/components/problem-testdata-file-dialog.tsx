@@ -1,6 +1,5 @@
 import { Download, FileCode, Save } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { KryptonIDE } from '@/components/krypton-ide';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { type ProblemDataWriteConfirmationResult, type ProblemDataWriteOperation } from '@/components/problem-data-write-guard';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -36,6 +35,7 @@ function bytesLabel(bytes: number): string {
 }
 
 const MAX_FILE_PREVIEW_BYTES = 1 * 1024 * 1024;
+const KryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
 
 export function ProblemTestdataFileDialog({
   file,
@@ -195,15 +195,17 @@ export function ProblemTestdataFileDialog({
             <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-fg-muted">加载中…</div>
           ) : (
             <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-line">
-              <KryptonIDE
-                mode={readonly ? 'readonly' : 'simple'}
-                langs={[]}
-                defaultLang={language}
-                value={content}
-                onValueChange={setContent}
-                minHeight={0}
-                className="h-full min-h-0"
-              />
+              <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">加载中…</div>}>
+                <KryptonIDE
+                  mode={readonly ? 'readonly' : 'simple'}
+                  langs={[]}
+                  defaultLang={language}
+                  value={content}
+                  onValueChange={setContent}
+                  minHeight={0}
+                  className="h-full min-h-0"
+                />
+              </Suspense>
             </div>
           )}
         </DialogBody>

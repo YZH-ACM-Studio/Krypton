@@ -8,7 +8,7 @@
  *   admin_announce_categories.html → AdminAnnounceCategoriesPage
  */
 import { domainPath } from '@/lib/domain-path';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpDown, Calendar, Eye, EyeOff, GripVertical, Pencil, Pin, PinOff, Plus, Save, Trash2 } from 'lucide-react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -481,14 +481,31 @@ export function AdminAnnounceEditorPage() {
   const uid = bs.user.id;
   const markdownMinHeight = useShortScreenMarkdownMinHeight();
   const isNew = !data.doc;
+  const initialContent = data.doc?.content || '';
+  const contentRef = useRef(initialContent);
+  const contentInputRef = useRef<HTMLInputElement>(null);
   const [title, setTitle] = useState(data.doc?.title || '');
-  const [content, setContent] = useState(data.doc?.content || '');
   const [category, setCategory] = useState(data.doc?.category || data.categories[0]?.key || 'announcement');
   const [scope, setScope] = useState<'global' | 'domain'>(data.doc?.scope || 'domain');
   const [pin, setPin] = useState(!!data.doc?.pin);
   const [hidden, setHidden] = useState(!!data.doc?.hidden);
   const [publishAt, setPublishAt] = useState(() => toDateTimeLocalValue(data.doc?.publishAt || new Date()));
   const [unpublishAt, setUnpublishAt] = useState(() => (data.doc?.unpublishAt ? toDateTimeLocalValue(data.doc.unpublishAt) : ''));
+
+  const handleContentChange = useCallback((next: string) => {
+    contentRef.current = next;
+    if (contentInputRef.current) {
+      contentInputRef.current.value = next;
+    }
+  }, []);
+
+  const pasteUpload = useMemo(
+    () => ({
+      endpoint: '/file',
+      makeUrl: (filename: string) => `/file/${uid}/${filename}?noDisposition=1`,
+    }),
+    [uid],
+  );
 
   return (
     <ModuleWorkspace
@@ -507,7 +524,7 @@ export function AdminAnnounceEditorPage() {
       <form method="post" action={domainPath(isNew ? '/admin/announce' : `/admin/announce/${data.doc!._id}/edit`)} className="space-y-5">
         <input type="hidden" name="operation" value={isNew ? 'create' : 'update'} />
         {!isNew && <input type="hidden" name="aid" value={data.doc!._id} />}
-        <input type="hidden" name="content" value={content} />
+        <input ref={contentInputRef} type="hidden" name="content" value={contentRef.current} readOnly />
         {/* Explicit booleans preserve the existing update contract when a
             checkbox is cleared; unchecked native checkboxes submit nothing. */}
         <input type="hidden" name="pin" value={pin ? 'true' : 'false'} />
@@ -524,13 +541,10 @@ export function AdminAnnounceEditorPage() {
               </FormField>
               <FormField label="正文（Markdown）">
                 <MarkdownEditor
-                  value={content}
-                  onChange={setContent}
+                  value={initialContent}
+                  onChange={handleContentChange}
                   minHeight={markdownMinHeight}
-                  pasteUpload={{
-                    endpoint: '/file',
-                    makeUrl: (filename) => `/file/${uid}/${filename}?noDisposition=1`,
-                  }}
+                  pasteUpload={pasteUpload}
                 />
               </FormField>
             </CardContent>

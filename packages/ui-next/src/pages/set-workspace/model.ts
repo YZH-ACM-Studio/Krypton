@@ -614,36 +614,63 @@ function readQueryPid(value: string | null): number | null {
   return pid;
 }
 
-function compareCanonical(left: unknown, right: unknown): number {
-  const a = JSON.stringify(left);
-  const b = JSON.stringify(right);
-  if (a === b) return 0;
-  if (a === undefined) return -1;
-  if (b === undefined) return 1;
-  return a < b ? -1 : 1;
+function stringArraysEqualUnordered(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  let sameOrder = true;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      sameOrder = false;
+      break;
+    }
+  }
+  if (sameOrder) return true;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < a.length; i += 1) {
+    const item = a[i];
+    counts.set(item, (counts.get(item) ?? 0) + 1);
+  }
+  for (let i = 0; i < b.length; i += 1) {
+    const item = b[i];
+    const count = counts.get(item);
+    if (count === undefined || count === 0) return false;
+    counts.set(item, count - 1);
+  }
+  return true;
 }
 
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => canonicalize(item)).sort(compareCanonical);
-  if (!isRecord(value)) return value;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(value).sort()) sorted[key] = canonicalize(value[key]);
-  return sorted;
-}
-
-function canonicalJson(value: unknown): string {
-  const json = JSON.stringify(canonicalize(value));
-  if (typeof json !== 'string') invalid('canonical JSON is undefined');
-  return json;
+function answersEqual(
+  left: Record<string, string | string[]>,
+  right: Record<string, string | string[]> | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i];
+    if (!Object.hasOwn(right, key)) return false;
+    const a = left[key];
+    const b = right[key];
+    if (a === b) continue;
+    if (typeof a === 'string' || typeof b === 'string') return false;
+    if (!Array.isArray(a) || !Array.isArray(b)) return false;
+    if (!stringArraysEqualUnordered(a, b)) return false;
+  }
+  return true;
 }
 
 export function answersNonEmpty(answers: WsDraft['answers']): boolean {
-  return answers !== null && Object.keys(answers).length > 0;
+  if (answers === null) return false;
+  for (const key in answers) {
+    if (Object.hasOwn(answers, key)) return true;
+  }
+  return false;
 }
 
 export function draftPending(draft: WsDraft | undefined): boolean {
-  if (!draft || !answersNonEmpty(draft.answers)) return false;
-  return canonicalJson(draft.answers) !== canonicalJson(draft.submittedAnswers ?? null);
+  if (!draft || draft.answers === null || !answersNonEmpty(draft.answers)) return false;
+  return !answersEqual(draft.answers, draft.submittedAnswers);
 }
 
 function timerTone(remainingMs: number): TimerTone {

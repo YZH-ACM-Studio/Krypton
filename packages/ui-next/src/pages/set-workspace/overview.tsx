@@ -1,5 +1,5 @@
 import { roundPaperPoints } from '@hydrooj/common';
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Check, Circle, Minus, X } from 'lucide-react';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -13,7 +13,13 @@ import { Input } from '@/components/ui/input';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
+import {
+  useClockDayNow,
+  useClockMinuteNow,
+  useClockNow,
+  useExamClock,
+  type ExamServerClock,
+} from '@/lib/exam-server-clock';
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
 import { postForm, postJson } from '@/pages/teach/api';
 import { isAcmWorkspace, firstOpenTarget, postDeadlinePracticeHref, sectionHref, objectiveVerdictPending, type CellState, type SetWorkspace, type WsGroup, type WsInfoRow, type WsItem, type WsPaper } from '@/pages/set-workspace/model';
@@ -47,10 +53,16 @@ interface ActionProgress {
   right: string;
 }
 
+interface ActionCountdown {
+  prefix: string;
+  iso: string;
+}
+
 interface ActionView {
   tone: ActionTone;
   status: string;
   headline: string;
+  countdown?: ActionCountdown;
   mono?: boolean;
   sentence?: string;
   warn?: boolean;
@@ -112,6 +124,16 @@ function countdown(iso: string, now: number): string {
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
   return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+}
+
+function countdownSpec(prefix: string, iso: string): ActionCountdown {
+  instant(iso);
+  return { prefix, iso };
+}
+
+function CountdownHeadline({ prefix, iso, clock }: { prefix: string; iso: string; clock: ExamServerClock }) {
+  const now = useClockNow(clock);
+  return `${prefix}${countdown(iso, now)}`;
 }
 
 function num(value: number | null): string {
@@ -305,7 +327,8 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
     return {
       tone: 'info',
       status: '即将开始',
-      headline: `距开考 ${countdown(ws.window.beginAt, now)}`,
+      headline: '',
+      countdown: countdownSpec('距开考 ', ws.window.beginAt),
       mono: true,
       sentence: `${openRange(ws, now)}${limit}`,
       buttons: [{ label: '开始作答', variant: 'primary', disabled: true }],
@@ -340,7 +363,8 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
     return {
       tone: 'success',
       status: '作答中',
-      headline: `剩余 ${countdown(stop, now)}`,
+      headline: '',
+      countdown: countdownSpec('剩余 ', stop),
       mono: true,
       sentence,
       buttons: [{ label: '继续作答', variant: 'secondary', href: continueHref(ws) }],
@@ -434,7 +458,8 @@ function homeworkAction(ws: SetWorkspace, now: number, handlers: ActionHandlers)
     return {
       tone: 'success',
       status: '作答中',
-      headline: `剩余 ${countdown(personalEnd, now)}`,
+      headline: '',
+      countdown: countdownSpec('剩余 ', personalEnd),
       mono: true,
       sentence: `个人截止 ${formatMoment(personalEnd, now)} · 已作答 ${countPair(ws.totals.answered, ws.totals.problemCount)} · 到点后不能再提交`,
       buttons: [go],
@@ -515,7 +540,8 @@ function contestAction(ws: SetWorkspace, now: number): ActionView {
     return {
       tone: 'success',
       status: '进行中',
-      headline: `剩余 ${countdown(stop, now)}`,
+      headline: '',
+      countdown: countdownSpec('剩余 ', stop),
       mono: true,
       sentence,
       buttons: [{ label: '进入比赛', variant: 'primary', href: problemsHome(ws) }],
@@ -529,7 +555,8 @@ function contestAction(ws: SetWorkspace, now: number): ActionView {
     return {
       tone: 'info',
       status: '即将开始',
-      headline: `距开始 ${countdown(ws.window.beginAt, now)}`,
+      headline: '',
+      countdown: countdownSpec('距开始 ', ws.window.beginAt),
       mono: true,
       sentence,
       buttons: [{ label: '进入比赛', variant: 'primary', disabled: true }],
@@ -542,7 +569,8 @@ function contestAction(ws: SetWorkspace, now: number): ActionView {
     return {
       tone: running ? 'success' : 'info',
       status: running ? '进行中' : '即将开始',
-      headline: running ? `剩余 ${countdown(ws.window.endAt, now)}` : `距开始 ${countdown(ws.window.beginAt, now)}`,
+      headline: '',
+      countdown: running ? countdownSpec('剩余 ', ws.window.endAt) : countdownSpec('距开始 ', ws.window.beginAt),
       mono: true,
       sentence: teamContest(ws) ? '团队赛按批次定版的队伍参赛' : contestSignupSentence(ws, now),
       buttons: [],
@@ -689,7 +717,43 @@ async function postAttend(ws: SetWorkspace, code?: string): Promise<void> {
   window.location.assign(ws.officialRound !== undefined ? ws.urls.overview : problemsHome(ws));
 }
 
-function ActionCard({ ws, now }: { ws: SetWorkspace; now: number }) {
+function needsMinuteClock(ws: SetWorkspace): boolean {
+  if (ws.locked?.reason === 'client_only') return false;
+  if (ws.officialRound !== undefined || ws.kind !== 'homework') return false;
+  if (ws.phase === 'ready') return true;
+  return ws.phase === 'answering' && !personallyTimed(ws);
+}
+
+function StartConfirmDialog({
+  ws,
+  clock,
+  pending,
+  error,
+  onClose,
+  onConfirm,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  pending: boolean;
+  error: string | null;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const now = useClockMinuteNow(clock);
+  return (
+    <ConfirmDialog
+      title="开始作答？"
+      description={startDialogText(ws, now)}
+      confirmLabel="开始作答"
+      pending={pending}
+      error={error}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    />
+  );
+}
+
+function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServerClock; now: number }) {
   const [dialog, setDialog] = useState<DialogKind | null>(null);
   const [pending, setPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -732,6 +796,11 @@ function ActionCard({ ws, now }: { ws: SetWorkspace; now: number }) {
       setDialogError(errorText(error));
     }
   };
+  const headlineNode = view.countdown ? (
+    <CountdownHeadline prefix={view.countdown.prefix} iso={view.countdown.iso} clock={clock} />
+  ) : ws.totals.showScore && (ws.phase === 'submitted' || ws.phase === 'ended') ? (
+    <a href={sectionHref(ws, 'records')} className="hover:text-brand-fg hover:underline" aria-label="查看我的提交">{view.headline}</a>
+  ) : view.headline;
   return (
     <Panel>
       <div className="flex flex-col gap-4">
@@ -743,9 +812,7 @@ function ActionCard({ ws, now }: { ws: SetWorkspace; now: number }) {
                 <span>{view.status}</span>
               </div>
             )}
-            <p className={cn('text-2xl font-semibold text-balance text-fg tabular', view.mono && 'font-mono', !view.bare && 'mt-1')}>{ws.totals.showScore && (ws.phase === 'submitted' || ws.phase === 'ended') ? (
-              <a href={sectionHref(ws, 'records')} className="hover:text-brand-fg hover:underline" aria-label="查看我的提交">{view.headline}</a>
-            ) : view.headline}</p>
+            <p className={cn('text-2xl font-semibold text-balance text-fg tabular', view.mono && 'font-mono', !view.bare && 'mt-1')}>{headlineNode}</p>
             {view.sentence ? (
               <p className={cn('mt-1.5 max-w-prose text-sm text-pretty', view.warn ? 'font-medium text-warning-fg' : 'text-fg-muted')}>{view.sentence}</p>
             ) : null}
@@ -766,11 +833,21 @@ function ActionCard({ ws, now }: { ws: SetWorkspace; now: number }) {
         </div>
         {view.progress ? <ActionProgressBar progress={view.progress} /> : null}
       </div>
-      {dialog ? (
+      {dialog === 'start' ? (
+        <StartConfirmDialog
+          ws={ws}
+          clock={clock}
+          pending={pending}
+          error={dialogError}
+          onClose={() => { if (!pending) setDialog(null); }}
+          onConfirm={confirm}
+        />
+      ) : null}
+      {dialog === 'retake' ? (
         <ConfirmDialog
-          title={dialog === 'retake' ? ws.officialRound !== undefined ? '重新作答？' : '再考一次？' : '开始作答？'}
-          description={dialog === 'retake' ? retakeDialogText(ws) : startDialogText(ws, now)}
-          confirmLabel={dialog === 'retake' ? ws.officialRound !== undefined ? '重新作答' : '再考一次' : '开始作答'}
+          title={ws.officialRound !== undefined ? '重新作答？' : '再考一次？'}
+          description={retakeDialogText(ws)}
+          confirmLabel={ws.officialRound !== undefined ? '重新作答' : '再考一次'}
           pending={pending}
           error={dialogError}
           onClose={() => { if (!pending) setDialog(null); }}
@@ -779,6 +856,22 @@ function ActionCard({ ws, now }: { ws: SetWorkspace; now: number }) {
       ) : null}
     </Panel>
   );
+}
+
+function MinuteActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+  const now = useClockMinuteNow(clock);
+  return <ActionCardBody ws={ws} clock={clock} now={now} />;
+}
+
+function DayActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+  const now = useClockDayNow(clock);
+  return <ActionCardBody ws={ws} clock={clock} now={now} />;
+}
+
+function ActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+  return needsMinuteClock(ws)
+    ? <MinuteActionCard ws={ws} clock={clock} />
+    : <DayActionCard ws={ws} clock={clock} />;
 }
 
 function formatInfoText(text: string, now: number): string {
@@ -935,7 +1028,7 @@ function letterRows(ws: SetWorkspace): LetterRow[] {
   return rows;
 }
 
-function ProblemTable({ ws }: { ws: SetWorkspace }) {
+function ProblemTableImpl({ ws }: { ws: SetWorkspace }) {
   if (ws.numbering === 'letter') {
     const rows = letterRows(ws);
     return (
@@ -964,8 +1057,11 @@ function ProblemTable({ ws }: { ws: SetWorkspace }) {
   );
 }
 
-function LatestAnnouncement({ ws, now }: { ws: SetWorkspace; now: number }) {
+const ProblemTable = memo(ProblemTableImpl);
+
+function LatestAnnouncement({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
   const item = ws.announcements[0];
+  const now = useClockDayNow(clock);
   if (!item) return null;
   return (
     <Panel title="最新公告">
@@ -982,7 +1078,16 @@ function LatestAnnouncement({ ws, now }: { ws: SetWorkspace; now: number }) {
   );
 }
 
-function OverviewBody({ ws, now }: { ws: SetWorkspace; now: number }) {
+function InfoPanel({ info, clock }: { info: readonly WsInfoRow[]; clock: ExamServerClock }) {
+  const now = useClockDayNow(clock);
+  return (
+    <Panel title="信息">
+      <DescriptionList items={info.map((row) => ({ term: row.label, detail: infoDetail(row, now) }))} />
+    </Panel>
+  );
+}
+
+function OverviewBody({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
   return (
     // ds-allow DS004: 概览右栏固定 20rem，间距档写不出这条轨道
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -993,23 +1098,21 @@ function OverviewBody({ ws, now }: { ws: SetWorkspace; now: number }) {
           </Panel>
         ) : null}
         <ProblemTable ws={ws} />
-        <LatestAnnouncement ws={ws} now={now} />
+        {ws.announcements.length > 0 ? <LatestAnnouncement ws={ws} clock={clock} /> : null}
       </div>
-      <Panel title="信息">
-        <DescriptionList items={ws.info.map((row) => ({ term: row.label, detail: infoDetail(row, now) }))} />
-      </Panel>
+      <InfoPanel info={ws.info} clock={clock} />
     </div>
   );
 }
 
 export function WorkspaceOverview({ ws }: { ws: SetWorkspace }) {
-  const now = useExamNow(useBootstrap().generatedAt);
+  const clock = useExamClock(useBootstrap().generatedAt);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-surface-sunken">
       <div className="mx-auto grid w-full max-w-5xl gap-4 p-4">
-        <ActionCard ws={ws} now={now} />
+        <ActionCard ws={ws} clock={clock} />
         {ws.urls.discussion ? <div><Button asChild variant="secondary"><a href={ws.urls.discussion}>进入讨论区</a></Button></div> : null}
-        <OverviewBody ws={ws} now={now} />
+        <OverviewBody ws={ws} clock={clock} />
       </div>
     </div>
   );

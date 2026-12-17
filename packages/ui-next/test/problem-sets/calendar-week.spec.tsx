@@ -408,4 +408,28 @@ describe('calendar week view', () => {
     });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('does not re-run WeekCard layout measurement across 5 seconds of clock updates', async () => {
+    const user = userEvent.setup();
+    const view = await renderWeek({ rows: WEEK_ROWS, weekStartMs: WEEK_START, nowMs: NOW });
+    const trigger = outsideDialog(CHAPTER_FOUR_LABEL);
+    await user.click(trigger);
+    openDialog();
+
+    const measureSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    try {
+      for (let second = 1; second <= 5; second += 1) {
+        view.rerender(
+          <>
+            <button type="button">{OUTSIDE}</button>
+            <view.CalendarWeek rows={WEEK_ROWS} weekStartMs={WEEK_START} nowMs={NOW + second * 1000} />
+          </>,
+        );
+      }
+      expect(openDialog()).toBeTruthy();
+      expect(measureSpy).not.toHaveBeenCalled();
+    } finally {
+      measureSpy.mockRestore();
+    }
+  });
 });

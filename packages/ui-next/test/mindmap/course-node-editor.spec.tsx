@@ -1,5 +1,5 @@
 // A static import fails collection while src/pages/course/node-editor/editor.tsx is absent.
-import type { ComponentType, ReactNode } from 'react';
+import { Profiler, type ComponentType, type ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ReactFlowProvider, type Node as FlowNode, type ReactFlowProps } from '@xyflow/react';
@@ -1239,6 +1239,38 @@ describe('course node editor', () => {
     await shownOutline();
     await shownCanvas();
     expect(document.body.textContent).toContain(HINT);
+  });
+
+  it('does not re-render CourseNodeEditor over 5 seconds of idle time', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const snapshot = courseSnapshot();
+      if (!CourseNodeEditor) throw new Error('CourseNodeEditor was not loaded');
+      installFetch(snapshot, null);
+      const Editor = CourseNodeEditor;
+      let renders = 0;
+      renderShell('mindmap_course_edit.html', snapshot, (
+        <ReactFlowProvider>
+          <div style={{ width: 1200, height: 720 }}>
+            <Profiler id="course-node-editor" onRender={() => { renders += 1; }}>
+              <Editor {...editorProps(snapshot)} />
+            </Profiler>
+          </div>
+        </ReactFlowProvider>
+      ));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('heading', { name: '结构大纲' })).toBeTruthy();
+      renders = 0;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(renders).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

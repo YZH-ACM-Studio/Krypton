@@ -3,7 +3,7 @@ import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
 import { isRecord, isOnePerPageKind } from '@hydrooj/common';
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactElement, ReactNode, RefObject } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
@@ -12,7 +12,13 @@ import {
 import { EmptyState } from '@/components/ui/empty-state';
 import { useMediaQuery } from '@/components/ui/media';
 import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
+import {
+  scheduleClockTarget,
+  useClockDayNow,
+  useClockMinuteNow,
+  useExamClock,
+  type ExamServerClock,
+} from '@/lib/exam-server-clock';
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
 import { getJson, postForm, postJson } from '@/pages/teach/api';
 import { AnswerChips, AnswerColumn } from './answer-column';
@@ -242,7 +248,7 @@ function LockScreen({
 
 function LockedProblems({
   ws,
-  now,
+  clock,
   attendError,
   attendPending,
   startError,
@@ -251,7 +257,7 @@ function LockedProblems({
   onAttend,
 }: {
   ws: SetWorkspace;
-  now: number;
+  clock: ExamServerClock;
   attendError: string | null;
   attendPending: boolean;
   startError: string | null;
@@ -259,6 +265,7 @@ function LockedProblems({
   onStart: () => void;
   onAttend: () => void;
 }): ReactElement {
+  const now = useClockDayNow(clock);
   const reason = ws.locked?.reason;
   if (!reason) throw new TypeError('locked problem list is missing a reason');
   if (reason !== 'client_only' && ws.action.invitationRequired) {
@@ -431,11 +438,147 @@ function ProblemBodyImpl({
   );
 }
 
+function StartConfirmDialog({
+  ws,
+  clock,
+  pending,
+  error,
+  onClose,
+  onConfirm,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  pending: boolean;
+  error: string | null;
+  onClose: () => void;
+  onConfirm: () => void;
+}): ReactElement {
+  const now = useClockMinuteNow(clock);
+  return (
+    <ConfirmDialog
+      title="开始作答？"
+      description={startDialogText(ws, now)}
+      confirmLabel="开始作答"
+      pending={pending}
+      error={error}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    />
+  );
+}
+
+const END_SAVE_LEAD_MS = 30_000;
+
+function EndSaveBanner({
+  ws,
+  clock,
+  owner,
+  draftsLoaded,
+  objectiveAnswers,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  owner: { domain: { id: string }; user: { id: number } };
+  draftsLoaded: boolean;
+  objectiveAnswers: RefObject<ObjectiveAnswerActions | null>;
+}): ReactElement {
+  const endSaved = useRef(false);
+  const endSaving = useRef(false);
+  const [endSaveState, setEndSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+  const [endSaveError, setEndSaveError] = useState('');
+  const [retryClosed, setRetryClosed] = useState(false);
+
+  const saveBeforeEnd = useCallback(async () => {
+    if (endSaving.current || !endSaveDue(ws, clock.now())) return;
+    endSaving.current = true;
+    endSaved.current = true;
+    setEndSaveState('saving');
+    setEndSaveError('');
+    setRetryClosed(false);
+    try {
+      const actions = objectiveAnswers.current;
+      if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
+      await saveEndCodeDrafts(ws, owner, postJson);
+      setEndSaveState('saved');
+    } catch (cause) {
+      console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });
+      setEndSaveState('failed');
+      setEndSaveError(errorText(cause));
+      if (!endSaveDue(ws, clock.now())) setRetryClosed(true);
+    } finally {
+      endSaving.current = false;
+    }
+  }, [ws, clock, owner, objectiveAnswers]);
+
+  const endSaveRef = useRef(saveBeforeEnd);
+  endSaveRef.current = saveBeforeEnd;
+
+  const endMs = Date.parse(ws.window.personalEndAt ?? ws.window.endAt);
+  const autoSaveEligible = Boolean(
+    ws.rules?.autoSaveBeforeEnd
+    && ws.officialRound
+    && ws.action.canSubmit
+    && ws.phase === 'answering'
+    && Number.isFinite(endMs),
+  );
+  const draftsReady = draftsLoaded || !ws.urls.draftList;
+
+  useEffect(() => {
+    if (!autoSaveEligible || !draftsReady || endSaved.current) return undefined;
+    const now = clock.now();
+    if (now >= endMs) return undefined;
+    const triggerAt = endMs - END_SAVE_LEAD_MS;
+    if (now >= triggerAt) {
+      void endSaveRef.current();
+      return undefined;
+    }
+    return scheduleClockTarget(clock, triggerAt, () => {
+      if (!endSaved.current) void endSaveRef.current();
+    });
+  }, [autoSaveEligible, draftsReady, clock, endMs]);
+
+  useEffect(() => {
+    if (endSaveState !== 'failed' || !autoSaveEligible || retryClosed) return undefined;
+    if (!endSaveDue(ws, clock.now())) {
+      setRetryClosed(true);
+      return undefined;
+    }
+    return scheduleClockTarget(clock, endMs, () => {
+      setRetryClosed(true);
+    });
+  }, [endSaveState, autoSaveEligible, retryClosed, ws, clock, endMs]);
+
+  const canRetry = !retryClosed && endSaveDue(ws, clock.now());
+
+  return (
+    <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
+      {endSaveState === 'saving'
+        ? '正在保存截止前答案…'
+        : endSaveState === 'saved'
+          ? '截止前答案已保存，之后的修改请手动保存。'
+          : endSaveState === 'failed'
+            ? (
+              <Alert
+                tone="danger"
+                action={(
+                  <Button size="sm" variant="secondary" disabled={!canRetry} onClick={() => { void saveBeforeEnd(); }}>
+                    重试
+                  </Button>
+                )}
+              >
+                {endSaveError}
+              </Alert>
+            )
+            : '已启用结束前保存：保持页面打开，截止前 30 秒保存届时未提交的答案。'}
+    </div>
+  );
+}
+
 const ProblemBody = memo(ProblemBodyImpl);
 
 export function SetWorkspacePage(): ReactElement {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
+  const clock = useExamClock(bootstrap.generatedAt);
   const { ws, problems, langRange } = useMemo(() => {
     const data = pageRecord(bootstrap.page.data);
     return {
@@ -472,30 +615,6 @@ export function SetWorkspacePage(): ReactElement {
   const attendLock = useRef(false);
   const switchLock = useRef(false);
   const objectiveAnswers = useRef<ObjectiveAnswerActions | null>(null);
-  const endSaved = useRef(false);
-  const endSaving = useRef(false);
-  const [endSaveState, setEndSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
-  const [endSaveError, setEndSaveError] = useState('');
-  async function saveBeforeEnd() {
-    if (endSaving.current || !endSaveDue(ws, now)) return;
-    endSaving.current = true;
-    endSaved.current = true;
-    setEndSaveState('saving'); setEndSaveError('');
-    try {
-      const actions = objectiveAnswers.current;
-      if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
-      await saveEndCodeDrafts(ws, bootstrap, postJson);
-      setEndSaveState('saved');
-    } catch (cause) {
-      console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });
-      setEndSaveState('failed'); setEndSaveError(errorText(cause));
-    } finally { endSaving.current = false; }
-  }
-  const endSaveRef = useRef(saveBeforeEnd);
-  endSaveRef.current = saveBeforeEnd;
-  useEffect(() => {
-    if (endSaveDue(ws, now) && !endSaved.current && (draftsLoaded || !ws.urls.draftList)) void endSaveRef.current();
-  }, [ws, now, draftsLoaded]);
 
   const registerObjectiveAnswers = useCallback((actions: ObjectiveAnswerActions) => {
     objectiveAnswers.current = actions;
@@ -647,18 +766,30 @@ export function SetWorkspacePage(): ReactElement {
     })();
   };
 
+  const openFinalize = useCallback(() => {
+    const unsaved = objectiveAnswers.current?.hasUnsaved() ?? false;
+    setFinalizeUnsaved(unsaved);
+    setFinalizeError(unsaved ? UNSAVED_NOTE : null);
+    setFinalizeOpen(true);
+  }, []);
+
   const other = useMemo(() => sectionBody(ws, query.section), [ws, query.section]);
   const focus = useMemo(() => (other === null && ws.locked === null ? resolveFocus(ws, query) : null), [other, ws, query]);
   const practicePid = focus?.mode === 'program' && !focus.item.excluded ? focus.item.pid : undefined;
-  const columnProps = focus
-    ? {
-      ws,
-      currentKind: focus.group.kind,
-      currentPid: focus.mode === 'program' ? focus.item.pid : focus.currentPid,
-      drafts,
-      onNavigate: navigateProblem,
-    }
-    : null;
+  const currentKind = focus?.group.kind ?? null;
+  const currentPid = focus ? (focus.mode === 'program' ? focus.item.pid : focus.currentPid) : null;
+  const column = useMemo(
+    () => (currentKind !== null && !collapsed ? (
+      <AnswerColumn
+        ws={ws}
+        currentKind={currentKind}
+        currentPid={currentPid}
+        drafts={drafts}
+        onNavigate={navigateProblem}
+      />
+    ) : null),
+    [ws, currentKind, currentPid, drafts, navigateProblem, collapsed],
+  );
   const answered = `${ws.totals.answered} / ${ws.totals.problemCount}`;
 
   let body: ReactElement;
@@ -667,7 +798,7 @@ export function SetWorkspacePage(): ReactElement {
     body = (
       <LockedProblems
         ws={ws}
-        now={now}
+        clock={clock}
         attendError={attendError}
         attendPending={attendPending}
         startError={startError}
@@ -707,13 +838,8 @@ export function SetWorkspacePage(): ReactElement {
       section={query.section}
       practicePid={practicePid}
       onNavigate={navigateProblem}
-      column={columnProps && !collapsed ? <AnswerColumn {...columnProps} /> : null}
-      onFinalize={waitingForDrafts ? undefined : () => {
-        const unsaved = objectiveAnswers.current?.hasUnsaved() ?? false;
-        setFinalizeUnsaved(unsaved);
-        setFinalizeError(unsaved ? UNSAVED_NOTE : null);
-        setFinalizeOpen(true);
-      }}
+      column={column}
+      onFinalize={waitingForDrafts ? undefined : openFinalize}
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {draftError ? (
@@ -721,21 +847,32 @@ export function SetWorkspacePage(): ReactElement {
             {draftError}
           </Alert>
         ) : null}
-        {!ws.practice && ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
-          {endSaveState === 'saving' ? '正在保存截止前答案…' : endSaveState === 'saved' ? '截止前答案已保存，之后的修改请手动保存。' : endSaveState === 'failed' ? <Alert tone="danger" action={<Button size="sm" variant="secondary" disabled={!endSaveDue(ws, now)} onClick={() => { void saveBeforeEnd(); }}>重试</Button>}>{endSaveError}</Alert> : '已启用结束前保存：保持页面打开，截止前 30 秒保存届时未提交的答案。'}
-        </div> : null}
-        {columnProps && narrow ? (
+        {!ws.practice && ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? (
+          <EndSaveBanner
+            ws={ws}
+            clock={clock}
+            owner={bootstrap}
+            draftsLoaded={draftsLoaded}
+            objectiveAnswers={objectiveAnswers}
+          />
+        ) : null}
+        {currentKind !== null && narrow ? (
           <div className="shrink-0 border-b border-line bg-surface px-3 py-2">
-            <AnswerChips {...columnProps} />
+            <AnswerChips
+              ws={ws}
+              currentKind={currentKind}
+              currentPid={currentPid}
+              drafts={drafts}
+              onNavigate={navigateProblem}
+            />
           </div>
         ) : null}
         {body}
       </div>
       {startOpen ? (
-        <ConfirmDialog
-          title="开始作答？"
-          description={startDialogText(ws, now)}
-          confirmLabel="开始作答"
+        <StartConfirmDialog
+          ws={ws}
+          clock={clock}
           pending={startPending}
           error={startError}
           onClose={() => { if (!startPending) setStartOpen(false); }}

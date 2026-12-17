@@ -35,14 +35,13 @@ import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } 
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { lintKeymap } from '@codemirror/lint';
 
-import { cpp } from '@codemirror/lang-cpp';
-import { python } from '@codemirror/lang-python';
-import { java } from '@codemirror/lang-java';
-import { javascript } from '@codemirror/lang-javascript';
-import { rust } from '@codemirror/lang-rust';
-import { go } from '@codemirror/lang-go';
-import { yaml } from '@codemirror/lang-yaml';
-import { json } from '@codemirror/lang-json';
+import {
+  getLangEntry,
+  IDE_LANGUAGE_IDS,
+  type IdeLangGrammar,
+  type LangEntry,
+  type RecordEntry,
+} from '@/lib/ide-langs';
 
 import { cn } from '@/lib/cn';
 import { useColorMode } from '@/lib/use-color-mode';
@@ -84,113 +83,69 @@ import {
 import type { SampleCase } from '@/lib/samples';
 import { IdePretestPanel, useIdePretest, type IdePretestHandle } from './ide-pretest-panel';
 export { getStatus, PretestResultInline } from './ide-pretest-panel';
+export { getLangEntry, type LangEntry, type RecordEntry };
 
 /* ================================================================== */
-/*  Language registry                                                  */
+/*  Dynamic CodeMirror language loaders                                */
 /* ================================================================== */
 
-interface LangEntry {
-  label: string;
-  extension: () => Extension;
-}
+const loadedLangFactories = new Map<IdeLangGrammar, () => Extension>();
+const pendingLangFactories = new Map<IdeLangGrammar, Promise<() => Extension>>();
 
-const LANGUAGES: Record<string, LangEntry> = {
-  // Non-submission "config / data" languages used by file editing dialogs.
-  // These don't correspond to Hydro submit langs; passing the id to KryptonIDE
-  // simply enables syntax highlighting.
-  yaml: { label: 'YAML', extension: yaml },
-  yml: { label: 'YAML', extension: yaml },
-  json: { label: 'JSON', extension: json },
-  txt: { label: 'Text', extension: () => [] },
-  // Submission languages below
-  'cc.cc20': { label: 'C++20', extension: cpp },
-  'cc.cc17': { label: 'C++17', extension: cpp },
-  'cc.cc14': { label: 'C++14', extension: cpp },
-  'cc.cc11': { label: 'C++11', extension: cpp },
-  cc: { label: 'C++', extension: cpp },
-  c: { label: 'C', extension: cpp },
-  py3: { label: 'Python 3', extension: python },
-  py: { label: 'Python', extension: python },
-  java: { label: 'Java', extension: java },
-  js: { label: 'JavaScript', extension: javascript },
-  go: { label: 'Go', extension: go },
-  rs: { label: 'Rust', extension: rust },
-  pas: { label: 'Pascal', extension: () => [] },
-  rb: { label: 'Ruby', extension: () => [] },
-  cs: { label: 'C#', extension: () => [] },
-  hs: { label: 'Haskell', extension: () => [] },
-  php: { label: 'PHP', extension: () => [] },
-  kt: { label: 'Kotlin', extension: () => [] },
-};
+function loadLangFactory(grammar: IdeLangGrammar): Promise<() => Extension> {
+  const ready = loadedLangFactories.get(grammar);
+  if (ready) return Promise.resolve(ready);
+  const pending = pendingLangFactories.get(grammar);
+  if (pending) return pending;
 
-/**
- * Cached longest-first key list for `getLangEntry`'s prefix fallback.
- * Computed once on first access — `LANGUAGES` is module-scoped const.
- */
-let LANG_KEYS_DESC: string[] | null = null;
-function langKeysDesc(): string[] {
-  LANG_KEYS_DESC ||= Object.keys(LANGUAGES).sort((a, b) => b.length - a.length);
-  return LANG_KEYS_DESC;
-}
-
-/**
- * Pretty labels for the Hydro language-id "modifier" suffix — the bit
- * tacked onto a base variant id to indicate a compile flag or toolchain.
- * `cc.cc14o2` → base `cc.cc14` + modifier `o2` → label "C++14 (O2)".
- */
-const MODIFIER_LABELS: Record<string, string> = {
-  o2: ' (O2)',
-  o3: ' (O3)',
-  gcc: ' (GCC)',
-  clang: ' (Clang)',
-  msvc: ' (MSVC)',
-  fpc: ' (Free Pascal)',
-  pp: ' (Free Pascal)',
-};
-
-function decorateLabel(baseLabel: string, modifier: string): string {
-  if (!modifier) return baseLabel;
-  const key = modifier.toLowerCase().replace(/^[._-]+/, '');
-  return baseLabel + (MODIFIER_LABELS[key] ?? ` (${key})`);
-}
-
-/**
- * Look up the CodeMirror language config for a Hydro language id.
- *
- * Hydro uses `{family}.{variant}[modifier]` naming. The `variant` may
- * carry a compile-flag suffix appended directly to the version token,
- * e.g. `cc.cc14o2` (C++14 with -O2) or `cc.cc20gcc` (force g++).
- * The `LANGUAGES` registry only lists the bare versions because the
- * compile flag doesn't change the *grammar*. To get a useful menu
- * label we inherit the base entry's extension but synthesise the label
- * as `{base.label} ({modifier})`, so listing `cc.cc14` and `cc.cc14o2`
- * side by side shows "C++14" and "C++14 (O2)" respectively.
- */
-export function getLangEntry(id: string): LangEntry {
-  if (LANGUAGES[id]) return LANGUAGES[id];
-  for (const key of langKeysDesc()) {
-    if (id.startsWith(key) && id !== key) {
-      const base = LANGUAGES[key];
-      const modifier = id.slice(key.length);
-      return {
-        label: decorateLabel(base.label, modifier),
-        extension: base.extension,
-      };
-    }
+  let loader: Promise<() => Extension>;
+  switch (grammar) {
+    case 'cpp':
+      loader = import('@codemirror/lang-cpp').then((mod) => mod.cpp);
+      break;
+    case 'python':
+      loader = import('@codemirror/lang-python').then((mod) => mod.python);
+      break;
+    case 'java':
+      loader = import('@codemirror/lang-java').then((mod) => mod.java);
+      break;
+    case 'javascript':
+      loader = import('@codemirror/lang-javascript').then((mod) => mod.javascript);
+      break;
+    case 'rust':
+      loader = import('@codemirror/lang-rust').then((mod) => mod.rust);
+      break;
+    case 'go':
+      loader = import('@codemirror/lang-go').then((mod) => mod.go);
+      break;
+    case 'yaml':
+      loader = import('@codemirror/lang-yaml').then((mod) => mod.yaml);
+      break;
+    case 'json':
+      loader = import('@codemirror/lang-json').then((mod) => mod.json);
+      break;
+    case 'plain':
+      loader = Promise.resolve(() => []);
+      break;
   }
-  // Last-ditch: try the `{family}` segment (e.g. an unknown variant
-  // like `cc.something_exotic` still picks up the cc highlighter).
-  const dotIdx = id.indexOf('.');
-  if (dotIdx > 0) {
-    const family = id.slice(0, dotIdx);
-    if (LANGUAGES[family]) {
-      return {
-        label: id, // unknown variant — show the raw id so the user can tell which
-        extension: LANGUAGES[family].extension,
-      };
-    }
-  }
-  return { label: id, extension: () => [] };
+
+  const tracked = loader
+    .then((factory) => {
+      loadedLangFactories.set(grammar, factory);
+      if (pendingLangFactories.get(grammar) === tracked) {
+        pendingLangFactories.delete(grammar);
+      }
+      return factory;
+    })
+    .catch((error: unknown) => {
+      if (pendingLangFactories.get(grammar) === tracked) {
+        pendingLangFactories.delete(grammar);
+      }
+      throw error;
+    });
+
+  pendingLangFactories.set(grammar, tracked);
+  return tracked;
 }
 
 /* ================================================================== */
@@ -508,25 +463,6 @@ function SettingsDialog({
 }
 
 /* ================================================================== */
-/*  Pretest result dialog (kept for reference, unused)                 */
-/* ================================================================== */
-
-export interface RecordEntry {
-  rid: string;
-  url: string;
-  lang: string;
-  status: number;
-  time?: number;
-  memory?: number;
-  score?: number;
-  timestamp: number;
-}
-
-/* ================================================================== */
-/*  Inline pretest result (shown inside the pretest panel)             */
-/* ================================================================== */
-
-/* ================================================================== */
 /*  Main KryptonIDE component                                          */
 /* ================================================================== */
 
@@ -685,6 +621,9 @@ export function KryptonIDE({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const compartmentRef = useRef(new Compartment());
+  const langCompartmentRef = useRef(new Compartment());
+  const langRequestSeqRef = useRef(0);
+  const appliedLangGrammarRef = useRef<IdeLangGrammar | null>(null);
   const cacheTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const codeCacheKeyRef = useRef<string | null>(null);
   const submitRef = useRef<() => void>(() => {});
@@ -773,8 +712,9 @@ export function KryptonIDE({
   }, []);
 
   /* ── CodeMirror extensions ── */
+  const langEntry = getLangEntry(selectedLang);
+  const langGrammar = langEntry.grammar;
   const extensions = useMemo((): Extension[] => {
-    const lang = getLangEntry(selectedLang);
     const fontCSS = `"${config.fontFamily}", "JetBrains Mono", "Fira Code", "SF Mono", "Cascadia Code", "Menlo", monospace`;
     return [
       lineNumbers(),
@@ -876,7 +816,6 @@ export function KryptonIDE({
               },
             ],
       ),
-      lang.extension(),
       editorTheme,
       /* Fix: make .cm-editor fill the container so ALL lines have background */
       EditorView.theme({
@@ -927,7 +866,6 @@ export function KryptonIDE({
         : []),
     ];
   }, [
-    selectedLang,
     config,
     editorTheme,
     codeCacheKey,
@@ -954,9 +892,14 @@ export function KryptonIDE({
       if (cached !== null) initialDoc = cached;
     }
 
+    const cachedLangFactory = langGrammar === 'plain' ? () => [] : loadedLangFactories.get(langGrammar);
+    appliedLangGrammarRef.current = cachedLangFactory ? langGrammar : null;
     const state = EditorState.create({
       doc: initialDoc,
-      extensions: compartmentRef.current.of(extensions),
+      extensions: [
+        compartmentRef.current.of(extensions),
+        langCompartmentRef.current.of(cachedLangFactory ? cachedLangFactory() : []),
+      ],
     });
     const view = new EditorView({ state, parent });
     viewRef.current = view;
@@ -971,6 +914,7 @@ export function KryptonIDE({
           /* The existing IDE cache is best-effort; submit remains available. */
         }
       }
+      appliedLangGrammarRef.current = null;
       view.destroy();
       viewRef.current = null;
     };
@@ -982,6 +926,37 @@ export function KryptonIDE({
       effects: compartmentRef.current.reconfigure(extensions),
     });
   }, [extensions]);
+
+  useEffect(() => {
+    if (appliedLangGrammarRef.current === langGrammar) return;
+    const requestId = ++langRequestSeqRef.current;
+    let cancelled = false;
+    const cachedFactory = langGrammar === 'plain' ? () => [] : loadedLangFactories.get(langGrammar);
+    if (cachedFactory) {
+      appliedLangGrammarRef.current = langGrammar;
+      viewRef.current?.dispatch({
+        effects: langCompartmentRef.current.reconfigure(cachedFactory()),
+      });
+      return;
+    }
+    void loadLangFactory(langGrammar)
+      .then((factory) => {
+        if (cancelled || langRequestSeqRef.current !== requestId) return;
+        const view = viewRef.current;
+        if (!view) return;
+        appliedLangGrammarRef.current = langGrammar;
+        view.dispatch({
+          effects: langCompartmentRef.current.reconfigure(factory()),
+        });
+      })
+      .catch((error: unknown) => {
+        if (cancelled || langRequestSeqRef.current !== requestId) return;
+        console.error('[KryptonIDE] Failed to load language grammar', { langGrammar, error });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [langGrammar]);
 
   useEffect(() => {
     if (!isolateDraftByLanguage || previousCodeCacheKey.current === codeCacheKey) return;
@@ -1252,8 +1227,8 @@ export function KryptonIDE({
   );
 
   /* ── Derived values ── */
-  const availableLangs = langs.length > 0 ? langs : Object.keys(LANGUAGES);
-  const langLabel = getLangEntry(selectedLang).label;
+  const availableLangs = langs.length > 0 ? langs : IDE_LANGUAGE_IDS;
+  const langLabel = langEntry.label;
   const readOnlyFontIndex = Math.max(0, FONT_SIZE_OPTIONS.indexOf(config.fontSize));
 
   /* ── Render ── */

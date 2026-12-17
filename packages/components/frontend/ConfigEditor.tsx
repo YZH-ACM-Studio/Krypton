@@ -17,6 +17,14 @@ function MonacoContainer({ config, setValue, setError, monaco, schema, editorCal
   const [model, setModel] = React.useState<any>(null);
   const [initialized, setInitialized] = React.useState(false);
   const { codeFontFamily } = React.useContext(ComponentsContext);
+  const setValueRef = React.useRef(setValue);
+  const setErrorRef = React.useRef(setError);
+  const schemaRef = React.useRef(schema);
+  const editorRef = React.useRef<{ dispose?: () => void } | null>(null);
+  const modelRef = React.useRef<{ dispose?: () => void } | null>(null);
+  setValueRef.current = setValue;
+  setErrorRef.current = setError;
+  schemaRef.current = schema;
 
   React.useEffect(() => {
     if (!monaco) return;
@@ -51,28 +59,31 @@ function MonacoContainer({ config, setValue, setError, monaco, schema, editorCal
       updateDecoration();
       try {
         const loaded = yaml.load(val);
-        schema(loaded);
-        setValue(val);
-        setError('');
+        schemaRef.current(loaded);
+        setValueRef.current(val);
+        setErrorRef.current('');
       } catch (err) {
-        setError(err.message);
+        setErrorRef.current(err.message);
       }
     });
-    return () => disposable.dispose();
-  }, [editor, model, setValue, setError, schema]);
+    return () => {
+      decoration.clear();
+      disposable.dispose();
+    };
+  }, [editor, model]);
   const initializeEditor = React.useCallback(
     (element) => {
       if (!element || initialized) return;
       setInitialized(true);
-      // eslint-disable-next-line
-      const model = monaco.editor.createModel(config, 'yaml', monaco.Uri.parse('hydro://system/setting.yaml'));
-      setModel(model);
+      const createdModel = monaco.editor.createModel(config, 'yaml', monaco.Uri.parse('hydro://system/setting.yaml'));
+      modelRef.current = createdModel;
+      setModel(createdModel);
       const e = monaco.editor.create(element, {
         theme: dark ? 'vs-dark' : 'vs-light',
         lineNumbers: 'off',
         glyphMargin: true,
         lightbulb: { enabled: monaco.editor.ShowLightbulbIconMode.On },
-        model,
+        model: createdModel,
         minimap: { enabled: false },
         hideCursorInOverviewRuler: true,
         overviewRulerLanes: 0,
@@ -83,13 +94,14 @@ function MonacoContainer({ config, setValue, setError, monaco, schema, editorCal
           ambiguousCharacters: true,
         },
       });
-      editorCallback(e, model, element);
+      editorRef.current = e;
+      editorCallback(e, createdModel, element);
       setEditor(e);
     },
     [config, monaco, editorCallback, codeFontFamily, initialized],
   );
   React.useEffect(() => {
-    if (!editor) return;
+    if (!editor || !model) return;
     const current = editor.getValue({ lineEnding: '\n', preserveBOM: false });
     const diff = diffLines(current, config);
     const ops: { range: any; text: string }[] = [];
@@ -110,6 +122,17 @@ function MonacoContainer({ config, setValue, setError, monaco, schema, editorCal
     }
     model.pushEditOperations([], ops, undefined);
   }, [editor, config]);
+  React.useEffect(
+    () => () => {
+      const activeEditor = editorRef.current;
+      const activeModel = modelRef.current;
+      editorRef.current = null;
+      modelRef.current = null;
+      activeEditor?.dispose?.();
+      activeModel?.dispose?.();
+    },
+    [],
+  );
   return <div ref={initializeEditor} style={{ width: '100%', height: '80vh' }} />;
 }
 
@@ -156,13 +179,22 @@ export default function ConfigEditor({ schema, config, monaco, Markdown, onSave,
 
   // FIXME: Otherwise first form change will be ignored
   React.useEffect(() => {
-    setTimeout(() => {
+    let unmounted = false;
+    let innerTimer: ReturnType<typeof setTimeout> | undefined;
+    const outerTimer = setTimeout(() => {
+      if (unmounted) return;
       updateFromMonaco(stringConfig === '{}' ? 'dummy: 1' : `${stringConfig}\n\ndummy: 1`);
-      setTimeout(() => {
+      innerTimer = setTimeout(() => {
+        if (unmounted) return;
         setStringConfig(stringConfig || '\n');
         setValue(yaml.load(stringConfig));
       }, 300);
     }, 300);
+    return () => {
+      unmounted = true;
+      clearTimeout(outerTimer);
+      if (innerTimer !== undefined) clearTimeout(innerTimer);
+    };
   }, []);
 
   const [size, setSize] = React.useState([50, 50]);

@@ -1,11 +1,11 @@
 import { domainPath } from '@/lib/domain-path';
 import { teachPath } from '@hydrooj/common';
 import type { TeachStatus, TeachType } from '@hydrooj/common';
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { CalendarDays, Copy, FileSpreadsheet, List, MoreHorizontal, Plus } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { downloadBlob } from '@/lib/download-zip';
-import { examServerClock, useClockNow, type ExamServerClock } from '@/lib/exam-server-clock';
+import { useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatRelativeTime } from '@/lib/format';
 import { buildXlsx } from '@/lib/xlsx';
 import { Alert } from '@/components/ui/alert';
@@ -619,8 +619,7 @@ function scopeTabs(payload: TeachListPayload): MiniTabItem<ListScope>[] {
 }
 
 function TeachCalendar({ clock, endpoint }: { clock: ExamServerClock; endpoint: string }) {
-  const now = useClockNow(clock);
-  return <CalendarView now={now} endpoint={endpoint} teacher />;
+  return <CalendarView clock={clock} endpoint={endpoint} teacher />;
 }
 
 export function TeachListPage() {
@@ -635,7 +634,7 @@ export function TeachListPage() {
   const [exportError, setExportError] = useState<string | null>(null);
   const exportingRef = useRef(false);
   // Anchor the server clock once per page load; reading it at click time would cancel the elapsed time.
-  const serverClock = useMemo(() => examServerClock(bootstrap.generatedAt), [bootstrap.generatedAt]);
+  const serverClock = useExamClock(bootstrap.generatedAt);
   useEffect(() => {
     writeSummaryPicks(selected);
   }, [selected]);

@@ -253,7 +253,13 @@ const MarkdownContent = memo(MarkdownContentImpl);
  * them in place (inline) as dedicated "样例" cards, so the preview
  * matches the detail page and respects the author's ordering.
  */
-function PreviewWithSamples({ source, resolveFileUrl }: { source: string; resolveFileUrl?: FileUrlResolver }) {
+function PreviewWithSamplesImpl({
+  source,
+  resolveFileUrl,
+}: {
+  source: string;
+  resolveFileUrl?: FileUrlResolver;
+}) {
   const chunks = useMemo(() => splitMarkdownBySamples(source), [source]);
   if (chunks.length === 0) return <MarkdownContent source={source} resolveFileUrl={resolveFileUrl} />;
   return (
@@ -268,6 +274,8 @@ function PreviewWithSamples({ source, resolveFileUrl }: { source: string; resolv
     </>
   );
 }
+
+const PreviewWithSamples = memo(PreviewWithSamplesImpl);
 
 /* ------------------------------------------------------------------ */
 /*  View-only renderer                                                 */
@@ -425,9 +433,11 @@ export function MarkdownEditor({
   const isLocalized = parsedValue.localized;
   const [activeLang, setActiveLang] = useState(() => pickInitialLang(initialLangs, preferredLang));
   const [source, setSource] = useState(() => initialLangs[activeLang] || '');
-  const [preview, setPreview] = useState('');
+  const [preview, setPreview] = useState(() => initialLangs[activeLang] || '');
   const [uploadError, setUploadError] = useState('');
   const sourceRef = useRef(source);
+  const previewTextRef = useRef(preview);
+  const prevPropValueRef = useRef(value);
   const externalValueRef = useRef(value);
   const queuedPasteCursorRef = useRef<{ source: string; offset: number } | null>(null);
   const antiAiMarkersRef = useRef(antiAiMarkers);
@@ -450,12 +460,17 @@ export function MarkdownEditor({
   // without routing it through commitSource: it is already canonical and its
   // marker paths were remapped by the parent in the same operation.
   useEffect(() => {
+    if (prevPropValueRef.current === value) return;
+    prevPropValueRef.current = value;
     if (externalValueRef.current === value) return;
     externalValueRef.current = value;
     const nextDrafts = parseContent(value);
-    const nextActiveLang = Object.hasOwn(nextDrafts, activeLang) ? activeLang : pickInitialLang(nextDrafts, preferredLang);
+    const nextActiveLang = Object.hasOwn(nextDrafts, activeLang)
+      ? activeLang
+      : pickInitialLang(nextDrafts, preferredLang);
     const nextSource = nextDrafts[nextActiveLang] || '';
     sourceRef.current = nextSource;
+    previewTextRef.current = nextSource;
     setDrafts(nextDrafts);
     setActiveLang(nextActiveLang);
     setSource(nextSource);
@@ -474,9 +489,12 @@ export function MarkdownEditor({
       setSource(nextSource);
       if (isLocalized) {
         const next = { ...drafts, [activeLang]: nextSource };
+        const serialized = JSON.stringify(next);
+        externalValueRef.current = serialized;
         setDrafts(next);
-        onChange?.(JSON.stringify(next));
+        onChange?.(serialized);
       } else {
+        externalValueRef.current = nextSource;
         onChange?.(nextSource);
       }
     },
@@ -511,8 +529,10 @@ export function MarkdownEditor({
 
   // Debounced preview update
   useEffect(() => {
+    if (previewTextRef.current === source) return;
     clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
+      previewTextRef.current = source;
       startTransition(() => setPreview(source));
     }, 150);
     return () => clearTimeout(timerRef.current);
@@ -660,6 +680,7 @@ export function MarkdownEditor({
             setActiveLang(lang);
             const text = drafts[lang] || '';
             sourceRef.current = text;
+            previewTextRef.current = text;
             setSource(text);
             setPreview(text);
           }}
@@ -770,7 +791,7 @@ export function MarkdownEditor({
             </Button>
           </div>
           {antiAiPreview === 'student' ? (
-            <PreviewWithSamples source={source} resolveFileUrl={previewFileUrl} />
+            <PreviewWithSamples source={preview} resolveFileUrl={previewFileUrl} />
           ) : (
             <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-surface-sunken p-3 text-xs text-fg">
               {antiAiCopyPreview(source, activeAntiAiMarkers)}

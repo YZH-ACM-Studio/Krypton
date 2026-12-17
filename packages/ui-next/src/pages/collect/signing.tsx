@@ -124,13 +124,24 @@ function PdfPage({
   const [rendered, setRendered] = useState(false);
   const [displayScale, setDisplayScale] = useState(() => ({ ratio: window.devicePixelRatio || 1, pinch: window.visualViewport?.scale || 1 }));
   const start = useRef<{ x: number; y: number } | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const unmountedRef = useRef(false);
+  const needsCleanupRef = useRef(false);
   const [drag, setDrag] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
   useEffect(() => {
     let active = true;
     document
       .getPage(number)
       .then((next) => {
         if (active) setPage(next);
+        else if (typeof next.cleanup === 'function') next.cleanup();
       })
       .catch((err: unknown) => {
         if (active) setError(message(err));
@@ -164,25 +175,27 @@ function PdfPage({
     onReady?.(number, rendered && textReady, !!error);
   }, [number, rendered, textReady, error, onReady]);
   useEffect(() => {
-    if (!page || !visible) return;
+    if (!page || !visible || textReady) return;
+    const controller = new AbortController();
     let active = true;
-    readSigningPdfText(page.streamTextContent())
+    readSigningPdfText(page.streamTextContent(), controller.signal)
       .then((content) => {
-        if (active) {
+        if (active && !controller.signal.aborted) {
           setText(content);
           setTextReady(true);
         }
       })
       .catch((err: unknown) => {
-        if (active) {
+        if (active && !controller.signal.aborted) {
           console.error('[collect-signing] pdf-text-failed', { page: number, error: message(err) });
           setError(message(err));
         }
       });
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [page, visible, number]);
+  }, [page, visible, textReady, number]);
   useEffect(() => {
     if (!page || !viewport || !canvas.current || !visible) return;
     const element = canvas.current;
@@ -190,6 +203,7 @@ function PdfPage({
     // 已成功展示过的页面不会因离屏取消重绘而重新阻止签署；真实渲染错误仍单独禁签。
     element.width = Math.ceil(viewport.width * ratio);
     element.height = Math.ceil(viewport.height * ratio);
+    needsCleanupRef.current = true;
     const task = page.render({ canvas: element, viewport, transform: [ratio, 0, 0, ratio, 0, 0] });
     let active = true;
     task.promise
@@ -207,8 +221,24 @@ function PdfPage({
       task.cancel();
       element.width = 1;
       element.height = 1;
+      if (!visibleRef.current || unmountedRef.current) {
+        needsCleanupRef.current = false;
+        if (typeof page.cleanup === 'function') {
+          page.cleanup();
+        }
+      }
     };
   }, [page, viewport, visible, displayScale, number]);
+  useEffect(() => {
+    if (!page) return;
+    needsCleanupRef.current = true;
+    return () => {
+      if (needsCleanupRef.current && typeof page.cleanup === 'function') {
+        needsCleanupRef.current = false;
+        page.cleanup();
+      }
+    };
+  }, [page]);
   const point = (event: PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: Math.max(0, Math.min(rect.width, event.clientX - rect.left)), y: Math.max(0, Math.min(rect.height, event.clientY - rect.top)) };

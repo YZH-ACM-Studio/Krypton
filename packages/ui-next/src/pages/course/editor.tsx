@@ -1,6 +1,6 @@
 import { isRecord } from '@hydrooj/common';
 import { Eye, ListTree } from 'lucide-react';
-import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -262,14 +262,25 @@ function summaryText(chapters: readonly ChapterDraft[]): string {
   return `${summary.chapters} 章 · ${summary.videos} 个视频 · ${summary.problemSets} 个题目集`;
 }
 
+function readFormFieldValue(form: HTMLFormElement, name: string): string | null {
+  const item = form.elements.namedItem(name);
+  if (!item) return null;
+  if (item instanceof HTMLInputElement || item instanceof HTMLSelectElement || item instanceof HTMLTextAreaElement) {
+    return item.disabled ? null : item.value;
+  }
+  if (typeof RadioNodeList !== 'undefined' && item instanceof RadioNodeList) {
+    return item.value;
+  }
+  return null;
+}
+
 /** Chapter-gate binding currently posted by the exam tab, or null when this save would not lock a chapter. */
 function readRemovalExam(form: HTMLFormElement): CourseExamBinding | null {
-  const fields = new FormData(form);
-  const contestId = fields.get('courseExamContestId');
-  if (typeof contestId !== 'string' || contestId === '') return null;
-  if (fields.get('courseExamGate') !== 'chapter') return null;
-  const rawChapter = fields.get('courseExamChapterId');
-  if (typeof rawChapter !== 'string' || rawChapter === '') return null;
+  const contestId = readFormFieldValue(form, 'courseExamContestId');
+  if (!contestId) return null;
+  if (readFormFieldValue(form, 'courseExamGate') !== 'chapter') return null;
+  const rawChapter = readFormFieldValue(form, 'courseExamChapterId');
+  if (!rawChapter) return null;
   const chapterId = Number(rawChapter);
   if (!Number.isSafeInteger(chapterId)) return null;
   return { contestId, gate: 'chapter', chapterId };
@@ -319,7 +330,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [outlineOpen, setOutlineOpen] = useState(false);
-  const [editRevision, setEditRevision] = useState(0);
+  const [examRevision, setExamRevision] = useState(0);
   const [removalExam, setRemovalExam] = useState<CourseExamBinding | null>(null);
   const [mindmapHost, setMindmapHost] = useState<HTMLDivElement | null>(null);
   const savingRef = useRef(false);
@@ -327,6 +338,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const formRef = useRef<HTMLFormElement>(null);
   const navigationGuard = useUnsavedChangesGuard(dirty);
   const { activeId, activeSectionId, selectChapter, selectSection } = useChapterQuery(chapters);
+  const serializedChapters = useMemo(() => chaptersJson(chapters), [chapters]);
   useEffect(() => {
     const syncTab = () => setTab(panelTab());
     window.addEventListener('popstate', syncTab);
@@ -337,7 +349,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
     if (!form) return;
     const next = readRemovalExam(form);
     setRemovalExam((current) => (sameRemovalExam(current, next) ? current : next));
-  }, [editRevision]);
+  }, [examRevision]);
   const courseId = course ? courseDocumentId(course) : '';
   const activeChapter = chapters.find((chapter) => chapter._id === activeId) ?? chapters[0];
   if (!course?.title || courseId === '' || !activeChapter) throw new TypeError('课程没有章节');
@@ -346,50 +358,63 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
     : activeChapter.sections.find((item) => item._id === activeSectionId) ?? null;
   const hiddenCourse = course.courseHidden === true;
 
-  const markDirty = () => {
+  const markDirty = useCallback(() => {
     revisionRef.current += 1;
-    setEditRevision(revisionRef.current);
     setSaveError('');
     setDirty(true);
-  };
+  }, []);
 
-  const replaceChapters = (next: ChapterDraft[]) => {
-    if (next.length === 0) throw new TypeError('课程至少保留一章');
-    setChapters(next);
+  const markExamDirty = useCallback(() => {
     markDirty();
-  };
+    setExamRevision((current) => current + 1);
+  }, [markDirty]);
 
-  const replaceChapter = (next: ChapterDraft) => {
-    setChapters((current) => current.map((chapter) => (chapter._id === next._id ? next : chapter)));
-    markDirty();
-  };
+  const replaceChapters = useCallback(
+    (next: ChapterDraft[]) => {
+      if (next.length === 0) throw new TypeError('课程至少保留一章');
+      setChapters(next);
+      markDirty();
+    },
+    [markDirty],
+  );
 
-  const showTab = (next: CourseTab) => {
+  const replaceChapter = useCallback(
+    (next: ChapterDraft) => {
+      setChapters((current) => current.map((chapter) => (chapter._id === next._id ? next : chapter)));
+      markDirty();
+    },
+    [markDirty],
+  );
+
+  const showTab = useCallback((next: CourseTab) => {
     if (next === 'videos') return;
     const url = new URL(window.location.href);
     if (next === 'chapters') url.searchParams.delete('tab');
     else url.searchParams.set('tab', next);
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
     setTab(next);
-  };
+  }, []);
 
   const selectUnit = (chapterId: number, sectionId: number | null) => {
     if (sectionId == null) selectChapter(chapterId);
     else selectSection(chapterId, sectionId);
   };
 
-  const openMindmapChapter = (chapterId: number, sectionId: number | null) => {
-    // One history entry. Replacing the mindmap URL first would make Back land on chapter 1.
-    setTab('chapters');
-    const url = new URL(window.location.href);
-    url.searchParams.delete('tab');
-    url.searchParams.set('chapter', String(chapterId));
-    if (sectionId == null) url.searchParams.delete('section');
-    else url.searchParams.set('section', String(sectionId));
-    window.history.pushState(null, '', `${url.pathname}${url.search}${url.hash}`);
-    if (sectionId == null) selectChapter(chapterId, true);
-    else selectSection(chapterId, sectionId, true);
-  };
+  const openMindmapChapter = useCallback(
+    (chapterId: number, sectionId: number | null) => {
+      // One history entry. Replacing the mindmap URL first would make Back land on chapter 1.
+      setTab('chapters');
+      const url = new URL(window.location.href);
+      url.searchParams.delete('tab');
+      url.searchParams.set('chapter', String(chapterId));
+      if (sectionId == null) url.searchParams.delete('section');
+      else url.searchParams.set('section', String(sectionId));
+      window.history.pushState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      if (sectionId == null) selectChapter(chapterId, true);
+      else selectSection(chapterId, sectionId, true);
+    },
+    [selectChapter, selectSection],
+  );
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -493,7 +518,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
         onSubmit={(event) => { void save(event); }}
       >
         <input type="hidden" name="tid" value={courseId} />
-        <input type="hidden" name="chapters" value={chaptersJson(chapters)} />
+        <input type="hidden" name="chapters" value={serializedChapters} />
         <input type="hidden" name="description" value={course.description || ''} />
         <div hidden={tab !== 'chapters'} className="flex flex-col gap-4">
           <div className="lg:hidden">
@@ -542,17 +567,18 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
             </Button>
           </div>
         ) : null}
-        <CourseExamTab data={data} chapters={chapters} groupIds={groupIds} onDirty={markDirty} active={tab === 'exam'} />
+        <CourseExamTab data={data} chapters={chapters} groupIds={groupIds} onDirty={markExamDirty} active={tab === 'exam'} />
         <CourseMindmapTab
           data={data}
           chapters={chapters}
+          dirty={dirty}
           onDirty={markDirty}
           active={tab === 'mindmap'}
           onChaptersReplaced={replaceChapters}
           onOpenChapter={openMindmapChapter}
           editorHost={mindmapHost}
         />
-        <CourseSettingsTab data={data} chapters={chapters} onDirty={markDirty} active={tab === 'settings'} />
+        <CourseSettingsTab data={data} dirty={dirty} onDirty={markDirty} active={tab === 'settings'} />
       </form>
       {/* Outline buttons omit type. This host is outside the form so they cannot submit the course. */}
       <div ref={setMindmapHost} hidden={!mindmapLayout} className={mindmapLayout ? 'contents' : undefined} />

@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -19,6 +20,7 @@ import { weekBars, type CalendarState, type WeekBar } from './calendar-layout';
 import { calendarRowView, type ContestRow } from './model';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 const CARD_GAP = 8;
@@ -236,7 +238,7 @@ function WeekCard({
     place();
     window.addEventListener('resize', place);
     return () => window.removeEventListener('resize', place);
-  }, [bar, trigger]);
+  }, [bar.row.id, trigger]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -416,8 +418,14 @@ export function CalendarWeek({
   weekStartMs: number;
   nowMs: number;
 }): ReactElement {
-  const bars = weekBars(rows, weekStartMs, nowMs);
-  const days = weekDays(weekStartMs, nowMs);
+  if (!Number.isFinite(nowMs)) invalid('timestamp must be finite');
+  const minuteBucketMs = Math.floor(nowMs / MINUTE_MS) * MINUTE_MS;
+  const dayBucket = Math.floor((nowMs + SHANGHAI_OFFSET_MS) / DAY_MS);
+  const bars = useMemo(() => weekBars(rows, weekStartMs, minuteBucketMs), [rows, weekStartMs, minuteBucketMs]);
+  const days = useMemo(
+    () => weekDays(weekStartMs, dayBucket * DAY_MS - SHANGHAI_OFFSET_MS),
+    [weekStartMs, dayBucket],
+  );
   const now = showsNow(weekStartMs, nowMs);
   const nowLeft = now ? `${((nowMs - weekStartMs) / WEEK_MS) * 100}%` : null;
   const [open, setOpen] = useState<OpenCard | null>(null);

@@ -95,9 +95,9 @@ describe('s13 user profile', () => {
 
   it('页面结构 user.tsx', () => {
     expectPageStructure(PAGE, {
-      widths: ['wide', 'form'],
+      widths: ['wide'],
       workspace: 'forbidden',
-      minPageHeaders: 4,
+      minPageHeaders: 1,
     });
   });
 
@@ -193,20 +193,5 @@ describe('s13 user profile', () => {
     expect(`${detail}\n${block}`).not.toMatch(/<Card(?:Header|Title|Description|Content|Footer)?(?=[\s>/])/);
     expect(tagWraps(detail, 'Panel', '<ExternalRatingSiteBlock')).toBe(true);
     expect(tagWraps(block, 'Panel', '<EChart')).toBe(false);
-  });
-
-  it('settingsPage 与 securityPage 是原型 C，宽度为 form', () => {
-    const src = readSource(PAGE);
-    for (const name of ['SettingsPage', 'SecurityPage'] as const) {
-      const body = functionBody(src, name);
-      expect(body, name).toMatch(pageWidth('form'));
-      expect(body, name).toMatch(/<PageHeader\b/);
-    }
-  });
-
-  it('messagesPage 用 wide', () => {
-    const body = functionBody(readSource(PAGE), 'MessagesPage');
-    expect(body).toMatch(pageWidth('wide'));
-    expect(body).toMatch(/<PageHeader\b/);
   });
 });

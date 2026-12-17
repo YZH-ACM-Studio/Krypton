@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -30,7 +30,6 @@ import { SimpleSelect } from '@/components/ui/select';
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { scoreTone, STATUS_DISPLAY, statusDisplay, Verdict } from '@/components/ui/verdict';
-import { KryptonIDE } from '@/components/krypton-ide';
 import { readTeamExamModeContext } from '@/components/team-exam-mode';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -50,6 +49,8 @@ import {
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { isTerminalJudgeStatus } from '@/lib/pretest-results';
 import { ObjectiveRecordResult, isObjectiveRecordProblem } from '@/pages/record-objective';
+
+const KryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
 
 type RecordScoreAction =
   | { kind: 'cancel'; expectedStatus: number; expectedJudgeAt: string; contestId?: string; contestTeamId?: string }
@@ -489,17 +490,19 @@ function RecordCodeContent({
       {error ? <Alert tone="danger" className="m-3">{error}</Alert> : null}
       {hasCode ? (
         <div className="h-[min(68vh,720px)] min-h-0 overflow-hidden">
-          <KryptonIDE
-            mode="readonly"
-            langs={[]}
-            defaultLang={rdoc.lang || 'cc.cc17'}
-            value={code}
-            onValueChange={() => {
-              /* read-only */
-            }}
-            minHeight={0}
-            className="h-full min-h-0 rounded-none border-0"
-          />
+          <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">正在加载代码视图…</div>}>
+            <KryptonIDE
+              mode="readonly"
+              langs={[]}
+              defaultLang={rdoc.lang || 'cc.cc17'}
+              value={code}
+              onValueChange={() => {
+                /* read-only */
+              }}
+              minHeight={0}
+              className="h-full min-h-0 rounded-none border-0"
+            />
+          </Suspense>
         </div>
       ) : (
         <EmptyState compact title="该提交没有可直接预览的文本源码；若为文件提交，请使用页面上方的下载入口。" />

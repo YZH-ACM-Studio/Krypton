@@ -1,7 +1,7 @@
 // A static import fails collection while src/pages/problem-sets/list.tsx is absent.
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import { Profiler, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { calendarHeadline, monthGrid } from '../../src/pages/problem-sets/calendar-layout.ts';
@@ -868,17 +868,21 @@ describe('student sets calendar view', () => {
     act(() => { vi.advanceTimersByTime(1000); });
     expect(screen.getByText('剩余 00:20:00')).toBeInTheDocument();
 
+    const firstTicks = startTimer.mock.calls.flatMap(([, delay], index) => delay === 1000 ? [startTimer.mock.results[index]?.value] : []);
+    expect(firstTicks).toHaveLength(1);
+
     await user.click(screen.getByRole('tab', { name: '日历' }));
+    expect(stopTimer).toHaveBeenCalledWith(firstTicks[0]);
     const monday = schoolWeekStart(start) + CALENDAR_WEEK_MS;
     expectCalendarBounds(callAt(0), monday, monday + CALENDAR_WEEK_MS);
     act(() => { vi.advanceTimersByTime(1000); });
     await user.click(screen.getByRole('tab', { name: '列表' }));
     expect(screen.getByText('剩余 00:19:59')).toBeInTheDocument();
     expect(screen.getByText('剩余 00:29:59')).toBeInTheDocument();
-    const ticks = startTimer.mock.calls.flatMap(([, delay], index) => delay === 1000 ? [startTimer.mock.results[index]?.value] : []);
-    expect(ticks).toHaveLength(1);
+    const allTicks = startTimer.mock.calls.flatMap(([, delay], index) => delay === 1000 ? [startTimer.mock.results[index]?.value] : []);
+    expect(allTicks).toHaveLength(2);
     page.unmount();
-    expect(stopTimer).toHaveBeenCalledWith(ticks[0]);
+    expect(stopTimer).toHaveBeenCalledWith(allTicks[1]);
   });
 
   it('opens the calendar from the header and remembers that choice', async () => {
@@ -1061,5 +1065,117 @@ describe('student sets calendar view', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText(CALENDAR_ERROR)).toBeNull();
     expect(localStorage.getItem(VIEW_KEY)).not.toBe('calendar');
+  });
+
+  it('installs zero 1Hz intervals and skips re-renders on practice and ended tabs over 5 seconds', async () => {
+    vi.useFakeTimers();
+    const startTimer = vi.spyOn(globalThis, 'setInterval');
+    try {
+      vi.setSystemTime(SERVER_NOW);
+      const Page = await loadPage();
+      let practiceRenders = 0;
+      const practiceView = render(
+        <BootstrapProvider bootstrap={pageBootstrap(setsBody('practice', {
+          rows: [practiceRow()],
+          counts: { running: 0, upcoming: 0, practice: 1 },
+        }))}
+        >
+          <Profiler id="practice-tab" onRender={() => { practiceRenders += 1; }}>
+            <Page />
+          </Profiler>
+        </BootstrapProvider>,
+      );
+      practiceRenders = 0;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(practiceRenders).toBe(0);
+      expect(startTimer.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(0);
+      practiceView.unmount();
+
+      let endedRenders = 0;
+      const endedView = render(
+        <BootstrapProvider bootstrap={pageBootstrap(setsBody('ended', {
+          ended: { rows: endedRows(), page: 1, pageCount: 1, total: 5, type: 'all', q: '' },
+          counts: { running: 0, upcoming: 0, practice: 0 },
+        }))}
+        >
+          <Profiler id="ended-tab" onRender={() => { endedRenders += 1; }}>
+            <Page />
+          </Profiler>
+        </BootstrapProvider>,
+      );
+      endedRenders = 0;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(endedRenders).toBe(0);
+      expect(startTimer.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(0);
+      endedView.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flips row state immediately when crossing dueAt or endAt within the same clock tier', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.parse('2026-10-21T06:00:10.000Z'); // 14:00:10 +08:00 (mid-minute and mid-day)
+      const boundaryIso = new Date(start + 15_000).toISOString(); // 14:00:25 +08:00
+      vi.setSystemTime(start);
+      const Page = await loadPage();
+
+      // Minute tier -> Minute tier crossing dueAt into late submission window
+      const homeworkDueRow = contestRow({
+        id: 'hw-due-flip',
+        kind: 'homework',
+        flavor: 'homework',
+        title: '边界作业',
+        href: '/homework/hw-due-flip',
+        beginAt: new Date(start - 3_600_000).toISOString(),
+        dueAt: boundaryIso,
+        endAt: new Date(start + 3_600_000).toISOString(),
+        done: false,
+        progress: { answered: 1 },
+      });
+
+      // Day tier -> Day tier crossing endAt on a finalized purpose homework row
+      const finalizedEndRow = contestRow({
+        id: 'hw-end-flip',
+        kind: 'homework',
+        flavor: 'homework',
+        purpose: 'homework',
+        title: '边界结题作业',
+        href: '/homework/hw-end-flip',
+        beginAt: new Date(start - 3_600_000).toISOString(),
+        endAt: boundaryIso,
+        finalized: true,
+        done: true,
+        progress: { answered: 2 },
+      });
+
+      const bootstrap = pageBootstrap(setsBody('running', {
+        rows: [homeworkDueRow, finalizedEndRow],
+        counts: { running: 2, upcoming: 0, practice: 0 },
+      }));
+      bootstrap.generatedAt = new Date(start).toISOString();
+
+      render(<BootstrapProvider bootstrap={bootstrap}><Page /></BootstrapProvider>);
+
+      expect(screen.getByText('14:00 截止')).toBeInTheDocument();
+      expect(screen.queryByText(/截止迟交/)).toBeNull();
+      expect(screen.getByText('本轮已结束')).toBeInTheDocument();
+      expect(screen.queryByText('14:00 已结束')).toBeNull();
+
+      // Advance 15s (still 35s before the next minute tick and ~10h before Shanghai midnight)
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+
+      expect(screen.getByText('15:00 截止迟交')).toBeInTheDocument();
+      expect(screen.getByText('14:00 已结束')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

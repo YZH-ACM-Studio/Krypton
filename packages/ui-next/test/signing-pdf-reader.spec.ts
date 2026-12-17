@@ -47,4 +47,69 @@ describe('signing PDF browser compatibility', () => {
     expect(3400 * scale).toBeLessThanOrEqual(4096);
     expect(10000 * signingPdfOutputScale(100, 10000, 4, 2)).toBeLessThanOrEqual(4096);
   });
+
+  it('cancels the stream immediately and releases the lock when signal is already aborted', async () => {
+    let cancelled = false;
+    let pullCalls = 0;
+    const stream = new ReadableStream<TextContent>({
+      pull(controller) {
+        pullCalls += 1;
+        controller.enqueue(chunk('不应继续读取'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await readSigningPdfText(stream, controller.signal);
+    expect(result).toBe('');
+    expect(cancelled).toBe(true);
+    expect(pullCalls).toBe(0);
+    expect(stream.locked).toBe(false);
+  });
+
+  it('cancels an in-flight stream read when signal aborts mid-stream and releases the lock', async () => {
+    let cancelled = false;
+    let firstDelivered = false;
+    const stream = new ReadableStream<TextContent>({
+      pull(controller) {
+        if (!firstDelivered) {
+          firstDelivered = true;
+          controller.enqueue(chunk('第一段'));
+        }
+        // Leave subsequent read pending until aborted.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const abortController = new AbortController();
+    const pending = readSigningPdfText(stream, abortController.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    abortController.abort();
+
+    const result = await pending;
+    expect(result).toBe('');
+    expect(cancelled).toBe(true);
+    expect(stream.locked).toBe(false);
+  });
+
+  it('cancels the underlying stream on unexpected early exit while processing a chunk', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<TextContent>({
+      start(controller) {
+        // Trigger a TypeError when iterating malformed items without closing the stream.
+        controller.enqueue({ items: null as unknown as TextContent['items'], styles: {}, lang: 'zh' });
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    await expect(readSigningPdfText(stream)).rejects.toThrow();
+    expect(cancelled).toBe(true);
+    expect(stream.locked).toBe(false);
+  });
 });

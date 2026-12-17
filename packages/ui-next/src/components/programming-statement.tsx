@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, CheckCircle2, CircleDashed, Eye, FileText, Plus, Trash2 } from 'lucide-react';
-import { memo, type ReactNode, useMemo, useState } from 'react';
+import { memo, type ReactNode, useCallback, useMemo, useState } from 'react';
 import { MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { SampleCopyButton } from '@/components/sample-blocks';
 import { Badge } from '@/components/ui/badge';
@@ -290,11 +290,14 @@ export function ProgrammingStatementEditor({
   const [pendingAbsent, setPendingAbsent] = useState<TextSectionKey | 'examples' | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const summary = useMemo(() => completion(value), [value]);
-  const previewFileUrl = (filename: string, original: string) => {
-    const queryIndex = original.indexOf('?');
-    const query = queryIndex >= 0 ? original.slice(queryIndex) : '';
-    return `${problemUrl}/file/${encodeURIComponent(filename)}${query}`;
-  };
+  const previewFileUrl = useCallback(
+    (filename: string, original: string) => {
+      const queryIndex = original.indexOf('?');
+      const query = queryIndex >= 0 ? original.slice(queryIndex) : '';
+      return `${problemUrl}/file/${encodeURIComponent(filename)}${query}`;
+    },
+    [problemUrl],
+  );
 
   const setTextState = (key: TextSectionKey, state: StatementState) => {
     const current = value[key];

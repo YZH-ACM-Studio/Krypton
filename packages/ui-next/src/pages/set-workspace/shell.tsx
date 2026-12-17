@@ -17,7 +17,13 @@ import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
+import {
+  scheduleClockTarget,
+  useClockDayNow,
+  useClockNow,
+  useExamClock,
+  type ExamServerClock,
+} from '@/lib/exam-server-clock';
 import { makeInitials } from '@/lib/format';
 import {
   postDeadlinePracticeHref,
@@ -62,6 +68,8 @@ const TIMER_TONE_CLASS: Record<TimerTone, string> = {
 };
 
 const BOTTOM_LIMIT = 5;
+const ONE_MINUTE_MS = 60_000;
+const FIVE_MINUTES_MS = 5 * ONE_MINUTE_MS;
 
 function railIcon(name: string): LucideIcon {
   const icon = RAIL_ICON[name];
@@ -258,6 +266,40 @@ function TimerBlock({ view, now }: { view: TimerView; now: number }) {
   );
 }
 
+function LiveCountdownTimerBlock({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+  const now = useClockNow(clock);
+  const view = timerView(ws, now);
+  if (!view) return null;
+  return <TimerBlock view={view} now={now} />;
+}
+
+function nextDeadlineThreshold(deadlineMs: number, now: number): number | null {
+  const warningAt = deadlineMs - FIVE_MINUTES_MS;
+  if (now < warningAt) return warningAt;
+  const dangerAt = deadlineMs - ONE_MINUTE_MS;
+  if (now < dangerAt) return dangerAt;
+  return null;
+}
+
+function DeadlineTimerBlock({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+  const dayNow = useClockDayNow(clock);
+  const [thresholdNow, setThresholdNow] = useState<number>(() => clock.now());
+  const effectiveNow = Math.max(dayNow, thresholdNow);
+  const deadlineIso = ws.window.dueAt ?? ws.window.endAt;
+  const deadlineMs = Date.parse(deadlineIso);
+
+  useEffect(() => {
+    if (!Number.isFinite(deadlineMs)) return undefined;
+    const nextAt = nextDeadlineThreshold(deadlineMs, clock.now());
+    if (nextAt === null) return undefined;
+    return scheduleClockTarget(clock, nextAt, () => setThresholdNow(clock.now()));
+  }, [clock, deadlineMs, effectiveNow]);
+
+  const view = timerView(ws, effectiveNow);
+  if (!view) return null;
+  return <TimerBlock view={view} now={effectiveNow} />;
+}
+
 function StudentMark({ student }: { student: WsStudent }) {
   const studentId = studentIdText(student.studentId);
   return (
@@ -308,8 +350,8 @@ function WorkspaceNavLink({
 
 export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize, onNavigate, children }: SetWorkspaceShellProps) {
   const { generatedAt } = useBootstrap();
-  const now = useExamNow(generatedAt);
-  const timer = timerView(ws, now);
+  const clock = useExamClock(generatedAt);
+  const initialTimer = timerView(ws, clock.now());
   const items = railItems(ws);
   const practiceHref = postDeadlinePracticeHref(ws, practicePid);
   const latestNoticeAt = latestAnnouncementAt(ws.announcements);
@@ -335,7 +377,11 @@ export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize
           <Badge tone={phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">
             {ws.practice ? '不计入正式成绩' : phaseLabel(ws.phase)}
           </Badge>
-          {timer ? <TimerBlock view={timer} now={now} /> : null}
+          {initialTimer ? (
+            initialTimer.endAt !== null
+              ? <LiveCountdownTimerBlock ws={ws} clock={clock} />
+              : <DeadlineTimerBlock ws={ws} clock={clock} />
+          ) : null}
           {ws.action.canFinalize ? (
             <Button type="button" variant="primary" size="sm" disabled={!onFinalize} onClick={onFinalize}>
               交卷

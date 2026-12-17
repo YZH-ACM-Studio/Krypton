@@ -1,8 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
-import { ContestEditPage, ContestExamSeatEntry } from '../src/pages/contest-manage.tsx';
+import { ContestExamSeatEntry } from '../src/pages/contest-manage.tsx';
 
 const CONTEST_ID = '66bf00000000000000000101';
 const SCHOOL_ONE = { schoolId: '66bf00000000000000000102', name: '北校区' };
@@ -38,61 +37,6 @@ function event(eventId: string, title: string) {
   };
 }
 
-function pageBootstrap(
-  pageName: 'contest_create' | 'contest_edit',
-  rule: 'acm' | 'exam',
-): KryptonBootstrap {
-  const isEdit = pageName === 'contest_edit';
-  const tdoc = {
-    ...fixedContest(),
-    ...(isEdit ? { _id: CONTEST_ID, docId: CONTEST_ID } : {}),
-    rule,
-    owner: 2,
-    pids: [],
-    files: [],
-    participationMode: 'individual',
-    vigilEnabled: isEdit,
-    entryMode: isEdit ? 'client_required' : 'open',
-  };
-  return {
-    appName: 'Krypton',
-    siteName: 'Krypton OJ',
-    locale: 'zh_CN',
-    theme: 'light',
-    generatedAt: '2026-08-15T00:00:00.000Z',
-    user: { id: 2, name: 'teacher', signedIn: true, priv: 0 } as KryptonBootstrap['user'],
-    domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
-    urls: {
-      contests: '/contest',
-      contestDetail: '/contest/:TID',
-      problemDetail: '/p/:PID',
-    } as KryptonBootstrap['urls'],
-    udict: {},
-    page: {
-      templateName: 'contest_edit.html',
-      data: {
-        page_name: pageName,
-        tdoc,
-        rules: { acm: 'ACM', exam: '考试' },
-        duration: 3,
-        pids: '',
-        beginAt: tdoc.beginAt,
-        scopeSchools: [{ _id: SCHOOL_ONE.schoolId, name: SCHOOL_ONE.name }],
-        scopeGroups: [],
-        teamBatches: [],
-      },
-    },
-  };
-}
-
-function editBootstrap(): KryptonBootstrap {
-  return pageBootstrap('contest_edit', 'exam');
-}
-
-function createBootstrap(rule: 'acm' | 'exam' = 'exam'): KryptonBootstrap {
-  return pageBootstrap('contest_create', rule);
-}
-
 function seatEntryCard() {
   const title = screen.getByText('机房座位与赛前预启动');
   const card = title.closest('[data-slot="card"]');
@@ -104,96 +48,12 @@ function withinSeatEntry() {
   return within(seatEntryCard());
 }
 
-function expectNoSeatWorkflow() {
-  expect(screen.queryByText('机房座位与赛前预启动')).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: '进入座位工作台' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: '创建考试活动并安排座位' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: '进入所选活动' })).not.toBeInTheDocument();
-}
-
 afterEach(() => {
   vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
 });
 
 describe('contest exam seat entry', () => {
-  it('does not offer the seat workflow on the create page', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => json({ events: [], schools: [SCHOOL_ONE], pdocs: [] })),
-    );
-
-    const { unmount } = render(
-      <BootstrapProvider bootstrap={createBootstrap('exam')}>
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-    await waitFor(() => expectNoSeatWorkflow());
-    unmount();
-
-    render(
-      <BootstrapProvider bootstrap={createBootstrap('acm')}>
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-    await waitFor(() => expectNoSeatWorkflow());
-  });
-
-  it('loads contest maintainers into the searchable user picker', async () => {
-    const user = userEvent.setup();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input).includes('/api/users') && init?.method === 'POST') {
-          const body = JSON.parse(String(init.body)) as { args?: { ids?: number[] } };
-          expect(body.args?.ids).toEqual([168, 8]);
-          return json([
-            { _id: 8, uname: 'other', displayName: '另一位' },
-            { _id: 168, uname: 'wang', displayName: '王新凯', studentId: '240240001', realName: '王新凯' },
-          ]);
-        }
-        return json({ events: [], schools: [SCHOOL_ONE] });
-      }),
-    );
-    const bootstrap = pageBootstrap('contest_edit', 'acm');
-    const data = bootstrap.page.data as { tdoc: { maintainer?: number[] } };
-    data.tdoc.maintainer = [168, 8];
-
-    render(
-      <BootstrapProvider bootstrap={bootstrap}>
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-
-    await user.click(screen.getByRole('button', { name: '访问控制' }));
-    expect(await screen.findByText('王新凯')).toBeInTheDocument();
-    expect(screen.getByText('另一位')).toBeInTheDocument();
-    expect(screen.getByText('#168')).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText('UID，逗号分隔')).not.toBeInTheDocument();
-    expect(document.querySelector<HTMLInputElement>('input[name="maintainer"]')?.value).toBe('168,8');
-  });
-
-  it('shows ContestExamSeatEntry on the exam edit page as a chrome sibling', async () => {
-    const linked = event('66bf00000000000000000109', '创建后的机房场次');
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => json({ events: [linked], schools: [SCHOOL_ONE], pdocs: [] })),
-    );
-
-    render(
-      <BootstrapProvider bootstrap={editBootstrap()}>
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-
-    expect(await screen.findByText('机房座位与赛前预启动')).toBeInTheDocument();
-    const seat = withinSeatEntry();
-    expect(await seat.findByRole('button', { name: '进入座位工作台' })).toBeInTheDocument();
-    expect(seat.getByText('创建后的机房场次')).toBeInTheDocument();
-    expect(screen.getByText('返回考试详情')).toBeInTheDocument();
-    expect([...document.querySelectorAll('form')].some((form) => form.contains(seatEntryCard()))).toBe(false);
-  });
-
   it.each(['', '/d/class-a'])('比赛入口在原域 %s 查询和创建考试活动后打开座位工作台', async (prefix) => {
     window.history.replaceState(null, '', `${prefix}/contest/${CONTEST_ID}/edit`);
     const user = userEvent.setup();

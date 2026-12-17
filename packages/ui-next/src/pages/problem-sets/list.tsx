@@ -1,5 +1,5 @@
 import { CalendarDays, Layers, List } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { DataTable, type Column } from '@/components/ui/data-table';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -11,7 +11,14 @@ import { Panel } from '@/components/ui/panel';
 import { Pagination } from '@/components/ui/pagination';
 import { useBootstrap } from '@/lib/bootstrap';
 import { participantRecordsUrl } from '@/lib/record-navigation';
-import { useExamNow } from '@/lib/exam-server-clock';
+import {
+  scheduleClockTarget,
+  useClockDayNow,
+  useClockMinuteNow,
+  useClockNow,
+  useExamClock,
+  type ExamServerClock,
+} from '@/lib/exam-server-clock';
 import { CalendarView } from './calendar-view';
 import { PracticeCard } from './practice-card';
 import { useRefreshPracticeOnReturn } from './use-practice-history';
@@ -20,6 +27,8 @@ import {
   endedResultText,
   formatDate,
   parseStudentSets,
+  studentSetRowView,
+  type ContestRow,
   type EndedRow,
   type StudentSetRow,
   type StudentSetsBody,
@@ -107,11 +116,85 @@ function tabItems(counts: StudentSetsBody['counts']) {
   ];
 }
 
-function SetList({ rows, now }: { rows: readonly StudentSetRow[]; now: number }) {
+function parseOptionalInstant(iso: string | null): number | null {
+  if (iso === null) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function nextRowTransitionMs(row: ContestRow, now: number): number | null {
+  let next: number | null = null;
+  const candidates = [
+    parseOptionalInstant(row.beginAt),
+    parseOptionalInstant(row.dueAt),
+    parseOptionalInstant(row.personalEndAt),
+    parseOptionalInstant(row.endAt),
+  ];
+  for (const at of candidates) {
+    if (at !== null && at > now && (next === null || at < next)) {
+      next = at;
+    }
+  }
+  return next;
+}
+
+function rowNeedsMinuteTick(row: ContestRow, now: number): boolean {
+  const endMs = parseOptionalInstant(row.endAt);
+  if (endMs !== null && now >= endMs) return false;
+  if (row.purpose && (row.problemAccess === 'hidden' || row.problemAccess === 'view')) return false;
+  const beginMs = parseOptionalInstant(row.beginAt);
+  if (beginMs !== null && now < beginMs) return true;
+  if (row.clientRequired || row.finalized) return false;
+  if (row.kind === 'homework') return !row.done;
+  return row.durationMinutes === null || row.durationMinutes <= 0 || row.startAt !== null;
+}
+
+function CountdownStudentSetRow({ row, clock, minNow }: { row: ContestRow; clock: ExamServerClock; minNow: number }) {
+  const now = useClockNow(clock);
+  return <StudentSetRowItem row={row} now={Math.max(now, minNow)} />;
+}
+
+function MinuteStudentSetRow({ row, clock, minNow }: { row: ContestRow; clock: ExamServerClock; minNow: number }) {
+  const now = useClockMinuteNow(clock);
+  return <StudentSetRowItem row={row} now={Math.max(now, minNow)} />;
+}
+
+function DayStudentSetRow({ row, clock, minNow }: { row: ContestRow; clock: ExamServerClock; minNow: number }) {
+  const now = useClockDayNow(clock);
+  return <StudentSetRowItem row={row} now={Math.max(now, minNow)} />;
+}
+
+function TimedContestSetRow({ row, clock }: { row: ContestRow; clock: ExamServerClock }) {
+  const [phaseEpoch, setPhaseEpoch] = useState(0);
+  const sampleNow = clock.now();
+  const view = studentSetRowView(row, sampleNow);
+  const isCountdown = view.time.kind === 'countdown';
+  const nextBoundary = nextRowTransitionMs(row, sampleNow);
+
+  useEffect(() => {
+    if (nextBoundary === null) return undefined;
+    return scheduleClockTarget(clock, nextBoundary, () => {
+      setPhaseEpoch((value) => value + 1);
+    });
+  }, [clock, nextBoundary, phaseEpoch]);
+
+  if (isCountdown) return <CountdownStudentSetRow row={row} clock={clock} minNow={sampleNow} />;
+  if (rowNeedsMinuteTick(row, sampleNow)) return <MinuteStudentSetRow row={row} clock={clock} minNow={sampleNow} />;
+  return <DayStudentSetRow row={row} clock={clock} minNow={sampleNow} />;
+}
+
+function TimedStudentSetRow({ row, clock }: { row: StudentSetRow; clock: ExamServerClock }) {
+  if (row.kind === 'team' || row.kind === 'practice') {
+    return <StudentSetRowItem row={row} now={clock.now()} />;
+  }
+  return <TimedContestSetRow row={row} clock={clock} />;
+}
+
+function SetList({ rows, clock }: { rows: readonly StudentSetRow[]; clock: ExamServerClock }) {
   return (
     <div className="[&>*:first-child]:border-t-0">
       {rows.map((row) => (
-        <StudentSetRowItem key={rowKey(row)} row={row} now={now} />
+        <TimedStudentSetRow key={rowKey(row)} row={row} clock={clock} />
       ))}
     </div>
   );
@@ -128,11 +211,11 @@ function FinishedSeparator() {
 function WindowList({
   tab,
   rows,
-  now,
+  clock,
 }: {
   tab: 'running' | 'upcoming';
   rows: readonly StudentSetRow[];
-  now: number;
+  clock: ExamServerClock;
 }) {
   assertUniqueRows(rows);
   if (rows.length === 0) {
@@ -147,11 +230,11 @@ function WindowList({
   const done = rows.filter((row) => isDone(row));
   return (
     <Panel flush>
-      {open.length > 0 ? <SetList rows={open} now={now} /> : null}
+      {open.length > 0 ? <SetList rows={open} clock={clock} /> : null}
       {done.length > 0 ? (
         <>
           <FinishedSeparator />
-          <SetList rows={done} now={now} />
+          <SetList rows={done} clock={clock} />
         </>
       ) : null}
     </Panel>
@@ -244,12 +327,13 @@ function endedColumns(now: number, recordsBase: string, uid: number): Column<End
 
 function EndedList({
   page,
-  now,
+  clock,
 }: {
   page: NonNullable<StudentSetsBody['ended']>;
-  now: number;
+  clock: ExamServerClock;
 }) {
   const bs = useBootstrap();
+  const now = useClockDayNow(clock);
   const seen = new Set<string>();
   for (const row of page.rows) {
     const key = `${row.kind}:${row.id}`;
@@ -370,7 +454,7 @@ function ViewSwitch({ view, onChange }: { view: SetsView; onChange: (next: SetsV
 
 export function StudentSetsPage() {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
+  const clock = useExamClock(bootstrap.generatedAt);
   const body = useMemo(() => parseStudentSets(bootstrap.page.data), [bootstrap.page.data]);
   const [view, setView] = useState<SetsView>(initialSetsView);
   const calendar = view === 'calendar';
@@ -394,12 +478,12 @@ export function StudentSetsPage() {
           />
         )}
       />
-      {calendar ? <CalendarView now={now} endpoint={bootstrap.urls.training} /> : null}
+      {calendar ? <CalendarView clock={clock} endpoint={bootstrap.urls.training} /> : null}
       {!calendar && (body.tab === 'running' || body.tab === 'upcoming') ? (
-        <WindowList tab={body.tab} rows={body.rows} now={now} />
+        <WindowList tab={body.tab} rows={body.rows} clock={clock} />
       ) : null}
       {!calendar && body.tab === 'practice' ? <PracticeList rows={body.rows} page={requirePractice(body)} /> : null}
-      {!calendar && body.tab === 'ended' ? <EndedList page={requireEnded(body)} now={now} /> : null}
+      {!calendar && body.tab === 'ended' ? <EndedList page={requireEnded(body)} clock={clock} /> : null}
     </Page>
   );
 }

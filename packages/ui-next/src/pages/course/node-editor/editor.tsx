@@ -13,7 +13,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { useExamClock } from '@/lib/exam-server-clock';
 import { mindmapProblemHref } from '@/pages/mindmap/api';
 import { MindmapCanvas } from '@/pages/mindmap/canvas';
 import { MindmapOutline } from '@/pages/mindmap/outline';
@@ -122,9 +122,9 @@ export function CourseNodeEditor({
   className,
 }: CourseNodeEditorProps) {
   const bootstrap = useBootstrap();
-  const now = useExamNow(bootstrap.generatedAt);
-  const nowRef = useRef(now);
-  nowRef.current = now;
+  const clock = useExamClock(bootstrap.generatedAt);
+  const clockRef = useRef(clock);
+  clockRef.current = clock;
   const providedRef = useRef(initial);
   const labelsRef = useRef(new Map<string, ProblemLabel>());
   const snapshotRef = useRef<CourseNodeEditorSnapshot | null>(initial ?? null);
@@ -207,7 +207,7 @@ export function CourseNodeEditor({
       const next = parseCourseNodeEditorSnapshot(raw);
       if (next.courseNode.id !== base.courseNode.id) throw new Error('课程节点与保存结果不一致');
       replaceSnapshot(next);
-      if (mountedRef.current) setSavedClock(formatSavedClock(nowRef.current));
+      if (mountedRef.current) setSavedClock(formatSavedClock(clockRef.current.now()));
       return next;
     } catch (cause) {
       const message = cause instanceof Error && cause.message ? cause.message : '节点保存失败';

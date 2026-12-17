@@ -12,7 +12,7 @@
  * Mobile is a read-only notice; use the YAML tab to edit.
  */
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -57,13 +57,11 @@ import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTi
 import { Stat, StatusDot } from '@/components/ui/display';
 import { Panel } from '@/components/ui/panel';
 import { Toolbar, Workspace } from '@/components/ui/page';
-import { KryptonIDE } from '@/components/krypton-ide';
 import { FileUploader } from '@/components/uploader';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleSelect } from '@/components/ui/select';
 import { cn } from '@/lib/cn';
-import { ProblemTestdataFileDialog } from '@/components/problem-testdata-file-dialog';
 import {
   type ProblemDataWriteConfirmationResult,
   type ProblemDataWriteGuardState,
@@ -100,6 +98,13 @@ import {
   joinTime,
   joinMemory,
 } from '@/lib/judge-config';
+
+const KryptonIDE = lazy(() =>
+  import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })),
+);
+const ProblemTestdataFileDialog = lazy(() =>
+  import('@/components/problem-testdata-file-dialog').then((mod) => ({ default: mod.ProblemTestdataFileDialog })),
+);
 
 /** Minimal slice of the problem document this editor reads (header title fallback). */
 interface ProblemDocSummary {
@@ -500,15 +505,27 @@ export function ProblemConfigEditor({
         >
           {yamlError ? <Alert tone="danger" className="m-3 shrink-0">⚠ {yamlError}</Alert> : null}
           <div className="min-h-0 flex-1 overflow-hidden">
-            <KryptonIDE
-              mode="simple"
-              langs={[]}
-              defaultLang="yaml"
-              value={currentYaml}
-              onValueChange={onYamlChange}
-              minHeight={420}
-              className="h-full rounded-none border-0"
-            />
+            <Suspense
+              fallback={(
+                <Textarea
+                  aria-label="YAML"
+                  value={currentYaml}
+                  onChange={(e) => onYamlChange(e.target.value)}
+                  className="h-full min-h-96 resize-none rounded-none border-0 font-mono text-sm shadow-none"
+                  spellCheck={false}
+                />
+              )}
+            >
+              <KryptonIDE
+                mode="simple"
+                langs={[]}
+                defaultLang="yaml"
+                value={currentYaml}
+                onValueChange={onYamlChange}
+                minHeight={420}
+                className="h-full rounded-none border-0"
+              />
+            </Suspense>
           </div>
         </Panel>
       ) : (
@@ -580,7 +597,9 @@ export function ProblemConfigEditor({
       </div>
 
       {editingFile ? (
-        <ProblemTestdataFileDialog file={editingFile} problemUrl={problemUrl} onClose={() => setEditingFile(null)} confirmWrite={dataGuard.confirm} />
+        <Suspense fallback={null}>
+          <ProblemTestdataFileDialog file={editingFile} problemUrl={problemUrl} onClose={() => setEditingFile(null)} confirmWrite={dataGuard.confirm} />
+        </Suspense>
       ) : null}
       {dataGuard.dialog}
       {navigationGuard.guardDialog}

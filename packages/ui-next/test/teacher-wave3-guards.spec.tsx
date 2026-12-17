@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FileUploaderProps } from '@/components/uploader';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import { AdminCollectEditPage, AdminCollectListPage, AdminCollectStatsPage } from '@/pages/admin-collect';
-import { ContestEditPage } from '@/pages/contest-manage';
 import { CourseVideoEditor } from '@/pages/course/video-editor';
 
 const capturedUploader = vi.hoisted(() => ({ endpoint: '' }));
@@ -69,72 +68,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   capturedUploader.endpoint = '';
   window.history.replaceState(null, '', '/');
-});
-
-describe('f13: ContestEditPage disables rated for setConfig contests', () => {
-  it('disables rated switch, posts rated=false, and explains why for rule=contest / setConfig while preserving legacy acm', async () => {
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(Response.json({ events: [], total: 0 }))));
-    const baseData = {
-      page_name: 'contest_edit',
-      rules: { acm: 'ACM', oi: 'OI', contest: '新版比赛' },
-      duration: 2,
-      beginAt: '2026-12-20T09:00:00.000Z',
-      pids: '',
-      canAutoHideProblems: true,
-      scopeSchools: [],
-      scopeGroups: [],
-      teamBatches: [],
-    };
-
-    const user = userEvent.setup();
-    const first = render(
-      <BootstrapProvider
-        bootstrap={makeBootstrap('contest_edit.html', {
-          ...baseData,
-          tdoc: {
-            docId: '66b700000000000000000101',
-            title: '新版题目集比赛',
-            rule: 'contest',
-            rated: true,
-            setConfig: { schemaVersion: 1 },
-          },
-        })}
-      >
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-
-    await user.click(screen.getByRole('button', { name: '比赛设置' }));
-    const ratedSwitch = screen.getByRole('switch', { name: /计入 Rating/ });
-    expect(ratedSwitch).toBeDisabled();
-    expect(ratedSwitch).not.toBeChecked();
-    expect(screen.getByText('新版题目集暂不支持开启 Rated 计分。')).toBeInTheDocument();
-    const hiddenRated = first.container.querySelector<HTMLInputElement>('input[type="hidden"][name="rated"]');
-    expect(hiddenRated?.value).toBe('false');
-    first.unmount();
-
-    render(
-      <BootstrapProvider
-        bootstrap={makeBootstrap('contest_edit.html', {
-          ...baseData,
-          tdoc: {
-            docId: '66b700000000000000000102',
-            title: '传统 ACM 比赛',
-            rule: 'acm',
-            rated: true,
-          },
-        })}
-      >
-        <ContestEditPage />
-      </BootstrapProvider>,
-    );
-
-    await user.click(screen.getByRole('button', { name: '比赛设置' }));
-    const legacySwitch = screen.getByRole('switch', { name: /计入 Rating/ });
-    expect(legacySwitch).toBeEnabled();
-    expect(legacySwitch).toBeChecked();
-    expect(screen.queryByText('新版题目集暂不支持开启 Rated 计分。')).toBeNull();
-  });
 });
 
 describe('s5.3 & s6: AdminCollectEditPage hidden-tab validation and /d/:domainId/ prefixes', () => {

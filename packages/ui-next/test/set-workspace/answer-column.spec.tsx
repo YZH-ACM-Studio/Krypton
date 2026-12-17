@@ -3,7 +3,7 @@ import type { ProblemKind } from '@hydrooj/common';
 import { act, cleanup, render } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cellClass,
   sectionHref,
@@ -43,8 +43,10 @@ function readField(record: object, key: string): unknown {
 }
 
 function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
+  const isReactComponent = typeof value === 'function'
+    || (typeof value === 'object' && value !== null && '$$typeof' in value);
+  expect(isReactComponent, key).toBe(true);
+  if (!isReactComponent) throw new TypeError(`${key} must be a React component`);
   return value as ComponentType<Props>;
 }
 
@@ -769,5 +771,27 @@ describe('answer column', () => {
       expectCellShape(cell, 'empty', false, source.pid === 201);
     }
     ancestorWithTokens(labeled(container, '2-1'), CHIP_ROW_CLASS);
+  });
+
+  it('does not poll localStorage.getItem in ProblemCell on re-renders', async () => {
+    flag(202);
+    const { AnswerColumn } = await columns();
+    const ws = homeworkSingle();
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    try {
+      const view = render(
+        <AnswerColumn ws={ws} currentKind="single" currentPid={201} drafts={emptyDrafts()} />,
+      );
+      getItemSpy.mockClear();
+      view.rerender(
+        <AnswerColumn ws={ws} currentKind="single" currentPid={202} drafts={changedDraft(201)} />,
+      );
+      view.rerender(
+        <AnswerColumn ws={ws} currentKind="single" currentPid={203} drafts={changedDraft(202)} />,
+      );
+      expect(getItemSpy).not.toHaveBeenCalled();
+    } finally {
+      getItemSpy.mockRestore();
+    }
   });
 });

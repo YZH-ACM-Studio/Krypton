@@ -1,9 +1,10 @@
 // A static import fails collection while src/pages/problem-sets/calendar-view.tsx is absent.
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import { Profiler, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
+import { examServerClock, type ExamServerClock } from '../../src/lib/exam-server-clock.ts';
 import { calendarHeadline, monthGrid } from '../../src/pages/problem-sets/calendar-layout.ts';
 import { StudentHomePage } from '../../src/pages/home/student-home.tsx';
 import { schoolWeekStart, studentCalendarUrl, type ContestRow } from '../../src/pages/problem-sets/model.ts';
@@ -28,7 +29,7 @@ let rowsForCall: (call: number) => readonly ContestRow[] = () => [chapterRow()];
 let user = userEvent.setup();
 const originalMatchMedia = window.matchMedia;
 
-type CalendarViewComponent = (props: { now: number; endpoint?: string; teacher?: boolean }) => ReactElement;
+type CalendarViewComponent = (props: { now?: number; clock?: ExamServerClock; endpoint?: string; teacher?: boolean }) => ReactElement;
 
 function readField(record: object, key: string): unknown {
   if (!Object.hasOwn(record, key)) return undefined;
@@ -444,6 +445,43 @@ describe('problem sets calendar view', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(CALENDAR_ERROR);
     expect(screen.getByText(CHAPTER_TITLE)).toBeInTheDocument();
     expect(calls).toHaveLength(2);
+  });
+
+  it('refreshes on minute boundaries instead of 1Hz when driven by a clock', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const start = Date.parse('2026-10-21T06:32:15.000Z'); // 14:32:15 +08:00
+      vi.setSystemTime(start);
+      const View = await loadCalendarView();
+      const clock = examServerClock(new Date(start).toISOString());
+      let renders = 0;
+
+      render(
+        <Profiler id="calendar-view" onRender={() => { renders += 1; }}>
+          <View clock={clock} />
+        </Profiler>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText(CHAPTER_TITLE)).toBeInTheDocument();
+      expect(screen.getByText('此刻 14:32')).toBeInTheDocument();
+
+      renders = 0;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(renders).toBe(0);
+
+      act(() => {
+        vi.advanceTimersByTime(40_000);
+      });
+      expect(screen.getByText('此刻 14:33')).toBeInTheDocument();
+      expect(renders).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

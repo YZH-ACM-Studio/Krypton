@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Users } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/display';
@@ -13,7 +13,7 @@ const STAGE_STYLE = {
   locked: { className: 'bg-surface-sunken', label: '前置阶段未完成' },
 } as const;
 
-export function PracticeCard({ row, footer }: { row: PracticeRow; footer?: ReactNode }) {
+function PracticeCardImpl({ row, footer }: { row: PracticeRow; footer?: ReactNode }) {
   const percent = row.problemCount > 0 ? Math.round(row.doneCount / row.problemCount * 100) : 0;
   const done = row.problemCount > 0 && row.doneCount === row.problemCount;
   const inProgress = row.enrolled || row.doneCount > 0 || row.stages.some((stage) => stage.status === 'progress');
@@ -80,3 +80,5 @@ export function PracticeCard({ row, footer }: { row: PracticeRow; footer?: React
     </a>
   );
 }
+
+export const PracticeCard = memo(PracticeCardImpl);

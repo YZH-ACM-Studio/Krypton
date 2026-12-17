@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
-import type { ComponentType } from 'react';
+import { Profiler, type ComponentType } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
@@ -506,6 +506,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
@@ -771,5 +772,31 @@ describe('teacher administration page', () => {
     expect(body.get('expected')).toBe(STORED);
     expect(body.get('password')).toBe(PASSWORD);
     expect(body.has('enabled')).toBe(false);
+  });
+
+  it('does not re-render AdminTeachersPage over 5 seconds of idle time', async () => {
+    vi.useFakeTimers();
+    const anchor = Date.parse('2026-07-01T08:00:00.000Z');
+    vi.setSystemTime(anchor);
+    const payload = teachersPayload();
+    installFetch(payload);
+    const Page = await loadAdminTeachersPage();
+    const bootstrap = makeBootstrap(payload);
+    bootstrap.generatedAt = new Date(anchor).toISOString();
+    let renders = 0;
+
+    render(
+      <BootstrapProvider bootstrap={bootstrap}>
+        <Profiler id="admin-teachers" onRender={() => { renders += 1; }}>
+          <Page />
+        </Profiler>
+      </BootstrapProvider>,
+    );
+    expect(screen.getAllByText(WANG).length).toBeGreaterThan(0);
+    renders = 0;
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(renders).toBe(0);
   });
 });

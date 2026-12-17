@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
-import { DomainsPage, FilesPage } from '../src/pages/misc.tsx';
+import { DomainsPage } from '../src/pages/misc.tsx';
 import { ProblemHackPage } from '../src/pages/problem-hack.tsx';
 import { ProblemMinePage } from '../src/pages/problem-mine.tsx';
 import { AboutPage } from '../src/pages/wiki.tsx';
@@ -108,27 +108,6 @@ describe('legacy page bootstrap boundaries', () => {
     expect(screen.getByRole('link', { name: '管理' }).getAttribute('href')).to.equal('/d/class-a/domain/dashboard');
     expect(screen.getByTitle('取消置顶')).not.to.equal(null);
     expect(screen.getByRole('button', { name: '退出' })).not.to.equal(null);
-  });
-
-  it('renders managed files with the existing download URL and size display', () => {
-    renderPage(
-      <FilesPage />,
-      'home_files.html',
-      {
-        files: [
-          { name: 'statement.pdf', size: 3072 },
-          { filename: 'fallback.txt', size: 0 },
-        ],
-      },
-    );
-
-    expect(screen.getByText('statement.pdf')).not.to.equal(null);
-    expect(screen.getByText('3 KB')).not.to.equal(null);
-    expect(screen.getByText('fallback.txt')).not.to.equal(null);
-    expect(screen.getAllByRole('link', { name: '下载' }).map((link) => link.getAttribute('href'))).to.deep.equal([
-      '/file/2/statement.pdf',
-      '/file/2/fallback.txt',
-    ]);
   });
 
   it('keeps the hack target identity and problem route in the submission form', () => {

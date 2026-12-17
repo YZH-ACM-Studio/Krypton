@@ -28,8 +28,8 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getLangEntry, KryptonIDE, type RecordEntry } from '@/components/krypton-ide';
+import { Component, type ErrorInfo, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getLangEntry, type RecordEntry } from '@/lib/ide-langs';
 import { ResizableSplit } from '@/components/resizable-split';
 import { AntiAiCopyBoundary, AntiAiMarkerRenderError } from '@/components/anti-ai-copy-boundary';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -68,6 +68,8 @@ import {
 import { companionProblemName } from '@/lib/competitive-companion';
 import { extractSamples } from '@/lib/samples';
 import { readAntiAiMarkerClientView } from '@/lib/anti-ai-marker';
+
+const KryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
 
 /**
  * Judge configuration as delivered inside `pdoc.config` (server-side
@@ -1557,15 +1559,17 @@ export function ProblemDetailPage() {
                   {readonlySourceError ? <span className="text-danger-fg">{readonlySourceError}</span> : null}
                 </div>
                 {readonlySource ? (
-                  <KryptonIDE
-                    mode="readonly"
-                    teamReadOnlyView
-                    langs={[]}
-                    defaultLang={readonlySource.lang || config.langs?.[0]}
-                    value={readonlySource.code}
-                    minHeight={0}
-                    className="h-full min-h-0 flex-1 rounded-none border-0"
-                  />
+                  <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-fg-muted">正在加载代码视图…</div>}>
+                    <KryptonIDE
+                      mode="readonly"
+                      teamReadOnlyView
+                      langs={[]}
+                      defaultLang={readonlySource.lang || config.langs?.[0]}
+                      value={readonlySource.code}
+                      minHeight={0}
+                      className="h-full min-h-0 flex-1 rounded-none border-0"
+                    />
+                  </Suspense>
                 ) : (
                   <div className="flex flex-1 items-center justify-center px-6 text-center text-sm text-fg-muted">
                     {!teamCanViewRecords
@@ -1577,44 +1581,46 @@ export function ProblemDetailPage() {
                 )}
               </div>
             ) : (
-              <KryptonIDE
-                langs={config.langs || []}
-                defaultLang={config.langs?.[0]}
-                submitUrl={submitUrl}
-                contestId={inContest && typeof tid === 'string' && tid.length > 0 ? tid : undefined}
-                examShell={examMode?.enabled === true}
-                practiceContextId={practiceContextId}
-                prohibitExternalCodeInjection={blockExternalCode}
-                isolateDraftByLanguage={practiceControlled || blockExternalCode}
-                canPretest={problemCanPretest}
-                cacheKey={ideCacheKey}
-                samples={samples}
-                onRecordsChange={handleRecordsChange}
-                onToggleRecords={handleToggleRecords}
-                onOpenRecords={() => setShowIdeRecords(true)}
-                recordUrlTemplate={recordDetailRoute}
-                pretestRecordUrlTemplate={pretestRecordRoute}
-                showRecordsButton
-                recordsVisible={showIdeRecords}
-                recordsCount={ideRecords.length}
-                toolbarAfterRecords={
-                  showCompanion ? (
-                    <CompetitiveCompanionBridge
-                      compact
-                      name={companionName}
-                      group={companionGroup}
-                      url={companionUrl}
-                      timeLimitMs={companionTimeMs}
-                      memoryLimitMb={companionMemoryMb}
-                      tests={samples}
-                      allowedLangs={config.langs || []}
-                    />
-                  ) : null
-                }
-                reloadOnConflict={!!teamExamMode}
-                onSendToTeammates={teamCanVirtualPrint && teamCodeEndpoint ? setTeamCodeBuffer : undefined}
-                className="h-full min-h-0 min-w-0 rounded-none border-0"
-              />
+              <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">正在加载代码编辑器…</div>}>
+                <KryptonIDE
+                  langs={config.langs || []}
+                  defaultLang={config.langs?.[0]}
+                  submitUrl={submitUrl}
+                  contestId={inContest && typeof tid === 'string' && tid.length > 0 ? tid : undefined}
+                  examShell={examMode?.enabled === true}
+                  practiceContextId={practiceContextId}
+                  prohibitExternalCodeInjection={blockExternalCode}
+                  isolateDraftByLanguage={practiceControlled || blockExternalCode}
+                  canPretest={problemCanPretest}
+                  cacheKey={ideCacheKey}
+                  samples={samples}
+                  onRecordsChange={handleRecordsChange}
+                  onToggleRecords={handleToggleRecords}
+                  onOpenRecords={() => setShowIdeRecords(true)}
+                  recordUrlTemplate={recordDetailRoute}
+                  pretestRecordUrlTemplate={pretestRecordRoute}
+                  showRecordsButton
+                  recordsVisible={showIdeRecords}
+                  recordsCount={ideRecords.length}
+                  toolbarAfterRecords={
+                    showCompanion ? (
+                      <CompetitiveCompanionBridge
+                        compact
+                        name={companionName}
+                        group={companionGroup}
+                        url={companionUrl}
+                        timeLimitMs={companionTimeMs}
+                        memoryLimitMb={companionMemoryMb}
+                        tests={samples}
+                        allowedLangs={config.langs || []}
+                      />
+                    ) : null
+                  }
+                  reloadOnConflict={!!teamExamMode}
+                  onSendToTeammates={teamCanVirtualPrint && teamCodeEndpoint ? setTeamCodeBuffer : undefined}
+                  className="h-full min-h-0 min-w-0 rounded-none border-0"
+                />
+              </Suspense>
             )
           }
           defaultLeftPercent={40}

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Copy, Trash2 } from 'lucide-react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
@@ -14,7 +14,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { getJson, postForm } from '@/pages/teach/api';
 import { CourseAssignForm } from '../assign';
 import { CourseFileRow } from '../course-file-row';
-import type { ChapterDraft, CourseFile, CourseRecord } from '../types';
+import type { CourseFile, CourseRecord } from '../types';
 import type { CourseEditorPageData } from './model';
 
 const DELETE_FORM_ID = 'course-settings-delete-form';
@@ -75,16 +75,31 @@ function formSnapshot(form: HTMLFormElement): string {
   return entries.join('\n');
 }
 
-export function CourseSettingsTab({
-  data,
-  onDirty,
-  active,
-}: {
+export interface CourseSettingsTabProps {
   data: CourseEditorPageData;
-  chapters: ChapterDraft[];
+  dirty?: boolean;
   onDirty(): void;
   active: boolean;
-}) {
+}
+
+function areSettingsTabPropsEqual(prev: CourseSettingsTabProps, next: CourseSettingsTabProps): boolean {
+  if (!prev.active && !next.active) {
+    return prev.data === next.data;
+  }
+  return (
+    prev.data === next.data &&
+    prev.dirty === next.dirty &&
+    prev.onDirty === next.onDirty &&
+    prev.active === next.active
+  );
+}
+
+function CourseSettingsTabImpl({
+  data,
+  dirty,
+  onDirty,
+  active,
+}: CourseSettingsTabProps) {
   const bootstrap = useBootstrap();
   const course = data.tdoc;
   const courseId = courseIdOf(course);
@@ -98,25 +113,24 @@ export function CourseSettingsTab({
   const [copyError, setCopyError] = useState('');
   const [copying, setCopying] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [localDirty, setLocalDirty] = useState(false);
 
+  // Only capture a fallback baseline when used standalone without parent-managed `dirty`.
   useLayoutEffect(() => {
+    if (dirty !== undefined || cleanSnapshot.current !== '') return;
     const form = rootRef.current?.closest('form');
-    if (!(form instanceof HTMLFormElement)) return;
-    cleanSnapshot.current = formSnapshot(form);
-    const onEdit = () => {
-      if (formSnapshot(form) !== cleanSnapshot.current) {
-        setCopyError(SAVE_FIRST_COPY);
-        return;
-      }
-      setCopyError((current) => (current === SAVE_FIRST_COPY ? '' : current));
-    };
-    form.addEventListener('input', onEdit, true);
-    form.addEventListener('change', onEdit, true);
-    return () => {
-      form.removeEventListener('input', onEdit, true);
-      form.removeEventListener('change', onEdit, true);
-    };
-  }, []);
+    if (form instanceof HTMLFormElement) {
+      cleanSnapshot.current = formSnapshot(form);
+    }
+  }, [dirty]);
+
+  const handleFieldDirty = useCallback(() => {
+    setLocalDirty(true);
+    onDirty();
+  }, [onDirty]);
+
+  const hasUnsavedChanges = dirty === true || localDirty;
+  const displayedCopyError = copyError || (hasUnsavedChanges ? SAVE_FIRST_COPY : '');
   const deleteTitle = course?.title?.trim() || '该课程';
   const ownerId = Number(course?.owner);
   const expectedOwner = Number(data.expectedOwner || (Number.isFinite(ownerId) ? ownerId : 0) || 0);
@@ -152,7 +166,7 @@ export function CourseSettingsTab({
     if (!saved || data.canCreate !== true || copying) return;
     const form = rootRef.current?.closest('form');
     if (!(form instanceof HTMLFormElement)) throw new TypeError('课程表单不存在');
-    if (formSnapshot(form) !== cleanSnapshot.current) {
+    if (hasUnsavedChanges || (dirty === undefined && cleanSnapshot.current !== '' && formSnapshot(form) !== cleanSnapshot.current)) {
       setCopyError(SAVE_FIRST_COPY);
       return;
     }
@@ -198,7 +212,7 @@ export function CourseSettingsTab({
                 name="title"
                 defaultValue={course?.title || ''}
                 required={active}
-                onChange={() => onDirty()}
+                onChange={handleFieldDirty}
               />
             </FormField>
             <FormField inline label="学期" htmlFor="course-settings-term">
@@ -207,7 +221,7 @@ export function CourseSettingsTab({
                 name="term"
                 defaultValue={course?.term || ''}
                 placeholder="2026 秋"
-                onChange={() => onDirty()}
+                onChange={handleFieldDirty}
               />
             </FormField>
             <FormField inline label="视频截止" htmlFor="course-settings-video-due">
@@ -216,11 +230,11 @@ export function CourseSettingsTab({
                 type="datetime-local"
                 name="courseVideoDueAt"
                 defaultValue={dueAtInputValue(course?.courseVideoDueAt)}
-                onChange={() => onDirty()}
+                onChange={handleFieldDirty}
               />
             </FormField>
             <FormField inline label="课程简介">
-              <MarkdownEditor name="content" value={course?.content || ''} minHeight={160} onChange={() => onDirty()} />
+              <MarkdownEditor name="content" value={course?.content || ''} minHeight={160} onChange={handleFieldDirty} />
             </FormField>
           </div>
         </Panel>
@@ -300,7 +314,7 @@ export function CourseSettingsTab({
 
         <Panel title="复制课程">
           <div className="flex flex-col gap-3">
-            {copyError ? <Alert tone="danger">{copyError}</Alert> : null}
+            {displayedCopyError ? <Alert tone="danger">{displayedCopyError}</Alert> : null}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
               <p className="min-w-0 flex-1 text-sm text-fg-muted">{COPY_NOTE}</p>
               <Button
@@ -348,3 +362,5 @@ export function CourseSettingsTab({
     </>
   );
 }
+
+export const CourseSettingsTab = memo(CourseSettingsTabImpl, areSettingsTabPropsEqual);

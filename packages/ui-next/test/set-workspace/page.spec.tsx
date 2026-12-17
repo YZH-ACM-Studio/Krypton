@@ -1,7 +1,7 @@
 import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import { Profiler, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { codeDraftScope } from '../../src/pages/set-workspace/end-save';
@@ -1425,5 +1425,60 @@ describe('set workspace page', () => {
     await drain();
     expect(transport.getJson.mock.calls.map((call) => call[0])).not.toContain(CONTEST_DRAFT);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('triggers autoSaveBeforeEnd via a single target timeout at end - 30s without 1Hz page re-renders', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(NOW);
+    const endIso = new Date(NOW + 45_000).toISOString();
+    const ws = workspace({
+      kind: 'homework',
+      phase: 'answering',
+      endAt: endIso,
+      dueAt: endIso,
+      officialRound: { id: 'round-end-save', roundNo: 1, startedAt: STARTED_AT, closedAt: null },
+      codePolicy: 'highest',
+      draftList: null,
+      canSubmit: true,
+      rules: {
+        showDifficulty: false,
+        discussion: false,
+        prohibitCodePaste: false,
+        autoSaveBeforeEnd: true,
+      },
+      urls: {
+        submitCode: `/homework/${TID}/submit/__PID__`,
+      },
+    });
+    restoreLocation();
+    restoreLocation = installLocation(`?section=problems&q=${PROGRAM_PID}`);
+    const bootstrap = bootstrapFor(pageData(ws, {}));
+    window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+    let renders = 0;
+
+    render(
+      <BootstrapProvider bootstrap={bootstrap}>
+        <Profiler id="set-workspace-page" onRender={() => { renders += 1; }}>
+          <SetWorkspacePage />
+        </Profiler>
+      </BootstrapProvider>,
+    );
+    await drain();
+    expect(screen.getByText(/已启用结束前保存/)).toBeInTheDocument();
+
+    renders = 0;
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(renders).toBe(0);
+    expect(screen.getByText(/已启用结束前保存/)).toBeInTheDocument();
+
+    // Advance remaining 10s to reach end - 30s (15s after start)
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('截止前答案已保存，之后的修改请手动保存。')).toBeInTheDocument();
   });
 });

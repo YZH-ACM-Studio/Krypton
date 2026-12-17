@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { ChapterDraft } from '../../src/pages/course/types.ts';
 import type { CourseEditorPageData } from '../../src/pages/course/workbench/model.ts';
 
 // A static import fails collection while settings-tab.tsx is absent.
@@ -26,7 +25,7 @@ const PANEL_TITLES = ['基本信息', '协作者', '真实性训练策略', '课
 
 interface CourseTabProps {
   data: CourseEditorPageData;
-  chapters: ChapterDraft[];
+  dirty?: boolean;
   onDirty(): void;
   active: boolean;
 }
@@ -36,18 +35,6 @@ interface RecordedCall {
   pathname: string;
   body: string;
 }
-
-const CHAPTERS: ChapterDraft[] = [
-  {
-    _id: 1,
-    title: '第一章',
-    content: '',
-    pids: [],
-    videos: [],
-    sections: [],
-    tids: '',
-  },
-];
 
 let restoreLocation: (() => void) | undefined;
 
@@ -62,9 +49,15 @@ function readField(record: object, key: string): unknown {
   return Reflect.get(record, key) as unknown;
 }
 
+function isReactComponent(value: unknown): boolean {
+  if (typeof value === 'function') return true;
+  if (typeof value !== 'object' || value === null) return false;
+  return Reflect.get(value, '$$typeof') === Symbol.for('react.memo');
+}
+
 function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
+  expect(isReactComponent(value), key).toBe(true);
+  if (!isReactComponent(value)) throw new TypeError(`${key} must be a React component`);
   return value as ComponentType<Props>;
 }
 
@@ -255,11 +248,11 @@ function isDisabled(element: HTMLElement): boolean {
   return element.hasAttribute('disabled') || (element instanceof HTMLButtonElement && element.disabled);
 }
 
-async function renderSettings(data: CourseEditorPageData) {
+async function renderSettings(data: CourseEditorPageData, options?: { dirty?: boolean; active?: boolean }) {
   const Tab = await loadCourseSettingsTab();
   const calls = installFetch();
   const user = userEvent.setup();
-  render(
+  const view = render(
     <BootstrapProvider bootstrap={pageBootstrap(data)}>
       <form
         id={FORM_ID}
@@ -267,11 +260,11 @@ async function renderSettings(data: CourseEditorPageData) {
         action={courseId(data) ? `/course/${courseId(data)}/edit` : '/course/create'}
         onSubmit={(event) => event.preventDefault()}
       >
-        <Tab data={data} chapters={CHAPTERS} onDirty={() => undefined} active />
+        <Tab data={data} dirty={options?.dirty} onDirty={() => undefined} active={options?.active ?? true} />
       </form>
     </BootstrapProvider>,
   );
-  return { user, calls };
+  return { user, calls, view, Tab };
 }
 
 async function flushEffects(): Promise<void> {
@@ -407,5 +400,20 @@ describe('course settings tab', () => {
     expect(screen.queryByRole('heading', { name: '真实性训练策略' })).toBeNull();
     expect(screen.queryByText('禁止粘贴或拖入外部代码')).toBeNull();
     expect(unsaved.calls.some((call) => call.pathname.startsWith('/practice-integrity/'))).toBe(false);
+  });
+
+  it('uses parent-provided dirty state without FormData scans and memoizes the tab', async () => {
+    const Tab = await loadCourseSettingsTab();
+    expect(Reflect.get(Tab, '$$typeof')).toBe(Symbol.for('react.memo'));
+
+    const FormDataSpy = vi.spyOn(globalThis, 'FormData');
+    const { user, calls } = await renderSettings(savedCourse(), { dirty: true, active: true });
+    expect(FormDataSpy).not.toHaveBeenCalled();
+    expect(showsSaveFirst()).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: '复制为新课程' }));
+    await flushEffects();
+    expect(copyPosts(calls)).toHaveLength(0);
+    expect(FormDataSpy).not.toHaveBeenCalled();
   });
 });

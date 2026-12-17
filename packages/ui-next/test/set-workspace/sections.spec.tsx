@@ -1,7 +1,7 @@
 // A static import fails collection while src/pages/set-workspace/sections.tsx is absent.
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import { Profiler, type ReactElement } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
@@ -1604,5 +1604,37 @@ describe('set workspace sections', () => {
     }));
     await screen.findByRole('row', { name: new RegExp(RECORD_TITLE) });
     expect(screen.queryByLabelText('用户')).toBeNull();
+  });
+
+  it('does not re-render RankingBoard over 5 seconds of idle time', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      vi.setSystemTime(Date.parse(GENERATED_AT));
+      const { RankingSection } = await loadSections();
+      installFetch((url) => {
+        if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
+        return hydroError(`未知请求 ${url.pathname}`, 404);
+      });
+      let renders = 0;
+      render(
+        <BootstrapProvider bootstrap={pageBootstrap()}>
+          <Profiler id="ranking-board" onRender={() => { renders += 1; }}>
+            <RankingSection ws={rankingContest()} />
+          </Profiler>
+        </BootstrapProvider>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText('陈思远')).toBeInTheDocument();
+      renders = 0;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(renders).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

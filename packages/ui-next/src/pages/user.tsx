@@ -24,17 +24,13 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { EChart, type KryptonEChartsOption } from '@/components/ui/echart';
-import { EmptyState } from '@/components/ui/empty-state';
-import { Input } from '@/components/ui/input';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { SimpleSelect } from '@/components/ui/select';
 import { SimpleTooltip } from '@/components/ui/tooltip';
 import { Progress, Stat } from '@/components/ui/display';
 import { Page, PageHeader } from '@/components/ui/page';
 import { DescriptionList, Panel } from '@/components/ui/panel';
-import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
+import { MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
@@ -79,27 +75,6 @@ interface UserStudentBinding {
   realName?: string;
   studentId?: string;
   schoolName?: string | null;
-}
-
-interface UserSetting {
-  key: string;
-  name?: string;
-  desc?: string;
-  type?: string;
-  range?: Record<string, unknown>;
-}
-
-interface UserSession {
-  _id?: string | number;
-  userAgent?: string;
-  updateAt?: unknown;
-}
-
-interface UserMessage {
-  _id?: string | number;
-  from?: string;
-  updateAt?: unknown;
-  content?: string;
 }
 
 interface ProfileCompletionItem {
@@ -176,11 +151,6 @@ interface UserPageData {
   externalRatingCanEdit?: boolean;
   studentBinding?: UserStudentBinding | null;
   daily?: Record<string, number>;
-  settings?: UserSetting[];
-  current?: Record<string, unknown>;
-  page_name?: string;
-  sessions?: UserSession[];
-  mdocs?: UserMessage[];
   codeforces?: ExternalRatingSiteView | null;
   nowcoder?: ExternalRatingSiteView | null;
   externalRating?: ExternalRatingPayload | null;
@@ -1072,127 +1042,5 @@ function ContactRow({ label, value, icon }: { label: string; value: string; icon
       <Clipboard className={copied ? 'text-success-fg' : 'text-fg-subtle'} />
       {copied ? <span className="text-2xs text-success-fg">已复制</span> : null}
     </Button>
-  );
-}
-
-/* ────────────────────────────────────────────────────────────────── */
-/*  Settings / Security / Messages (unchanged from before)             */
-/* ────────────────────────────────────────────────────────────────── */
-
-export function SettingsPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as UserPageData;
-  const settings = data.settings || [];
-  const current = data.current || {};
-
-  return (
-    <Page width="form">
-      <PageHeader title={data.page_name === 'home_account' ? '账号' : '设置'} />
-      <form method="post" className="flex flex-col gap-6">
-        {settings.map((s) => (
-          <Panel key={String(s.key)} title={s.name || s.key}>
-            <SettingControl setting={s} value={current[s.key]} />
-          </Panel>
-        ))}
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary">保存</Button>
-        </div>
-      </form>
-    </Page>
-  );
-}
-
-function SettingControl({ setting, value }: { setting: UserSetting; value: unknown }) {
-  const name = String(setting.key);
-  const type = setting.type || 'text';
-  const formValue = value ? String(value) : '';
-  if (setting.range && typeof setting.range === 'object') {
-    const entries = Object.entries(setting.range);
-    return <SimpleSelect name={name} defaultValue={formValue} options={entries.map(([k, v]) => ({ value: k, label: String(v) }))} />;
-  }
-  if (type === 'boolean') {
-    return (
-      <label className="flex items-center gap-2 text-sm">
-        <Checkbox name={name} defaultChecked={!!value} />
-        {setting.desc || setting.key}
-      </label>
-    );
-  }
-  if (type === 'markdown' || type === 'textarea') {
-    return <MarkdownEditor name={name} value={formValue} minHeight={220} />;
-  }
-  return <Input name={name} defaultValue={formValue} />;
-}
-
-export function SecurityPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as UserPageData;
-  const sessions = data.sessions || [];
-
-  return (
-    <Page width="form">
-      <PageHeader title="账号安全" />
-      <Panel title="修改密码">
-        <form method="post" action="/home/security/password" className="flex flex-col gap-5">
-          <Input name="currentPassword" placeholder="当前密码" type="password" />
-          <Input name="newPassword" placeholder="新密码" type="password" />
-          <Input name="newPasswordAgain" placeholder="重复新密码" type="password" />
-          <div className="flex justify-end">
-            <Button type="submit" variant="primary">修改密码</Button>
-          </div>
-        </form>
-      </Panel>
-      <Panel title="会话" flush={sessions.length > 0}>
-        {sessions.length === 0 ? (
-          <EmptyState compact title="暂无会话" />
-        ) : (
-          <div className="divide-y divide-line-subtle">
-            {sessions.map((s) => (
-              <div key={String(s._id)} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-                <div className="min-w-0">
-                  <p className="truncate font-medium">{s.userAgent || 'Unknown'}</p>
-                  <p className="text-xs text-fg-subtle">{s.updateAt ? formatDateTime(s.updateAt, bs.locale) : '—'}</p>
-                </div>
-                {s._id ? (
-                  <form method="post" action="/home/security/session" className="ml-auto">
-                    <input type="hidden" name="sid" value={String(s._id)} />
-                    <Button type="submit" variant="secondary" size="sm">
-                      登出
-                    </Button>
-                  </form>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        )}
-      </Panel>
-    </Page>
-  );
-}
-
-export function MessagesPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as UserPageData;
-  const mdocs = data.mdocs || [];
-
-  return (
-    <Page width="wide">
-      <PageHeader title="消息" />
-      <Panel flush={mdocs.length > 0}>
-        {mdocs.length === 0 ? (
-          <EmptyState compact title="没有消息" />
-        ) : (
-          <div className="divide-y divide-line-subtle">
-            {mdocs.map((m) => (
-              <div key={String(m._id)} className="px-4 py-3 text-sm">
-                <p className="font-medium">{m.from || '系统'}</p>
-                <p className="text-xs text-fg-subtle">{m.updateAt ? formatDateTime(m.updateAt, bs.locale) : '—'}</p>
-                <p className="mt-1 whitespace-pre-wrap">{m.content}</p>
-              </div>
-            ))}
-          </div>
-        )}
-      </Panel>
-    </Page>
   );
 }

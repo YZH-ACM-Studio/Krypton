@@ -2,7 +2,7 @@ import { practiceScoreText } from '@/lib/scoreboard-practice';
 import { isAcmWorkspace } from '@/pages/set-workspace/model';
 import { isRecord, homeworkKindRevealsVerdict } from '@hydrooj/common';
 import {
-  useEffect, useId, useRef, useState, type FormEvent, type ReactNode,
+  memo, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode, type Ref,
 } from 'react';
 import { Bell, ChartColumn, Rows3 } from 'lucide-react';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -24,7 +24,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/cn';
 import { scoreboardParticipantColumn } from '@/lib/contest-exam-display';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { useExamClock, useExamDayNow, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatMoment } from '@/pages/problem-sets/model';
 import { MEDAL_TEXT_CLASS, rankMedal } from '@/pages/rankboard/award-display';
 import { sectionHref, objectiveVerdictPending, type SetWorkspace, type WsAnnouncement } from '@/pages/set-workspace/model';
@@ -656,7 +656,9 @@ interface RankingLoad {
   reload: () => void;
 }
 
-function useRankingBoard(path: string, nowRef: { readonly current: number }): RankingLoad {
+function useRankingBoard(path: string, clock: ExamServerClock): RankingLoad {
+  const clockRef = useRef(clock);
+  clockRef.current = clock;
   const [request, setRequest] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [state, setState] = useState({
@@ -674,7 +676,7 @@ function useRankingBoard(path: string, nowRef: { readonly current: number }): Ra
       const board = parseBoard(raw);
       const paints = readCellPaints(raw);
       if (cancelled) return;
-      const updatedAt = nowRef.current;
+      const updatedAt = clockRef.current.now();
       setRefreshing(false);
       setState((current) => ({
         status: 'ready',
@@ -699,15 +701,17 @@ function useRankingBoard(path: string, nowRef: { readonly current: number }): Ra
     return () => {
       cancelled = true;
     };
-  }, [nowRef, path, request]);
+  }, [path, request]);
+
+  const reload = useCallback(() => {
+    setRefreshing(true);
+    setRequest((value) => value + 1);
+  }, []);
 
   return {
     ...state,
     refreshing,
-    reload: () => {
-      setRefreshing(true);
-      setRequest((value) => value + 1);
-    },
+    reload,
   };
 }
 
@@ -752,7 +756,8 @@ function rankingCells(
   participantIndex: number,
   mine: boolean,
   stickBottom: boolean,
-  ws: SetWorkspace,
+  canLinkRecords: boolean,
+  recordsBaseHref: string,
 ): ReactNode[] {
   return columns.map((column) => {
     const cell = sourceCell(row, column);
@@ -784,8 +789,8 @@ function rankingCells(
           >
             {text}
           </span>
-        ) : ws.mode !== 'client' && ['user', 'realName', 'studentId'].includes(column.type) && row[participantIndex]?.type === 'user' ? (
-          <a className="font-medium text-brand-fg hover:underline" href={`${sectionHref(ws, 'records')}&uidOrName=${encodeURIComponent(String(row[participantIndex].raw))}`}>{text}</a>
+        ) : canLinkRecords && (column.type === 'user' || column.type === 'realName' || column.type === 'studentId') && row[participantIndex]?.type === 'user' ? (
+          <a className="font-medium text-brand-fg hover:underline" href={`${recordsBaseHref}&uidOrName=${encodeURIComponent(String(row[participantIndex].raw))}`}>{text}</a>
         ) : (
           <span className={cn(
             'whitespace-pre-line tabular',
@@ -801,12 +806,97 @@ function rankingCells(
   });
 }
 
+function RankingTableHeadImpl({
+  columns,
+  board,
+  showIdentity,
+  participantIndex,
+  teamMode,
+}: {
+  columns: readonly RankingColumn[];
+  board: Board;
+  showIdentity: boolean;
+  participantIndex: number;
+  teamMode: boolean;
+}) {
+  return (
+    <thead>
+      <tr>
+        {columns.map((column) => {
+          const stat = column.problemId ? board.problems.get(column.problemId) : undefined;
+          const sticky = columnSticky(column, showIdentity, participantIndex);
+          return (
+            <th
+              key={column.key}
+              scope="col"
+              className={cn(
+                'h-11 border-b border-line bg-surface-sunken px-2 text-xs font-medium whitespace-pre-line text-fg-subtle',
+                columnAlign(column.type),
+                rankingColumnWidth(column, participantIndex),
+                column.type === 'studentId' && 'hidden sm:table-cell',
+                // Chrome pins header cells, not thead: every th sticks to the top, the identity corner also to the left.
+                'sticky top-0',
+                sticky,
+                sticky ? 'z-30' : 'z-20',
+              )}
+            >
+              <span className="block">{column.label}</span>
+              {stat ? <span title={teamMode ? '通过队数 / 提交次数' : '通过人数 / 提交次数'} className="mt-0.5 block text-2xs tabular">{stat.nAccept}/{stat.nSubmit}</span> : null}
+            </th>
+          );
+        })}
+      </tr>
+    </thead>
+  );
+}
+
+const RankingTableHead = memo(RankingTableHeadImpl);
+
+function RankingRowImpl({
+  row,
+  columns,
+  board,
+  paints,
+  showIdentity,
+  participantIndex,
+  mine,
+  stickBottom,
+  canLinkRecords,
+  recordsBaseHref,
+  rowRef,
+  ariaHidden,
+}: {
+  row: readonly BoardCell[];
+  columns: readonly RankingColumn[];
+  board: Board;
+  paints: readonly CellPaint[] | undefined;
+  showIdentity: boolean;
+  participantIndex: number;
+  mine: boolean;
+  stickBottom: boolean;
+  canLinkRecords: boolean;
+  recordsBaseHref: string;
+  rowRef?: Ref<HTMLTableRowElement>;
+  ariaHidden?: boolean;
+}) {
+  return (
+    <tr
+      ref={rowRef}
+      className={cn(mine && 'bg-brand-soft')}
+      aria-current={!ariaHidden && mine ? 'true' : undefined}
+      aria-hidden={ariaHidden ? 'true' : undefined}
+    >
+      {rankingCells(row, columns, board, paints, showIdentity, participantIndex, mine, stickBottom, canLinkRecords, recordsBaseHref)}
+    </tr>
+  );
+}
+
+const RankingRow = memo(RankingRowImpl);
+
 function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
   const bs = useBootstrap();
-  const serverNow = useExamNow(bs.generatedAt);
-  const nowRef = useRef(serverNow);
-  nowRef.current = serverNow;
-  const loaded = useRankingBoard(url, nowRef);
+  const clock = useExamClock(bs.generatedAt);
+  const loaded = useRankingBoard(url, clock);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLTableRowElement>(null);
   const [query, setQuery] = useState('');
@@ -814,17 +904,32 @@ function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
   const board = loaded.board;
   const teamMode = ws.team !== null;
   const acm = isAcmWorkspace(ws);
-  const participantIndex = board ? scoreboardParticipantColumn(board.header, teamMode) : -1;
+  const participantIndex = useMemo(
+    () => (board ? scoreboardParticipantColumn(board.header, teamMode) : -1),
+    [board, teamMode],
+  );
   const showIdentity = Boolean(board && board.students.size > 0 && !teamMode);
-  const columns = board ? rankingColumns(board.header, showIdentity) : [];
-  const summary = board ? rankingSummary(board, rankingViewerId(board, bs.user.id, teamMode), teamMode) : null;
-  const indices = board ? filterRankingRows(board, query) : [];
+  const columns = useMemo(
+    () => (board ? rankingColumns(board.header, showIdentity) : []),
+    [board, showIdentity],
+  );
+  const summary = useMemo(
+    () => (board ? rankingSummary(board, rankingViewerId(board, bs.user.id, teamMode), teamMode) : null),
+    [board, bs.user.id, teamMode],
+  );
+  const indices = useMemo(
+    () => (board ? filterRankingRows(board, query) : []),
+    [board, query],
+  );
   const viewerIndex = summary?.rowIndex ?? null;
   const viewerShown = viewerIndex !== null && indices.includes(viewerIndex);
   const canPin = typeof window.IntersectionObserver === 'function';
   const showPinned = viewerShown && offscreen && canPin;
   const viewerRow = viewerIndex !== null && board ? board.body[viewerIndex] ?? null : null;
-  const fullMark = contestFullMark(ws);
+  const fullMark = useMemo(() => contestFullMark(ws), [ws]);
+  const minWidth = useMemo(() => tableMinWidth(columns, participantIndex), [columns, participantIndex]);
+  const canLinkRecords = ws.mode !== 'client';
+  const recordsBaseHref = useMemo(() => sectionHref(ws, 'records'), [ws]);
 
   useEffect(() => {
     const row = rowRef.current;
@@ -920,34 +1025,14 @@ function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
           >
             <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 overflow-auto">
               {/* ds-allow DS005: 排名要吸顶表头、吸左的名次与选手列和逐格着色，DataTable 没有吸左列 */}
-              <table className="w-full table-fixed border-separate border-spacing-0 text-sm" style={{ minWidth: `${tableMinWidth(columns, participantIndex)}px` }}>
-                <thead>
-                  <tr>
-                    {columns.map((column) => {
-                      const stat = column.problemId ? board.problems.get(column.problemId) : undefined;
-                      const sticky = columnSticky(column, showIdentity, participantIndex);
-                      return (
-                        <th
-                          key={column.key}
-                          scope="col"
-                          className={cn(
-                            'h-11 border-b border-line bg-surface-sunken px-2 text-xs font-medium whitespace-pre-line text-fg-subtle',
-                            columnAlign(column.type),
-                            rankingColumnWidth(column, participantIndex),
-                            column.type === 'studentId' && 'hidden sm:table-cell',
-                            // Chrome pins header cells, not thead: every th sticks to the top, the identity corner also to the left.
-                            'sticky top-0',
-                            sticky,
-                            sticky ? 'z-30' : 'z-20',
-                          )}
-                        >
-                          <span className="block">{column.label}</span>
-                          {stat ? <span title={teamMode ? '通过队数 / 提交次数' : '通过人数 / 提交次数'} className="mt-0.5 block text-2xs tabular">{stat.nAccept}/{stat.nSubmit}</span> : null}
-                        </th>
-                      );
-                    })}
-                  </tr>
-                </thead>
+              <table className="w-full table-fixed border-separate border-spacing-0 text-sm" style={{ minWidth: `${minWidth}px` }}>
+                <RankingTableHead
+                  columns={columns}
+                  board={board}
+                  showIdentity={showIdentity}
+                  participantIndex={participantIndex}
+                  teamMode={teamMode}
+                />
                 <tbody>
                   {indices.map((rowIndex) => {
                     const row = board.body[rowIndex];
@@ -956,22 +1041,38 @@ function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
                     const raw = participantIndex >= 0 ? row[participantIndex]?.raw : null;
                     const key = `${typeof raw === 'string' || typeof raw === 'number' ? String(raw) : 'row'}-${rowIndex}`;
                     return (
-                      <tr
+                      <RankingRow
                         key={key}
-                        ref={mine ? rowRef : undefined}
-                        className={cn(mine && 'bg-brand-soft')}
-                        aria-current={mine ? 'true' : undefined}
-                      >
-                        {rankingCells(row, columns, board, loaded.paints[rowIndex], showIdentity, participantIndex, mine, false, ws)}
-                      </tr>
+                        row={row}
+                        columns={columns}
+                        board={board}
+                        paints={loaded.paints[rowIndex]}
+                        showIdentity={showIdentity}
+                        participantIndex={participantIndex}
+                        mine={mine}
+                        stickBottom={false}
+                        canLinkRecords={canLinkRecords}
+                        recordsBaseHref={recordsBaseHref}
+                        rowRef={mine ? rowRef : undefined}
+                      />
                     );
                   })}
                 </tbody>
                 {showPinned && viewerRow ? (
                   <tfoot>
-                    <tr aria-hidden="true" className="bg-brand-soft">
-                      {rankingCells(viewerRow, columns, board, loaded.paints[viewerIndex ?? -1], showIdentity, participantIndex, true, true, ws)}
-                    </tr>
+                    <RankingRow
+                      row={viewerRow}
+                      columns={columns}
+                      board={board}
+                      paints={loaded.paints[viewerIndex ?? -1]}
+                      showIdentity={showIdentity}
+                      participantIndex={participantIndex}
+                      mine
+                      stickBottom
+                      canLinkRecords={canLinkRecords}
+                      recordsBaseHref={recordsBaseHref}
+                      ariaHidden
+                    />
                   </tfoot>
                 ) : null}
               </table>
@@ -985,7 +1086,7 @@ function RankingBoard({ ws, url }: { ws: SetWorkspace; url: string }) {
 
 export function NoticeSection({ ws }: { ws: SetWorkspace }) {
   const bs = useBootstrap();
-  const now = useExamNow(bs.generatedAt);
+  const now = useExamDayNow(bs.generatedAt);
   useEffect(() => {
     const latest = latestNotice(ws.announcements);
     if (!latest) return;
@@ -1019,7 +1120,7 @@ export function NoticeSection({ ws }: { ws: SetWorkspace }) {
 
 export function ClarifySection({ ws }: { ws: SetWorkspace }) {
   const bs = useBootstrap();
-  const now = useExamNow(bs.generatedAt);
+  const now = useExamDayNow(bs.generatedAt);
   const subjectId = useId();
   const contentId = useId();
   const [askOpen, setAskOpen] = useState(false);

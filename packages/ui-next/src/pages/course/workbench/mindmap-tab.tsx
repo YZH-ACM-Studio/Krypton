@@ -1,6 +1,6 @@
 import { isRecord } from '@hydrooj/common';
 import { Network } from 'lucide-react';
-import { type JSX, useEffect, useRef, useState } from 'react';
+import { type JSX, memo, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -20,6 +20,7 @@ type MindmapSaveState = 'idle' | 'dirty';
 export interface CourseMindmapTabProps {
   data: CourseEditorPageData;
   chapters: ChapterDraft[];
+  dirty?: boolean;
   onDirty: () => void;
   active: boolean;
   onChaptersReplaced: (next: ChapterDraft[]) => void;
@@ -178,9 +179,26 @@ function formSignature(form: HTMLFormElement): string {
   return parts.join('\u0000');
 }
 
-export function CourseMindmapTab({
+function areMindmapTabPropsEqual(prev: CourseMindmapTabProps, next: CourseMindmapTabProps): boolean {
+  if (!prev.active && !next.active) {
+    return prev.data === next.data && prev.editorHost === next.editorHost;
+  }
+  return (
+    prev.data === next.data &&
+    prev.chapters === next.chapters &&
+    prev.dirty === next.dirty &&
+    prev.onDirty === next.onDirty &&
+    prev.active === next.active &&
+    prev.onChaptersReplaced === next.onChaptersReplaced &&
+    prev.onOpenChapter === next.onOpenChapter &&
+    prev.editorHost === next.editorHost
+  );
+}
+
+function CourseMindmapTabImpl({
   data,
   chapters,
+  dirty,
   onDirty,
   active,
   onChaptersReplaced,
@@ -199,10 +217,14 @@ export function CourseMindmapTab({
   const [formDirty, setFormDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
+  // Stay mounted after the first open so a save can finish after the tab is hidden.
+  // The portal host carries the hidden attribute; do not remount on the way back.
+  const [editorOpened, setEditorOpened] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const baselineRef = useRef<string | null>(null);
   const pendingRef = useRef(false);
-  const unsaved = saveState === 'dirty' || formDirty;
+  const choiceChanged = selectedNodeId !== savedNodeId;
+  const unsaved = saveState === 'dirty' || dirty === true || formDirty;
   const locked = unsaved || busy;
 
   const formChangedNow = (): boolean => {
@@ -212,33 +234,21 @@ export function CourseMindmapTab({
     return formSignature(form) !== baseline;
   };
 
+  // Capture a baseline once only in standalone renders where parent `dirty` is not provided.
   useEffect(() => {
+    if (dirty !== undefined || baselineRef.current !== null) return;
     const form = rootRef.current?.closest('form');
-    if (!(form instanceof HTMLFormElement)) return undefined;
-    if (baselineRef.current === null) baselineRef.current = formSignature(form);
-    let frame = 0;
-    const compare = () => {
-      const baseline = baselineRef.current;
-      if (baseline === null) return;
-      setFormDirty(formSignature(form) !== baseline);
-    };
-    const schedule = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(compare);
-    };
-    form.addEventListener('input', schedule);
-    form.addEventListener('change', schedule);
-    // Chapter edits and tab switches land in this commit. Hidden selects do not emit input/change.
-    compare();
-    return () => {
-      cancelAnimationFrame(frame);
-      form.removeEventListener('input', schedule);
-      form.removeEventListener('change', schedule);
-    };
-  }, [chapters, active]);
+    if (form instanceof HTMLFormElement) {
+      baselineRef.current = formSignature(form);
+    }
+  }, [dirty]);
+
+  useEffect(() => {
+    if (active && bound !== null && !choiceChanged) setEditorOpened(true);
+  }, [active, bound, choiceChanged]);
 
   const claim = (): boolean => {
-    const changed = formChangedNow();
+    const changed = dirty === undefined ? formChangedNow() : dirty;
     if (saveState !== 'idle' || formDirty || changed || pendingRef.current) {
       if (changed) setFormDirty(true);
       return false;
@@ -288,13 +298,6 @@ export function CourseMindmapTab({
     );
   }
 
-  const choiceChanged = selectedNodeId !== savedNodeId;
-  // Stay mounted after the first open so a save can finish after the tab is hidden.
-  // The portal host carries the hidden attribute; do not remount on the way back.
-  const [editorOpened, setEditorOpened] = useState(false);
-  useEffect(() => {
-    if (active && bound !== null && !choiceChanged) setEditorOpened(true);
-  }, [active, bound, choiceChanged]);
   const showEditor = editorOpened && bound !== null && !choiceChanged;
   const editorNode = bound && showEditor ? (
     <CourseNodeEditor
@@ -377,3 +380,5 @@ export function CourseMindmapTab({
     </div>
   );
 }
+
+export const CourseMindmapTab = memo(CourseMindmapTabImpl, areMindmapTabPropsEqual);

@@ -630,4 +630,20 @@ describe('course mindmap tab', () => {
     expect(formValue(container, FIELD)).toBe(PUBLIC_ID);
     expect(container.querySelector('[name="mindmapId"]')).toBeNull();
   });
+
+  it('memoizes CourseMindmapTab and locks chapter generation from parent dirty state without scanning FormData', async () => {
+    expect(Reflect.get(CourseMindmapTab, '$$typeof')).toBe(Symbol.for('react.memo'));
+
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit`);
+    renderCoursePage();
+
+    const formDataSpy = vi.spyOn(globalThis, 'FormData');
+    await user.type(screen.getByRole('textbox', { name: '章节标题' }), '修订');
+    expect(formDataSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('tab', { name: '导图' }));
+    expect(await screen.findByRole('button', { name: GENERATE_LABEL })).toBeDisabled();
+    expect(formDataSpy).not.toHaveBeenCalled();
+  });
 });

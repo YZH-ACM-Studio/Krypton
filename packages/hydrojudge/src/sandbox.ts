@@ -15,6 +15,7 @@ const argv = cac().parse();
 const logger = new Logger('sandbox');
 let callId = 0;
 let supportOptional = false;
+const ownedFileIdsByResult = new WeakMap<SandboxAdaptedResult, string[]>();
 
 const statusMap: Map<SandboxStatus, number> = new Map([
     [SandboxStatus.TimeLimitExceeded, STATUS.STATUS_TIME_LIMIT_EXCEEDED],
@@ -133,9 +134,14 @@ function adaptResult(result: SandboxResult, params: Parameter): SandboxAdaptedRe
         ret.status = STATUS.STATUS_MEMORY_LIMIT_EXCEEDED;
     }
     const outname = params.filename ? `${params.filename}.out` : 'stdout';
+    const rawFileIds = result.fileIds || {};
+    const ownedFileIds = Array.from(
+        new Set(Object.values(rawFileIds).filter((id): id is string => typeof id === 'string' && id.length > 0)),
+    );
     ret.files = result.files || {};
-    ret.fileIds = result.fileIds || {};
+    ret.fileIds = { ...rawFileIds };
     if (ret.fileIds[outname]) ret.fileIds.stdout = ret.fileIds[outname];
+    ownedFileIdsByResult.set(ret, ownedFileIds);
     if (params.filename && !ret.fileIds[outname] && !ret.files[outname]) {
         result.error = 'Output file not found';
         ret.status = STATUS.STATUS_RUNTIME_ERROR;
@@ -181,7 +187,7 @@ export async function runPiped(
         console.error(e);
         throw new SystemError('Sandbox Error', [e]);
     }
-    return res.map((r) => adaptResult(r, params)) as SandboxAdaptedResult[];
+    return res.map((r, index) => adaptResult(r, { ...execute[index], ...params })) as SandboxAdaptedResult[];
 }
 
 export async function del(fileId: string) {
@@ -217,7 +223,19 @@ export function runQueued(
         async () => {
             const res = await runPiped(execute, pipeMapping, params, trace);
             const ret = single ? res[0] : res;
-            (ret as any)[Symbol.asyncDispose] = () => Promise.allSettled(res.flatMap((t) => Object.values(t.fileIds || {}).map(del)));
+            const fileIdsToDelete = Array.from(
+                new Set(
+                    res
+                        .flatMap((t) => [...(ownedFileIdsByResult.get(t) || []), ...Object.values(t.fileIds || {})])
+                        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+                ),
+            );
+            let disposed = false;
+            (ret as any)[Symbol.asyncDispose] = () => {
+                if (disposed) return Promise.resolve([]);
+                disposed = true;
+                return Promise.allSettled(fileIdsToDelete.map(del));
+            };
             return ret;
         },
         { priority },

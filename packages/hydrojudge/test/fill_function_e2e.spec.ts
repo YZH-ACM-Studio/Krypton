@@ -5,12 +5,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { STATUS } from '@hydrooj/common';
+import { STATUS, templateSourceHash } from '@hydrooj/common';
 
 const execFileAsync = promisify(execFile);
 const sandboxPath = require.resolve('../src/sandbox.ts');
 const configPath = require.resolve('../src/config.ts');
-const hydroojPath = require.resolve('hydrooj');
 const defaultPath = require.resolve('../src/judge/default.ts');
 const runPath = require.resolve('../src/judge/run.ts');
 const checkerPath = require.resolve('../src/checkers.ts');
@@ -18,7 +17,6 @@ const fillFunctionPath = require.resolve('../src/judge/fill_function.ts');
 const previous = new Map<string, NodeModule | undefined>([
     [sandboxPath, require.cache[sandboxPath]],
     [configPath, require.cache[configPath]],
-    [hydroojPath, require.cache[hydroojPath]],
     [defaultPath, require.cache[defaultPath]],
     [runPath, require.cache[runPath]],
     [checkerPath, require.cache[checkerPath]],
@@ -90,18 +88,6 @@ require.cache[configPath] = {
     filename: configPath,
     loaded: true,
     exports: { getConfig: (key: string) => (key === 'singleTaskParallelism' ? 1 : 0) },
-} as NodeModule;
-const problemConfig = require('../../hydrooj/src/lib/problem-config.ts');
-require.cache[hydroojPath] = {
-    id: hydroojPath,
-    filename: hydroojPath,
-    loaded: true,
-    exports: {
-        gradeProgramFillTextSubmission: problemConfig.gradeProgramFillTextSubmission,
-        parseStructuredRegionSubmission: problemConfig.parseStructuredRegionSubmission,
-        spliceStructuredCodeTemplate: problemConfig.spliceStructuredCodeTemplate,
-        validateStructuredCodeJudgeConfig: problemConfig.validateStructuredCodeJudgeConfig,
-    },
 } as NodeModule;
 delete require.cache[checkerPath];
 delete require.cache[defaultPath];
@@ -207,7 +193,7 @@ async function runSubmission(regionCode: Record<string, string>, pretestInputs?:
             template: {
                 lang: 'cc.cc17',
                 source,
-                sourceHash: problemConfig.templateSourceHash(source),
+                sourceHash: templateSourceHash(source),
                 publicRanges: [],
                 regions: regionIds.map((id, index) => ({ id, startLine: index + 4, endLine: index + 5 })),
             },
@@ -301,7 +287,7 @@ async function runFunctionFixture(fixture: (typeof functionFixtures)[number], an
             template: {
                 lang: 'cc.cc17',
                 source: fixture.source,
-                sourceHash: problemConfig.templateSourceHash(fixture.source),
+                sourceHash: templateSourceHash(fixture.source),
                 publicRanges: fixture.publicRanges,
                 regions: fixture.regions,
             },

@@ -8,11 +8,12 @@ import { Logger } from '../utils';
 
 const logger = new Logger('connection');
 
-class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
+export class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     noCheckPermView = true;
     category = '#gateway';
     private id = Math.random().toString(16).substring(2);
     private privileged = false;
+    private disposed = false;
     private channels: Set<string> = new Set();
     private disposables: Map<string, () => void> = new Map();
 
@@ -28,19 +29,47 @@ class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     }
 
     async accept(channel: string) {
-        if (this.channels.has(channel)) return;
+        if (this.disposed || this.channels.has(channel)) return;
         this.channels.add(channel);
         const d: (() => void)[] = [];
+        let disposedHere = false;
+        const disposeOne = (dispose: () => void) => {
+            try {
+                dispose();
+            } catch (e) {
+                logger.error('Error disposing channel %s: %s', channel, e);
+            }
+        };
         const disposeAll = () => {
-            for (const dispose of d) dispose();
+            if (disposedHere) return;
+            disposedHere = true;
+            for (const dispose of d.splice(0)) disposeOne(dispose);
         };
         this.disposables.set(channel, disposeAll);
-        await this.ctx.parallel('subscription/enable', channel, this, this.privileged, (disposable) => {
-            d.push(disposable);
-        });
+        try {
+            await this.ctx.parallel('subscription/enable', channel, this, this.privileged, (disposable) => {
+                if (disposedHere || this.disposed || !this.channels.has(channel) || this.disposables.get(channel) !== disposeAll) {
+                    disposeOne(disposable);
+                    return;
+                }
+                d.push(disposable);
+            });
+        } catch (err) {
+            if (this.disposables.get(channel) === disposeAll) {
+                this.disposables.delete(channel);
+                this.channels.delete(channel);
+            }
+            disposeAll();
+            throw err;
+        }
+        if (this.disposed || !this.channels.has(channel) || this.disposables.get(channel) !== disposeAll) {
+            if (this.disposables.get(channel) === disposeAll) this.disposables.delete(channel);
+            disposeAll();
+        }
     }
 
     async message(payload: any) {
+        if (this.disposed) return;
         try {
             if (['resume', 'subscribe'].includes(payload.operation)) await this.subscribe(payload);
             if (payload.operation === 'unsubscribe') await this.unsubscribe(payload);
@@ -54,8 +83,9 @@ class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
             try {
                 if (!this.channels.has(channel)) continue;
                 this.channels.delete(channel);
-                this.disposables.get(channel)?.();
+                const dispose = this.disposables.get(channel);
                 this.disposables.delete(channel);
+                dispose?.();
             } catch (e) {
                 logger.error('Error unsubscribing from channel %s: %s', channel, e);
             }
@@ -66,20 +96,25 @@ class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
         const accept = [];
         const reject = [];
         const session = payload.credential ? await TokenModel.get(payload.credential, TokenModel.TYPE_SESSION) : null;
+        if (this.disposed) return;
         const op = payload.operation || '';
         if (op === 'resume' && !this.privileged) {
             this.send({ operation: 'resume_failed' });
             return;
         }
         const user = op === 'resume' ? null : await UserModel.getById('system', session?.uid || 0);
+        if (this.disposed) return;
         for (const channel of payload.channels || []) {
+            if (this.disposed) return;
             try {
                 const result =
                     op === 'resume'
                         ? { ok: true, channel }
                         : await this.ctx.bail('subscription/subscribe', channel, user, this.privileged ? payload.metadata || {} : {});
+                if (this.disposed) return;
                 if (result?.ok) {
                     await this.accept(result.channel);
+                    if (this.disposed) return;
                     accept.push(result.channel);
                 } else reject.push(channel);
             } catch (e) {
@@ -87,7 +122,7 @@ class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
                 reject.push(channel);
             }
         }
-        if (op !== 'resume') {
+        if (op !== 'resume' && !this.disposed) {
             this.send({
                 operation: 'verify',
                 accept,
@@ -99,6 +134,17 @@ class WebsocketEventsConnectionManagerHandler extends ConnectionHandler {
     }
 
     async cleanup() {
+        this.disposed = true;
+        const entries = [...this.disposables.entries()];
+        this.disposables.clear();
+        this.channels.clear();
+        for (const [channel, dispose] of entries) {
+            try {
+                dispose();
+            } catch (e) {
+                logger.error('Error cleaning up channel %s: %s', channel, e);
+            }
+        }
         if (this.privileged) {
             logger.info('Gateway websocket disconnected from %s, id=%s', this.request.ip, this.id);
         }

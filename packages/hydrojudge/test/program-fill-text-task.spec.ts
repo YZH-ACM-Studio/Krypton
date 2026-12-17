@@ -1,31 +1,17 @@
 import { expect } from 'chai';
 import { after, describe, it } from 'node:test';
-import { STATUS } from '@hydrooj/common';
+import { STATUS, templateSourceHash } from '@hydrooj/common';
 
 const configPath = require.resolve('../src/config.ts');
-const hydroojPath = require.resolve('hydrooj');
 const taskPath = require.resolve('../src/task.ts');
 const previousConfig = require.cache[configPath];
-const previousHydrooj = require.cache[hydroojPath];
 const previousTask = require.cache[taskPath];
-const problemConfig = require('../../hydrooj/src/lib/problem-config.ts');
 
 require.cache[configPath] = {
     id: configPath,
     filename: configPath,
     loaded: true,
     exports: { getConfig: (key: string) => (key === 'parallelism' || key === 'singleTaskParallelism' ? 1 : 0) },
-} as NodeModule;
-require.cache[hydroojPath] = {
-    id: hydroojPath,
-    filename: hydroojPath,
-    loaded: true,
-    exports: {
-        gradeProgramFillTextSubmission: problemConfig.gradeProgramFillTextSubmission,
-        parseStructuredRegionSubmission: problemConfig.parseStructuredRegionSubmission,
-        spliceStructuredCodeTemplate: problemConfig.spliceStructuredCodeTemplate,
-        validateStructuredCodeJudgeConfig: problemConfig.validateStructuredCodeJudgeConfig,
-    },
 } as NodeModule;
 delete require.cache[taskPath];
 const { JudgeTask } = require(taskPath) as typeof import('../src/task');
@@ -59,7 +45,7 @@ describe('program-fill text task dispatch', () => {
                 mode: 'text',
                 template: {
                     source,
-                    sourceHash: problemConfig.templateSourceHash(source),
+                    sourceHash: templateSourceHash(source),
                     publicRanges: [
                         { startLine: 0, endLine: 1 },
                         { startLine: 2, endLine: 3 },
@@ -106,8 +92,6 @@ describe('program-fill text task dispatch', () => {
 after(() => {
     if (previousConfig) require.cache[configPath] = previousConfig;
     else delete require.cache[configPath];
-    if (previousHydrooj) require.cache[hydroojPath] = previousHydrooj;
-    else delete require.cache[hydroojPath];
     if (previousTask) require.cache[taskPath] = previousTask;
     else delete require.cache[taskPath];
 });

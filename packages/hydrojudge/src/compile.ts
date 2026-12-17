@@ -27,19 +27,26 @@ export default async function compile(lang: LangConfig, code: CopyInFile, copyIn
             `compile[${lang.key}]`,
             3,
         );
-        // TODO: distinguish user program and checker
-        if (status === STATUS.STATUS_TIME_LIMIT_EXCEEDED) next?.({ message: 'Compile timeout.' });
-        if (status === STATUS.STATUS_MEMORY_LIMIT_EXCEEDED) next?.({ message: 'Compile memory limit exceeded.' });
-        if (status !== STATUS.STATUS_ACCEPTED) throw new CompileError({ status, stdout, stderr });
-        if (!fileIds[target]) throw new CompileError({ stderr: 'Executable file not found.' });
-        next?.({ compilerText: compilerText(stdout, stderr) });
-        return {
-            execute,
-            copyIn: { ...copyIn, [target]: { fileId: fileIds[target] } },
-            clean: async () => await cleanup(),
-            [Symbol.asyncDispose]: async () => await cleanup(),
-            _cacheable: target,
-        };
+        try {
+            // TODO: distinguish user program and checker
+            if (status === STATUS.STATUS_TIME_LIMIT_EXCEEDED) next?.({ message: 'Compile timeout.' });
+            if (status === STATUS.STATUS_MEMORY_LIMIT_EXCEEDED) next?.({ message: 'Compile memory limit exceeded.' });
+            if (status !== STATUS.STATUS_ACCEPTED) throw new CompileError({ status, stdout, stderr });
+            if (!fileIds?.[target]) throw new CompileError({ stderr: 'Executable file not found.' });
+            next?.({ compilerText: compilerText(stdout, stderr) });
+            return {
+                execute,
+                copyIn: { ...copyIn, [target]: { fileId: fileIds[target] } },
+                clean: async () => await cleanup(),
+                [Symbol.asyncDispose]: async () => await cleanup(),
+                _cacheable: target,
+            };
+        } catch (err) {
+            try {
+                await cleanup?.();
+            } catch {}
+            throw err;
+        }
     }
     return {
         execute,

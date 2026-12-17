@@ -818,13 +818,15 @@ export function apply(ctx: Context) {
         });
     });
 
-    ctx.on('subscription/enable', (channel, h, privileged) => {
+    ctx.on('subscription/enable', (channel, h, privileged, onDispose) => {
         if (!channel.startsWith('message:') || privileged) return;
         const uid = +channel.split(':')[1];
-        h.ctx.on('user/message', async (uids, mdoc) => {
-            if (!uids.includes(uid)) return;
-            h.send(await notifyMessage([uid], mdoc, h));
-        });
+        onDispose(
+            h.ctx.on('user/message', async (uids, mdoc) => {
+                if (!uids.includes(uid)) return;
+                h.send(await notifyMessage([uid], mdoc, h));
+            }),
+        );
     });
 
     ctx.on('subscription/subscribe', (channel, udoc) => {

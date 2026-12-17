@@ -430,6 +430,7 @@ export class ConnectionHandler extends HandlerCommon {
     conn: WebSocket;
     compression: Shorty;
     counter = 0;
+    active = false;
 
     resetCompression() {
         this.counter = 0;
@@ -491,6 +492,43 @@ function executeMiddlewareStack(context: any, middlewares: { name: string; func:
         }
     }
     return dispatch(0);
+}
+
+export async function handleWebSocketConnection(
+    socket: Pick<WebSocket, 'on' | 'pause' | 'close' | 'terminate'> & { readyState?: number },
+    request: http.IncomingMessage,
+    options: {
+        createContext: (req: http.IncomingMessage) => any;
+        wsLayers: { name: string; func: Function }[];
+        wsStack: { accept: (socket: any, request: http.IncomingMessage, ctx: any) => boolean | Promise<boolean> }[];
+        log?: { warn: (...args: any[]) => void };
+    },
+): Promise<void> {
+    const log = options.log || logger;
+    socket.on('error', (err: Error) => {
+        log.warn('Websocket Error: %s', err.message);
+        try {
+            socket.close(1003, 'Websocket Error');
+        } catch (e) {}
+    });
+    try {
+        socket.pause();
+        const KoaContext: any = options.createContext(request);
+        await executeMiddlewareStack(KoaContext, options.wsLayers);
+        if (typeof socket.readyState === 'number' && socket.readyState >= 2) return;
+        for (const manager of options.wsStack) {
+            if (await manager.accept(socket, request, KoaContext)) return;
+        }
+        socket.close();
+    } catch (err) {
+        log.warn('Websocket connection error: %s', err instanceof Error ? err.message : String(err));
+        try {
+            socket.close(1008, 'Websocket connection error');
+        } catch (e) {}
+        try {
+            socket.terminate();
+        } catch (e) {}
+    }
 }
 
 export function resolveHttpCompressionEnabled(
@@ -653,20 +691,12 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
             ]),
         );
         this.addLayer('base', base(logger, this.config.xff, this.config.xhost));
-        wsServer.on('connection', async (socket, request) => {
-            socket.on('error', (err) => {
-                logger.warn('Websocket Error: %s', err.message);
-                try {
-                    socket.close(1003, 'Websocket Error');
-                } catch (e) {}
+        wsServer.on('connection', (socket, request) => {
+            void handleWebSocketConnection(socket, request, {
+                createContext: (req) => koa.createContext(req, {} as any),
+                wsLayers: this.wsLayers,
+                wsStack: router.wsStack,
             });
-            socket.pause();
-            const KoaContext: any = koa.createContext(request, {} as any);
-            await executeMiddlewareStack(KoaContext, this.wsLayers);
-            for (const manager of router.wsStack) {
-                if (manager.accept(socket, request, KoaContext)) return;
-            }
-            socket.close();
         });
     }
 

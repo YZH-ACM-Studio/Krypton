@@ -5,13 +5,14 @@
  *
  * See PRD §1.7 for the visual editor + splicing algorithm.
  */
-import { STATUS, SubtaskType } from '@hydrooj/common';
 import {
+    STATUS,
+    SubtaskType,
     gradeProgramFillTextSubmission,
     parseStructuredRegionSubmission,
     spliceStructuredCodeTemplate,
     validateStructuredCodeJudgeConfig,
-} from 'hydrooj';
+} from '@hydrooj/common';
 import { judge as defaultJudge } from './default';
 import { Context } from './interface';
 import { judge as runJudge } from './run';

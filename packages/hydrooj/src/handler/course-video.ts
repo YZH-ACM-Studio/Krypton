@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import {
@@ -259,7 +260,76 @@ class CourseVideoWriteHandler extends Handler {
     }
 }
 
-class CourseVideoPlayHandler extends Handler {
+export const COURSE_VIDEO_OPEN_RANGE_MAX_BYTES = 4 * 1024 * 1024;
+
+export type ResolvedCourseVideoRange =
+    | { status: 200 | 206; start: number; end: number }
+    | { status: 416 };
+
+export function resolveCourseVideoRange(
+    rangeHeader: string,
+    size: number,
+    maxOpenChunkBytes = COURSE_VIDEO_OPEN_RANGE_MAX_BYTES,
+): ResolvedCourseVideoRange {
+    const range = rangeHeader.trim();
+    if (!range) return { status: 200, start: 0, end: size - 1 };
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (!match || (!match[1] && !match[2])) return { status: 416 };
+    let start: number;
+    let end: number;
+    if (match[1] && !match[2]) {
+        start = Number(match[1]);
+        if (!Number.isSafeInteger(start) || start < 0 || start >= size) return { status: 416 };
+        end = Math.min(size - 1, start + maxOpenChunkBytes - 1);
+    } else if (!match[1] && match[2]) {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) return { status: 416 };
+        start = Math.max(0, size - suffix);
+        end = size - 1;
+    } else {
+        start = Number(match[1]);
+        end = Number(match[2]);
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end >= size || start > end) {
+        return { status: 416 };
+    }
+    return { status: 206, start, end };
+}
+
+function attachStreamAbortCleanup(handler: Handler, stream: unknown): boolean {
+    if (!(stream instanceof Readable)) return true;
+    const res = handler.context?.res;
+    const req = handler.context?.req;
+    const destroyStream = () => {
+        if (!stream.destroyed) {
+            if (stream.listenerCount('error') === 0) stream.once('error', () => {});
+            stream.destroy();
+        }
+    };
+    if (res?.destroyed || res?.writableEnded || res?.closed || req?.aborted) {
+        destroyStream();
+        handler.response.body = null;
+        return false;
+    }
+    const onResClose = () => {
+        if (!res?.writableFinished) destroyStream();
+    };
+    const onReqAborted = () => {
+        destroyStream();
+    };
+    const detach = () => {
+        res?.off?.('close', onResClose);
+        req?.off?.('aborted', onReqAborted);
+    };
+    res?.once?.('close', onResClose);
+    req?.once?.('aborted', onReqAborted);
+    stream.once('close', detach);
+    stream.once('end', detach);
+    stream.once('error', detach);
+    return true;
+}
+
+export class CourseVideoPlayHandler extends Handler {
     noCheckPermView = true;
     notUsage = true;
 
@@ -279,25 +349,14 @@ class CourseVideoPlayHandler extends Handler {
         if (!meta) throw new NotFoundError(localizedErrorText`video`);
         const size = Number(meta.size || located.video.size);
         if (!Number.isSafeInteger(size) || size <= 0) throw new NotFoundError(localizedErrorText`video`);
-        let start = 0;
-        let end = size - 1;
-        const range = String(this.request.headers.range || '');
-        if (range) {
-            const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-            if (!match) {
-                this.response.status = 416;
-                this.response.addHeader('Content-Range', `bytes */${size}`);
-                return;
-            }
-            start = match[1] ? Number(match[1]) : size - Number(match[2]);
-            end = match[2] ? Number(match[2]) : size - 1;
-            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end >= size || start > end) {
-                this.response.status = 416;
-                this.response.addHeader('Content-Range', `bytes */${size}`);
-                return;
-            }
-            this.response.status = 206;
+        const resolved = resolveCourseVideoRange(String(this.request.headers.range || ''), size);
+        if (resolved.status === 416) {
+            this.response.status = 416;
+            this.response.addHeader('Content-Range', `bytes */${size}`);
+            return;
         }
+        const { start, end } = resolved;
+        if (resolved.status === 206) this.response.status = 206;
         this.response.type = located.video.ext === 'webm' ? 'video/webm' : 'video/mp4';
         this.response.addHeader('Accept-Ranges', 'bytes');
         this.response.addHeader('Content-Range', `bytes ${start}-${end}/${size}`);
@@ -306,7 +365,9 @@ class CourseVideoPlayHandler extends Handler {
         this.response.addHeader('X-Content-Type-Options', 'nosniff');
         this.response.addHeader('Cache-Control', 'private, no-store');
         try {
-            this.response.body = await storage.getRange(target, start, end);
+            const stream = await storage.getRange(target, start, end);
+            if (!attachStreamAbortCleanup(this, stream)) return;
+            this.response.body = stream;
         } catch (error) {
             logger.error('Course video blob missing domain=%s tid=%s videoId=%s error=%o', domainId, tid, videoId, error);
             throw new NotFoundError(localizedErrorText`video`);

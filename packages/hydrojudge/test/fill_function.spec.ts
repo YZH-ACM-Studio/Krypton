@@ -1,16 +1,15 @@
 import { expect } from 'chai';
 import { before, describe, it } from 'node:test';
-import { STATUS } from '@hydrooj/common';
+import { STATUS, templateSourceHash } from '@hydrooj/common';
 
 const defaultPath = require.resolve('../src/judge/default.ts');
+const runPath = require.resolve('../src/judge/run.ts');
 const fillFunctionPath = require.resolve('../src/judge/fill_function.ts');
-const hydroojPath = require.resolve('hydrooj');
 const previousDefault = require.cache[defaultPath];
+const previousRun = require.cache[runPath];
 const previousFillFunction = require.cache[fillFunctionPath];
-const previousHydrooj = require.cache[hydroojPath];
 let delegated: any;
 const REGION_ID = 'r_abcdefghijkl';
-const problemConfig = require('../../hydrooj/src/lib/problem-config.ts');
 
 require.cache[defaultPath] = {
     id: defaultPath,
@@ -22,15 +21,14 @@ require.cache[defaultPath] = {
         },
     },
 } as NodeModule;
-require.cache[hydroojPath] = {
-    id: hydroojPath,
-    filename: hydroojPath,
+require.cache[runPath] = {
+    id: runPath,
+    filename: runPath,
     loaded: true,
     exports: {
-        gradeProgramFillTextSubmission: problemConfig.gradeProgramFillTextSubmission,
-        parseStructuredRegionSubmission: problemConfig.parseStructuredRegionSubmission,
-        spliceStructuredCodeTemplate: problemConfig.spliceStructuredCodeTemplate,
-        validateStructuredCodeJudgeConfig: problemConfig.validateStructuredCodeJudgeConfig,
+        async judge(ctx: any) {
+            delegated = ctx;
+        },
     },
 } as NodeModule;
 delete require.cache[fillFunctionPath];
@@ -52,7 +50,7 @@ function context(overrides: Record<string, unknown> = {}) {
                 template: {
                     lang: 'cc.cc17',
                     source: 'int main() {\nreturn 0;\n}',
-                    sourceHash: problemConfig.templateSourceHash('int main() {\nreturn 0;\n}'),
+                    sourceHash: templateSourceHash('int main() {\nreturn 0;\n}'),
                     publicRanges: [],
                     regions: [
                         {
@@ -88,7 +86,7 @@ function textContext(answers: Record<string, string>) {
             mode: 'text',
             template: {
                 source,
-                sourceHash: problemConfig.templateSourceHash(source),
+                sourceHash: templateSourceHash(source),
                 publicRanges: [],
                 regions: ids.map((id, index) => ({ id, startLine: index + 1, endLine: index + 2 })),
             },
@@ -181,8 +179,8 @@ describe('program-fill text judge integration', () => {
 process.on('exit', () => {
     if (previousDefault) require.cache[defaultPath] = previousDefault;
     else delete require.cache[defaultPath];
+    if (previousRun) require.cache[runPath] = previousRun;
+    else delete require.cache[runPath];
     if (previousFillFunction) require.cache[fillFunctionPath] = previousFillFunction;
     else delete require.cache[fillFunctionPath];
-    if (previousHydrooj) require.cache[hydroojPath] = previousHydrooj;
-    else delete require.cache[hydroojPath];
 });

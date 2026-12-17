@@ -4,10 +4,20 @@ import { Keys, pathToRegexp } from 'path-to-regexp';
 import type WebSocket from 'ws';
 import type { KoaContext } from './server';
 
-type WebSocketCallback = (socket: WebSocket, request: IncomingMessage, ctx: KoaContext) => void;
+type WebSocketCallback = (socket: WebSocket, request: IncomingMessage, ctx: KoaContext) => void | Promise<void>;
 function remove<T>(list: T[], item: T) {
     const index = list.indexOf(item);
     if (index >= 0) list.splice(index, 1);
+}
+
+function parseRequestPathname(request: IncomingMessage): string | null {
+    const rawUrl = request?.url;
+    if (typeof rawUrl !== 'string' || !rawUrl) return null;
+    try {
+        return new URL(rawUrl, 'http://localhost').pathname;
+    } catch {
+        return null;
+    }
 }
 
 export class WebSocketLayer {
@@ -24,19 +34,42 @@ export class WebSocketLayer {
         this.keys = r.keys;
     }
 
-    accept(socket: WebSocket, request: IncomingMessage, ctx: KoaContext) {
-        const match = this.regexp.exec(new URL(request.url, `http://${request.headers.host}`).pathname);
+    accept(socket: WebSocket, request: IncomingMessage, ctx: KoaContext): boolean | Promise<boolean> {
+        const pathname = parseRequestPathname(request);
+        if (!pathname) return false;
+        const match = this.regexp.exec(pathname);
         if (!match) return false;
+        if (typeof socket.readyState === 'number' && socket.readyState >= 2) return false;
         ctx.params ||= {};
         for (let i = 0; i < this.keys.length; i++) {
             ctx.params[this.keys[i].name] = match[i + 1];
             ctx.HydroContext.args[this.keys[i].name] = match[i + 1];
         }
         this.clients.add(socket);
-        socket.on('close', () => {
+        socket.once('close', () => {
             this.clients.delete(socket);
         });
-        this.callback?.(socket, request, ctx);
+        let result: void | Promise<void>;
+        try {
+            result = this.callback?.(socket, request, ctx);
+        } catch (err) {
+            this.clients.delete(socket);
+            throw err;
+        }
+        if (result && typeof (result as PromiseLike<void>).then === 'function') {
+            return Promise.resolve(result).then(
+                () => {
+                    if (typeof socket.readyState === 'number' && socket.readyState >= 2) {
+                        this.clients.delete(socket);
+                    }
+                    return true;
+                },
+                (err) => {
+                    this.clients.delete(socket);
+                    throw err;
+                },
+            );
+        }
         return true;
     }
 

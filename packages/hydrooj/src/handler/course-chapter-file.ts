@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { lookup } from 'mime-types';
 import { ObjectId } from 'mongodb';
 import { sortFiles } from '@hydrooj/utils/lib/utils';
@@ -176,6 +177,39 @@ function pickFileMeta(meta: { size?: number; lastModified?: Date; etag?: string 
     };
 }
 
+function attachInlineStreamAbortCleanup(handler: Handler, stream: unknown): boolean {
+    if (!(stream instanceof Readable)) return true;
+    const res = handler.context?.res;
+    const req = handler.context?.req;
+    const destroyStream = () => {
+        if (!stream.destroyed) {
+            if (stream.listenerCount('error') === 0) stream.once('error', () => {});
+            stream.destroy();
+        }
+    };
+    if (res?.destroyed || res?.writableEnded || res?.closed || req?.aborted) {
+        destroyStream();
+        handler.response.body = null;
+        return false;
+    }
+    const onResClose = () => {
+        if (!res?.writableFinished) destroyStream();
+    };
+    const onReqAborted = () => {
+        destroyStream();
+    };
+    const detach = () => {
+        res?.off?.('close', onResClose);
+        req?.off?.('aborted', onReqAborted);
+    };
+    res?.once?.('close', onResClose);
+    req?.once?.('aborted', onReqAborted);
+    stream.once('close', detach);
+    stream.once('end', detach);
+    stream.once('error', detach);
+    return true;
+}
+
 async function sendInlineFile(handler: Handler, target: string, filename: string) {
     let body: unknown;
     try {
@@ -187,6 +221,7 @@ async function sendInlineFile(handler: Handler, target: string, filename: string
         }
         throw error;
     }
+    if (!attachInlineStreamAbortCleanup(handler, body)) return;
     const lookedUp = lookup(filename);
     handler.response.body = body;
     handler.response.type = typeof lookedUp === 'string' ? lookedUp : PPTX_TYPE;

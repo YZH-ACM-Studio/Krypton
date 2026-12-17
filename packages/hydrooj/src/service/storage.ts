@@ -1,6 +1,7 @@
 import os from 'os';
 import { dirname, resolve } from 'path';
-import { PassThrough, Readable } from 'stream';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { URL } from 'url';
 import {
     DeleteObjectCommand,
@@ -93,10 +94,23 @@ const FileSetting = Schema.intersect([
 
 export const Config = FileSetting;
 
-class RemoteStorageService {
+function toReadableStream(body: unknown): Readable {
+    if (body instanceof Readable) return body;
+    if (body && typeof body === 'object' && typeof (body as { pipe?: unknown }).pipe === 'function') {
+        return body as Readable;
+    }
+    if (body && typeof body === 'object' && typeof (body as { getReader?: unknown }).getReader === 'function') {
+        return Readable.fromWeb(body as any);
+    }
+    throw new TypeError('Unexpected storage response body stream');
+}
+
+export class RemoteStorageService {
     public client: S3Client;
     public error = '';
     public bucket = 'hydro';
+    private retryTimer: NodeJS.Timeout | null = null;
+    private disposed = false;
     private replaceWithAlternativeUrlFor: Partial<Record<'user' | 'judge', (originalUrl: string) => string>>;
     private alternatives: Record<'user' | 'judge', S3Client> = {
         user: null,
@@ -105,7 +119,20 @@ class RemoteStorageService {
 
     constructor(private config: ReturnType<typeof FileSetting>) {}
 
+    dispose() {
+        this.disposed = true;
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+    }
+
     async start() {
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        if (this.disposed) return;
         try {
             logger.info('Starting storage service with endpoint:', this.config.endPoint);
             const { endPoint, accessKey, secretKey, bucket, region, pathStyle, endPointForUser, endPointForJudge } = this.config;
@@ -145,7 +172,13 @@ class RemoteStorageService {
             logger.warn('Storage init fail. will retry later.');
             if (process.env.DEV) logger.warn(e);
             this.error = e.toString();
-            setTimeout(() => this.start(), 10000);
+            if (!this.disposed) {
+                if (this.retryTimer) clearTimeout(this.retryTimer);
+                this.retryTimer = setTimeout(() => {
+                    this.retryTimer = null;
+                    if (!this.disposed) void this.start();
+                }, 10000);
+            }
         }
     }
 
@@ -184,12 +217,13 @@ class RemoteStorageService {
             }),
         );
         if (!res.Body) throw new Error(`File not found: ${target}`);
-        const p = new PassThrough();
-        (res.Body as Readable).pipe(p);
-        return p;
+        return toReadableStream(res.Body);
     }
 
-    async get(target: string, path?: string) {
+    async get(target: string): Promise<Readable>;
+    async get(target: string, path: string): Promise<null>;
+    async get(target: string, path?: string): Promise<Readable | null>;
+    async get(target: string, path?: string): Promise<Readable | null> {
         target = convertPath(target);
         const res = await this.client.send(
             new GetObjectCommand({
@@ -198,22 +232,12 @@ class RemoteStorageService {
             }),
         );
         if (!res.Body) throw new Error();
-        const stream = res.Body as Readable;
+        const stream = toReadableStream(res.Body);
         if (path) {
-            await new Promise((end, reject) => {
-                const file = createWriteStream(path);
-                stream.on('error', reject);
-                stream.on('end', () => {
-                    file.close();
-                    end(null);
-                });
-                stream.pipe(file);
-            });
+            await pipeline(stream, createWriteStream(path));
             return null;
         }
-        const p = new PassThrough();
-        stream.pipe(p);
-        return p;
+        return stream;
     }
 
     async del(target: string | string[]) {
@@ -309,7 +333,7 @@ class RemoteStorageService {
     }
 }
 
-class LocalStorageService {
+export class LocalStorageService {
     client: null;
     error = '';
     dir: string;
@@ -336,10 +360,16 @@ class LocalStorageService {
         else await writeFile(target, await streamToBuffer(file));
     }
 
-    async get(target: string, path?: string) {
+    async get(target: string): Promise<Readable>;
+    async get(target: string, path: string): Promise<null>;
+    async get(target: string, path?: string): Promise<Readable | null>;
+    async get(target: string, path?: string): Promise<Readable | null> {
         target = resolve(this.dir, convertPath(target));
         if (!existsSync(target)) throw new Error(`File not found: ${target}`);
-        if (path) await copyFile(target, path);
+        if (path) {
+            await copyFile(target, path);
+            return null;
+        }
         return createReadStream(target);
     }
 
@@ -406,12 +436,14 @@ class LocalStorageService {
 let service;
 
 export async function apply(ctx: Context, config: ReturnType<typeof FileSetting>) {
-    if (config.type === 's3') {
-        service = new RemoteStorageService(config);
-    } else {
-        service = new LocalStorageService(config);
-    }
-    await service.start();
+    const current = config.type === 's3'
+        ? new RemoteStorageService(config)
+        : new LocalStorageService(config);
+    service = current;
+    ctx.effect(() => () => {
+        if (current instanceof RemoteStorageService) current.dispose();
+    });
+    await current.start();
     await ctx.inject(['server'], ({ server }) => {
         let endpoint = config.endPoint;
         if (config.type === 's3' && !config.pathStyle) {

@@ -93,14 +93,15 @@ OJ 代码和前端协议变更使用[组合发布流程](ui-next-release.md)。�
 
 按 `ops/firewall/README.md` 在 oj-vigil 上配置 UFW，限制 1935/8080/1985 端口。
 
-## 7. 客户端打包（仅客户端改动时）
+## 7. 客户端打包与发布（仅客户端改动时）
 
-```bash
-# 在 Windows CI 上：
-# - 把 vendor/ffmpeg/ffmpeg.exe (~30 MB) 放到指定位置
-# - cmake --build + cpack 产生 installer
-# - 上传到 lab 镜像分发服务器
-```
+客户端仓库 `YZH-ACM-Studio/KryptonVigilClient` 采用单主干 `main` + 不可变 Release 流水线发版（不再维护长期 `release/0.6.x` 分支）：
+
+1. **合入 `main` 并通过 CI**：推送或 PR 到 `main` 自动触发 `.github/workflows/ci-windows.yml`（Release 编译 + 全量 CTest + Qt/FFmpeg 打包自检）。
+2. **触发正式发版（`.github/workflows/release-windows.yml`）**：
+   - 在 GitHub Actions 运行 **Release Windows**（输入 `version: X.Y.Z`，支持先打 `draft: true` 草稿包预览），或直接在干净的 `main` 上执行 `./tools/release.sh <X.Y.Z> --push`。
+   - 流水线强制校验 `X.Y.Z` 符合 Vigil 服务端严格三段 SemVer、`CMakeLists.txt` 版本一致、且提交位于 `main` 历史上；自动构建、跑通全量测试、打包固定校验过 SHA-256 的 `ffmpeg.exe`，并将 **`KryptonVigilClient-v<X.Y.Z>-windows-x64.zip`**、`**.zip.sha256`** 与 **`RELEASE_INFO.json`** 发布到 GitHub Releases。
+3. **机房下载与部署**：从 GitHub Releases 下载对应版本压缩包与 `.sha256`，核对哈希无误后按 `Client/deploy/windows/README.md` 在母机执行 `install-service.ps1` / `upgrade-client.ps1` 并分发。
 
 机房 GPO 配置（一次性）：
 

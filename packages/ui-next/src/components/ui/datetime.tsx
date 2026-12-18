@@ -16,9 +16,70 @@
  * visible text is relative, and vice-versa). This is the cheapest way
  * to give callers full info without crowding the layout.
  */
-import { type HTMLAttributes, useEffect, useState } from 'react';
+import { type HTMLAttributes, useCallback, useSyncExternalStore } from 'react';
 import { type DateInput, type FormatOptions, formatDateTime, formatDateTimeWithRelative, formatRelative, parseDate } from '@hydrooj/common';
 import { cn } from '@/lib/cn';
+
+interface SharedClockBucket {
+  tick: number;
+  listeners: Set<() => void>;
+  timer: ReturnType<typeof setInterval> | null;
+}
+
+const sharedClockBuckets = new Map<number, SharedClockBucket>();
+
+function subscribeSharedClock(intervalMs: number, listener: () => void): () => void {
+  let bucket = sharedClockBuckets.get(intervalMs);
+  if (!bucket) {
+    bucket = { tick: 0, listeners: new Set(), timer: null };
+    sharedClockBuckets.set(intervalMs, bucket);
+  }
+  bucket.listeners.add(listener);
+  if (bucket.timer === null) {
+    const activeBucket = bucket;
+    activeBucket.timer = setInterval(() => {
+      activeBucket.tick += 1;
+      for (const notify of activeBucket.listeners) {
+        notify();
+      }
+    }, intervalMs);
+  }
+  return () => {
+    const current = sharedClockBuckets.get(intervalMs);
+    if (!current) return;
+    current.listeners.delete(listener);
+    if (current.listeners.size === 0) {
+      if (current.timer !== null) {
+        clearInterval(current.timer);
+        current.timer = null;
+      }
+      sharedClockBuckets.delete(intervalMs);
+    }
+  };
+}
+
+function getSharedClockSnapshot(intervalMs: number): number {
+  return sharedClockBuckets.get(intervalMs)?.tick ?? 0;
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+const ZERO_SNAPSHOT = () => 0;
+
+function useSharedClock(intervalMs: number): number {
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeSharedClock(intervalMs, listener),
+    [intervalMs],
+  );
+  const getSnapshot = useCallback(
+    () => getSharedClockSnapshot(intervalMs),
+    [intervalMs],
+  );
+  return useSyncExternalStore(
+    intervalMs > 0 ? subscribe : NOOP_SUBSCRIBE,
+    intervalMs > 0 ? getSnapshot : ZERO_SNAPSHOT,
+    ZERO_SNAPSHOT,
+  );
+}
 
 export type DateTimeMode =
   | 'datetime' // 2026-05-21 18:30 (default)
@@ -39,16 +100,12 @@ export interface DateTimeProps extends Omit<HTMLAttributes<HTMLTimeElement>, 'ch
 }
 
 export function DateTime({ value, mode = 'datetime', fallback = '—', refreshInterval = 60_000, className, ...rest }: DateTimeProps) {
-  const [tick, setTick] = useState(0);
-  const wantsLive = mode === 'relative' || mode === 'both';
-  useEffect(() => {
-    if (!wantsLive || !refreshInterval) return;
-    const t = setInterval(() => setTick((x) => x + 1), refreshInterval);
-    return () => clearInterval(t);
-  }, [wantsLive, refreshInterval]);
-  void tick; // keep the effect's tick referenced
-
   const parsed = parseDate(value);
+  const wantsLive = mode === 'relative' || mode === 'both';
+  const activeInterval = wantsLive && parsed !== null && Number.isFinite(refreshInterval) && refreshInterval > 0 ? refreshInterval : 0;
+  const tick = useSharedClock(activeInterval);
+  void tick; // subscribe to shared clock bucket while live
+
   if (!parsed) {
     return (
       <time className={cn('text-fg-subtle tabular', className)} {...rest}>

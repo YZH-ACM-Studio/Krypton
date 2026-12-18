@@ -1,10 +1,13 @@
 import { Code2, Database, Flag, Gauge, MessageSquareText, Trophy } from 'lucide-react';
-import type { ElementType, ReactNode } from 'react';
+import { lazy, Suspense, type ElementType, type ReactNode } from 'react';
 import { Badge } from '@/components/ui/badge';
-import { MarkdownView } from '@/components/markdown-renderer';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+
+const LazyMarkdownView = lazy(() =>
+  import('@/components/markdown-renderer').then((mod) => ({ default: mod.MarkdownView })),
+);
 
 interface AboutSection {
   id?: string;
@@ -116,7 +119,9 @@ function ArticleSection({ id, title, content }: { id?: string; title: string; co
       <Panel>
         <h2 className="text-lg font-semibold text-fg">{title}</h2>
         <div className="krypton-prose mt-4 min-w-0">
-          <MarkdownView content={content} />
+          <Suspense fallback={<p className="text-sm text-fg-subtle" aria-busy="true">正在加载内容…</p>}>
+            <LazyMarkdownView content={content} />
+          </Suspense>
         </div>
       </Panel>
     </section>

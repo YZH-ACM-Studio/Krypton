@@ -307,11 +307,24 @@ function LiveVideoCanvas({
   // dialog doesn't strand it.
   const [pipOffset, setPipOffset] = useState({ dx: 0, dy: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseDx: number; baseDy: number } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const screenUrl = state?.status === 'live' ? state.streams.screen : null;
+  const cameraUrl = state?.status === 'live' ? state.streams.camera : null;
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    if (cameraUrl === null) dragCleanupRef.current?.();
+  }, [cameraUrl]);
 
   const onPipMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     if (event.target instanceof Element && event.target.closest('button')) return;
     event.preventDefault();
+    dragCleanupRef.current?.();
     dragRef.current = {
       startX: event.clientX,
       startY: event.clientY,
@@ -326,13 +339,19 @@ function LiveVideoCanvas({
         dy: baseDy + (ev.clientY - startY),
       });
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
   };
 
   const onPipKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -349,9 +368,6 @@ function LiveVideoCanvas({
     event.preventDefault();
     setPipOffset((offset) => ({ dx: offset.dx + dx, dy: offset.dy + dy }));
   };
-
-  const screenUrl = state?.status === 'live' ? state.streams.screen : null;
-  const cameraUrl = state?.status === 'live' ? state.streams.camera : null;
 
   let body: ReactNode;
   if (state === null || state.status === 'starting') {

@@ -28,7 +28,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { Component, type ErrorInfo, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, type ErrorInfo, lazy, memo, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLangEntry, type RecordEntry } from '@/lib/ide-langs';
 import { ResizableSplit } from '@/components/resizable-split';
 import { AntiAiCopyBoundary, AntiAiMarkerRenderError } from '@/components/anti-ai-copy-boundary';
@@ -66,10 +66,21 @@ import {
   type PracticeIntegrityPageContext,
 } from '@/lib/practice-integrity';
 import { companionProblemName } from '@/lib/competitive-companion';
-import { extractSamples } from '@/lib/samples';
-import { readAntiAiMarkerClientView } from '@/lib/anti-ai-marker';
+import { extractSamples, type SampleCase } from '@/lib/samples';
+import { readAntiAiMarkerClientView, type AntiAiMarkerClientMarker } from '@/lib/anti-ai-marker';
 
 const KryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
+
+const EMPTY_PROBLEM_DOC: ProblemDoc = {};
+const EMPTY_PROBLEM_CONFIG: ProblemConfig = {};
+const EMPTY_PROBLEM_STATUS: ProblemStatusDoc = {};
+const EMPTY_AUTHORS: ProblemAuthorView[] = [];
+const EMPTY_TAGS: string[] = [];
+const EMPTY_LANGS: string[] = [];
+const EMPTY_RELATED_CONTESTS: RelatedContestDoc[] = [];
+const EMPTY_OBJECTIVE_QUESTIONS: ObjectiveClientQuestion[] = [];
+const EMPTY_SAMPLES: SampleCase[] = [];
+const EMPTY_ANTI_AI_MARKERS: AntiAiMarkerClientMarker[] = [];
 
 /**
  * Judge configuration as delivered inside `pdoc.config` (server-side
@@ -423,15 +434,19 @@ function dateTimestamp(value: unknown): number | null {
   return Number.isFinite(ts) ? ts : null;
 }
 
+const RECORD_TIMESTAMP_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+  timeZone: 'Asia/Shanghai',
+});
+
 function formatRecordTimestamp(timestamp: number): string {
   const date = new Date(timestamp);
   if (!Number.isFinite(date.getTime())) return '—';
-  return date.toLocaleString([], {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return RECORD_TIMESTAMP_FORMATTER.format(date);
 }
 
 function mergeRecordEntries(...lists: RecordEntry[][]): RecordEntry[] {
@@ -958,10 +973,216 @@ class ControlledStatementErrorBoundary extends Component<
   }
 }
 
+function IdeRecordsPanelBodyImpl({
+  ideRecords,
+  ideRecordsLoading,
+  ideRecordsError,
+  isTeamExamMode,
+  teamCodeReadOnly,
+  onLoadReadonlySource,
+}: {
+  ideRecords: RecordEntry[];
+  ideRecordsLoading: boolean;
+  ideRecordsError: string | null;
+  isTeamExamMode: boolean;
+  teamCodeReadOnly: boolean;
+  onLoadReadonlySource: (entry: RecordEntry) => Promise<void>;
+}) {
+  return (
+    <ScrollArea className="min-h-0 flex-1" orientation="both">
+      {ideRecordsLoading && ideRecords.length === 0 ? (
+        <div className="flex h-full items-center justify-center gap-2 text-xs text-fg-subtle">
+          <Loader2 className="size-3.5 animate-spin" />
+          加载提交记录
+        </div>
+      ) : ideRecordsError && ideRecords.length === 0 ? (
+        <div className="flex h-full items-center justify-center gap-2 px-4 text-xs text-danger-fg">
+          <XCircle className="size-3.5" />
+          {ideRecordsError}
+        </div>
+      ) : ideRecords.length === 0 ? (
+        <div className="flex h-full items-center justify-center px-4 text-xs text-fg-subtle">
+          {isTeamExamMode ? '暂无本队提交记录' : '暂无个人提交记录'}
+        </div>
+      ) : (
+        // ds-allow DS004: 620px 下限是既有双向滚动契约，不能改成间距档位。ds-allow DS005: 提交记录表必须保留原生 table，测试按状态列表头锁定。
+        <table className="min-w-[620px] w-full text-xs">
+          <thead>
+            <tr className="border-b border-line-subtle bg-surface-sunken text-fg-subtle">
+              <th className="px-3 py-1.5 text-left font-medium">状态</th>
+              <th className="px-3 py-1.5 text-left font-medium">语言</th>
+              <th className="px-3 py-1.5 text-right font-medium">分数</th>
+              <th className="px-3 py-1.5 text-right font-medium">时间</th>
+              <th className="px-3 py-1.5 text-right font-medium">内存</th>
+              <th className="px-3 py-1.5 text-left font-medium">提交时间</th>
+              <th className="px-3 py-1.5 text-left font-medium" />
+            </tr>
+          </thead>
+          <tbody>
+            {ideRecords.map((r) => (
+              <tr key={r.rid} className="border-b border-line-subtle last:border-0 hover:bg-surface-hover">
+                <td className="whitespace-nowrap px-3 py-1.5">
+                  <Verdict status={r.status} compact />
+                </td>
+                <td className="whitespace-nowrap px-3 py-1.5 text-fg">{getLangEntry(r.lang).label}</td>
+                <td className="px-3 py-1.5 text-right font-mono tabular">{r.score ?? '—'}</td>
+                <td className="px-3 py-1.5 text-right font-mono tabular">{r.time != null ? `${r.time} ms` : '—'}</td>
+                <td className="px-3 py-1.5 text-right font-mono tabular">{r.memory != null ? formatMemory(r.memory) : '—'}</td>
+                <td className="whitespace-nowrap px-3 py-1.5 text-fg-subtle">{formatRecordTimestamp(r.timestamp)}</td>
+                <td className="px-3 py-1.5">
+                  {teamCodeReadOnly ? (
+                    <Button type="button" variant="link" size="sm" onClick={() => void onLoadReadonlySource(r)}>
+                      查看代码
+                    </Button>
+                  ) : (
+                    <a href={r.url} className="text-brand-fg hover:underline">
+                      详情
+                    </a>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </ScrollArea>
+  );
+}
+
+const IdeRecordsPanelBody = memo(IdeRecordsPanelBodyImpl);
+
+function IdeProblemColumn({
+  statementContent,
+  showIdeRecords,
+  onCloseRecords,
+  ideRecords,
+  ideRecordsLoading,
+  ideRecordsError,
+  isTeamExamMode,
+  teamCodeReadOnly,
+  problemRecordsHref,
+  onLoadReadonlySource,
+}: {
+  statementContent: ReactNode;
+  showIdeRecords: boolean;
+  onCloseRecords: () => void;
+  ideRecords: RecordEntry[];
+  ideRecordsLoading: boolean;
+  ideRecordsError: string | null;
+  isTeamExamMode: boolean;
+  teamCodeReadOnly: boolean;
+  problemRecordsHref: string;
+  onLoadReadonlySource: (entry: RecordEntry) => Promise<void>;
+}) {
+  const [ideRecordsPct, setIdeRecordsPct] = useState(70); // top content takes 70%
+  const [dragging, setDragging] = useState(false);
+  const recordsPanelRef = useRef<HTMLDivElement>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingClientYRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!showIdeRecords && dragging) {
+      setDragging(false);
+    }
+  }, [dragging, showIdeRecords]);
+
+  useEffect(() => {
+    if (!dragging || !showIdeRecords) return;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+
+    const applyHeight = () => {
+      dragRafRef.current = null;
+      const clientY = pendingClientYRef.current;
+      const panel = recordsPanelRef.current;
+      if (clientY === null || !panel) return;
+      const rect = panel.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const pct = ((clientY - rect.top) / rect.height) * 100;
+      setIdeRecordsPct(Math.max(20, Math.min(85, pct)));
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      pendingClientYRef.current = e.clientY;
+      if (dragRafRef.current === null) {
+        dragRafRef.current = window.requestAnimationFrame(applyHeight);
+      }
+    };
+
+    const endDrag = () => {
+      setDragging(false);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', endDrag);
+    window.addEventListener('blur', endDrag);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', endDrag);
+      window.removeEventListener('blur', endDrag);
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingClientYRef.current = null;
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+    };
+  }, [dragging, showIdeRecords]);
+
+  return (
+    <div ref={recordsPanelRef} className="flex h-full min-h-0 min-w-0 flex-col bg-bg">
+      {/* Problem content area */}
+      <ScrollArea viewportClassName="p-4 sm:p-6" style={{ height: showIdeRecords ? `${ideRecordsPct}%` : '100%' }}>
+        {statementContent}
+      </ScrollArea>
+
+      {/* Records panel — bottom of left side */}
+      {showIdeRecords && (
+        <>
+          {/* Drag handle for records height */}
+          <div
+            data-testid="ide-records-divider"
+            className="h-1.5 shrink-0 cursor-row-resize bg-line transition-colors hover:bg-line-strong"
+            onMouseDown={(event) => {
+              event.preventDefault();
+              setDragging(true);
+            }}
+          />
+          <div className="flex min-h-0 flex-col overflow-hidden" style={{ height: `${100 - ideRecordsPct}%` }}>
+            <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-sunken px-3 py-1.5">
+              <History className="size-3.5 text-fg-subtle" />
+              <span className="text-xs font-medium text-fg">{isTeamExamMode ? '本队提交记录' : '提交记录'}</span>
+              <span className="text-2xs text-fg-subtle tabular">({ideRecords.length})</span>
+              <div className="flex-1" />
+              <a href={problemRecordsHref} className="text-xs text-brand-fg hover:underline">
+                全部
+              </a>
+              <Button type="button" variant="ghost" size="sm" onClick={onCloseRecords}>
+                收起
+              </Button>
+            </div>
+            <IdeRecordsPanelBody
+              ideRecords={ideRecords}
+              ideRecordsLoading={ideRecordsLoading}
+              ideRecordsError={ideRecordsError}
+              isTeamExamMode={isTeamExamMode}
+              teamCodeReadOnly={teamCodeReadOnly}
+              onLoadReadonlySource={onLoadReadonlySource}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function ProblemDetailPage() {
   const bs = useBootstrap();
   const data = bs.page.data as ProblemDetailPageData;
-  const pdoc: ProblemDoc = data.pdoc || {};
+  const pdoc: ProblemDoc = data.pdoc || EMPTY_PROBLEM_DOC;
   const practiceIntegrity = readPracticeIntegrityPageContext(data.practiceIntegrity);
   const practiceBar = parsePracticeBar(data.practiceBar);
   const practiceControlled = practiceIntegrity?.controlled === true;
@@ -973,38 +1194,41 @@ export function ProblemDetailPage() {
   const ideOnlySubmit = practicePolicy?.removeIndependentSubmitForm === true || practiceEnforcement.removeIndependentSubmitForm;
   const practiceDraftScope = practiceIntegrity ? practiceDraftIdentity(practiceIntegrity) : null;
   const antiAiCopyInitialization = useMemo(() => {
-    if (!practiceControlled || practicePolicy?.antiAiCopyInjection !== true) return { markers: [], failed: false };
+    if (!practiceControlled || practicePolicy?.antiAiCopyInjection !== true) return { markers: EMPTY_ANTI_AI_MARKERS, failed: false };
     try {
-      return { markers: readAntiAiMarkerClientView(data.antiAiMarkerView).markers, failed: false };
+      const parsed = readAntiAiMarkerClientView(data.antiAiMarkerView).markers;
+      return { markers: parsed.length ? parsed : EMPTY_ANTI_AI_MARKERS, failed: false };
     } catch (error) {
       console.error('Controlled statement initialization failed', observableStatementError(error, 'safe-view-parse', practiceContextId));
-      return { markers: [], failed: true };
+      return { markers: EMPTY_ANTI_AI_MARKERS, failed: true };
     }
   }, [data.antiAiMarkerView, practiceContextId, practiceControlled, practicePolicy?.antiAiCopyInjection]);
   const antiAiCopyMarkers = antiAiCopyInitialization.markers;
   const [antiAiRenderFailed, setAntiAiRenderFailed] = useState(false);
+  const handleAntiAiRenderFailure = useCallback(() => setAntiAiRenderFailed(true), []);
   const antiAiCopyFailed = antiAiCopyInitialization.failed || antiAiRenderFailed;
-  const authorUdocs: ProblemAuthorView[] = Array.isArray(data.authorUdocs) ? data.authorUdocs : [];
-  const dataContributorUdocs: ProblemAuthorView[] = Array.isArray(data.dataContributorUdocs) ? data.dataContributorUdocs : [];
+  const authorUdocs: ProblemAuthorView[] = Array.isArray(data.authorUdocs) ? data.authorUdocs : EMPTY_AUTHORS;
+  const dataContributorUdocs: ProblemAuthorView[] = Array.isArray(data.dataContributorUdocs) ? data.dataContributorUdocs : EMPTY_AUTHORS;
   const canEditProblem = data.canEditProblem === true;
   const canArchiveProblem = data.canArchiveProblem === true && !pdoc.archivedAt;
   const canRejudgeProblem = data.canRejudgeProblem === true;
-  const psdoc: ProblemStatusDoc = data.psdoc || {};
+  const psdoc: ProblemStatusDoc = data.psdoc || EMPTY_PROBLEM_STATUS;
   const contestSelfStatus = Object.hasOwn(data, 'contestSelfStatus') ? data.contestSelfStatus || null : undefined;
   const contestSelfDisplay = contestSelfStatus ? getContestProblemStatus(contestSelfStatus.status) : null;
-  const config: ProblemConfig = pdoc.config && typeof pdoc.config === 'object' ? pdoc.config : {};
+  const config: ProblemConfig = pdoc.config && typeof pdoc.config === 'object' ? pdoc.config : EMPTY_PROBLEM_CONFIG;
+  const allowedLangs = config.langs ?? EMPTY_LANGS;
   const content = pdoc.content || '';
   const nSubmit = pdoc.nSubmit || 0;
   const nAccept = pdoc.nAccept || 0;
-  const tags: string[] = pdoc.tag || [];
+  const tags: string[] = pdoc.tag || EMPTY_TAGS;
   const knowledgeMapView: { id: string; title: string; nodes: Array<{ id: string; label: string }> } | null = data.knowledgeMapView || null;
   const pid = pdoc.pid || pdoc.docId || '';
   const difficulty = pdoc.difficulty;
   const solutionCount = data.solutionCount || 0;
   const discussionCount = data.discussionCount || 0;
   const canViewDiscussion = bs.user.canViewDiscussion === true;
-  const ctdocs: RelatedContestDoc[] = data.ctdocs || [];
-  const htdocs: RelatedContestDoc[] = data.htdocs || [];
+  const ctdocs: RelatedContestDoc[] = data.ctdocs || EMPTY_RELATED_CONTESTS;
+  const htdocs: RelatedContestDoc[] = data.htdocs || EMPTY_RELATED_CONTESTS;
   const rate = nSubmit > 0 ? Math.round((nAccept / nSubmit) * 100) : 0;
   const canonicalTimeMs = parseConfigTimeMS(config.time);
   const headerTimeLimit = canonicalTimeMs != null
@@ -1149,7 +1373,7 @@ export function ProblemDetailPage() {
   const problemCanPretest = setExperience?.allowSelfTest !== false && (config.type === 'default' || config.type === undefined || config.type == null);
   // 客观题结构化作答（PLAN P3.2 Rev.11）：服务端 parseConfig 对
   // type=objective 下发无答案的 questions 描述符，走面板作答提交。
-  const objectiveQuestions: ObjectiveClientQuestion[] = config.type === 'objective' && Array.isArray(config.questions) ? config.questions : [];
+  const objectiveQuestions: ObjectiveClientQuestion[] = config.type === 'objective' && Array.isArray(config.questions) ? config.questions : EMPTY_OBJECTIVE_QUESTIONS;
   const isObjective = objectiveQuestions.length > 0;
   const isStructuredAnswer =
     ['program_fill', 'function'].includes(config.type ?? '') && ['program_fill', 'function'].includes(String(pdoc.problemKind));
@@ -1173,7 +1397,8 @@ export function ProblemDetailPage() {
       const fromView = structuredStatementSamples(structuredStatement);
       if (fromView.length) return fromView;
     }
-    return extractSamples(content);
+    const extracted = extractSamples(content);
+    return extracted.length ? extracted : EMPTY_SAMPLES;
   }, [content, structuredStatement]);
   const companionTimeMs = parseConfigTimeMS(config.time) ?? parseConfigTimeMS(config.timeMin) ?? 1000;
   const companionMemoryMb = Math.max(1, Math.floor(parseConfigMemoryMB(config.memory) ?? parseConfigMemoryMB(config.memoryMin) ?? 256));
@@ -1182,22 +1407,23 @@ export function ProblemDetailPage() {
   const companionUrl = typeof window === 'undefined' ? problemUrl : window.location.href;
   const showCompanion = !examMode?.enabled;
   const canSubmitBack = showCompanion && canSubmit && !isObjective && !isStructuredAnswer && !isSubjective && tdoc?.participationMode !== 'team';
+  const limitsElement = useMemo(() => <LimitsSection config={config} />, [config]);
   const renderStatement = (includeLegacyLimits: boolean) => {
     const statement = structuredStatement ? (
       <ProgrammingStatementView
         statement={structuredStatement}
         preferredLang={preferredLang}
-        limits={<LimitsSection config={config} />}
+        limits={limitsElement}
         antiAiMarkers={antiAiCopyMarkers}
       />
     ) : (
       <>
         <MarkdownView content={content} preferredLang={preferredLang} antiAiPath="content" antiAiMarkers={antiAiCopyMarkers} />
-        {includeLegacyLimits ? <LimitsSection config={config} /> : null}
+        {includeLegacyLimits ? limitsElement : null}
       </>
     );
     return antiAiCopyMarkers.length ? (
-      <ControlledStatementErrorBoundary key={practiceContextId} contextId={practiceContextId} onFailure={() => setAntiAiRenderFailed(true)}>
+      <ControlledStatementErrorBoundary key={practiceContextId} contextId={practiceContextId} onFailure={handleAntiAiRenderFailure}>
         <AntiAiCopyBoundary markers={antiAiCopyMarkers} contextId={practiceContextId}>
           {statement}
         </AntiAiCopyBoundary>
@@ -1216,9 +1442,6 @@ export function ProblemDetailPage() {
   const [readonlySource, setReadonlySource] = useState<{ rid: string; lang: string; code: string } | null>(null);
   const [readonlySourceLoading, setReadonlySourceLoading] = useState(false);
   const [readonlySourceError, setReadonlySourceError] = useState<string | null>(null);
-  const [ideRecordsPct, setIdeRecordsPct] = useState(70); // top content takes 70%
-  const recordsDragging = useRef(false);
-  const recordsPanelRef = useRef<HTMLDivElement>(null);
 
   const handleRecordsChange = useCallback((records: RecordEntry[]) => {
     setIdeRecords((prev) => mergeIdeRecordSnapshot(prev, records));
@@ -1226,6 +1449,28 @@ export function ProblemDetailPage() {
   const handleToggleRecords = useCallback(() => {
     setShowIdeRecords((p) => !p);
   }, []);
+  const handleOpenRecords = useCallback(() => {
+    setShowIdeRecords(true);
+  }, []);
+  const handleCloseRecords = useCallback(() => {
+    setShowIdeRecords(false);
+  }, []);
+  const ideToolbarAfterRecords = useMemo(
+    () =>
+      showCompanion ? (
+        <CompetitiveCompanionBridge
+          compact
+          name={companionName}
+          group={companionGroup}
+          url={companionUrl}
+          timeLimitMs={companionTimeMs}
+          memoryLimitMb={companionMemoryMb}
+          tests={samples}
+          allowedLangs={allowedLangs}
+        />
+      ) : null,
+    [allowedLangs, companionGroup, companionMemoryMb, companionName, companionTimeMs, companionUrl, samples, showCompanion],
+  );
 
   const loadReadonlySource = useCallback(
     async (entry: RecordEntry) => {
@@ -1324,33 +1569,91 @@ export function ProblemDetailPage() {
     disabled: !ideMode || !showIdeRecords || !bs.user?.signedIn || !pid,
   });
 
-  /* Mouse handler for records panel height drag */
-  useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
-      if (!recordsDragging.current || !recordsPanelRef.current) return;
-      const rect = recordsPanelRef.current.getBoundingClientRect();
-      const pct = ((e.clientY - rect.top) / rect.height) * 100;
-      setIdeRecordsPct(Math.max(20, Math.min(85, pct)));
-    };
-    const onMouseUp = () => {
-      if (recordsDragging.current) {
-        recordsDragging.current = false;
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-      }
-    };
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-  }, []);
-
   if (antiAiCopyFailed) return <ControlledStatementFailure />;
 
   /* IDE workspace. Exam mode covers the shell below the top bar. The overlay must stay opaque or the exam rail shows through the statement column. */
   if (ideMode) {
+    const ideStatementContent = (
+      <div className="flex flex-col gap-4">
+        {/* Problem header */}
+        <div className="min-w-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="min-w-0 break-words text-lg font-semibold text-fg">{title}</h2>
+            <span className="text-xs text-fg-subtle tabular">时间 {headerTimeLimit}</span>
+            <span className="text-xs text-fg-subtle tabular">内存 {headerMemoryLimit}</span>
+            {statusBadge(psdoc.status)}
+            {/* Hide difficulty during contest (gives away problem hardness) */}
+            {!inContest && difficulty ? <Difficulty level={difficulty} /> : null}
+          </div>
+          {showProblemReactions && reactionCounts ? (
+            <ProblemReactionBar
+              counts={reactionCounts}
+              mine={myReaction}
+              canReact={!!bs.user?.signedIn}
+              pending={reactionPending}
+              error={reactionError}
+              onSelect={submitProblemReaction}
+            />
+          ) : null}
+          {/* Hide tags during contest (gives away algorithm) */}
+          {!inContest && tags.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {tags.map((t) => (
+                <Badge key={t} tone="neutral" variant="soft" size="sm">
+                  <Tag className="size-2.5" />
+                  {t}
+                </Badge>
+              ))}
+            </div>
+          )}
+          {!inContest && knowledgeMapView ? (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
+              <span className="inline-flex items-center gap-1 font-medium text-fg">
+                <Network className="size-3" aria-hidden="true" />
+                {knowledgeMapView.title}
+              </span>
+              {knowledgeMapView.nodes.map((node) => (
+                <Badge key={node.id} variant="outline" className="font-normal">
+                  {node.label}
+                </Badge>
+              ))}
+              {!knowledgeMapView.nodes.length ? <span>尚未归类知识节点</span> : null}
+            </div>
+          ) : null}
+        </div>
+
+        <PracticeIntegrityNotice context={practiceIntegrity} problemUrl={problemUrl} />
+        <InheritedPracticeEnforcementNotice
+          active={!practiceControlled}
+          blockExternalCode={practiceEnforcement.prohibitExternalCodeInjection}
+          ideOnlySubmit={practiceEnforcement.removeIndependentSubmitForm}
+        />
+
+        {showNoTestdataWarning ? <NoTestdataWarning /> : null}
+
+        {/* Info chips */}
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-line bg-surface-sunken px-3 py-2">
+          {!inContest ? <InfoChip icon={User} label="出题人" value={<ProblemAuthorText authors={authorUdocs} />} /> : null}
+          {!inContest && dataContributorUdocs.length ? (
+            <InfoChip icon={HardDrive} label="数据贡献者" value={<ProblemAuthorText authors={dataContributorUdocs} />} />
+          ) : null}
+          {!virtualContestActive ? <InfoChip icon={Send} label="提交" value={nSubmit} href={problemRecordsHref} /> : null}
+          {!virtualContestActive ? (
+            <InfoChip
+              icon={CheckCircle2}
+              label="通过"
+              value={<span className="text-success-fg">{nAccept}</span>}
+              href={acceptedRecordsHref}
+            />
+          ) : null}
+          {!virtualContestActive ? <InfoChip icon={Trophy} label="通过率" value={`${rate}%`} /> : null}
+          {!inContest && pdoc.origStat ? <InfoChip icon={BarChart3} label="赛时通过率" value={origStatChipValue(pdoc.origStat)} /> : null}
+        </div>
+
+        {renderStatement(true)}
+      </div>
+    );
+
     return (
       <Workspace className={cn(examMode?.enabled && 'fixed inset-x-0 bottom-0 top-12 z-30 h-auto bg-bg short:top-11')}>
         <Toolbar
@@ -1378,175 +1681,18 @@ export function ProblemDetailPage() {
         {/* Resizable split view */}
         <ResizableSplit
           left={
-            <div ref={recordsPanelRef} className="flex h-full min-h-0 min-w-0 flex-col bg-bg">
-              {/* Problem content area */}
-              <ScrollArea viewportClassName="p-4 sm:p-6" style={{ height: showIdeRecords ? `${ideRecordsPct}%` : '100%' }}>
-                <div className="flex flex-col gap-4">
-                {/* Problem header */}
-                <div className="min-w-0">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <h2 className="min-w-0 break-words text-lg font-semibold text-fg">{title}</h2>
-                    <span className="text-xs text-fg-subtle tabular">时间 {headerTimeLimit}</span>
-                    <span className="text-xs text-fg-subtle tabular">内存 {headerMemoryLimit}</span>
-                    {statusBadge(psdoc.status)}
-                    {/* Hide difficulty during contest (gives away problem hardness) */}
-                    {!inContest && difficulty ? <Difficulty level={difficulty} /> : null}
-                  </div>
-                  {showProblemReactions && reactionCounts ? (
-                    <ProblemReactionBar
-                      counts={reactionCounts}
-                      mine={myReaction}
-                      canReact={!!bs.user?.signedIn}
-                      pending={reactionPending}
-                      error={reactionError}
-                      onSelect={submitProblemReaction}
-                    />
-                  ) : null}
-                  {/* Hide tags during contest (gives away algorithm) */}
-                  {!inContest && tags.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {tags.map((t) => (
-                        <Badge key={t} tone="neutral" variant="soft" size="sm">
-                          <Tag className="size-2.5" />
-                          {t}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                  {!inContest && knowledgeMapView ? (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
-                      <span className="inline-flex items-center gap-1 font-medium text-fg">
-                        <Network className="size-3" aria-hidden="true" />
-                        {knowledgeMapView.title}
-                      </span>
-                      {knowledgeMapView.nodes.map((node) => (
-                        <Badge key={node.id} variant="outline" className="font-normal">
-                          {node.label}
-                        </Badge>
-                      ))}
-                      {!knowledgeMapView.nodes.length ? <span>尚未归类知识节点</span> : null}
-                    </div>
-                  ) : null}
-                </div>
-
-                <PracticeIntegrityNotice context={practiceIntegrity} problemUrl={problemUrl} />
-                <InheritedPracticeEnforcementNotice
-                  active={!practiceControlled}
-                  blockExternalCode={practiceEnforcement.prohibitExternalCodeInjection}
-                  ideOnlySubmit={practiceEnforcement.removeIndependentSubmitForm}
-                />
-
-                {showNoTestdataWarning ? <NoTestdataWarning /> : null}
-
-                {/* Info chips */}
-                <div className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-line bg-surface-sunken px-3 py-2">
-                  {!inContest ? <InfoChip icon={User} label="出题人" value={<ProblemAuthorText authors={authorUdocs} />} /> : null}
-                  {!inContest && dataContributorUdocs.length ? (
-                    <InfoChip icon={HardDrive} label="数据贡献者" value={<ProblemAuthorText authors={dataContributorUdocs} />} />
-                  ) : null}
-                  {!virtualContestActive ? <InfoChip icon={Send} label="提交" value={nSubmit} href={problemRecordsHref} /> : null}
-                  {!virtualContestActive ? (
-                    <InfoChip
-                      icon={CheckCircle2}
-                      label="通过"
-                      value={<span className="text-success-fg">{nAccept}</span>}
-                      href={acceptedRecordsHref}
-                    />
-                  ) : null}
-                  {!virtualContestActive ? <InfoChip icon={Trophy} label="通过率" value={`${rate}%`} /> : null}
-                  {!inContest && pdoc.origStat ? <InfoChip icon={BarChart3} label="赛时通过率" value={origStatChipValue(pdoc.origStat)} /> : null}
-                </div>
-
-                {renderStatement(true)}
-                </div>
-              </ScrollArea>
-
-              {/* Records panel — bottom of left side */}
-              {showIdeRecords && (
-                <>
-                  {/* Drag handle for records height */}
-                  <div
-                    className="h-1.5 shrink-0 cursor-row-resize bg-line transition-colors hover:bg-line-strong"
-                    onMouseDown={() => {
-                      recordsDragging.current = true;
-                      document.body.style.cursor = 'row-resize';
-                      document.body.style.userSelect = 'none';
-                    }}
-                  />
-                  <div className="flex flex-col min-h-0 overflow-hidden" style={{ height: `${100 - ideRecordsPct}%` }}>
-                    <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-sunken px-3 py-1.5">
-                      <History className="size-3.5 text-fg-subtle" />
-                      <span className="text-xs font-medium text-fg">{teamExamMode ? '本队提交记录' : '提交记录'}</span>
-                      <span className="text-2xs text-fg-subtle tabular">({ideRecords.length})</span>
-                      <div className="flex-1" />
-                      <a href={problemRecordsHref} className="text-xs text-brand-fg hover:underline">
-                        全部
-                      </a>
-                      <Button type="button" variant="ghost" size="sm" onClick={() => setShowIdeRecords(false)}>
-                        收起
-                      </Button>
-                    </div>
-                    <ScrollArea className="min-h-0 flex-1" orientation="both">
-                      {ideRecordsLoading && ideRecords.length === 0 ? (
-                        <div className="flex h-full items-center justify-center gap-2 text-xs text-fg-subtle">
-                          <Loader2 className="size-3.5 animate-spin" />
-                          加载提交记录
-                        </div>
-                      ) : ideRecordsError && ideRecords.length === 0 ? (
-                        <div className="flex h-full items-center justify-center gap-2 px-4 text-xs text-danger-fg">
-                          <XCircle className="size-3.5" />
-                          {ideRecordsError}
-                        </div>
-                      ) : ideRecords.length === 0 ? (
-                        <div className="flex h-full items-center justify-center px-4 text-xs text-fg-subtle">
-                          {teamExamMode ? '暂无本队提交记录' : '暂无个人提交记录'}
-                        </div>
-                      ) : (
-                        // ds-allow DS004: 620px 下限是既有双向滚动契约，不能改成间距档位。ds-allow DS005: 提交记录表必须保留原生 table，测试按状态列表头锁定。
-                        <table className="min-w-[620px] w-full text-xs">
-                          <thead>
-                            <tr className="border-b border-line-subtle bg-surface-sunken text-fg-subtle">
-                              <th className="px-3 py-1.5 text-left font-medium">状态</th>
-                              <th className="px-3 py-1.5 text-left font-medium">语言</th>
-                              <th className="px-3 py-1.5 text-right font-medium">分数</th>
-                              <th className="px-3 py-1.5 text-right font-medium">时间</th>
-                              <th className="px-3 py-1.5 text-right font-medium">内存</th>
-                              <th className="px-3 py-1.5 text-left font-medium">提交时间</th>
-                              <th className="px-3 py-1.5 text-left font-medium" />
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {ideRecords.map((r) => (
-                              <tr key={r.rid} className="border-b border-line-subtle last:border-0 hover:bg-surface-hover">
-                                <td className="whitespace-nowrap px-3 py-1.5">
-                                  <Verdict status={r.status} compact />
-                                </td>
-                                <td className="whitespace-nowrap px-3 py-1.5 text-fg">{getLangEntry(r.lang).label}</td>
-                                <td className="px-3 py-1.5 text-right font-mono tabular">{r.score ?? '—'}</td>
-                                <td className="px-3 py-1.5 text-right font-mono tabular">{r.time != null ? `${r.time} ms` : '—'}</td>
-                                <td className="px-3 py-1.5 text-right font-mono tabular">{r.memory != null ? formatMemory(r.memory) : '—'}</td>
-                                <td className="whitespace-nowrap px-3 py-1.5 text-fg-subtle">{formatRecordTimestamp(r.timestamp)}</td>
-                                <td className="px-3 py-1.5">
-                                  {teamCodeReadOnly ? (
-                                    <Button type="button" variant="link" size="sm" onClick={() => void loadReadonlySource(r)}>
-                                      查看代码
-                                    </Button>
-                                  ) : (
-                                    <a href={r.url} className="text-brand-fg hover:underline">
-                                      详情
-                                    </a>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      )}
-                    </ScrollArea>
-                  </div>
-                </>
-              )}
-            </div>
+            <IdeProblemColumn
+              statementContent={ideStatementContent}
+              showIdeRecords={showIdeRecords}
+              onCloseRecords={handleCloseRecords}
+              ideRecords={ideRecords}
+              ideRecordsLoading={ideRecordsLoading}
+              ideRecordsError={ideRecordsError}
+              isTeamExamMode={Boolean(teamExamMode)}
+              teamCodeReadOnly={teamCodeReadOnly}
+              problemRecordsHref={problemRecordsHref}
+              onLoadReadonlySource={loadReadonlySource}
+            />
           }
           right={
             teamCodeReadOnly ? (
@@ -1563,8 +1709,8 @@ export function ProblemDetailPage() {
                     <KryptonIDE
                       mode="readonly"
                       teamReadOnlyView
-                      langs={[]}
-                      defaultLang={readonlySource.lang || config.langs?.[0]}
+                      langs={EMPTY_LANGS}
+                      defaultLang={readonlySource.lang || allowedLangs[0]}
                       value={readonlySource.code}
                       minHeight={0}
                       className="h-full min-h-0 flex-1 rounded-none border-0"
@@ -1583,8 +1729,8 @@ export function ProblemDetailPage() {
             ) : (
               <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">正在加载代码编辑器…</div>}>
                 <KryptonIDE
-                  langs={config.langs || []}
-                  defaultLang={config.langs?.[0]}
+                  langs={allowedLangs}
+                  defaultLang={allowedLangs[0]}
                   submitUrl={submitUrl}
                   contestId={inContest && typeof tid === 'string' && tid.length > 0 ? tid : undefined}
                   examShell={examMode?.enabled === true}
@@ -1596,26 +1742,13 @@ export function ProblemDetailPage() {
                   samples={samples}
                   onRecordsChange={handleRecordsChange}
                   onToggleRecords={handleToggleRecords}
-                  onOpenRecords={() => setShowIdeRecords(true)}
+                  onOpenRecords={handleOpenRecords}
                   recordUrlTemplate={recordDetailRoute}
                   pretestRecordUrlTemplate={pretestRecordRoute}
                   showRecordsButton
                   recordsVisible={showIdeRecords}
                   recordsCount={ideRecords.length}
-                  toolbarAfterRecords={
-                    showCompanion ? (
-                      <CompetitiveCompanionBridge
-                        compact
-                        name={companionName}
-                        group={companionGroup}
-                        url={companionUrl}
-                        timeLimitMs={companionTimeMs}
-                        memoryLimitMb={companionMemoryMb}
-                        tests={samples}
-                        allowedLangs={config.langs || []}
-                      />
-                    ) : null
-                  }
+                  toolbarAfterRecords={ideToolbarAfterRecords}
                   reloadOnConflict={!!teamExamMode}
                   onSendToTeammates={teamCanVirtualPrint && teamCodeEndpoint ? setTeamCodeBuffer : undefined}
                   className="h-full min-h-0 min-w-0 rounded-none border-0"
@@ -1708,7 +1841,7 @@ export function ProblemDetailPage() {
                 tests={samples}
                 canSubmitBack={canSubmitBack}
                 submitUrl={submitUrl}
-                allowedLangs={config.langs || []}
+                allowedLangs={allowedLangs}
                 tid={tid || undefined}
                 practiceContextId={practiceContextId}
                 recordDetailUrl={(rid) => replaceRouteTokens(recordDetailRoute, { RID: rid })}

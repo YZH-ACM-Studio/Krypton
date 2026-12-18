@@ -56,7 +56,7 @@ function renderPage(
 }
 
 describe('legacy page bootstrap boundaries', () => {
-  it('renders configured about sections and stable anchor navigation', () => {
+  it('renders configured about sections and stable anchor navigation', async () => {
     renderPage(
       <AboutPage />,
       'about.html',
@@ -71,14 +71,14 @@ describe('legacy page bootstrap boundaries', () => {
     expect(screen.getByRole('heading', { name: '关于 Krypton OJ' })).not.to.equal(null);
     expect(screen.getByRole('link', { name: '平台使命' }).getAttribute('href')).to.equal('#mission');
     expect(screen.getByRole('link', { name: '使用范围' }).getAttribute('href')).to.equal('#使用范围');
-    expect(screen.getByText('可靠')).not.to.equal(null);
-    expect(screen.getByText('教学与竞赛')).not.to.equal(null);
+    expect(await screen.findByText('可靠')).not.to.equal(null);
+    expect(await screen.findByText('教学与竞赛')).not.to.equal(null);
   });
 
-  it('falls back to the site introduction when no about sections are configured', () => {
+  it('falls back to the site introduction when no about sections are configured', async () => {
     renderPage(<AboutPage />, 'about.html', {});
 
-    expect(screen.getByText('Krypton OJ 是面向信息学教学与竞赛的在线评测系统。')).not.to.equal(null);
+    expect(await screen.findByText('Krypton OJ 是面向信息学教学与竞赛的在线评测系统。')).not.to.equal(null);
     expect(screen.getByRole('link', { name: 'Krypton OJ' }).getAttribute('href')).to.equal('#about');
   });
 

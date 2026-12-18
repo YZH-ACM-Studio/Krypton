@@ -116,6 +116,10 @@ export function AddContentMenu({
   const canCreateSet = saved && !dirty;
   const chapterOnly = section === null;
 
+  useEffect(() => {
+    if (!chapterOnly) setReferenceOpen(false);
+  }, [chapterOnly]);
+
   const commit = useCallback((next: ChapterDraft) => {
     chapterRef.current = next;
     onChangeRef.current(next);
@@ -535,6 +539,10 @@ function ReferenceDialog({
   const request = useRef(0);
   const choosing = useRef(false);
 
+  useEffect(() => () => {
+    request.current += 1;
+  }, []);
+
   useEffect(() => {
     if (open) return;
     request.current += 1;
@@ -548,24 +556,28 @@ function ReferenceDialog({
 
   useEffect(() => {
     if (!open || step !== null) return undefined;
+    const controller = new AbortController();
     const token = request.current + 1;
     request.current = token;
     setPhase('loading');
     setListError(null);
-    loadMineRows(tab, () => request.current === token)
+    loadMineRows(tab, () => request.current === token && !controller.signal.aborted, controller.signal)
       .then((loaded) => {
-        if (loaded === null || request.current !== token) return;
+        if (loaded === null || request.current !== token || controller.signal.aborted) return;
         setRows(loaded);
         setPhase('ready');
       })
       .catch((error: unknown) => {
-        if (request.current !== token) return;
+        if (request.current !== token || controller.signal.aborted || isAbortError(error)) return;
         console.error('Failed to load problem sets for a course chapter', { tab, error });
         setRows([]);
         setListError(messageOf(error, LIST_FAILED));
         setPhase('error');
       });
-    return undefined;
+    return () => {
+      if (request.current === token) request.current += 1;
+      controller.abort();
+    };
   }, [open, tab, step]);
 
   async function choose(row: TeachListRow) {
@@ -881,8 +893,17 @@ function listPath(type: 'practice' | 'quiz', page: number): string {
   return `${base}&page=${page}`;
 }
 
-async function readMinePage(path: string, tab: ReferenceTab, expectedPage: number): Promise<TeachListPayload> {
-  const raw = await getJson(path, LIST_FAILED);
+function isAbortError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && error.name === 'AbortError';
+}
+
+async function readMinePage(
+  path: string,
+  tab: ReferenceTab,
+  expectedPage: number,
+  signal?: AbortSignal,
+): Promise<TeachListPayload> {
+  const raw = await getJson(path, LIST_FAILED, signal ? { signal } : undefined);
   const payload = parseTeachListPayload(raw);
   if (payload.scope !== 'mine') throw new TypeError('teach_payload_invalid:scope');
   if (payload.filter.type !== tab) throw new TypeError('teach_payload_invalid:type');
@@ -893,14 +914,20 @@ async function readMinePage(path: string, tab: ReferenceTab, expectedPage: numbe
   return payload;
 }
 
-async function loadMineRows(tab: ReferenceTab, isCurrent: () => boolean): Promise<TeachListRow[] | null> {
+async function loadMineRows(
+  tab: ReferenceTab,
+  isCurrent: () => boolean,
+  signal?: AbortSignal,
+): Promise<TeachListRow[] | null> {
+  if (signal?.aborted || !isCurrent()) return null;
   const type = tab === 'practice' ? 'practice' : 'quiz';
-  const first = await readMinePage(listPath(type, 1), tab, 1);
-  if (!isCurrent()) return null;
+  const first = await readMinePage(listPath(type, 1), tab, 1, signal);
+  if (signal?.aborted || !isCurrent()) return null;
   const merged = [...first.rows];
   for (let page = 2; page <= first.pageCount; page += 1) {
-    const next = await readMinePage(listPath(type, page), tab, page);
-    if (!isCurrent()) return null;
+    if (signal?.aborted || !isCurrent()) return null;
+    const next = await readMinePage(listPath(type, page), tab, page, signal);
+    if (signal?.aborted || !isCurrent()) return null;
     if (next.pageCount !== first.pageCount) throw new TypeError('题目集页数不一致');
     merged.push(...next.rows);
   }

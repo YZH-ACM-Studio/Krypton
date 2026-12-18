@@ -57,6 +57,10 @@ describe('formatDateTime', () => {
     expect(formatDateTime('2026-07-23T08:30:00Z', 'zh-CN', 'UTC')).to.equal('2026年7月23日 08:30');
   });
 
+  it('defaults to Asia/Shanghai (UTC+8) when no timeZone is specified', () => {
+    expect(formatDateTime('2026-07-23T08:30:00Z', 'zh-CN')).to.equal('2026年7月23日 16:30');
+  });
+
   it('honors an explicit timeZone', () => {
     expect(formatDateTime('2026-07-23T08:30:00Z', 'zh-CN', 'Asia/Shanghai')).to.equal('2026年7月23日 16:30');
   });
@@ -79,9 +83,10 @@ describe('formatShortDate', () => {
     expect(formatShortDate('', 'zh-CN')).to.equal('TBD');
   });
 
-  it('renders month and day only', () => {
-    // Local-time construction keeps the assertion independent of the host zone.
-    expect(formatShortDate(new Date(2026, 6, 23), 'zh-CN')).to.equal('7月23日');
+  it('renders month and day only in Asia/Shanghai by default', () => {
+    expect(formatShortDate('2026-07-23T00:00:00+08:00', 'zh-CN')).to.equal('7月23日');
+    expect(formatShortDate('2026-07-23T18:00:00Z', 'zh-CN')).to.equal('7月24日');
+    expect(formatShortDate('2026-07-23T18:00:00Z', 'zh-CN', 'UTC')).to.equal('7月23日');
   });
 });
 

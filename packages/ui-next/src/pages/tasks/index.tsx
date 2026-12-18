@@ -7,7 +7,7 @@
  *   - tasks_my.html          → TaskMyPage
  *   - tasks_detail.html      → TaskDetailPage
  */
-import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -39,7 +39,11 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Panel } from '@/components/ui/panel';
-import { TaskGraphRenderer, type PresetSummary, type TaskGraph, type TaskGraphNode, type TaskPointResult } from '@/components/task-graph';
+import type { PresetSummary, TaskGraph, TaskGraphNode, TaskPointResult } from '@/components/task-graph';
+
+const LazyTaskGraphRenderer = lazy(() =>
+  import('@/components/task-graph').then((mod) => ({ default: mod.TaskGraphRenderer })),
+);
 
 // ─── Shared types ─────────────────────────────────────────────────────────
 
@@ -1041,14 +1045,25 @@ export function TaskDetailPage() {
       <div className="grid min-w-0 gap-6 lg:grid-cols-3">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-2">
           <h2 className="min-w-0 break-words text-lg font-semibold text-fg">任务流程图</h2>
-          <TaskGraphRenderer
-            graph={task.graph}
-            presets={presets}
-            progress={progress || {}}
-            selectedNodeId={selectedNodeId}
-            onNodeSelect={setSelectedNodeId}
-            height="60vh"
-          />
+          <Suspense
+            fallback={
+              <div
+                className="flex min-h-80 items-center justify-center rounded-lg border border-line bg-surface-sunken text-sm text-fg-subtle"
+                aria-busy="true"
+              >
+                正在加载任务流程图…
+              </div>
+            }
+          >
+            <LazyTaskGraphRenderer
+              graph={task.graph}
+              presets={presets}
+              progress={progress || {}}
+              selectedNodeId={selectedNodeId}
+              onNodeSelect={setSelectedNodeId}
+              height="60vh"
+            />
+          </Suspense>
           <p className="text-xs text-fg-subtle">
             点击任意节点查看具体进度。绿色路径 = 已点亮的任务点，存在一条从「开始」到「完成」的全亮路径即任务完成。
           </p>

@@ -36,6 +36,7 @@ import { TEACH_KIND_LABEL, TEACH_TYPE_NOUN, parseTeachBankPage, parseTeachKnowle
 import type { TeachBankItem, TeachKnowledgeCourse, TeachKnowledgeNode, TeachKnowledgeTree } from '../model';
 import { getJson, teachApi } from '../api';
 import type { TeachBankQuery } from '../api';
+import { armRowDrag, type RowDragCleanupRef } from './arm-row-drag';
 import { BankPreview } from './bank-preview';
 
 const TREE_FALLBACK = '课程加载失败';
@@ -138,8 +139,6 @@ function excludeIds(inPaper: ReadonlySet<number>, onlyNew: boolean): number[] {
   return [...inPaper].sort((left, right) => left - right);
 }
 
-const DRAG_ARM_PX = 4;
-
 function stopPointer(event: ReactPointerEvent<HTMLElement>) {
   event.stopPropagation();
 }
@@ -156,36 +155,6 @@ function dragStarter(
   return (event) => {
     handler(event);
   };
-}
-
-/** A click must not activate a drag: dnd-kit then swallows the next click for 50ms. */
-function armRowDrag(
-  event: ReactPointerEvent<HTMLElement>,
-  startDrag: ((event: ReactPointerEvent<HTMLElement>) => void) | null,
-) {
-  event.stopPropagation();
-  if (!startDrag) return;
-  const pointerId = event.pointerId;
-  const originX = event.clientX;
-  const originY = event.clientY;
-  const begin = () => {
-    window.removeEventListener('pointermove', onMove);
-    startDrag(event);
-  };
-  const onMove = (move: PointerEvent) => {
-    if (move.pointerId !== pointerId) return;
-    if (Math.hypot(move.clientX - originX, move.clientY - originY) <= DRAG_ARM_PX) return;
-    begin();
-  };
-  const onDone = (done: PointerEvent) => {
-    if (done.pointerId !== pointerId) return;
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onDone);
-    window.removeEventListener('pointercancel', onDone);
-  };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onDone);
-  window.addEventListener('pointercancel', onDone);
 }
 
 function courseOptions(courses: readonly TeachKnowledgeCourse[]): SimpleSelectOption[] {
@@ -268,6 +237,7 @@ function BankRow({
   inPaper,
   selected,
   locked,
+  dragCleanupRef,
   onToggle,
   onOpen,
   onAdd,
@@ -276,12 +246,18 @@ function BankRow({
   inPaper: boolean;
   selected: boolean;
   locked: boolean;
+  dragCleanupRef: RowDragCleanupRef;
   onToggle: (on: boolean) => void;
   onOpen: () => void;
   onAdd: () => void;
 }): JSX.Element {
   const canDrag = !locked && !inPaper;
   const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  const rowDragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    rowDragCleanup.current?.();
+    rowDragCleanup.current = null;
+  }, []);
   const { setNodeRef, setActivatorNodeRef, listeners, attributes } = useDraggable({
     id: `bank:${item.docId}`,
     disabled: !canDrag,
@@ -320,7 +296,7 @@ function BankRow({
         onPointerDown={(event) => {
           if (event.button !== 0) return;
           pointerStart.current = { x: event.clientX, y: event.clientY };
-          armRowDrag(event, canDrag ? dragStarter(listeners) : null);
+          rowDragCleanup.current = armRowDrag(event, canDrag ? dragStarter(listeners) : null, dragCleanupRef);
         }}
         onPointerUp={(event) => {
           const start = pointerStart.current;
@@ -425,8 +401,13 @@ export function BankPane({
   const shareSeq = useRef(0);
   const onItemsLoadedRef = useRef(onItemsLoaded);
   const onClearSelectionRef = useRef(onClearSelection);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   onItemsLoadedRef.current = onItemsLoaded;
   onClearSelectionRef.current = onClearSelection;
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
 
   const excluded = excludeIds(inPaper, onlyNew);
   const excludeKey = excluded.join(',');
@@ -893,6 +874,7 @@ export function BankPane({
                 inPaper={inPaper.has(item.docId)}
                 selected={selection.has(item.docId)}
                 locked={locked}
+                dragCleanupRef={dragCleanupRef}
                 onToggle={(on) => onToggleSelect(item.docId, on)}
                 onOpen={() => setPreviewDocId(item.docId)}
                 onAdd={() => addOne(item.docId, item)}

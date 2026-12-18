@@ -388,15 +388,6 @@ export function ProblemSubmitPage() {
         { label: title, href: problemDetailUrl },
         { label: '提交代码' },
       ];
-  // Simple mode reads krypton:ide-lang once and ignores later defaultLang changes.
-  // Seed the key before this render's editor mounts, and remount via key={lang}.
-  if (!isStructuredAnswer) {
-    try {
-      if (localStorage.getItem('krypton:ide-lang') !== lang) localStorage.setItem('krypton:ide-lang', lang);
-    } catch {
-      /* Highlighting falls back to defaultLang only when this key is unreadable. */
-    }
-  }
 
   return (
     <Page width="form">
@@ -481,9 +472,9 @@ export function ProblemSubmitPage() {
             </div>
           ) : (
             <KryptonIDE
-              key={lang}
               mode="simple"
               langs={availableLangs}
+              lang={lang}
               defaultLang={lang}
               value={code}
               onValueChange={setCode}

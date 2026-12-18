@@ -46,6 +46,7 @@ import {
   parsePastedProblemTokens,
   type ProblemOccurrence,
 } from '../practice-model';
+import { armRowDrag, type RowDragCleanupRef } from './arm-row-drag';
 
 type BankTab = 'search' | 'tree' | 'paste';
 type SourceFilter = TeachBankQuery['source'];
@@ -57,7 +58,6 @@ const LIST_FALLBACK = '加载题目失败';
 const TREE_FALLBACK = '课程加载失败';
 const PASTE_CONCURRENCY = 5;
 const MAX_SERVER_EXCLUDE = 500;
-const DRAG_ARM_PX = 4;
 
 interface PasteResolution {
   ready: TeachBankItem[];
@@ -114,35 +114,6 @@ function dragStarter(
   return (event) => {
     handler(event);
   };
-}
-
-function armRowDrag(
-  event: ReactPointerEvent<HTMLElement>,
-  startDrag: ((event: ReactPointerEvent<HTMLElement>) => void) | null,
-) {
-  event.stopPropagation();
-  if (!startDrag) return;
-  const pointerId = event.pointerId;
-  const originX = event.clientX;
-  const originY = event.clientY;
-  const begin = () => {
-    window.removeEventListener('pointermove', onMove);
-    startDrag(event);
-  };
-  const onMove = (move: PointerEvent) => {
-    if (move.pointerId !== pointerId) return;
-    if (Math.hypot(move.clientX - originX, move.clientY - originY) <= DRAG_ARM_PX) return;
-    begin();
-  };
-  const onDone = (done: PointerEvent) => {
-    if (done.pointerId !== pointerId) return;
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onDone);
-    window.removeEventListener('pointercancel', onDone);
-  };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onDone);
-  window.addEventListener('pointercancel', onDone);
 }
 
 function TreeRows({
@@ -214,6 +185,7 @@ function PracticeBankRow({
   otherOccurrences,
   selected,
   targetStageIndex,
+  dragCleanupRef,
   onToggle,
   onOpen,
   onAdd,
@@ -223,12 +195,18 @@ function PracticeBankRow({
   otherOccurrences: readonly ProblemOccurrence[];
   selected: boolean;
   targetStageIndex: number;
+  dragCleanupRef: RowDragCleanupRef;
   onToggle: (on: boolean) => void;
   onOpen: () => void;
   onAdd: () => void;
 }): JSX.Element {
   const canDrag = !inTargetStage;
   const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  const rowDragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    rowDragCleanup.current?.();
+    rowDragCleanup.current = null;
+  }, []);
   const { setNodeRef, setActivatorNodeRef, listeners, attributes } = useDraggable({
     id: `bank:${item.docId}`,
     disabled: !canDrag,
@@ -266,7 +244,7 @@ function PracticeBankRow({
         onPointerDown={(event) => {
           if (event.button !== 0) return;
           pointerStart.current = { x: event.clientX, y: event.clientY };
-          armRowDrag(event, canDrag ? dragStarter(listeners) : null);
+          rowDragCleanup.current = armRowDrag(event, canDrag ? dragStarter(listeners) : null, dragCleanupRef);
         }}
         onPointerUp={(event) => {
           const start = pointerStart.current;
@@ -391,7 +369,12 @@ export function PracticeBankPane({
   const cacheRef = useRef(new Map<number, TeachBankItem>());
   const listRequest = useRef(0);
   const onLoadedRef = useRef(onItemsLoaded);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   onLoadedRef.current = onItemsLoaded;
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
 
   const targetStageIndex = Math.max(1, stages.findIndex((stage) => stage.id === targetStageId) + 1);
   const objectiveKinds = TEACH_ALLOWED_KINDS.practice.filter(isBasicObjectiveKind);
@@ -928,6 +911,7 @@ export function PracticeBankPane({
                   otherOccurrences={others}
                   selected={selection.has(item.docId)}
                   targetStageIndex={targetStageIndex}
+                  dragCleanupRef={dragCleanupRef}
                   onToggle={(on) => onToggleSelect(item.docId, on)}
                   onOpen={() => onPreviewItem(item)}
                   onAdd={() => onAddItems([item])}

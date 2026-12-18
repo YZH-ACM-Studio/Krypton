@@ -418,6 +418,87 @@ function preloginBatchReachedTerminalState(batch: PreloginBatch): boolean {
   return batch.projection.items.every((item) => retryableStatuses.has(item.status) || (item.status === 'applied' && item.stage === 'page_ready'));
 }
 
+function sameNumberRecord(left: Record<string, number>, right: Record<string, number>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index];
+    if (!Object.hasOwn(right, key) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function samePreloginBatchContent(current: PreloginBatch, incoming: PreloginBatch): boolean {
+  if (
+    incoming.revision !== current.revision ||
+    incoming.updatedAt !== current.updatedAt ||
+    incoming.state !== current.state ||
+    incoming.ticketCount !== current.ticketCount ||
+    incoming.eventRevision !== current.eventRevision ||
+    incoming.publicationRevision !== current.publicationRevision
+  ) {
+    return false;
+  }
+  const currentProjection = current.projection;
+  const incomingProjection = incoming.projection;
+  if ((currentProjection?.projectionRevision || 0) !== (incomingProjection?.projectionRevision || 0)) {
+    return false;
+  }
+  if (Boolean(currentProjection) !== Boolean(incomingProjection)) {
+    return false;
+  }
+  if (currentProjection && incomingProjection) {
+    if (
+      currentProjection.requestId !== incomingProjection.requestId ||
+      currentProjection.batchId !== incomingProjection.batchId ||
+      currentProjection.dispatchStatus !== incomingProjection.dispatchStatus ||
+      currentProjection.items.length !== incomingProjection.items.length ||
+      !sameNumberRecord(currentProjection.summary, incomingProjection.summary)
+    ) {
+      return false;
+    }
+    for (let index = 0; index < currentProjection.items.length; index += 1) {
+      const left = currentProjection.items[index];
+      const right = incomingProjection.items[index];
+      if (
+        left.ticketId !== right.ticketId ||
+        left.endpointId !== right.endpointId ||
+        left.commandId !== right.commandId ||
+        left.status !== right.status ||
+        left.stage !== right.stage ||
+        left.failureReason !== right.failureReason
+      ) {
+        return false;
+      }
+    }
+  }
+  if (current.subjects.length !== incoming.subjects.length) return false;
+  for (let index = 0; index < current.subjects.length; index += 1) {
+    const left = current.subjects[index];
+    const right = incoming.subjects[index];
+    if (
+      left.ticketId !== right.ticketId ||
+      left.uid !== right.uid ||
+      left.studentRecordId !== right.studentRecordId ||
+      left.sourceSeatId !== right.sourceSeatId ||
+      left.bindingId !== right.bindingId ||
+      left.bindingRevision !== right.bindingRevision ||
+      left.endpointId !== right.endpointId ||
+      left.expiresAt !== right.expiresAt ||
+      left.state !== right.state ||
+      left.redeemedAt !== right.redeemedAt
+    ) {
+      return false;
+    }
+  }
+  if (current.retryableTicketIds.length !== incoming.retryableTicketIds.length) return false;
+  for (let index = 0; index < current.retryableTicketIds.length; index += 1) {
+    if (current.retryableTicketIds[index] !== incoming.retryableTicketIds[index]) return false;
+  }
+  return true;
+}
+
 export interface AssignmentCsvRow {
   boundUserId: number;
   studentId: string;
@@ -1949,6 +2030,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
             const incomingSubject = batch.subjects[index];
             if (currentSubject.state === 'redeemed' && incomingSubject?.state !== 'redeemed') return current;
           }
+          if (samePreloginBatchContent(current, batch)) return current;
         }
       } else {
         preloginBatchGenerationRef.current += 1;
@@ -2099,8 +2181,12 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
     }
   }, [eventId, path]);
 
+  const activePreloginBatchId = preloginBatch?.batchId ?? null;
+  const activePreloginState = preloginBatch?.state ?? null;
+  const activePreloginTerminal = preloginBatch ? preloginBatchReachedTerminalState(preloginBatch) : true;
+
   useEffect(() => {
-    if (!preloginBatch || preloginBatchReachedTerminalState(preloginBatch)) return;
+    if (!activePreloginBatchId || activePreloginTerminal) return;
     let current = true;
     let timer: number | null = null;
     const poll = async () => {
@@ -2109,11 +2195,13 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
         return;
       }
       try {
-        if (preloginBatch.state === 'dispatching') {
-          const resumed = await resumeDispatchingPrelogin(preloginBatch);
+        const latestBatch = preloginBatchRef.current;
+        if (!latestBatch || latestBatch.batchId !== activePreloginBatchId || preloginBatchReachedTerminalState(latestBatch)) return;
+        if (activePreloginState === 'dispatching') {
+          const resumed = await resumeDispatchingPrelogin(latestBatch);
           if (preloginBatchReachedTerminalState(resumed)) return;
         } else {
-          const batch = await loadPreloginBatch(preloginBatch.batchId);
+          const batch = await loadPreloginBatch(activePreloginBatchId);
           if (!batch || preloginBatchReachedTerminalState(batch)) return;
         }
       } catch (reason) {
@@ -2126,7 +2214,7 @@ function SeatAssignmentWorkspace({ eventId }: { eventId: string }) {
       current = false;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [loadPreloginBatch, preloginBatch, resumeDispatchingPrelogin]);
+  }, [activePreloginBatchId, activePreloginState, activePreloginTerminal, loadPreloginBatch, resumeDispatchingPrelogin]);
 
   const execute = useCallback(
     async (body: Record<string, unknown>): Promise<'blocked' | 'error' | 'ok'> => {

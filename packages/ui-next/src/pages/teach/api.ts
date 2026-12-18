@@ -26,7 +26,10 @@ async function readResponseJson(response: Response): Promise<unknown> {
   let raw: string;
   try {
     raw = await response.text();
-  } catch {
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && 'name' in error && error.name === 'AbortError') {
+      throw error;
+    }
     throw new Error(RESPONSE_PARSE_FAILED);
   }
   try {
@@ -48,8 +51,20 @@ async function requestJson(path: string, init: RequestInit, fallback: string): P
   return readResponseJson(response);
 }
 
-export function getJson<T = unknown>(path: string, fallback: string): Promise<T> {
-  return requestJson(path, { credentials: 'same-origin', headers: JSON_ACCEPT }, fallback) as Promise<T>;
+export function getJson<T = unknown>(
+  path: string,
+  fallback: string,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
+  return requestJson(
+    path,
+    {
+      credentials: 'same-origin',
+      headers: JSON_ACCEPT,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+    fallback,
+  ) as Promise<T>;
 }
 
 export async function postForm(path: string, body: URLSearchParams, fallback: string): Promise<Record<string, unknown>> {

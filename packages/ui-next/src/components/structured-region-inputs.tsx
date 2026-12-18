@@ -2,11 +2,57 @@ import type { ClientStructuredCodeSegment } from '@hydrooj/common';
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Input } from '@/components/ui/input';
 import { structuredCodeLanguageExtension } from '@/lib/structured-code-language';
+
+const REGION_EDITOR_THEME = EditorView.theme({
+  '&': { minHeight: '8rem', fontSize: '13px' },
+  '.cm-scroller': {
+    minHeight: '8rem',
+    maxHeight: '24rem',
+    overflow: 'auto',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  },
+  '.cm-content, .cm-gutter': { minHeight: '8rem' },
+  '.cm-content': { padding: '10px 0' },
+});
+
+function externalCodeInjectionExtensions(
+  prohibitExternalCodeInjection: boolean,
+  onExternalCodeInjectionRef: React.RefObject<() => void>,
+): Extension {
+  if (!prohibitExternalCodeInjection) return [];
+  return [
+    EditorView.domEventHandlers({
+      paste(event) {
+        event.preventDefault();
+        onExternalCodeInjectionRef.current();
+        return true;
+      },
+      beforeinput(event) {
+        if (event.inputType !== 'insertFromPaste' && event.inputType !== 'insertFromDrop') return false;
+        event.preventDefault();
+        onExternalCodeInjectionRef.current();
+        return true;
+      },
+      drop(event) {
+        event.preventDefault();
+        onExternalCodeInjectionRef.current();
+        return true;
+      },
+    }),
+    EditorState.changeFilter.of((transaction) => {
+      const prohibited =
+        transaction.docChanged &&
+        (transaction.isUserEvent('input.paste') || transaction.isUserEvent('input.drop') || transaction.isUserEvent('move.drop'));
+      if (prohibited) onExternalCodeInjectionRef.current();
+      return !prohibited;
+    }),
+  ];
+}
 
 function StructuredRegionCodeEditor({
   value,
@@ -28,13 +74,36 @@ function StructuredRegionCodeEditor({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
+  const onExternalCodeInjectionRef = useRef(onExternalCodeInjection);
   const syncingRef = useRef(false);
   onChangeRef.current = onChange;
+  onExternalCodeInjectionRef.current = onExternalCodeInjection;
+
+  const langCompartmentRef = useRef<Compartment | null>(null);
+  if (langCompartmentRef.current === null) langCompartmentRef.current = new Compartment();
+  const readOnlyCompartmentRef = useRef<Compartment | null>(null);
+  if (readOnlyCompartmentRef.current === null) readOnlyCompartmentRef.current = new Compartment();
+  const labelCompartmentRef = useRef<Compartment | null>(null);
+  if (labelCompartmentRef.current === null) labelCompartmentRef.current = new Compartment();
+  const injectionCompartmentRef = useRef<Compartment | null>(null);
+  if (injectionCompartmentRef.current === null) injectionCompartmentRef.current = new Compartment();
+
+  const latestConfigRef = useRef({ value, lang, readOnly, label, prohibitExternalCodeInjection });
+  latestConfigRef.current = { value, lang, readOnly, label, prohibitExternalCodeInjection };
+  const appliedLangRef = useRef(lang);
+  const appliedReadOnlyRef = useRef(readOnly);
+  const appliedLabelRef = useRef(label);
+  const appliedInjectionRef = useRef(prohibitExternalCodeInjection);
 
   useEffect(() => {
     if (!hostRef.current) return;
+    const initial = latestConfigRef.current;
+    appliedLangRef.current = initial.lang;
+    appliedReadOnlyRef.current = initial.readOnly;
+    appliedLabelRef.current = initial.label;
+    appliedInjectionRef.current = initial.prohibitExternalCodeInjection;
     const state = EditorState.create({
-      doc: value,
+      doc: initial.value,
       extensions: [
         lineNumbers(),
         history(),
@@ -43,54 +112,17 @@ function StructuredRegionCodeEditor({
         highlightActiveLine(),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         keymap.of([indentWithTab, ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap]),
-        structuredCodeLanguageExtension(lang),
-        EditorState.readOnly.of(readOnly),
-        EditorView.editable.of(!readOnly),
+        langCompartmentRef.current!.of(structuredCodeLanguageExtension(initial.lang)),
+        readOnlyCompartmentRef.current!.of([EditorState.readOnly.of(initial.readOnly), EditorView.editable.of(!initial.readOnly)]),
         EditorView.lineWrapping,
-        EditorView.contentAttributes.of({ 'aria-label': label }),
-        ...(prohibitExternalCodeInjection
-          ? [
-              EditorView.domEventHandlers({
-                paste(event) {
-                  event.preventDefault();
-                  onExternalCodeInjection();
-                  return true;
-                },
-                beforeinput(event) {
-                  if (event.inputType !== 'insertFromPaste' && event.inputType !== 'insertFromDrop') return false;
-                  event.preventDefault();
-                  onExternalCodeInjection();
-                  return true;
-                },
-                drop(event) {
-                  event.preventDefault();
-                  onExternalCodeInjection();
-                  return true;
-                },
-              }),
-              EditorState.changeFilter.of((transaction) => {
-                const prohibited =
-                  transaction.docChanged &&
-                  (transaction.isUserEvent('input.paste') || transaction.isUserEvent('input.drop') || transaction.isUserEvent('move.drop'));
-                if (prohibited) onExternalCodeInjection();
-                return !prohibited;
-              }),
-            ]
-          : []),
+        labelCompartmentRef.current!.of(EditorView.contentAttributes.of({ 'aria-label': initial.label })),
+        injectionCompartmentRef.current!.of(
+          externalCodeInjectionExtensions(initial.prohibitExternalCodeInjection, onExternalCodeInjectionRef),
+        ),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !syncingRef.current) onChangeRef.current(update.state.doc.toString());
         }),
-        EditorView.theme({
-          '&': { minHeight: '8rem', fontSize: '13px' },
-          '.cm-scroller': {
-            minHeight: '8rem',
-            maxHeight: '24rem',
-            overflow: 'auto',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-          },
-          '.cm-content, .cm-gutter': { minHeight: '8rem' },
-          '.cm-content': { padding: '10px 0' },
-        }),
+        REGION_EDITOR_THEME,
       ],
     });
     const view = new EditorView({ state, parent: hostRef.current });
@@ -99,7 +131,41 @@ function StructuredRegionCodeEditor({
       view.destroy();
       viewRef.current = null;
     };
-  }, [label, lang, onExternalCodeInjection, prohibitExternalCodeInjection, readOnly]);
+  }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || appliedLangRef.current === lang) return;
+    appliedLangRef.current = lang;
+    view.dispatch({ effects: langCompartmentRef.current!.reconfigure(structuredCodeLanguageExtension(lang)) });
+  }, [lang]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || appliedReadOnlyRef.current === readOnly) return;
+    appliedReadOnlyRef.current = readOnly;
+    view.dispatch({
+      effects: readOnlyCompartmentRef.current!.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+    });
+  }, [readOnly]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || appliedLabelRef.current === label) return;
+    appliedLabelRef.current = label;
+    view.dispatch({ effects: labelCompartmentRef.current!.reconfigure(EditorView.contentAttributes.of({ 'aria-label': label })) });
+  }, [label]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || appliedInjectionRef.current === prohibitExternalCodeInjection) return;
+    appliedInjectionRef.current = prohibitExternalCodeInjection;
+    view.dispatch({
+      effects: injectionCompartmentRef.current!.reconfigure(
+        externalCodeInjectionExtensions(prohibitExternalCodeInjection, onExternalCodeInjectionRef),
+      ),
+    });
+  }, [prohibitExternalCodeInjection]);
 
   useEffect(() => {
     const view = viewRef.current;

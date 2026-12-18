@@ -2,6 +2,49 @@ import { resolveUiLocale } from '../../ui-locale';
 
 export { resolveUiLocale };
 
+const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
+const MAX_FORMATTER_CACHE_SIZE = 64;
+
+type DateTimePreset = 'datetime' | 'shortDate';
+
+const dateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const relativeTimeFormatterCache = new Map<string, Intl.RelativeTimeFormat>();
+
+function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  if (cache.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function getDateTimeFormatter(locale: string, timeZone: string | undefined, preset: DateTimePreset): Intl.DateTimeFormat {
+  const resolvedLocale = resolveUiLocale(locale);
+  const resolvedTz = timeZone || DEFAULT_TIME_ZONE;
+  const key = `${resolvedLocale}|${resolvedTz}|${preset}`;
+  const cached = dateTimeFormatterCache.get(key);
+  if (cached) return cached;
+  const options: Intl.DateTimeFormatOptions =
+    preset === 'datetime'
+      ? { dateStyle: 'medium', timeStyle: 'short', timeZone: resolvedTz }
+      : { month: 'short', day: 'numeric', timeZone: resolvedTz };
+  const formatter = new Intl.DateTimeFormat(resolvedLocale, options);
+  setBoundedCacheEntry(dateTimeFormatterCache, key, formatter);
+  return formatter;
+}
+
+function getRelativeTimeFormatter(locale: string): Intl.RelativeTimeFormat {
+  const resolvedLocale = resolveUiLocale(locale);
+  const key = `${resolvedLocale}|none|relative-auto`;
+  const cached = relativeTimeFormatterCache.get(key);
+  if (cached) return cached;
+  const formatter = new Intl.RelativeTimeFormat(resolvedLocale, {
+    numeric: 'auto',
+  });
+  setBoundedCacheEntry(relativeTimeFormatterCache, key, formatter);
+  return formatter;
+}
+
 export function toDate(value: unknown) {
   if (!value) return null;
   if (value instanceof Date) return value;
@@ -13,20 +56,13 @@ export function toDate(value: unknown) {
 export function formatDateTime(value: unknown, locale: string, timeZone?: string) {
   const date = toDate(value);
   if (!date) return 'TBD';
-  return new Intl.DateTimeFormat(resolveUiLocale(locale), {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-    ...(timeZone ? { timeZone } : {}),
-  }).format(date);
+  return getDateTimeFormatter(locale, timeZone, 'datetime').format(date);
 }
 
-export function formatShortDate(value: unknown, locale: string) {
+export function formatShortDate(value: unknown, locale: string, timeZone?: string) {
   const date = toDate(value);
   if (!date) return 'TBD';
-  return new Intl.DateTimeFormat(resolveUiLocale(locale), {
-    month: 'short',
-    day: 'numeric',
-  }).format(date);
+  return getDateTimeFormatter(locale, timeZone, 'shortDate').format(date);
 }
 
 export function formatRelativeTime(value: unknown, locale: string) {
@@ -35,9 +71,7 @@ export function formatRelativeTime(value: unknown, locale: string) {
 
   const diffMs = date.getTime() - Date.now();
   const diffMinutes = Math.round(diffMs / 1000 / 60);
-  const relative = new Intl.RelativeTimeFormat(resolveUiLocale(locale), {
-    numeric: 'auto',
-  });
+  const relative = getRelativeTimeFormatter(locale);
 
   if (Math.abs(diffMinutes) < 60) return relative.format(diffMinutes, 'minute');
 

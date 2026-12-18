@@ -17,6 +17,7 @@ import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@/
 import { Button } from '@/components/ui/button';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import {
+  isAbortError,
   recordingPlaybackUrl,
   listContestRecordings,
   prepareBrowserDownload,
@@ -53,29 +54,31 @@ export function RecordingPlaybackDialog({ open, onOpenChange, contestId, student
 
   useEffect(() => {
     if (!open) return undefined;
+    const controller = new AbortController();
     let cancelled = false;
     setLoading(true);
     setItems(null);
     setErr(null);
     setDownloadError(null);
     setDeleteRecording(null);
-    listContestRecordings(contestId)
+    listContestRecordings(contestId, { signal: controller.signal })
       .then((rows) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setItems(rows);
         setLoading(false);
       })
-      .catch((e) => {
-        if (cancelled) return;
+      .catch((e: unknown) => {
+        if (cancelled || controller.signal.aborted || isAbortError(e)) return;
         if (e instanceof VigilOfflineError) {
           setErr('反作弊服务不可用，无法加载录屏。');
         } else {
-          setErr(e?.message || '加载录屏列表失败');
+          setErr(e instanceof Error && e.message ? e.message : '加载录屏列表失败');
         }
         setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [open, contestId, student.uid, student.examSessionId, student.machineId, reloadVersion]);
 

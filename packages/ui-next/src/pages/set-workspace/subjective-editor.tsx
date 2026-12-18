@@ -1,5 +1,5 @@
 import { Bold, Code, CodeXml, Heading3, Italic, List, Sigma, Table2 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from '@/components/markdown-renderer';
 import { Button } from '@/components/ui/button';
 import { MiniTabs } from '@/components/ui/mini-tabs';
@@ -28,6 +28,24 @@ const FORMATS = [
   { value: 'list', label: '无序列表', icon: List },
   { value: 'table', label: '对比表格', icon: Table2 },
 ] as const;
+
+const PREVIEW_DEBOUNCE_MS = 150;
+
+function countNonWhitespaceChars(text: string): number {
+  let count = 0;
+  for (const ch of text) {
+    if (!/\s/.test(ch)) count += 1;
+  }
+  return count;
+}
+
+function countLines(text: string): number {
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) lines += 1;
+  }
+  return lines;
+}
 
 function formatSelection(value: string, start: number, end: number, format: Format) {
   const selected = value.slice(start, end);
@@ -111,11 +129,17 @@ export function WorkspaceSubjectiveEditor({
   const textarea = useRef<HTMLTextAreaElement>(null);
   const selection = useRef<{ start: number; end: number } | null>(null);
   const sequence = useRef(0);
+  const previewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastLocalEdit = useRef<string | null>(value);
+  const previewValueRef = useRef(value);
   const [mode, setMode] = useState<EditorMode>('edit');
+  const [previewValue, setPreviewValue] = useState(value);
   const [expanded, setExpanded] = useState(false);
   const [snapshots, setSnapshots] = useState<Snapshot[]>(() => [
     { id: 'initial', value, kind: '进入页面', at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) },
   ]);
+  const netCharCount = useMemo(() => countNonWhitespaceChars(value), [value]);
+  const lineCount = useMemo(() => countLines(value), [value]);
   const remember = useCallback((text: string, kind: SnapshotKind) => {
     const snapshot: Snapshot = {
       id: `snapshot-${++sequence.current}`,
@@ -135,6 +159,23 @@ export function WorkspaceSubjectiveEditor({
     return () => window.clearTimeout(timer);
   }, [value, disabled, remember]);
   useEffect(() => {
+    clearTimeout(previewTimer.current);
+    if (mode === 'edit') return undefined;
+    if (previewValueRef.current === value) return undefined;
+    // Sync immediately on external value reset (e.g. switching questions); debounce local typing.
+    if (value !== lastLocalEdit.current) {
+      lastLocalEdit.current = value;
+      previewValueRef.current = value;
+      setPreviewValue(value);
+      return undefined;
+    }
+    previewTimer.current = setTimeout(() => {
+      previewValueRef.current = value;
+      startTransition(() => setPreviewValue(value));
+    }, PREVIEW_DEBOUNCE_MS);
+    return () => clearTimeout(previewTimer.current);
+  }, [mode, value]);
+  useEffect(() => {
     if (savedValue !== undefined && savedVersion !== undefined && savedVersion > 0) remember(savedValue, '已保存');
   }, [savedValue, savedVersion, remember]);
   useLayoutEffect(() => {
@@ -150,6 +191,7 @@ export function WorkspaceSubjectiveEditor({
     remember(value, '编辑快照');
     const edited = formatSelection(value, input.selectionStart, input.selectionEnd, format);
     selection.current = { start: edited.start, end: edited.end };
+    lastLocalEdit.current = edited.value;
     onChange(edited.value);
   };
   const restore = (id: string) => {
@@ -164,6 +206,7 @@ export function WorkspaceSubjectiveEditor({
       return;
     }
     selection.current = { start: snapshot.value.length, end: snapshot.value.length };
+    lastLocalEdit.current = snapshot.value;
     setMode('edit');
     onChange(snapshot.value);
   };
@@ -194,6 +237,11 @@ export function WorkspaceSubjectiveEditor({
             value={mode}
             onValueChange={(next) => {
               if (!disabled) remember(value, '编辑快照');
+              if (next !== 'edit') {
+                clearTimeout(previewTimer.current);
+                previewValueRef.current = value;
+                setPreviewValue(value);
+              }
               setMode(next);
             }}
             items={[
@@ -223,8 +271,10 @@ export function WorkspaceSubjectiveEditor({
             aria-label="主观题答案"
             className="h-full min-h-0 resize-none rounded-none border-0 font-mono shadow-none"
             onChange={(event) => {
-              if (!event.target.value && value) remember(value, '编辑快照');
-              onChange(event.target.value);
+              const nextValue = event.target.value;
+              if (!nextValue && value) remember(value, '编辑快照');
+              lastLocalEdit.current = nextValue;
+              onChange(nextValue);
             }}
             onBlur={() => {
               if (!disabled) remember(value, '编辑快照');
@@ -236,13 +286,13 @@ export function WorkspaceSubjectiveEditor({
             className={cn('min-h-0 min-w-0 overflow-auto p-4', mode === 'split' && 'border-t border-line md:border-t-0 md:border-l')}
             aria-label="答案预览"
           >
-            {value.trim() ? <MarkdownView content={value} /> : <p className="text-sm text-fg-subtle">输入答案后在这里预览。</p>}
+            {previewValue.trim() ? <MarkdownView content={previewValue} /> : <p className="text-sm text-fg-subtle">输入答案后在这里预览。</p>}
           </div>
         ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line bg-surface-sunken px-3 py-1.5 text-2xs text-fg-subtle">
-        <span className="tabular">{`净字数 ${[...value.replace(/\s/g, '')].length}`}</span>
-        <span className="tabular">{`行数 ${value.split('\n').length}`}</span>
+        <span className="tabular">{`净字数 ${netCharCount}`}</span>
+        <span className="tabular">{`行数 ${lineCount}`}</span>
         <SimpleSelect
           ariaLabel="恢复草稿快照"
           size="sm"

@@ -41,22 +41,41 @@ function errorDetail(e: unknown): string | undefined {
   return e instanceof Error ? e.message : undefined;
 }
 
+export function isAbortError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && error.name === 'AbortError';
+}
+
+function createAbortError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function assertNotAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw createAbortError();
+}
+
 function looksLikeUrl(v: string | null | undefined): boolean {
   if (!v || typeof v !== 'string') return false;
   return /^https?:\/\//i.test(v.trim());
 }
 
-async function getToken(): Promise<DashboardTokenResponse> {
+async function getToken(signal?: AbortSignal): Promise<DashboardTokenResponse> {
+  assertNotAborted(signal);
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached;
   let res: Response;
   try {
     res = await fetchHydroResponse('/api/admin/vigil/dashboard-token', {
       credentials: 'include',
       headers: { Accept: 'application/json' },
+      ...(signal ? { signal } : {}),
     });
   } catch (e) {
+    if (isAbortError(e) || signal?.aborted) {
+      throw isAbortError(e) ? e : createAbortError();
+    }
     throw new VigilOfflineError('token_failed', errorDetail(e));
   }
+  assertNotAborted(signal);
   if (!res.ok) {
     throw new VigilOfflineError('token_failed', await readHydroResponseError(res, 'OJ 访问令牌获取失败'));
   }
@@ -88,7 +107,10 @@ export class VigilHttpError extends Error {
 }
 
 async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-  const tk = await getToken();
+  const signal = init.signal ?? undefined;
+  assertNotAborted(signal);
+  const tk = await getToken(signal);
+  assertNotAborted(signal);
   const url = `${tk.vigilBaseUrl}${path}`;
   let res: Response;
   try {
@@ -101,6 +123,9 @@ async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Pr
       },
     });
   } catch (e) {
+    if (isAbortError(e) || signal?.aborted) {
+      throw isAbortError(e) ? e : createAbortError();
+    }
     // Reset cached token: maybe baseUrl changed.
     cached = null;
     throw new VigilOfflineError('network', errorDetail(e));
@@ -210,17 +235,29 @@ export async function listContestEvents(contestId: string, before?: VigilEventCu
   return { items, next };
 }
 
-export async function fetchApprovals(contestId?: string, includeResolved = true): Promise<VigilApproval[]> {
+export interface FetchApprovalsOptions {
+  signal?: AbortSignal;
+}
+
+export async function fetchApprovals(
+  contestId?: string,
+  includeResolved = true,
+  options: FetchApprovalsOptions = {},
+): Promise<VigilApproval[]> {
+  const { signal } = options;
   const page = (status: 'pending' | 'resolved', beforeId?: string) => {
+    assertNotAborted(signal);
     const query = new URLSearchParams({ status });
     if (contestId !== undefined) query.set('contestId', contestId);
     if (beforeId) query.set('beforeId', beforeId);
-    return vigilFetch<VigilApproval[]>(`/api/approvals?${query}`);
+    return vigilFetch<VigilApproval[]>(`/api/approvals?${query}`, signal ? { signal } : undefined);
   };
   const pending: VigilApproval[] = [];
   let before: string | undefined;
   for (;;) {
+    assertNotAborted(signal);
     const rows = await page('pending', before);
+    assertNotAborted(signal);
     pending.push(...rows);
     if (rows.length < 200) break;
     const next = rows.at(-1)?.id;
@@ -228,7 +265,9 @@ export async function fetchApprovals(contestId?: string, includeResolved = true)
     before = next;
   }
   if (!includeResolved) return pending;
+  assertNotAborted(signal);
   const recent = await page('resolved');
+  assertNotAborted(signal);
   const resolvedIds = new Set(recent.map((row) => row.id));
   return [...pending.filter((row) => !resolvedIds.has(row.id)), ...recent];
 }
@@ -620,12 +659,27 @@ export async function listStudentEvents(contestId: string, machineId: string, pa
   );
 }
 
-export async function listContestRecordings(contestId: string): Promise<VigilRecording[]> {
+export interface ListContestRecordingsOptions {
+  signal?: AbortSignal;
+  streamType?: string;
+}
+
+export async function listContestRecordings(
+  contestId: string,
+  options: ListContestRecordingsOptions = {},
+): Promise<VigilRecording[]> {
+  const { signal, streamType } = options;
   const result: VigilRecording[] = [];
   const seen = new Set<string>();
   const query = new URLSearchParams({ limit: '200' });
+  if (streamType) query.set('streamType', streamType);
   for (;;) {
-    const page = await vigilFetch<VigilRecording[]>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/recordings?${query}`);
+    assertNotAborted(signal);
+    const page = await vigilFetch<VigilRecording[]>(
+      `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/recordings?${query}`,
+      signal ? { signal } : undefined,
+    );
+    assertNotAborted(signal);
     if (!Array.isArray(page) || page.length > 200) throw new Error('录像列表分页响应无效，请重试。');
     for (const recording of page) {
       if (!recording?.recordingId || seen.has(recording.recordingId)) {

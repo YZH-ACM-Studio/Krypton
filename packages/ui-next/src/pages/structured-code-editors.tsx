@@ -134,6 +134,9 @@ interface TestdataFile {
   size?: number;
 }
 
+const EMPTY_VALUES: Record<string, string> = {};
+const NOOP = () => {};
+
 function validSourceRange(source: string, range: Pick<RegionMeta, 'startLine' | 'endLine'>) {
   return range.startLine >= 0 && range.endLine > range.startLine && range.endLine <= source.split('\n').length;
 }
@@ -328,6 +331,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   });
   const [completionIssues, setCompletionIssues] = useState<StructuredCodeCompletionIssue[]>([]);
   const [activeStage, setActiveStage] = useState<StructuredAuthorStage>('metadata');
+  const [previewOpen, setPreviewOpen] = useState(false);
   const stages = useMemo<{ id: StructuredAuthorStage; label: string }[]>(
     () =>
       draftCreation
@@ -403,8 +407,9 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   useEffect(() => {
     if (!stages.some((stage) => stage.id === activeStage)) setActiveStage('metadata');
   }, [activeStage, stages]);
+  const previewVisible = activeStage === 'template' && previewOpen;
   const previewSurface = useMemo<ClientStructuredCodeSegment[]>(() => {
-    if (structureBlocked) return [];
+    if (!previewVisible || structureBlocked) return [];
     try {
       return buildClientStructuredCodeSurface({
         source,
@@ -421,7 +426,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     } catch {
       return [];
     }
-  }, [publicRanges, regions, source, structureBlocked]);
+  }, [previewVisible, publicRanges, regions, source, structureBlocked]);
   const dirtyState = useFormDirtyState(formRef, JSON.stringify({ structuredConfig, antiAiMarkers }));
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || uploading || saving || cloning || deleting);
   const statementGuard = useProblemStatementGuard(data.statementWriteGuard);
@@ -1014,24 +1019,30 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                     {!regions.length ? <p className="text-sm text-fg-muted">尚未设置作答区域。</p> : null}
                   </section>
 
-                  <details className="rounded-lg border border-line p-4">
+                  <details
+                    open={previewOpen}
+                    onToggle={(event) => setPreviewOpen(event.currentTarget.open)}
+                    className="rounded-lg border border-line p-4"
+                  >
                     <summary className="min-h-12 cursor-pointer text-sm font-semibold">查看学生安全预览</summary>
-                    <div className="mt-3 min-w-0">
-                      {structureBlocked ? (
-                        <p role="alert" className="break-words rounded-lg border border-danger-line p-3 text-sm text-danger-fg">
-                          请先设置至少一个有效作答区，并修复失效或交叠区间。
-                        </p>
-                      ) : (
-                        <StructuredRegionInputs
-                          surface={previewSurface}
-                          values={{}}
-                          onChange={() => {}}
-                          lang={lang}
-                          singleLine={kind === 'program_fill'}
-                          readOnly
-                        />
-                      )}
-                    </div>
+                    {previewVisible ? (
+                      <div className="mt-3 min-w-0">
+                        {structureBlocked ? (
+                          <p role="alert" className="break-words rounded-lg border border-danger-line p-3 text-sm text-danger-fg">
+                            请先设置至少一个有效作答区，并修复失效或交叠区间。
+                          </p>
+                        ) : (
+                          <StructuredRegionInputs
+                            surface={previewSurface}
+                            values={EMPTY_VALUES}
+                            onChange={NOOP}
+                            lang={lang}
+                            singleLine={kind === 'program_fill'}
+                            readOnly
+                          />
+                        )}
+                      </div>
+                    ) : null}
                   </details>
                   </div>
                 </fieldset>

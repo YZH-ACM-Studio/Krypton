@@ -218,11 +218,12 @@ export function AvatarUpload({
   const handleCroppedBlob = async (blob: Blob) => {
     setBusy(true);
     setErrorMsg(null);
+    let uppy: Uppy | null = null;
     try {
       // Hand off to a one-shot Uppy instance so XHR mechanics (CSRF, retry,
       // progress) are handled the same way as multi-file uploads.
-      const uppy = new Uppy({
-        autoProceed: true,
+      uppy = new Uppy({
+        autoProceed: false,
         restrictions: { maxFileSize: 8 * 1024 * 1024, maxNumberOfFiles: 1 },
       }).use(XHRUpload, {
         endpoint,
@@ -256,6 +257,7 @@ export function AvatarUpload({
     } catch (e) {
       setErrorMsg(uploadErrorMessage(e));
     } finally {
+      uppy?.destroy();
       setBusy(false);
     }
   };

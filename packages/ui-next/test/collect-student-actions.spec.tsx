@@ -40,9 +40,9 @@ describe('student file collection', () => {
     const user = userEvent.setup();
     show();
     expect(screen.getByText(/单文件上限 1\.00 MB/)).toBeVisible();
-    expect(screen.getByLabelText('upload_file')).toHaveTextContent(`${MiB * 3 / 4}/1`);
+    expect(await screen.findByLabelText('upload_file')).toHaveTextContent(`${MiB * 3 / 4}/1`);
     await user.click(screen.getByRole('button', { name: '替换' }));
-    expect(screen.getByLabelText('replace_file')).toHaveTextContent(`${MiB}/1`);
+    expect(await screen.findByLabelText('replace_file')).toHaveTextContent(`${MiB}/1`);
   });
 
   it('only allows replacement at the file count limit', async () => {
@@ -50,7 +50,7 @@ describe('student file collection', () => {
     show({ maxFiles: 1, maxTotalBytes: 2 * MiB });
     expect(screen.queryByLabelText('upload_file')).toBeNull();
     await user.click(screen.getByRole('button', { name: '替换' }));
-    expect(screen.getByLabelText('replace_file')).toHaveTextContent(`${MiB}/1`);
+    expect(await screen.findByLabelText('replace_file')).toHaveTextContent(`${MiB}/1`);
   });
 
   it('stops confirmation and deletion from overlapping', async () => {

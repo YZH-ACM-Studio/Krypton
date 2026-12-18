@@ -5,7 +5,7 @@
  *   - collect_main.html    → CollectListPage
  *   - collect_detail.html  → CollectDetailPage
  */
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   ChevronRight,
   Clock,
@@ -14,8 +14,7 @@ import {
   Lock,
   Trash2,
 } from 'lucide-react';
-import { FileUploader } from '@/components/uploader';
-import { MarkdownView } from '@/components/markdown-renderer';
+import type { FileUploaderProps } from '@/components/uploader';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -42,6 +41,17 @@ import {
 
 type CollectListTab = 'pending' | 'submitted' | 'closed';
 type CountdownTone = 'info' | 'warning' | 'danger' | 'muted';
+
+const LazyFileUploader = lazy(() => import('@/components/uploader').then((mod) => ({ default: mod.FileUploader })));
+const LazyMarkdownView = lazy(() => import('@/components/markdown-renderer').then((mod) => ({ default: mod.MarkdownView })));
+
+function FileUploader(props: FileUploaderProps) {
+  return (
+    <Suspense fallback={<div className="min-h-24 rounded-md border border-dashed border-line bg-surface-sunken" aria-busy="true" />}>
+      <LazyFileUploader {...props} />
+    </Suspense>
+  );
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
@@ -636,7 +646,9 @@ export function CollectDetailPage() {
 
       {data.description.trim() ? (
         <Panel title="说明">
-          <MarkdownView content={data.description} />
+          <Suspense fallback={<p className="text-sm text-fg-subtle" aria-busy="true">正在加载说明…</p>}>
+            <LazyMarkdownView content={data.description} />
+          </Suspense>
         </Panel>
       ) : null}
 

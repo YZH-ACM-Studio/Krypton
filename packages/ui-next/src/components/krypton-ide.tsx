@@ -503,6 +503,8 @@ function SettingsDialog({
 export interface KryptonIDEProps {
   /** Available language IDs (from problem config) */
   langs: string[];
+  /** Controlled selected language. Overrides internal language state and skips global language persistence. */
+  lang?: string;
   /** Initial selected language */
   defaultLang?: string;
   /** Initial source code */
@@ -610,6 +612,7 @@ function IdeCursorStatus({
 
 export function KryptonIDE({
   langs,
+  lang,
   defaultLang,
   defaultCode = '',
   submitUrl,
@@ -669,9 +672,10 @@ export function KryptonIDE({
   const pollTokenRef = useRef(0);
 
   /* ── state ── */
+  const isControlledLang = lang !== undefined || isSimple;
   const langKey = draftStorage && cacheKey ? `krypton:code-lang:${cacheKey}` : LANG_KEY;
   const [selectedLang, setSelectedLang] = useState(() => {
-    if (!isReadOnly) {
+    if (!isReadOnly && !isControlledLang) {
       try {
         const saved = (draftStorage ?? localStorage).getItem(langKey);
         if (saved && (langs.length === 0 || langs.includes(saved))) return saved;
@@ -679,8 +683,15 @@ export function KryptonIDE({
         /* empty */
       }
     }
-    return isReadOnly ? resolveReadOnlyCodeLanguage(defaultLang, langs) : defaultLang || langs[0] || 'cc.cc17';
+    return isReadOnly
+      ? resolveReadOnlyCodeLanguage(lang ?? defaultLang, langs)
+      : lang || defaultLang || langs[0] || 'cc.cc17';
   });
+  const activeLang = isReadOnly
+    ? resolveReadOnlyCodeLanguage(lang ?? defaultLang, langs)
+    : isControlledLang
+      ? lang || defaultLang || langs[0] || 'cc.cc17'
+      : selectedLang;
   const [showSettings, setShowSettings] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -709,28 +720,21 @@ export function KryptonIDE({
 
   /* ── persist selected language ── */
   useEffect(() => {
-    if (isReadOnly) return;
+    if (isReadOnly || isControlledLang) return;
     try {
       (draftStorage ?? localStorage).setItem(langKey, selectedLang);
     } catch {
       /* empty */
     }
-  }, [draftStorage, isReadOnly, langKey, selectedLang]);
-
-  /* A read-only record owns its language. Never reuse the author's cached
-   * IDE choice, and update highlighting when another record opens. */
-  useEffect(() => {
-    if (!isReadOnly) return;
-    setSelectedLang(resolveReadOnlyCodeLanguage(defaultLang, langs));
-  }, [defaultLang, isReadOnly, langs]);
+  }, [draftStorage, isControlledLang, isReadOnly, langKey, selectedLang]);
 
   /* ── helpers ── */
   const codeCacheKey =
-    !isReadOnly && cacheKey ? `krypton:code:${cacheKey}${isolateDraftByLanguage ? `:${encodeURIComponent(selectedLang)}` : ''}` : null;
+    !isReadOnly && cacheKey ? `krypton:code:${cacheKey}${isolateDraftByLanguage ? `:${encodeURIComponent(activeLang)}` : ''}` : null;
   codeCacheKeyRef.current = codeCacheKey;
   const previousCodeCacheKey = useRef(codeCacheKey);
   const getCode = useCallback(() => viewRef.current?.state.doc.toString() || '', []);
-  const getLang = useCallback(() => selectedLang, [selectedLang]);
+  const getLang = useCallback(() => activeLang, [activeLang]);
   const resolvePretestRecordUrl = useCallback(
     (rid: string, fallback?: string) => {
       if (pretestRecordUrlTemplate) {
@@ -749,7 +753,7 @@ export function KryptonIDE({
   }, []);
 
   /* ── CodeMirror extensions ── */
-  const langEntry = getLangEntry(selectedLang);
+  const langEntry = getLangEntry(activeLang);
   const langGrammar = langEntry.grammar;
   const extensions = useMemo((): Extension[] => {
     return [
@@ -1163,12 +1167,12 @@ export function KryptonIDE({
       setSubmitting(true);
       setSubmitError('');
       try {
-        await onSubmit(selectedLang, code);
+        await onSubmit(activeLang, code);
       } catch (error) {
         const message = error instanceof Error && error.message ? error.message : '提交失败，请检查网络后重试';
         setSubmitError(message);
         console.error('Problem submission failed', {
-          language: selectedLang,
+          language: activeLang,
           error,
         });
       } finally {
@@ -1187,7 +1191,7 @@ export function KryptonIDE({
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
-          lang: selectedLang,
+          lang: activeLang,
           code,
           ...(contestId ? { tid: contestId } : {}),
           ...(examShell ? { examShell: true } : {}),
@@ -1208,7 +1212,7 @@ export function KryptonIDE({
         const entry: RecordEntry = {
           rid,
           url,
-          lang: selectedLang,
+          lang: activeLang,
           status: 20,
           timestamp: Date.now(),
         };
@@ -1226,7 +1230,7 @@ export function KryptonIDE({
       setSubmitError(message);
       console.error('Problem submission failed', {
         submitUrl,
-        language: selectedLang,
+        language: activeLang,
         error,
       });
     } finally {
@@ -1234,7 +1238,7 @@ export function KryptonIDE({
     }
   }, [
     submitUrl,
-    selectedLang,
+    activeLang,
     getCode,
     isReadOnly,
     onSubmit,
@@ -1342,7 +1346,7 @@ export function KryptonIDE({
 
   const handleLanguageChange = useCallback(
     (next: string) => {
-      if (next === selectedLang) return;
+      if (next === activeLang) return;
       if (isolateDraftByLanguage && codeCacheKey) {
         clearTimeout(cacheTimer.current);
         try {
@@ -1351,10 +1355,10 @@ export function KryptonIDE({
           /* The existing IDE cache is best-effort; submit remains available. */
         }
       }
-      setSelectedLang(next);
+      if (!isControlledLang) setSelectedLang(next);
       onLanguageChange?.(next);
     },
-    [codeCacheKey, draftStorage, getCode, isolateDraftByLanguage, onLanguageChange, selectedLang],
+    [activeLang, codeCacheKey, draftStorage, getCode, isControlledLang, isolateDraftByLanguage, onLanguageChange],
   );
 
   /* ── Derived values ── */
@@ -1381,7 +1385,7 @@ export function KryptonIDE({
           className="min-w-0 flex-1"
           viewportClassName="px-2 py-1 [&>div]:items-center [&>div]:gap-1"
         >
-          <LanguageMenu langs={availableLangs} selectedLang={selectedLang} label={langLabel} onSelect={handleLanguageChange} />
+          <LanguageMenu langs={availableLangs} selectedLang={activeLang} label={langLabel} onSelect={handleLanguageChange} />
 
           {/* Pretest toggle + Run */}
           {canPretest && (pretestUrl || submitUrl) && (
@@ -1419,7 +1423,7 @@ export function KryptonIDE({
               variant="secondary"
               onClick={() =>
                 onSendToTeammates({
-                  language: selectedLang,
+                  language: activeLang,
                   code: viewRef.current?.state.doc.toString() || '',
                 })
               }

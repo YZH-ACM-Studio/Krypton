@@ -6,7 +6,7 @@
  *   - CF / 牛客 charts consume server `externalRatingHistory` only (no browser fetch)
  */
 import { isRecord } from '@hydrooj/common';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getInstanceByDom } from 'echarts/core';
 import {
   Activity,
@@ -366,69 +366,87 @@ function readExternalRatingHistoryBySite(raw: unknown): ExternalRatingHistoryByS
   };
 }
 
-function readTooltipRating(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (Array.isArray(value) && typeof value[1] === 'number' && Number.isFinite(value[1])) return value[1];
-  return undefined;
+interface IndexedRatingPoint {
+  index: number;
+  timestamp: number;
 }
 
-function formatExternalRatingTooltip(raw: unknown, points: ExternalRatingHistoryPoint[]): string {
-  const item = Array.isArray(raw) ? raw[0] : raw;
-  if (!isRecord(item)) return '';
-  const index = typeof item.dataIndex === 'number' ? item.dataIndex : -1;
-  const point = index >= 0 && index < points.length ? points[index] : undefined;
-  const ratedAt = point?.ratedAt ?? (typeof item.axisValue === 'string' ? item.axisValue : '');
-  const rating = point?.rating ?? readTooltipRating(item.value);
+function formatExternalRatingPointTooltip(point: ExternalRatingHistoryPoint): string {
   const lines: string[] = [];
-  if (point?.contestName) lines.push(point.contestName);
-  if (ratedAt) lines.push(ratedAt);
-  lines.push(`Rating ${typeof rating === 'number' ? String(Math.round(rating)) : '—'}`);
+  if (point.contestName) lines.push(point.contestName);
+  if (point.ratedAt) lines.push(point.ratedAt);
+  lines.push(`Rating ${String(Math.round(point.rating))}`);
   return lines.join('\n');
 }
 
-function readProjectedRatingX(
-  chart: NonNullable<ReturnType<typeof getInstanceByDom>>,
-  point: ExternalRatingHistoryPoint,
-): number | undefined {
-  const projected: unknown = chart.convertToPixel({ seriesIndex: 0 }, [point.ratedAt, point.rating]);
-  if (!Array.isArray(projected)) return undefined;
-  const x: unknown = projected[0];
-  if (typeof x !== 'number' || !Number.isFinite(x)) return undefined;
-  return x;
+function buildIndexedRatingPoints(points: ExternalRatingHistoryPoint[]): IndexedRatingPoint[] {
+  const indexed: IndexedRatingPoint[] = [];
+  let isSorted = true;
+  let prevTimestamp = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < points.length; index += 1) {
+    const timestamp = Date.parse(points[index].ratedAt);
+    if (!Number.isFinite(timestamp)) continue;
+    if (timestamp < prevTimestamp) isSorted = false;
+    prevTimestamp = timestamp;
+    indexed.push({ index, timestamp });
+  }
+  if (!isSorted) {
+    indexed.sort((a, b) => a.timestamp - b.timestamp);
+  }
+  return indexed;
 }
 
-function nearestExternalRatingIndex(
+function nearestIndexedRatingPoint(indexed: readonly IndexedRatingPoint[], targetTimestamp: number): number | null {
+  if (indexed.length === 0 || !Number.isFinite(targetTimestamp)) return null;
+  let lo = 0;
+  let hi = indexed.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (indexed[mid].timestamp < targetTimestamp) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return indexed[0].index;
+  const prev = indexed[lo - 1];
+  const curr = indexed[lo];
+  return targetTimestamp - prev.timestamp <= curr.timestamp - targetTimestamp ? prev.index : curr.index;
+}
+
+function readConvertedRatingTimestamp(
   chart: NonNullable<ReturnType<typeof getInstanceByDom>>,
   pixelX: number,
-  points: ExternalRatingHistoryPoint[],
-): number | null {
-  let best = -1;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (let index = 0; index < points.length; index += 1) {
-    const x = readProjectedRatingX(chart, points[index]);
-    if (x === undefined) continue;
-    const distance = Math.abs(x - pixelX);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = index;
-    }
+): number | undefined {
+  let converted: unknown;
+  try {
+    converted = chart.convertFromPixel({ seriesIndex: 0 }, [pixelX, 0]);
+  } catch {
+    return undefined;
   }
-  return best >= 0 ? best : null;
+  const x: unknown = Array.isArray(converted) ? converted[0] : converted;
+  if (typeof x === 'number' && Number.isFinite(x)) return x;
+  if (typeof x === 'string') {
+    const parsed = Date.parse(x);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 function externalRatingTipAt(
   host: HTMLElement,
   clientX: number,
   points: ExternalRatingHistoryPoint[],
+  indexed: readonly IndexedRatingPoint[],
 ): string | undefined {
+  if (indexed.length === 0) return undefined;
   const chartNode = host.querySelector('div');
   if (!(chartNode instanceof HTMLElement)) return undefined;
   const chart = getInstanceByDom(chartNode);
   if (!chart || chart.isDisposed()) return undefined;
   const pixelX = clientX - chartNode.getBoundingClientRect().left;
-  const index = nearestExternalRatingIndex(chart, pixelX, points);
-  if (index === null) return undefined;
-  const text = formatExternalRatingTooltip({ dataIndex: index }, points);
+  const targetTimestamp = readConvertedRatingTimestamp(chart, pixelX);
+  if (targetTimestamp === undefined) return undefined;
+  const index = nearestIndexedRatingPoint(indexed, targetTimestamp);
+  if (index === null || index < 0 || index >= points.length) return undefined;
+  const text = formatExternalRatingPointTooltip(points[index]);
   return text || undefined;
 }
 
@@ -438,7 +456,6 @@ function buildExternalRatingChartOption(points: ExternalRatingHistoryPoint[]): K
     tooltip: {
       trigger: 'axis',
       showContent: false,
-      formatter: (raw) => formatExternalRatingTooltip(raw, points),
     },
     xAxis: {
       type: 'time',
@@ -469,6 +486,8 @@ function buildExternalRatingChartOption(points: ExternalRatingHistoryPoint[]): K
   }
   return option;
 }
+
+const EMPTY_DAILY: Record<string, number> = {};
 
 function codeforcesProfileUrl(handle: string): string {
   return `https://codeforces.com/profile/${encodeURIComponent(handle)}`;
@@ -632,7 +651,7 @@ export function UserDetailPage() {
         </div>
       ) : null}
 
-      <ActivityHeatmap daily={data.daily || {}} />
+      <ActivityHeatmap daily={data.daily || EMPTY_DAILY} />
 
       <div className="grid w-full min-w-0 gap-6 xl:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-6">
@@ -792,6 +811,22 @@ function ExternalRatingSiteBlock({
 }) {
   const [ratingTip, setRatingTip] = useState('');
   const chartOption = useMemo(() => buildExternalRatingChartOption(history), [history]);
+  const indexedHistory = useMemo(() => buildIndexedRatingPoints(history), [history]);
+  const historyStateRef = useRef({ history, indexedHistory });
+  historyStateRef.current = { history, indexedHistory };
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<{ host: HTMLElement; clientX: number } | null>(null);
+
+  const cancelPendingHover = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      window.cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingHoverRef.current = null;
+  }, []);
+
+  useEffect(() => cancelPendingHover, [cancelPendingHover, history]);
+
   const handle = view.handle;
   const fetchedAt = toDate(unwrapDateValue(view.fetchedAt));
   const profileHref = siteId === 'codeforces' && handle ? codeforcesProfileUrl(handle) : null;
@@ -837,11 +872,23 @@ function ExternalRatingSiteBlock({
           <div
             className="w-full min-w-0"
             onMouseMove={(event) => {
-              const next = externalRatingTipAt(event.currentTarget, event.clientX, history);
-              if (next === undefined) return;
-              setRatingTip((current) => (current === next ? current : next));
+              pendingHoverRef.current = { host: event.currentTarget, clientX: event.clientX };
+              if (hoverRafRef.current !== null) return;
+              hoverRafRef.current = window.requestAnimationFrame(() => {
+                hoverRafRef.current = null;
+                const pending = pendingHoverRef.current;
+                pendingHoverRef.current = null;
+                if (!pending) return;
+                const { history: currentHistory, indexedHistory: currentIndexed } = historyStateRef.current;
+                const next = externalRatingTipAt(pending.host, pending.clientX, currentHistory, currentIndexed);
+                if (next === undefined) return;
+                setRatingTip((current) => (current === next ? current : next));
+              });
             }}
-            onMouseLeave={() => setRatingTip('')}
+            onMouseLeave={() => {
+              cancelPendingHover();
+              setRatingTip('');
+            }}
           >
             <EChart
               option={chartOption}
@@ -885,55 +932,95 @@ function supportsOklchColorMix(): boolean {
 function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
   const colorMode = useColorMode();
   const hasColorMix = supportsOklchColorMix();
-  // Build the 53×7 grid backwards from "today" so the rightmost column
-  // contains the current day, with Sunday at row 0 and Saturday at row 6.
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const endDay = today.getTime();
+  const { columns, totalSubmissions, activeDays, monthLabelByCol } = useMemo(() => {
+    // Build the 53×7 grid backwards from "today" so the rightmost column
+    // contains the current day, with Sunday at row 0 and Saturday at row 6.
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const endDay = today.getTime();
 
-  // Align right column to a full Sun-Sat week by padding forward to Saturday.
-  const sat = new Date(today);
-  sat.setDate(today.getDate() + (6 - today.getDay()));
-  const totalDays = 53 * 7;
-  const startTs = sat.getTime() - (totalDays - 1) * 86400000;
+    // Align right column to a full Sun-Sat week by padding forward to Saturday.
+    const sat = new Date(today);
+    sat.setDate(today.getDate() + (6 - today.getDay()));
+    const totalDays = 53 * 7;
+    const startTs = sat.getTime() - (totalDays - 1) * 86400000;
 
-  const cells: Array<{ date: string; count: number; isFuture: boolean }> = [];
-  let totalSubmissions = 0;
-  let activeDays = 0;
-  const nonZeroCounts: number[] = [];
-  for (let i = 0; i < totalDays; i++) {
-    const d = new Date(startTs + i * 86400000);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const count = daily[key] || 0;
-    const isFuture = d.getTime() > endDay;
-    cells.push({ date: key, count, isFuture });
-    if (!isFuture && count > 0) {
-      totalSubmissions += count;
-      activeDays++;
-      nonZeroCounts.push(count);
+    const rawCells: Array<{ date: string; count: number; isFuture: boolean }> = [];
+    let submissions = 0;
+    let active = 0;
+    const nonZeroCounts: number[] = [];
+    for (let i = 0; i < totalDays; i += 1) {
+      const d = new Date(startTs + i * 86400000);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const count = daily[key] || 0;
+      const isFuture = d.getTime() > endDay;
+      rawCells.push({ date: key, count, isFuture });
+      if (!isFuture && count > 0) {
+        submissions += count;
+        active += 1;
+        nonZeroCounts.push(count);
+      }
     }
-  }
 
-  // Quartile thresholds for the 4 active buckets. Sort non-zero counts and
-  // pick 25/50/75 percentile boundaries. Falls back to [1,2,4,8] for tiny
-  // samples so empty / brand-new users still see a sensible scale.
-  function bucket(n: number): 0 | 1 | 2 | 3 | 4 {
-    if (n <= 0) return 0;
-    const sorted = nonZeroCounts.slice().sort((a, b) => a - b);
-    if (sorted.length < 4) {
-      if (n >= 8) return 4;
-      if (n >= 4) return 3;
-      if (n >= 2) return 2;
+    // Quartile thresholds for the 4 active buckets. Sort non-zero counts once and
+    // pick 25/50/75 percentile boundaries. Falls back to [1,2,4,8] for tiny
+    // samples so empty / brand-new users still see a sensible scale.
+    let thresholds: readonly [number, number, number] | null = null;
+    if (nonZeroCounts.length >= 4) {
+      nonZeroCounts.sort((a, b) => a - b);
+      thresholds = [
+        nonZeroCounts[Math.floor(nonZeroCounts.length * 0.25)],
+        nonZeroCounts[Math.floor(nonZeroCounts.length * 0.5)],
+        nonZeroCounts[Math.floor(nonZeroCounts.length * 0.75)],
+      ];
+    }
+
+    const bucket = (n: number): 0 | 1 | 2 | 3 | 4 => {
+      if (n <= 0) return 0;
+      if (thresholds === null) {
+        if (n >= 8) return 4;
+        if (n >= 4) return 3;
+        if (n >= 2) return 2;
+        return 1;
+      }
+      if (n >= thresholds[2]) return 4;
+      if (n >= thresholds[1]) return 3;
+      if (n >= thresholds[0]) return 2;
       return 1;
+    };
+
+    // Group by column (53 columns of 7 days each) with precomputed heat levels.
+    const cols: Array<Array<{ date: string; count: number; isFuture: boolean; level: 0 | 1 | 2 | 3 | 4 }>> = [];
+    for (let c = 0; c < 53; c += 1) {
+      const col: Array<{ date: string; count: number; isFuture: boolean; level: 0 | 1 | 2 | 3 | 4 }> = [];
+      for (let r = 0; r < 7; r += 1) {
+        const cell = rawCells[c * 7 + r];
+        col.push({ ...cell, level: cell.isFuture ? 0 : bucket(cell.count) });
+      }
+      cols.push(col);
     }
-    const q1 = sorted[Math.floor(sorted.length * 0.25)];
-    const q2 = sorted[Math.floor(sorted.length * 0.5)];
-    const q3 = sorted[Math.floor(sorted.length * 0.75)];
-    if (n >= q3) return 4;
-    if (n >= q2) return 3;
-    if (n >= q1) return 2;
-    return 1;
-  }
+
+    // Month labels — show the month name above the first column where it
+    // changes (only for full visible months, not partial). We also add a
+    // label for the very first column.
+    const labelsByCol = new Map<number, string>();
+    let lastMonth = -1;
+    cols.forEach((col, ci) => {
+      const firstDay = new Date(col[0].date);
+      const m = firstDay.getMonth();
+      if (m !== lastMonth) {
+        labelsByCol.set(ci, `${m + 1}月`);
+        lastMonth = m;
+      }
+    });
+
+    return {
+      columns: cols,
+      totalSubmissions: submissions,
+      activeDays: active,
+      monthLabelByCol: labelsByCol,
+    };
+  }, [daily]);
 
   function activityHeatStyle(level: 0 | 1 | 2 | 3 | 4): { className?: string; style?: { background: string } } {
     if (level === 0) return { className: 'bg-surface-active' };
@@ -947,24 +1034,6 @@ function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
     };
   }
 
-  // Group by column (53 columns of 7 days each).
-  const columns: Array<Array<(typeof cells)[number]>> = [];
-  for (let c = 0; c < 53; c++) columns.push(cells.slice(c * 7, c * 7 + 7));
-
-  // Month labels — show the month name above the first column where it
-  // changes (only for full visible months, not partial). We also add a
-  // label for the very first column.
-  const monthLabels: Array<{ col: number; label: string }> = [];
-  let lastMonth = -1;
-  columns.forEach((col, ci) => {
-    const firstDay = new Date(col[0].date);
-    const m = firstDay.getMonth();
-    if (m !== lastMonth) {
-      monthLabels.push({ col: ci, label: `${m + 1}月` });
-      lastMonth = m;
-    }
-  });
-
   return (
     <Panel
       title={<span className="inline-flex items-center gap-1.5"><Activity className="size-4 text-fg-subtle" />最近一年的提交活跃度</span>}
@@ -976,10 +1045,10 @@ function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
             <div className="w-6 shrink-0" />
             <div className="flex gap-0.5">
               {columns.map((_, ci) => {
-                const label = monthLabels.find((m) => m.col === ci);
+                const label = monthLabelByCol.get(ci);
                 return (
                   <div key={ci} className="w-3 shrink-0 text-left">
-                    {label ? <span className="whitespace-nowrap">{label.label}</span> : null}
+                    {label ? <span className="whitespace-nowrap">{label}</span> : null}
                   </div>
                 );
               })}
@@ -997,7 +1066,7 @@ function ActivityHeatmap({ daily }: { daily: Record<string, number> }) {
               {columns.map((col, ci) => (
                 <div key={ci} className="flex flex-col gap-0.5">
                   {col.map((cell, ri) => {
-                    const heat = cell.isFuture ? undefined : activityHeatStyle(bucket(cell.count));
+                    const heat = cell.isFuture ? undefined : activityHeatStyle(cell.level);
                     return (
                       <div
                         key={ri}

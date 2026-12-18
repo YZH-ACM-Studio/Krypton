@@ -1005,21 +1005,83 @@ export async function listRequestsForTeacher(domainId: string, actor: CollectAct
     return docs.filter((doc) => canViewCollect(actor, doc));
 }
 
-export async function listRequestsForStudent(domainId: string, uid: number): Promise<CollectRequestDoc[]> {
+function studentAudienceFilter(
+    student: UserbindStudentRecord | null | undefined,
+): Pick<Filter<CollectRequestDoc>, 'schoolId' | 'groupIds'> | null {
+    if (!student || student.schoolId == null) return null;
+    if (student.boundUserId != null && student.boundUserId < 2) return null;
+    const schoolId = student.schoolId instanceof ObjectId
+        ? student.schoolId
+        : typeof student.schoolId === 'string' && OBJECT_ID_RE.test(student.schoolId)
+            ? new ObjectId(student.schoolId)
+            : null;
+    if (!schoolId) return null;
+    const seen = new Set<string>();
+    const groupIds: ObjectId[] = [];
+    for (const raw of student.groupIds || []) {
+        const id = raw instanceof ObjectId
+            ? raw
+            : typeof raw === 'string' && OBJECT_ID_RE.test(raw)
+                ? new ObjectId(raw)
+                : null;
+        if (!id) continue;
+        const key = id.toHexString();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        groupIds.push(id);
+    }
+    if (!groupIds.length) return null;
+    return {
+        schoolId,
+        groupIds: { $in: groupIds },
+    };
+}
+
+export async function listRequestsAndSubmissionsForStudent(
+    domainId: string,
+    uid: number,
+): Promise<{ requests: CollectRequestDoc[]; submissions: CollectSubmissionDoc[] }> {
     assertDomainId(domainId);
-    if (!Number.isSafeInteger(uid) || uid < 2) return [];
-    const [requests, submissions, ub] = await Promise.all([
-        requestsColl.find({ domainId, status: { $in: ['published', 'closed'] } }).sort({ dueAt: 1, _id: 1 }).toArray(),
+    if (!Number.isSafeInteger(uid) || uid < 2) return { requests: [], submissions: [] };
+    const [submissions, student] = await Promise.all([
         submissionsColl.find({ domainId, uid }).toArray(),
-        userbindOrThrow(),
+        userbindOrThrow().then((ub) => ub.findStudentByUserId(domainId, uid)),
     ]);
-    if (!requests.length) return [];
+    const submittedRequestIds = submissions
+        .filter((row) => row.status === 'submitted')
+        .map((row) => row.requestId);
+    const audienceFilter = studentAudienceFilter(student);
+    const orClauses: Filter<CollectRequestDoc>[] = [];
+    if (submittedRequestIds.length) {
+        orClauses.push({ _id: { $in: submittedRequestIds } });
+    }
+    if (audienceFilter) {
+        orClauses.push(audienceFilter);
+    }
+    if (!orClauses.length) return { requests: [], submissions };
+    const filter: Filter<CollectRequestDoc> = {
+        domainId,
+        status: { $in: ['published', 'closed'] },
+        ...(orClauses.length === 1 ? orClauses[0] : { $or: orClauses }),
+    };
+    const requests = await requestsColl
+        .find(filter)
+        .sort({ dueAt: 1, _id: 1 })
+        .toArray();
+    if (!requests.length) return { requests: [], submissions };
     requests.forEach(collectKind);
-    const submittedIds = new Set(
-        submissions.filter((row) => row.status === 'submitted').map((row) => String(row.requestId)),
-    );
-    const student = await ub.findStudentByUserId(domainId, uid);
-    return requests.filter((request) => submittedIds.has(String(request._id)) || studentMatchesAudience(student, request));
+    const submittedIds = new Set(submittedRequestIds.map(String));
+    return {
+        requests: requests.filter(
+            (request) => submittedIds.has(String(request._id)) || studentMatchesAudience(student, request),
+        ),
+        submissions,
+    };
+}
+
+export async function listRequestsForStudent(domainId: string, uid: number): Promise<CollectRequestDoc[]> {
+    const { requests } = await listRequestsAndSubmissionsForStudent(domainId, uid);
+    return requests;
 }
 
 export async function listPendingForUser(domainId: string, uid: number): Promise<CollectRequestDoc[]> {
@@ -1028,16 +1090,23 @@ export async function listPendingForUser(domainId: string, uid: number): Promise
     const now = new Date();
     const ub = await userbindOrThrow();
     const student = await ub.findStudentByUserId(domainId, uid);
-    if (!student) return [];
+    const audienceFilter = studentAudienceFilter(student);
+    if (!audienceFilter) return [];
     const requests = await requestsColl
-        .find({ domainId, status: 'published', dueAt: { $gt: now } })
+        .find(
+            { domainId, status: 'published', dueAt: { $gt: now }, ...audienceFilter },
+            { projection: { _id: 1, kind: 1, title: 1, dueAt: 1, status: 1, schoolId: 1, groupIds: 1 } },
+        )
         .sort({ dueAt: 1, _id: 1 })
         .toArray();
     requests.forEach(collectKind);
     const open = requests.filter((request) => studentMatchesAudience(student, request));
     if (!open.length) return [];
     const submissions = await submissionsColl
-        .find({ domainId, uid, requestId: { $in: open.map((request) => request._id) } })
+        .find(
+            { domainId, uid, requestId: { $in: open.map((request) => request._id) }, status: 'submitted' },
+            { projection: { requestId: 1, status: 1 } },
+        )
         .toArray();
     const submitted = new Set(submissions.filter((row) => row.status === 'submitted').map((row) => String(row.requestId)));
     return open.filter((request) => !submitted.has(String(request._id)));

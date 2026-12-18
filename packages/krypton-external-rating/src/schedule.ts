@@ -31,9 +31,18 @@ function logStage(stage: string, detail: string, failed = false): void {
     else console.info(line);
 }
 
-function defaultSleep(ms: number): Promise<void> {
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
-        setTimeout(resolve, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener('abort', onAbort, { once: true });
     });
 }
 
@@ -49,7 +58,7 @@ export async function refreshExternalRatingBatch(
     if (!Number.isSafeInteger(gapMs) || gapMs < 0) {
         throw new TypeError('scheduled external rating gap must be a non-negative integer');
     }
-    const sleep = deps.sleep ?? defaultSleep;
+    const sleep = deps.sleep ?? ((ms: number) => defaultSleep(ms, deps.signal));
     let saved = 0;
     let failed = 0;
     let started = false;

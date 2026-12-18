@@ -69,9 +69,9 @@ export async function login(username: string, password: string): Promise<EPortal
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), EPORTAL_LOGIN_TIMEOUT_MS);
-    let response: Response;
+    let body: string;
     try {
-        response = await fetch(url, {
+        const response = await fetch(url, {
             method: 'POST',
             headers: {
                 Accept: '*/*',
@@ -83,23 +83,61 @@ export async function login(username: string, password: string): Promise<EPortal
             redirect: 'error',
             signal: controller.signal,
         });
+        if (response.status !== 200) {
+            await response.body?.cancel().catch(() => null);
+            throw new EPortalLoginError(`eportal login HTTP ${response.status}`, 'eportal_login_http');
+        }
+        body = await readBoundedText(response, MAX_LOGIN_BODY_CHARS);
     } catch (error) {
+        if (error instanceof EPortalLoginError) throw error;
         throw sanitizeNetworkError(error);
     } finally {
         clearTimeout(timer);
     }
-
-    if (response.status !== 200) {
-        throw new EPortalLoginError(`eportal login HTTP ${response.status}`, 'eportal_login_http');
-    }
-
-    let body: string;
-    try {
-        body = await response.text();
-    } catch (error) {
-        throw sanitizeNetworkError(error);
-    }
     return parseEportalLoginBody(body);
+}
+
+async function readBoundedText(response: Response, maxChars: number): Promise<string> {
+    const stream = response.body;
+    if (!stream || typeof stream.getReader !== 'function') {
+        const text = await response.text();
+        if (text.length > maxChars) {
+            throw new EPortalLoginError('eportal login response too large', 'eportal_login_too_large');
+        }
+        return text;
+    }
+    const reader = stream.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const chunks: string[] = [];
+    let totalChars = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+                const piece = decoder.decode(value, { stream: true });
+                totalChars += piece.length;
+                if (totalChars > maxChars) {
+                    throw new EPortalLoginError('eportal login response too large', 'eportal_login_too_large');
+                }
+                chunks.push(piece);
+            }
+        }
+        const tail = decoder.decode();
+        if (tail) {
+            totalChars += tail.length;
+            if (totalChars > maxChars) {
+                throw new EPortalLoginError('eportal login response too large', 'eportal_login_too_large');
+            }
+            chunks.push(tail);
+        }
+        return chunks.join('');
+    } catch (error) {
+        await reader.cancel().catch(() => null);
+        throw error;
+    } finally {
+        reader.releaseLock();
+    }
 }
 
 export function parseEportalLoginBody(body: string): EPortalLoginSuccess {

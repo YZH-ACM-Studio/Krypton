@@ -46,6 +46,8 @@
  * Timeout ~8s. No retries. No cookie/token logging.
  */
 
+import { sameExternalRatingHandle } from './types';
+
 export const NOWCODER_RATING_INDEX_URL = 'https://ac.nowcoder.com/acm/contest/rating-index';
 export const NOWCODER_RATING_HISTORY_URL = 'https://ac.nowcoder.com/acm/contest/rating-history';
 export const NOWCODER_RATING_INDEX_TIMEOUT_MS = 8000;
@@ -182,10 +184,6 @@ function decodeHtmlText(raw: string): string {
     });
 }
 
-function namesEqual(left: string, right: string): boolean {
-    return left.normalize('NFC').toLocaleLowerCase('en-US') === right.normalize('NFC').toLocaleLowerCase('en-US');
-}
-
 function normalizeName(name: string): string {
     if (typeof name !== 'string') {
         throwMalformed('', 'Nowcoder username must be a string');
@@ -248,7 +246,7 @@ function parseRatingRow(uid: string, rowInner: string, requestedName: string): {
         throwMalformed(requestedName, `Nowcoder rating row uid=${uid} rating is malformed`);
     }
 
-    if (!namesEqual(displayedName, requestedName)) return null;
+    if (!sameExternalRatingHandle('nowcoder', displayedName, requestedName)) return null;
     return { uid, rating };
 }
 

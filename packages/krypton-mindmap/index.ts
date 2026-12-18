@@ -26,13 +26,10 @@ export const mindmapModel = {
     listTeachKnowledgeSources,
 };
 
-export function apply(ctx: Context) {
+export async function apply(ctx: Context) {
+    await ensureIndexes();
     if ((global as any).Hydro?.model) (global as any).Hydro.model.mindmap = mindmapModel;
     applyHandlers(ctx);
-
-    ensureIndexes().catch((e) => {
-        console.error('[krypton-mindmap] ensureIndexes failed:', e);
-    });
     ctx.inject(['migration'], (c) => {
         c.migration.registerChannel('mindmap', migrationScripts);
     });

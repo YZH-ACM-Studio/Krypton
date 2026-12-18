@@ -165,6 +165,13 @@ const hydroojStub = {
     ValidationError,
     db: {
         collection(name: string) {
+            if (name === 'user') {
+                return {
+                    async createIndex() {
+                        return 'external_rating_handle_uid';
+                    },
+                };
+            }
             if (name !== 'externalRating.history') {
                 throw new Error(`unexpected collection ${name}`);
             }

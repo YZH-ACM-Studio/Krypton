@@ -114,51 +114,68 @@ export async function saveClassSigninConfig(
         throw new Error('Hydro.model.system.set is unavailable');
     }
 
+    const writes: Array<[string, unknown]> = [];
     if (patch.mode !== undefined) {
         if (patch.mode !== 'disabled' && patch.mode !== 'shadow' && patch.mode !== 'enabled') {
             throw new ValidationError('mode', null, localizedErrorText`无效的同步模式`);
         }
-        await system.set(CLASSSIGNIN_SETTING_KEYS.mode, patch.mode);
+        writes.push([CLASSSIGNIN_SETTING_KEYS.mode, patch.mode]);
     }
     if (patch.pushEnabled !== undefined) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pushEnabled, Boolean(patch.pushEnabled));
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pushEnabled, Boolean(patch.pushEnabled)]);
     }
     if (patch.baseUrl !== undefined) {
+        if (typeof patch.baseUrl !== 'string') {
+            throw new ValidationError('baseUrl', null, localizedErrorText`签到系统地址必须以 http:// 或 https:// 开头`);
+        }
         const url = patch.baseUrl.trim().replace(/\/+$/, '');
         if (url && !/^https?:\/\//i.test(url)) {
             throw new ValidationError('baseUrl', null, localizedErrorText`签到系统地址必须以 http:// 或 https:// 开头`);
         }
-        await system.set(CLASSSIGNIN_SETTING_KEYS.baseUrl, url);
+        writes.push([CLASSSIGNIN_SETTING_KEYS.baseUrl, url]);
     }
     if (patch.clearPullToken) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pullToken, '');
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pullToken, '']);
     } else if (typeof patch.pullToken === 'string' && patch.pullToken.trim()) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pullToken, patch.pullToken.trim());
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pullToken, patch.pullToken.trim()]);
     }
     if (patch.clearPushToken) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pushToken, '');
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pushToken, '']);
     } else if (typeof patch.pushToken === 'string' && patch.pushToken.trim()) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pushToken, patch.pushToken.trim());
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pushToken, patch.pushToken.trim()]);
     }
     if (patch.sourceInstanceId !== undefined) {
+        if (typeof patch.sourceInstanceId !== 'string') {
+            throw new ValidationError('sourceInstanceId', null, localizedErrorText`sourceInstanceId 必须是有效 UUID`);
+        }
         const val = patch.sourceInstanceId.trim();
         if (val && !UUID_RE.test(val)) {
             throw new ValidationError('sourceInstanceId', null, localizedErrorText`sourceInstanceId 必须是有效 UUID`);
         }
-        await system.set(CLASSSIGNIN_SETTING_KEYS.sourceInstanceId, val);
+        writes.push([CLASSSIGNIN_SETTING_KEYS.sourceInstanceId, val]);
     }
     if (patch.epoch !== undefined) {
+        if (typeof patch.epoch !== 'string') {
+            throw new ValidationError('epoch', null, localizedErrorText`epoch 必须是有效 UUID`);
+        }
         const val = patch.epoch.trim();
         if (val && !UUID_RE.test(val)) {
             throw new ValidationError('epoch', null, localizedErrorText`epoch 必须是有效 UUID`);
         }
-        await system.set(CLASSSIGNIN_SETTING_KEYS.epoch, val);
+        writes.push([CLASSSIGNIN_SETTING_KEYS.epoch, val]);
     }
     if (patch.tlsSpkiSha256 !== undefined) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.tlsSpkiSha256, patch.tlsSpkiSha256.trim());
+        if (typeof patch.tlsSpkiSha256 !== 'string') {
+            throw new ValidationError('tlsSpkiSha256');
+        }
+        writes.push([CLASSSIGNIN_SETTING_KEYS.tlsSpkiSha256, patch.tlsSpkiSha256.trim()]);
     }
     if (patch.pollIntervalSeconds !== undefined) {
-        await system.set(CLASSSIGNIN_SETTING_KEYS.pollIntervalSeconds, normalizePollInterval(patch.pollIntervalSeconds));
+        writes.push([CLASSSIGNIN_SETTING_KEYS.pollIntervalSeconds, normalizePollInterval(patch.pollIntervalSeconds)]);
+    }
+
+    for (const [key, value] of writes) {
+        await system.set(key, value);
     }
     return getClassSigninPublicConfig();
 }

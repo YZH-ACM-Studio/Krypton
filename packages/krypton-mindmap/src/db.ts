@@ -8,24 +8,31 @@ const logger = new Logger('mindmap.seed');
 export const nodesColl = db.collection<MindmapNode>('mindmap.nodes');
 export const mapsColl = db.collection<KnowledgeMapDoc>('mindmap.maps');
 
-let indexesEnsured = false;
+let ensureIndexesPromise: Promise<void> | null = null;
 
 export async function ensureIndexes(): Promise<void> {
-    if (indexesEnsured) return;
-    indexesEnsured = true;
-    await Promise.all([
-        nodesColl.createIndex({ mapId: 1, parentId: 1, order: 1, _id: 1 }),
-        nodesColl.createIndex({ mapId: 1, tags: 1 }),
-        nodesColl.createIndex(
-            { mapId: 1, parentId: 1 },
-            { unique: true, partialFilterExpression: { parentId: null }, name: 'mindmap_one_root_per_map' },
-        ),
-        nodesColl.createIndex(
-            { coursePins: 1 },
-            { partialFilterExpression: { coursePins: { $exists: true } }, name: 'mindmap_legacy_course_pins' },
-        ),
-        mapsColl.createIndex({ visibility: 1, title: 1, _id: 1 }),
-    ]);
+    if (!ensureIndexesPromise) {
+        const pending: Promise<void> = Promise.all([
+            nodesColl.createIndex({ mapId: 1, parentId: 1, order: 1, _id: 1 }),
+            nodesColl.createIndex({ mapId: 1, tags: 1 }),
+            nodesColl.createIndex(
+                { mapId: 1, parentId: 1 },
+                { unique: true, partialFilterExpression: { parentId: null }, name: 'mindmap_one_root_per_map' },
+            ),
+            nodesColl.createIndex(
+                { coursePins: 1 },
+                { partialFilterExpression: { coursePins: { $exists: true } }, name: 'mindmap_legacy_course_pins' },
+            ),
+            mapsColl.createIndex({ visibility: 1, title: 1, _id: 1 }),
+        ])
+            .then(() => undefined)
+            .catch((error) => {
+                if (ensureIndexesPromise === pending) ensureIndexesPromise = null;
+                throw error;
+            });
+        ensureIndexesPromise = pending;
+    }
+    return ensureIndexesPromise;
 }
 
 async function rollbackMapCreation(mapId: ObjectId, cause: unknown, context: string): Promise<never> {

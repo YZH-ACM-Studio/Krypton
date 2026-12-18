@@ -33,7 +33,7 @@ interface RequestRow {
 }
 
 const rows: RequestRow[] = [];
-const audienceCalls: Array<{ domainId: string; uid: number; schoolId: string; groupIds: string[] }> = [];
+const lookupCalls: Array<{ domainId: string; uid: number }> = [];
 const projections: Array<Record<string, number>> = [];
 
 function sameId(left: unknown, right: unknown): boolean {
@@ -116,16 +116,26 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (filename === queryPath && request === './model') {
         return {
-            async isAudienceMember(targetDomainId: string, uid: number, doc: { schoolId: ObjectId; groupIds: ObjectId[] }) {
-                audienceCalls.push({
-                    domainId: targetDomainId,
-                    uid,
-                    schoolId: String(doc.schoolId),
-                    groupIds: doc.groupIds.map(String),
-                });
-                return uid === 101
-                    && String(doc.schoolId) === String(schoolId)
-                    && doc.groupIds.some((id) => String(id) === String(groupId));
+            async userbindOrThrow() {
+                return {
+                    async findStudentByUserId(targetDomainId: string, uid: number) {
+                        lookupCalls.push({ domainId: targetDomainId, uid });
+                        if (uid === 101) {
+                            return { boundUserId: 101, schoolId, groupIds: [groupId] };
+                        }
+                        return null;
+                    },
+                };
+            },
+            studentMatchesAudience(
+                student: { boundUserId?: number | null; schoolId?: ObjectId; groupIds?: ObjectId[] } | null | undefined,
+                doc: { schoolId: ObjectId; groupIds: ObjectId[] },
+            ) {
+                if (!student || student.schoolId == null) return false;
+                if (student.boundUserId != null && student.boundUserId < 2) return false;
+                if (String(student.schoolId) !== String(doc.schoolId)) return false;
+                const want = new Set(doc.groupIds.map(String));
+                return (student.groupIds || []).some((id) => want.has(String(id)));
             },
         };
     }
@@ -175,7 +185,7 @@ function row(overrides: Partial<RequestRow> & Pick<RequestRow, '_id' | 'title' |
 
 beforeEach(() => {
     rows.splice(0, rows.length);
-    audienceCalls.splice(0, audienceCalls.length);
+    lookupCalls.splice(0, lookupCalls.length);
     projections.splice(0, projections.length);
     rows.push(
         row({ _id: inAudienceId, title: '在名单内', status: 'published' }),
@@ -200,13 +210,24 @@ beforeEach(() => {
 });
 
 describe('listByCourseChapter audience', () => {
-    it('projects schoolId and groupIds, then hides non-audience rows from students', async () => {
+    it('projects schoolId and groupIds, looks up the student once, and hides non-audience rows', async () => {
         const listed = await listByCourseChapter(domainId, courseId, 1, { viewer: viewer(101) });
         expect(projections[0]).to.include({ schoolId: 1, groupIds: 1 });
-        expect(audienceCalls.map((call) => call.uid)).to.deep.equal([101, 101, 101]);
+        expect(lookupCalls).to.deep.equal([{ domainId, uid: 101 }]);
         expect(listed.map((item) => item._id)).to.deep.equal([closedId.toHexString(), inAudienceId.toHexString()]);
         expect(listed.map((item) => item.title)).to.not.include('不在名单');
         expect(listed.map((item) => item.status)).to.not.include('draft');
+    });
+
+    it('returns empty when student is unbound or viewer id is invalid without N+1 lookups', async () => {
+        expect(await listByCourseChapter(domainId, courseId, 1, { viewer: viewer(999) })).to.deep.equal([]);
+        expect(lookupCalls).to.deep.equal([{ domainId, uid: 999 }]);
+        lookupCalls.length = 0;
+        expect(await listByCourseChapter(domainId, courseId, 1, { viewer: viewer(1) })).to.deep.equal([]);
+        expect(lookupCalls).to.deep.equal([]);
+        rows.length = 0;
+        expect(await listByCourseChapter(domainId, courseId, 1, { viewer: viewer(101) })).to.deep.equal([]);
+        expect(lookupCalls).to.deep.equal([]);
     });
 
     it('keeps every chapter request on the includeDraft manager path', async () => {
@@ -214,7 +235,7 @@ describe('listByCourseChapter audience', () => {
             includeDraft: true,
             viewer: viewer(10),
         });
-        expect(audienceCalls).to.deep.equal([]);
+        expect(lookupCalls).to.deep.equal([]);
         expect(listed.map((item) => item._id)).to.deep.equal([
             closedId.toHexString(),
             inAudienceId.toHexString(),
@@ -225,7 +246,7 @@ describe('listByCourseChapter audience', () => {
 
     it('keeps the published/closed list when no viewer is provided', async () => {
         const listed = await listByCourseChapter(domainId, courseId, 1);
-        expect(audienceCalls).to.deep.equal([]);
+        expect(lookupCalls).to.deep.equal([]);
         expect(listed.map((item) => item._id)).to.deep.equal([
             closedId.toHexString(),
             inAudienceId.toHexString(),
@@ -248,6 +269,24 @@ describe('listByCourse', () => {
         expect(listed.some((item) => item._id === courseLevelId.toHexString() && item.chapterId === null)).to.equal(true);
         const chapterOnly = await listByCourseChapter(domainId, courseId, 1);
         expect(chapterOnly.map((item) => item._id)).to.not.include(courseLevelId.toHexString());
+    });
+
+    it('looks up the student once across multiple course requests', async () => {
+        const courseLevelId = new ObjectId('66ba00000000000000000006');
+        rows.push(row({
+            _id: courseLevelId,
+            title: '整门课收集',
+            status: 'published',
+            courseRef: { courseId },
+            dueAt: new Date('2026-09-21T00:00:00.000Z'),
+        }));
+        const listed = await listByCourse(domainId, courseId, { viewer: viewer(101) });
+        expect(lookupCalls).to.deep.equal([{ domainId, uid: 101 }]);
+        expect(listed.map((item) => item._id)).to.deep.equal([
+            closedId.toHexString(),
+            inAudienceId.toHexString(),
+            courseLevelId.toHexString(),
+        ]);
     });
 });
 

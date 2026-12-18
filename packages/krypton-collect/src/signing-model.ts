@@ -380,6 +380,7 @@ export async function signingProgress(request: CollectRequestDoc) {
               .sort({ version: -1 })
               .toArray()
         : [];
+    const currentFileIds = new Set(submissions.flatMap((sub) => sub.currentFiles.map((ref) => ref.fileId)));
     const rows = audience.map((student) => {
         const sub = byStudent.get(String(student._id));
         return {
@@ -411,7 +412,7 @@ export async function signingProgress(request: CollectRequestDoc) {
             realName: file.signing.identity.realName,
             signedAt: file.signing.signedAt,
             version: file.version,
-            current: submissions.some((sub) => sub.currentFiles.some((ref) => ref.fileId === file.fileId)),
+            current: currentFileIds.has(file.fileId),
             left: !members.has(String(file.signing.identity.studentRecordId)),
         })),
     };
@@ -421,7 +422,17 @@ export async function acceptedSigningFile(domainId: string, id: ObjectId, actor:
     const request = await signingRequest(domainId, id);
     if (!canViewCollect(actor, request)) throw new CollectForbiddenError('无权下载签署文件');
     const file = await filesColl.findOne({ domainId, requestId: id, fileId });
-    if (!file || !(await submissionsColl.findOne({ domainId, requestId: id, 'signing.acceptedFileIds': fileId }))) throw new CollectNotFoundError();
+    if (
+        !file
+        || !(await submissionsColl.findOne({
+            ...(file.submissionId ? { _id: file.submissionId } : {}),
+            domainId,
+            requestId: id,
+            'signing.acceptedFileIds': fileId,
+        }))
+    ) {
+        throw new CollectNotFoundError();
+    }
     const meta = await StorageModel.getMeta(file.storagePath);
     if (!meta) throw new Error(`Signing asset missing: ${file.storagePath}`);
     if (meta.size !== file.size) throw new Error('Signing asset size mismatch');

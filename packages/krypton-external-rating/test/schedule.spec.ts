@@ -86,9 +86,27 @@ describe('scheduled external rating refresh', () => {
     });
 });
 
-function scheduleContext(find: () => AsyncIterable<unknown>) {
+function scheduleContext(
+    queryBatch: (filter: Record<string, unknown>, limit: number) => Promise<Array<{ _id: number; externalRating?: unknown }>>,
+) {
     let daily: () => void;
     let dispose: () => Promise<void>;
+    const find = (filter: Record<string, unknown>) => {
+        let batchLimit = Infinity;
+        const cursor = {
+            sort() {
+                return cursor;
+            },
+            limit(n: number) {
+                batchLimit = n;
+                return cursor;
+            },
+            toArray() {
+                return queryBatch(filter, batchLimit);
+            },
+        };
+        return cursor;
+    };
     const ctx = {
         on(event: string, callback: () => void) {
             if (event === 'task/daily') daily = callback;
@@ -104,19 +122,18 @@ const drain = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 describe('daily rating job', () => {
     it('lets the worker run due contests during a long refresh and coalesces duplicate daily events', async (t) => {
         t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
-        let scans = 0;
-        let rows = 0;
-        let closed = false;
-        const schedule = scheduleContext(async function* () {
-            scans += 1;
-            try {
-                for (let uid = 1; uid <= 601; uid++) {
-                    rows += 1;
-                    yield { _id: uid, externalRating: stateWithHandle(`user${uid}`) };
-                }
-            } finally {
-                closed = true;
-            }
+        const allUsers = Array.from({ length: 601 }, (_, idx) => ({
+            _id: idx + 1,
+            externalRating: stateWithHandle(`user${idx + 1}`),
+        }));
+        let batches = 0;
+        let fetchedRows = 0;
+        const schedule = scheduleContext(async (filter, limit) => {
+            batches += 1;
+            const gt = (filter._id as { $gt?: number } | undefined)?.$gt;
+            const slice = allUsers.filter((u) => gt === undefined || u._id > gt).slice(0, limit);
+            fetchedRows += slice.length;
+            return slice;
         });
         const actions: string[] = [];
         applyExternalRatingSchedule(schedule.ctx, async (uid, state) => {
@@ -136,22 +153,20 @@ describe('daily rating job', () => {
         t.mock.timers.tick(500);
         await drain();
         expect(actions).to.deep.equal(['0 rating 1 user1', '1000 rating 2 user2', '1500 unhide']);
-        expect(scans).to.equal(1);
-        expect(rows).to.be.lessThan(601);
+        expect(batches).to.equal(1);
+        expect(fetchedRows).to.equal(10);
         const stopping = schedule.dispose();
-        t.mock.timers.tick(1000);
         await Promise.all([stopping, consuming]);
-        expect(closed).to.equal(true);
         expect(actions).to.have.length(3);
     });
 
     it('reports a failed scan and allows the next daily job to start', async (t) => {
         const failed = t.mock.method(console, 'error', () => {});
         let scans = 0;
-        const schedule = scheduleContext(async function* () {
+        const schedule = scheduleContext(async () => {
             scans += 1;
             if (scans === 1) throw new Error('scan failed');
-            yield { _id: 7, externalRating: stateWithHandle('tourist') };
+            return [{ _id: 7, externalRating: stateWithHandle('tourist') }];
         });
         const refreshed: number[] = [];
         applyExternalRatingSchedule(schedule.ctx, async (uid, state) => {

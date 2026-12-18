@@ -175,12 +175,22 @@ describe('krypton-external-rating serializeHistoryForViewer', () => {
     });
 
     it('projects only the current account, respecting each site’s case rules', () => {
-        const switched = state(
+        const caseOnly = state(
             site({ handle: 'Tourist', rating: 3301, publicShow: true }),
             site({ handle: 'NC_User', rating: 1200, publicShow: true }),
         );
         for (const viewer of [STRANGER, SELF, TEACHER]) {
-            expect(serializeHistoryForViewer(history, switched, viewer)).to.deep.equal({
+            expect(serializeHistoryForViewer(history, caseOnly, viewer)).to.deep.equal({
+                codeforces: expectedCodeforcesHistory,
+                nowcoder: expectedNowcoderHistory,
+            });
+        }
+        const switchedAccount = state(
+            site({ handle: 'Tourist', rating: 3301, publicShow: true }),
+            site({ handle: 'other_nc_user', rating: 1200, publicShow: true }),
+        );
+        for (const viewer of [STRANGER, SELF, TEACHER]) {
+            expect(serializeHistoryForViewer(history, switchedAccount, viewer)).to.deep.equal({
                 codeforces: expectedCodeforcesHistory,
                 nowcoder: [],
             });

@@ -9,7 +9,7 @@ import { ObjectId } from 'hydrooj';
 import type { Filter } from 'mongodb';
 import { canViewCollect } from './auth';
 import { requestsColl } from './db';
-import { isAudienceMember } from './model';
+import { studentMatchesAudience, userbindOrThrow } from './model';
 import type { CollectRequestDoc, CollectRequestStatus } from './types';
 
 export interface CourseCollectRequestView {
@@ -62,21 +62,18 @@ function serializeCourseCollectRequest(doc: CollectRequestDoc, expectedChapterId
     };
 }
 
-export async function listByCourseChapter(
+async function queryCourseCollects(
     domainId: string,
-    courseId: ObjectId | string,
-    chapterId: number,
-    options: ListByCourseChapterOptions = {},
+    courseObjectId: ObjectId,
+    options: ListByCourseChapterOptions,
+    expectedChapterId?: number,
 ): Promise<CourseCollectRequestView[]> {
-    if (typeof domainId !== 'string' || !domainId) throw new TypeError('domainId is required');
-    if (!Number.isSafeInteger(chapterId)) throw new TypeError('chapterId must be a safe integer');
-    const courseObjectId = canonicalObjectId(courseId, 'courseId');
     const viewer = options.viewer;
     const includeDraft = options.includeDraft === true && !!viewer;
     const filter: Filter<CollectRequestDoc> = {
         domainId,
         'courseRef.courseId': courseObjectId,
-        'courseRef.chapterId': chapterId,
+        ...(expectedChapterId !== undefined ? { 'courseRef.chapterId': expectedChapterId } : {}),
         status: { $in: visibleStatuses(includeDraft) },
     };
     const docs = await requestsColl
@@ -102,13 +99,29 @@ export async function listByCourseChapter(
     // (viewer + published/closed) only see live-audience rows. No viewer keeps
     // the published/closed list unchanged.
     if (includeDraft || !viewer) {
-        return visible.map((doc) => serializeCourseCollectRequest(doc, chapterId));
+        return visible.map((doc) => serializeCourseCollectRequest(doc, expectedChapterId));
     }
-    const allowed: CollectRequestDoc[] = [];
-    for (const doc of visible) {
-        if (await isAudienceMember(domainId, viewer._id, doc)) allowed.push(doc);
+    if (!visible.length || !Number.isSafeInteger(viewer._id) || viewer._id < 2) {
+        return [];
     }
-    return allowed.map((doc) => serializeCourseCollectRequest(doc, chapterId));
+    const ub = await userbindOrThrow();
+    const student = await ub.findStudentByUserId(domainId, viewer._id);
+    if (!student) return [];
+    return visible
+        .filter((doc) => studentMatchesAudience(student, doc))
+        .map((doc) => serializeCourseCollectRequest(doc, expectedChapterId));
+}
+
+export async function listByCourseChapter(
+    domainId: string,
+    courseId: ObjectId | string,
+    chapterId: number,
+    options: ListByCourseChapterOptions = {},
+): Promise<CourseCollectRequestView[]> {
+    if (typeof domainId !== 'string' || !domainId) throw new TypeError('domainId is required');
+    if (!Number.isSafeInteger(chapterId)) throw new TypeError('chapterId must be a safe integer');
+    const courseObjectId = canonicalObjectId(courseId, 'courseId');
+    return queryCourseCollects(domainId, courseObjectId, options, chapterId);
 }
 
 export async function listByCourse(
@@ -118,40 +131,7 @@ export async function listByCourse(
 ): Promise<CourseCollectRequestView[]> {
     if (typeof domainId !== 'string' || !domainId) throw new TypeError('domainId is required');
     const courseObjectId = canonicalObjectId(courseId, 'courseId');
-    const viewer = options.viewer;
-    const includeDraft = options.includeDraft === true && !!viewer;
-    const filter: Filter<CollectRequestDoc> = {
-        domainId,
-        'courseRef.courseId': courseObjectId,
-        status: { $in: visibleStatuses(includeDraft) },
-    };
-    const docs = await requestsColl
-        .find(filter)
-        .sort({ dueAt: 1, _id: 1 })
-        .project<CollectRequestDoc>({
-            _id: 1,
-            title: 1,
-            dueAt: 1,
-            status: 1,
-            courseRef: 1,
-            ownerUid: 1,
-            collaboratorUids: 1,
-            schoolId: 1,
-            groupIds: 1,
-        })
-        .toArray();
-    const visible = docs.filter((doc) => doc.status !== 'draft' || (viewer && canViewCollect(viewer, {
-        ownerUid: doc.ownerUid,
-        collaboratorUids: doc.collaboratorUids || [],
-    })));
-    if (includeDraft || !viewer) {
-        return visible.map((doc) => serializeCourseCollectRequest(doc));
-    }
-    const allowed: CollectRequestDoc[] = [];
-    for (const doc of visible) {
-        if (await isAudienceMember(domainId, viewer._id, doc)) allowed.push(doc);
-    }
-    return allowed.map((doc) => serializeCourseCollectRequest(doc));
+    return queryCourseCollects(domainId, courseObjectId, options);
 }
 
 export async function existsByCourse(domainId: string, courseId: ObjectId | string): Promise<boolean> {

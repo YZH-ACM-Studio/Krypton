@@ -44,7 +44,7 @@ import {
     listPackEntries,
     listPendingForUser,
     listProgress,
-    listRequestsForStudent,
+    listRequestsAndSubmissionsForStudent,
     listRequestsForTeacher,
     listSubmittedCsvRows,
     nudgeUnsubmitted,
@@ -303,10 +303,12 @@ class CollectBaseHandler extends Handler {
 class CollectListHandler extends CollectBaseHandler {
     async get() {
         const domainId = domainIdOf(this);
-        const docs = await listRequestsForStudent(domainId, this.user._id);
-        const mine = await submissionsColl.find({ domainId, uid: this.user._id }).toArray();
+        const { requests: docs, submissions: mine } = await listRequestsAndSubmissionsForStudent(domainId, this.user._id);
         const byId = new Map(mine.map((row) => [String(row.requestId), row]));
-        const examCache: CollectExamGateCache = { completedByContest: new Map() };
+        const examCache: CollectExamGateCache = {
+            completedByContest: new Map(),
+            courseBindingByCourse: new Map(),
+        };
         const buildExamHref = (tid: { toHexString(): string }) => this.url('exam_mode_entry', { tid: tid.toHexString() });
         const examGates = await Promise.all(
             docs.map((doc) => resolveCollectExamGate(domainId, this.user._id, doc, examCache, buildExamHref)),

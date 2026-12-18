@@ -32,8 +32,11 @@ export interface CollectExamGateView {
     message?: string;
 }
 
+export type StoredCourseExamBinding = ReturnType<typeof tryReadStoredCourseExam>;
+
 export interface CollectExamGateCache {
     completedByContest: Map<string, Promise<CollectExamGateView>>;
+    courseBindingByCourse?: Map<string, Promise<StoredCourseExamBinding>>;
 }
 
 export interface CollectCourseExamCompletion {
@@ -106,6 +109,25 @@ async function loadCourseExamBinding(domainId: string, courseId: CollectCourseRe
     }
 }
 
+async function loadCourseExamBindingCached(
+    domainId: string,
+    courseId: CollectCourseRef['courseId'],
+    cache?: CollectExamGateCache,
+): Promise<StoredCourseExamBinding> {
+    if (!cache) return loadCourseExamBinding(domainId, courseId);
+    const byCourse = cache.courseBindingByCourse ?? (cache.courseBindingByCourse = new Map());
+    const courseIdStr = typeof courseId.toHexString === 'function' ? courseId.toHexString() : String(courseId);
+    const courseKey = `${domainId}:${courseIdStr}`;
+    const existing = byCourse.get(courseKey);
+    if (existing) return existing;
+    const pending: Promise<StoredCourseExamBinding> = loadCourseExamBinding(domainId, courseId).catch((error) => {
+        if (byCourse.get(courseKey) === pending) byCourse.delete(courseKey);
+        throw error;
+    });
+    byCourse.set(courseKey, pending);
+    return pending;
+}
+
 export async function resolveCollectExamGate(
     domainId: string,
     uid: number,
@@ -125,7 +147,7 @@ export async function resolveCollectExamGate(
         );
         return unboundGate();
     }
-    const binding = await loadCourseExamBinding(domainId, request.courseRef.courseId);
+    const binding = await loadCourseExamBindingCached(domainId, request.courseRef.courseId, cache);
     if (!binding) {
         logger.warn(
             'Collect exam gate unbound domain=%s request=%s uid=%d course=%s reason=course-exam-missing',

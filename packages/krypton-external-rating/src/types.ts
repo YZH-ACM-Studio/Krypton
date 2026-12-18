@@ -220,7 +220,7 @@ export function sameExternalRatingHandle(site: ExternalRatingSiteId, left: strin
     const a = left.trim();
     const b = right.trim();
     if (site === 'codeforces') return a.toLowerCase() === b.toLowerCase();
-    return a === b;
+    return a.normalize('NFC').toLocaleLowerCase('en-US') === b.normalize('NFC').toLocaleLowerCase('en-US');
 }
 
 export function normalizeExternalRatingHandle(value: unknown, field: string): string {

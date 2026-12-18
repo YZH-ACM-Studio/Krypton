@@ -356,6 +356,7 @@ export function extractProblemSamples(
 
 export function inspectProblemSelfCheckSupport(
     pdoc: Pick<ProblemDoc, 'problemKind' | 'config' | 'reference'>,
+    rawConfig?: Record<string, unknown> | null,
 ): ProblemSelfCheckSupportInfo {
     const problemKind: ProblemKind = (() => {
         try {
@@ -376,8 +377,8 @@ export function inspectProblemSelfCheckSupport(
         };
     }
 
-    const rawConfig = parseProblemConfigObject(pdoc);
-    const configType = typeof rawConfig?.type === 'string' ? rawConfig.type : 'default';
+    const resolvedConfig = rawConfig !== undefined ? rawConfig : parseProblemConfigObject(pdoc);
+    const configType = typeof resolvedConfig?.type === 'string' ? resolvedConfig.type : 'default';
 
     if (['single', 'multi', 'true_false', 'blank'].includes(problemKind) || configType === 'objective') {
         const text = localizedErrorText`客观题不支持标程与自检`;
@@ -401,15 +402,15 @@ export function inspectProblemSelfCheckSupport(
         };
     }
 
-    if (problemKind === 'program_fill' || configType === 'program_fill' || rawConfig?.subType === 'program_fill') {
-        if (rawConfig?.mode === 'compile') {
+    if (problemKind === 'program_fill' || configType === 'program_fill' || resolvedConfig?.subType === 'program_fill') {
+        if (resolvedConfig?.mode === 'compile') {
             return {
                 supported: true,
                 problemKind: 'program_fill',
                 solutionSource: 'structured_template',
             };
         }
-        if (rawConfig?.mode === 'text') {
+        if (resolvedConfig?.mode === 'text') {
             const text = localizedErrorText`文本模式程序填空题不支持标程与自检`;
             return {
                 supported: false,
@@ -429,7 +430,7 @@ export function inspectProblemSelfCheckSupport(
         };
     }
 
-    if (problemKind === 'function' || configType === 'function' || rawConfig?.subType === 'function') {
+    if (problemKind === 'function' || configType === 'function' || resolvedConfig?.subType === 'function') {
         return {
             supported: true,
             problemKind: 'function',
@@ -626,16 +627,19 @@ export function computeSelfCheckFingerprints(
         referenceSolution?: Pick<ProblemReferenceSolution, 'lang' | 'code'> | null;
         rawConfig?: Record<string, any> | null;
         samples?: SampleCase[];
+        support?: ProblemSelfCheckSupportInfo;
+        extractedTemplate?: ExtractedStructuredTemplateSolution | null;
     },
 ): ProblemAuthorSelfCheckFingerprints {
     const rawConfig = override?.rawConfig !== undefined ? override.rawConfig : parseProblemConfigObject(pdoc);
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const support = override?.support ?? inspectProblemSelfCheckSupport(pdoc, rawConfig);
     const samples = override?.samples !== undefined ? override.samples : extractProblemSamples(pdoc);
 
     // 1. solution fingerprint
     let solutionPayload: unknown;
     if (support.solutionSource === 'structured_template') {
-        const extracted = extractStructuredTemplateSolution(rawConfig);
+        const extracted =
+            override?.extractedTemplate !== undefined ? override.extractedTemplate : extractStructuredTemplateSolution(rawConfig);
         solutionPayload = extracted
             ? {
                   source: 'structured_template',
@@ -764,11 +768,16 @@ export function resolveSelfCheckLangOptions(
     rawConfig: Record<string, any> | null,
     ddoc: SelfCheckDomainScope,
     langsConfig: Record<string, Partial<LangConfig> | undefined> = settingModel().langs,
+    precomputed?: {
+        support?: ProblemSelfCheckSupportInfo;
+        extractedTemplate?: ExtractedStructuredTemplateSolution | null;
+    },
 ): Array<{ id: string; display: string }> {
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const support = precomputed?.support ?? inspectProblemSelfCheckSupport(pdoc, rawConfig);
     if (!support.supported) return [];
     if (support.solutionSource === 'structured_template') {
-        const extracted = extractStructuredTemplateSolution(rawConfig);
+        const extracted =
+            precomputed?.extractedTemplate !== undefined ? precomputed.extractedTemplate : extractStructuredTemplateSolution(rawConfig);
         if (!extracted?.lang) return [];
         const runtime = langsConfig[extracted.lang];
         if (!runtime || runtime.disabled) return [];
@@ -1181,22 +1190,51 @@ async function fetchPendingRecords(domainId: string, docs: Array<Pick<ProblemDoc
     return result;
 }
 
-async function persistReconciledSelfCheck(domainId: string, docId: number, reconciled: ProblemAuthorSelfCheck): Promise<void> {
-    const document = documentModel();
-    if (typeof document.coll?.updateOne !== 'function') return;
-    await document.coll.updateOne(
-        {
+function buildReconciledSelfCheckUpdate(
+    domainId: string,
+    docType: number,
+    docId: number,
+    reconciled: ProblemAuthorSelfCheck,
+) {
+    return {
+        filter: {
             domainId,
-            docType: document.TYPE_PROBLEM,
+            docType,
             docId,
             'authorSelfCheck.runId': reconciled.runId,
         },
-        {
+        update: {
             $set: {
                 authorSelfCheck: reconciled,
             },
         },
-    );
+    };
+}
+
+async function persistReconciledSelfCheck(domainId: string, docId: number, reconciled: ProblemAuthorSelfCheck): Promise<void> {
+    const document = documentModel();
+    if (typeof document.coll?.updateOne !== 'function') return;
+    const { filter, update } = buildReconciledSelfCheckUpdate(domainId, document.TYPE_PROBLEM, docId, reconciled);
+    await document.coll.updateOne(filter, update);
+}
+
+async function persistReconciledSelfChecksBatch(
+    domainId: string,
+    updates: Array<{ docId: number; reconciled: ProblemAuthorSelfCheck }>,
+): Promise<void> {
+    if (!updates.length) return;
+    const document = documentModel();
+    if (typeof document.coll?.bulkWrite === 'function') {
+        await document.coll.bulkWrite(
+            updates.map(({ docId, reconciled }) => ({
+                updateOne: buildReconciledSelfCheckUpdate(domainId, document.TYPE_PROBLEM, docId, reconciled),
+            })),
+            { ordered: false },
+        );
+        return;
+    }
+    if (typeof document.coll?.updateOne !== 'function') return;
+    await Promise.all(updates.map(({ docId, reconciled }) => persistReconciledSelfCheck(domainId, docId, reconciled)));
 }
 
 function projectDetailView(
@@ -1257,18 +1295,27 @@ function projectSummaryView(input: {
         'problemKind' | 'config' | 'data' | 'content' | 'statementFormat' | 'programmingStatement' | 'reference' | 'referenceSolution'
     >;
     rawConfig: Record<string, any> | null;
+    support?: ProblemSelfCheckSupportInfo;
+    extractedTemplate?: ExtractedStructuredTemplateSolution | null;
     reconciled: ProblemAuthorSelfCheck | undefined;
     currentSamples: SampleCase[];
     hasTestdata: boolean;
     checkerMode: SelfCheckCheckerMode;
     userNamesById: Map<number, string>;
+    currentFingerprints?: ProblemAuthorSelfCheckFingerprints;
 }): ProblemSelfCheckSummaryView {
     const { pdoc, rawConfig, reconciled, currentSamples, hasTestdata, checkerMode, userNamesById } = input;
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const support = input.support ?? inspectProblemSelfCheckSupport(pdoc, rawConfig);
+    const extractedTemplate =
+        support.supported && support.solutionSource === 'structured_template'
+            ? input.extractedTemplate !== undefined
+                ? input.extractedTemplate
+                : extractStructuredTemplateSolution(rawConfig)
+            : null;
     const hasReferenceSolution = !support.supported
         ? false
         : support.solutionSource === 'structured_template'
-          ? Boolean(extractStructuredTemplateSolution(rawConfig)?.regions.length)
+          ? Boolean(extractedTemplate?.regions.length)
           : Boolean(pdoc.referenceSolution?.code && pdoc.referenceSolution?.lang);
 
     if (!support.supported || !reconciled) {
@@ -1282,10 +1329,14 @@ function projectSummaryView(input: {
         };
     }
 
-    const currentFingerprints = computeSelfCheckFingerprints(pdoc, {
-        rawConfig,
-        samples: currentSamples,
-    });
+    const currentFingerprints =
+        input.currentFingerprints ??
+        computeSelfCheckFingerprints(pdoc, {
+            rawConfig,
+            samples: currentSamples,
+            support,
+            extractedTemplate,
+        });
     const staleReasons = computeSelfCheckStaleReasons(reconciled.fingerprints, currentFingerprints);
     const liveStatus: SelfCheckOverallStatus =
         reconciled.status === 'running'
@@ -1324,6 +1375,27 @@ async function resolveUserNames(domainId: string, uids: number[]): Promise<Map<n
     return map;
 }
 
+function projectReferenceSolutionView(
+    support: ProblemSelfCheckSupportInfo,
+    referenceSolution: ProblemReferenceSolution | undefined,
+    userNamesById: Map<number, string>,
+): ProblemSelfCheckPageView['referenceSolution'] {
+    if (!support.supported || support.solutionSource !== 'reference_solution' || !referenceSolution) {
+        return null;
+    }
+    const updatedByName = userNamesById.get(referenceSolution.updatedBy);
+    return {
+        lang: referenceSolution.lang,
+        code: referenceSolution.code,
+        updatedAt:
+            referenceSolution.updatedAt instanceof Date
+                ? referenceSolution.updatedAt.toISOString()
+                : String(referenceSolution.updatedAt),
+        updatedBy: referenceSolution.updatedBy,
+        ...(updatedByName ? { updatedByName } : {}),
+    };
+}
+
 export async function loadProblemSelfCheckSummariesByDocId(
     domainId: string,
     docIds: number[],
@@ -1341,14 +1413,30 @@ export async function loadProblemSelfCheckSummariesByDocId(
         .toArray()) as ProblemDoc[];
     if (!docs.length) return {};
 
-    const supportedDocs = docs.filter((pdoc) => inspectProblemSelfCheckSupport(pdoc).supported);
-    if (!supportedDocs.length) return {};
+    const supportedEntries: Array<{
+        pdoc: ProblemDoc;
+        rawConfig: Record<string, any> | null;
+        support: ProblemSelfCheckSupportInfo;
+    }> = [];
+    for (const pdoc of docs) {
+        if (pdoc.reference) continue;
+        const rawConfig = parseProblemConfigObject(pdoc);
+        const support = inspectProblemSelfCheckSupport(pdoc, rawConfig);
+        if (support.supported) {
+            supportedEntries.push({ pdoc, rawConfig, support });
+        }
+    }
+    if (!supportedEntries.length) return {};
 
-    const recordById = await fetchPendingRecords(domainId, supportedDocs);
+    const recordById = await fetchPendingRecords(
+        domainId,
+        supportedEntries.map((entry) => entry.pdoc),
+    );
     const reconciledByDocId = new Map<number, ProblemAuthorSelfCheck | undefined>();
+    const pendingPersistUpdates: Array<{ docId: number; reconciled: ProblemAuthorSelfCheck }> = [];
     const uids: number[] = [];
 
-    for (const pdoc of supportedDocs) {
+    for (const { pdoc } of supportedEntries) {
         if (!pdoc.authorSelfCheck) {
             reconciledByDocId.set(pdoc.docId, undefined);
             continue;
@@ -1357,21 +1445,27 @@ export async function loadProblemSelfCheckSummariesByDocId(
         reconciledByDocId.set(pdoc.docId, reconciled);
         if (Number.isSafeInteger(reconciled.runBy)) uids.push(reconciled.runBy);
         if (changed) {
-            await persistReconciledSelfCheck(domainId, pdoc.docId, reconciled);
+            pendingPersistUpdates.push({ docId: pdoc.docId, reconciled });
         }
     }
 
-    const userNamesById = await resolveUserNames(domainId, uids);
+    const [, userNamesById] = await Promise.all([
+        persistReconciledSelfChecksBatch(domainId, pendingPersistUpdates),
+        resolveUserNames(domainId, uids),
+    ]);
     const out: Record<string, ProblemSelfCheckSummaryView> = {};
 
-    for (const pdoc of supportedDocs) {
-        const rawConfig = parseProblemConfigObject(pdoc);
+    for (const { pdoc, rawConfig, support } of supportedEntries) {
         const currentSamples = extractProblemSamples(pdoc);
         const { hasTestdata } = countProblemTestdata(pdoc, rawConfig);
         const { checkerMode } = resolveCheckerInfo(rawConfig);
+        const extractedTemplate =
+            support.solutionSource === 'structured_template' ? extractStructuredTemplateSolution(rawConfig) : null;
         out[String(pdoc.docId)] = projectSummaryView({
             pdoc,
             rawConfig,
+            support,
+            extractedTemplate,
             reconciled: reconciledByDocId.get(pdoc.docId),
             currentSamples,
             hasTestdata,
@@ -1399,14 +1493,27 @@ export async function buildProblemSelfCheckPageView(
         translate?: (msg: string) => string;
         langsConfig?: Record<string, Partial<LangConfig> | undefined>;
         skipReconcile?: boolean;
+        rawConfig?: Record<string, any> | null;
+        support?: ProblemSelfCheckSupportInfo;
+        currentSamples?: SampleCase[];
+        extractedTemplate?: ExtractedStructuredTemplateSolution | null;
     } = {},
 ): Promise<ProblemSelfCheckPageView> {
-    const rawConfig = parseProblemConfigObject(pdoc);
-    const support = inspectProblemSelfCheckSupport(pdoc);
-    const currentSamples = extractProblemSamples(pdoc);
+    const rawConfig = options.rawConfig !== undefined ? options.rawConfig : pdoc.reference ? null : parseProblemConfigObject(pdoc);
+    const support = options.support ?? inspectProblemSelfCheckSupport(pdoc, rawConfig);
+    const currentSamples = options.currentSamples !== undefined ? options.currentSamples : extractProblemSamples(pdoc);
     const { hasTestdata, testdataCount } = countProblemTestdata(pdoc, rawConfig);
     const { checkerMode, checkerType } = resolveCheckerInfo(rawConfig);
-    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, options.langsConfig);
+    const extractedTemplate =
+        support.supported && support.solutionSource === 'structured_template'
+            ? options.extractedTemplate !== undefined
+                ? options.extractedTemplate
+                : extractStructuredTemplateSolution(rawConfig)
+            : null;
+    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, options.langsConfig, {
+        support,
+        extractedTemplate,
+    });
 
     let reconciled = support.supported ? pdoc.authorSelfCheck : undefined;
     if (reconciled && !options.skipReconcile) {
@@ -1428,6 +1535,8 @@ export async function buildProblemSelfCheckPageView(
     const summary = projectSummaryView({
         pdoc,
         rawConfig,
+        support,
+        extractedTemplate,
         reconciled,
         currentSamples,
         hasTestdata,
@@ -1435,27 +1544,7 @@ export async function buildProblemSelfCheckPageView(
         userNamesById,
     });
     const detail = projectDetailView(reconciled, hasTestdata, testdataCount, currentSamples);
-
-    const extractedTemplate =
-        support.supported && support.solutionSource === 'structured_template'
-            ? extractStructuredTemplateSolution(rawConfig)
-            : null;
-
-    const referenceSolutionView =
-        support.supported && support.solutionSource === 'reference_solution' && pdoc.referenceSolution
-            ? {
-                  lang: pdoc.referenceSolution.lang,
-                  code: pdoc.referenceSolution.code,
-                  updatedAt:
-                      pdoc.referenceSolution.updatedAt instanceof Date
-                          ? pdoc.referenceSolution.updatedAt.toISOString()
-                          : String(pdoc.referenceSolution.updatedAt),
-                  updatedBy: pdoc.referenceSolution.updatedBy,
-                  ...(userNamesById.get(pdoc.referenceSolution.updatedBy)
-                      ? { updatedByName: userNamesById.get(pdoc.referenceSolution.updatedBy) }
-                      : {}),
-              }
-            : null;
+    const referenceSolutionView = projectReferenceSolutionView(support, pdoc.referenceSolution, userNamesById);
 
     return {
         supported: support.supported,
@@ -1483,19 +1572,55 @@ export async function buildProblemSelfCheckPageView(
 
 export async function buildProblemSelfCheckStatusView(
     pdoc: ProblemDoc,
-    ddoc: SelfCheckDomainScope,
+    _ddoc: SelfCheckDomainScope,
     options: { translate?: (msg: string) => string; langsConfig?: Record<string, Partial<LangConfig> | undefined> } = {},
 ): Promise<ProblemSelfCheckStatusView> {
-    const view = await buildProblemSelfCheckPageView(pdoc, ddoc, options);
+    const rawConfig = pdoc.reference ? null : parseProblemConfigObject(pdoc);
+    const support = inspectProblemSelfCheckSupport(pdoc, rawConfig);
+    const currentSamples = extractProblemSamples(pdoc);
+    const { hasTestdata, testdataCount } = countProblemTestdata(pdoc, rawConfig);
+    const { checkerMode, checkerType } = resolveCheckerInfo(rawConfig);
+    const extractedTemplate =
+        support.supported && support.solutionSource === 'structured_template'
+            ? extractStructuredTemplateSolution(rawConfig)
+            : null;
+
+    let reconciled = support.supported ? pdoc.authorSelfCheck : undefined;
+    if (reconciled) {
+        const recordById = await fetchPendingRecords(pdoc.domainId, [pdoc]);
+        const res = reconcileSelfCheckWithRecords(reconciled, recordById, options);
+        reconciled = res.reconciled;
+        if (res.changed) {
+            await persistReconciledSelfCheck(pdoc.domainId, pdoc.docId, reconciled);
+        }
+    }
+
+    const uids: number[] = [];
+    if (reconciled && Number.isSafeInteger(reconciled.runBy)) uids.push(reconciled.runBy);
+    const userNamesById = await resolveUserNames(pdoc.domainId, uids);
+
+    const summary = projectSummaryView({
+        pdoc,
+        rawConfig,
+        support,
+        extractedTemplate,
+        reconciled,
+        currentSamples,
+        hasTestdata,
+        checkerMode,
+        userNamesById,
+    });
+    const detail = projectDetailView(reconciled, hasTestdata, testdataCount, currentSamples);
+
     return {
         ok: true,
-        summary: view.summary,
-        detail: view.detail,
-        hasTestdata: view.hasTestdata,
-        testdataCount: view.testdataCount,
-        currentSamples: view.currentSamples,
-        checkerMode: view.checkerMode,
-        checkerType: view.checkerType,
+        summary,
+        detail,
+        hasTestdata: support.supported ? hasTestdata : false,
+        testdataCount: support.supported ? testdataCount : 0,
+        currentSamples,
+        checkerMode,
+        checkerType,
     };
 }
 
@@ -1558,7 +1683,8 @@ export async function saveProblemReferenceSolution(input: {
 }> {
     const { pdoc, ddoc, actor, clear } = input;
     const langsConfig = input.langsConfig || settingModel().langs;
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const rawConfig = pdoc.reference ? null : parseProblemConfigObject(pdoc);
+    const support = inspectProblemSelfCheckSupport(pdoc, rawConfig);
     assertSupported(support);
 
     if (support.solutionSource !== 'reference_solution') {
@@ -1592,8 +1718,7 @@ export async function saveProblemReferenceSolution(input: {
             actor._id,
         );
     } else {
-        const rawConfig = parseProblemConfigObject(pdoc);
-        const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig);
+        const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig, { support });
         const lang = validateReferenceLanguage(input.lang, langOptions, langsConfig);
         const code = validateReferenceCode(input.code);
         const referenceSolution: ProblemReferenceSolution = {
@@ -1617,16 +1742,41 @@ export async function saveProblemReferenceSolution(input: {
         );
     }
 
-    const view = await buildProblemSelfCheckPageView(nextPdoc, ddoc, {
-        translate: input.translate,
-        langsConfig,
+    const currentSamples = extractProblemSamples(nextPdoc);
+    const { hasTestdata, testdataCount } = countProblemTestdata(nextPdoc, rawConfig);
+    const { checkerMode } = resolveCheckerInfo(rawConfig);
+    let reconciled = nextPdoc.authorSelfCheck;
+    if (reconciled) {
+        const recordById = await fetchPendingRecords(nextPdoc.domainId, [nextPdoc]);
+        const res = reconcileSelfCheckWithRecords(reconciled, recordById, { translate: input.translate });
+        reconciled = res.reconciled;
+        if (res.changed) {
+            await persistReconciledSelfCheck(nextPdoc.domainId, nextPdoc.docId, reconciled);
+        }
+    }
+    const uids: number[] = [];
+    if (reconciled && Number.isSafeInteger(reconciled.runBy)) uids.push(reconciled.runBy);
+    if (nextPdoc.referenceSolution && Number.isSafeInteger(nextPdoc.referenceSolution.updatedBy)) {
+        uids.push(nextPdoc.referenceSolution.updatedBy);
+    }
+    const userNamesById = await resolveUserNames(nextPdoc.domainId, uids);
+    const summary = projectSummaryView({
+        pdoc: nextPdoc,
+        rawConfig,
+        support,
+        reconciled,
+        currentSamples,
+        hasTestdata,
+        checkerMode,
+        userNamesById,
     });
+    const detail = projectDetailView(reconciled, hasTestdata, testdataCount, currentSamples);
     return {
         ok: true,
         cleared: wantsClear,
-        referenceSolution: view.referenceSolution,
-        summary: view.summary,
-        detail: view.detail,
+        referenceSolution: projectReferenceSolutionView(support, nextPdoc.referenceSolution, userNamesById),
+        summary,
+        detail,
     };
 }
 
@@ -1645,7 +1795,8 @@ export async function loadReferenceSolutionFromTestdata(input: {
 }> {
     const { pdoc, ddoc, actor } = input;
     const langsConfig = input.langsConfig || settingModel().langs;
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const rawConfig = pdoc.reference ? null : parseProblemConfigObject(pdoc);
+    const support = inspectProblemSelfCheckSupport(pdoc, rawConfig);
     assertSupported(support);
 
     if (support.solutionSource !== 'reference_solution') {
@@ -1696,8 +1847,7 @@ export async function loadReferenceSolutionFromTestdata(input: {
     }
 
     const code = normalizeLF(buf.toString('utf8'));
-    const rawConfig = parseProblemConfigObject(pdoc);
-    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig);
+    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig, { support });
     const lang = inferLanguageForFilename(filename, langOptions, langsConfig);
 
     logger.info(
@@ -1738,7 +1888,8 @@ export async function runProblemSelfCheck(input: {
 > {
     const { pdoc, ddoc, actor } = input;
     const langsConfig = input.langsConfig || settingModel().langs;
-    const support = inspectProblemSelfCheckSupport(pdoc);
+    const rawConfig = pdoc.reference ? null : parseProblemConfigObject(pdoc);
+    const support = inspectProblemSelfCheckSupport(pdoc, rawConfig);
     assertSupported(support);
 
     if (!problemAccessModel().canRunProblemSelfCheck(actor, pdoc)) {
@@ -1757,11 +1908,15 @@ export async function runProblemSelfCheck(input: {
     }
     const scope: SelfCheckScope = scopeRaw;
 
-    const rawConfig = parseProblemConfigObject(pdoc);
-    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig);
+    const extractedTemplate =
+        support.solutionSource === 'structured_template' ? extractStructuredTemplateSolution(rawConfig) : null;
+    const langOptions = resolveSelfCheckLangOptions(pdoc, rawConfig, ddoc, langsConfig, {
+        support,
+        extractedTemplate,
+    });
     const currentSamples = extractProblemSamples(pdoc);
     const { hasTestdata, testdataCount } = countProblemTestdata(pdoc, rawConfig);
-    const { checkerMode } = resolveCheckerInfo(rawConfig);
+    const { checkerMode, checkerType } = resolveCheckerInfo(rawConfig);
 
     // Validate channel availability before persisting any reference solution changes
     if (scope === 'testdata' && !hasTestdata) {
@@ -1833,12 +1988,11 @@ export async function runProblemSelfCheck(input: {
                 localizedErrorText`代码评测题草稿尚未完成，请先保存有效完整模板与测试数据后再运行自检`,
             );
         }
-        const extracted = extractStructuredTemplateSolution(rawConfig);
-        if (!extracted || !extracted.lang || !extracted.regions.length) {
+        if (!extractedTemplate || !extractedTemplate.lang || !extractedTemplate.regions.length) {
             throw new ValidationError('config', null, localizedErrorText`代码模板配置无效，无法提取作答区标程`);
         }
-        submitLang = validateReferenceLanguage(extracted.lang, langOptions, langsConfig);
-        submitCode = extracted.submitCode;
+        submitLang = validateReferenceLanguage(extractedTemplate.lang, langOptions, langsConfig);
+        submitCode = extractedTemplate.submitCode;
     }
 
     const document = documentModel();
@@ -1861,6 +2015,8 @@ export async function runProblemSelfCheck(input: {
     const fingerprints = computeSelfCheckFingerprints(workingPdoc, {
         rawConfig,
         samples: currentSamples,
+        support,
+        extractedTemplate,
     });
 
     const willRunTestdata = (scope === 'all' || scope === 'testdata') && hasTestdata;
@@ -1994,23 +2150,37 @@ export async function runProblemSelfCheck(input: {
         authorSelfCheck.status,
     );
 
-    const view = await buildProblemSelfCheckPageView(workingPdoc, ddoc, {
-        translate: input.translate,
-        langsConfig,
-        skipReconcile: true,
+    const uids: number[] = [];
+    if (Number.isSafeInteger(authorSelfCheck.runBy)) uids.push(authorSelfCheck.runBy);
+    if (workingPdoc.referenceSolution && Number.isSafeInteger(workingPdoc.referenceSolution.updatedBy)) {
+        uids.push(workingPdoc.referenceSolution.updatedBy);
+    }
+    const userNamesById = await resolveUserNames(workingPdoc.domainId, uids);
+    const summary = projectSummaryView({
+        pdoc: workingPdoc,
+        rawConfig,
+        support,
+        extractedTemplate,
+        reconciled: authorSelfCheck,
+        currentSamples,
+        hasTestdata,
+        checkerMode,
+        userNamesById,
+        currentFingerprints: fingerprints,
     });
+    const detail = projectDetailView(authorSelfCheck, hasTestdata, testdataCount, currentSamples);
     return {
         ok: true,
         runId,
         ...(testdataRid ? { testdataRid: testdataRid.toHexString() } : {}),
         ...(samplesRid ? { samplesRid: samplesRid.toHexString() } : {}),
-        referenceSolution: view.referenceSolution,
-        summary: view.summary,
-        detail: view.detail,
-        hasTestdata: view.hasTestdata,
-        testdataCount: view.testdataCount,
-        currentSamples: view.currentSamples,
-        checkerMode: view.checkerMode,
-        checkerType: view.checkerType,
+        referenceSolution: projectReferenceSolutionView(support, workingPdoc.referenceSolution, userNamesById),
+        summary,
+        detail,
+        hasTestdata: support.supported ? hasTestdata : false,
+        testdataCount: support.supported ? testdataCount : 0,
+        currentSamples,
+        checkerMode,
+        checkerType,
     };
 }

@@ -89,6 +89,13 @@ const problemModelStub = {
         }
         return { domainId, docId: pid };
     },
+    async incMany(domainId: string, pid: number, incs: Record<string, number>) {
+        if (incs.nAccept) {
+            const k = `${domainId}:${pid}`;
+            problemNAccept.set(k, (problemNAccept.get(k) || 0) + incs.nAccept);
+        }
+        return null;
+    },
     async get(domainId: string, pid: number) {
         return { domainId, docId: pid };
     },

@@ -95,17 +95,41 @@ export async function normalizeProblemTestdataUpload(name: string, source: Reada
     return (await readProblemTestdataConfig(source)).content;
 }
 
+export const MAX_TESTDATA_CONFIG_BYTES = 2 * 1024 * 1024;
+
+function configTooLargeError() {
+    return new ValidationError('config', null, localizedErrorText`配置文件过大，上限为 2 MiB`);
+}
+
 export async function readProblemTestdataConfig(source: Readable | Buffer | string) {
     const readStream = async (stream: Readable) => {
         const chunks: Buffer[] = [];
+        let totalBytes = 0;
         for await (const chunk of stream) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            totalBytes += buf.byteLength;
+            if (totalBytes > MAX_TESTDATA_CONFIG_BYTES) {
+                if (stream.listenerCount('error') === 0) stream.once('error', () => {});
+                stream.destroy();
+                throw configTooLargeError();
+            }
+            chunks.push(buf);
         }
-        return Buffer.concat(chunks);
+        return Buffer.concat(chunks, totalBytes);
     };
     let content: Buffer;
     try {
-        content = Buffer.isBuffer(source) ? source : typeof source === 'string' ? await fs.readFile(source) : await readStream(source);
+        if (Buffer.isBuffer(source)) {
+            if (source.byteLength > MAX_TESTDATA_CONFIG_BYTES) throw configTooLargeError();
+            content = source;
+        } else if (typeof source === 'string') {
+            const stat = await fs.stat(source);
+            if (stat.size > MAX_TESTDATA_CONFIG_BYTES) throw configTooLargeError();
+            content = await fs.readFile(source);
+            if (content.byteLength > MAX_TESTDATA_CONFIG_BYTES) throw configTooLargeError();
+        } else {
+            content = await readStream(source);
+        }
     } catch (error) {
         if (typeof source === 'string' && isMissingUploadFile(error)) {
             throw new ValidationError('file', null, localizedErrorText`The uploaded file is no longer available. Choose it again and retry.`);

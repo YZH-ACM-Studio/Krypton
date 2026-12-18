@@ -253,11 +253,7 @@ function pidNamespaceClientOption(namespace: Awaited<ReturnType<typeof listPidNa
     };
 }
 
-async function problemAuthorUsers(pdoc: ProblemDoc, owner?: User, stage = 'detail-author-resolution'): Promise<User[]> {
-    if (pdoc.authoringMode !== 'managed') return owner ? [owner] : [];
-    const permits = (global.Hydro?.model as any)?.permits;
-    if (typeof permits?.listForProblem !== 'function') throw new TypeError('permits.listForProblem is unavailable');
-    const rows = await permits.listForProblem(pdoc.domainId, pdoc.docId);
+function extractManagedAuthorUids(pdoc: ProblemDoc, rows: any[], stage: string): number[] {
     const malformed = rows.find((row: any) => row?.role === 'author' && (!Number.isSafeInteger(row.uid) || row.uid <= 0));
     if (malformed) throw new TypeError(`managed problem ${pdoc.domainId}/${pdoc.docId} has a malformed author permit`);
     const authorUids = [...new Set<number>(rows.filter((row: any) => row?.role === 'author').map((row: any) => row.uid))].sort((a, b) => a - b);
@@ -270,8 +266,17 @@ async function problemAuthorUsers(pdoc: ProblemDoc, owner?: User, stage = 'detai
             authorUids,
             stage,
         );
-        return [];
     }
+    return authorUids;
+}
+
+async function problemAuthorUsers(pdoc: ProblemDoc, owner?: User, stage = 'detail-author-resolution'): Promise<User[]> {
+    if (pdoc.authoringMode !== 'managed') return owner ? [owner] : [];
+    const permits = (global.Hydro?.model as any)?.permits;
+    if (typeof permits?.listForProblem !== 'function') throw new TypeError('permits.listForProblem is unavailable');
+    const rows = await permits.listForProblem(pdoc.domainId, pdoc.docId);
+    const authorUids = extractManagedAuthorUids(pdoc, rows, stage);
+    if (!authorUids.length) return [];
     const authorDict = await user.getList(pdoc.domainId, authorUids);
     const missing = authorUids.filter((uid) => authorDict[uid]?._id !== uid);
     if (missing.length) {
@@ -287,6 +292,114 @@ async function problemAuthorUsers(pdoc: ProblemDoc, owner?: User, stage = 'detai
         return [];
     }
     return authorUids.map((uid) => authorDict[uid]);
+}
+
+async function problemAuthorUsersBatch(
+    pdocs: ProblemDoc[],
+    stage = 'review-queue-author-resolution',
+    ownersByDocId?: Map<number, User>,
+): Promise<User[][]> {
+    if (!pdocs.length) return [];
+    const managedDocs = pdocs.filter((pdoc) => pdoc.authoringMode === 'managed');
+    if (!managedDocs.length) {
+        return pdocs.map((pdoc) => {
+            const owner = ownersByDocId?.get(pdoc.docId);
+            return owner ? [owner] : [];
+        });
+    }
+
+    const permits = (global.Hydro?.model as any)?.permits;
+    const rowsByKey = new Map<string, any[]>();
+    if (typeof permits?.listForProblems === 'function') {
+        const pidsByDomain = new Map<string, number[]>();
+        for (const pdoc of managedDocs) {
+            const list = pidsByDomain.get(pdoc.domainId) || [];
+            if (!list.includes(pdoc.docId)) list.push(pdoc.docId);
+            pidsByDomain.set(pdoc.domainId, list);
+        }
+        const domainBatches = await Promise.all(
+            [...pidsByDomain.entries()].map(async ([docDomainId, pids]) => {
+                const rows = await permits.listForProblems(docDomainId, pids);
+                if (!Array.isArray(rows)) throw new TypeError('permits.listForProblems returned a non-array result');
+                return [docDomainId, rows] as const;
+            }),
+        );
+        for (const [docDomainId, rows] of domainBatches) {
+            for (const row of rows) {
+                if (row?.role === 'author' && (!Number.isSafeInteger(row?.pid) || row.pid <= 0)) {
+                    throw new TypeError(`managed problem permit in ${docDomainId} has a malformed pid`);
+                }
+                if (!Number.isSafeInteger(row?.pid)) continue;
+                const key = `${docDomainId}:${row.pid}`;
+                const bucket = rowsByKey.get(key);
+                if (bucket) bucket.push(row);
+                else rowsByKey.set(key, [row]);
+            }
+        }
+    } else if (typeof permits?.listForProblem === 'function') {
+        const uniquePairs = new Map<string, [string, number]>();
+        for (const pdoc of managedDocs) {
+            const key = `${pdoc.domainId}:${pdoc.docId}`;
+            if (!uniquePairs.has(key)) uniquePairs.set(key, [pdoc.domainId, pdoc.docId]);
+        }
+        await Promise.all(
+            [...uniquePairs.entries()].map(async ([key, [docDomainId, docId]]) => {
+                rowsByKey.set(key, await permits.listForProblem(docDomainId, docId));
+            }),
+        );
+    } else {
+        throw new TypeError('permits.listForProblems is unavailable');
+    }
+
+    const authorUidsByIndex: Array<number[] | null> = pdocs.map((pdoc) => {
+        if (pdoc.authoringMode !== 'managed') return null;
+        const rows = rowsByKey.get(`${pdoc.domainId}:${pdoc.docId}`) || [];
+        return extractManagedAuthorUids(pdoc, rows, stage);
+    });
+
+    const uidsByDomain = new Map<string, Set<number>>();
+    pdocs.forEach((pdoc, index) => {
+        const authorUids = authorUidsByIndex[index];
+        if (!authorUids?.length) return;
+        let set = uidsByDomain.get(pdoc.domainId);
+        if (!set) {
+            set = new Set<number>();
+            uidsByDomain.set(pdoc.domainId, set);
+        }
+        for (const uid of authorUids) set.add(uid);
+    });
+
+    const authorDictByDomain = new Map<string, Record<number, User>>();
+    await Promise.all(
+        [...uidsByDomain.entries()].map(async ([docDomainId, uidSet]) => {
+            const uniqueAuthorUids = [...uidSet].sort((a, b) => a - b);
+            authorDictByDomain.set(docDomainId, await user.getList(docDomainId, uniqueAuthorUids));
+        }),
+    );
+
+    return pdocs.map((pdoc, index) => {
+        const authorUids = authorUidsByIndex[index];
+        if (authorUids === null) {
+            const owner = ownersByDocId?.get(pdoc.docId);
+            return owner ? [owner] : [];
+        }
+        if (!authorUids.length) return [];
+        const authorDict = authorDictByDomain.get(pdoc.domainId) || {};
+        const missing = authorUids.filter((uid) => authorDict[uid]?._id !== uid);
+        if (missing.length) {
+            logger.error(
+                'Managed problem author unavailable domainId=%s docId=%d owner=%d authorUids=%o stage=%s missingProfiles=%o',
+                pdoc.domainId,
+                pdoc.docId,
+                pdoc.owner,
+                authorUids,
+                stage,
+                missing,
+            );
+            return [];
+        }
+        return authorUids.map((uid) => authorDict[uid]);
+    });
 }
 
 async function problemDataContributorUsers(pdoc: ProblemDoc): Promise<User[]> {
@@ -987,7 +1100,7 @@ export class ProblemMainHandler extends Handler {
             this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPerm(PERM.PERM_VIEW_CONTEST);
         if (contestId && !canFilterContest) throw new PermissionError(PERM.PERM_VIEW_CONTEST);
         let contestAccessFilter: Filter<any> | null = null;
-        if (canFilterContest) {
+        if (canFilterContest && ((!quick && !pjax) || contestId)) {
             if (contestViewerClass(this.user, 'acm') === 'teacher') {
                 contestAccessFilter = {
                     ...teacherContestFilter(await loadTeacherContainerScope(domainId, this.user._id)),
@@ -1099,6 +1212,27 @@ export class ProblemMainHandler extends Handler {
                 ),
             );
         }
+        if (pjax) {
+            this.response.body = {
+                title: this.renderTitle(this.translate('problem_main')),
+                fragments: (
+                    await Promise.all([
+                        this.renderHTML('partials/problem_list.html', {
+                            page,
+                            ppcount,
+                            pcount,
+                            pdocs,
+                            psdict,
+                            qs: q,
+                            sort: sortStrategy,
+                        }),
+                        this.renderHTML('partials/problem_stat.html', { pcount, pcountRelation: this.queryContext.pcountRelation }),
+                        this.renderHTML('partials/problem_lucky.html', { qs: q }),
+                    ])
+                ).map((i) => ({ html: i })),
+            };
+            return;
+        }
         const ownerIds = quick ? [] : Array.from(new Set(pdocs.map((pdoc) => pdoc.owner)));
         const ownerDict = ownerIds.length ? await user.getList(domainId, ownerIds) : {};
         const ownerNames = Object.fromEntries(pdocs.map((pdoc) => [pdoc.owner, ownerDict[pdoc.owner]?.uname || `UID ${pdoc.owner}`]));
@@ -1141,79 +1275,66 @@ export class ProblemMainHandler extends Handler {
                       .getMulti(domainId, contestAccessFilter)
                       .project({ docId: 1, title: 1, beginAt: 1 })
                       .sort({ beginAt: -1, docId: -1 })
+                      .limit(200)
                       .toArray();
-        if (pjax) {
-            this.response.body = {
-                title: this.renderTitle(this.translate('problem_main')),
-                fragments: (
-                    await Promise.all([
-                        this.renderHTML('partials/problem_list.html', {
-                            page,
-                            ppcount,
-                            pcount,
-                            pdocs,
-                            psdict,
-                            qs: q,
-                            sort: sortStrategy,
-                        }),
-                        this.renderHTML('partials/problem_stat.html', { pcount, pcountRelation: this.queryContext.pcountRelation }),
-                        this.renderHTML('partials/problem_lucky.html', { qs: q }),
-                    ])
-                ).map((i) => ({ html: i })),
-            };
-        } else {
-            this.response.body = {
-                page,
-                pcount,
-                ppcount,
-                pcountRelation: this.queryContext.pcountRelation,
-                pdocs,
-                psdict,
-                qs: q,
-                sort: sortStrategy,
-                filters: {
-                    kind: kindSlug,
-                    tag: normalizedTag,
-                    owner: owner || '',
-                    visibility,
-                    lifecycle,
-                    managedReview,
-                    pidNamespaceId,
-                    contest: contestId?.toHexString() || '',
-                },
-                contestOptions: contestOptions.map((tdoc) => ({
-                    id: tdoc.docId.toHexString(),
-                    title: tdoc.title,
-                    beginAt: tdoc.beginAt,
-                })),
-                problemKinds: PROBLEM_KINDS.map((kind) => ({
-                    kind,
-                    slug: problemKindToSlug(kind),
-                })),
-                canFilterOwner: isBankAdmin,
-                canReviewManaged,
-                problemReviewUrl: canReviewManaged ? this.url('problem_review') : '',
-                canManagePidNamespaces: canManageNamespaces,
-                pidNamespaceUrl: canManageNamespaces ? this.url('problem_pid_namespace') : '',
-                sourceTemplateUrl: problem.isProblemBankAdmin(this.user) ? this.url('problem_source_template') : '',
-                pidNamespaces,
-                problemCreationCapabilities: {
-                    canCreateAny: problem.canCreateManagedProgrammingDraft(this.user),
-                    canImport: problem.canImportProblems(this.user),
-                },
-                ownerNames,
-                canManageByDocId,
-                canArchiveByDocId,
-                canManageContributionsByDocId,
-                canCloneByDocId,
-                managedReviewableByDocId,
-                pendingContributionsByDocId: pendingContributionFacts.rowsByDocId,
-                pendingContributionFingerprintByDocId: pendingContributionFacts.fingerprintByDocId,
-                contributionUdict: pendingContributionFacts.udict,
-                managedSourceTemplates: await listManagedSourceTemplates(domainId),
-                managedTrainingOptions,
-            };
+        if (!quick && selectedContest && !contestOptions.some((tdoc) => tdoc.docId.equals(selectedContest.docId))) {
+            contestOptions.push({
+                docId: selectedContest.docId,
+                title: selectedContest.title,
+                beginAt: selectedContest.beginAt,
+            });
         }
+        this.response.body = {
+            page,
+            pcount,
+            ppcount,
+            pcountRelation: this.queryContext.pcountRelation,
+            pdocs,
+            psdict,
+            qs: q,
+            sort: sortStrategy,
+            filters: {
+                kind: kindSlug,
+                tag: normalizedTag,
+                owner: owner || '',
+                visibility,
+                lifecycle,
+                managedReview,
+                pidNamespaceId,
+                contest: contestId?.toHexString() || '',
+            },
+            contestOptions: contestOptions.map((tdoc) => ({
+                id: tdoc.docId.toHexString(),
+                title: tdoc.title,
+                beginAt: tdoc.beginAt,
+            })),
+            problemKinds: PROBLEM_KINDS.map((kind) => ({
+                kind,
+                slug: problemKindToSlug(kind),
+            })),
+            canFilterOwner: isBankAdmin,
+            canReviewManaged,
+            problemReviewUrl: canReviewManaged ? this.url('problem_review') : '',
+            canManagePidNamespaces: canManageNamespaces,
+            pidNamespaceUrl: canManageNamespaces ? this.url('problem_pid_namespace') : '',
+            sourceTemplateUrl: problem.isProblemBankAdmin(this.user) ? this.url('problem_source_template') : '',
+            pidNamespaces,
+            problemCreationCapabilities: {
+                canCreateAny: problem.canCreateManagedProgrammingDraft(this.user),
+                canImport: problem.canImportProblems(this.user),
+            },
+            ownerNames,
+            canManageByDocId,
+            canArchiveByDocId,
+            canManageContributionsByDocId,
+            canCloneByDocId,
+            managedReviewableByDocId,
+            pendingContributionsByDocId: pendingContributionFacts.rowsByDocId,
+            pendingContributionFingerprintByDocId: pendingContributionFacts.fingerprintByDocId,
+            contributionUdict: pendingContributionFacts.udict,
+            managedSourceTemplates: await listManagedSourceTemplates(domainId),
+            managedTrainingOptions,
+        };
     }
 
     @param('pids', Types.NumericArray)
@@ -1551,7 +1672,7 @@ export class ProblemReviewHandler extends Handler {
             domainId,
             pdocs.map((pdoc) => pdoc.docId),
         );
-        const authorLists = await Promise.all(pdocs.map((pdoc) => problemAuthorUsers(pdoc, undefined, 'review-queue-author-resolution')));
+        const authorLists = await problemAuthorUsersBatch(pdocs, 'review-queue-author-resolution');
         const managedAuthorsByDocId = Object.fromEntries(
             pdocs.map((pdoc, index) => [
                 pdoc.docId,

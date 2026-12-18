@@ -709,7 +709,12 @@ describe('P3.7 course homework scope', () => {
         const homework = readFileSync(homeworkPath, 'utf8');
         const home = readFileSync(require.resolve('../src/handler/home.ts'), 'utf8');
         const contest = readFileSync(require.resolve('../src/handler/contest.ts'), 'utf8');
-        expect(homework).to.include('buildHomeworkListAccessFilter(');
+        const homeworkMain = homework.slice(
+            homework.indexOf('class HomeworkMainHandler'),
+            homework.indexOf('class HomeworkDetailHandler'),
+        );
+        expect(homeworkMain).to.include("this.response.redirect = this.url('training_main')");
+        expect(homeworkMain).not.to.include('@param(');
         expect(homework).to.include('assertHomeworkAccess(authoritativeDomainId, this.tdoc, this.user)');
         expect(homework).to.include('canManageCourse(handlerUser, course, PERM.PERM_EDIT_COURSE)');
         expect(homework).to.include('assertCourseAccessible(domainId, handlerUser._id, course)');

@@ -120,12 +120,12 @@ describe('course exam UI source contracts', () => {
     expect(catalogSource).to.include("'指定章节不存在，无法设置观看门槛'");
   });
 
-  it('contest list UI is not a second courseExam filter', () => {
+  it('contest list UI redirects to training_main and is not a second courseExam filter', () => {
     const contest = readHydrooj('src/handler/contest.ts');
     const listStart = contest.indexOf('export class ContestListHandler');
     const listEnd = contest.indexOf('export class ContestDetailBaseHandler');
     const list = contest.slice(listStart, listEnd);
-    expect(list).to.include('rule: { $in: rules }');
+    expect(list).to.include("this.response.redirect = this.url('training_main')");
     expect(list).not.to.include('courseExam');
   });
 });

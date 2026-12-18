@@ -1,6 +1,6 @@
 import * as oplog from '../model/oplog';
 import yaml from 'js-yaml';
-import { escapeRegExp, pick } from 'lodash';
+import { pick } from 'lodash';
 import moment from 'moment-timezone';
 import { ObjectId } from 'mongodb';
 import {
@@ -60,13 +60,7 @@ import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import * as discussion from '../model/discussion';
 import * as document from '../model/document';
-import {
-    assertHomeworkAccess,
-    buildHomeworkListAccessFilter,
-    canBypassHomeworkAccess,
-    getHomeworkUserGroupIds,
-    participantGroupObjectIds,
-} from '../model/homework-access';
+import { assertHomeworkAccess } from '../model/homework-access';
 import problem, { type ProblemDoc } from '../model/problem';
 import { assertProblemBankSelection, readContextViewableProblems } from '../model/problem-access';
 import record from '../model/record';
@@ -869,55 +863,8 @@ async function attachHomeworkWorkspace(
 }
 
 class HomeworkMainHandler extends Handler {
-    @param('group', Types.Name, true)
-    @param('page', Types.PositiveInt, true)
-    @param('q', Types.String, true)
-    async get(_domainId: string, group = '', page = 1, q = '') {
+    async get() {
         this.response.redirect = this.url('training_main');
-        return;
-        const authoritativeDomainId = String(this.domain?._id);
-        const canBypass = canBypassHomeworkAccess(this.user);
-        const groups = (await user.listGroup(authoritativeDomainId, canBypass ? undefined : this.user._id)).map((i) => i.name);
-        if (group && !groups.includes(group)) throw new NotAssignedError(group);
-        const participantGroups = canBypass ? [] : participantGroupObjectIds(await getHomeworkUserGroupIds(authoritativeDomainId, this.user._id));
-        const escaped = escapeRegExp(q.toLowerCase());
-        const cursor = contest
-            .getMulti(authoritativeDomainId, {
-                rule: 'homework',
-                ...(canBypass ? {} : buildHomeworkListAccessFilter(this.user._id, groups, participantGroups)),
-                ...(group ? { assign: { $in: [group] } } : {}),
-                ...(q ? { title: { $regex: new RegExp(q.length >= 2 ? escaped : `^${escaped}`, 'i') } } : {}),
-            })
-            .sort({
-                penaltySince: -1,
-                endAt: -1,
-                beginAt: -1,
-                _id: -1,
-            });
-        const [tdocs, tpcount] = await this.paginate(cursor, page, 'contest');
-        const calendar = [];
-        for (const tdoc of tdocs) {
-            const cal = { ...tdoc, url: this.url('homework_detail', { tid: tdoc.docId }) };
-            if (contest.isExtended(tdoc) || contest.isDone(tdoc)) {
-                cal.endAt = tdoc.endAt;
-                cal.penaltySince = tdoc.penaltySince;
-            } else cal.endAt = tdoc.penaltySince;
-            calendar.push(cal);
-        }
-        let qs = group ? `group=${group}` : '';
-        if (q) qs += `${qs ? '&' : ''}q=${encodeURIComponent(q)}`;
-        const groupsFilter = groups.filter((i) => !Number.isSafeInteger(+i));
-        this.response.body = {
-            tdocs,
-            calendar,
-            tpcount,
-            page,
-            qs,
-            groups: groupsFilter,
-            group,
-            q,
-        };
-        this.response.template = 'homework_main.html';
     }
 }
 

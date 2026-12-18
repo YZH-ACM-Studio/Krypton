@@ -172,6 +172,46 @@ export class StorageModel {
         return await storage.signDownloadLink(res?.link || res?._id || target, filename, noExpire, useAlternativeEndpointFor);
     }
 
+    static async signDownloadLinks(
+        targets: Array<{ path: string; filename?: string }>,
+        noExpire = false,
+        useAlternativeEndpointFor?: 'user' | 'judge',
+    ): Promise<string[]> {
+        if (!targets.length) return [];
+        const uniquePaths = Array.from(new Set(targets.map((item) => item.path)));
+        const docs = await StorageModel.coll
+            .find({ path: { $in: uniquePaths }, autoDelete: null }, { projection: { _id: 1, path: 1, link: 1 } })
+            .toArray();
+        const byPath = new Map<string, { _id: string; link?: string }>();
+        for (const doc of docs) {
+            if (!byPath.has(doc.path)) byPath.set(doc.path, doc);
+        }
+        if (docs.length) {
+            await StorageModel.coll.updateMany(
+                { path: { $in: uniquePaths }, autoDelete: null },
+                { $set: { lastUsage: new Date() } },
+            );
+        }
+        const results = Array.from<string>({ length: targets.length });
+        const concurrency = Math.min(16, targets.length);
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < targets.length) {
+                const index = cursor++;
+                const { path: targetPath, filename } = targets[index];
+                const doc = byPath.get(targetPath);
+                results[index] = await storage.signDownloadLink(
+                    doc?.link || doc?._id || targetPath,
+                    filename,
+                    noExpire,
+                    useAlternativeEndpointFor,
+                );
+            }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        return results;
+    }
+
     static async move(src: string, dst: string) {
         const res = await StorageModel.coll.findOneAndUpdate({ path: src, autoDelete: null }, { $set: { path: dst } });
         return !!res;

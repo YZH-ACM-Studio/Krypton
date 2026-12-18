@@ -181,6 +181,62 @@ export async function incAndSet<K extends keyof DocType>(
     return await coll.findOneAndUpdate({ domainId, docType, docId }, { $inc: { [key]: value }, $set: args }, { returnDocument: 'after' });
 }
 
+export async function incMany<K extends keyof DocType>(
+    domainId: string,
+    docType: K,
+    docId: DocType[K]['docId'],
+    incs: Record<string, number>,
+    returnDoc?: false,
+    projection?: Projection<DocType[K]>,
+): Promise<null>;
+export async function incMany<K extends keyof DocType>(
+    domainId: string,
+    docType: K,
+    docId: DocType[K]['docId'],
+    incs: Record<string, number>,
+    returnDoc: true,
+    projection?: Projection<DocType[K]>,
+): Promise<DocType[K] | null>;
+export async function incMany<K extends keyof DocType>(
+    domainId: string,
+    docType: K,
+    docId: DocType[K]['docId'],
+    incs: Record<string, number>,
+    returnDoc?: boolean,
+    projection?: Projection<DocType[K]>,
+): Promise<DocType[K] | null>;
+export async function incMany<K extends keyof DocType>(
+    domainId: string,
+    docType: K,
+    docId: DocType[K]['docId'],
+    incs: Record<string, number>,
+    returnDoc = false,
+    projection?: Projection<DocType[K]>,
+): Promise<DocType[K] | null> {
+    const $inc: Record<string, number> = {};
+    for (const [key, value] of Object.entries(incs)) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+            throw new TypeError(`incMany value for ${key} must be a finite number`);
+        }
+        if (value !== 0) $inc[key] = value;
+    }
+    if (!Object.keys($inc).length) {
+        return returnDoc ? await get(domainId, docType, docId, projection) : null;
+    }
+    if (!returnDoc) {
+        await coll.updateOne({ domainId, docType, docId }, { $inc: $inc as any });
+        return null;
+    }
+    return await coll.findOneAndUpdate(
+        { domainId, docType, docId },
+        { $inc: $inc as any },
+        {
+            returnDocument: 'after',
+            ...(projection ? { projection: buildProjection(projection) } : {}),
+        },
+    );
+}
+
 export function count<K extends keyof DocType>(domainId: string, docType: K, query?: Filter<DocType[K]>) {
     return coll.countDocuments({ ...query, docType, domainId });
 }
@@ -572,6 +628,7 @@ global.Hydro.model.document = {
     getSub,
     inc,
     incAndSet,
+    incMany,
     incStatus,
     pull,
     push,

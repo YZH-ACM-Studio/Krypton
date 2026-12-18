@@ -471,27 +471,35 @@ class UserModel {
 
     static async getListForRender(domainId: string, uids: number[], showPrivateInfo: boolean, extraFields?: string[]): Promise<BaseUserDict>;
     static async getListForRender(domainId: string, uids: number[], extraFields?: string[]): Promise<BaseUserDict>;
-    static async getListForRender(domainId: string, uids: number[], arg: string[] | boolean, extraFields?: string[]) {
+    static async getListForRender(domainId: string, uids: number[], arg?: string[] | boolean, extraFields?: string[]) {
+        if (!uids.length) return {} as BaseUserDict;
+        const uniqueUids = Array.from(new Set(uids));
+        const regularUids = uniqueUids.filter((uid) => uid > -1000);
+        const virtualUids = uniqueUids.filter((uid) => uid <= -1000);
         const _extraFields = Array.isArray(arg) ? arg : Array.isArray(extraFields) ? extraFields : [];
         const showPrivateInfo = arg === true || _extraFields.includes('displayName');
-        const fields = Array.from(
-            new Set([...(await UserModel.getById('system', 0)).getFields(showPrivateInfo ? 'private' : 'public'), ..._extraFields]),
-        );
+        const fields = regularUids.length
+            ? Array.from(new Set([...(await UserModel.getById('system', 0)).getFields(showPrivateInfo ? 'private' : 'public'), ..._extraFields]))
+            : [];
         const [udocs, vudocs, dudocs] = await Promise.all([
-            UserModel.getMulti({ _id: { $in: uids } }, fields).toArray(),
-            collV.find({ _id: { $in: uids } }).toArray(),
-            domain
-                .getDomainUserMulti(domainId, uids)
-                .project(buildProjection(fields.concat('uid')))
-                .toArray(),
+            regularUids.length ? UserModel.getMulti({ _id: { $in: regularUids } }, fields).toArray() : Promise.resolve([]),
+            virtualUids.length ? collV.find({ _id: { $in: virtualUids } }).toArray() : Promise.resolve([]),
+            showPrivateInfo && regularUids.length
+                ? domain
+                      .getDomainUserMulti(domainId, regularUids)
+                      .project(buildProjection(fields.concat('uid')))
+                      .toArray()
+                : Promise.resolve([]),
         ]);
         const udict = {};
         for (const udoc of udocs) udict[udoc._id] = udoc;
         for (const udoc of vudocs) udict[udoc._id] = udoc;
         if (showPrivateInfo) {
-            for (const dudoc of dudocs) Object.assign(udict[dudoc.uid], omit(dudoc, ['_id', 'uid']));
+            for (const dudoc of dudocs) {
+                if (udict[dudoc.uid]) Object.assign(udict[dudoc.uid], omit(dudoc, ['_id', 'uid']));
+            }
         }
-        for (const uid of uids) udict[uid] ||= { ...UserModel.defaultUser };
+        for (const uid of uniqueUids) udict[uid] ||= { ...UserModel.defaultUser };
         for (const key in udict) {
             udict[key].school ||= '';
             udict[key].studentId ||= '';

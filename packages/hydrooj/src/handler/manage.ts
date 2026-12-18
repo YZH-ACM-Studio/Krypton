@@ -51,8 +51,8 @@ class SystemMainHandler extends SystemHandler {
     }
 }
 
-class SystemCheckConnHandler extends ConnectionHandler {
-    id: string;
+export class SystemCheckConnHandler extends ConnectionHandler {
+    id = '';
 
     async prepare() {
         this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
@@ -63,13 +63,21 @@ class SystemCheckConnHandler extends ConnectionHandler {
         const log = (payload: any) => this.send({ type: 'log', payload });
         const warn = (payload: any) => this.send({ type: 'warn', payload });
         const error = (payload: any) => this.send({ type: 'error', payload });
-        await this.ctx.check.run(this, log, warn, error, (id) => {
-            this.id = id;
-        });
+        try {
+            await this.ctx.check.run(this, log, warn, error, (id) => {
+                this.id = id;
+            });
+        } finally {
+            this.id = '';
+        }
     }
 
     async cleanup() {
-        this.ctx.check.cancel(this.id);
+        if (this.id) {
+            const id = this.id;
+            this.id = '';
+            await this.ctx.check.cancel(id);
+        }
     }
 }
 

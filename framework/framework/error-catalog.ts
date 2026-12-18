@@ -1248,6 +1248,10 @@ const CORE_ERROR_MESSAGE_TRANSLATIONS: Readonly<Record<string, ErrorMessageTrans
         en: 'Configuration YAML could not be parsed: {0}',
         'zh-CN': '配置 YAML 无法解析：{0}',
     },
+    '配置文件过大，上限为 2 MiB': {
+        en: 'Configuration file is too large; the maximum size is 2 MiB.',
+        'zh-CN': '配置文件过大，上限为 2 MiB',
+    },
     '题目 {0} 文件元数据必须是数组、null 或缺失': {
         en: 'Problem {0} file metadata must be an array, null, or absent.',
         'zh-CN': '题目 {0} 文件元数据必须是数组、null 或缺失',

@@ -272,6 +272,7 @@ try {
                     default: {
                         async updateStatus() { return { updated: true, firstAccepted: true }; },
                         async inc() { return null; },
+                        async incMany() { return null; },
                         async get() { return null; },
                     },
                 };

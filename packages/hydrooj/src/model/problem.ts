@@ -5283,6 +5283,22 @@ export class ProblemModel {
         return document.inc(domainId, document.TYPE_PROBLEM, _id, field as any, n);
     }
 
+    static incMany(
+        domainId: string,
+        _id: number,
+        incs: Record<string, number>,
+        returnDoc = false,
+        projection?: Projection<ProblemDoc>,
+    ): Promise<ProblemDoc | null> {
+        for (const field of Object.keys(incs)) {
+            assertNoCanonicalProblemPrimitiveMutation(String(field), { domainId, pid: _id, operation: 'problem-numeric-write' }, 'inc');
+            if (isSelfCheckPrivateField(field)) {
+                throw new ValidationError('referenceSolution', null, localizedErrorText`标程与自检状态只能通过标程自检专用接口修改`);
+            }
+        }
+        return document.incMany(domainId, document.TYPE_PROBLEM, _id, incs, returnDoc, projection);
+    }
+
     static count(domainId: string, query: Filter<ProblemDoc>) {
         return document.count(domainId, document.TYPE_PROBLEM, query);
     }

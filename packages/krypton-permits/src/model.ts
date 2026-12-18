@@ -499,6 +499,21 @@ export async function listForProblem(domainId: string, pid: number): Promise<Per
     return rows.map((row) => normalizeActiveCanonicalDoc(row) as PermitDoc);
 }
 
+export async function listForProblems(domainId: string, pids: number[]): Promise<PermitDoc[]> {
+    if (!pids.length) return [];
+    const uniquePids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))];
+    if (!uniquePids.length) return [];
+    const rows = await permitsColl
+        .find({
+            domainId,
+            pid: { $in: uniquePids },
+            active: canonicalActiveFilter(),
+        })
+        .sort({ grantedAt: -1 })
+        .toArray();
+    return rows.map((row) => normalizeActiveCanonicalDoc(row) as PermitDoc);
+}
+
 export async function listForUser(domainId: string, uid: number): Promise<PermitDoc[]> {
     if (!uid) return [];
     const { permitPids } = await aclService.loadUserAcl(domainId, uid);
@@ -675,6 +690,7 @@ export const permitsModel = {
     syncContestPids,
     syncContestCurrentPids,
     listForProblem,
+    listForProblems,
     listForUser,
     loadAclForUser,
     loadPermittedPidsFor,
@@ -715,6 +731,7 @@ export const permitsModel = {
  */
 export const publicPermitsModel = {
     listForProblem,
+    listForProblems,
     listForUser,
     loadAclForUser,
     loadPermittedPidsFor,

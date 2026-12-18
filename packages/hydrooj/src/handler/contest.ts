@@ -2,7 +2,7 @@ import { Readable } from 'stream';
 import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
 import { stringify as toCSV } from 'csv-stringify/sync';
 import { readFile } from 'fs-extra';
-import { escapeRegExp, pick } from 'lodash';
+import { pick } from 'lodash';
 import moment from 'moment-timezone';
 import { ObjectId } from 'mongodb';
 import {
@@ -93,7 +93,6 @@ import {
     parseExamPaperQuotas,
     parseExamPassScore,
     assertExamPassScoreFitsPaper,
-    projectStudentContestTdoc,
     readExamPaperQuotas,
     studentContestProblemPids,
     type ExamPaperQuotas,
@@ -959,62 +958,8 @@ function parsePortList(value: any): number[] {
 }
 
 export class ContestListHandler extends Handler {
-    @param('rule', Types.Range(contest.RULES), true)
-    @param('group', Types.Name, true)
-    @param('page', Types.PositiveInt, true)
-    @param('q', Types.String, true)
-    async get(_domainId: string, rule = '', group = '', page = 1, q = '') {
+    async get() {
         this.response.redirect = this.url('training_main');
-        return;
-        const authoritativeDomainId = String(this.domain?._id);
-        requireContestViewUnlessEditor(this);
-        if (rule && contest.RULES[rule].hidden) throw new BadRequestError();
-        const canBrowseAssignRestricted = canBrowseAssignRestrictedContests(this.user);
-        const groups = (
-            await user.listGroup(authoritativeDomainId, canBrowseAssignRestricted ? undefined : this.user._id)
-        ).map((i) => i.name);
-        if (group && !groups.includes(group)) throw new NotAssignedError(group);
-        const participantScope = await contest.resolveContestListParticipantScope(
-            authoritativeDomainId,
-            this.user._id,
-            canBrowseAssignRestricted,
-            contest.parentSchoolIdsFromUser(this.user),
-        );
-        const rules = Object.keys(contest.RULES).filter((i) => !contest.RULES[i].hidden);
-        const escaped = escapeRegExp(q.toLowerCase());
-        const $regex = new RegExp(q.length >= 2 ? escaped : `\\A${escaped}`, 'gim');
-        const filter = {
-            ...contest.listAccessQuery(this.user._id, groups, canBrowseAssignRestricted && !group, participantScope),
-            ...(rule ? { rule } : { rule: { $in: rules } }),
-            ...(group ? { assign: { $in: [group] } } : {}),
-            ...(q ? { title: { $regex } } : {}),
-        };
-        await this.ctx.parallel('contest/list', filter, this);
-        const cursor = contest.getMulti(authoritativeDomainId, filter).sort({ endAt: -1, beginAt: -1, _id: -1 });
-        let qs = rule ? `rule=${rule}` : '';
-        if (group) qs += qs ? `&group=${group}` : `group=${group}`;
-        if (q) qs += `${qs ? '&' : ''}q=${encodeURIComponent(q)}`;
-        const [tdocs, tpcount] = await this.paginate(cursor, page, 'contest');
-        const tids = [];
-        for (const tdoc of tdocs) tids.push(tdoc.docId);
-        const tsdict = await contest.getListStatus(authoritativeDomainId, this.user._id, tids);
-        const groupsFilter = groups.filter((i) => !Number.isSafeInteger(+i));
-        const canEditContest = this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-        this.response.template = 'contest_main.html';
-        this.response.body = {
-            page,
-            tpcount,
-            qs,
-            rule,
-            rules: Object.fromEntries(rules.map((i) => [i, contest.RULES[i].TEXT])),
-            tdocs: tdocs.map((tdoc) =>
-                projectStudentContestTdoc(tdoc, tsdict[tdoc.docId.toHexString()], canEditContest || this.user.own(tdoc)),
-            ),
-            tsdict,
-            groups: groupsFilter,
-            group,
-            q,
-        };
     }
 }
 
@@ -2402,14 +2347,10 @@ export class ContestEditHandler extends Handler {
             }
             await ScheduleModel.deleteMany(task);
         }
-        // ── Krypton: client-required & Vigil anti-cheat normalization ─────
+        // ── Krypton: Vigil anti-cheat normalization ─────
         //
-        // Cross-field invariants (CLIENT_REQUIRED_CONTEST_DESIGN.md §5.1):
-        //   client_required → vigilEnabled is force-true
-        //   vigilEnabled=false → entryMode is force-open
-        // Anything else the editor sends is taken at face value.
-        if (entryMode === 'client_required') vigilEnabled = true;
-        else if (!vigilEnabled) entryMode = 'open';
+        // Cross-field invariants (CLIENT_REQUIRED_CONTEST_DESIGN.md §5.1) for
+        // entryMode/vigilEnabled were already normalized above before persistence.
         if (!vigilEnabled) {
             networkLockdownMode = false;
             networkLockdownFailurePolicy = 'off';
@@ -3748,8 +3689,6 @@ export async function apply(ctx: Context) {
                         tdoc.domainId,
                         teams.map((i) => i.uid),
                     );
-                    const teamIds: Record<number, number> = {};
-                    for (let i = 1; i <= teams.length; i++) teamIds[teams[i - 1].uid] = i;
                     const time = (t: ObjectId) => Math.floor((t.getTimestamp().getTime() - tdoc.beginAt.getTime()) / Time.second);
                     const pid = (i: number) => getAlphabeticId(i);
                     const escape = (i: string) => i.replace(/[",]/g, '');

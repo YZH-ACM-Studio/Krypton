@@ -192,9 +192,12 @@ describe('contest list hidden', () => {
         const contestHandler = readFileSync(resolve(handlerRoot, 'contest.ts'), 'utf8');
         const homeHandler = readFileSync(resolve(handlerRoot, 'home.ts'), 'utf8');
         const problemHandler = readFileSync(resolve(handlerRoot, 'problem.ts'), 'utf8');
-        expect(contestHandler).to.include('contest.listAccessQuery(');
-        expect(contestHandler).to.include('contest.resolveContestListParticipantScope(');
-        expect(contestHandler).to.include('canBrowseAssignRestricted && !group, participantScope');
+        const contestList = contestHandler.slice(
+            contestHandler.indexOf('export class ContestListHandler'),
+            contestHandler.indexOf('export class ContestDetailBaseHandler'),
+        );
+        expect(contestList).to.include("this.response.redirect = this.url('training_main')");
+        expect(contestList).not.to.include('@param(');
         expect(homeHandler).to.include('contest.listAccessQuery(');
         expect(homeHandler).to.include('contest.resolveContestListParticipantScope(');
         expect(problemHandler).to.include('contest.listAccessQuery(');

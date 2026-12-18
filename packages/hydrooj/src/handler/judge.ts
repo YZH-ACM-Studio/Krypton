@@ -27,6 +27,12 @@ import { updateJudge } from '../service/monitor';
 import { ConnectionHandler, Handler, post, subscribe, Types } from '../service/server';
 
 const logger = new Logger('judge');
+const MAX_JUDGE_CONCURRENCY = 256;
+
+export function clampJudgeConcurrency(value: unknown): number | null {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+    return Math.max(1, Math.min(MAX_JUDGE_CONCURRENCY, Math.trunc(value)));
+}
 
 function parseCaseResult(body: TestCase): Required<TestCase> {
     return {
@@ -168,18 +174,22 @@ export class JudgeResultCallbackContext {
             STATUS.STATUS_SYSTEM_ERROR,
             STATUS.STATUS_CANCELED,
         ].includes(rdoc.status);
-        const pdoc =
-            accept && firstAccepted
-                ? await problem.inc(rdoc.domainId, rdoc.pid, 'nAccept', 1)
-                : await problem.get(rdoc.domainId, rdoc.pid, undefined, true);
+        const incs: Record<string, number> = {};
+        if (accept && firstAccepted) incs.nAccept = 1;
         // STATUS_SHORT_TEXTS 无 WAITING 等键——含主观题的待阅记录不计入
         // 题目 stats，防止 `stats.undefined` 污染（对抗审查 MINOR）。
-        if (pdoc && isNormalSubmission && builtin.STATUS_SHORT_TEXTS[rdoc.status]) {
-            await Promise.all([
-                problem.inc(pdoc.domainId, pdoc.docId, `stats.${builtin.STATUS_SHORT_TEXTS[rdoc.status]}`, 1),
-                problem.inc(pdoc.domainId, pdoc.docId, `stats.s${Math.floor(rdoc.score)}`, 1),
-            ]);
+        const shortText = isNormalSubmission ? builtin.STATUS_SHORT_TEXTS[rdoc.status] : undefined;
+        if (shortText) {
+            incs[`stats.${shortText}`] = 1;
+            incs[`stats.s${Math.floor(rdoc.score)}`] = 1;
         }
+        if (Object.keys(incs).length) {
+            await problem.incMany(rdoc.domainId, rdoc.pid, incs, false);
+        }
+        const pdoc =
+            rdoc.status === STATUS.STATUS_HACK_SUCCESSFUL && !rdoc.contest && !rdoc.virtualAttemptId
+                ? await problem.get(rdoc.domainId, rdoc.pid, undefined, true)
+                : null;
         await app.parallel('record/judge', rdoc, updated, pdoc, context);
     }
 
@@ -298,10 +308,19 @@ export class JudgeFilesDownloadHandler extends Handler {
             return;
         }
         const pdoc = await problem.get(domainId, pid);
-        if (!pdoc) this.response.body.links = null;
-        const links = {};
-        for (const file of files) {
-            links[file] = await storage.signDownloadLink(`problem/${pdoc.domainId}/${pdoc.docId}/testdata/${file}`, file, true, 'judge');
+        if (!pdoc) {
+            this.response.body.links = null;
+            return;
+        }
+        const fileList = Array.from(files || []);
+        const signed = await storage.signDownloadLinks(
+            fileList.map((file) => ({ path: `problem/${pdoc.domainId}/${pdoc.docId}/testdata/${file}`, filename: file })),
+            true,
+            'judge',
+        );
+        const links: Record<string, string> = {};
+        for (let i = 0; i < fileList.length; i++) {
+            links[fileList[i]] = signed[i];
         }
         this.response.body.links = links;
     }
@@ -511,9 +530,10 @@ export class JudgeConnectionHandler extends ConnectionHandler {
                 this.query.priority = { $gt: msg.prio };
                 this.consumer?.setQuery(this.query);
             }
-            if (Number.isSafeInteger(msg.concurrency) && msg.concurrency > 0) {
-                this.concurrency = msg.concurrency;
-                this.consumer?.setConcurrency(msg.concurrency);
+            const clampedConcurrency = clampJudgeConcurrency(msg.concurrency);
+            if (clampedConcurrency !== null) {
+                this.concurrency = clampedConcurrency;
+                this.consumer?.setConcurrency(clampedConcurrency);
             }
             if (msg.lang instanceof Array && msg.lang.every((i) => typeof i === 'string')) {
                 this.query.lang = { $in: msg.lang };
@@ -525,6 +545,7 @@ export class JudgeConnectionHandler extends ConnectionHandler {
             }
         } else if (msg.key === 'start') {
             if (this.consumer) throw new BadRequestError(localizedErrorText`Judge daemon already started`);
+            this.concurrency = clampJudgeConcurrency(this.concurrency) ?? 1;
             this.consumer = task.consume(this.query, this.newTask.bind(this), false, this.concurrency);
             logger.info('Judge daemon started');
         }

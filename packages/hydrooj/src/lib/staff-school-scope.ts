@@ -1,9 +1,14 @@
 import { ObjectId } from 'mongodb';
-import { studentDirectory } from '../service/student-directory';
+import { studentDirectory, type StudentDirectorySchool, type StudentDirectoryStudent } from '../service/student-directory';
 
 export interface StaffScopeActor {
     _id: number;
     parentSchoolId?: ObjectId[];
+}
+
+export interface ResolveStaffSchoolScopeOptions {
+    student?: Pick<StudentDirectoryStudent, 'schoolId'> | null;
+    schools?: readonly StudentDirectorySchool[];
 }
 
 function hexOf(schoolId: ObjectId): string {
@@ -19,9 +24,16 @@ function compareHex(left: ObjectId, right: ObjectId): number {
 }
 
 /** 老师学校范围唯一口径：parentSchoolId ∪ 本人学生记录学校 ∪ staffUids 含本人的学校；只返回仍存在的学校，按 hex 去重。 */
-export async function resolveStaffSchoolScope(domainId: string, actor: StaffScopeActor): Promise<ObjectId[]> {
+export async function resolveStaffSchoolScope(
+    domainId: string,
+    actor: StaffScopeActor,
+    options?: ResolveStaffSchoolScopeOptions,
+): Promise<ObjectId[]> {
     const directory = studentDirectory();
-    const schools = await directory.listSchools(domainId);
+    const [schools, student] = await Promise.all([
+        options?.schools !== undefined ? Promise.resolve(options.schools) : directory.listSchools(domainId),
+        options?.student !== undefined ? Promise.resolve(options.student) : directory.findStudentByUserId(domainId, actor._id),
+    ]);
     const existing = new Set<string>();
     for (const school of schools) existing.add(hexOf(school._id));
 
@@ -37,7 +49,6 @@ export async function resolveStaffSchoolScope(domainId: string, actor: StaffScop
     };
 
     for (const schoolId of actor.parentSchoolId || []) addIfExists(schoolId);
-    const student = await directory.findStudentByUserId(domainId, actor._id);
     addIfExists(student?.schoolId);
     for (const school of schools) {
         if (school.staffUids?.includes(actor._id)) addIfExists(school._id);

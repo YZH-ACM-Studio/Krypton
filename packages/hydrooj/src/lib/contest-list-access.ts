@@ -170,11 +170,19 @@ export async function loadContestListParticipantScope(
     parentSchoolIds?: readonly unknown[] | null,
 ): Promise<ContestListParticipantScope> {
     if (!Number.isSafeInteger(uid) || uid <= 1) return { groupIds: [], schoolIds: [] };
-    const student = await studentDirectory().findStudentByUserId(domainId, uid);
-    const schoolIds = await resolveStaffSchoolScope(domainId, {
-        _id: uid,
-        parentSchoolId: objectIdsFrom(parentSchoolIds),
-    });
+    const directory = studentDirectory();
+    const [student, schools] = await Promise.all([
+        directory.findStudentByUserId(domainId, uid),
+        directory.listSchools(domainId),
+    ]);
+    const schoolIds = await resolveStaffSchoolScope(
+        domainId,
+        {
+            _id: uid,
+            parentSchoolId: objectIdsFrom(parentSchoolIds),
+        },
+        { student, schools },
+    );
     return {
         groupIds: Array.isArray(student?.groupIds) ? student.groupIds.filter((id) => id instanceof ObjectId) : [],
         schoolIds,

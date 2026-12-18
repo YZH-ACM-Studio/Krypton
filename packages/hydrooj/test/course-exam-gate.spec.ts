@@ -270,13 +270,13 @@ describe('P6 course exam gate', () => {
         expect(postCopy).not.to.match(/(?:^|[^\w.])courseExam\s*:/m);
     });
 
-    it('11. contest list filter is unchanged and does not mention courseExam', () => {
+    it('11. contest list redirects cleanly to training_main without obsolete @param or courseExam', () => {
         const contest = readHydrooj('src/handler/contest.ts');
         const list = extractNamed(contest, 'export class ContestListHandler');
         const get = extractNamed(list, 'async get(');
-        expect(get).to.include('rule: { $in: rules }');
-        expect(get).to.match(/\.\.\.\(rule \? \{ rule \} : \{ rule: \{ \$in: rules \} \}\)/);
-        expect(get).not.to.match(/courseExam/);
+        expect(list).not.to.include('@param(');
+        expect(get).to.include("this.response.redirect = this.url('training_main')");
+        expect(list).not.to.match(/courseExam/);
     });
 
     it('12. unique index courseExamContest uses $exists:true only', () => {

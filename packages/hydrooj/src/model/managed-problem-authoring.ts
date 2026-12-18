@@ -597,28 +597,35 @@ function canonicalTrainingChapters(dag: unknown): TrainingNode[] {
 
 /** Existing training membership determines which fixed source templates it accepts. */
 export async function listManagedTrainingOptions(domainId: string): Promise<ManagedTrainingOption[]> {
-    const trainings = await document.coll
-        .find(withProblemSetKind({ domainId, docType: document.TYPE_TRAINING }), { projection: { docId: 1, title: 1, dag: 1 } })
-        .sort({ title: 1, docId: 1 })
-        .toArray();
-    const pids = [
+    const [trainings, sourceTemplates] = await Promise.all([
+        document.coll
+            .find(withProblemSetKind({ domainId, docType: document.TYPE_TRAINING }), { projection: { docId: 1, title: 1, dag: 1 } })
+            .sort({ title: 1, docId: 1 })
+            .toArray(),
+        listManagedSourceTemplates(domainId),
+    ]);
+    if (!trainings.length || !sourceTemplates.length) return [];
+    const trainingChapters = trainings.map((training) => ({
+        training,
+        chapters: canonicalTrainingChapters(training.dag),
+    }));
+    const referencedPids = [
         ...new Set(
-            trainings.flatMap((training) =>
-                canonicalTrainingChapters(training.dag)
+            trainingChapters.flatMap(({ chapters }) =>
+                chapters
                     .flatMap((chapter) => chapter.pids)
                     .map(Number)
                     .filter(Number.isSafeInteger),
             ),
         ),
     ];
-    const problems = pids.length
-        ? await document.coll.find({ domainId, docType: document.TYPE_PROBLEM, docId: { $in: pids } }, { projection: { docId: 1, tag: 1 } }).toArray()
-        : [];
+    if (!referencedPids.length) return [];
+    const problems = await document.coll
+        .find({ domainId, docType: document.TYPE_PROBLEM, docId: { $in: referencedPids } }, { projection: { docId: 1, tag: 1 } })
+        .toArray();
     const tagsByPid = new Map(problems.map((pdoc) => [pdoc.docId, new Set(Array.isArray(pdoc.tag) ? pdoc.tag : [])]));
-    const sourceTemplates = await listManagedSourceTemplates(domainId);
     const result: ManagedTrainingOption[] = [];
-    for (const training of trainings) {
-        const chapters = canonicalTrainingChapters(training.dag);
+    for (const { training, chapters } of trainingChapters) {
         const memberTags = new Set(chapters.flatMap((chapter) => chapter.pids.flatMap((pid) => [...(tagsByPid.get(Number(pid)) || [])])));
         const templates = sourceTemplates.filter((template) => memberTags.has(template.trainingAnchorTag)).map((template) => template.id);
         if (!templates.length) continue;
@@ -635,7 +642,9 @@ export async function listManagedTrainingOptions(domainId: string): Promise<Mana
 /** Read the persisted training membership of an existing problem. */
 export async function listManagedProblemTrainingPlacements(domainId: string, pid: number): Promise<ManagedProblemTrainingPlacementView[]> {
     const trainings = await document.coll
-        .find(withProblemSetKind({ domainId, docType: document.TYPE_TRAINING }), { projection: { docId: 1, title: 1, dag: 1 } })
+        .find(withProblemSetKind({ domainId, docType: document.TYPE_TRAINING, 'dag.pids': { $in: [pid, String(pid)] } }), {
+            projection: { docId: 1, title: 1, dag: 1 },
+        })
         .sort({ title: 1, docId: 1 })
         .toArray();
     return trainings.flatMap((training) =>

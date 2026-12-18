@@ -14,6 +14,16 @@ const coll = db.collection('task');
 const collEvent = db.collection('event');
 const argv = cac().parse();
 
+const IDLE_POLL_INITIAL_MS = 250;
+const IDLE_POLL_MAX_MS = 1000;
+const activeConsumers = new Set<Consumer>();
+
+export function wakeActiveConsumers() {
+    for (const consumer of activeConsumers) {
+        consumer.wake();
+    }
+}
+
 async function getFirst(query: Filter<Task>) {
     if (process.env.CI) return null;
     try {
@@ -36,7 +46,13 @@ export class Consumer {
     consuming: boolean;
     processing: Set<Task> = new Set();
     running?: any;
-    notify: (res?: any) => void;
+    notify?: (res?: any) => void;
+    private idlePollMs = IDLE_POLL_INITIAL_MS;
+    private pendingWake = false;
+    private disposeExit?: () => void;
+    private readonly onAppExit = () => {
+        void this.destroy();
+    };
 
     constructor(
         public filter: any,
@@ -44,30 +60,80 @@ export class Consumer {
         public destroyOnError = true,
         private concurrency = 1,
     ) {
+        this.concurrency = Number.isFinite(concurrency) && concurrency >= 0 ? Math.trunc(concurrency) : 1;
         this.consuming = true;
+        activeConsumers.add(this);
+        const dispose = bus.on('app/exit', this.onAppExit);
+        if (typeof dispose === 'function') this.disposeExit = dispose;
         this.consume();
-        bus.on('app/exit', this.destroy);
+    }
+
+    private waitForWake(timeoutMs?: number): Promise<boolean> {
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const done = (woken: boolean) => {
+                if (settled) return;
+                settled = true;
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                    timer = undefined;
+                }
+                if (this.notify === wakeFn) this.notify = undefined;
+                resolve(woken);
+            };
+            const wakeFn = () => done(true);
+            this.notify = wakeFn;
+            if (timeoutMs !== undefined) {
+                timer = setTimeout(() => done(false), timeoutMs);
+            }
+        });
+    }
+
+    wake() {
+        this.idlePollMs = IDLE_POLL_INITIAL_MS;
+        this.pendingWake = true;
+        const notify = this.notify;
+        this.notify = undefined;
+        notify?.();
     }
 
     async consume() {
         while (this.consuming) {
             try {
                 if (this.processing.size >= this.concurrency) {
-                    await new Promise((resolve) => {
-                        this.notify = resolve;
-                    });
+                    await this.waitForWake();
                     continue;
                 }
+                this.pendingWake = false;
                 const res = await getFirst(this.filter);
+                if (!this.consuming) {
+                    if (res) {
+                        try {
+                            await coll.insertOne(res);
+                            wakeActiveConsumers();
+                        } catch (err) {
+                            logger.error(err);
+                        }
+                    }
+                    break;
+                }
                 if (!res) {
-                    await Promise.race([
-                        new Promise((resolve) => {
-                            this.notify = resolve;
-                        }),
-                        sleep(1000 / (this.concurrency - this.processing.size)),
-                    ]);
+                    if (this.pendingWake) {
+                        this.pendingWake = false;
+                        this.idlePollMs = IDLE_POLL_INITIAL_MS;
+                        continue;
+                    }
+                    const delay = this.idlePollMs;
+                    const woken = await this.waitForWake(delay);
+                    if (woken) {
+                        this.idlePollMs = IDLE_POLL_INITIAL_MS;
+                    } else {
+                        this.idlePollMs = Math.min(IDLE_POLL_MAX_MS, this.idlePollMs * 2);
+                    }
                     continue;
                 }
+                this.idlePollMs = IDLE_POLL_INITIAL_MS;
                 this.processing.add(res);
                 this.func(res)
                     .catch((err) => {
@@ -76,7 +142,7 @@ export class Consumer {
                     })
                     .finally(() => {
                         this.processing.delete(res);
-                        this.notify?.();
+                        this.wake();
                     });
             } catch (err) {
                 logger.error(err);
@@ -87,17 +153,28 @@ export class Consumer {
 
     async destroy() {
         this.consuming = false;
-        this.notify?.();
+        activeConsumers.delete(this);
+        if (this.disposeExit) {
+            const dispose = this.disposeExit;
+            this.disposeExit = undefined;
+            dispose();
+        } else if (typeof (bus as { off?: unknown }).off === 'function') {
+            (bus as unknown as { off: (event: string, listener: () => void) => void }).off('app/exit', this.onAppExit);
+        } else if (typeof (bus as { removeListener?: unknown }).removeListener === 'function') {
+            (bus as unknown as { removeListener: (event: string, listener: () => void) => void }).removeListener('app/exit', this.onAppExit);
+        }
+        this.wake();
     }
 
     setConcurrency(concurrency: number) {
-        this.concurrency = concurrency;
-        this.notify?.();
+        if (!Number.isFinite(concurrency) || concurrency < 0) return;
+        this.concurrency = Math.trunc(concurrency);
+        this.wake();
     }
 
-    setQuery(query: string) {
+    setQuery(query: any) {
         this.filter = query;
-        this.notify?.();
+        this.wake();
     }
 }
 
@@ -111,11 +188,13 @@ class TaskModel {
             _id: new ObjectId(),
         };
         const res = await coll.insertOne(t);
+        wakeActiveConsumers();
         return res.insertedId;
     }
 
     static async addMany(tasks: Task[]) {
         const res = await coll.insertMany(tasks);
+        if (tasks.length) wakeActiveConsumers();
         return res.insertedIds;
     }
 

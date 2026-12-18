@@ -14,7 +14,8 @@ type CheckItem = (context: any, log: ReportFunction, warn: ReportFunction, error
 
 export default class CheckService extends Service {
     checkers = new DisposableList<CheckItem>();
-    c = {};
+    c: Record<string, boolean> = {};
+    active = new Set<string>();
 
     constructor(ctx: Context) {
         super(ctx, 'check');
@@ -62,18 +63,25 @@ export default class CheckService extends Service {
 
     async run(ctx, log, warn, error, cb: (id: string) => void) {
         const id = randomstring(6);
-        cb(id);
-        for (const check of this.checkers) {
-            if (this.c[id]) {
-                delete this.c[id];
-                return;
-            }
+        this.active.add(id);
+        try {
+            cb(id);
+            for (const check of this.checkers) {
+                if (this.c[id]) {
+                    return;
+                }
 
-            await check(ctx, log, warn, error);
+                await check(ctx, log, warn, error);
+            }
+        } finally {
+            this.active.delete(id);
+            delete this.c[id];
         }
     }
 
     async cancel(id: string) {
-        this.c[id] = true;
+        if (id && this.active.has(id)) {
+            this.c[id] = true;
+        }
     }
 }

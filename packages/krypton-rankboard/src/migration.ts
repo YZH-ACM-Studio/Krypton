@@ -105,7 +105,7 @@ function parseStudentInfo(info: string): { studentId: string; realName: string }
 }
 
 async function migrateV1(_ctx: Context): Promise<boolean> {
-    return await oncePerSetting(MIGRATION_FLAG, async () => {
+    await oncePerSetting(MIGRATION_FLAG, async () => {
         await seedAwardTypesIfEmpty();
         const studentsColl = db.collection<any>('userbind.students');
 
@@ -182,6 +182,7 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
             }
         }
     });
+    return true;
 }
 
 /**
@@ -203,7 +204,7 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
  * legacy `imageUrl` into the new `imageUrls` array.
  */
 async function migrateV2(_ctx: Context): Promise<boolean> {
-    return await oncePerSetting(MIGRATION_FLAG_V2, async () => {
+    await oncePerSetting(MIGRATION_FLAG_V2, async () => {
         const studentsColl = db.collection<any>('userbind.students');
 
         // 1. Seed the new pat_a_perfect award type (idempotent upsert).
@@ -302,6 +303,7 @@ async function migrateV2(_ctx: Context): Promise<boolean> {
         } as any);
         logger.info('deleted %d leftover old-schema docs', delRes.deletedCount);
     });
+    return true;
 }
 
 /**
@@ -318,7 +320,7 @@ async function migrateV2(_ctx: Context): Promise<boolean> {
  */
 async function migrateV3(_ctx: Context): Promise<boolean> {
     const V3_FLAG = 'rankboard.migration_v3_done';
-    return await oncePerSetting(V3_FLAG, async () => {
+    await oncePerSetting(V3_FLAG, async () => {
         // Source of truth for legacy weights — try the production rankboard.config
         // first; admins may have edited it. Falls back to no-op if absent.
         if (!(await legacyCollExists('rankboard.config'))) {
@@ -340,6 +342,7 @@ async function migrateV3(_ctx: Context): Promise<boolean> {
         }
         logger.info('v3: backfilled %d award_type weights from legacy config', updated);
     });
+    return true;
 }
 
 export const migrationScripts = [migrateV1, migrateV2, migrateV3];

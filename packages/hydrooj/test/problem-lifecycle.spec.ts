@@ -394,7 +394,7 @@ describe('P2.12 minimal problem lifecycle', () => {
         expect(() => lifecycle.cloneStructuredProblemForLanguage('function', source, 'cc.cc17')).to.throw(TestValidationError);
     });
 
-    it('runs the fixed reference scan and reports every reference class', async () => {
+    it('runs the registry-driven reference scan and reports every reference class including the 5 added collections', async () => {
         counts.set('document:30:', 1);
         counts.set('document:40:', 2);
         counts.set('record', 3);
@@ -408,6 +408,11 @@ describe('P2.12 minimal problem lifecycle', () => {
         counts.set('vigil.paper_draft', 11);
         counts.set('problem.permits', 12);
         counts.set('problem.permitSources', 13);
+        counts.set('problem.contributions', 14);
+        counts.set('practice.contexts', 15);
+        counts.set('practice.contextualCompletions', 16);
+        counts.set('contest.rounds', 17);
+        counts.set('contest.answers', 18);
 
         const report = await lifecycle.findProblemReferences('system', 42, 'P42');
         expect(report).to.deep.equal({
@@ -420,19 +425,39 @@ describe('P2.12 minimal problem lifecycle', () => {
             mindmap: 9,
             tasks: 10,
             paperDrafts: 11,
+            contestRounds: 17,
+            contestAnswers: 18,
+            practiceContexts: 15,
+            practiceCompletions: 16,
             permits: 25,
+            contributions: 14,
             testdataSources: 6,
         });
-        expect(lifecycle.problemReferenceCount(report)).to.equal(97);
+        expect(lifecycle.problemReferenceCount(report)).to.equal(177);
         expect(collectionQueries.map((item) => item.name)).to.include.members([
             'record',
             'record.stat',
             'mindmap.nodes',
             'tasks.tasks',
             'vigil.paper_draft',
+            'contest.rounds',
+            'contest.answers',
+            'practice.contexts',
+            'practice.contextualCompletions',
             'problem.permits',
             'problem.permitSources',
+            'problem.contributions',
         ]);
+        const byCollection = new Map(collectionQueries.map((item) => [item.name, item.query]));
+        expect(byCollection.get('problem.contributions')).to.deep.equal({
+            domainId: 'system',
+            pid: 42,
+            active: { $in: [true, null] },
+        });
+        expect(byCollection.get('practice.contexts')).to.deep.equal({ domainId: 'system', pid: 42 });
+        expect(byCollection.get('practice.contextualCompletions')).to.deep.equal({ domainId: 'system', pid: 42 });
+        expect(byCollection.get('contest.rounds')).to.deep.equal({ domainId: 'system', paperPids: 42 });
+        expect(byCollection.get('contest.answers')).to.deep.equal({ domainId: 'system', pid: 42 });
         const reverseReferenceQuery = documentQueries.find((query) => query['reference.domainId']);
         expect(reverseReferenceQuery).to.deep.equal({
             docType: 10,
@@ -447,11 +472,58 @@ describe('P2.12 minimal problem lifecycle', () => {
         });
     });
 
-    it('fails closed when any fixed reference query fails', async () => {
-        failingCollection = 'tasks.tasks';
-        const error = await lifecycle.findProblemReferences('system', 42, 'P42').catch((caught) => caught);
-        expect(error).to.be.instanceOf(Error);
-        expect(error.message).to.equal('query failed: tasks.tasks');
+    for (const [collectionName, bucket] of [
+        ['problem.contributions', 'contributions'],
+        ['practice.contexts', 'practiceContexts'],
+        ['practice.contextualCompletions', 'practiceCompletions'],
+        ['contest.rounds', 'contestRounds'],
+        ['contest.answers', 'contestAnswers'],
+    ] as const) {
+        it(`blocks hard delete when only ${collectionName} references the problem`, async () => {
+            counts.set(collectionName, 1);
+            const report = await lifecycle.findProblemReferences('system', 2001, 'P2001');
+            expect(report[bucket]).to.equal(1);
+            expect(lifecycle.problemReferenceCount(report)).to.equal(1);
+        });
+    }
+
+    it('fails closed when any registered reference query fails', async () => {
+        for (const collectionName of ['tasks.tasks', 'problem.contributions', 'practice.contextualCompletions', 'contest.answers']) {
+            failingCollection = collectionName;
+            const error = await lifecycle.findProblemReferences('system', 42, 'P42').catch((caught) => caught);
+            expect(error).to.be.instanceOf(Error);
+            expect(error.message).to.equal(`query failed: ${collectionName}`);
+        }
+    });
+
+    it('supports registering custom reference checkers and fails closed on invalid counts', async () => {
+        const disposeCustom = lifecycle.registerProblemReferenceChecker({
+            id: 'plugin.customRefs',
+            bucket: 'customRefs',
+            count: async ({ domainId, pid }) => (domainId === 'system' && pid === 42 ? 3 : 0),
+        });
+        try {
+            const report = await lifecycle.findProblemReferences('system', 42, 'P42');
+            expect(report.customRefs).to.equal(3);
+            expect(lifecycle.problemReferenceCount(report)).to.equal(3);
+        } finally {
+            disposeCustom();
+        }
+        const afterDispose = await lifecycle.findProblemReferences('system', 42, 'P42');
+        expect(afterDispose.customRefs).to.equal(undefined);
+        expect(lifecycle.problemReferenceCount(afterDispose)).to.equal(0);
+
+        const disposeBroken = lifecycle.registerProblemReferenceChecker({
+            id: 'plugin.brokenCount',
+            bucket: 'broken',
+            count: async () => -1,
+        });
+        try {
+            const error = await lifecycle.findProblemReferences('system', 42, 'P42').catch((caught) => caught);
+            expect(error).to.be.instanceOf(RangeError);
+        } finally {
+            disposeBroken();
+        }
     });
 });
 

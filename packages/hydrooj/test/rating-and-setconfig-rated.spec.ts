@@ -19,6 +19,7 @@ let domainUsersByDomain = new Map<string, any[]>();
 let failDomainIds = new Set<string>();
 let calcLevelQueries: Array<{ domainId: string; query: any }> = [];
 let rankUpdates: Array<{ id: string; rank: number }> = [];
+let cacheInvalidations: unknown[] = [];
 
 function makeCursor<T>(items: T[]) {
     return {
@@ -54,6 +55,9 @@ function makeBulk() {
                 upsert() {
                     return {
                         update() {
+                            ops.push(() => undefined);
+                        },
+                        updateOne() {
                             ops.push(() => undefined);
                         },
                     };
@@ -160,6 +164,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         if (request === '../model/user') {
             return {
                 __esModule: true,
+                deleteUserCache(target: unknown) {
+                    cacheInvalidations.push(target);
+                    return true;
+                },
                 default: {
                     async getById(_d: string, uid: number) {
                         return { _id: uid, hasPriv: () => true };
@@ -367,6 +375,7 @@ beforeEach(() => {
     failDomainIds = new Set();
     calcLevelQueries = [];
     rankUpdates = [];
+    cacheInvalidations = [];
     homeRankingQueries = [];
     userAggregatePipelines = [];
     contestEditCalls = 0;
@@ -444,6 +453,7 @@ describe('F13 rating isolation, setConfig rated ban, join:true & F34 user heatma
             rankUpdates.filter((u) => u.id === joinedId.toHexString() || u.id === unjoinedId.toHexString()),
             [{ id: joinedId.toHexString(), rank: 1 }],
         );
+        assert.deepEqual(cacheInvalidations, ['domA', 'domB']);
     });
 
     it('includes join: true in HomeHandler.getRanking', async () => {

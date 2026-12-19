@@ -306,7 +306,7 @@ async function migrateBindingRequests(domainId: string, schoolMap: Map<string, O
 
 /** Main migration step v1. Returns true on success, false to halt the channel. */
 async function migrateV1(_ctx: Context): Promise<boolean> {
-    return await oncePerSetting(MIGRATION_FLAG, async () => {
+    await oncePerSetting(MIGRATION_FLAG, async () => {
         const hasOld = await Promise.all([
             legacyCollExists('school_groups'),
             legacyCollExists('user_groups'),
@@ -340,6 +340,7 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
             );
         }
     });
+    return true;
 }
 
 /**
@@ -348,7 +349,7 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
  */
 async function migrateV2(_ctx: Context): Promise<boolean> {
     const V2_FLAG = 'userbind.migration_v2_done';
-    return await oncePerSetting(V2_FLAG, async () => {
+    await oncePerSetting(V2_FLAG, async () => {
         const tokRes = await bindTokensColl.updateMany({ kind: { $exists: false } } as any, { $set: { kind: 'student' } as any });
         const reqRes = await bindingRequestsColl.updateMany({ sourceTokenId: { $exists: false } } as any, {
             $set: { sourceTokenId: null, targetUserGroupId: null } as any,
@@ -359,6 +360,7 @@ async function migrateV2(_ctx: Context): Promise<boolean> {
             reqRes.modifiedCount || 0,
         );
     });
+    return true;
 }
 
 /**
@@ -366,7 +368,7 @@ async function migrateV2(_ctx: Context): Promise<boolean> {
  */
 async function migrateV3(_ctx: Context): Promise<boolean> {
     const V3_FLAG = 'userbind.migration_v3_done';
-    return await oncePerSetting(V3_FLAG, async () => {
+    await oncePerSetting(V3_FLAG, async () => {
         const cursor = studentsColl.find({ enrollmentYear: { $exists: false } as any });
         let updated = 0;
         let nullCount = 0;
@@ -378,13 +380,15 @@ async function migrateV3(_ctx: Context): Promise<boolean> {
         }
         logger.info('v3 enrollmentYear backfill: %d students updated, %d ended up null (admin should review)', updated, nullCount);
     });
+    return true;
 }
 
 async function migrateV4(_ctx: Context): Promise<boolean> {
-    return oncePerSetting('userbind.migration_v4_done', async () => {
+    await oncePerSetting('userbind.migration_v4_done', async () => {
         const corrected = await correctPostgraduateYears(studentsColl);
         logger.info('v4 postgraduate enrollment years corrected: %d', corrected);
     });
+    return true;
 }
 
 export const V5_MIGRATION_FLAG = 'userbind.migration_v5_done';

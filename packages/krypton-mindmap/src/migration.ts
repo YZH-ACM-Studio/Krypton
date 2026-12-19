@@ -12,10 +12,11 @@ const logger = new Logger('mindmap.migration');
 const MIGRATION_FLAG = 'mindmap.migration_v1_done';
 
 async function migrateV1(_ctx: Context): Promise<boolean> {
-    return await oncePerSetting(MIGRATION_FLAG, async () => {
+    await oncePerSetting(MIGRATION_FLAG, async () => {
         await seedDefaultMapIfEmpty();
         logger.info('seeded merged knowledge graph when the mindmap collections were empty');
     });
+    return true;
 }
 
 export const migrationScripts = [migrateV1];

@@ -361,18 +361,223 @@ export async function hasStartedProblemContainer(domainId: string, pid: number):
     ));
 }
 
-export interface ProblemReferenceReport {
-    containers: number;
-    trainingCourses: number;
-    records: number;
-    statuses: number;
-    problemReferences: number;
-    solutionsDiscussions: number;
-    mindmap: number;
-    tasks: number;
-    paperDrafts: number;
-    permits: number;
-    testdataSources: number;
+export interface ProblemReferenceTarget {
+    domainId: string;
+    pid: number;
+    publicPid?: string;
+    aliases: string[];
+}
+
+export const BUILTIN_PROBLEM_REFERENCE_BUCKETS = [
+    'containers',
+    'trainingCourses',
+    'records',
+    'statuses',
+    'problemReferences',
+    'solutionsDiscussions',
+    'mindmap',
+    'tasks',
+    'paperDrafts',
+    'contestRounds',
+    'contestAnswers',
+    'practiceContexts',
+    'practiceCompletions',
+    'permits',
+    'contributions',
+    'testdataSources',
+] as const;
+
+export type BuiltinProblemReferenceBucket = (typeof BUILTIN_PROBLEM_REFERENCE_BUCKETS)[number];
+
+export type ProblemReferenceReport = Record<BuiltinProblemReferenceBucket, number> & Record<string, number>;
+
+export interface ProblemReferenceChecker {
+    id: string;
+    bucket: string;
+    count: (target: ProblemReferenceTarget) => Promise<number>;
+}
+
+interface MindmapNodeRefDoc {
+    problemIds?: string[];
+}
+
+interface TaskRefDoc {
+    domainId: string;
+    graph?: { nodes?: Array<{ params?: { problemId?: unknown } }> };
+}
+
+interface DomainPidRefDoc {
+    domainId: string;
+    pid: number;
+}
+
+interface DomainActivePidRefDoc extends DomainPidRefDoc {
+    active?: boolean | null;
+}
+
+interface ContestRoundRefDoc {
+    domainId: string;
+    paperPids: number[];
+}
+
+const DEFAULT_PROBLEM_REFERENCE_CHECKERS: readonly ProblemReferenceChecker[] = [
+    {
+        id: 'document.containers',
+        bucket: 'containers',
+        count: ({ domainId, pid }) => document.coll.countDocuments({ domainId, docType: document.TYPE_CONTEST, pids: pid }),
+    },
+    {
+        id: 'document.trainingCourses',
+        bucket: 'trainingCourses',
+        count: ({ domainId, pid }) =>
+            document.coll.countDocuments({
+                domainId,
+                docType: document.TYPE_TRAINING,
+                $or: [{ 'dag.pids': pid }, { 'dag.sections.pids': pid }],
+            }),
+    },
+    {
+        id: 'record',
+        bucket: 'records',
+        count: ({ domainId, pid }) => recordColl.countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'record.stat',
+        bucket: 'records',
+        count: ({ domainId, pid }) => recordStatColl.countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'document.status',
+        bucket: 'statuses',
+        count: ({ domainId, pid }) => document.collStatus.countDocuments({ domainId, docType: document.TYPE_PROBLEM, docId: pid }),
+    },
+    {
+        id: 'document.problemReferences',
+        bucket: 'problemReferences',
+        count: ({ domainId, pid }) =>
+            document.coll.countDocuments({
+                docType: document.TYPE_PROBLEM,
+                'reference.domainId': domainId,
+                'reference.pid': pid,
+            }),
+    },
+    {
+        id: 'document.solutions',
+        bucket: 'solutionsDiscussions',
+        count: ({ domainId, pid }) =>
+            document.coll.countDocuments({
+                domainId,
+                docType: document.TYPE_PROBLEM_SOLUTION,
+                parentType: document.TYPE_PROBLEM,
+                parentId: pid,
+            }),
+    },
+    {
+        id: 'document.discussions',
+        bucket: 'solutionsDiscussions',
+        count: ({ domainId, pid }) =>
+            document.coll.countDocuments({
+                domainId,
+                docType: document.TYPE_DISCUSSION,
+                parentType: document.TYPE_PROBLEM,
+                parentId: pid,
+            }),
+    },
+    {
+        id: 'mindmap.nodes',
+        bucket: 'mindmap',
+        count: ({ aliases }) => db.collection<MindmapNodeRefDoc>('mindmap.nodes').countDocuments({ problemIds: { $in: aliases } }),
+    },
+    {
+        id: 'tasks.tasks',
+        bucket: 'tasks',
+        count: ({ domainId, pid, publicPid }) =>
+            db.collection<TaskRefDoc>('tasks.tasks').countDocuments({
+                domainId,
+                'graph.nodes.params.problemId': { $in: [pid, String(pid), publicPid].filter(Boolean) },
+            }),
+    },
+    {
+        id: 'vigil.paper_draft',
+        bucket: 'paperDrafts',
+        count: ({ domainId, pid }) => db.collection<DomainPidRefDoc>('vigil.paper_draft').countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'contest.rounds',
+        bucket: 'contestRounds',
+        count: ({ domainId, pid }) => db.collection<ContestRoundRefDoc>('contest.rounds').countDocuments({ domainId, paperPids: pid }),
+    },
+    {
+        id: 'contest.answers',
+        bucket: 'contestAnswers',
+        count: ({ domainId, pid }) => db.collection<DomainPidRefDoc>('contest.answers').countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'practice.contexts',
+        bucket: 'practiceContexts',
+        count: ({ domainId, pid }) => db.collection('practice.contexts').countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'practice.contextualCompletions',
+        bucket: 'practiceCompletions',
+        count: ({ domainId, pid }) => db.collection('practice.contextualCompletions').countDocuments({ domainId, pid }),
+    },
+    {
+        id: 'problem.permits',
+        bucket: 'permits',
+        count: ({ domainId, pid }) =>
+            db.collection<DomainActivePidRefDoc>('problem.permits').countDocuments({ domainId, pid, active: { $in: [true, null] } }),
+    },
+    {
+        id: 'problem.permitSources',
+        bucket: 'permits',
+        count: ({ domainId, pid }) =>
+            db.collection<DomainActivePidRefDoc>('problem.permitSources').countDocuments({ domainId, pid, active: { $in: [true, null] } }),
+    },
+    {
+        id: 'problem.contributions',
+        bucket: 'contributions',
+        count: ({ domainId, pid }) =>
+            db.collection<DomainActivePidRefDoc>('problem.contributions').countDocuments({ domainId, pid, active: { $in: [true, null] } }),
+    },
+    {
+        id: 'document.testdataSources',
+        bucket: 'testdataSources',
+        count: ({ domainId, pid }) =>
+            document.coll.countDocuments({
+                domainId,
+                docType: document.TYPE_PROBLEM,
+                $or: [{ testdataSourcePid: pid }, { 'config.testdataSourcePid': pid }],
+            }),
+    },
+];
+
+const problemReferenceCheckers = new Map<string, ProblemReferenceChecker>(
+    DEFAULT_PROBLEM_REFERENCE_CHECKERS.map((checker) => [checker.id, checker]),
+);
+
+/**
+ * Register or replace a problem hard-delete reference checker.
+ * Returns a disposer that restores the previous registration (if any).
+ */
+export function registerProblemReferenceChecker(checker: ProblemReferenceChecker): () => void {
+    const id = typeof checker?.id === 'string' ? checker.id.trim() : '';
+    const bucket = typeof checker?.bucket === 'string' ? checker.bucket.trim() : '';
+    if (!id) throw new TypeError('problem reference checker id must be a non-empty string');
+    if (!bucket) throw new TypeError('problem reference checker bucket must be a non-empty string');
+    if (typeof checker?.count !== 'function') throw new TypeError('problem reference checker count must be a function');
+    const normalized: ProblemReferenceChecker = { id, bucket, count: checker.count };
+    const previous = problemReferenceCheckers.get(id);
+    problemReferenceCheckers.set(id, normalized);
+    return () => {
+        if (problemReferenceCheckers.get(id) !== normalized) return;
+        if (previous) problemReferenceCheckers.set(id, previous);
+        else problemReferenceCheckers.delete(id);
+    };
+}
+
+export function listProblemReferenceCheckers(): readonly ProblemReferenceChecker[] {
+    return Array.from(problemReferenceCheckers.values());
 }
 
 export function problemReferenceCount(report: ProblemReferenceReport): number {
@@ -380,79 +585,26 @@ export function problemReferenceCount(report: ProblemReferenceReport): number {
 }
 
 /**
- * Fixed, synchronous hard-delete guard for this small installation. Mongo
- * errors are intentionally allowed to propagate so a partial scan can never
- * be mistaken for permission to delete.
+ * Synchronous, registry-driven hard-delete guard. Every registered checker must
+ * succeed and return a non-negative safe integer; errors propagate fail-closed
+ * so a partial scan can never be mistaken for permission to delete.
  */
 export async function findProblemReferences(domainId: string, pid: number, publicPid?: string): Promise<ProblemReferenceReport> {
-    const aliases = Array.from(new Set([String(pid), publicPid].filter(Boolean)));
-    const [
-        containers,
-        trainingCourses,
-        records,
-        recordStats,
-        statuses,
-        problemReferences,
-        solutions,
-        discussions,
-        mindmap,
-        tasks,
-        paperDrafts,
-        permits,
-        permitSources,
-        testdataSources,
-    ] = await Promise.all([
-        document.coll.countDocuments({ domainId, docType: document.TYPE_CONTEST, pids: pid }),
-        document.coll.countDocuments({
-            domainId,
-            docType: document.TYPE_TRAINING,
-            $or: [{ 'dag.pids': pid }, { 'dag.sections.pids': pid }],
+    const aliases = Array.from(new Set([String(pid), publicPid].filter((value): value is string => Boolean(value))));
+    const target: ProblemReferenceTarget = { domainId, pid, publicPid, aliases };
+    const checkers = Array.from(problemReferenceCheckers.values());
+    const entries = await Promise.all(
+        checkers.map(async (checker) => {
+            const count = await checker.count(target);
+            if (!Number.isSafeInteger(count) || count < 0) {
+                throw new RangeError(`problem reference checker "${checker.id}" returned invalid count: ${String(count)}`);
+            }
+            return { bucket: checker.bucket, count };
         }),
-        recordColl.countDocuments({ domainId, pid }),
-        recordStatColl.countDocuments({ domainId, pid }),
-        document.collStatus.countDocuments({ domainId, docType: document.TYPE_PROBLEM, docId: pid }),
-        document.coll.countDocuments({
-            docType: document.TYPE_PROBLEM,
-            'reference.domainId': domainId,
-            'reference.pid': pid,
-        }),
-        document.coll.countDocuments({
-            domainId,
-            docType: document.TYPE_PROBLEM_SOLUTION,
-            parentType: document.TYPE_PROBLEM,
-            parentId: pid,
-        }),
-        document.coll.countDocuments({
-            domainId,
-            docType: document.TYPE_DISCUSSION,
-            parentType: document.TYPE_PROBLEM,
-            parentId: pid,
-        }),
-        (db as any).collection('mindmap.nodes').countDocuments({ problemIds: { $in: aliases } }),
-        (db as any).collection('tasks.tasks').countDocuments({
-            domainId,
-            'graph.nodes.params.problemId': { $in: [pid, String(pid), publicPid].filter(Boolean) },
-        }),
-        (db as any).collection('vigil.paper_draft').countDocuments({ domainId, pid }),
-        (db as any).collection('problem.permits').countDocuments({ domainId, pid, active: { $in: [true, null] } }),
-        (db as any).collection('problem.permitSources').countDocuments({ domainId, pid, active: { $in: [true, null] } }),
-        document.coll.countDocuments({
-            domainId,
-            docType: document.TYPE_PROBLEM,
-            $or: [{ testdataSourcePid: pid }, { 'config.testdataSourcePid': pid }],
-        }),
-    ]);
-    return {
-        containers,
-        trainingCourses,
-        records: records + recordStats,
-        statuses,
-        problemReferences,
-        solutionsDiscussions: solutions + discussions,
-        mindmap,
-        tasks,
-        paperDrafts,
-        permits: permits + permitSources,
-        testdataSources,
-    };
+    );
+    const report = Object.fromEntries(BUILTIN_PROBLEM_REFERENCE_BUCKETS.map((bucket) => [bucket, 0])) as ProblemReferenceReport;
+    for (const { bucket, count } of entries) {
+        report[bucket] = (report[bucket] ?? 0) + count;
+    }
+    return report;
 }

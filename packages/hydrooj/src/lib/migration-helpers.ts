@@ -5,10 +5,13 @@
  *
  * - **Idempotency**: every script must be safe to re-run. If it's not naturally idempotent
  *   (e.g., it generates new ObjectIds, sends emails, writes to external systems), wrap the
- *   non-idempotent portion in `oncePerSetting()` with a stable flag name. The migration
- *   framework already tracks per-channel version numbers (`db.ver-<channel>`), but if a
- *   script halts midway and is re-run from the beginning of its own body, only the
- *   non-idempotent part is what needs guarding.
+ *   non-idempotent portion in `onceMigrationStep()` (or `await oncePerSetting(...); return true;`)
+ *   with a stable flag name. NEVER `return await oncePerSetting(...)` directly from a
+ *   `MigrationScript`: `oncePerSetting` returns `false` when already done, which
+ *   `MigrationService.doUpgrade` treats as a channel halt. The migration framework already
+ *   tracks per-channel version numbers (`db.ver-<channel>`), but if a script halts midway
+ *   and is re-run from the beginning of its own body, only the non-idempotent part is what
+ *   needs guarding.
  *
  * - **One channel per package**: a plugin registers its own channel, e.g.
  *   `migration.registerChannel('userbind', userbindScripts)`. Don't mix-and-match into
@@ -38,6 +41,13 @@ const logger = new Logger('migration-helpers');
  * script body, esp. when the migration is partially idempotent and only one section
  * needs the guard.
  *
+ * **WARNING**: NEVER write `return await oncePerSetting(...)` directly as the return
+ * value of a `MigrationScript`. `oncePerSetting` returns `false` when `flag` is already
+ * set (idempotent skip), whereas `MigrationService.doUpgrade` interprets a falsy return
+ * as "halt this channel without advancing `db.ver-<channel>`", which permanently deadlocks
+ * retries of multi-step channels. Use `onceMigrationStep(flag, fn)` or explicitly follow
+ * `await oncePerSetting(flag, fn);` with `return true;`.
+ *
  * @param flag - a unique key, e.g. `'userbind.migration.legacy_inline_split'`
  * @param fn - the action to run once
  * @returns whether the action was newly executed (false if previously done)
@@ -51,6 +61,17 @@ export async function oncePerSetting(flag: string, fn: () => Promise<void>): Pro
     await fn();
     await system.set(flag, Date.now());
     logger.info('flagged %s = done', flag);
+    return true;
+}
+
+/**
+ * Run a migration step exactly once via `oncePerSetting` and always return `true`
+ * so `MigrationService.doUpgrade` advances the channel version on idempotent re-runs.
+ *
+ * Errors thrown by `fn` still propagate and halt the channel without setting `flag`.
+ */
+export async function onceMigrationStep(flag: string, fn: () => Promise<void>): Promise<true> {
+    await oncePerSetting(flag, fn);
     return true;
 }
 

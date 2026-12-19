@@ -32,7 +32,7 @@ interface LegacyAnnounceDoc {
 }
 
 async function migrateV1(_ctx: Context): Promise<boolean> {
-    return await oncePerSetting(MIGRATION_FLAG, async () => {
+    await oncePerSetting(MIGRATION_FLAG, async () => {
         const legacyColl = db.collection<LegacyAnnounceDoc>('document' as any);
         const legacyCount = await legacyColl.countDocuments({ docType: LEGACY_DOCTYPE });
         if (!legacyCount) {
@@ -72,6 +72,7 @@ async function migrateV1(_ctx: Context): Promise<boolean> {
         }
         logger.info('migrated %d announcement docs', count);
     });
+    return true;
 }
 
 export const migrationScripts = [migrateV1];

@@ -1,10 +1,10 @@
 /* eslint-disable no-cond-assign */
 
 import { NumericDictionary, unionWith } from 'lodash';
-import { Filter, ObjectId } from 'mongodb';
+import { ObjectId } from 'mongodb';
 import Schema from 'schemastery';
-import { Counter, Logger } from '@hydrooj/utils';
-import { Tdoc, Udoc } from '../interface';
+import { Logger } from '@hydrooj/utils';
+import { Tdoc } from '../interface';
 import { SUPERADMIN_UID } from '../lib/admin-account';
 import { contestRpRatingInput } from '../lib/contest-unrank';
 import difficultyAlgorithm from '../lib/difficulty';
@@ -13,7 +13,7 @@ import { PRIV, STATUS } from '../model/builtin';
 import * as contest from '../model/contest';
 import domain from '../model/domain';
 import problem from '../model/problem';
-import UserModel from '../model/user';
+import UserModel, { deleteUserCache } from '../model/user';
 import db from '../service/db';
 
 export const description = 'Calculate rp of a domain, or all domains';
@@ -130,63 +130,160 @@ export const RpTypes: Record<string, RpDef> = {
 };
 global.Hydro.model.rp = RpTypes;
 
+function levelForRank(rank: number, count: number, levels: readonly number[]): number {
+    for (let i = 0; i < levels.length; i++) {
+        const upper = (levels[i] * count) / 100;
+        const lower = i < levels.length - 1 ? (levels[i + 1] * count) / 100 : -Infinity;
+        if (rank <= upper && rank > lower) return i;
+    }
+    return 0;
+}
+
 export async function calcLevel(domainId: string, report: Report) {
-    await domain.setMultiUserInDomain(domainId, {}, { level: 0, rank: null });
-    let last = { rp: null };
-    let rank = 0;
-    let count = 0;
     const coll = db.collection('domain.user');
     const filter = { join: true, rp: { $gt: 0 }, uid: { $nin: [0, 1, SUPERADMIN_UID], $gt: -1000 } };
-    const ducur = domain.getMultiUserInDomain(domainId, filter).project<{ _id: ObjectId; rp: number }>({ rp: 1 }).sort({ rp: -1 });
-    let bulk = coll.initializeUnorderedBulkOp();
+    const ducur = domain
+        .getMultiUserInDomain(domainId, filter)
+        .project<{ _id: ObjectId; rp: number }>({ rp: 1 })
+        .sort({ rp: -1, uid: 1 });
+    const ranked: Array<{ _id: ObjectId; rank: number }> = [];
+    const rankedIds = new Set<string>();
+    let lastRp: number | null = null;
+    let rank = 0;
+    let count = 0;
     for await (const dudoc of ducur) {
         count++;
-        dudoc.rp ||= null;
-        if (dudoc.rp !== last.rp) rank = count;
-        bulk.find({ _id: dudoc._id }).updateOne({ $set: { rank } });
-        last = dudoc;
+        const currentRp = dudoc.rp || null;
+        if (currentRp !== lastRp) rank = count;
+        ranked.push({ _id: dudoc._id, rank });
+        rankedIds.add(String(dudoc._id));
+        lastRp = currentRp;
         if (count % 100 === 0) report({ message: `#${count}: Rank ${rank}` });
     }
-    if (!count) return;
-    await bulk.execute();
-    const levels = global.Hydro.model.builtin.LEVELS;
-    bulk = coll.initializeUnorderedBulkOp();
-    for (let i = 0; i < levels.length; i++) {
-        const query: Filter<Udoc> = {
-            domainId,
-            $and: [{ rank: { $lte: (levels[i] * count) / 100 } }],
-        };
-        if (i < levels.length - 1) query.$and.push({ rank: { $gt: (levels[i + 1] * count) / 100 } });
-        bulk.find(query).update({ $set: { level: i } });
+
+    const staleCursor = domain
+        .getMultiUserInDomain(domainId, {
+            $or: [
+                { level: { $exists: true, $ne: 0 } },
+                { rank: { $exists: true, $ne: null } },
+            ],
+        })
+        .project<{ _id: ObjectId; level?: number; rank?: number | null }>({ _id: 1, level: 1, rank: 1 });
+    const staleIds: ObjectId[] = [];
+    for await (const dudoc of staleCursor) {
+        if (rankedIds.has(String(dudoc._id))) continue;
+        if ((dudoc.level === undefined || dudoc.level === 0) && (dudoc.rank === undefined || dudoc.rank === null)) continue;
+        staleIds.push(dudoc._id);
     }
-    await bulk.execute();
+
+    const levels = global.Hydro.model.builtin.LEVELS;
+    let wrote = false;
+    let invalidated = false;
+    try {
+        if (ranked.length) {
+            const bulk = coll.initializeUnorderedBulkOp();
+            for (const item of ranked) {
+                const level = levelForRank(item.rank, count, levels);
+                bulk.find({ _id: item._id }).updateOne({ $set: { rank: item.rank, level } });
+            }
+            wrote = true;
+            await bulk.execute();
+        }
+        if (staleIds.length) {
+            const clearBulk = coll.initializeUnorderedBulkOp();
+            for (const id of staleIds) {
+                clearBulk.find({ _id: id }).updateOne({ $set: { level: 0, rank: null } });
+            }
+            wrote = true;
+            await clearBulk.execute();
+        }
+        deleteUserCache(domainId);
+        invalidated = true;
+    } finally {
+        if (wrote && !invalidated) deleteUserCache(domainId);
+    }
 }
 
 async function runInDomain(domainId: string, report: Report) {
     const results: Record<keyof typeof RpTypes, ND> = {};
-    const udict = Counter();
-    await db.collection('domain.user').updateMany({ domainId }, { $set: { rpInfo: {} } });
     for (const type in RpTypes) {
         results[type] = new Proxy({}, { get: (self, key) => self[key] || RpTypes[type].base });
         await RpTypes[type].run([domainId], results[type], report);
-        const bulk = db.collection('domain.user').initializeUnorderedBulkOp();
-        for (const uid in results[type]) {
-            const udoc = await UserModel.getById(domainId, +uid);
-            if (!udoc?.hasPriv(PRIV.PRIV_USER_PROFILE)) continue;
-            bulk.find({ domainId, uid: +uid }).updateOne({ $set: { [`rpInfo.${type}`]: results[type][uid] } });
-            udict[+uid] += results[type][uid];
+    }
+
+    const nextByUid = new Map<number, { rpInfo: Record<string, number>; rp: number }>();
+    const eligibility = new Map<number, boolean>();
+    for (const type in RpTypes) {
+        for (const rawUid in results[type]) {
+            const uid = +rawUid;
+            let allowed = eligibility.get(uid);
+            if (allowed === undefined) {
+                const udoc = await UserModel.getById(domainId, uid);
+                allowed = Boolean(udoc?.hasPriv(PRIV.PRIV_USER_PROFILE));
+                eligibility.set(uid, allowed);
+            }
+            if (!allowed) continue;
+            let entry = nextByUid.get(uid);
+            if (!entry) {
+                entry = { rpInfo: {}, rp: 0 };
+                nextByUid.set(uid, entry);
+            }
+            const value = results[type][rawUid];
+            entry.rpInfo[type] = value;
+            entry.rp += value;
         }
-        if (bulk.batches.length) await bulk.execute();
     }
-    await domain.setMultiUserInDomain(domainId, {}, { rp: 0 });
-    const bulk = db.collection('domain.user').initializeUnorderedBulkOp();
-    for (const uid in udict) {
-        bulk.find({ domainId, uid: +uid })
-            .upsert()
-            .update({ $set: { rp: Math.max(0, udict[uid]) } });
+
+    const staleRpCursor = domain
+        .getMultiUserInDomain(domainId, {
+            $or: [
+                { rp: { $gt: 0 } },
+                { rp: { $lt: 0 } },
+                { rpInfo: { $exists: true, $ne: {} } },
+            ],
+        })
+        .project<{ _id: ObjectId; uid: number; rp?: number; rpInfo?: Record<string, number> }>({
+            _id: 1,
+            uid: 1,
+            rp: 1,
+            rpInfo: 1,
+        });
+    const staleRpIds: ObjectId[] = [];
+    for await (const dudoc of staleRpCursor) {
+        if (nextByUid.has(dudoc.uid)) continue;
+        const hasRp = dudoc.rp !== undefined && dudoc.rp !== 0;
+        const hasRpInfo = Boolean(dudoc.rpInfo && Object.keys(dudoc.rpInfo).length > 0);
+        if (!hasRp && !hasRpInfo) continue;
+        staleRpIds.push(dudoc._id);
     }
-    if (bulk.batches.length) await bulk.execute();
-    await calcLevel(domainId, report);
+
+    const coll = db.collection('domain.user');
+    let wrote = false;
+    let cacheInvalidated = false;
+    try {
+        if (nextByUid.size) {
+            const bulk = coll.initializeUnorderedBulkOp();
+            for (const [uid, entry] of nextByUid) {
+                bulk.find({ domainId, uid })
+                    .upsert()
+                    .updateOne({ $set: { rpInfo: entry.rpInfo, rp: Math.max(0, entry.rp) } });
+            }
+            wrote = true;
+            await bulk.execute();
+        }
+        if (staleRpIds.length) {
+            const clearBulk = coll.initializeUnorderedBulkOp();
+            for (const id of staleRpIds) {
+                clearBulk.find({ _id: id }).updateOne({ $set: { rpInfo: {}, rp: 0 } });
+            }
+            wrote = true;
+            await clearBulk.execute();
+        }
+        await calcLevel(domainId, report);
+        cacheInvalidated = true;
+    } finally {
+        if (wrote && !cacheInvalidated) deleteUserCache(domainId);
+    }
 }
 
 export async function run({ domainId }, report: Report) {

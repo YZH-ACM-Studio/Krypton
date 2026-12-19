@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, CheckCircle2, CircleDashed, Eye, FileText, Plus, Trash2 } from 'lucide-react';
-import { memo, type ReactNode, useCallback, useMemo, useState } from 'react';
+import { memo, type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
 import { MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { SampleCopyButton } from '@/components/sample-blocks';
 import { Badge } from '@/components/ui/badge';
@@ -270,13 +270,52 @@ function EditorCard({
   );
 }
 
+const EMPTY_ANTI_AI_MARKERS: AntiAiMarkerDraft[] = [];
+
+function ExampleNoteEditorImpl({
+  index,
+  note,
+  onUpdateExample,
+  antiAiMarkers,
+  onAntiAiMarkersChange,
+  pasteUpload,
+  previewFileUrl,
+}: {
+  index: number;
+  note: string;
+  onUpdateExample: (index: number, patch: Partial<ProgrammingStatementExample>) => void;
+  antiAiMarkers: AntiAiMarkerDraft[];
+  onAntiAiMarkersChange?: (markers: AntiAiMarkerDraft[]) => void;
+  pasteUpload?: MarkdownEditorProps['pasteUpload'];
+  previewFileUrl: (filename: string, original: string) => string;
+}) {
+  const handleNoteChange = useCallback(
+    (nextNote: string) => onUpdateExample(index, { note: nextNote }),
+    [index, onUpdateExample],
+  );
+  return (
+    <MarkdownEditor
+      value={note}
+      onChange={handleNoteChange}
+      antiAiPath={`programmingStatement.examples.${index}.note`}
+      antiAiMarkers={antiAiMarkers}
+      onAntiAiMarkersChange={onAntiAiMarkersChange}
+      minHeight={160}
+      pasteUpload={pasteUpload}
+      previewFileUrl={previewFileUrl}
+    />
+  );
+}
+
+const ExampleNoteEditor = memo(ExampleNoteEditorImpl);
+
 export function ProgrammingStatementEditor({
   value,
   onChange,
   pasteUpload,
   problemUrl,
   limitsPreview,
-  antiAiMarkers = [],
+  antiAiMarkers = EMPTY_ANTI_AI_MARKERS,
   onAntiAiMarkersChange,
 }: {
   value: ProgrammingStatementCanonical;
@@ -289,6 +328,10 @@ export function ProgrammingStatementEditor({
 }) {
   const [pendingAbsent, setPendingAbsent] = useState<TextSectionKey | 'examples' | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const summary = useMemo(() => completion(value), [value]);
   const previewFileUrl = useCallback(
     (filename: string, original: string) => {
@@ -298,6 +341,27 @@ export function ProgrammingStatementEditor({
     },
     [problemUrl],
   );
+
+  const onBackgroundChange = useCallback((content: string) => {
+    const current = valueRef.current;
+    onChangeRef.current({ ...current, background: { ...current.background, content } });
+  }, []);
+  const onDescriptionChange = useCallback((content: string) => {
+    const current = valueRef.current;
+    onChangeRef.current({ ...current, description: { ...current.description, content } });
+  }, []);
+  const onInputChange = useCallback((content: string) => {
+    const current = valueRef.current;
+    onChangeRef.current({ ...current, input: { ...current.input, content } });
+  }, []);
+  const onOutputChange = useCallback((content: string) => {
+    const current = valueRef.current;
+    onChangeRef.current({ ...current, output: { ...current.output, content } });
+  }, []);
+  const onHintsChange = useCallback((content: string) => {
+    const current = valueRef.current;
+    onChangeRef.current({ ...current, hints: { ...current.hints, content } });
+  }, []);
 
   const setTextState = (key: TextSectionKey, state: StatementState) => {
     const current = value[key];
@@ -326,11 +390,11 @@ export function ProgrammingStatementEditor({
     }
     setPendingAbsent(null);
   };
-  const setTextContent = (key: TextSectionKey, content: string) => onChange({ ...value, [key]: { ...value[key], content } });
-  const updateExample = (index: number, patch: Partial<ProgrammingStatementExample>) => {
-    const items = value.examples.items.map((item, itemIndex) => (itemIndex === index ? { ...item, ...patch } : item));
-    onChange({ ...value, examples: { ...value.examples, items } });
-  };
+  const updateExample = useCallback((index: number, patch: Partial<ProgrammingStatementExample>) => {
+    const current = valueRef.current;
+    const items = current.examples.items.map((item, itemIndex) => (itemIndex === index ? { ...item, ...patch } : item));
+    onChangeRef.current({ ...current, examples: { ...current.examples, items } });
+  }, []);
   const moveExample = (index: number, direction: -1 | 1) => {
     const next = index + direction;
     if (next < 0 || next >= value.examples.items.length) return;
@@ -362,17 +426,23 @@ export function ProgrammingStatementEditor({
     onChange({ ...value, examples: { ...value.examples, items: value.examples.items.filter((_, itemIndex) => itemIndex !== index) } });
   };
 
-  const preview: ProgrammingStatementViewData = {
-    schemaVersion: 1,
-    locale: 'zh-CN',
-    ...(value.background.state === 'present' ? { background: { content: value.background.content } } : {}),
-    description: { ...value.description },
-    input: { ...value.input },
-    output: { ...value.output },
-    ...(value.examples.state === 'present' ? { examples: { items: value.examples.items } } : {}),
-    ...(value.hints.state === 'present' ? { hints: { content: value.hints.content } } : {}),
-    limits: { complete: false, time: null, memory: null },
-  };
+  const preview = useMemo<ProgrammingStatementViewData | null>(
+    () =>
+      previewOpen
+        ? {
+            schemaVersion: 1,
+            locale: 'zh-CN',
+            ...(value.background.state === 'present' ? { background: { content: value.background.content } } : {}),
+            description: { ...value.description },
+            input: { ...value.input },
+            output: { ...value.output },
+            ...(value.examples.state === 'present' ? { examples: { items: value.examples.items } } : {}),
+            ...(value.hints.state === 'present' ? { hints: { content: value.hints.content } } : {}),
+            limits: { complete: false, time: null, memory: null },
+          }
+        : null,
+    [previewOpen, value],
+  );
 
   return (
     <div className="space-y-5">
@@ -412,7 +482,7 @@ export function ProgrammingStatementEditor({
       >
         <MarkdownEditor
           value={value.background.content}
-          onChange={(content) => setTextContent('background', content)}
+          onChange={onBackgroundChange}
           antiAiPath="programmingStatement.background"
           antiAiMarkers={antiAiMarkers}
           onAntiAiMarkersChange={onAntiAiMarkersChange}
@@ -430,7 +500,7 @@ export function ProgrammingStatementEditor({
       >
         <MarkdownEditor
           value={value.description.content}
-          onChange={(content) => onChange({ ...value, description: { ...value.description, content } })}
+          onChange={onDescriptionChange}
           antiAiPath="programmingStatement.description"
           antiAiMarkers={antiAiMarkers}
           onAntiAiMarkersChange={onAntiAiMarkersChange}
@@ -442,7 +512,7 @@ export function ProgrammingStatementEditor({
       <EditorCard sectionKey="input" title="输入格式" state={value.input.state} allowAbsent onState={(state) => setTextState('input', state)}>
         <MarkdownEditor
           value={value.input.content}
-          onChange={(content) => setTextContent('input', content)}
+          onChange={onInputChange}
           antiAiPath="programmingStatement.input"
           antiAiMarkers={antiAiMarkers}
           onAntiAiMarkersChange={onAntiAiMarkersChange}
@@ -454,7 +524,7 @@ export function ProgrammingStatementEditor({
       <EditorCard sectionKey="output" title="输出格式" state={value.output.state} allowAbsent onState={(state) => setTextState('output', state)}>
         <MarkdownEditor
           value={value.output.content}
-          onChange={(content) => setTextContent('output', content)}
+          onChange={onOutputChange}
           antiAiPath="programmingStatement.output"
           antiAiMarkers={antiAiMarkers}
           onAntiAiMarkersChange={onAntiAiMarkersChange}
@@ -537,13 +607,12 @@ export function ProgrammingStatementEditor({
               </div>
               <div className="border-t border-line-subtle p-4">
                 <p className="mb-2 text-sm font-medium text-fg">样例说明（可选 Markdown）</p>
-                <MarkdownEditor
-                  value={item.note}
-                  onChange={(note) => updateExample(index, { note })}
-                  antiAiPath={`programmingStatement.examples.${index}.note`}
+                <ExampleNoteEditor
+                  index={index}
+                  note={item.note}
+                  onUpdateExample={updateExample}
                   antiAiMarkers={antiAiMarkers}
                   onAntiAiMarkersChange={onAntiAiMarkersChange}
-                  minHeight={160}
                   pasteUpload={pasteUpload}
                   previewFileUrl={previewFileUrl}
                 />
@@ -575,7 +644,7 @@ export function ProgrammingStatementEditor({
       <EditorCard sectionKey="hints" title="总提示" state={value.hints.state} allowAbsent onState={(state) => setTextState('hints', state)}>
         <MarkdownEditor
           value={value.hints.content}
-          onChange={(content) => setTextContent('hints', content)}
+          onChange={onHintsChange}
           antiAiPath="programmingStatement.hints"
           antiAiMarkers={antiAiMarkers}
           onAntiAiMarkersChange={onAntiAiMarkersChange}
@@ -612,7 +681,9 @@ export function ProgrammingStatementEditor({
             <DialogTitle className="min-w-0">完整题面预览</DialogTitle>
           </DialogHeader>
           <DialogBody>
-            <ProgrammingStatementView statement={preview} limits={limitsPreview || <p className="text-sm text-warning-fg">评测限制尚未完成。</p>} />
+            {preview ? (
+              <ProgrammingStatementView statement={preview} limits={limitsPreview || <p className="text-sm text-warning-fg">评测限制尚未完成。</p>} />
+            ) : null}
           </DialogBody>
         </DialogContent>
       </Dialog>

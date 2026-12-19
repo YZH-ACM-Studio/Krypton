@@ -49,17 +49,39 @@ function parseMessageDoc(value: unknown): MessageDoc | null {
   return message;
 }
 
-export function objectIdDate(id: unknown): Date | null {
-  const value = String(id || '');
-  if (!/^[0-9a-f]{24}$/i.test(value)) return null;
-  const timestamp = Number.parseInt(value.slice(0, 8), 16) * 1000;
-  return Number.isFinite(timestamp) ? new Date(timestamp) : null;
+const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
+const sortedMessageArrays = new WeakSet<readonly MessageDoc[]>();
+
+export interface ParsedSystemMessage {
+  message: string;
+  params: unknown[];
 }
 
-export function parseSystemMessage(content: unknown): { message: string; params: unknown[] } | null {
+function markChronological(messages: MessageDoc[]): MessageDoc[] {
+  sortedMessageArrays.add(messages);
+  return messages;
+}
+
+export function objectIdTimestamp(id: unknown): number | null {
+  const value = typeof id === 'string' ? id : String(id || '');
+  if (value.length !== 24 || !OBJECT_ID_RE.test(value)) return null;
+  const timestamp = Number.parseInt(value.slice(0, 8), 16) * 1000;
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+export function objectIdDate(id: unknown): Date | null {
+  const timestamp = objectIdTimestamp(id);
+  return timestamp === null ? null : new Date(timestamp);
+}
+
+export function parseSystemMessage(content: unknown): ParsedSystemMessage | null {
   if (typeof content !== 'string') return null;
+  const trimmed = content.trim();
+  if (trimmed.length < 2 || trimmed.charCodeAt(0) !== 123 || trimmed.charCodeAt(trimmed.length - 1) !== 125) {
+    return null;
+  }
   try {
-    const data: unknown = JSON.parse(content);
+    const data: unknown = JSON.parse(trimmed);
     if (!isRecord(data) || typeof data.message !== 'string') return null;
     return {
       message: data.message,
@@ -70,31 +92,70 @@ export function parseSystemMessage(content: unknown): { message: string; params:
   }
 }
 
-export function getMessagePreview(message: MessageDoc): string {
-  const system = parseSystemMessage(message.content);
-  if (!system) return String(message.content || '');
+export function formatSystemMessagePreview(system: ParsedSystemMessage): string {
   return system.message.replace(/\{([^{}]+)\}/g, (_, key: string) => {
     const index = Number.parseInt(key.split(':')[0], 10);
     return String(system.params[index] || '');
   });
 }
 
+export function getMessagePreview(message: MessageDoc, parsedSystem?: ParsedSystemMessage | null): string {
+  const system = parsedSystem === undefined ? parseSystemMessage(message.content) : parsedSystem;
+  if (!system) return String(message.content || '');
+  return formatSystemMessagePreview(system);
+}
+
 export function messageTime(message: MessageDoc): number {
-  return objectIdDate(message._id)?.getTime() || 0;
+  return objectIdTimestamp(message._id) ?? 0;
 }
 
 /** Oldest first. Hydro GET currently pushes newest-first; IM threads need chronological order. */
 export function chronologicalMessages(messages: MessageDoc[]): MessageDoc[] {
-  return [...messages].sort((a, b) => {
-    const delta = messageTime(a) - messageTime(b);
+  if (messages.length <= 1) return markChronological(messages.slice());
+  if (sortedMessageArrays.has(messages)) return markChronological(messages.slice());
+  const keyed = messages.map((message, index) => ({
+    message,
+    time: messageTime(message),
+    id: String(message._id),
+    index,
+  }));
+  keyed.sort((a, b) => {
+    const delta = a.time - b.time;
     if (delta !== 0) return delta;
-    return String(a._id).localeCompare(String(b._id));
+    if (a.id !== b.id) return a.id.localeCompare(b.id);
+    return a.index - b.index;
   });
+  return markChronological(keyed.map((entry) => entry.message));
+}
+
+function ensureChronological(messages: MessageDoc[]): MessageDoc[] {
+  if (sortedMessageArrays.has(messages)) return messages;
+  return chronologicalMessages(messages);
 }
 
 export function lastMessage(messages: MessageDoc[]): MessageDoc | undefined {
-  const ordered = chronologicalMessages(messages);
-  return ordered[ordered.length - 1];
+  const count = messages.length;
+  if (count === 0) return undefined;
+  if (sortedMessageArrays.has(messages)) return messages[count - 1];
+  let best = messages[0];
+  let bestTime = messageTime(best);
+  let bestId = String(best._id);
+  for (let i = 1; i < count; i += 1) {
+    const candidate = messages[i];
+    const candidateTime = messageTime(candidate);
+    if (candidateTime > bestTime) {
+      best = candidate;
+      bestTime = candidateTime;
+      bestId = String(candidate._id);
+    } else if (candidateTime === bestTime) {
+      const candidateId = String(candidate._id);
+      if (candidateId.localeCompare(bestId) > 0) {
+        best = candidate;
+        bestId = candidateId;
+      }
+    }
+  }
+  return best;
 }
 
 export function lastMessageTime(messages: MessageDoc[]): number {
@@ -112,9 +173,36 @@ export function countUnread(conv: Conv, selfUid: number): number {
   return n;
 }
 
+function sameMessageTo(a: number | number[] | undefined, b: number | number[] | undefined): boolean {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameMessageUser(a: MessageUser, b: MessageUser): boolean {
+  return a._id === b._id && a.uname === b.uname && a.avatarUrl === b.avatarUrl;
+}
+
+function sameMessageDoc(a: MessageDoc, b: MessageDoc): boolean {
+  return a._id === b._id && a.from === b.from && a.flag === b.flag && a.content === b.content && sameMessageTo(a.to, b.to);
+}
+
+function sameConv(a: Conv, b: Conv): boolean {
+  if (a === b) return true;
+  if (a.uid !== b.uid || !sameMessageUser(a.udoc, b.udoc) || a.messages.length !== b.messages.length) return false;
+  for (let i = 0; i < a.messages.length; i += 1) {
+    if (!sameMessageDoc(a.messages[i], b.messages[i])) return false;
+  }
+  return true;
+}
+
 export function parseConversations(raw: unknown): Conv[] {
   if (!isRecord(raw)) return [];
-  const result: Conv[] = [];
+  const keyed: Array<{ conv: Conv; lastTime: number; index: number }> = [];
+  let index = 0;
   for (const [key, value] of Object.entries(raw)) {
     const uid = parseUidKey(key);
     if (uid === null || !isRecord(value)) continue;
@@ -125,14 +213,24 @@ export function parseConversations(raw: unknown): Conv[] {
         if (message) messages.push(message);
       }
     }
-    result.push({
+    const ordered = chronologicalMessages(messages);
+    const conv: Conv = {
       uid,
       udoc: parseMessageUser(value.udoc),
-      messages: chronologicalMessages(messages),
+      messages: ordered,
+    };
+    keyed.push({
+      conv,
+      lastTime: ordered.length ? messageTime(ordered[ordered.length - 1]) : 0,
+      index,
     });
+    index += 1;
   }
-  result.sort((a, b) => lastMessageTime(b.messages) - lastMessageTime(a.messages));
-  return result;
+  keyed.sort((a, b) => {
+    const delta = b.lastTime - a.lastTime;
+    return delta !== 0 ? delta : a.index - b.index;
+  });
+  return keyed.map((entry) => entry.conv);
 }
 
 export function createPendingConv(uid: number, udoc?: MessageUser): Conv {
@@ -143,7 +241,7 @@ export function createPendingConv(uid: number, udoc?: MessageUser): Conv {
       _id: udoc?._id ?? uid,
       uname: udoc?.uname || `UID ${uid}`,
     },
-    messages: [],
+    messages: markChronological([]),
   };
 }
 
@@ -156,47 +254,101 @@ export function upsertConversation(convs: Conv[], conv: Conv): Conv[] {
     byUid.set(conv.uid, {
       uid: existing.uid,
       udoc: { ...existing.udoc, ...conv.udoc },
-      messages: existing.messages,
+      messages: ensureChronological(existing.messages),
     });
     return Array.from(byUid.values());
   }
   byUid.set(conv.uid, {
     uid: conv.uid,
     udoc: { ...existing?.udoc, ...conv.udoc },
-    messages: chronologicalMessages(conv.messages.length ? conv.messages : existing?.messages || []),
+    messages: ensureChronological(conv.messages.length ? conv.messages : existing?.messages || []),
   });
   return Array.from(byUid.values());
 }
 
 export function mergeConversations(prev: Conv[], next: Conv[]): Conv[] {
+  const prevByUid = new Map<number, Conv>();
+  for (const conv of prev) prevByUid.set(conv.uid, conv);
+
   const byUid = new Map<number, Conv>();
   for (const conv of next) {
-    byUid.set(conv.uid, {
+    const orderedMessages = ensureChronological(conv.messages);
+    const candidate: Conv = {
       uid: conv.uid,
       udoc: conv.udoc,
-      messages: chronologicalMessages(conv.messages),
-    });
+      messages: orderedMessages,
+    };
+    const previous = prevByUid.get(conv.uid);
+    byUid.set(conv.uid, previous && sortedMessageArrays.has(previous.messages) && sameConv(previous, candidate) ? previous : candidate);
   }
   for (const conv of prev) {
     if (byUid.has(conv.uid)) continue;
     // Keep locally opened empty threads until the server returns real messages.
     if (conv.messages.length === 0) {
-      byUid.set(conv.uid, {
-        uid: conv.uid,
-        udoc: conv.udoc,
-        messages: [],
+      byUid.set(
+        conv.uid,
+        sortedMessageArrays.has(conv.messages)
+          ? conv
+          : {
+              uid: conv.uid,
+              udoc: conv.udoc,
+              messages: markChronological([]),
+            },
+      );
+    }
+  }
+  const merged = Array.from(byUid.values());
+  if (merged.length === prev.length && merged.every((item, idx) => item === prev[idx])) {
+    return prev;
+  }
+  return merged;
+}
+
+export function removeMessageFromConversations(convs: Conv[], messageId: string, keepUid: number | null): Conv[] {
+  const targetId = String(messageId);
+  let changed = false;
+  const result: Conv[] = [];
+  for (const conv of convs) {
+    let removed = false;
+    const remaining: MessageDoc[] = [];
+    for (const item of conv.messages) {
+      if (String(item._id) === targetId) {
+        removed = true;
+      } else {
+        remaining.push(item);
+      }
+    }
+    if (!removed) {
+      if (conv.messages.length > 0 || conv.uid === keepUid) {
+        result.push(conv);
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    changed = true;
+    if (remaining.length > 0 || conv.uid === keepUid) {
+      result.push({
+        ...conv,
+        messages: sortedMessageArrays.has(conv.messages) ? markChronological(remaining) : chronologicalMessages(remaining),
       });
     }
   }
-  return Array.from(byUid.values());
+  return changed ? result : convs;
 }
 
 export function sortConversations(convs: Conv[], pinnedUids: number[]): Conv[] {
   const pinned = new Set(pinnedUids);
-  return [...convs].sort((a, b) => {
-    const aPinned = pinned.has(a.uid) ? 1 : 0;
-    const bPinned = pinned.has(b.uid) ? 1 : 0;
-    if (aPinned !== bPinned) return bPinned - aPinned;
-    return lastMessageTime(b.messages) - lastMessageTime(a.messages);
+  const keyed = convs.map((conv, index) => ({
+    conv,
+    pinned: pinned.has(conv.uid) ? 1 : 0,
+    lastTime: lastMessageTime(conv.messages),
+    index,
+  }));
+  keyed.sort((a, b) => {
+    if (a.pinned !== b.pinned) return b.pinned - a.pinned;
+    const delta = b.lastTime - a.lastTime;
+    return delta !== 0 ? delta : a.index - b.index;
   });
+  return keyed.map((entry) => entry.conv);
 }

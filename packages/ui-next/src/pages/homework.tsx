@@ -193,12 +193,20 @@ export function HomeworkPage() {
   const page = Number(data.page) || 1;
   const tpcount = Number(data.tpcount) || 1;
   const locale = bs.locale;
+  const homeworkHref = (homework: HomeworkDocument) => replaceRouteTokens(bs.urls.homeworkDetail, { TID: String(homework.docId) });
   const columns: Column<HomeworkDocument>[] = [
     {
       key: 'title',
       header: '作业名称',
       stackRole: 'title',
-      cell: (homework) => <span className="break-words font-medium">{homework.title || '未命名作业'}</span>,
+      cell: (homework) => (
+        <a
+          href={homeworkHref(homework)}
+          className="break-words font-medium text-fg hover:underline outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          {homework.title || '未命名作业'}
+        </a>
+      ),
     },
     {
       key: 'deadline',
@@ -262,7 +270,7 @@ export function HomeworkPage() {
             columns={columns}
             rows={tdocs}
             rowKey={(homework) => String(homework.docId)}
-            rowHref={(homework) => replaceRouteTokens(bs.urls.homeworkDetail, { TID: String(homework.docId) })}
+            rowHref={homeworkHref}
           />
         )}
       </Panel>
@@ -284,6 +292,7 @@ export function HomeworkDetailPage() {
     index,
     problem: pdict[String(pid)] || {},
   }));
+  const problemHref = (row: HomeworkProblemRow) => `${replaceRouteTokens(bs.urls.problemDetail, { PID: String(row.pid) })}?tid=${encodeURIComponent(String(tdoc.docId))}`;
   const problemColumns: Column<HomeworkProblemRow>[] = [
     {
       key: 'index',
@@ -295,7 +304,14 @@ export function HomeworkDetailPage() {
       key: 'title',
       header: '题目',
       stackRole: 'title',
-      cell: (row) => <span className="break-words font-medium">{row.problem.title || `Problem ${row.pid}`}</span>,
+      cell: (row) => (
+        <a
+          href={problemHref(row)}
+          className="break-words font-medium text-fg hover:underline outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          {row.problem.title || `Problem ${row.pid}`}
+        </a>
+      ),
     },
     {
       key: 'stats',
@@ -392,7 +408,7 @@ export function HomeworkDetailPage() {
               columns={problemColumns}
               rows={problemRows}
               rowKey={(row) => String(row.pid)}
-              rowHref={(row) => `${replaceRouteTokens(bs.urls.problemDetail, { PID: String(row.pid) })}?tid=${encodeURIComponent(String(tdoc.docId))}`}
+              rowHref={problemHref}
             />
           )}
         </Panel>

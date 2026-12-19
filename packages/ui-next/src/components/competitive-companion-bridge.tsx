@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { SimpleSelect } from '@/components/ui/select';
 import { useBootstrap } from '@/lib/bootstrap';
+import { fetchHydroResponse } from '@/lib/error-presenter';
 import {
   buildCompanionTask,
   companionTaskFromProblemPage,
@@ -20,6 +21,123 @@ import {
   type CompanionTest,
 } from '@/lib/competitive-companion';
 import { COMMON_LANG_OPTIONS, resolveLangs } from '@/lib/multi-select-presets';
+
+const COMPANION_TASK_CACHE_TTL_MS = 30_000;
+const COMPANION_TASK_CACHE_MAX = 64;
+
+interface CachedCompanionTask {
+  task: CompanionTask;
+  expiresAt: number;
+}
+
+interface InFlightCompanionEntry {
+  controller: AbortController;
+  promise: Promise<CompanionTask>;
+  refCount: number;
+}
+
+const companionTaskCache = new Map<string, CachedCompanionTask>();
+const inFlightCompanionTasks = new Map<string, InFlightCompanionEntry>();
+
+export function clearCompanionProblemCache(): void {
+  companionTaskCache.clear();
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const error = new Error('Aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function setCachedCompanionTask(cacheKey: string, task: CompanionTask): void {
+  if (companionTaskCache.size >= COMPANION_TASK_CACHE_MAX && !companionTaskCache.has(cacheKey)) {
+    const oldest = companionTaskCache.keys().next().value;
+    if (oldest !== undefined) companionTaskCache.delete(oldest);
+  }
+  companionTaskCache.set(cacheKey, {
+    task,
+    expiresAt: Date.now() + COMPANION_TASK_CACHE_TTL_MS,
+  });
+}
+
+function readCachedCompanionTask(cacheKey: string): CompanionTask | null {
+  const entry = companionTaskCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    companionTaskCache.delete(cacheKey);
+    return null;
+  }
+  return entry.task;
+}
+
+function loadCompanionTaskForHref(href: string, pageUrl: string, signal: AbortSignal): Promise<CompanionTask> {
+  if (signal.aborted) return Promise.reject(createAbortError());
+  const cached = readCachedCompanionTask(pageUrl);
+  if (cached) return Promise.resolve(cached);
+
+  let entry = inFlightCompanionTasks.get(pageUrl);
+  if (!entry || entry.controller.signal.aborted) {
+    const upstream = new AbortController();
+    const promise = fetchCompanionProblemPayload(href, (input, init) =>
+      fetchHydroResponse(input, { ...init, signal: upstream.signal }, '题目加载失败'),
+    )
+      .then((payload) => {
+        if (upstream.signal.aborted) throw createAbortError();
+        const built = companionTaskFromProblemPage({ payload, url: pageUrl });
+        if (!built.ok) throw new Error(built.reason);
+        setCachedCompanionTask(pageUrl, built.task);
+        return built.task;
+      })
+      .finally(() => {
+        if (inFlightCompanionTasks.get(pageUrl)?.promise === promise) {
+          inFlightCompanionTasks.delete(pageUrl);
+        }
+      });
+    // Prevent unhandled rejection when all subscribers abort before settlement.
+    promise.catch(() => {});
+    entry = { controller: upstream, promise, refCount: 0 };
+    inFlightCompanionTasks.set(pageUrl, entry);
+  }
+
+  const activeEntry = entry;
+  activeEntry.refCount += 1;
+
+  return new Promise<CompanionTask>((resolve, reject) => {
+    let settled = false;
+    const detach = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      activeEntry.refCount = Math.max(0, activeEntry.refCount - 1);
+    };
+    const onAbort = () => {
+      detach();
+      if (activeEntry.refCount === 0) {
+        if (inFlightCompanionTasks.get(pageUrl) === activeEntry) {
+          inFlightCompanionTasks.delete(pageUrl);
+        }
+        activeEntry.controller.abort();
+      }
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    activeEntry.promise.then(
+      (task) => {
+        if (settled) return;
+        detach();
+        resolve(task);
+      },
+      (cause: unknown) => {
+        if (settled) return;
+        detach();
+        reject(cause);
+      },
+    );
+  });
+}
 
 export function HydroCompanionMarkup({
   name,
@@ -68,8 +186,8 @@ function hrefTargetsProblem(href: string, identity: string): boolean {
     return false;
   }
   const segments = pathname.replace(/\/+$/, '').split('/');
-  if (segments.at(-2) !== 'p') return false;
-  const last = segments.at(-1) || '';
+  if (segments.length < 2 || segments[segments.length - 2] !== 'p') return false;
+  const last = segments[segments.length - 1] || '';
   try {
     return decodeURIComponent(last) === identity;
   } catch {
@@ -79,10 +197,21 @@ function hrefTargetsProblem(href: string, identity: string): boolean {
 
 export function SendProblemToCph({ href, compact = false }: { href: string; compact?: boolean }) {
   const bootstrap = useBootstrap();
-  const [task, setTask] = useState<CompanionTask | null>(null);
+  const [fetchedTask, setFetchedTask] = useState<CompanionTask | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [status, setStatus] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
   const [sendError, setSendError] = useState<string | null>(null);
+  const clickAbortRef = useRef<AbortController | null>(null);
+
+  const pageUrl = useMemo(() => {
+    if (typeof window === 'undefined') return href;
+    try {
+      return new URL(href, window.location.origin).href;
+    } catch {
+      return href;
+    }
+  }, [href]);
+
   const localPdoc = useMemo(() => {
     const data = bootstrap.page.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
@@ -92,58 +221,89 @@ export function SendProblemToCph({ href, compact = false }: { href: string; comp
     return hrefTargetsProblem(href, problemIdentity(record)) ? record : null;
   }, [bootstrap.page.data, href]);
 
+  const localTask = useMemo(() => {
+    if (!localPdoc) return null;
+    const built = companionTaskFromProblemPage({ payload: { pdoc: localPdoc }, url: pageUrl });
+    // The editor already loaded this problem. A detail GET is not the
+    // files-upload confirmation and must not run ahead of that write.
+    return built.ok ? built.task : null;
+  }, [localPdoc, pageUrl]);
+
+  const onDemand = compact && !localTask;
+  const activeTask = localTask ?? fetchedTask;
+
   useEffect(() => {
-    let cancelled = false;
-    setTask(null);
+    clickAbortRef.current?.abort();
+    clickAbortRef.current = null;
+    setFetchedTask(null);
     setLoadError(null);
-    const pageUrl = new URL(href, window.location.origin).href;
-    if (localPdoc) {
-      const built = companionTaskFromProblemPage({ payload: { pdoc: localPdoc }, url: pageUrl });
-      // The editor already loaded this problem. A detail GET is not the
-      // files-upload confirmation and must not run ahead of that write.
-      if (built.ok) {
-        setTask(built.task);
-        return undefined;
-      }
+    setStatus('idle');
+    setSendError(null);
+
+    if (localTask || onDemand) {
+      return () => {
+        clickAbortRef.current?.abort();
+        clickAbortRef.current = null;
+      };
     }
-    void fetchCompanionProblemPayload(href)
-      .then((payload) => {
-        if (cancelled) return;
-        const built = companionTaskFromProblemPage({ payload, url: pageUrl });
-        if (!built.ok) {
-          setLoadError(built.reason);
-          return;
-        }
-        setTask(built.task);
+
+    const controller = new AbortController();
+    void loadCompanionTaskForHref(href, pageUrl, controller.signal)
+      .then((loaded) => {
+        if (!controller.signal.aborted) setFetchedTask(loaded);
       })
       .catch((cause: unknown) => {
-        if (!cancelled) setLoadError(cause instanceof Error && cause.message ? cause.message : '题目加载失败');
+        if (controller.signal.aborted) return;
+        setLoadError(cause instanceof Error && cause.message ? cause.message : '题目加载失败');
       });
+
     return () => {
-      cancelled = true;
+      controller.abort();
+      clickAbortRef.current?.abort();
+      clickAbortRef.current = null;
     };
-  }, [href, localPdoc]);
+  }, [href, localTask, onDemand, pageUrl]);
+
+  const handleClick = useCallback(() => {
+    if (status === 'sending') return;
+    clickAbortRef.current?.abort();
+    const controller = new AbortController();
+    clickAbortRef.current = controller;
+    setStatus('sending');
+    setSendError(null);
+    setLoadError(null);
+
+    void (async () => {
+      try {
+        const resolvedTask = activeTask ?? (await loadCompanionTaskForHref(href, pageUrl, controller.signal));
+        if (controller.signal.aborted) return;
+        await sendCompanionTask(resolvedTask);
+        if (controller.signal.aborted) return;
+        setStatus('sent');
+      } catch (cause: unknown) {
+        if (controller.signal.aborted) return;
+        setStatus('failed');
+        setSendError(cause instanceof Error && cause.message ? cause.message : '发送失败');
+      }
+    })();
+  }, [activeTask, href, pageUrl, status]);
 
   return (
     <div className="flex flex-col items-stretch gap-1 sm:items-end">
-      {task ? <HydroCompanionMarkup name={task.name} timeLimitMs={task.timeLimit} memoryLimitMb={task.memoryLimit} tests={task.tests} /> : null}
+      {!onDemand && activeTask ? (
+        <HydroCompanionMarkup
+          name={activeTask.name}
+          timeLimitMs={activeTask.timeLimit}
+          memoryLimitMb={activeTask.memoryLimit}
+          tests={activeTask.tests}
+        />
+      ) : null}
       <Button
         type="button"
         size="sm"
         variant="outline"
-        disabled={!task || status === 'sending'}
-        onClick={() => {
-          if (!task) return;
-          setStatus('sending');
-          setSendError(null);
-          void sendCompanionTask(task).then(
-            () => setStatus('sent'),
-            (cause: unknown) => {
-              setStatus('failed');
-              setSendError(cause instanceof Error && cause.message ? cause.message : '发送失败');
-            },
-          );
-        }}
+        disabled={status === 'sending' || (!onDemand && !activeTask)}
+        onClick={handleClick}
       >
         <Download className="size-3.5" />
         {status === 'sending' ? '正在发送…' : status === 'sent' ? '已发送到 CPH' : status === 'failed' ? '发送失败' : '发送到 CPH'}

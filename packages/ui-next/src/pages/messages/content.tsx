@@ -1,11 +1,9 @@
-import type { JSX, ReactNode } from 'react';
+import { memo, type JSX, type ReactNode } from 'react';
 import { MarkdownView } from '@/components/markdown-renderer';
-import { parseSystemMessage } from './parse';
+import { parseSystemMessage, type ParsedSystemMessage } from './parse';
 import type { MessageDoc } from './types';
 
-export function renderMessageContent(message: MessageDoc, linkClassName: string): ReactNode {
-  const system = parseSystemMessage(message.content);
-  if (!system) return String(message.content || '');
+function renderParsedSystemMessage(system: ParsedSystemMessage, linkClassName: string): ReactNode {
   const parts: ReactNode[] = [];
   let cursor = 0;
   const regex = /\{([^{}]+)\}/g;
@@ -33,13 +31,29 @@ export function renderMessageContent(message: MessageDoc, linkClassName: string)
   return parts;
 }
 
-export function MessageBody({ message, fromMe }: { message: MessageDoc; fromMe: boolean }): JSX.Element {
+export function renderMessageContent(
+  message: MessageDoc,
+  linkClassName: string,
+  parsedSystem?: ParsedSystemMessage | null,
+): ReactNode {
+  const system = parsedSystem === undefined ? parseSystemMessage(message.content) : parsedSystem;
+  if (!system) return String(message.content || '');
+  return renderParsedSystemMessage(system, linkClassName);
+}
+
+function MessageBodyImpl({
+  message,
+  fromMe,
+}: {
+  message: MessageDoc;
+  fromMe: boolean;
+}): JSX.Element {
   const system = parseSystemMessage(message.content);
   if (system) {
     const linkClassName = fromMe
       ? 'font-medium underline underline-offset-2'
       : 'font-medium text-brand-fg underline underline-offset-2';
-    return <>{renderMessageContent(message, linkClassName)}</>;
+    return <>{renderMessageContent(message, linkClassName, system)}</>;
   }
   return (
     <MarkdownView
@@ -52,3 +66,5 @@ export function MessageBody({ message, fromMe }: { message: MessageDoc; fromMe: 
     />
   );
 }
+
+export const MessageBody = memo(MessageBodyImpl);

@@ -455,7 +455,6 @@ function expectEditLink(title: string, id: string) {
   const href = `/course/${id}/edit`;
   const row = tableRow(title);
   expect(rowStretchLink(row)).toHaveAttribute('href', href);
-  expect(stackAnchor(title)).toHaveAttribute('href', href);
 }
 
 function expectCount(row: HTMLElement, header: string, count: number) {
@@ -474,7 +473,7 @@ describe('teacher course list page', () => {
     const payload = shell({
       rows: [dataCourse(), algoCourse(), netCourse()],
     });
-    await renderPage(payload);
+    const desktopView = await renderPage(payload);
 
     expect(screen.getByRole('heading', { level: 1, name: '课程' })).toBeInTheDocument();
     expect(screen.getByText(PAGE_DESCRIPTION)).toBeInTheDocument();
@@ -523,6 +522,25 @@ describe('teacher course list page', () => {
     expect(columnText(data, '我的角色')).toBe(ROLE_LABEL.owner);
     expect(columnText(algo, '我的角色')).toBe(ROLE_LABEL.maintainer);
     expect(columnText(net, '我的角色')).toBe(ROLE_LABEL.admin);
+
+    desktopView.unmount();
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: query === 'not all and (min-width: 48rem)',
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(() => false),
+      })),
+    );
+    await renderPage(payload);
+    expect(stackAnchor(DATA_TITLE)).toHaveAttribute('href', `/course/${DATA_ID}/edit`);
+    expect(stackAnchor(ALGO_TITLE)).toHaveAttribute('href', `/course/${ALGO_ID}/edit`);
+    expect(stackAnchor(NET_TITLE)).toHaveAttribute('href', `/course/${NET_ID}/edit`);
   });
 
   it('keeps scope and the search query on the list toolbar', async () => {

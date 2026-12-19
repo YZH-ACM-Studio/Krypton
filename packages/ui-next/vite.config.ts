@@ -83,5 +83,57 @@ export default defineConfig({
     manifest: 'manifest.json',
     outDir,
     emptyOutDir: !releaseCommit,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react-vendor',
+              test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 40,
+            },
+            {
+              name: 'ui-icons',
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              minShareCount: 2,
+              priority: 30,
+            },
+            {
+              name: 'ui-shell',
+              test: (id: string) => {
+                const normalized = id.replace(/\\/g, '/');
+                if (
+                  /\/packages\/common\/(?:permission|display|index)\.ts$/.test(normalized) ||
+                  /\/framework\/utils\/lib\/(?:common|utils)\.ts$/.test(normalized)
+                ) {
+                  return true;
+                }
+                if (
+                  /\/packages\/ui-next\/src\/lib\/(?:bootstrap|cn|collect-pending|domain-path|error-presenter|exam-mode-path|format|object-guards|perms|read-token|theme)\.tsx?$/.test(
+                    normalized,
+                  )
+                ) {
+                  return true;
+                }
+                if (
+                  /\/packages\/ui-next\/src\/components\/ui\/(?:alert|avatar|badge|button|datetime|dialog|media|menu|mini-tabs|motion|overlay-stack|scroll-area|toast|tooltip|tooltip-position|use-reduced-motion)\.tsx?$/.test(
+                    normalized,
+                  )
+                ) {
+                  return true;
+                }
+                if (
+                  /\/packages\/ui-next\/src\/components\/(?:announcement-feed|redeem-dialog)\.tsx$/.test(normalized)
+                ) {
+                  return true;
+                }
+                return false;
+              },
+              priority: 20,
+            },
+          ],
+        },
+      },
+    },
   },
 });

@@ -17,7 +17,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { isRecord, teachPath, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
 import { GripVertical, Layers, Trash2, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import { Badge } from '@/components/ui/badge';
 import { FileUploader } from '@/components/uploader';
@@ -33,7 +33,6 @@ import { CoursewareList } from '../course-file-row';
 import type { ChapterDraft, CourseAuthorVideo, CourseFile, SectionDraft } from '../types';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { fetchProblemsByIds } from '@/lib/multi-select-presets';
 import { CourseVideoEditor } from '../video-editor';
 
 const CONTENT_DESCRIPTION = '学生按这个顺序看到。组内可以拖动调整。';
@@ -155,11 +154,53 @@ function asTitle(value: unknown, fallback: string): string {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
 }
 
+function createAbortError(): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const error = new Error('Aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError';
+}
+
+function currentDomainKey(): string {
+  if (typeof window === 'undefined') return '';
+  const match = /^\/d\/([^/]+)(?=\/|$)/.exec(window.location.pathname);
+  return match ? match[1] : '';
+}
+
+async function loadProblemFace(storedId: string, signal: AbortSignal): Promise<ProblemFace | null> {
+  const url = new URL('/p', window.location.origin);
+  if (storedId) url.searchParams.set('q', storedId);
+  url.searchParams.set('quick', 'true');
+  url.searchParams.set('limit', '5');
+  try {
+    const response = await fetchHydroResponse(url.toString(), {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (!response.ok) return null;
+    const data: unknown = await response.json().catch(() => null);
+    if (!isRecord(data) || !Array.isArray(data.pdocs)) return null;
+    const matched = data.pdocs.find(
+      (row) => isRecord(row) && (String(row.pid) === storedId || String(row.docId) === storedId),
+    );
+    return readProblemFace(storedId, matched);
+  } catch (error) {
+    if (signal.aborted || isAbortError(error)) throw error;
+    return null;
+  }
+}
+
 /** Homework and contest documents share ids; try homework first, same as the old chapter picker. */
-async function loadDocument(path: string, fallback: string): Promise<Record<string, unknown> | null> {
+async function loadDocument(path: string, fallback: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
   const response = await fetchHydroResponse(
     path,
-    { credentials: 'same-origin', headers: { Accept: 'application/json' } },
+    { credentials: 'same-origin', headers: { Accept: 'application/json' }, ...(signal ? { signal } : {}) },
     fallback,
   );
   if (response.status === 404) return null;
@@ -168,32 +209,34 @@ async function loadDocument(path: string, fallback: string): Promise<Record<stri
   return asRecord(body, fallback);
 }
 
-async function loadProblemSet(id: string): Promise<ProblemSetFace> {
-  const payload = await loadDocument(`/training/${encodeURIComponent(id)}`, '加载题集失败');
+async function loadProblemSet(id: string, signal: AbortSignal): Promise<ProblemSetFace> {
+  const payload = await loadDocument(`/training/${encodeURIComponent(id)}`, '加载题集失败', signal);
   if (!payload) throw new Error(`题集 ${id} 不存在`);
   const tdoc = asRecord(payload.tdoc, '题集');
   return { title: asTitle(tdoc.title, id), positions: parseStagePositions(tdoc.dag) };
 }
 
-async function loadActivity(id: string): Promise<LoadedActivity> {
+async function loadActivity(id: string, signal: AbortSignal): Promise<{ activity: LoadedActivity; cacheable: boolean }> {
   try {
-    const homework = await loadDocument(`/homework/${encodeURIComponent(id)}`, '加载作业失败');
-    const payload = homework ?? (await loadDocument(`/contest/${encodeURIComponent(id)}`, '加载比赛失败'));
+    const homework = await loadDocument(`/homework/${encodeURIComponent(id)}`, '加载作业失败', signal);
+    if (signal.aborted) throw createAbortError();
+    const payload = homework ?? (await loadDocument(`/contest/${encodeURIComponent(id)}`, '加载比赛失败', signal));
     if (!payload) {
       console.error(new Error(`题目集 ${id} 不存在`));
-      return { id, title: id, type: null };
+      return { activity: { id, title: id, type: null }, cacheable: false };
     }
     const tdoc = asRecord(payload.tdoc, '题目集');
     const title = asTitle(tdoc.title, id);
     try {
-      return { id, title, type: teachTypeOfContestRule(tdoc.rule) };
+      return { activity: { id, title, type: teachTypeOfContestRule(tdoc.rule) }, cacheable: true };
     } catch (error) {
       console.error(error);
-      return { id, title, type: null };
+      return { activity: { id, title, type: null }, cacheable: false };
     }
   } catch (error) {
+    if (signal.aborted || isAbortError(error)) throw error;
     console.error(error);
-    return { id, title: id, type: null };
+    return { activity: { id, title: id, type: null }, cacheable: false };
   }
 }
 
@@ -599,8 +642,24 @@ export function ChapterPanel({
   const videos = section ? section.videos : chapter.videos;
   const setId = section ? '' : (chapter.problemSetId ?? '').trim();
   const tidKey = section ? '' : chapter.tids;
-  const tidIds = section ? [] : parseRefs(chapter.tids);
-  const pidKey = pids.join('\0');
+  const tidIds = useMemo(() => (section ? [] : parseRefs(tidKey)), [section, tidKey]);
+  const uniquePidsKey = useMemo(() => [...new Set(pids)].sort().join('\0'), [pids]);
+  const uniqueTidsKey = useMemo(() => [...new Set(tidIds)].sort().join('\0'), [tidIds]);
+  const cacheScopeKey = `${currentDomainKey()}\0${courseId}`;
+
+  const cacheScopeRef = useRef(cacheScopeKey);
+  const problemFaceCacheRef = useRef<Map<string, ProblemFace>>(new Map());
+  const problemSetCacheRef = useRef<Map<string, ProblemSetFace>>(new Map());
+  const activityCacheRef = useRef<Map<string, LoadedActivity>>(new Map());
+
+  const ensureCacheScope = useCallback((scopeKey: string) => {
+    if (cacheScopeRef.current !== scopeKey) {
+      cacheScopeRef.current = scopeKey;
+      problemFaceCacheRef.current.clear();
+      problemSetCacheRef.current.clear();
+      activityCacheRef.current.clear();
+    }
+  }, []);
 
   const [faces, setFaces] = useState<Map<string, ProblemFace>>(() => new Map());
   const [loadedSet, setLoadedSet] = useState<{ id: string; title: string; positions: Map<string, number> | null } | null>(null);
@@ -609,57 +668,119 @@ export function ChapterPanel({
   const stagePositions = loadedSet?.id === setId ? loadedSet.positions : null;
 
   useEffect(() => {
-    const requested = pidKey.split('\0');
-    if (!pidKey) {
-      setFaces(new Map());
+    ensureCacheScope(cacheScopeKey);
+    if (!uniquePidsKey) {
+      setFaces((prev) => (prev.size === 0 ? prev : new Map()));
       return undefined;
     }
-    let cancelled = false;
-    void fetchProblemsByIds(requested)
-      .then((rows) => {
-        if (cancelled) return;
-        const next = new Map<string, ProblemFace>();
-        requested.forEach((storedId, index) => {
-          const face = readProblemFace(storedId, rows[index]);
-          if (face) next.set(storedId, face);
-        });
-        setFaces(next);
+    const requested = uniquePidsKey.split('\0');
+    const cache = problemFaceCacheRef.current;
+    const project = (): Map<string, ProblemFace> => {
+      const next = new Map<string, ProblemFace>();
+      for (const id of requested) {
+        const hit = cache.get(id);
+        if (hit) next.set(id, hit);
+      }
+      return next;
+    };
+
+    const missing = requested.filter((id) => !cache.has(id));
+    setFaces(project());
+    if (missing.length === 0) return undefined;
+
+    const controller = new AbortController();
+    void Promise.all(
+      missing.map(async (storedId) => ({
+        storedId,
+        face: await loadProblemFace(storedId, controller.signal),
+      })),
+    )
+      .then((loaded) => {
+        if (controller.signal.aborted) return;
+        let changed = false;
+        for (const { storedId, face } of loaded) {
+          if (face) {
+            cache.set(storedId, face);
+            changed = true;
+          }
+        }
+        if (changed) setFaces(project());
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted || isAbortError(error)) return;
         console.error(error);
-        if (!cancelled) setFaces(new Map());
       });
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [pidKey]);
+  }, [cacheScopeKey, ensureCacheScope, uniquePidsKey]);
 
   useEffect(() => {
-    const ids = parseRefs(tidKey);
-    if (!setId && ids.length === 0) {
+    ensureCacheScope(cacheScopeKey);
+    if (!setId) {
       setLoadedSet(null);
-      setActivities([]);
       return undefined;
     }
-    let cancelled = false;
-    void (async () => {
-      const [nextSet, nextActivities] = await Promise.all([
-        setId
-          ? loadProblemSet(setId).catch((error: unknown) => {
-              console.error(error);
-              return { title: setId, positions: null } satisfies ProblemSetFace;
-            })
-          : Promise.resolve(null),
-        Promise.all(ids.map((id) => loadActivity(id))),
-      ]);
-      if (cancelled) return;
-      setLoadedSet(setId && nextSet ? { id: setId, title: nextSet.title, positions: nextSet.positions } : null);
-      setActivities(nextActivities);
-    })();
+    const cache = problemSetCacheRef.current;
+    const cached = cache.get(setId);
+    if (cached) {
+      setLoadedSet({ id: setId, title: cached.title, positions: cached.positions });
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    void loadProblemSet(setId, controller.signal)
+      .then((nextSet) => {
+        if (controller.signal.aborted) return;
+        cache.set(setId, nextSet);
+        setLoadedSet({ id: setId, title: nextSet.title, positions: nextSet.positions });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || isAbortError(error)) return;
+        console.error(error);
+        setLoadedSet({ id: setId, title: setId, positions: null });
+      });
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [setId, tidKey]);
+  }, [cacheScopeKey, ensureCacheScope, setId]);
+
+  useEffect(() => {
+    ensureCacheScope(cacheScopeKey);
+    if (!uniqueTidsKey) {
+      setActivities((prev) => (prev.length === 0 ? prev : []));
+      return undefined;
+    }
+    const requested = uniqueTidsKey.split('\0');
+    const cache = activityCacheRef.current;
+    const missing = requested.filter((id) => !cache.has(id));
+    setActivities(requested.map((id) => cache.get(id) ?? { id, title: id, type: null }));
+    if (missing.length === 0) return undefined;
+
+    const controller = new AbortController();
+    void Promise.all(missing.map((id) => loadActivity(id, controller.signal)))
+      .then((loaded) => {
+        if (controller.signal.aborted) return;
+        const loadedById = new Map<string, LoadedActivity>();
+        for (const item of loaded) {
+          loadedById.set(item.activity.id, item.activity);
+          if (item.cacheable) {
+            cache.set(item.activity.id, item.activity);
+          }
+        }
+        setActivities(requested.map((id) => cache.get(id) ?? loadedById.get(id) ?? { id, title: id, type: null }));
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || isAbortError(error)) return;
+        console.error(error);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [cacheScopeKey, ensureCacheScope, uniqueTidsKey]);
 
   const updateUnit = (patch: Partial<Pick<SectionDraft, 'title' | 'content' | 'pids' | 'videos'>>) => {
     if (!section) {

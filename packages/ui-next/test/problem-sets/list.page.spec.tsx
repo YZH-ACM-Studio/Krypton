@@ -484,11 +484,12 @@ describe('student sets list page', () => {
     const page = 2;
     const total = 24;
     const counts = { running: 3, upcoming: 1, practice: 8 };
-    renderPage(Page, setsBody('ended', {
+    const endedData = setsBody('ended', {
       counts,
       rows: [],
       ended: { rows, page, pageCount: 2, total, type: 'all', q: ENDED_QUERY },
-    }));
+    });
+    const desktopView = renderPage(Page, endedData);
 
     expectPageTabs('ended', counts);
     const exam = screen.getByRole('tab', { name: '考试及比赛' });
@@ -525,7 +526,6 @@ describe('student sets list page', () => {
       if (row.result.kind === 'score' || row.result.kind === 'accepted') {
         const href = `/record?tid=${row.id}&uidOrName=7`;
         expect(Array.from(table.querySelectorAll('a')).map((link) => link.getAttribute('href'))).toContain(href);
-        expect(Array.from(tableRoot.querySelectorAll('ul a')).map((link) => link.getAttribute('href'))).toContain(href);
       }
       expect(screen.getAllByText(endedResultText(row.result)).length).toBeGreaterThan(0);
       expect(screen.getAllByText(formatDate(row.endAt, SERVER_NOW)).length).toBeGreaterThan(0);
@@ -548,6 +548,31 @@ describe('student sets list page', () => {
     expect(searchParamsOf(previous).get('type')).toBe('all');
     expect(searchParamsOf(previous).get('q')).toBe(ENDED_QUERY);
     expect(searchParamsOf(previous).get('page')).toBe('1');
+
+    // Verify stacked mobile cards also preserve record links below md.
+    desktopView.unmount();
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: query === 'not all and (min-width: 48rem)',
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(() => false),
+      })),
+    );
+    const mobileView = renderPage(Page, endedData);
+    const mobileRoot = mobileView.container.querySelector('[data-slot="data-table"]');
+    if (!(mobileRoot instanceof HTMLElement)) throw new TypeError('ended mobile table is missing');
+    for (const row of rows) {
+      if (row.result.kind === 'score' || row.result.kind === 'accepted') {
+        const href = `/record?tid=${row.id}&uidOrName=7`;
+        expect(Array.from(mobileRoot.querySelectorAll('ul a')).map((link) => link.getAttribute('href'))).toContain(href);
+      }
+    }
     expect(screen.queryByText(ENDED_EMPTY)).toBeNull();
     expect(screen.queryByText(SEPARATOR)).toBeNull();
     expectNoPrimary();

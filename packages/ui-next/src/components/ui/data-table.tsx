@@ -3,6 +3,9 @@ import { ArrowDown, ArrowUp, ChevronsUpDown } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { useMediaQuery } from '@/components/ui/media';
+
+const MOBILE_STACK_QUERY = 'not all and (min-width: 48rem)';
 
 export type Breakpoint = 'sm' | 'md' | 'lg' | 'xl';
 
@@ -166,10 +169,93 @@ export function DataTable<T>({
   stickyHeader?: boolean;
   rowProps?: (row: T) => Record<`data-${string}`, string>;
 }) {
+  const isMobileViewport = useMediaQuery(MOBILE_STACK_QUERY);
+  const isStacked = mobile === 'stack' && isMobileViewport;
+  const linked = rowHref !== undefined;
+
+  if (isStacked) {
+    const title = columns.find((column) => column.stackRole === 'title') ?? columns[0];
+    const meta = columns.find((column) => column.stackRole === 'meta');
+    const rest = columns.filter((column) => column !== title && column !== meta && column.stackRole !== 'hidden');
+    if (!loading && rows.length > 0 && !title) {
+      throw new TypeError('DataTable stack layout needs at least one column');
+    }
+
+    return (
+      <div data-slot="data-table" data-mobile={mobile}>
+        <ul className="divide-y divide-line-subtle md:hidden">
+          {loading
+            ? Array.from({ length: 5 }, (_, index) => (
+              <li key={index} className="px-4 py-3">
+                <div className="skeleton h-3 rounded-sm" style={{ width: `${46 + ((index * 11) % 40)}%` }} />
+              </li>
+            ))
+            : !title
+              ? null
+              : rows.map((row) => {
+                const key = rowKey(row);
+                const href = rowHref?.(row);
+                const cardClass = 'flex w-full flex-col gap-2 px-4 py-3 text-left active:bg-surface-hover';
+                const plainCardClass = 'flex w-full flex-col gap-2 px-4 py-3 text-left';
+                const rawBody = (
+                  <>
+                    <div className="flex w-full items-start justify-between gap-3">
+                      <div className="min-w-0 font-medium text-fg">{title.cell(row)}</div>
+                      {meta ? <div className="shrink-0">{meta.cell(row)}</div> : null}
+                    </div>
+                    {rest.length > 0 ? (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-subtle">
+                        {rest.map((column) => (
+                          <span key={column.key} className="inline-flex items-center gap-1.5">
+                            <span>{column.header}</span>
+                            <span className="text-fg-muted">{column.cell(row)}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </>
+                );
+                const body = linked ? unwrapCardControls(rawBody) : rawBody;
+                if (linked && href) {
+                  return (
+                    <li key={key}>
+                      <a href={href} className={cardClass} {...rowProps?.(row)}>
+                        {body}
+                      </a>
+                    </li>
+                  );
+                }
+                if (onRowClick) {
+                  return (
+                    <li key={key}>
+                      <button
+                        type="button"
+                        onClick={() => onRowClick(row)}
+                        className={cardClass}
+                        {...rowProps?.(row)}
+                      >
+                        {body}
+                      </button>
+                    </li>
+                  );
+                }
+                return (
+                  <li key={key}>
+                    <div className={plainCardClass} {...rowProps?.(row)}>
+                      {body}
+                    </div>
+                  </li>
+                );
+              })}
+          {!loading && rows.length === 0 ? <li>{empty}</li> : null}
+        </ul>
+      </div>
+    );
+  }
+
   const selectable = selected !== undefined && onSelectedChange !== undefined;
   const allOn = selectable && rows.length > 0 && rows.every((row) => selected.has(rowKey(row)));
   const someOn = selectable && !allOn && rows.some((row) => selected.has(rowKey(row)));
-  const linked = rowHref !== undefined;
   const toggleAll = () => {
     if (!onSelectedChange) {
       return;
@@ -190,205 +276,120 @@ export function DataTable<T>({
   };
 
   const linkColumn = overlayColumnIndex(columns);
-  const table = (
-    <div className={cn('overflow-x-auto', mobile === 'stack' && 'hidden md:block')}>
-      <table className="w-full border-separate border-spacing-0 text-sm">
-        <thead className={cn(stickyHeader && 'sticky top-0 z-20')}>
-          <tr>
-            {selectable ? (
-              <th className={cn('w-10 border-b border-line bg-surface-sunken pl-4', stickyHeader && 'sticky top-0 z-20')}>
-                <Checkbox checked={allOn} indeterminate={someOn} onCheckedChange={toggleAll} />
-              </th>
-            ) : null}
-            {columns.map((column) => {
-              const active = sort?.key === column.key;
-              return (
-                <th
-                  key={column.key}
-                  style={column.width ? { width: column.width } : undefined}
-                  aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}
-                  className={cn(
-                    'h-9 border-b border-line bg-surface-sunken px-4 text-xs font-medium whitespace-nowrap text-fg-subtle',
-                    stickyHeader && 'sticky top-0 z-20',
-                    alignClass(column.align),
-                    column.hideBelow && HIDE[column.hideBelow],
-                  )}
-                >
-                  {column.sortable && onSort ? (
-                    <button
-                      type="button"
-                      onClick={() => onSort({ key: column.key, dir: active && sort.dir === 'desc' ? 'asc' : 'desc' })}
-                      className={cn(
-                        interactive,
-                        'inline-flex items-center gap-1 rounded-sm hover:text-fg',
-                        active && 'text-fg',
-                        column.align === 'right' && 'flex-row-reverse',
-                      )}
-                    >
-                      {column.header}
-                      {active
-                        ? sort.dir === 'asc'
-                          ? <ArrowUp className="size-3" aria-hidden="true" />
-                          : <ArrowDown className="size-3" aria-hidden="true" />
-                        : <ChevronsUpDown className="size-3 opacity-50" aria-hidden="true" />}
-                    </button>
-                  ) : (
-                    column.header
-                  )}
+  return (
+    <div data-slot="data-table" data-mobile={mobile}>
+      <div className={cn('overflow-x-auto', mobile === 'stack' && 'hidden md:block')}>
+        <table className="w-full border-separate border-spacing-0 text-sm">
+          <thead className={cn(stickyHeader && 'sticky top-0 z-20')}>
+            <tr>
+              {selectable ? (
+                <th className={cn('w-10 border-b border-line bg-surface-sunken pl-4', stickyHeader && 'sticky top-0 z-20')}>
+                  <Checkbox checked={allOn} indeterminate={someOn} onCheckedChange={toggleAll} />
                 </th>
-              );
-            })}
-          </tr>
-        </thead>
-        <tbody>
-          {loading
-            ? Array.from({ length: 5 }, (_, index) => (
-              <tr key={index}>
-                {selectable ? <td className="h-(--row-h) border-b border-line-subtle pl-4" /> : null}
-                {columns.map((column) => (
-                  <td key={column.key} className={cn('h-(--row-h) border-b border-line-subtle px-4', column.hideBelow && HIDE[column.hideBelow])}>
-                    <div className="skeleton h-3 rounded-sm" style={{ width: `${40 + ((index * 17 + column.key.length * 13) % 50)}%` }} />
-                  </td>
-                ))}
-              </tr>
-            ))
-            : rows.map((row) => {
-              const key = rowKey(row);
-              const on = selected?.has(key) === true;
-              const href = rowHref?.(row);
-              return (
-                <tr
-                  key={key}
-                  onClick={!linked && onRowClick ? () => onRowClick(row) : undefined}
-                  data-selected={on ? 'true' : undefined}
-                  // Safari through 26 ignores position:relative on table-row, so the
-                  // overlay would share one containing block and later rows would cover
-                  // earlier ones. translate and clip-path still make this row the box.
-                  style={linked ? { transform: 'translate(0)', clipPath: 'inset(0)' } : undefined}
-                  className={cn(
-                    'group transition-colors duration-(--dur-1) ease-(--ease-standard)',
-                    !linked && onRowClick && 'cursor-pointer',
-                    linked && 'relative',
-                    'hover:bg-surface-hover data-selected:bg-brand-soft/60',
-                  )}
-                  {...rowProps?.(row)}
-                >
-                  {selectable ? (
-                    <td
-                      className={cn('h-(--row-h) border-b border-line-subtle pl-4', linked && 'relative z-10')}
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <Checkbox checked={on} onCheckedChange={() => toggle(key)} />
-                    </td>
-                  ) : null}
-                  {columns.map((column, index) => (
-                    <td
-                      key={column.key}
-                      className={cn(
-                        'h-(--row-h) border-b border-line-subtle px-4 text-fg group-last:border-b-0',
-                        alignClass(column.align),
-                        column.hideBelow && HIDE[column.hideBelow],
-                      )}
-                    >
-                      {linked ? raiseControls(column.cell(row)) : column.cell(row)}
-                      {linked && href && index === linkColumn ? (
-                        <a href={href} className="absolute inset-0" tabIndex={-1} aria-hidden="true" />
-                      ) : null}
+              ) : null}
+              {columns.map((column) => {
+                const active = sort?.key === column.key;
+                return (
+                  <th
+                    key={column.key}
+                    style={column.width ? { width: column.width } : undefined}
+                    aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                    className={cn(
+                      'h-9 border-b border-line bg-surface-sunken px-4 text-xs font-medium whitespace-nowrap text-fg-subtle',
+                      stickyHeader && 'sticky top-0 z-20',
+                      alignClass(column.align),
+                      column.hideBelow && HIDE[column.hideBelow],
+                    )}
+                  >
+                    {column.sortable && onSort ? (
+                      <button
+                        type="button"
+                        onClick={() => onSort({ key: column.key, dir: active && sort.dir === 'desc' ? 'asc' : 'desc' })}
+                        className={cn(
+                          interactive,
+                          'inline-flex items-center gap-1 rounded-sm hover:text-fg',
+                          active && 'text-fg',
+                          column.align === 'right' && 'flex-row-reverse',
+                        )}
+                      >
+                        {column.header}
+                        {active
+                          ? sort.dir === 'asc'
+                            ? <ArrowUp className="size-3" aria-hidden="true" />
+                            : <ArrowDown className="size-3" aria-hidden="true" />
+                          : <ChevronsUpDown className="size-3 opacity-50" aria-hidden="true" />}
+                      </button>
+                    ) : (
+                      column.header
+                    )}
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {loading
+              ? Array.from({ length: 5 }, (_, index) => (
+                <tr key={index}>
+                  {selectable ? <td className="h-(--row-h) border-b border-line-subtle pl-4" /> : null}
+                  {columns.map((column) => (
+                    <td key={column.key} className={cn('h-(--row-h) border-b border-line-subtle px-4', column.hideBelow && HIDE[column.hideBelow])}>
+                      <div className="skeleton h-3 rounded-sm" style={{ width: `${40 + ((index * 17 + column.key.length * 13) % 50)}%` }} />
                     </td>
                   ))}
                 </tr>
-              );
-            })}
-        </tbody>
-      </table>
-      {!loading && rows.length === 0 ? empty : null}
-    </div>
-  );
-
-  if (mobile === 'scroll') {
-    return (
-      <div data-slot="data-table" data-mobile={mobile}>
-        {table}
-      </div>
-    );
-  }
-
-  const title = columns.find((column) => column.stackRole === 'title') ?? columns[0];
-  const meta = columns.find((column) => column.stackRole === 'meta');
-  const rest = columns.filter((column) => column !== title && column !== meta && column.stackRole !== 'hidden');
-  if (!loading && rows.length > 0 && !title) {
-    throw new TypeError('DataTable stack layout needs at least one column');
-  }
-
-  return (
-    <div data-slot="data-table" data-mobile={mobile}>
-      {table}
-      <ul className="divide-y divide-line-subtle md:hidden">
-        {loading
-          ? Array.from({ length: 5 }, (_, index) => (
-            <li key={index} className="px-4 py-3">
-              <div className="skeleton h-3 rounded-sm" style={{ width: `${46 + ((index * 11) % 40)}%` }} />
-            </li>
-          ))
-          : !title
-            ? null
-            : rows.map((row) => {
-            const key = rowKey(row);
-            const href = rowHref?.(row);
-            const cardClass = 'flex w-full flex-col gap-2 px-4 py-3 text-left active:bg-surface-hover';
-            const plainCardClass = 'flex w-full flex-col gap-2 px-4 py-3 text-left';
-            const rawBody = (
-              <>
-                <div className="flex w-full items-start justify-between gap-3">
-                  <div className="min-w-0 font-medium text-fg">{title.cell(row)}</div>
-                  {meta ? <div className="shrink-0">{meta.cell(row)}</div> : null}
-                </div>
-                {rest.length > 0 ? (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-subtle">
-                    {rest.map((column) => (
-                      <span key={column.key} className="inline-flex items-center gap-1.5">
-                        <span>{column.header}</span>
-                        <span className="text-fg-muted">{column.cell(row)}</span>
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </>
-            );
-            const body = linked ? unwrapCardControls(rawBody) : rawBody;
-            if (linked && href) {
-              return (
-                <li key={key}>
-                  <a href={href} className={cardClass} {...rowProps?.(row)}>
-                    {body}
-                  </a>
-                </li>
-              );
-            }
-            if (onRowClick) {
-              return (
-                <li key={key}>
-                  <button
-                    type="button"
-                    onClick={() => onRowClick(row)}
-                    className={cardClass}
+              ))
+              : rows.map((row) => {
+                const key = rowKey(row);
+                const on = selected?.has(key) === true;
+                const href = rowHref?.(row);
+                return (
+                  <tr
+                    key={key}
+                    onClick={!linked && onRowClick ? () => onRowClick(row) : undefined}
+                    data-selected={on ? 'true' : undefined}
+                    // Safari through 26 ignores position:relative on table-row, so the
+                    // overlay would share one containing block and later rows would cover
+                    // earlier ones. translate and clip-path still make this row the box.
+                    style={linked ? { transform: 'translate(0)', clipPath: 'inset(0)' } : undefined}
+                    className={cn(
+                      'group transition-colors duration-(--dur-1) ease-(--ease-standard)',
+                      !linked && onRowClick && 'cursor-pointer',
+                      linked && 'relative',
+                      'hover:bg-surface-hover data-selected:bg-brand-soft/60',
+                    )}
                     {...rowProps?.(row)}
                   >
-                    {body}
-                  </button>
-                </li>
-              );
-            }
-            return (
-              <li key={key}>
-                <div className={plainCardClass} {...rowProps?.(row)}>
-                  {body}
-                </div>
-              </li>
-            );
-          })}
-        {!loading && rows.length === 0 ? <li>{empty}</li> : null}
-      </ul>
+                    {selectable ? (
+                      <td
+                        className={cn('h-(--row-h) border-b border-line-subtle pl-4', linked && 'relative z-10')}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <Checkbox checked={on} onCheckedChange={() => toggle(key)} />
+                      </td>
+                    ) : null}
+                    {columns.map((column, index) => (
+                      <td
+                        key={column.key}
+                        className={cn(
+                          'h-(--row-h) border-b border-line-subtle px-4 text-fg group-last:border-b-0',
+                          alignClass(column.align),
+                          column.hideBelow && HIDE[column.hideBelow],
+                        )}
+                      >
+                        {linked ? raiseControls(column.cell(row)) : column.cell(row)}
+                        {linked && href && index === linkColumn ? (
+                          <a href={href} className="absolute inset-0" tabIndex={-1} aria-hidden="true" />
+                        ) : null}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+          </tbody>
+        </table>
+        {!loading && rows.length === 0 ? empty : null}
+      </div>
     </div>
   );
 }

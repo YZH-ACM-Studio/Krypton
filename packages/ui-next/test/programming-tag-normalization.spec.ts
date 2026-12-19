@@ -79,7 +79,8 @@ describe('p2.17 programming tag normalization UI contract', () => {
     expect(edit).to.include('当前题目没有待迁移的历史知识标签');
     expect(edit).to.include("? '保存知识标签'");
     expect(edit).to.include("? '确认保存知识标签'");
-    expect(edit).to.include('getLabel={(node) => node.label}');
+    expect(edit).to.include('const mindmapNodeLabel = (node: ManagedMindmapOption) => node.label;');
+    expect(edit).to.include('getLabel={mindmapNodeLabel}');
     expect(edit).to.include('按完整导图路径搜索，可多选');
     expect(edit).to.include('已填入建议，可在保存前调整');
   });

@@ -1,5 +1,5 @@
 import { isRecord } from '@hydrooj/common';
-import { useMemo, useState } from 'react';
+import { memo, useDeferredValue, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { SearchInput } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
@@ -43,6 +43,7 @@ export interface PracticeRosterProblem {
 }
 
 const UNGROUPED = '__ungrouped__';
+const ROSTER_PAGE_SIZE = 100;
 
 export function readPracticeRosterExamMeta(value: unknown): PracticeRosterExamMeta | null {
   if (value === undefined || value === null) return null;
@@ -152,16 +153,46 @@ export function rosterGroupColumns(members: readonly PracticeRosterMember[], vis
   return result;
 }
 
+export interface PracticeRosterGroupMatrixCounts {
+  total: number;
+  completedByPid: Map<number, number>;
+}
+
+export function aggregatePracticeRosterGroupMatrix(
+  members: readonly PracticeRosterMember[],
+  groupId: string,
+): PracticeRosterGroupMatrixCounts {
+  let total = 0;
+  const completedByPid = new Map<number, number>();
+  for (const member of members) {
+    const inGroup = groupId === UNGROUPED ? member.groupIds.length === 0 : member.groupIds.includes(groupId);
+    if (!inGroup) continue;
+    total += 1;
+    if (member.completedPids.length === 0) continue;
+    const seen = new Set<number>();
+    for (const pid of member.completedPids) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      completedByPid.set(pid, (completedByPid.get(pid) ?? 0) + 1);
+    }
+  }
+  return { total, completedByPid };
+}
+
 export function practiceRosterMatrixCell(
   members: readonly PracticeRosterMember[],
   groupId: string,
   pid: number,
 ): { completed: number; total: number } {
-  const inGroup = members.filter((member) => (groupId === UNGROUPED ? member.groupIds.length === 0 : member.groupIds.includes(groupId)));
-  return {
-    completed: inGroup.filter((member) => member.completedPids.includes(pid)).length,
-    total: inGroup.length,
-  };
+  let completed = 0;
+  let total = 0;
+  for (const member of members) {
+    const inGroup = groupId === UNGROUPED ? member.groupIds.length === 0 : member.groupIds.includes(groupId);
+    if (!inGroup) continue;
+    total += 1;
+    if (member.completedPids.includes(pid)) completed += 1;
+  }
+  return { completed, total };
 }
 
 export function practiceRosterExamLabel(exam: PracticeRosterExamFact | undefined): string {
@@ -179,23 +210,174 @@ export function practiceRosterExamScoreText(exam: PracticeRosterExamFact | undef
   return String(exam.score);
 }
 
+export interface PracticeRosterExamGroupColumn extends PracticeRosterGroupColumn {
+  finalizedCount: number;
+  passedCount: number;
+  averageScore: number | null;
+}
+
 export function rosterExamGroupColumns(
   members: readonly PracticeRosterMember[],
   visibleGroupIds?: readonly string[],
-): Array<PracticeRosterGroupColumn & { finalizedCount: number; passedCount: number; averageScore: number | null }> {
-  const columns = rosterGroupColumns(members, visibleGroupIds);
-  return columns.map((column) => {
-    const inGroup = members.filter((member) => (column.id === UNGROUPED ? member.groupIds.length === 0 : member.groupIds.includes(column.id)));
-    const settled = inGroup.filter((member) => member.exam?.state === 'finalized');
-    const scores = settled.flatMap((member) => (typeof member.exam?.score === 'number' ? [member.exam.score] : []));
-    return {
-      ...column,
-      finalizedCount: settled.length,
-      passedCount: settled.filter((member) => member.exam?.passed === true).length,
-      averageScore: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null,
-    };
-  });
+): PracticeRosterExamGroupColumn[] {
+  const allowed = visibleGroupIds?.length ? new Set(visibleGroupIds) : null;
+  const buckets = new Map<
+    string,
+    {
+      name: string;
+      uids: Set<number>;
+      allDone: number;
+      doneSum: number;
+      finalizedCount: number;
+      passedCount: number;
+      scoreSum: number;
+      scoreCount: number;
+    }
+  >();
+  let ungrouped = false;
+  let ungroupedCount = 0;
+  let ungroupedAllDone = 0;
+  let ungroupedDoneSum = 0;
+  let ungroupedFinalized = 0;
+  let ungroupedPassed = 0;
+  let ungroupedScoreSum = 0;
+  let ungroupedScoreCount = 0;
+
+  for (const member of members) {
+    const isFinalized = member.exam?.state === 'finalized';
+    const isPassed = isFinalized && member.exam?.passed === true;
+    const score = isFinalized && typeof member.exam?.score === 'number' ? member.exam.score : null;
+    const isAllDone = member.total > 0 && member.done >= member.total;
+
+    if (member.groupIds.length === 0) {
+      ungrouped = true;
+      ungroupedCount += 1;
+      ungroupedDoneSum += member.done;
+      if (isAllDone) ungroupedAllDone += 1;
+      if (isFinalized) {
+        ungroupedFinalized += 1;
+        if (isPassed) ungroupedPassed += 1;
+        if (score !== null) {
+          ungroupedScoreSum += score;
+          ungroupedScoreCount += 1;
+        }
+      }
+      continue;
+    }
+
+    let matchedAny = false;
+    for (let i = 0; i < member.groupIds.length; i += 1) {
+      const groupId = member.groupIds[i];
+      if (allowed && !allowed.has(groupId)) continue;
+      matchedAny = true;
+      let bucket = buckets.get(groupId);
+      if (!bucket) {
+        bucket = {
+          name: member.groups[i] || groupId,
+          uids: new Set<number>(),
+          allDone: 0,
+          doneSum: 0,
+          finalizedCount: 0,
+          passedCount: 0,
+          scoreSum: 0,
+          scoreCount: 0,
+        };
+        buckets.set(groupId, bucket);
+      }
+      if (!bucket.uids.has(member.uid)) {
+        bucket.uids.add(member.uid);
+        bucket.doneSum += member.done;
+        if (isAllDone) bucket.allDone += 1;
+        if (isFinalized) {
+          bucket.finalizedCount += 1;
+          if (isPassed) bucket.passedCount += 1;
+          if (score !== null) {
+            bucket.scoreSum += score;
+            bucket.scoreCount += 1;
+          }
+        }
+      }
+    }
+    if (!matchedAny) ungrouped = true;
+  }
+
+  const result: PracticeRosterExamGroupColumn[] = [...buckets.entries()].map(([id, bucket]) => ({
+    id,
+    name: bucket.name,
+    memberCount: bucket.uids.size,
+    allDoneCount: bucket.allDone,
+    averageDone: bucket.uids.size ? bucket.doneSum / bucket.uids.size : 0,
+    finalizedCount: bucket.finalizedCount,
+    passedCount: bucket.passedCount,
+    averageScore: bucket.scoreCount ? bucket.scoreSum / bucket.scoreCount : null,
+  }));
+  result.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+  if (ungrouped) {
+    result.push({
+      id: UNGROUPED,
+      name: '未分组',
+      memberCount: ungroupedCount,
+      allDoneCount: ungroupedAllDone,
+      averageDone: ungroupedCount ? ungroupedDoneSum / ungroupedCount : 0,
+      finalizedCount: ungroupedFinalized,
+      passedCount: ungroupedPassed,
+      averageScore: ungroupedScoreCount ? ungroupedScoreSum / ungroupedScoreCount : null,
+    });
+  }
+  return result;
 }
+
+function PracticeRosterMatrixSectionImpl({
+  problems,
+  matrixColumns,
+  matrixCounts,
+}: {
+  problems: readonly PracticeRosterProblem[];
+  matrixColumns: readonly PracticeRosterGroupColumn[];
+  matrixCounts: PracticeRosterGroupMatrixCounts;
+}) {
+  const matrixMinWidthPx = 176 + matrixColumns.length * 96;
+  return (
+    <div className="border-t border-line">
+      <p className="px-4 py-2 text-xs font-medium text-fg">每题完成人数</p>
+      <ScrollArea className="max-h-80" orientation="both">
+        {/* ds-allow DS005: 完成人数矩阵的首列必须粘在这份双向 ScrollArea 里，Table 自带的滚动层会拆掉它 */}
+        <table className="w-full whitespace-nowrap text-sm" style={{ minWidth: matrixMinWidthPx }}>
+          <thead className="sticky top-0 z-20 bg-surface-sunken">
+            <tr className="border-b border-line text-left text-xs text-fg-subtle">
+              <th className="sticky left-0 z-30 min-w-44 max-w-44 bg-surface-sunken px-4 py-2 font-medium">题目</th>
+              {matrixColumns.map((column) => (
+                <th key={column.id} className="min-w-24 bg-surface-sunken px-4 py-2 text-right font-medium">
+                  {column.name}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {problems.map((problem) => (
+              <tr key={problem.pid} className="group border-b border-line-subtle last:border-b-0 hover:bg-surface-hover">
+                <td className="sticky left-0 z-10 min-w-44 max-w-44 bg-surface px-4 py-2 group-hover:bg-surface-hover">
+                  <span className="block truncate text-sm">{problem.title}</span>
+                  <span className="font-mono text-2xs text-fg-subtle">{problem.pidLabel}</span>
+                </td>
+                {matrixColumns.map((column) => {
+                  const completed = matrixCounts.completedByPid.get(problem.pid) ?? 0;
+                  return (
+                    <td key={column.id} className="px-4 py-2 text-right font-mono text-xs tabular">
+                      {completed}/{matrixCounts.total}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollArea>
+    </div>
+  );
+}
+
+const PracticeRosterMatrixSection = memo(PracticeRosterMatrixSectionImpl);
 
 export function PracticeRosterCard({
   members,
@@ -218,22 +400,45 @@ export function PracticeRosterCard({
 }) {
   const [query, setQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
-  const showProblems = Boolean(problems?.length) || members.some((member) => member.total > 0);
-  const showExam = Boolean(exam) || members.some((member) => member.exam);
+  const [page, setPage] = useState(1);
+  const deferredQuery = useDeferredValue(query);
+  const showProblems = useMemo(() => Boolean(problems?.length) || members.some((member) => member.total > 0), [members, problems]);
+  const showExam = useMemo(() => Boolean(exam) || members.some((member) => member.exam), [exam, members]);
   const columns = useMemo(() => rosterGroupColumns(members, visibleGroupIds), [members, visibleGroupIds]);
-  const examColumns = useMemo(() => (showExam ? rosterExamGroupColumns(members, visibleGroupIds) : []), [members, showExam, visibleGroupIds]);
-  const keyword = query.trim().toLowerCase();
-  const filtered = members.filter((member) => {
-    if (groupFilter === UNGROUPED && member.groupIds.length) return false;
-    if (groupFilter && groupFilter !== UNGROUPED && !member.groupIds.includes(groupFilter)) return false;
-    if (!keyword) return true;
-    return [member.uname, member.realName, member.studentId, ...(member.groups || [])].some((field) =>
-      String(field || '')
-        .toLowerCase()
-        .includes(keyword),
-    );
-  });
-  const matrixColumns = groupFilter ? columns.filter((column) => column.id === groupFilter) : [];
+  const examColumnsById = useMemo(() => {
+    if (!showExam) return new Map<string, PracticeRosterExamGroupColumn>();
+    return new Map(rosterExamGroupColumns(members, visibleGroupIds).map((column) => [column.id, column]));
+  }, [members, showExam, visibleGroupIds]);
+  const keyword = deferredQuery.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      members.filter((member) => {
+        if (groupFilter === UNGROUPED && member.groupIds.length) return false;
+        if (groupFilter && groupFilter !== UNGROUPED && !member.groupIds.includes(groupFilter)) return false;
+        if (!keyword) return true;
+        return [member.uname, member.realName, member.studentId, ...(member.groups || [])].some((field) =>
+          String(field || '')
+            .toLowerCase()
+            .includes(keyword),
+        );
+      }),
+    [groupFilter, keyword, members],
+  );
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ROSTER_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleMembers = useMemo(() => {
+    if (filtered.length <= ROSTER_PAGE_SIZE) return filtered;
+    const start = (safePage - 1) * ROSTER_PAGE_SIZE;
+    return filtered.slice(start, start + ROSTER_PAGE_SIZE);
+  }, [filtered, safePage]);
+  const matrixColumns = useMemo(
+    () => (groupFilter ? columns.filter((column) => column.id === groupFilter) : []),
+    [columns, groupFilter],
+  );
+  const matrixCounts = useMemo<PracticeRosterGroupMatrixCounts | null>(
+    () => (groupFilter ? aggregatePracticeRosterGroupMatrix(members, groupFilter) : null),
+    [groupFilter, members],
+  );
   const columnCount = 4 + (showProblems ? 1 : 0) + (showExam ? 2 : 0);
 
   const exportMembers = () => {
@@ -270,25 +475,21 @@ export function PracticeRosterCard({
   };
 
   const exportMatrix = () => {
-    if (!problems?.length || !matrixColumns.length) return;
+    if (!problems?.length || !matrixColumns.length || !matrixCounts) return;
     downloadCsv(`${title || '花名册'}-每题完成人数.csv`, [
       ['题目', '题号', ...matrixColumns.map((column) => `${column.name}（完成/人数）`)].map(neutralizeCsvCell).join(','),
-      ...problems.map((problem) =>
-        [
+      ...problems.map((problem) => {
+        const completed = matrixCounts.completedByPid.get(problem.pid) ?? 0;
+        return [
           problem.title,
           problem.pidLabel,
-          ...matrixColumns.map((column) => {
-            const cell = practiceRosterMatrixCell(members, column.id, problem.pid);
-            return `${cell.completed}/${cell.total}`;
-          }),
+          ...matrixColumns.map(() => `${completed}/${matrixCounts.total}`),
         ]
           .map(neutralizeCsvCell)
-          .join(','),
-      ),
+          .join(',');
+      }),
     ]);
   };
-
-  const matrixMinWidthPx = 176 + matrixColumns.length * 96;
 
   return (
     <Panel
@@ -300,7 +501,10 @@ export function PracticeRosterCard({
       <div className="flex flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-2.5">
         <SimpleSelect
           value={groupFilter}
-          onValueChange={setGroupFilter}
+          onValueChange={(next) => {
+            setGroupFilter(next);
+            setPage(1);
+          }}
           size="sm"
           className="w-44 min-w-0 max-w-full"
           ariaLabel="按班级筛选"
@@ -308,16 +512,19 @@ export function PracticeRosterCard({
         />
         <SearchInput
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setPage(1);
+          }}
           placeholder="搜索用户名/姓名/学号/班级"
           size="sm"
           className="w-56 min-w-0 max-w-full"
         />
-        <Button variant="secondary" size="sm" onClick={exportMembers} disabled={!filtered.length}>
+        <Button type="button" variant="secondary" size="sm" onClick={exportMembers} disabled={!filtered.length}>
           导出名单{keyword || groupFilter ? `（${filtered.length} 条）` : ''}
         </Button>
         {showProblems && problems?.length ? (
-          <Button variant="secondary" size="sm" onClick={exportMatrix} disabled={!matrixColumns.length}>
+          <Button type="button" variant="secondary" size="sm" onClick={exportMatrix} disabled={!matrixColumns.length}>
             导出每题完成人数
           </Button>
         ) : null}
@@ -330,7 +537,7 @@ export function PracticeRosterCard({
       {columns.length > 0 && columns.length <= 8 ? (
         <ul className="flex flex-wrap gap-2 border-b border-line-subtle px-4 py-2 text-2xs text-fg-subtle">
           {columns.map((column) => {
-            const examColumn = examColumns.find((item) => item.id === column.id);
+            const examColumn = examColumnsById.get(column.id);
             const examSummary = showExam
               ? ` / 已交卷 ${examColumn?.finalizedCount || 0} 人${
                   exam && exam.passScore !== null ? ` / 及格 ${examColumn?.passedCount || 0} 人` : ''
@@ -364,14 +571,14 @@ export function PracticeRosterCard({
             </tr>
           </thead>
           <tbody className="whitespace-nowrap">
-            {filtered.length === 0 ? (
+            {visibleMembers.length === 0 ? (
               <tr>
                 <td colSpan={columnCount} className="px-4 py-8 text-center text-xs text-fg-subtle">
                   {keyword || groupFilter ? '没有匹配的成员' : '还没有人在这份名单里'}
                 </td>
               </tr>
             ) : (
-              filtered.map((member) => (
+              visibleMembers.map((member) => (
                 <tr key={member.uid} className="border-b border-line-subtle last:border-b-0 hover:bg-surface-hover">
                   <td className="px-4 py-2">{member.uname}</td>
                   <td className="px-4 py-2">{member.realName || <span className="text-xs text-fg-subtle">未绑定</span>}</td>
@@ -395,43 +602,38 @@ export function PracticeRosterCard({
           </tbody>
         </table>
       </ScrollArea>
-      {problems?.length && matrixColumns.length ? (
-        <div className="border-t border-line">
-          <p className="px-4 py-2 text-xs font-medium text-fg">每题完成人数</p>
-          <ScrollArea className="max-h-80" orientation="both">
-            {/* ds-allow DS005: 完成人数矩阵的首列必须粘在这份双向 ScrollArea 里，Table 自带的滚动层会拆掉它 */}
-            <table className="w-full whitespace-nowrap text-sm" style={{ minWidth: matrixMinWidthPx }}>
-              <thead className="sticky top-0 z-20 bg-surface-sunken">
-                <tr className="border-b border-line text-left text-xs text-fg-subtle">
-                  <th className="sticky left-0 z-30 min-w-44 max-w-44 bg-surface-sunken px-4 py-2 font-medium">题目</th>
-                  {matrixColumns.map((column) => (
-                    <th key={column.id} className="min-w-24 bg-surface-sunken px-4 py-2 text-right font-medium">
-                      {column.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {problems.map((problem) => (
-                  <tr key={problem.pid} className="group border-b border-line-subtle last:border-b-0 hover:bg-surface-hover">
-                    <td className="sticky left-0 z-10 min-w-44 max-w-44 bg-surface px-4 py-2 group-hover:bg-surface-hover">
-                      <span className="block truncate text-sm">{problem.title}</span>
-                      <span className="font-mono text-2xs text-fg-subtle">{problem.pidLabel}</span>
-                    </td>
-                    {matrixColumns.map((column) => {
-                      const cell = practiceRosterMatrixCell(members, column.id, problem.pid);
-                      return (
-                        <td key={column.id} className="px-4 py-2 text-right font-mono text-xs tabular">
-                          {cell.completed}/{cell.total}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </ScrollArea>
+      {filtered.length > ROSTER_PAGE_SIZE ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle px-4 py-2 text-xs text-fg-subtle">
+          <span className="tabular">
+            显示第 {(safePage - 1) * ROSTER_PAGE_SIZE + 1}–{Math.min(safePage * ROSTER_PAGE_SIZE, filtered.length)} 条，共 {filtered.length} 条
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={safePage <= 1}
+              onClick={() => setPage((current) => Math.max(1, Math.min(current, totalPages) - 1))}
+            >
+              上一页
+            </Button>
+            <span className="tabular">
+              第 {safePage} / {totalPages} 页
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((current) => Math.min(totalPages, Math.min(current, totalPages) + 1))}
+            >
+              下一页
+            </Button>
+          </div>
         </div>
+      ) : null}
+      {problems?.length && matrixColumns.length && matrixCounts ? (
+        <PracticeRosterMatrixSection problems={problems} matrixColumns={matrixColumns} matrixCounts={matrixCounts} />
       ) : null}
     </Panel>
   );

@@ -1,6 +1,6 @@
 import { STATUS, STATUS_TEXTS } from '@hydrooj/common';
 import { scoreTone, STATUS_DISPLAY, type StatusDisplay } from '@/components/ui/verdict';
-import { readToken } from '@/lib/read-token';
+import { readTokens } from '@/lib/read-token';
 
 export interface ScoreboardDisplayCell {
   practiceOnly?: boolean;
@@ -9,15 +9,64 @@ export interface ScoreboardDisplayCell {
   value?: string | number;
 }
 
-// ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-const FALLBACK = { danger: '#d73a3a', warning: '#e0a526', success: '#1f9d55' } as const;
+export interface ScoreboardScorePalette {
+  danger: string;
+  warning: string;
+  success: string;
+}
 
-export function scoreboardScoreColor(percentage: unknown): string | undefined {
+// ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+const SCORE_TOKEN_SPECS = {
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  danger: ['--danger-solid', '#d73a3a'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  warning: ['--warning-solid', '#e0a526'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  success: ['--success-solid', '#1f9d55'] as const,
+};
+
+interface CachedScorePalette {
+  root: HTMLElement | null;
+  signature: string;
+  palette: ScoreboardScorePalette;
+}
+
+let scorePaletteCache: CachedScorePalette | null = null;
+let scorePaletteClearScheduled = false;
+
+function scoreRootSignature(root: HTMLElement | null): string {
+  if (!root) return '';
+  return `${root.className}\0${root.getAttribute('data-theme') ?? ''}\0${root.style.getPropertyValue('--danger-solid')}\0${root.style.getPropertyValue('--warning-solid')}\0${root.style.getPropertyValue('--success-solid')}`;
+}
+
+export function readScoreboardScorePalette(): ScoreboardScorePalette {
+  return readTokens(SCORE_TOKEN_SPECS);
+}
+
+function getScoreboardScorePalette(): ScoreboardScorePalette {
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const signature = scoreRootSignature(root);
+  if (scorePaletteCache && scorePaletteCache.root === root && scorePaletteCache.signature === signature) {
+    return scorePaletteCache.palette;
+  }
+  const palette = readScoreboardScorePalette();
+  scorePaletteCache = { root, signature, palette };
+  if (!scorePaletteClearScheduled) {
+    scorePaletteClearScheduled = true;
+    queueMicrotask(() => {
+      scorePaletteClearScheduled = false;
+      scorePaletteCache = null;
+    });
+  }
+  return palette;
+}
+
+export function scoreboardScoreColor(percentage: unknown, palette?: ScoreboardScorePalette): string | undefined {
   if (percentage === null || percentage === undefined || percentage === '') return undefined;
   const numeric = Number(percentage);
   if (!Number.isFinite(numeric)) return undefined;
   const tone = scoreTone(Math.min(100, Math.max(0, numeric)));
-  return readToken(`--${tone}-solid`, FALLBACK[tone]);
+  return (palette ?? getScoreboardScorePalette())[tone];
 }
 
 export interface ContestProblemStatusDisplay {

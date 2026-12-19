@@ -748,18 +748,20 @@ export function MyVerifyInboxPage() {
                       />
                       <span className="tabular">{`查看已完成任务（${formatCount(completed.length)}）`}</span>
                     </summary>
-                    <ul className="divide-y divide-line-subtle border-t border-line-subtle bg-surface">
-                      {completed.map((row) => (
-                        <ContributionRowItem
-                          key={row._id}
-                          row={row}
-                          pdict={data.pdict}
-                          udict={data.udict}
-                          completing={false}
-                          busyCompleting={false}
-                        />
-                      ))}
-                    </ul>
+                    {completedOpen ? (
+                      <ul className="divide-y divide-line-subtle border-t border-line-subtle bg-surface">
+                        {completed.map((row) => (
+                          <ContributionRowItem
+                            key={row._id}
+                            row={row}
+                            pdict={data.pdict}
+                            udict={data.udict}
+                            completing={false}
+                            busyCompleting={false}
+                          />
+                        ))}
+                      </ul>
+                    ) : null}
                   </details>
                 ) : null}
               </Panel>

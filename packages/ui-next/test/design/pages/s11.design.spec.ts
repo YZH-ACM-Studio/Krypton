@@ -195,10 +195,14 @@ async function renderDiscussion(
   return { container: view.container, unmount: view.unmount };
 }
 
-function formByOperation(container: ParentNode, operation: string): HTMLFormElement {
-  const form = [...container.querySelectorAll('form')].find((item) => (
+function findFormByOperation(container: ParentNode, operation: string): HTMLFormElement | undefined {
+  return [...container.querySelectorAll('form')].find((item) => (
     item.querySelector('[name="operation"]')?.getAttribute('value') === operation
   ));
+}
+
+function formByOperation(container: ParentNode, operation: string): HTMLFormElement {
+  const form = findFormByOperation(container, operation);
   expect(form, operation).toBeInstanceOf(HTMLFormElement);
   return form as HTMLFormElement;
 }
@@ -288,23 +292,39 @@ describe('s11 discussions, blog and wiki', () => {
 
   it('讨论帖提交 content 与 star，编辑入口不是 summary 里的 button', async () => {
     const open = await renderDiscussion(false);
-    expectContentField(open.container, 'reply');
-    expectContentField(open.container, 'tail_reply');
-    expectContentField(open.container, 'edit_reply');
-    expectContentField(open.container, 'edit_tail_reply');
-    const star = starForm(open.container);
-    expect(star.querySelector('[name="operation"]')?.getAttribute('value')).toBe('star');
-    expect(star.querySelector('input[name="star"]')).toHaveProperty('value', 'true');
-    for (const summary of open.container.querySelectorAll('summary')) {
-      expect(summary.querySelector('button')).toBeNull();
+    try {
+      const { fireEvent, waitFor } = await import('@testing-library/react');
+      expectContentField(open.container, 'reply');
+      expectContentField(open.container, 'tail_reply');
+      const summaries = [...open.container.querySelectorAll('summary')];
+      expect(summaries).toHaveLength(2);
+      for (const summary of summaries) {
+        expect(summary.querySelector('button')).toBeNull();
+      }
+      expect(findFormByOperation(open.container, 'edit_reply')).toBeUndefined();
+      expect(findFormByOperation(open.container, 'edit_tail_reply')).toBeUndefined();
+      for (const summary of summaries) {
+        fireEvent.click(summary);
+      }
+      await waitFor(() => {
+        expectContentField(open.container, 'edit_reply');
+        expectContentField(open.container, 'edit_tail_reply');
+      });
+      const star = starForm(open.container);
+      expect(star.querySelector('[name="operation"]')?.getAttribute('value')).toBe('star');
+      expect(star.querySelector('input[name="star"]')).toHaveProperty('value', 'true');
+    } finally {
+      open.unmount();
     }
-    open.unmount();
 
     const starred = await renderDiscussion(true);
-    const starredForm = starForm(starred.container);
-    expect(starredForm.querySelector('[name="operation"]')?.getAttribute('value')).toBe('star');
-    expect(starredForm.querySelector('input[name="star"]')).toHaveProperty('value', 'false');
-    starred.unmount();
+    try {
+      const starredForm = starForm(starred.container);
+      expect(starredForm.querySelector('[name="operation"]')?.getAttribute('value')).toBe('star');
+      expect(starredForm.querySelector('input[name="star"]')).toHaveProperty('value', 'false');
+    } finally {
+      starred.unmount();
+    }
   });
 
   it('删除 WikiShell，换成 Page 与 PageHeader', () => {

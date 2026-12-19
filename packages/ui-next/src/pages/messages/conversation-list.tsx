@@ -5,7 +5,7 @@
  * Pin is a sibling control so it does not nest a button inside the row.
  */
 
-import type { JSX, ReactNode, Ref } from 'react';
+import { memo, useMemo, type JSX, type ReactNode, type Ref } from 'react';
 import { Mail, Pin } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -51,7 +51,7 @@ function countUnseenIncoming(conv: Conv, selfUid: number, seen: Set<string>): nu
   return count;
 }
 
-function ConversationRow({
+function ConversationRowImpl({
   conv,
   selected,
   pinned,
@@ -159,7 +159,9 @@ function ConversationRow({
   );
 }
 
-export function ConversationList(props: {
+const ConversationRow = memo(ConversationRowImpl);
+
+function ConversationListImpl(props: {
   conversations: Conv[];
   filtered: Conv[];
   selectedUid: number | null;
@@ -194,6 +196,7 @@ export function ConversationList(props: {
     headerAction,
   } = props;
 
+  const pinnedSet = useMemo(() => new Set(pinnedUids), [pinnedUids]);
   const emptyLabel = conversations.length === 0 ? '暂无消息' : '无匹配会话';
 
   return (
@@ -241,7 +244,7 @@ export function ConversationList(props: {
                 key={conv.uid}
                 conv={conv}
                 selected={selectedUid === conv.uid}
-                pinned={pinnedUids.includes(conv.uid)}
+                pinned={pinnedSet.has(conv.uid)}
                 selfUid={selfUid}
                 seen={seen}
                 search={search}
@@ -256,3 +259,5 @@ export function ConversationList(props: {
     </div>
   );
 }
+
+export const ConversationList = memo(ConversationListImpl);

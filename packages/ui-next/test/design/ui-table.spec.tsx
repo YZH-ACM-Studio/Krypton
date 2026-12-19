@@ -282,6 +282,22 @@ function textRaisedAboveOverlay(root: Element, overlay: Element): string[] {
   return blocked;
 }
 
+function stubMobileViewport(mobile: boolean): void {
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      matches: mobile && query === 'not all and (min-width: 48rem)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    })),
+  );
+}
+
 describe('data table', () => {
   it('stacks into cards below md and keeps a two-column table for three rows', async () => {
     const DataTable = await loadDataTable();
@@ -296,7 +312,6 @@ describe('data table', () => {
     const root = dataTableRoot(view.container);
     const table = tableOf(root);
     const frame = tableFrame(root);
-    const list = root.querySelector('ul');
 
     expect(root).toHaveAttribute('data-mobile', 'stack');
     expect(bodyRows(table)).toHaveLength(3);
@@ -305,16 +320,30 @@ describe('data table', () => {
       expect(rowCells(row)).toHaveLength(2);
     }
     expectTokens(frame, ['hidden', 'md:block']);
-    if (!(list instanceof HTMLElement)) {
-      throw new TypeError('expected a stacked list');
-    }
-    expectTokens(list, ['md:hidden']);
-    expect(frame.contains(list)).toBe(false);
+    expect(root.querySelector('ul')).toBeNull();
     const hiddenHeader = headerCells(table).find((cell) => (cell.textContent ?? '').includes('名称'));
     if (!hiddenHeader) {
       throw new TypeError('expected the lg column header');
     }
     expectTokens(hiddenHeader, ['hidden', 'lg:table-cell']);
+    view.unmount();
+
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns({ hideBelow: 'lg' })}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+        mobile="stack"
+      />,
+    );
+    const mobileRoot = dataTableRoot(mobileView.container);
+    expect(mobileRoot.querySelector('table')).toBeNull();
+    const list = mobileRoot.querySelector('ul');
+    if (!(list instanceof HTMLElement)) {
+      throw new TypeError('expected a stacked list');
+    }
+    expectTokens(list, ['md:hidden']);
   });
 
   it('defaults mobile to stack', async () => {
@@ -329,8 +358,22 @@ describe('data table', () => {
     const root = dataTableRoot(view.container);
 
     expect(root).toHaveAttribute('data-mobile', 'stack');
-    expect(root.querySelector('ul')).not.toBeNull();
     expect(root.querySelector('table')).not.toBeNull();
+    expect(root.querySelector('ul')).toBeNull();
+    view.unmount();
+
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns()}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+      />,
+    );
+    const mobileRoot = dataTableRoot(mobileView.container);
+    expect(mobileRoot).toHaveAttribute('data-mobile', 'stack');
+    expect(mobileRoot.querySelector('ul')).not.toBeNull();
+    expect(mobileRoot.querySelector('table')).toBeNull();
   });
 
   it('does not render a card list when mobile is scroll', async () => {
@@ -442,11 +485,25 @@ describe('data table', () => {
     const root = dataTableRoot(view.container);
     const frame = tableFrame(root);
     expect(skeletonRowCount(frame)).toBe(5);
-    const mobileRows = mobileSkeletonRows(root);
-    expect(mobileRows).toHaveLength(5);
-    for (const row of mobileRows) {
-      expect(frame.contains(row)).toBe(false);
-    }
+    expect(root.querySelector('ul')).toBeNull();
+    expect(screen.queryByText('甲')).toBeNull();
+    expect(screen.queryByText('乙')).toBeNull();
+    expect(screen.queryByText('丙')).toBeNull();
+    view.unmount();
+
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns()}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+        mobile="stack"
+        loading
+      />,
+    );
+    const mobileRoot = dataTableRoot(mobileView.container);
+    expect(mobileRoot.querySelector('table')).toBeNull();
+    expect(mobileSkeletonRows(mobileRoot)).toHaveLength(5);
     expect(screen.queryByText('甲')).toBeNull();
     expect(screen.queryByText('乙')).toBeNull();
     expect(screen.queryByText('丙')).toBeNull();
@@ -524,12 +581,36 @@ describe('data table', () => {
       expect(host.contains(overlay)).toBe(false);
     }
 
-    const card = root.querySelector('ul > li > a[href="/p/1"]');
+    fireEvent.click(row);
+    expect(onRowClick).not.toHaveBeenCalled();
+    view.unmount();
+
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns({
+          cell: (rowItem) => (
+            <>
+              <a href={`/x/${rowItem.id}`}>外链</a>
+              <button type="button">改</button>
+            </>
+          ),
+        })}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+        mobile="stack"
+        selected={new Set()}
+        onSelectedChange={() => undefined}
+        rowHref={(rowItem) => `/p/${rowItem.id}`}
+        onRowClick={onRowClick}
+      />,
+    );
+    const mobileRoot = dataTableRoot(mobileView.container);
+    const card = mobileRoot.querySelector('ul > li > a[href="/p/1"]');
     if (!(card instanceof HTMLAnchorElement)) {
       throw new TypeError('expected the card to be an anchor');
     }
-    expect(root.querySelector('ul button')).toBeNull();
-    fireEvent.click(row);
+    expect(mobileRoot.querySelector('ul button')).toBeNull();
     fireEvent.click(card);
     expect(onRowClick).not.toHaveBeenCalled();
   });
@@ -634,8 +715,19 @@ describe('data table', () => {
     fireEvent.click(row);
     expect(onRowClick).toHaveBeenCalledTimes(1);
     expect(onRowClick).toHaveBeenCalledWith(ROWS[0]);
+    view.unmount();
 
-    const card = view.container.querySelector('ul > li > button');
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns()}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+        mobile="stack"
+        onRowClick={onRowClick}
+      />,
+    );
+    const card = mobileView.container.querySelector('ul > li > button');
     if (!(card instanceof HTMLButtonElement)) {
       throw new TypeError('expected a card button');
     }
@@ -658,7 +750,20 @@ describe('data table', () => {
     const root = dataTableRoot(view.container);
     const taggedRows = [...root.querySelectorAll('tbody tr[data-pid="P1"]')];
     expect(taggedRows).toHaveLength(ROWS.length);
-    const cards = [...root.querySelectorAll('ul > li > button, ul > li > a, ul > li > div')];
+    view.unmount();
+
+    stubMobileViewport(true);
+    const mobileView = render(
+      <DataTable
+        columns={textColumns()}
+        rows={[...ROWS]}
+        rowKey={rowKey}
+        mobile="stack"
+        rowProps={() => ({ 'data-pid': 'P1' })}
+      />,
+    );
+    const mobileRoot = dataTableRoot(mobileView.container);
+    const cards = [...mobileRoot.querySelectorAll('ul > li > button, ul > li > a, ul > li > div')];
     expect(cards).toHaveLength(ROWS.length);
     for (const card of cards) {
       expect(card).toHaveAttribute('data-pid', 'P1');

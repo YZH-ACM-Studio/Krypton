@@ -103,6 +103,7 @@ const sanitizeSchema = {
 };
 
 const EMPTY_MARKERS: readonly AntiAiMarkerClientMarker[] = [];
+const EMPTY_MARKER_DRAFTS: AntiAiMarkerDraft[] = [];
 
 const rehypePlugins = [
   rehypeRaw,
@@ -413,7 +414,7 @@ export interface MarkdownEditorProps {
   onAntiAiMarkersChange?: (markers: AntiAiMarkerDraft[]) => void;
 }
 
-export function MarkdownEditor({
+function MarkdownEditorImpl({
   name,
   value,
   onChange,
@@ -423,7 +424,7 @@ export function MarkdownEditor({
   pasteUpload,
   previewFileUrl,
   antiAiPath,
-  antiAiMarkers = [],
+  antiAiMarkers = EMPTY_MARKER_DRAFTS,
   onAntiAiMarkersChange,
 }: MarkdownEditorProps) {
   const parsedValue = useMemo(() => parseContentWithMetadata(value), [value]);
@@ -447,9 +448,22 @@ export function MarkdownEditor({
   const [antiAiPreview, setAntiAiPreview] = useState<'student' | 'copy' | null>(null);
   const [editingMarkerId, setEditingMarkerId] = useState<string | null>(null);
   const activeAntiAiPath = antiAiPath ? (isLocalized ? `${antiAiPath}.${activeLang}` : antiAiPath) : undefined;
-  const activeAntiAiMarkers = activeAntiAiPath
-    ? antiAiMarkers.filter((marker) => marker.anchor.path === activeAntiAiPath).sort((left, right) => left.anchor.offset - right.anchor.offset)
-    : [];
+  const activeAntiAiMarkers = useMemo(
+    () =>
+      activeAntiAiPath && antiAiMarkers.length > 0
+        ? antiAiMarkers
+            .filter((marker) => marker.anchor.path === activeAntiAiPath)
+            .sort((left, right) => left.anchor.offset - right.anchor.offset)
+        : EMPTY_MARKER_DRAFTS,
+    [activeAntiAiPath, antiAiMarkers],
+  );
+  const lineCount = useMemo(() => {
+    let count = 1;
+    for (let i = 0; i < source.length; i += 1) {
+      if (source.charCodeAt(i) === 10) count += 1;
+    }
+    return count;
+  }, [source]);
 
   useEffect(() => {
     antiAiMarkersRef.current = antiAiMarkers;
@@ -480,7 +494,12 @@ export function MarkdownEditor({
   const commitSource = useCallback(
     (nextSource: string) => {
       const previousSource = sourceRef.current;
-      if (activeAntiAiPath && onAntiAiMarkersChange && previousSource !== nextSource) {
+      if (
+        activeAntiAiPath &&
+        onAntiAiMarkersChange &&
+        previousSource !== nextSource &&
+        antiAiMarkersRef.current.some((marker) => marker.anchor.path === activeAntiAiPath)
+      ) {
         const nextMarkers = remapAntiAiMarkers(antiAiMarkersRef.current, activeAntiAiPath, previousSource, nextSource);
         antiAiMarkersRef.current = nextMarkers;
         onAntiAiMarkersChange(nextMarkers);
@@ -810,7 +829,7 @@ export function MarkdownEditor({
         {/* Editor pane */}
         <div className="relative h-full min-h-0 bg-bg">
           <div className="pointer-events-none absolute left-0 top-0 select-none px-2 py-2 text-right font-mono text-xs leading-6 text-fg-subtle">
-            {source.split('\n').map((_, i) => (
+            {Array.from({ length: lineCount }, (_, i) => (
               <div key={i}>{i + 1}</div>
             ))}
           </div>
@@ -845,3 +864,5 @@ export function MarkdownEditor({
     </div>
   );
 }
+
+export const MarkdownEditor = memo(MarkdownEditorImpl);

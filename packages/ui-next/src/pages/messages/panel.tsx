@@ -3,7 +3,7 @@
  */
 
 import { isRecord } from '@hydrooj/common';
-import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type JSX, type Ref } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -16,7 +16,15 @@ import { ConversationList } from './conversation-list';
 import { MessageThread } from './thread';
 import { MessageComposer } from './composer';
 import { NewConversation } from './new-conversation';
-import { createPendingConv, getMessagePreview, mergeConversations, parseConversations, sortConversations, upsertConversation } from './parse';
+import {
+  createPendingConv,
+  getMessagePreview,
+  mergeConversations,
+  parseConversations,
+  removeMessageFromConversations,
+  sortConversations,
+  upsertConversation,
+} from './parse';
 import { readMessageTarget, writeMessageTarget } from './url';
 import { clearDraft, loadDraft, saveDraft } from './drafts';
 import { loadPins, togglePin } from './pins';
@@ -27,14 +35,16 @@ import { NARROW_QUERY } from './viewport';
 export { NARROW_QUERY };
 
 const POLL_MS = 15_000;
+const INITIAL_VISIBLE_MESSAGES = 60;
+const LOAD_MORE_STEP = 60;
+const EMPTY_MESSAGES: MessageDoc[] = [];
 
 function readMessagesFromPayload(payload: unknown): unknown {
   if (!isRecord(payload)) return undefined;
   return payload.messages;
 }
 
-function matchesSearch(conv: Conv, query: string): boolean {
-  const needle = query.trim().toLowerCase();
+function matchesSearchNeedle(conv: Conv, needle: string): boolean {
   if (!needle) return true;
   if ((conv.udoc.uname || '').toLowerCase().includes(needle)) return true;
   if (`uid ${conv.uid}`.includes(needle) || String(conv.uid).includes(needle)) return true;
@@ -108,6 +118,137 @@ async function fetchMessageConversations(): Promise<Conv[]> {
   return parseConversations(messages);
 }
 
+interface ActiveComposerHandle {
+  appendQuote: (uid: number, quote: string) => void;
+}
+
+function ActiveMessageComposerImpl({
+  selfUid,
+  activeUid,
+  compact,
+  onError,
+  onSentSuccess,
+  composerRef,
+}: {
+  selfUid: number;
+  activeUid: number | null;
+  compact: boolean;
+  onError: (message: string) => void;
+  onSentSuccess: (sentUid: number) => Promise<void>;
+  composerRef: Ref<ActiveComposerHandle>;
+}): JSX.Element | null {
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [sending, setSending] = useState(false);
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const draftInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingSend = useRef<{ uid: number; edited: boolean } | null>(null);
+  const activeUidRef = useRef(activeUid);
+  activeUidRef.current = activeUid;
+
+  const draftContent = useMemo(
+    () => (activeUid == null ? '' : (drafts[activeUid] ?? loadDraft(selfUid, activeUid))),
+    [activeUid, drafts, selfUid],
+  );
+  const draftContentRef = useRef(draftContent);
+  draftContentRef.current = draftContent;
+
+  const updateDraftForUid = useCallback(
+    (uid: number, value: string) => {
+      if (pendingSend.current?.uid === uid) pendingSend.current.edited = true;
+      draftsRef.current = { ...draftsRef.current, [uid]: value };
+      setDrafts((current) => ({ ...current, [uid]: value }));
+      saveDraft(selfUid, uid, value);
+    },
+    [selfUid],
+  );
+
+  const handleDraftChange = useCallback(
+    (value: string) => {
+      const uid = activeUidRef.current;
+      if (uid == null) return;
+      updateDraftForUid(uid, value);
+    },
+    [updateDraftForUid],
+  );
+
+  useImperativeHandle(
+    composerRef,
+    () => ({
+      appendQuote(uid: number, quote: string) {
+        const current = draftsRef.current[uid] ?? loadDraft(selfUid, uid);
+        updateDraftForUid(uid, current + (current && !current.endsWith('\n') ? '\n' : '') + quote);
+        requestAnimationFrame(() => draftInputRef.current?.focus());
+      },
+    }),
+    [selfUid, updateDraftForUid],
+  );
+
+  const sendMessage = useCallback(async () => {
+    const uid = activeUidRef.current;
+    const sentContent = draftContentRef.current;
+    if (uid == null || pendingSend.current || !sentContent.trim()) return;
+    const sent = { uid, edited: false };
+    pendingSend.current = sent;
+    setSending(true);
+    onError('');
+    const fallback = '发送消息失败';
+    try {
+      const form = new FormData();
+      form.append('operation', 'send');
+      form.append('uid', String(sent.uid));
+      form.append('content', sentContent);
+      const response = await fetchHydroResponse(
+        '/home/messages',
+        {
+          method: 'POST',
+          body: form,
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        },
+        fallback,
+      );
+      const { mdoc } = await readMessageResponse(response, fallback);
+      if (
+        !isRecord(mdoc) || typeof mdoc._id !== 'string' || !mdoc._id || mdoc.from !== selfUid ||
+        !Array.isArray(mdoc.to) || mdoc.to.length !== 1 || mdoc.to[0] !== sent.uid
+      ) {
+        throw new Error('服务器未确认这条消息已发送，请刷新核对。');
+      }
+      if (!sent.edited) {
+        if (loadDraft(selfUid, sent.uid) === sentContent) clearDraft(selfUid, sent.uid);
+        draftsRef.current = { ...draftsRef.current, [sent.uid]: '' };
+        setDrafts((current) => ({ ...current, [sent.uid]: '' }));
+      }
+      await onSentSuccess(sent.uid);
+    } catch (error) {
+      onError(error instanceof Error && error.message ? error.message : fallback);
+    } finally {
+      pendingSend.current = null;
+      setSending(false);
+    }
+  }, [onError, onSentSuccess, selfUid]);
+
+  const handleSend = useCallback(() => {
+    void sendMessage();
+  }, [sendMessage]);
+
+  if (activeUid == null) return null;
+
+  return (
+    <MessageComposer
+      draftRef={draftInputRef}
+      value={draftContent}
+      onChange={handleDraftChange}
+      onSend={handleSend}
+      sending={sending}
+      compact={compact}
+    />
+  );
+}
+
+const ActiveMessageComposer = memo(ActiveMessageComposerImpl);
+
 export function MessagesPanel(): JSX.Element {
   const bs = useBootstrap();
   return <AccountMessages key={bs.user.id} bs={bs} />;
@@ -120,6 +261,10 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
 
   const [conversations, setConversations] = useState<Conv[]>(initial.conversations);
   const [selectedUid, setSelectedUid] = useState<number | null>(initial.selectedUid);
+  const [visibleState, setVisibleState] = useState<{ uid: number | null; limit: number }>(() => ({
+    uid: initial.selectedUid,
+    limit: INITIAL_VISIBLE_MESSAGES,
+  }));
   const [search, setSearch] = useState('');
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [pinnedUids, setPinnedUids] = useState<number[]>(() => loadPins());
@@ -127,26 +272,19 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
   const seenRef = useRef(seen);
   seenRef.current = seen;
   const [readError, setReadError] = useState('');
-  const [drafts, setDrafts] = useState<Record<number, string>>({});
-  const draftContent = useMemo(
-    () => (selectedUid == null ? '' : drafts[selectedUid] ?? loadDraft(selfUid, selectedUid)),
-    [drafts, selfUid, selectedUid],
-  );
   const [pendingDelete, setPendingDelete] = useState<MessageDoc | null>(null);
-  const [sending, setSending] = useState(false);
   const [messageError, setMessageError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [showJump, setShowJump] = useState(false);
   const [isNarrow, setIsNarrow] = useState(readNarrowViewport);
   const [unreadAnchorId, setUnreadAnchorId] = useState<string | null>(null);
 
-  const draftRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<ActiveComposerHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const conversationsRef = useRef(conversations);
   const selectedUidRef = useRef(selectedUid);
-  const pendingSend = useRef<{ uid: number; edited: boolean } | null>(null);
   const pendingDeleteRef = useRef<MessageDoc | null>(null);
   const isNarrowRef = useRef(isNarrow);
 
@@ -155,17 +293,40 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
   pendingDeleteRef.current = pendingDelete;
   isNarrowRef.current = isNarrow;
 
-  const orderedConversations = sortConversations(conversations, pinnedUids);
-  const filteredConversations = orderedConversations.filter((conv) => {
-    if (!matchesSearch(conv, search)) return false;
-    if (unreadOnly && !hasUnseenIncoming(conv, selfUid, seen)) return false;
-    return true;
-  });
+  const orderedConversations = useMemo(
+    () => sortConversations(conversations, pinnedUids),
+    [conversations, pinnedUids],
+  );
+  const filteredConversations = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return orderedConversations.filter((conv) => {
+      if (needle && !matchesSearchNeedle(conv, needle)) return false;
+      if (unreadOnly && !hasUnseenIncoming(conv, selfUid, seen)) return false;
+      return true;
+    });
+  }, [orderedConversations, search, unreadOnly, selfUid, seen]);
   const filteredRef = useRef(filteredConversations);
   filteredRef.current = filteredConversations;
 
-  const activeConv = conversations.find((conv) => conv.uid === selectedUid) ?? null;
-  const selectedMessageIds = activeConv ? activeConv.messages.map((message) => String(message._id)).join('\0') : '';
+  const activeConv = useMemo(
+    () => conversations.find((conv) => conv.uid === selectedUid) ?? null,
+    [conversations, selectedUid],
+  );
+  const activeConvRef = useRef(activeConv);
+  activeConvRef.current = activeConv;
+
+  const visibleLimit = visibleState.uid === selectedUid ? visibleState.limit : INITIAL_VISIBLE_MESSAGES;
+  const visibleMessages = useMemo(() => {
+    if (!activeConv) return EMPTY_MESSAGES;
+    const total = activeConv.messages.length;
+    if (total <= visibleLimit) return activeConv.messages;
+    return activeConv.messages.slice(total - visibleLimit);
+  }, [activeConv, visibleLimit]);
+  const hiddenCount = activeConv ? Math.max(0, activeConv.messages.length - visibleMessages.length) : 0;
+
+  const latestMessageKey = activeConv
+    ? `${activeConv.messages.length}:${activeConv.messages.length ? String(activeConv.messages[activeConv.messages.length - 1]._id) : ''}`
+    : '';
 
   useEffect(() => {
     writeMessageTarget(selectedUid);
@@ -180,8 +341,8 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
   }, [selectedUid, selfUid]);
 
   useEffect(() => {
-    if (!activeConv) return;
-    const ids = activeConv.messages.filter((message) => isUnseenIncoming(message, selfUid, seenRef.current)).map((message) => message._id);
+    if (!activeConv || visibleMessages.length === 0) return;
+    const ids = visibleMessages.filter((message) => isUnseenIncoming(message, selfUid, seenRef.current)).map((message) => message._id);
     if (!ids.length) return;
     let cancelled = false;
     void (async () => {
@@ -204,7 +365,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
       }
     })();
     return () => { cancelled = true; };
-  }, [activeConv, selfUid]);
+  }, [activeConv, visibleMessages, selfUid]);
 
   useEffect(() => {
     if (selectedUid == null) return;
@@ -217,7 +378,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
       setShowJump(false);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [selectedUid, selectedMessageIds]);
+  }, [selectedUid, latestMessageKey]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -250,8 +411,10 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
         const prev = conversationsRef.current;
         const incoming = countNewIncoming(prev, fresh, selfUid);
         const merged = mergeConversations(prev, fresh);
-        conversationsRef.current = merged;
-        setConversations(merged);
+        if (merged !== prev) {
+          conversationsRef.current = merged;
+          setConversations(merged);
+        }
         notifyNewIncoming(incoming);
         const selected = selectedUidRef.current;
         if (selected == null) return;
@@ -263,7 +426,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
           setShowJump(true);
           return;
         }
-        if (stickToBottomRef.current) {
+        if (stickToBottomRef.current && nextCount > prevCount) {
           window.requestAnimationFrame(() => {
             const viewport = viewportRef.current;
             if (!viewport) return;
@@ -330,97 +493,54 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const handleDraftChange = (value: string) => {
-    if (selectedUid == null) return;
-    if (pendingSend.current?.uid === selectedUid) pendingSend.current.edited = true;
-    setDrafts((current) => ({ ...current, [selectedUid]: value }));
-    saveDraft(selfUid, selectedUid, value);
-  };
-
-  const insertQuote = (message: MessageDoc) => {
-    if (!activeConv) return;
-    const uname = activeConv.udoc.uname || `UID ${activeConv.uid}`;
+  const insertQuote = useCallback((message: MessageDoc) => {
+    const currentConv = activeConvRef.current;
+    if (!currentConv) return;
+    const uname = currentConv.udoc.uname || `UID ${currentConv.uid}`;
     const body = getMessagePreview(message)
       .split('\n')
       .map((line) => `> ${line}`)
       .join('\n');
     const quote = `> @${uname} 写道：\n${body}\n\n`;
-    handleDraftChange(draftContent + (draftContent && !draftContent.endsWith('\n') ? '\n' : '') + quote);
-    requestAnimationFrame(() => draftRef.current?.focus());
-  };
+    composerRef.current?.appendQuote(currentConv.uid, quote);
+  }, []);
 
-  const copyMessage = async (message: MessageDoc) => {
-    const text = getMessagePreview(message);
-    const ok = await copyTextToClipboard(text);
-    if (ok) {
-      setMessageError('');
-      return;
-    }
-    console.error('[messages] Copy message failed');
-    setMessageError('复制消息失败，请手动选择文本后再试。');
-  };
+  const copyMessage = useCallback((message: MessageDoc) => {
+    void (async () => {
+      const text = getMessagePreview(message);
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        setMessageError('');
+        return;
+      }
+      console.error('[messages] Copy message failed');
+      setMessageError('复制消息失败，请手动选择文本后再试。');
+    })();
+  }, []);
 
-  const sendMessage = async () => {
-    if (!activeConv || pendingSend.current || !draftContent.trim()) return;
-    const sent = { uid: activeConv.uid, edited: false };
-    pendingSend.current = sent;
-    setSending(true);
-    setMessageError('');
-    const fallback = '发送消息失败';
+  const refreshAfterSend = useCallback(async (sentUid: number) => {
     try {
-      const form = new FormData();
-      form.append('operation', 'send');
-      form.append('uid', String(sent.uid));
-      form.append('content', draftContent);
-      const response = await fetchHydroResponse(
-        '/home/messages',
-        {
-          method: 'POST',
-          body: form,
-          credentials: 'include',
-          headers: { Accept: 'application/json' },
-        },
-        fallback,
-      );
-      const { mdoc } = await readMessageResponse(response, fallback);
-      if (
-        !isRecord(mdoc) || typeof mdoc._id !== 'string' || !mdoc._id || mdoc.from !== selfUid ||
-        !Array.isArray(mdoc.to) || mdoc.to.length !== 1 || mdoc.to[0] !== sent.uid
-      ) {
-        throw new Error('服务器未确认这条消息已发送，请刷新核对。');
-      }
-      if (!sent.edited) {
-        if (loadDraft(selfUid, sent.uid) === draftContent) clearDraft(selfUid, sent.uid);
-        setDrafts((current) => ({ ...current, [sent.uid]: '' }));
-      }
-      try {
-        const fresh = await fetchMessageConversations();
-        const merged = mergeConversations(conversationsRef.current, fresh);
-        conversationsRef.current = merged;
-        setConversations(merged);
-        setRefreshError('');
-        if (selectedUidRef.current !== sent.uid) return;
-        stickToBottomRef.current = true;
-        setShowJump(false);
-        window.requestAnimationFrame(() => {
-          if (selectedUidRef.current !== sent.uid) return;
-          const viewport = viewportRef.current;
-          if (!viewport) return;
-          viewport.scrollTop = viewport.scrollHeight;
-        });
-      } catch (error) {
-        console.error('[messages] Message refresh after send failed', error);
-        setRefreshError(error instanceof Error && error.message ? error.message : '刷新消息失败');
-      }
+      const fresh = await fetchMessageConversations();
+      const merged = mergeConversations(conversationsRef.current, fresh);
+      conversationsRef.current = merged;
+      setConversations(merged);
+      setRefreshError('');
+      if (selectedUidRef.current !== sentUid) return;
+      stickToBottomRef.current = true;
+      setShowJump(false);
+      window.requestAnimationFrame(() => {
+        if (selectedUidRef.current !== sentUid) return;
+        const viewport = viewportRef.current;
+        if (!viewport) return;
+        viewport.scrollTop = viewport.scrollHeight;
+      });
     } catch (error) {
-      setMessageError(error instanceof Error && error.message ? error.message : fallback);
-    } finally {
-      pendingSend.current = null;
-      setSending(false);
+      console.error('[messages] Message refresh after send failed', error);
+      setRefreshError(error instanceof Error && error.message ? error.message : '刷新消息失败');
     }
-  };
+  }, []);
 
-  const confirmDelete = async (msg: MessageDoc) => {
+  const confirmDelete = useCallback(async (msg: MessageDoc) => {
     setPendingDelete(null);
     if (!msg._id) return;
     setMessageError('');
@@ -442,36 +562,57 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
       if (messageId !== msg._id) throw new Error('服务器未确认这条消息已删除。');
       const keepUid = selectedUidRef.current;
       setConversations((current) => {
-        const next = current.map((conv) => ({
-          ...conv,
-          messages: conv.messages.filter((item) => String(item._id) !== String(msg._id)),
-        }));
-        const filtered = next.filter((conv) => conv.messages.length > 0 || conv.uid === keepUid);
+        const filtered = removeMessageFromConversations(current, String(msg._id), keepUid);
         conversationsRef.current = filtered;
         return filtered;
       });
     } catch (error) {
       setMessageError(error instanceof Error && error.message ? error.message : '删除消息失败');
     }
-  };
+  }, []);
 
-  const handlePickUser = (user: { _id: number; uname?: string; avatarUrl?: string }) => {
-    if (user._id === selfUid) return;
-    setConversations((prev) => {
-      if (prev.some((conv) => conv.uid === user._id)) return prev;
-      const next = upsertConversation(prev, createPendingConv(user._id, user));
-      conversationsRef.current = next;
-      return next;
-    });
-    setSelectedUid(user._id);
-  };
+  const handlePickUser = useCallback(
+    (user: { _id: number; uname?: string; avatarUrl?: string }) => {
+      if (user._id === selfUid) return;
+      setConversations((prev) => {
+        if (prev.some((conv) => conv.uid === user._id)) return prev;
+        const next = upsertConversation(prev, createPendingConv(user._id, user));
+        conversationsRef.current = next;
+        return next;
+      });
+      setSelectedUid(user._id);
+    },
+    [selfUid],
+  );
 
-  const jumpToLatest = () => {
+  const handleTogglePin = useCallback((uid: number) => {
+    setPinnedUids(togglePin(uid));
+  }, []);
+
+  const handleBack = useCallback(() => {
+    setSelectedUid(null);
+  }, []);
+
+  const handleLoadEarlier = useCallback(() => {
+    const uid = selectedUidRef.current;
+    if (uid == null) return;
+    setVisibleState((prev) => ({
+      uid,
+      limit: (prev.uid === uid ? prev.limit : INITIAL_VISIBLE_MESSAGES) + LOAD_MORE_STEP,
+    }));
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
     stickToBottomRef.current = true;
     setShowJump(false);
     const viewport = viewportRef.current;
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
-  };
+  }, []);
+
+  const headerAction = useMemo(
+    () => <NewConversation domainId={bs.domain.id} selfUid={selfUid} onPick={handlePickUser} />,
+    [bs.domain.id, selfUid, handlePickUser],
+  );
 
   const errorText = messageError || readError || refreshError;
   const showList = selectedUid == null;
@@ -500,41 +641,38 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
             locale={bs.locale}
             searchInputRef={searchInputRef}
             onSelect={setSelectedUid}
-            onTogglePin={(uid) => setPinnedUids(togglePin(uid))}
-            headerAction={<NewConversation domainId={bs.domain.id} selfUid={selfUid} onPick={handlePickUser} />}
+            onTogglePin={handleTogglePin}
+            headerAction={headerAction}
           />
         </section>
         <section className={cn('h-full min-h-0 min-w-0 flex-col overflow-hidden', showList ? 'hidden dual:flex' : 'flex')}>
           <MessageThread
             conv={activeConv}
+            visibleMessages={visibleMessages}
+            hiddenCount={hiddenCount}
+            onLoadEarlier={hiddenCount > 0 ? handleLoadEarlier : undefined}
             selfUid={selfUid}
             locale={bs.locale}
             userDetailUrl={bs.urls.userDetail}
             seen={seen}
             onQuote={insertQuote}
             onAskDelete={setPendingDelete}
-            onCopy={(message) => {
-              void copyMessage(message);
-            }}
-            onBack={isNarrow ? () => setSelectedUid(null) : undefined}
+            onCopy={copyMessage}
+            onBack={isNarrow ? handleBack : undefined}
             stickToBottomRef={stickToBottomRef}
             viewportRef={viewportRef}
             onJumpToLatest={jumpToLatest}
             showJump={showJump}
             unreadAnchorId={unreadAnchorId}
           />
-          {activeConv ? (
-            <MessageComposer
-              draftRef={draftRef}
-              value={draftContent}
-              onChange={handleDraftChange}
-              onSend={() => {
-                void sendMessage();
-              }}
-              sending={sending}
-              compact={isNarrow}
-            />
-          ) : null}
+          <ActiveMessageComposer
+            composerRef={composerRef}
+            selfUid={selfUid}
+            activeUid={activeConv ? activeConv.uid : null}
+            compact={isNarrow}
+            onError={setMessageError}
+            onSentSuccess={refreshAfterSend}
+          />
         </section>
       </div>
 

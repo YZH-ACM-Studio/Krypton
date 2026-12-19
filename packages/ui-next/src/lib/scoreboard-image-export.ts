@@ -1,4 +1,4 @@
-import { readToken } from '@/lib/read-token';
+import { readTokens } from '@/lib/read-token';
 
 export type ScoreboardSnapshotMode = 'frozen' | 'realtime';
 
@@ -122,6 +122,10 @@ function wrapCanvasText(context: CanvasRenderingContext2D, text: string, maxWidt
       result.push('');
       continue;
     }
+    if (context.measureText(sourceLine).width <= maxWidth) {
+      result.push(sourceLine);
+      continue;
+    }
     let line = '';
     for (const character of Array.from(sourceLine)) {
       const candidate = `${line}${character}`;
@@ -143,16 +147,34 @@ function canvasContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   return context;
 }
 
-function readExportColor(name: `--${string}`, fallback: string): string {
-  if (
-    typeof document === 'undefined' ||
-    document.documentElement == null ||
-    typeof globalThis.getComputedStyle !== 'function'
-  ) {
-    return fallback;
-  }
-  return readToken(name, fallback);
-}
+const EXPORT_COLOR_SPECS = {
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  bg: ['--bg', '#f8fafc'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  fg: ['--fg', '#0f172a'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  fgMuted: ['--fg-muted', '#475569'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  warningFg: ['--warning-fg', '#b45309'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  successFg: ['--success-fg', '#047857'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  rowCountFg: ['--fg-subtle', '#64748b'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  headerBg: ['--surface-sunken', '#172033'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  headerBorder: ['--line-strong', '#334155'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  headerFg: ['--fg-subtle', '#f8fafc'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  firstBloodBg: ['--success-soft', '#dcfce7'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  evenRowBg: ['--surface', '#ffffff'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  oddRowBg: ['--surface-sunken', '#f1f5f9'] as const,
+  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
+  cellBorder: ['--line', '#cbd5e1'] as const,
+};
 
 export async function renderScoreboardImage(model: ScoreboardImageModel): Promise<Blob> {
   if (typeof document === 'undefined') throw new Error('排行榜图片只能在浏览器中生成');
@@ -199,80 +221,64 @@ export async function renderScoreboardImage(model: ScoreboardImageModel): Promis
     throw new Error('排行榜内容过大，当前浏览器无法生成不丢失内容的单张图片');
   }
 
+  const palette = readTokens(EXPORT_COLOR_SPECS);
+  const columnAligns = model.columns.map((column) => columnTextAlign(column.type));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(logicalWidth * exportScale));
   canvas.height = Math.max(1, Math.floor(logicalHeight * exportScale));
   const context = canvasContext(canvas);
   context.scale(exportScale, exportScale);
-  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-  context.fillStyle = readExportColor('--bg', '#f8fafc');
+  context.fillStyle = palette.bg;
   context.fillRect(0, 0, logicalWidth, logicalHeight);
 
-  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-  context.fillStyle = readExportColor('--fg', '#0f172a');
+  context.fillStyle = palette.fg;
   context.font = '700 26px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   context.textAlign = 'left';
   context.textBaseline = 'top';
   context.fillText(model.title || '比赛排行榜', margin, margin);
   context.font = '500 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-  context.fillStyle = readExportColor('--fg-muted', '#475569');
+  context.fillStyle = palette.fgMuted;
   context.fillText(`生成时间：${model.generatedAt}`, margin, margin + 45);
-  context.fillStyle = model.snapshotMode === 'frozen'
-    // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-    ? readExportColor('--warning-fg', '#b45309')
-    // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-    : readExportColor('--success-fg', '#047857');
+  context.fillStyle = model.snapshotMode === 'frozen' ? palette.warningFg : palette.successFg;
   context.fillText(model.snapshotMode === 'frozen' ? '封榜快照 · 未包含封榜后的真实结果' : '实时排行榜', margin, margin + 70);
-  // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-  context.fillStyle = readExportColor('--fg-subtle', '#64748b');
+  context.fillStyle = palette.rowCountFg;
   context.textAlign = 'right';
   context.fillText(`共 ${model.rows.length} 行`, logicalWidth - margin, margin + 70);
 
   let tableY = margin + titleAreaHeight;
   let tableX = margin;
   context.textBaseline = 'middle';
+  context.strokeStyle = palette.headerBorder;
+  context.font = '700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   model.columns.forEach((column, columnIndex) => {
     const width = columnWidths[columnIndex];
-    // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-    context.fillStyle = readExportColor('--surface-sunken', '#172033');
+    context.fillStyle = palette.headerBg;
     context.fillRect(tableX, tableY, width, headerHeight);
-    // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-    context.strokeStyle = readExportColor('--line-strong', '#334155');
     context.strokeRect(tableX, tableY, width, headerHeight);
-    // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-    context.fillStyle = readExportColor('--fg-subtle', '#f8fafc');
-    context.font = '700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    context.textAlign = columnTextAlign(column.type);
-    const textX = context.textAlign === 'left' ? tableX + 12 : context.textAlign === 'right' ? tableX + width - 12 : tableX + width / 2;
+    context.fillStyle = palette.headerFg;
+    const align = columnAligns[columnIndex];
+    context.textAlign = align;
+    const textX = align === 'left' ? tableX + 12 : align === 'right' ? tableX + width - 12 : tableX + width / 2;
     context.fillText(column.label, textX, tableY + headerHeight / 2, width - 24);
     tableX += width;
   });
   tableY += headerHeight;
 
+  context.strokeStyle = palette.cellBorder;
+  context.font = '500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   rowLayouts.forEach((layout, rowIndex) => {
     tableX = margin;
-    model.columns.forEach((column, columnIndex) => {
+    const rowBg = rowIndex % 2 === 0 ? palette.evenRowBg : palette.oddRowBg;
+    model.columns.forEach((_, columnIndex) => {
       const width = columnWidths[columnIndex];
       const cell = model.rows[rowIndex].cells[columnIndex] || { text: '—' };
-      context.fillStyle = cell.firstBlood
-        // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-        ? readExportColor('--success-soft', '#dcfce7')
-        : rowIndex % 2 === 0
-          // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-          ? readExportColor('--surface', '#ffffff')
-          // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-          : readExportColor('--surface-sunken', '#f1f5f9');
+      context.fillStyle = cell.firstBlood ? palette.firstBloodBg : rowBg;
       context.fillRect(tableX, tableY, width, layout.height);
-      // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-      context.strokeStyle = readExportColor('--line', '#cbd5e1');
       context.strokeRect(tableX, tableY, width, layout.height);
 
-      const align = columnTextAlign(column.type);
+      const align = columnAligns[columnIndex];
       context.textAlign = align;
-      context.font = '500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      // ds-allow DS003: 无 DOM 环境（图片导出 worker、测试）下的回退色
-      context.fillStyle = cell.color || readExportColor('--fg', '#0f172a');
+      context.fillStyle = cell.color || palette.fg;
       const textX = align === 'left' ? tableX + 12 : align === 'right' ? tableX + width - 12 : tableX + width / 2;
       const lines = layout.lines[columnIndex];
       const textTop = tableY + (layout.height - lines.length * lineHeight) / 2 + lineHeight / 2;

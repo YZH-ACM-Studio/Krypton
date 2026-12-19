@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render, type RenderResult } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DataTable } from '../../../src/components/ui/data-table';
 
 const packageRoot = resolve(import.meta.dirname, '../../..');
@@ -24,6 +24,19 @@ interface StackHandlers {
 }
 
 function renderStack(handlers: StackHandlers = {}): RenderResult {
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      matches: query === 'not all and (min-width: 48rem)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    })),
+  );
   return render(
     <DataTable
       mobile="stack"

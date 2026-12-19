@@ -4,7 +4,7 @@
  */
 
 import { AlertCircle, Archive, ArrowRight, CheckCircle2, Download, Eye, EyeOff, Loader2, Lock, Save, Tag, Trash2 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { type ContentValue, MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
 import { ManagedProgrammingAuthorControl, ManagedProgrammingTrainingControl, ManagedReviewPanel } from '@/components/managed-programming-authority';
@@ -187,6 +187,151 @@ interface ProgrammingTagPreview {
 }
 
 const difficultyOptions = DIFFICULTY_LEVELS.map((level) => ({ value: level.value === 0 ? '' : level.value, label: level.label }));
+
+const EMPTY_FILES: ProblemEditFile[] = [];
+const EMPTY_TAGS: string[] = [];
+const EMPTY_SOURCE_TEMPLATES: ManagedSourceTemplateConfig[] = [];
+const EMPTY_PID_NAMESPACES: PidNamespaceOption[] = [];
+const EMPTY_KNOWLEDGE_MAPS: KnowledgeMapOption[] = [];
+const EMPTY_MINDMAP_OPTIONS: ManagedMindmapOption[] = [];
+const EMPTY_TRAINING_OPTIONS: ManagedTrainingOptionView[] = [];
+const EMPTY_TRAINING_PLACEMENTS: ManagedTrainingPlacementView[] = [];
+
+const mindmapNodeKey = (node: ManagedMindmapOption) => node.id;
+const mindmapNodeLabel = (node: ManagedMindmapOption) => node.label;
+const mindmapNodeDescription = (node: ManagedMindmapOption) => node.tags.join(' / ');
+const domainUserKey = (user: DomainUserOption) => String(user._id);
+const renderDomainUserChip = (user: DomainUserOption) => (
+  <span className="inline-flex items-center gap-1">
+    <span className="font-medium">{user.uname || `uid:${user._id}`}</span>
+    <span className="font-mono text-2xs text-fg-subtle">#{user._id}</span>
+  </span>
+);
+const renderDomainUserOption = (user: DomainUserOption) => <DomainUserSearchOption user={user} />;
+
+interface ControlledEditorSnapshot {
+  draftContent: ContentValue;
+  programmingStatement: ProgrammingStatementCanonical;
+  antiAiMarkers: AntiAiMarkerDraft[];
+  convertingLegacy: boolean;
+  conversionUnclassified: string;
+  hiddenValue: boolean;
+  lockHiddenValue: boolean;
+  selectedPidNamespaceId: string;
+  sourceTemplate: string;
+  sourceYear: string;
+  sourceSeason: string;
+  sourceLevel: string;
+  sourceRound: string;
+  managedAuthorIds: number[];
+  knowledgeMapId: string | undefined;
+  mindmapNodeIds: string[] | undefined;
+  selectedTrainingId: string;
+  selectedChapterId: string;
+}
+
+function sameContentValue(left: ContentValue, right: ContentValue): boolean {
+  if (left === right) return true;
+  if (typeof left === 'string' && typeof right === 'string') return left === right;
+  if (typeof left === 'object' && left !== null && typeof right === 'object' && right !== null) {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    const rightKeySet = new Set(rightKeys);
+    return leftKeys.every((key) => rightKeySet.has(key) && left[key] === right[key]);
+  }
+  return false;
+}
+
+function sameProgrammingStatement(left: ProgrammingStatementCanonical, right: ProgrammingStatementCanonical): boolean {
+  if (left === right) return true;
+  if (
+    left.schemaVersion !== right.schemaVersion ||
+    left.locale !== right.locale ||
+    left.background.state !== right.background.state ||
+    left.background.content !== right.background.content ||
+    left.description.state !== right.description.state ||
+    left.description.content !== right.description.content ||
+    left.input.state !== right.input.state ||
+    left.input.content !== right.input.content ||
+    left.output.state !== right.output.state ||
+    left.output.content !== right.output.content ||
+    left.hints.state !== right.hints.state ||
+    left.hints.content !== right.hints.content ||
+    left.examples.state !== right.examples.state ||
+    left.examples.items.length !== right.examples.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.examples.items.length; i += 1) {
+    const a = left.examples.items[i];
+    const b = right.examples.items[i];
+    if (
+      a.input !== b.input ||
+      a.inputEmpty !== b.inputEmpty ||
+      a.output !== b.output ||
+      a.outputEmpty !== b.outputEmpty ||
+      a.note !== b.note
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameAntiAiMarkers(left: readonly AntiAiMarkerDraft[], right: readonly AntiAiMarkerDraft[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    if (
+      a.id !== b.id ||
+      a.injectionText !== b.injectionText ||
+      a.revision !== b.revision ||
+      a.conflict !== b.conflict ||
+      a.anchor.path !== b.anchor.path ||
+      a.anchor.offset !== b.anchor.offset ||
+      a.anchor.affinity !== b.anchor.affinity
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameArray<T>(left: readonly T[] | undefined, right: readonly T[] | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sameControlledSnapshot(left: ControlledEditorSnapshot, right: ControlledEditorSnapshot): boolean {
+  if (left === right) return true;
+  return (
+    left.convertingLegacy === right.convertingLegacy &&
+    left.conversionUnclassified === right.conversionUnclassified &&
+    left.hiddenValue === right.hiddenValue &&
+    left.lockHiddenValue === right.lockHiddenValue &&
+    left.selectedPidNamespaceId === right.selectedPidNamespaceId &&
+    left.sourceTemplate === right.sourceTemplate &&
+    left.sourceYear === right.sourceYear &&
+    left.sourceSeason === right.sourceSeason &&
+    left.sourceLevel === right.sourceLevel &&
+    left.sourceRound === right.sourceRound &&
+    left.knowledgeMapId === right.knowledgeMapId &&
+    left.selectedTrainingId === right.selectedTrainingId &&
+    left.selectedChapterId === right.selectedChapterId &&
+    sameArray(left.managedAuthorIds, right.managedAuthorIds) &&
+    sameArray(left.mindmapNodeIds, right.mindmapNodeIds) &&
+    sameContentValue(left.draftContent, right.draftContent) &&
+    sameProgrammingStatement(left.programmingStatement, right.programmingStatement) &&
+    sameAntiAiMarkers(left.antiAiMarkers, right.antiAiMarkers)
+  );
+}
 
 /* ---------- Permits panel ---------- */
 
@@ -925,8 +1070,8 @@ export function ProblemEditPage() {
   const pidEditable = !managed && programmingTagMode === 'unconverted';
   const pid = pdoc.pid || pdoc.docId || '';
   const problemUrl = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pid) });
-  const additionalFiles = data.additional_file || [];
-  const testdataFiles = data.testdata || pdoc.data || [];
+  const additionalFiles = data.additional_file || EMPTY_FILES;
+  const testdataFiles = data.testdata || pdoc.data || EMPTY_FILES;
   const canEditContent = isCreate || capabilities.canEditContent === true;
   const canEditData = !isCreate && capabilities.canEditData === true;
   const canEditTags = !isCreate && capabilities.canEditTags === true;
@@ -954,18 +1099,22 @@ export function ProblemEditPage() {
   const canSubmitManagedTitle = canSubmitManagedWorkingTitle || canSubmitManagedFormalTitle;
   const filesBase = pdoc.docId ? `${problemUrl}/files` : '';
   const statementLimits = data.programmingStatementLimits;
-  const statementLimitsPreview = statementLimits?.complete ? (
-    <div className="grid gap-3 sm:grid-cols-2">
-      <div className="rounded-md bg-surface-sunken px-4 py-3">
-        <p className="text-xs text-fg-subtle">时间限制</p>
-        <p className="mt-1 font-medium tabular">{String(statementLimits.time)}</p>
-      </div>
-      <div className="rounded-md bg-surface-sunken px-4 py-3">
-        <p className="text-xs text-fg-subtle">内存限制</p>
-        <p className="mt-1 font-medium tabular">{String(statementLimits.memory)}</p>
-      </div>
-    </div>
-  ) : undefined;
+  const statementLimitsPreview = useMemo(
+    () =>
+      statementLimits?.complete ? (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-md bg-surface-sunken px-4 py-3">
+            <p className="text-xs text-fg-subtle">时间限制</p>
+            <p className="mt-1 font-medium tabular">{String(statementLimits.time)}</p>
+          </div>
+          <div className="rounded-md bg-surface-sunken px-4 py-3">
+            <p className="text-xs text-fg-subtle">内存限制</p>
+            <p className="mt-1 font-medium tabular">{String(statementLimits.memory)}</p>
+          </div>
+        </div>
+      ) : undefined,
+    [statementLimits?.complete, statementLimits?.memory, statementLimits?.time],
+  );
 
   const rawContent = pdoc.content || '';
   const contentValue =
@@ -973,7 +1122,7 @@ export function ProblemEditPage() {
       ? rawContent
       : String(rawContent || '');
   const [draftContent, setDraftContent] = useState<ContentValue>(contentValue);
-  const persistedAntiAiMarkers = readAntiAiMarkerDrafts(pdoc.antiAiMarkers);
+  const persistedAntiAiMarkers = useMemo(() => readAntiAiMarkerDrafts(pdoc.antiAiMarkers), [pdoc.antiAiMarkers]);
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const structuredExisting = !isCreate && pdoc.statementFormat === 'structured-v1';
   const legacyStatementPreview = data.legacyStatementPreview || null;
@@ -1005,7 +1154,7 @@ export function ProblemEditPage() {
     return typeof confirmation === 'string' ? { activeContainerConfirmation: confirmation } : {};
   }, [statementAttachmentGuard.confirm]);
 
-  const [persistedTags, setPersistedTags] = useState<string[]>(pdoc.tag || []);
+  const [persistedTags, setPersistedTags] = useState<string[]>(pdoc.tag || EMPTY_TAGS);
   const [imageState, setImageState] = useState<{ revision?: number; error?: Error }>({ revision: pdoc.structureRevision });
   const { revision: persistedStructureRevision, error: uploadConflict } = imageState;
   const [pendingImages, setPendingImages] = useState(0);
@@ -1027,33 +1176,47 @@ export function ProblemEditPage() {
   useEffect(() => {
     if (uploadConflict) console.error('Statement image upload could not advance the editor revision', { pid, cause: uploadConflict });
   }, [pid, uploadConflict]);
-  const pasteUpload: MarkdownEditorProps['pasteUpload'] = filesBase ? {
-    endpoint: filesBase,
-    meta: { type: 'additional_file' },
-    makeUrl: (filename) => `file://${filename}`,
-    enqueue: enqueuePasteUpload,
-    authorize: authorizeStatementImageUpload,
-    onUploading: (active) => setPendingImages((count) => count + (active ? 1 : -1)),
-    onUploaded: async (response, filename) => {
-      if (!pdoc.problemKind) return;
-      const revision = await readStatementImageUpload(response, filename);
-      setImageState((current) => {
-        try {
-          return { revision: problemUploadRevision(current.revision, revision) };
-        } catch (cause) {
-          return { ...current, error: cause instanceof Error ? cause : new Error(String(cause)) };
-        }
-      });
+  const pasteUpload = useMemo<MarkdownEditorProps['pasteUpload']>(
+    () =>
+      filesBase
+        ? {
+            endpoint: filesBase,
+            meta: { type: 'additional_file' },
+            makeUrl: (filename) => `file://${filename}`,
+            enqueue: enqueuePasteUpload,
+            authorize: authorizeStatementImageUpload,
+            onUploading: (active) => setPendingImages((count) => count + (active ? 1 : -1)),
+            onUploaded: async (response, filename) => {
+              if (!pdoc.problemKind) return;
+              const revision = await readStatementImageUpload(response, filename);
+              setImageState((current) => {
+                try {
+                  return { revision: problemUploadRevision(current.revision, revision) };
+                } catch (cause) {
+                  return { ...current, error: cause instanceof Error ? cause : new Error(String(cause)) };
+                }
+              });
+            },
+          }
+        : undefined,
+    [authorizeStatementImageUpload, enqueuePasteUpload, filesBase, pdoc.problemKind],
+  );
+  const previewFileUrl = useCallback(
+    (filename: string, original: string) => {
+      const queryIndex = original.indexOf('?');
+      const query = queryIndex >= 0 ? original.slice(queryIndex) : '';
+      return `${problemUrl}/file/${encodeURIComponent(filename)}${query}`;
     },
-  } : undefined;
+    [problemUrl],
+  );
   const [hiddenValue, setHiddenValue] = useState(isCreate || !!pdoc.hidden);
   const [lockHiddenValue, setLockHiddenValue] = useState(!!pdoc.lockHidden);
-  const sourceTemplates: ManagedSourceTemplateConfig[] = data.managedSourceTemplates || [];
-  const pidNamespaces = data.pidNamespaces || [];
-  const knowledgeMaps: KnowledgeMapOption[] = data.knowledgeMaps || [];
-  const mindmapOptions: ManagedMindmapOption[] = data.programmingMindmapOptions || data.managedMindmapOptions || [];
-  const trainingOptions: ManagedTrainingOptionView[] = data.managedTrainingOptions || [];
-  const managedTrainingPlacements: ManagedTrainingPlacementView[] = data.managedTrainingPlacements || [];
+  const sourceTemplates: ManagedSourceTemplateConfig[] = data.managedSourceTemplates || EMPTY_SOURCE_TEMPLATES;
+  const pidNamespaces = data.pidNamespaces || EMPTY_PID_NAMESPACES;
+  const knowledgeMaps: KnowledgeMapOption[] = data.knowledgeMaps || EMPTY_KNOWLEDGE_MAPS;
+  const mindmapOptions: ManagedMindmapOption[] = data.programmingMindmapOptions || data.managedMindmapOptions || EMPTY_MINDMAP_OPTIONS;
+  const trainingOptions: ManagedTrainingOptionView[] = data.managedTrainingOptions || EMPTY_TRAINING_OPTIONS;
+  const managedTrainingPlacements: ManagedTrainingPlacementView[] = data.managedTrainingPlacements || EMPTY_TRAINING_PLACEMENTS;
   const initialPidNamespaceId = String(pdoc.pidNamespaceId || data.defaultPidNamespaceId || pidNamespaces[0]?.namespaceId || '');
   const [selectedPidNamespaceId, setSelectedPidNamespaceId] = useState(initialPidNamespaceId);
   const selectedPidNamespace = pidNamespaces.find((namespace) => namespace.namespaceId === selectedPidNamespaceId);
@@ -1077,14 +1240,20 @@ export function ProblemEditPage() {
   );
   const [selectedKnowledgeMapId, setSelectedKnowledgeMapId] = useState(initialKnowledgeMapId);
   const [persistedKnowledgeMapId, setPersistedKnowledgeMapId] = useState(initialKnowledgeMapId);
-  const initialMindmapIds = isCreate ? (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String) : programmingTagState.selectedNodeIds || [];
-  const mindmapOptionsById = new Map(mindmapOptions.map((option) => [option.id, option]));
-  const selectedMapMindmapOptions = mindmapOptions.filter((option) => option.mapId === selectedKnowledgeMapId);
-  const [selectedMindmapNodes, setSelectedMindmapNodes] = useState<ManagedMindmapOption[]>(
+  const initialMindmapIds = useMemo(
+    () => (isCreate ? (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String) : programmingTagState.selectedNodeIds || []),
+    [isCreate, pdoc.managedAuthoring?.selectedMindmapNodeIds, programmingTagState.selectedNodeIds],
+  );
+  const mindmapOptionsById = useMemo(() => new Map(mindmapOptions.map((option) => [option.id, option])), [mindmapOptions]);
+  const selectedMapMindmapOptions = useMemo(
+    () => mindmapOptions.filter((option) => option.mapId === selectedKnowledgeMapId),
+    [mindmapOptions, selectedKnowledgeMapId],
+  );
+  const [selectedMindmapNodes, setSelectedMindmapNodes] = useState<ManagedMindmapOption[]>(() =>
     initialMindmapIds.map((id) => mindmapOptionsById.get(id)).filter((option): option is ManagedMindmapOption => !!option),
   );
   const [persistedMindmapNodeIds, setPersistedMindmapNodeIds] = useState(initialMindmapIds);
-  const selectedMindmapNodeIds = selectedMindmapNodes.map((node) => node.id);
+  const selectedMindmapNodeIds = useMemo(() => selectedMindmapNodes.map((node) => node.id), [selectedMindmapNodes]);
   const knowledgeMapSelectionChanged = selectedKnowledgeMapId !== persistedKnowledgeMapId;
   const mindmapSelectionChanged =
     selectedMindmapNodeIds.length !== persistedMindmapNodeIds.length ||
@@ -1097,11 +1266,21 @@ export function ProblemEditPage() {
   const [selectedChapterId, setSelectedChapterId] = useState(String(pdoc.managedAuthoring?.pendingTrainingPlacement?.chapterId || ''));
   const selectedTemplateDefinition = sourceTemplates.find((template) => template.id === sourceTemplate);
   const persistedTemplateDefinition = sourceTemplates.find((template) => template.id === pdoc.sourceMeta?.template);
-  const persistedSourceFields = managedSourceFieldViews(pdoc.sourceMeta, persistedTemplateDefinition);
-  const eligibleTrainings = trainingOptions.filter((training) => training.templates.includes(sourceTemplate));
+  const persistedSourceFields = useMemo(
+    () => managedSourceFieldViews(pdoc.sourceMeta, persistedTemplateDefinition),
+    [pdoc.sourceMeta, persistedTemplateDefinition],
+  );
+  const eligibleTrainings = useMemo(
+    () => trainingOptions.filter((training) => training.templates.includes(sourceTemplate)),
+    [sourceTemplate, trainingOptions],
+  );
   const selectedTraining = eligibleTrainings.find((training) => training.id === selectedTrainingId);
-  const sourcePreviewTags = managedSourceTagPreview(selectedTemplateDefinition, sourceYear, sourceSeason, sourceLevel);
-  const editorRevisionKey = JSON.stringify({
+  const sourcePreviewTags = useMemo(
+    () => managedSourceTagPreview(selectedTemplateDefinition, sourceYear, sourceSeason, sourceLevel),
+    [selectedTemplateDefinition, sourceLevel, sourceSeason, sourceYear],
+  );
+  const managedAuthorIds = useMemo(() => selectedManagedAuthors.map((author) => author._id), [selectedManagedAuthors]);
+  const currentControlledSnapshot: ControlledEditorSnapshot = {
     draftContent,
     programmingStatement,
     antiAiMarkers,
@@ -1115,12 +1294,23 @@ export function ProblemEditPage() {
     sourceSeason,
     sourceLevel,
     sourceRound,
-    managedAuthors: selectedManagedAuthors.map((author) => author._id),
+    managedAuthorIds,
     knowledgeMapId: isCreate ? selectedKnowledgeMapId : undefined,
-    mindmapNodes: isCreate ? selectedMindmapNodeIds : undefined,
+    mindmapNodeIds: isCreate ? selectedMindmapNodeIds : undefined,
     selectedTrainingId,
     selectedChapterId,
-  });
+  };
+  const initialControlledSnapshotRef = useRef<ControlledEditorSnapshot>(currentControlledSnapshot);
+  const lastControlledSnapshotRef = useRef<ControlledEditorSnapshot>(currentControlledSnapshot);
+  const controlledRevisionRef = useRef(0);
+  const controlledChangedFromInitial = !sameControlledSnapshot(currentControlledSnapshot, initialControlledSnapshotRef.current);
+  if (!controlledChangedFromInitial) {
+    lastControlledSnapshotRef.current = currentControlledSnapshot;
+  } else if (!sameControlledSnapshot(currentControlledSnapshot, lastControlledSnapshotRef.current)) {
+    lastControlledSnapshotRef.current = currentControlledSnapshot;
+    controlledRevisionRef.current += 1;
+  }
+  const editorRevisionKey = controlledChangedFromInitial ? String(controlledRevisionRef.current) : '0';
   const previousRevisionKey = useRef(editorRevisionKey);
   const [initialEditorKey] = useState(editorRevisionKey);
   const dirtyState = useFormDirtyState(formRef, editorRevisionKey);
@@ -1177,6 +1367,46 @@ export function ProblemEditPage() {
     setSaveState((current) => (current === 'saving' ? current : 'dirty'));
     dirtyState.recompute();
   }, [dirtyState.recompute]);
+
+  const handleTagMindmapNodesChange = useCallback((next: ManagedMindmapOption[]) => {
+    setSelectedMindmapNodes(next);
+    setTagPreview(null);
+    setTagOperationError('');
+    setTagOperationState('idle');
+  }, []);
+
+  const handleManagedAuthorsChange = useCallback(
+    (next: DomainUserOption[]) => {
+      setSelectedManagedAuthors(next);
+      setManagedAuthorSearchError('');
+      markDirty();
+    },
+    [markDirty],
+  );
+
+  const handleProgrammingStatementChange = useCallback(
+    (next: ProgrammingStatementCanonical) => {
+      setProgrammingStatement(next);
+      markDirty();
+    },
+    [markDirty],
+  );
+
+  const handleDraftContentChange = useCallback(
+    (next: string) => {
+      setDraftContent(next);
+      markDirty();
+    },
+    [markDirty],
+  );
+
+  const handleAntiAiMarkersChange = useCallback(
+    (markers: AntiAiMarkerDraft[]) => {
+      setAntiAiMarkers(markers);
+      markDirty();
+    },
+    [markDirty],
+  );
 
   const selectKnowledgeMap = useCallback(
     (mapId: string) => {
@@ -1743,15 +1973,10 @@ export function ProblemEditPage() {
                         <MultiSelect
                           options={selectedMapMindmapOptions}
                           value={selectedMindmapNodes}
-                          onChange={(next) => {
-                            setSelectedMindmapNodes(next);
-                            setTagPreview(null);
-                            setTagOperationError('');
-                            setTagOperationState('idle');
-                          }}
-                          getKey={(node) => node.id}
-                          getLabel={(node) => node.label}
-                          getDescription={(node) => node.tags.join(' / ')}
+                          onChange={handleTagMindmapNodesChange}
+                          getKey={mindmapNodeKey}
+                          getLabel={mindmapNodeLabel}
+                          getDescription={mindmapNodeDescription}
                           placeholder="按完整导图路径搜索，可多选"
                           emptyText="没有可选的带标签节点"
                           disabled={!selectedKnowledgeMapId || !canEditTags || tagOperationState === 'previewing' || tagOperationState === 'applying'}
@@ -1942,21 +2167,12 @@ export function ProblemEditPage() {
                             </span>
                             <MultiSelect<DomainUserOption>
                               value={selectedManagedAuthors}
-                              onChange={(next) => {
-                                setSelectedManagedAuthors(next);
-                                setManagedAuthorSearchError('');
-                                markDirty();
-                              }}
+                              onChange={handleManagedAuthorsChange}
                               loadOptions={searchManagedAuthors}
-                              getKey={(user) => String(user._id)}
+                              getKey={domainUserKey}
                               getLabel={domainUserSearchLabel}
-                              renderChip={(user) => (
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="font-medium">{user.uname || `uid:${user._id}`}</span>
-                                  <span className="font-mono text-2xs text-fg-subtle">#{user._id}</span>
-                                </span>
-                              )}
-                              renderOption={(user) => <DomainUserSearchOption user={user} />}
+                              renderChip={renderDomainUserChip}
+                              renderOption={renderDomainUserOption}
                               name="authorUid"
                               maxItems={1}
                               placeholder="输入 UID / 用户名 / 邮箱搜索"
@@ -1996,9 +2212,9 @@ export function ProblemEditPage() {
                             options={selectedMapMindmapOptions}
                             value={selectedMindmapNodes}
                             onChange={setSelectedMindmapNodes}
-                            getKey={(node) => node.id}
-                            getLabel={(node) => node.label}
-                            getDescription={(node) => node.tags.join(' / ')}
+                            getKey={mindmapNodeKey}
+                            getLabel={mindmapNodeLabel}
+                            getDescription={mindmapNodeDescription}
                             name="mindmapNodeIds"
                             placeholder="从当前导图选择，可多选"
                             emptyText="当前导图没有可选的带标签节点"
@@ -2223,18 +2439,12 @@ export function ProblemEditPage() {
                         ) : null}
                         <ProgrammingStatementEditor
                           value={programmingStatement}
-                          onChange={(next) => {
-                            setProgrammingStatement(next);
-                            markDirty();
-                          }}
+                          onChange={handleProgrammingStatementChange}
                           pasteUpload={pasteUpload}
                           problemUrl={problemUrl}
                           limitsPreview={statementLimitsPreview}
                           antiAiMarkers={antiAiMarkers}
-                          onAntiAiMarkersChange={(markers) => {
-                            setAntiAiMarkers(markers);
-                            markDirty();
-                          }}
+                          onAntiAiMarkersChange={handleAntiAiMarkersChange}
                         />
                       </div>
                     ) : canEditContent ? (
@@ -2265,23 +2475,13 @@ export function ProblemEditPage() {
                         <MarkdownEditor
                           name="content"
                           value={draftContent}
-                          onChange={(value) => {
-                            setDraftContent(value);
-                            markDirty();
-                          }}
+                          onChange={handleDraftContentChange}
                           minHeight={440}
                           pasteUpload={pasteUpload}
-                          previewFileUrl={(filename, original) => {
-                            const queryIndex = original.indexOf('?');
-                            const query = queryIndex >= 0 ? original.slice(queryIndex) : '';
-                            return `${problemUrl}/file/${encodeURIComponent(filename)}${query}`;
-                          }}
+                          previewFileUrl={previewFileUrl}
                           antiAiPath="content"
                           antiAiMarkers={antiAiMarkers}
-                          onAntiAiMarkersChange={(markers) => {
-                            setAntiAiMarkers(markers);
-                            markDirty();
-                          }}
+                          onAntiAiMarkersChange={handleAntiAiMarkersChange}
                         />
                       </div>
                     ) : (

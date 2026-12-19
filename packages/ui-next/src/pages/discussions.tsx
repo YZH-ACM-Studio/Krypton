@@ -810,24 +810,12 @@ export function DiscussionDetailPage() {
                         </form>
                       ) : null}
                       {perms.canEdit ? (
-                        <details className="contents">
-                          <summary className={`${buttonVariants({ variant: 'secondary', size: 'sm' })} list-none cursor-pointer`}>
-                            <Edit />
-                            编辑
-                          </summary>
-                          <div className="mt-2 w-full rounded-lg bg-surface-sunken p-4 sm:basis-full">
-                            <form method="post" className="flex flex-col gap-3">
-                              <input type="hidden" name="operation" value="edit_reply" />
-                              <input type="hidden" name="drid" value={rid} />
-                              <MarkdownEditor name="content" value={reply.content || ''} minHeight={160} />
-                              <div className="flex justify-end">
-                                <Button type="submit" variant="secondary" size="sm">
-                                  保存
-                                </Button>
-                              </div>
-                            </form>
-                          </div>
-                        </details>
+                        <CollapsibleReplyEdit
+                          operation="edit_reply"
+                          drid={rid}
+                          content={reply.content || ''}
+                          minHeight={160}
+                        />
                       ) : null}
                     </div>
                     {reply.content ? <MentionedMarkdown content={reply.content} /> : null}
@@ -861,25 +849,13 @@ export function DiscussionDetailPage() {
                                   </form>
                                 ) : null}
                                 {tailPerms.canEdit ? (
-                                  <details className="contents">
-                                    <summary className={`${buttonVariants({ variant: 'secondary', size: 'sm' })} list-none cursor-pointer`}>
-                                      <Edit />
-                                      编辑
-                                    </summary>
-                                    <div className="mt-2 w-full rounded-lg bg-surface-sunken p-4 sm:basis-full">
-                                      <form method="post" className="flex flex-col gap-3">
-                                        <input type="hidden" name="operation" value="edit_tail_reply" />
-                                        <input type="hidden" name="drid" value={rid} />
-                                        <input type="hidden" name="drrid" value={tid} />
-                                        <MarkdownEditor name="content" value={tail.content || ''} minHeight={140} />
-                                        <div className="flex justify-end">
-                                          <Button type="submit" variant="secondary" size="sm">
-                                            保存
-                                          </Button>
-                                        </div>
-                                      </form>
-                                    </div>
-                                  </details>
+                                  <CollapsibleReplyEdit
+                                    operation="edit_tail_reply"
+                                    drid={rid}
+                                    drrid={tid}
+                                    content={tail.content || ''}
+                                    minHeight={140}
+                                  />
                                 ) : null}
                               </div>
                               <MentionedMarkdown content={tail.content || ''} />
@@ -911,6 +887,51 @@ export function DiscussionDetailPage() {
         <ReplyForm key={draftPrefix} draftKey={`${draftPrefix}:main`} submission={submission} editorRef={replyEditor} locked={ddoc.lock} />
       ) : null}
     </Page>
+  );
+}
+
+function CollapsibleReplyEdit({
+  operation,
+  drid,
+  drrid,
+  content,
+  minHeight,
+}: {
+  operation: 'edit_reply' | 'edit_tail_reply';
+  drid: string;
+  drrid?: string;
+  content: string;
+  minHeight: number;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="contents"
+      open={open}
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+      }}
+    >
+      <summary className={`${buttonVariants({ variant: 'secondary', size: 'sm' })} list-none cursor-pointer`}>
+        <Edit />
+        编辑
+      </summary>
+      {open ? (
+        <div className="mt-2 w-full rounded-lg bg-surface-sunken p-4 sm:basis-full">
+          <form method="post" className="flex flex-col gap-3">
+            <input type="hidden" name="operation" value={operation} />
+            <input type="hidden" name="drid" value={drid} />
+            {drrid !== undefined ? <input type="hidden" name="drrid" value={drrid} /> : null}
+            <MarkdownEditor name="content" value={content} minHeight={minHeight} />
+            <div className="flex justify-end">
+              <Button type="submit" variant="secondary" size="sm">
+                保存
+              </Button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+    </details>
   );
 }
 

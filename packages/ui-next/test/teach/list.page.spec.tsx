@@ -695,12 +695,31 @@ function expectUsableStackCheckbox(title: string) {
   expect(enabledCheckboxes(stackCard(title)), title).toHaveLength(1);
 }
 
-function expectNoUsableCheckbox(title: string) {
+function stubMobileViewport(mobile: boolean): void {
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      matches: mobile && query === 'not all and (min-width: 48rem)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    })),
+  );
+}
+
+function expectNoUsableTableCheckbox(title: string) {
   const row = tableRow(title);
-  const card = stackCard(title);
   expect(enabledCheckboxes(row), title).toHaveLength(0);
-  expect(enabledCheckboxes(card), title).toHaveLength(0);
   expect(disabledCheckboxes(row), `${title} table`).toHaveLength(1);
+}
+
+function expectNoUsableStackCheckbox(title: string) {
+  const card = stackCard(title);
+  expect(enabledCheckboxes(card), title).toHaveLength(0);
   expect(disabledCheckboxes(card), `${title} card`).toHaveLength(1);
 }
 
@@ -1291,6 +1310,7 @@ describe('teach list page', () => {
   });
 
   it('opens the student view from the stacked card without activating the card link', async () => {
+    stubMobileViewport(true);
     const user = userEvent.setup();
     const opened = vi.spyOn(window, 'open').mockImplementation(() => null);
     const practice = practiceRow();
@@ -1498,20 +1518,28 @@ describe('teach list summary export', () => {
   });
 
   it('does not offer a usable checkbox on acm, practice, or oi rows', async () => {
-    await renderList(shell({
+    const payload = shell({
       rows: [acmRow(), practiceRow(), oiRow(), gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('exam', EXAM_ID, EXAM_TITLE)],
       typeCounts: counts(5, 1, 2, 1, 1),
-    }));
+    });
+    const desktop = await renderList(payload);
 
-    expectNoUsableCheckbox(ACM_TITLE);
-    expectNoUsableCheckbox(PRACTICE_TITLE);
-    expectNoUsableCheckbox(OI_TITLE);
+    expectNoUsableTableCheckbox(ACM_TITLE);
+    expectNoUsableTableCheckbox(PRACTICE_TITLE);
+    expectNoUsableTableCheckbox(OI_TITLE);
     expect(usableCheckbox(HOMEWORK_A_TITLE)).not.toBeChecked();
     expect(usableCheckbox(EXAM_TITLE)).not.toBeChecked();
-    expectUsableStackCheckbox(HOMEWORK_A_TITLE);
-    expectUsableStackCheckbox(EXAM_TITLE);
     expect(screen.queryByRole('button', { name: '导出总表' })).toBeNull();
     expect(screen.queryByText(/已选/)).toBeNull();
+    desktop.unmount();
+
+    stubMobileViewport(true);
+    await renderList(payload);
+    expectNoUsableStackCheckbox(ACM_TITLE);
+    expectNoUsableStackCheckbox(PRACTICE_TITLE);
+    expectNoUsableStackCheckbox(OI_TITLE);
+    expectUsableStackCheckbox(HOMEWORK_A_TITLE);
+    expectUsableStackCheckbox(EXAM_TITLE);
   });
 
   it('shows the selection bar for two graded sets and clears it', async () => {

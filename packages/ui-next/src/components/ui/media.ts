@@ -15,12 +15,13 @@ function matchMediaOf(query: string): MediaQueryList | null {
   return window.matchMedia(query);
 }
 
-export function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => matchMediaOf(query)?.matches ?? false);
+export function useMediaQuery(query: string, fallback = false): boolean {
+  const [matches, setMatches] = useState(() => matchMediaOf(query)?.matches ?? fallback);
 
   useEffect(() => {
     const media = matchMediaOf(query);
     if (!media) {
+      setMatches(fallback);
       return undefined;
     }
     const onChange = (event: MediaQueryListEvent) => {
@@ -31,11 +32,11 @@ export function useMediaQuery(query: string): boolean {
     return () => {
       media.removeEventListener('change', onChange);
     };
-  }, [query]);
+  }, [fallback, query]);
 
   return matches;
 }
 
-export function useBreakpoint(bp: keyof typeof BREAKPOINTS): boolean {
-  return useMediaQuery(`(min-width: ${BREAKPOINTS[bp]}px)`);
+export function useBreakpoint(bp: keyof typeof BREAKPOINTS, fallback = false): boolean {
+  return useMediaQuery(`(min-width: ${BREAKPOINTS[bp]}px)`, fallback);
 }

@@ -35,6 +35,8 @@ const LIST_SCOPES = ['mine', 'shared', 'all'] as const;
 const LIST_TYPES = ['all', 'practice', 'homework', 'exam', 'contest', 'quiz'] as const;
 const LIST_STATUSES = ['all', 'upcoming', 'running', 'ended', 'open'] as const;
 const MAX_PAGE = 1_000_000;
+const HOME_DEFAULT_LIMIT = 5;
+const HOME_MAX_LIMIT = 20;
 const CALENDAR_MAX_SPAN_MS = 42 * 24 * 60 * 60 * 1000;
 
 type ContestTeachType = 'homework' | 'exam' | 'acm' | 'oi';
@@ -78,6 +80,19 @@ function readPage(value: unknown): number {
     const page = Number(text);
     if (!Number.isSafeInteger(page) || page < 1 || page > MAX_PAGE) invalid('page', localizedErrorText`页码必须是正整数。`);
     return page;
+}
+
+function readHomeLimit(value: unknown): number {
+    if (value === undefined || value === null || value === '') return HOME_DEFAULT_LIMIT;
+    const text = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+    if (typeof text !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(text)) {
+        invalid('limit', localizedErrorText`首页数量限制必须是 0 到 20 之间的整数。`);
+    }
+    const limit = Number(text);
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > HOME_MAX_LIMIT) {
+        invalid('limit', localizedErrorText`首页数量限制必须是 0 到 20 之间的整数。`);
+    }
+    return limit;
 }
 
 function readCount(value: unknown): number {
@@ -315,6 +330,31 @@ class TeachListHandler extends Handler {
         const visibleRules = rulesForContestTypes(contestTypesFor(scope, actor));
         const allowContestPurpose = scope !== 'shared' || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         if (args.view !== undefined && args.view !== '') {
+            if (args.view === 'home') {
+                if (scope === 'shared') invalid('scope', localizedErrorText`首页题目集视图不支持共享范围。`);
+                if (status !== 'running' && status !== 'upcoming') {
+                    invalid('status', localizedErrorText`首页题目集视图仅支持进行中或即将开始状态。`);
+                }
+                const homeLimit = readHomeLimit(args.limit);
+                const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
+                const [total, docs] = filter
+                    ? await Promise.all([
+                        countContests(domainId, filter),
+                        homeLimit > 0
+                            ? contest.getMulti(domainId, filter).sort({ beginAt: 1, docId: 1 }).limit(homeLimit).toArray()
+                            : Promise.resolve([] as Tdoc[]),
+                    ])
+                    : [0, [] as Tdoc[]];
+                const rows = docs.length ? await this.buildRows(domainId, actor, now, docs) : [];
+                this.response.body = {
+                    view: 'home',
+                    scope,
+                    status,
+                    total,
+                    rows,
+                };
+                return;
+            }
             if (args.view !== 'calendar') invalid('view', localizedErrorText`题目集视图无效。`);
             const { from, to } = calendarRange(args, domainId, uid);
             const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
@@ -411,16 +451,26 @@ class TeachListHandler extends Handler {
             }));
             return { ...base, rows: [], sharedRows };
         }
-        const directories = pageDocs.length ? await loadDirectories(domainId) : { groupNames: new Map<string, string>(), schoolNames: new Map<string, string>() };
-        const counts = await Promise.all(pageDocs.map((doc) => participantCount(domainId, doc)));
-        const rows: TeachListRow[] = pageDocs.map((doc, index) => teachListRow(doc, {
+        const rows = await this.buildRows(domainId, actor, now, pageDocs);
+        return { ...base, rows, sharedRows: [] };
+    }
+
+    private async buildRows(
+        domainId: string,
+        actor: TeachActor,
+        now: Date,
+        docs: ReadonlyArray<Tdoc | TrainingDoc>,
+    ): Promise<TeachListRow[]> {
+        if (!docs.length) return [];
+        const directories = await loadDirectories(domainId);
+        const counts = await Promise.all(docs.map((doc) => participantCount(domainId, doc)));
+        return docs.map((doc, index) => teachListRow(doc, {
             actor,
             now,
             participantCount: counts[index],
             groupNames: directories.groupNames,
             schoolNames: directories.schoolNames,
         }));
-        return { ...base, rows, sharedRows: [] };
     }
 }
 

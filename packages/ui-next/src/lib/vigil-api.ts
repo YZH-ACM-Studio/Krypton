@@ -17,24 +17,28 @@ import { isRecord } from '@hydrooj/common';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 export class VigilOfflineError extends Error {
-  readonly reason: 'not_configured' | 'network' | 'non_json' | 'token_failed' | 'server_5xx';
+  readonly reason: 'not_configured' | 'auth_error' | 'network' | 'non_json' | 'token_failed' | 'server_5xx';
   readonly detail?: string;
-  constructor(reason: VigilOfflineError['reason'], detail?: string) {
+  readonly status?: number;
+  constructor(reason: VigilOfflineError['reason'], detail?: string, status?: number) {
     super(`Vigil offline: ${reason}${detail ? ` (${detail})` : ''}`);
     this.name = 'VigilOfflineError';
     this.reason = reason;
     this.detail = detail;
+    this.status = status;
   }
 }
 
-interface DashboardTokenResponse {
+export interface VigilDashboardCredentials {
   token: string;
   vigilBaseUrl: string;
   vigilWsUrl: string;
   expiresAt: number;
 }
 
-let cached: DashboardTokenResponse | null = null;
+let cached: VigilDashboardCredentials | null = null;
+let inFlightToken: Promise<VigilDashboardCredentials> | null = null;
+let tokenGeneration = 0;
 
 /** Narrow an unknown caught value down to a human-readable detail string. */
 function errorDetail(e: unknown): string | undefined {
@@ -59,37 +63,102 @@ function looksLikeUrl(v: string | null | undefined): boolean {
   return /^https?:\/\//i.test(v.trim());
 }
 
-async function getToken(signal?: AbortSignal): Promise<DashboardTokenResponse> {
+function looksLikeWsUrl(v: string | null | undefined): boolean {
+  if (!v || typeof v !== 'string') return false;
+  return /^wss?:\/\//i.test(v.trim());
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   assertNotAborted(signal);
-  if (cached && cached.expiresAt > Date.now() + 60_000) return cached;
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function fetchDashboardToken(): Promise<VigilDashboardCredentials> {
+  const generation = tokenGeneration;
   let res: Response;
   try {
     res = await fetchHydroResponse('/api/admin/vigil/dashboard-token', {
       credentials: 'include',
       headers: { Accept: 'application/json' },
-      ...(signal ? { signal } : {}),
     });
   } catch (e) {
-    if (isAbortError(e) || signal?.aborted) {
-      throw isAbortError(e) ? e : createAbortError();
-    }
     throw new VigilOfflineError('token_failed', errorDetail(e));
   }
-  assertNotAborted(signal);
   if (!res.ok) {
-    throw new VigilOfflineError('token_failed', await readHydroResponseError(res, 'OJ 访问令牌获取失败'));
+    const detail = await readHydroResponseError(res, 'OJ 访问令牌获取失败');
+    if (res.status === 401 || res.status === 403) {
+      throw new VigilOfflineError('auth_error', detail, res.status);
+    }
+    throw new VigilOfflineError('token_failed', detail, res.status);
   }
-  let data: DashboardTokenResponse;
+  let raw: unknown;
   try {
-    data = await res.json();
+    raw = await res.json();
   } catch {
     throw new VigilOfflineError('token_failed', 'non-JSON token response');
   }
-  if (!looksLikeUrl(data?.vigilBaseUrl)) {
+  if (!isRecord(raw)) {
+    throw new VigilOfflineError('token_failed', 'invalid token response');
+  }
+  const vigilBaseUrl = typeof raw.vigilBaseUrl === 'string' ? raw.vigilBaseUrl.trim() : '';
+  if (!looksLikeUrl(vigilBaseUrl)) {
     throw new VigilOfflineError('not_configured', 'vigilBaseUrl is empty or invalid');
   }
-  cached = data;
-  return cached;
+  if (typeof raw.token !== 'string') {
+    throw new VigilOfflineError('token_failed', 'token is missing');
+  }
+  const expiresAt = typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) ? raw.expiresAt : Date.now() + 300_000;
+  const vigilWsUrl = typeof raw.vigilWsUrl === 'string' ? raw.vigilWsUrl.trim() : '';
+  const credentials: VigilDashboardCredentials = {
+    token: raw.token,
+    vigilBaseUrl,
+    vigilWsUrl,
+    expiresAt,
+  };
+  if (generation === tokenGeneration) {
+    cached = credentials;
+  }
+  return credentials;
+}
+
+async function getToken(signal?: AbortSignal): Promise<VigilDashboardCredentials> {
+  assertNotAborted(signal);
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached;
+  if (!inFlightToken) {
+    const pending = fetchDashboardToken().finally(() => {
+      if (inFlightToken === pending) {
+        inFlightToken = null;
+      }
+    });
+    inFlightToken = pending;
+  }
+  return await raceWithAbort(inFlightToken, signal);
+}
+
+/**
+ * Fetch and validate dashboard credentials (including the `ws://` / `wss://`
+ * WebSocket URL) via the shared single-flight token cache.
+ */
+export async function getVigilDashboardCredentials(signal?: AbortSignal): Promise<VigilDashboardCredentials> {
+  const credentials = await getToken(signal);
+  if (!looksLikeWsUrl(credentials.vigilWsUrl)) {
+    throw new VigilOfflineError('not_configured', 'vigilWsUrl is empty or invalid');
+  }
+  return credentials;
 }
 
 function stripHtml(s: string): string {
@@ -127,14 +196,14 @@ async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Pr
       throw isAbortError(e) ? e : createAbortError();
     }
     // Reset cached token: maybe baseUrl changed.
-    cached = null;
+    invalidateVigilTokenCache();
     throw new VigilOfflineError('network', errorDetail(e));
   }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
     // Likely OJ fallback HTML — treat as offline.
-    cached = null;
+    invalidateVigilTokenCache();
     throw new VigilOfflineError('non_json', `content-type=${contentType.slice(0, 40)}`);
   }
 
@@ -211,24 +280,31 @@ export interface VigilExamSession {
   is_temporary_user: boolean;
 }
 
-export async function fetchClients(): Promise<VigilClient[]> {
-  return await vigilFetch<VigilClient[]>('/api/clients');
+export interface VigilRequestOptions {
+  signal?: AbortSignal;
 }
-export async function fetchEvents(params: Record<string, string> = {}): Promise<VigilEvent[]> {
+
+export async function fetchClients(options?: VigilRequestOptions): Promise<VigilClient[]> {
+  return await vigilFetch<VigilClient[]>('/api/clients', options?.signal ? { signal: options.signal } : undefined);
+}
+export async function fetchEvents(params: Record<string, string> = {}, options?: VigilRequestOptions): Promise<VigilEvent[]> {
   const qs = new URLSearchParams(params).toString();
-  return await vigilFetch<VigilEvent[]>(`/api/events${qs ? `?${qs}` : ''}`);
+  return await vigilFetch<VigilEvent[]>(`/api/events${qs ? `?${qs}` : ''}`, options?.signal ? { signal: options.signal } : undefined);
 }
 
 export type VigilEventCursor = Pick<VigilEvent, 'event_id' | 'last_seen_at'>;
 
-export async function listContestEvents(contestId: string, before?: VigilEventCursor) {
+export async function listContestEvents(contestId: string, before?: VigilEventCursor, options?: VigilRequestOptions) {
   const pageSize = 100;
   const query = new URLSearchParams({ limit: String(pageSize + 1) });
   if (before) {
     query.set('beforeId', before.event_id);
     query.set('beforeLastTs', before.last_seen_at);
   }
-  const rows = await vigilFetch<VigilEvent[]>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/events?${query}`);
+  const rows = await vigilFetch<VigilEvent[]>(
+    `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/events?${query}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
   const items = rows.slice(0, pageSize);
   const last = items.at(-1);
   const next = rows.length > pageSize && last ? { event_id: last.event_id, last_seen_at: last.last_seen_at } : undefined;
@@ -283,9 +359,9 @@ export async function rejectRequest(id: string, reason: string, reviewerOjUserId
     body: JSON.stringify({ reason, reviewerOjUserId }),
   });
 }
-export async function fetchExamSessions(contestId?: string): Promise<VigilExamSession[]> {
+export async function fetchExamSessions(contestId?: string, options?: VigilRequestOptions): Promise<VigilExamSession[]> {
   const query = contestId === undefined ? '' : `?oj_contest_id=${encodeURIComponent(contestId)}`;
-  return await vigilFetch<VigilExamSession[]>(`/api/exam-sessions${query}`);
+  return await vigilFetch<VigilExamSession[]>(`/api/exam-sessions${query}`, options?.signal ? { signal: options.signal } : undefined);
 }
 export async function invalidateExamSession(sessionId: string, reason: string, proctorOjUserId?: number): Promise<unknown> {
   return await vigilFetch(`/api/exam-sessions/${encodeURIComponent(sessionId)}/invalidate`, {
@@ -627,7 +703,11 @@ export interface ListStudentsParams {
   sort?: 'status_priority' | 'student_id' | 'name' | 'exam_time' | 'event_count';
 }
 
-export async function listContestStudents(contestId: string, params: ListStudentsParams = {}): Promise<VigilStudentListResponse> {
+export async function listContestStudents(
+  contestId: string,
+  params: ListStudentsParams = {},
+  options?: VigilRequestOptions,
+): Promise<VigilStudentListResponse> {
   const qs = new URLSearchParams();
   if (params.page) qs.set('page', String(params.page));
   if (params.pageSize) qs.set('page_size', String(params.pageSize));
@@ -635,7 +715,10 @@ export async function listContestStudents(contestId: string, params: ListStudent
   if (params.q) qs.set('q', params.q);
   if (params.sort) qs.set('sort', params.sort);
   const suffix = qs.toString() ? `?${qs}` : '';
-  const response = await vigilFetch<VigilStudentListResponse>(`/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students${suffix}`);
+  const response = await vigilFetch<VigilStudentListResponse>(
+    `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students${suffix}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
   const counts = response.audienceCounts;
   if (!counts || ![counts.all, counts.online, counts.anomaly].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= counts.all)) {
     throw new TypeError('监考服务返回的本场群发人数无效');
@@ -737,7 +820,9 @@ export function getCachedVigilBaseUrl(): string | null {
 
 /** Force a token refresh on next call — used after token failure. */
 export function invalidateVigilTokenCache(): void {
+  tokenGeneration += 1;
   cached = null;
+  inFlightToken = null;
 }
 
 /** Pre-fetch the dashboard token, e.g. before opening an HLS player. */

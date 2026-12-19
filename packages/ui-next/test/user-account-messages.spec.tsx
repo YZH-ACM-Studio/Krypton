@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
-import { MessagesPanel, NARROW_QUERY } from '../src/pages/user-account';
+import { MessagesPanel, NARROW_QUERY } from '../src/pages/messages';
 
 function bootstrap(): KryptonBootstrap {
   return {

@@ -35,7 +35,7 @@ describe('p3.7 redemption manage capability', () => {
     const redeem = readFileSync(resolve(root, 'src/pages/redeem.tsx'), 'utf8');
     const dialog = readFileSync(resolve(root, 'src/components/redeem-dialog.tsx'), 'utf8');
     const router = readFileSync(resolve(root, 'src/router.tsx'), 'utf8');
-    const settings = readFileSync(resolve(root, 'src/pages/user-account.tsx'), 'utf8');
+    const settings = readFileSync(resolve(root, 'src/pages/user-account-settings-page.tsx'), 'utf8');
     const training = readFileSync(resolve(root, 'src/pages/training.tsx'), 'utf8');
     expect(resolver).to.include("'redemption_code_manage.html': RedemptionCodeManagePage");
     expect(resolver).to.include("'redeem.html': RedeemPage");

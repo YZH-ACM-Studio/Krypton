@@ -678,7 +678,7 @@ describe('perf-277 & perf-278: ActivityHeatmap memoization and ExternalRatingSit
     expect(dailyReads).toBe(readsAfterMount);
   });
 
-  it('throttles ExternalRatingSiteBlock hover via rAF, calls convertFromPixel once, handles invalid pixel results, and omits unused tooltip formatter', () => {
+  it('throttles ExternalRatingSiteBlock hover via rAF, calls convertFromPixel once, handles invalid pixel results, and omits unused tooltip formatter', async () => {
     const rafQueue: FrameRequestCallback[] = [];
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
       rafQueue.push(cb);
@@ -725,12 +725,12 @@ describe('perf-277 & perf-278: ActivityHeatmap memoization and ExternalRatingSit
       </BootstrapProvider>,
     );
 
+    const chartDiv = await screen.findByTestId('mock-echart');
+
     // Unused tooltip.formatter is omitted when showContent is false.
     const tooltipOpt = chartMocks.lastOption?.tooltip as Record<string, unknown> | undefined;
     expect(tooltipOpt?.showContent).toBe(false);
     expect(tooltipOpt?.formatter).toBeUndefined();
-
-    const chartDiv = screen.getByTestId('mock-echart');
     vi.spyOn(chartDiv, 'getBoundingClientRect').mockReturnValue({
       top: 0,
       bottom: 240,

@@ -69,6 +69,7 @@ class MockWebSocket {
 
 describe('useVigilSocket', () => {
   beforeEach(() => {
+    invalidateVigilTokenCache();
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket);
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
@@ -184,6 +185,63 @@ describe('useVigilSocket', () => {
     act(() => ws.open());
     unmount();
     expect(ws.readyState).to.equal(MockWebSocket.CLOSED);
+  });
+
+  it.each([
+    ['not_configured (empty baseUrl)', () => jsonResponse({ token: '', vigilBaseUrl: '', vigilWsUrl: '/api/ws/dashboard', expiresAt: Date.now() + 3_600_000 })],
+    ['not_configured (invalid wsUrl)', () => jsonResponse({ token: 'tk-1', vigilBaseUrl: 'http://vigil.example', vigilWsUrl: 'http://vigil.example/ws', expiresAt: Date.now() + 3_600_000 })],
+    ['HTTP 401 auth_error', () => jsonResponse({ error: { message: '请先登录。' } }, 401)],
+    ['HTTP 403 auth_error', () => jsonResponse({ error: { message: '访问被拒绝。' } }, 403)],
+  ] as const)('stops auto-reconnect immediately on terminal %s', async (_label, makeResponse) => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const fetchMock = vi.fn(async () => makeResponse());
+      vi.stubGlobal('fetch', fetchMock);
+      renderHook(() => useVigilSocket());
+      await act(async () => {
+        await flushAsync();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await flushAsync();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps retrying with backoff on transient 500 token failures', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(jsonResponse({ error: { message: '临时错误' } }, 500))
+        .mockResolvedValueOnce(jsonResponse(tokenBody()));
+      vi.stubGlobal('fetch', fetchMock);
+      renderHook(() => useVigilSocket());
+      await act(async () => {
+        await flushAsync();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+        await flushAsync();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(MockWebSocket.instances).toHaveLength(1);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 

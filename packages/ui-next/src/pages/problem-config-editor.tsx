@@ -89,15 +89,17 @@ import {
   classify,
   inspectJudgeConfig,
   type ValidationIssue,
-  parseTimeMS,
-  parseMemoryMB,
-  formatTime,
-  formatMemory,
-  splitTime,
-  splitMemory,
-  joinTime,
-  joinMemory,
 } from '@/lib/judge-config';
+import {
+  formatMemory,
+  formatTime,
+  joinMemory,
+  joinTime,
+  parseMemoryMB,
+  parseTimeMS,
+  splitMemory,
+  splitTime,
+} from '@/lib/judge-limits';
 
 const KryptonIDE = lazy(() =>
   import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })),

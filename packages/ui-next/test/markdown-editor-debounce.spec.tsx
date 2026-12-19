@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownEditor, type ContentValue } from '../src/components/markdown-renderer';
 import { emptyProgrammingStatement, ProgrammingStatementEditor } from '../src/components/programming-statement';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
-import { AdminAnnounceEditorPage } from '../src/pages/announcement';
+import { AdminAnnounceEditorPage } from '../src/pages/announcement/admin-editor';
 
 function ControlledEditorHarness({ initial }: { initial: ContentValue }) {
   const [value, setValue] = useState<ContentValue>(initial);
@@ -186,8 +186,7 @@ describe('markdownEditor debounce and preview stabilization (PERF-017)', () => {
     expect(prose()).toContain('高频输入中的题面');
   });
 
-  it('syncs AdminAnnounceEditorPage hidden content input via ref and preserves edits across sibling state updates', () => {
-    vi.useFakeTimers();
+  it('syncs AdminAnnounceEditorPage hidden content input via ref and preserves edits across sibling state updates', async () => {
     const { container } = render(
       <BootstrapProvider bootstrap={announceBootstrap('原始公告正文')}>
         <AdminAnnounceEditorPage />
@@ -198,7 +197,8 @@ describe('markdownEditor debounce and preview stabilization (PERF-017)', () => {
     expect(hiddenContent).not.toBeNull();
     expect(hiddenContent?.value).toBe('原始公告正文');
 
-    const editor = screen.getByPlaceholderText(/在此输入 Markdown 内容/) as HTMLTextAreaElement;
+    const editor = (await screen.findByPlaceholderText(/在此输入 Markdown 内容/)) as HTMLTextAreaElement;
+    vi.useFakeTimers();
     fireEvent.change(editor, { target: { value: '编辑后的公告正文' } });
     expect(hiddenContent?.value).toBe('编辑后的公告正文');
     expect(container.querySelector('.krypton-prose')?.textContent).toContain('原始公告正文');

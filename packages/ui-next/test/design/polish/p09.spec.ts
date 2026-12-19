@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { expectGateClean, readSource } from '../helpers.ts';
 
 const PAGE = 'src/pages/user.tsx';
+const CHART = 'src/pages/user-rating-chart.tsx';
 
 function sliceTopLevel(source: string, start: number, nextPattern: RegExp): string {
   const rest = source.slice(start);
@@ -71,7 +72,7 @@ function heatmapSource(source: string): string {
 
 describe('p09 user profile rating tooltip and activity heatmap', () => {
   it('rating 提示使用 SimpleTooltip', () => {
-    const src = readSource(PAGE);
+    const src = readSource(CHART);
     const tooltipImport = /import\s+\{[\s\S]*?\}\s+from\s+['"]@\/components\/ui\/tooltip['"]/.exec(src)?.[0] ?? '';
     expect(tooltipImport).toMatch(/\bSimpleTooltip\b/);
     expect(ratingChartSource(src)).toMatch(/<SimpleTooltip\b/);
@@ -93,6 +94,6 @@ describe('p09 user profile rating tooltip and activity heatmap', () => {
   });
 
   it('门禁零违规', () => {
-    expectGateClean([PAGE]);
+    expectGateClean([PAGE, CHART]);
   });
 });

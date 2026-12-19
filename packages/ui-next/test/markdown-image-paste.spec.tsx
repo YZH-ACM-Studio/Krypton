@@ -6,7 +6,7 @@ import { prepareProblemDataWrite, useProblemDataWriteGuard } from '../src/compon
 import { emptyProgrammingStatement } from '../src/components/programming-statement';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import type { AntiAiMarkerDraft } from '../src/lib/anti-ai-marker';
-import { AdminAnnounceEditorPage } from '../src/pages/announcement';
+import { AdminAnnounceEditorPage } from '../src/pages/announcement/admin-editor';
 import { ProblemEditPage } from '../src/pages/problem-edit';
 
 function imageClipboard(file: File) {
@@ -245,7 +245,7 @@ describe('markdown image paste uploads', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     render(<GuardedProblemStatementPaste />);
-    const editor = screen.getByPlaceholderText(/在此输入 Markdown 内容/);
+    const editor = await screen.findByPlaceholderText(/在此输入 Markdown 内容/);
     fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'clipboard.png', { type: 'image/png' })) });
 
     expect(await screen.findByRole('heading', { name: '确认修改赛中题面附件' })).toBeInTheDocument();
@@ -592,7 +592,7 @@ describe('markdown image paste uploads', () => {
       </BootstrapProvider>,
     );
 
-    const editor = screen.getByPlaceholderText(/在此输入 Markdown 内容/);
+    const editor = await screen.findByPlaceholderText(/在此输入 Markdown 内容/);
     fireEvent.paste(editor, { clipboardData: imageClipboard(new File(['png'], 'clipboard.png', { type: 'image/png' })) });
 
     await waitFor(() => {

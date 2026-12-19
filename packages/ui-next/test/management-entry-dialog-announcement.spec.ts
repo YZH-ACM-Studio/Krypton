@@ -58,7 +58,19 @@ describe('announcement management capability', () => {
 
 describe('main management navigation contracts', () => {
   const stats = source('packages/ui-next/src/pages/admin-stats.tsx');
-  const announcement = source('packages/ui-next/src/pages/announcement/index.tsx');
+  const announcementAdminFiles = [
+    source('packages/ui-next/src/pages/announcement/admin-list.tsx'),
+    source('packages/ui-next/src/pages/announcement/admin-editor.tsx'),
+    source('packages/ui-next/src/pages/announcement/admin-categories.tsx'),
+    source('packages/ui-next/src/pages/announcement/category-editor-dialog.tsx'),
+  ];
+  const announcementAdmin = announcementAdminFiles.join('\n');
+  const announcement = [
+    source('packages/ui-next/src/pages/announcement/shared.tsx'),
+    source('packages/ui-next/src/pages/announcement/index.tsx'),
+    source('packages/ui-next/src/pages/announcement/detail.tsx'),
+    ...announcementAdminFiles,
+  ].join('\n');
   const sidebar = source('packages/ui-next/src/components/layout/sidebar.tsx');
   const bootstrapServer = source('packages/ui-next/index.ts');
   const bootstrapTypes = source('packages/ui-next/src/lib/bootstrap.tsx');
@@ -117,8 +129,7 @@ describe('main management navigation contracts', () => {
   });
 
   it('keeps announcement management controls at least forty pixels tall', () => {
-    const adminWorkspace = announcement.slice(announcement.indexOf('interface AdminListBody'));
-    expect(adminWorkspace.match(/<TableAction\b/g) || []).to.have.lengthOf(5);
+    expect(announcementAdmin.match(/<TableAction\b/g) || []).to.have.lengthOf(5);
   });
 });
 

@@ -2,7 +2,15 @@
 import { describe, expect, it } from 'vitest';
 import { expectGateClean, findOpenTags, readSource } from '../helpers.ts';
 
-const ANNOUNCE = 'src/pages/announcement/index.tsx';
+const ANNOUNCE_FILES = [
+  'src/pages/announcement/shared.tsx',
+  'src/pages/announcement/index.tsx',
+  'src/pages/announcement/detail.tsx',
+  'src/pages/announcement/admin-list.tsx',
+  'src/pages/announcement/admin-editor.tsx',
+  'src/pages/announcement/admin-categories.tsx',
+  'src/pages/announcement/category-editor-dialog.tsx',
+] as const;
 const COLLECT = 'src/pages/admin-collect/index.tsx';
 
 function oneLine(text: string): string {
@@ -35,7 +43,7 @@ function heightOverrideTokens(className: string): string[] {
 
 describe('q03 announcement category dialog and collect button heights', () => {
   it('公告页每个 DialogFooter 开标签不含 flex-row 与 justify-', () => {
-    const footers = findOpenTags(readSource(ANNOUNCE), 'DialogFooter');
+    const footers = ANNOUNCE_FILES.flatMap((file) => findOpenTags(readSource(file), 'DialogFooter'));
     expect(footers.length).toBeGreaterThan(0);
     const violations = footers
       .filter((footer) => footer.text.includes('flex-row') || footer.text.includes('justify-'))
@@ -58,6 +66,6 @@ describe('q03 announcement category dialog and collect button heights', () => {
   });
 
   it('公告与收集页门禁零违规', () => {
-    expectGateClean([ANNOUNCE, COLLECT]);
+    expectGateClean([...ANNOUNCE_FILES, COLLECT]);
   });
 });

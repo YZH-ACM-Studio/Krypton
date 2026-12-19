@@ -44,22 +44,25 @@ describe('account setting labels', () => {
 });
 
 describe('account settings page source', () => {
-  const page = readFileSync(resolve(import.meta.dirname, '../src/pages/user-account.tsx'), 'utf8');
+  const shell = readFileSync(resolve(import.meta.dirname, '../src/pages/user-account-shell.tsx'), 'utf8');
+  const settingsPage = readFileSync(resolve(import.meta.dirname, '../src/pages/user-account-settings-page.tsx'), 'utf8');
+  const securityPage = readFileSync(resolve(import.meta.dirname, '../src/pages/user-account.tsx'), 'utf8');
+  const combined = `${shell}\n${settingsPage}\n${securityPage}`;
   const profile = readFileSync(resolve(import.meta.dirname, '../src/pages/user.tsx'), 'utf8');
 
   it('redesigns settings with MiniTabs and Chinese identity copy', () => {
-    expect(page).to.include('MiniTabs');
-    expect(page).to.include('StudentIdentityCard');
-    expect(page).to.include('学号、姓名和学校只来自花名册绑定');
-    expect(page).to.include('settingLabel');
-    expect(page).to.include('shouldRenderAccountSetting');
-    expect(page).to.include('Codeforces 用户名');
-    expect(page).to.include('刷新分数');
-    expect(page).to.include('未命名认证器');
-    expect(page).not.to.include('setting_info: \'个人信息\'');
-    expect(page).not.to.include('Codeforces handle');
-    expect(page).not.to.include('刷新 rating');
-    expect(page).not.to.include("'Authenticator'");
+    expect(shell).to.include('MiniTabs');
+    expect(settingsPage).to.include('StudentIdentityCard');
+    expect(settingsPage).to.include('学号、姓名和学校只来自花名册绑定');
+    expect(settingsPage).to.include('settingLabel');
+    expect(settingsPage).to.include('shouldRenderAccountSetting');
+    expect(settingsPage).to.include('Codeforces 用户名');
+    expect(settingsPage).to.include('刷新分数');
+    expect(securityPage).to.include('未命名认证器');
+    expect(combined).not.to.include('setting_info: \'个人信息\'');
+    expect(combined).not.to.include('Codeforces handle');
+    expect(combined).not.to.include('刷新 rating');
+    expect(combined).not.to.include("'Authenticator'");
   });
 
   it('does not display Hydro self-filled studentId or school on the public profile', () => {

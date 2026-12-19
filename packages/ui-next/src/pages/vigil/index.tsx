@@ -15,6 +15,7 @@
  * Defensive design: when Vigil server is unreachable the pages render a
  * banner + skeleton instead of throwing.
  */
+import { isRecord } from '@hydrooj/common';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -61,6 +62,7 @@ import {
   fetchEvents,
   fetchExamSessions,
   invalidateExamSession,
+  isAbortError,
   rejectRequest,
   VigilHttpError,
   VigilOfflineError,
@@ -104,6 +106,7 @@ function OfflineBanner({ err, onRetry }: { err: VigilOfflineError; onRetry: () =
   const reasonHints: Record<VigilOfflineError['reason'], string> = {
     not_configured:
       '反作弊服务地址尚未配置。请到系统设置 → 反作弊填写 vigil.baseUrl，保存后重启 hydrooj。',
+    auth_error: '当前账号无权访问反作弊监控或登录状态已失效，请确认权限或重新登录后重试。',
     network: '反作弊服务无法访问 — 检查 KVS 服务器是否在线，以及网络连通性。',
     non_json: '反作弊服务返回了非预期的响应（可能是 URL 配置错误，请求被 OJ 兜底）。',
     token_failed:
@@ -208,7 +211,7 @@ function SkeletonTable({ rows = 5, cols = 5 }: { rows?: number; cols?: number })
 }
 
 function useVigilData<T>(
-  loader: () => Promise<T>,
+  loader: (signal: AbortSignal) => Promise<T>,
   deps: readonly unknown[] = [],
   enabled = true,
 ): {
@@ -223,32 +226,34 @@ function useVigilData<T>(
   const [offlineErr, setOfflineErr] = useState<VigilOfflineError | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const retry = useCallback(() => setReloadKey((k) => k + 1), []);
   useEffect(() => {
     if (!enabled) return undefined;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setOfflineErr(null);
     setErr(null);
-    loader()
+    loader(signal)
       .then((d) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setData(d);
       })
       .catch((e: unknown) => {
-        if (cancelled) return;
+        if (signal.aborted || isAbortError(e)) return;
         if (e instanceof VigilOfflineError) setOfflineErr(e);
         else setErr(e instanceof Error && e.message ? e.message : '加载失败');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       });
     const interval = setInterval(() => setReloadKey((k) => k + 1), 60_000);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearInterval(interval);
     };
   }, [...deps, reloadKey, enabled]);
-  return { data, loading, offlineErr, err, retry: () => setReloadKey((k) => k + 1) };
+  return { data, loading, offlineErr, err, retry };
 }
 
 function vigilQueryMissing(query: { data: unknown; err: string | null; offlineErr: VigilOfflineError | null }): boolean {
@@ -633,10 +638,10 @@ export function AdminVigilOverviewPage() {
 function VigilLiveOverviewPage() {
   const bs = useBootstrap();
   const localContests = (bs.page.data as { activeVigilContests?: LocalVigilContest[] }).activeVigilContests || [];
-  const clientsQ = useVigilData<VigilClient[]>(() => fetchClients());
-  const sessionsQ = useVigilData<VigilExamSession[]>(() => fetchExamSessions());
-  const approvalsQ = useVigilData<VigilApproval[]>(() => fetchApprovals());
-  const eventsQ = useVigilData<VigilEvent[]>(() => fetchEvents({ limit: '200' }));
+  const clientsQ = useVigilData<VigilClient[]>((signal) => fetchClients({ signal }));
+  const sessionsQ = useVigilData<VigilExamSession[]>((signal) => fetchExamSessions(undefined, { signal }));
+  const approvalsQ = useVigilData<VigilApproval[]>((signal) => fetchApprovals(undefined, true, { signal }));
+  const eventsQ = useVigilData<VigilEvent[]>((signal) => fetchEvents({ limit: '200' }, { signal }));
 
   const offline = clientsQ.offlineErr || sessionsQ.offlineErr || approvalsQ.offlineErr || eventsQ.offlineErr;
   const pendingApprovals = approvalsQ.data?.filter((a) => a.status === 'pending') || [];
@@ -854,7 +859,25 @@ type SecondaryView = 'sessions' | 'approvals' | 'events' | 'recordings';
 type StatusFilter = '' | VigilStudentStatus;
 const ALL_STATUSES: VigilStudentStatus[] = ['online', 'anomaly', 'offline', 'disconnected', 'locked', 'ended'];
 const PAGE_SIZE = 30;
+const APPROVALS_COALESCE_MS = 1500;
 const CARD_WALL_GRID_CLASS = 'grid w-full min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 3xl:grid-cols-6';
+
+function approvalMessageContestId(msg: VigilEventMessage): string | null {
+  if (msg.type === 'approval_request') {
+    if (isRecord(msg.approval) && typeof msg.approval.oj_contest_id === 'string' && msg.approval.oj_contest_id) {
+      return msg.approval.oj_contest_id;
+    }
+    if (typeof msg.oj_contest_id === 'string' && msg.oj_contest_id) return msg.oj_contest_id;
+    if (typeof msg.contestId === 'string' && msg.contestId) return msg.contestId;
+    return null;
+  }
+  if (msg.type === 'approval_resolved') {
+    if (typeof msg.oj_contest_id === 'string' && msg.oj_contest_id) return msg.oj_contest_id;
+    if (typeof msg.contestId === 'string' && msg.contestId) return msg.contestId;
+    return null;
+  }
+  return null;
+}
 
 function updateStudentCard(
   current: VigilStudentListResponse | null,
@@ -946,31 +969,36 @@ export function AdminVigilExamDetailPage() {
   const [reloadVer, setReloadVer] = useState(0);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     setStudentsLoading(true);
     setOfflineErr(null);
     setStudentErr(null);
-    listContestStudents(examId, {
-      page,
-      pageSize: PAGE_SIZE,
-      q: queryDebounced || undefined,
-      status: statusFilter.size ? Array.from(statusFilter).join(',') : undefined,
-      sort: sortKey,
-    })
+    listContestStudents(
+      examId,
+      {
+        page,
+        pageSize: PAGE_SIZE,
+        q: queryDebounced || undefined,
+        status: statusFilter.size ? Array.from(statusFilter).join(',') : undefined,
+        sort: sortKey,
+      },
+      { signal },
+    )
       .then((resp) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setStudentResp(resp);
         setSelection((current) => current && resp.items.some((s) => s.examSessionId === current.sessionId) ? current : null);
         setStudentsLoading(false);
       })
       .catch((e: unknown) => {
-        if (cancelled) return;
+        if (signal.aborted || isAbortError(e)) return;
         if (e instanceof VigilOfflineError) setOfflineErr(e);
         else setStudentErr(e instanceof Error && e.message ? e.message : '加载学生列表失败');
         setStudentsLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [examId, page, queryDebounced, statusFilter, sortKey, reloadVer]);
 
@@ -997,7 +1025,7 @@ export function AdminVigilExamDetailPage() {
 
   // ─── WS subscription: stream status / screenshot / event / command_result ──
   const showApprovals = secondary === 'approvals';
-  const approvalsQ = useVigilData(() => fetchApprovals(examId, showApprovals), [examId, showApprovals]);
+  const approvalsQ = useVigilData((signal) => fetchApprovals(examId, showApprovals, { signal }), [examId, showApprovals]);
   // Build the current subscription target list — what's on screen *now*.
   // Memo'd on the *joined* string so per-message WS deltas that rewrite
   // studentResp.items in-place don't thrash the subscription effect.
@@ -1007,8 +1035,11 @@ export function AdminVigilExamDetailPage() {
   // Coalesce a burst into one trailing refresh so its last event is included.
   const lastReloadAtRef = useRef(0);
   const reloadTimer = useRef<number | null>(null);
+  const lastApprovalsReloadAtRef = useRef(-APPROVALS_COALESCE_MS);
+  const approvalsReloadTimer = useRef<number | null>(null);
   useEffect(() => () => {
     if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current);
+    if (approvalsReloadTimer.current !== null) window.clearTimeout(approvalsReloadTimer.current);
   }, []);
   function queueStudentsReload() {
     if (reloadTimer.current !== null) return;
@@ -1019,6 +1050,25 @@ export function AdminVigilExamDetailPage() {
       setReloadVer((v) => v + 1);
     }, wait);
   }
+  function queueApprovalsReload() {
+    const elapsed = Date.now() - lastApprovalsReloadAtRef.current;
+    if (elapsed >= APPROVALS_COALESCE_MS) {
+      if (approvalsReloadTimer.current !== null) {
+        window.clearTimeout(approvalsReloadTimer.current);
+        approvalsReloadTimer.current = null;
+      }
+      lastApprovalsReloadAtRef.current = Date.now();
+      approvalsQ.retry();
+      return;
+    }
+    if (approvalsReloadTimer.current !== null) return;
+    const wait = APPROVALS_COALESCE_MS - elapsed;
+    approvalsReloadTimer.current = window.setTimeout(() => {
+      approvalsReloadTimer.current = null;
+      lastApprovalsReloadAtRef.current = Date.now();
+      approvalsQ.retry();
+    }, wait);
+  }
 
   function handleWsMessage(msg: VigilEventMessage) {
     if (msg.type === 'command_result') {
@@ -1026,7 +1076,9 @@ export function AdminVigilExamDetailPage() {
       return;
     }
     if (msg.type === 'approval_request' || msg.type === 'approval_resolved') {
-      approvalsQ.retry();
+      const msgContestId = approvalMessageContestId(msg);
+      if (msgContestId !== null && msgContestId !== examId) return;
+      queueApprovalsReload();
       if (msg.type === 'approval_resolved') queueStudentsReload();
       return;
     }
@@ -1092,8 +1144,8 @@ export function AdminVigilExamDetailPage() {
 
   const examApprovals = useMemo(() => (approvalsQ.data || []).filter((a) => a.oj_contest_id === examId), [approvalsQ.data, examId]);
   const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
-  const sessionsQ = useVigilData(() => fetchExamSessions(examId), [examId], secondary === 'sessions');
-  const recordingsQ = useVigilData(() => listContestRecordings(examId), [examId], secondary === 'recordings');
+  const sessionsQ = useVigilData((signal) => fetchExamSessions(examId, { signal }), [examId], secondary === 'sessions');
+  const recordingsQ = useVigilData((signal) => listContestRecordings(examId, { signal }), [examId], secondary === 'recordings');
   const onSessionChanged = () => {
     sessionsQ.retry();
     approvalsQ.retry();
@@ -1974,7 +2026,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
 function ContestEvents({ examId }: { examId: string }) {
   const [cursors, setCursors] = useState<VigilEventCursor[]>([]);
   const before = cursors.at(-1);
-  const query = useVigilData(async () => ({ before, ...await listContestEvents(examId, before) }), [examId, before]);
+  const query = useVigilData(async (signal) => ({ before, ...await listContestEvents(examId, before, { signal }) }), [examId, before]);
   const data = query.data?.before === before ? query.data : null;
   const next = data?.next;
   return (

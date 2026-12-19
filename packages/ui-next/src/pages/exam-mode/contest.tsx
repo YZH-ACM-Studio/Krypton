@@ -1,6 +1,6 @@
+import { lazy, Suspense } from 'react';
 import { Bell, HelpCircle, MessageSquare, Send } from 'lucide-react';
 import { ExamContestShell } from '@/components/layout/exam-shell';
-import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -9,14 +9,25 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { useBootstrap } from '@/lib/bootstrap';
 import { formatRelativeTime } from '@/lib/format';
-import { ContestScoreboardPage } from '@/pages/contests';
-import { ContestPrintPage, ContestProblemListPage } from '@/pages/contest-manage';
-import { DiscussionCreatePage } from '@/pages/discussion-manage';
-import { DiscussionDetailPage, DiscussionsPage } from '@/pages/discussions';
-import { ContestWorkspaceContent } from '@/pages/exam-mode/workspace';
-import { ProblemDetailPage } from '@/pages/problem-detail';
-import { ProblemSubmitPage } from '@/pages/problem-submit';
-import { RecordDetailPage, RecordsPage } from '@/pages/records';
+
+const loadMarkdownRenderer = () => import('@/components/markdown-renderer');
+const loadContestManage = () => import('@/pages/contest-manage');
+const loadDiscussions = () => import('@/pages/discussions');
+const loadRecords = () => import('@/pages/records');
+
+const LazyMarkdownEditor = lazy(() => loadMarkdownRenderer().then((m) => ({ default: m.MarkdownEditor })));
+const LazyMarkdownView = lazy(() => loadMarkdownRenderer().then((m) => ({ default: m.MarkdownView })));
+const LazyContestScoreboardPage = lazy(() => import('@/pages/contests').then((m) => ({ default: m.ContestScoreboardPage })));
+const LazyContestPrintPage = lazy(() => loadContestManage().then((m) => ({ default: m.ContestPrintPage })));
+const LazyContestProblemListPage = lazy(() => loadContestManage().then((m) => ({ default: m.ContestProblemListPage })));
+const LazyDiscussionCreatePage = lazy(() => import('@/pages/discussion-manage').then((m) => ({ default: m.DiscussionCreatePage })));
+const LazyDiscussionDetailPage = lazy(() => loadDiscussions().then((m) => ({ default: m.DiscussionDetailPage })));
+const LazyDiscussionsPage = lazy(() => loadDiscussions().then((m) => ({ default: m.DiscussionsPage })));
+const LazyContestWorkspaceContent = lazy(() => import('@/pages/exam-mode/workspace').then((m) => ({ default: m.ContestWorkspaceContent })));
+const LazyProblemDetailPage = lazy(() => import('@/pages/problem-detail').then((m) => ({ default: m.ProblemDetailPage })));
+const LazyProblemSubmitPage = lazy(() => import('@/pages/problem-submit').then((m) => ({ default: m.ProblemSubmitPage })));
+const LazyRecordDetailPage = lazy(() => loadRecords().then((m) => ({ default: m.RecordDetailPage })));
+const LazyRecordsPage = lazy(() => loadRecords().then((m) => ({ default: m.RecordsPage })));
 
 interface ExamContestDocument {
   beginAt?: string | number | Date;
@@ -88,19 +99,21 @@ function ClarificationCard({
         </span>
       )}
     >
-      <div className="space-y-3">
-        <MarkdownView content={tc.content || ''} preferredLang={locale} />
-        {Array.isArray(tc.reply) && tc.reply.length > 0 ? (
-          <div className="space-y-2 border-t border-line pt-3">
-            <p className="text-xs font-medium text-fg-subtle">{isBroadcast ? '补充说明' : '裁判回复'}</p>
-            {tc.reply.map((reply, index) => (
-              <div key={String(reply._id || index)} className="rounded-md bg-surface-sunken p-3">
-                <MarkdownView content={reply.content || ''} preferredLang={locale} />
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </div>
+      <Suspense fallback={<div className="min-h-12" aria-busy="true" />}>
+        <div className="space-y-3">
+          <LazyMarkdownView content={tc.content || ''} preferredLang={locale} />
+          {Array.isArray(tc.reply) && tc.reply.length > 0 ? (
+            <div className="space-y-2 border-t border-line pt-3">
+              <p className="text-xs font-medium text-fg-subtle">{isBroadcast ? '补充说明' : '裁判回复'}</p>
+              {tc.reply.map((reply, index) => (
+                <div key={String(reply._id || index)} className="rounded-md bg-surface-sunken p-3">
+                  <LazyMarkdownView content={reply.content || ''} preferredLang={locale} />
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </Suspense>
     </Panel>
   );
 }
@@ -148,7 +161,9 @@ function ExamAnnouncementsPage() {
                 ]}
               />
             </FormField>
-            <MarkdownEditor name="content" value="" minHeight={150} preferredLang={bs.locale} />
+            <Suspense fallback={<div className="min-h-36 rounded-md border border-line bg-surface-sunken" aria-busy="true" />}>
+              <LazyMarkdownEditor name="content" value="" minHeight={150} preferredLang={bs.locale} />
+            </Suspense>
             <Button type="submit" size="sm" variant="primary">
               <Send />
               发送
@@ -187,31 +202,31 @@ function ExamAnnouncementsPage() {
 function renderExamContestContent(template: string, _data: ExamContestPageData) {
   switch (template) {
     case 'contest_workspace.html':
-      return <ContestWorkspaceContent />;
+      return <LazyContestWorkspaceContent />;
     case 'contest_problemlist.html':
-      return <ContestProblemListPage />;
+      return <LazyContestProblemListPage />;
     case 'exam_announcements.html':
       return <ExamAnnouncementsPage />;
     case 'problem_detail.html':
-      return <ProblemDetailPage />;
+      return <LazyProblemDetailPage />;
     case 'problem_submit.html':
-      return <ProblemSubmitPage />;
+      return <LazyProblemSubmitPage />;
     case 'record_main.html':
-      return <RecordsPage />;
+      return <LazyRecordsPage />;
     case 'contest_scoreboard.html':
-      return <ContestScoreboardPage />;
+      return <LazyContestScoreboardPage />;
     case 'contest_print.html':
-      return <ContestPrintPage />;
+      return <LazyContestPrintPage />;
     case 'record_detail.html':
-      return <RecordDetailPage />;
+      return <LazyRecordDetailPage />;
     case 'discussion_main_or_node.html':
-      return <DiscussionsPage />;
+      return <LazyDiscussionsPage />;
     case 'discussion_detail.html':
-      return <DiscussionDetailPage />;
+      return <LazyDiscussionDetailPage />;
     case 'discussion_create.html':
-      return <DiscussionCreatePage />;
+      return <LazyDiscussionCreatePage />;
     default:
-      return <ContestWorkspaceContent />;
+      return <LazyContestWorkspaceContent />;
   }
 }
 
@@ -219,5 +234,11 @@ export function ExamContestPage() {
   const bs = useBootstrap();
   const data = bs.page.data as ExamContestPageData;
   const template = String(data.examMode?.contentTemplate || 'contest_workspace.html');
-  return <ExamContestShell>{renderExamContestContent(template, data)}</ExamContestShell>;
+  return (
+    <ExamContestShell>
+      <Suspense key={template} fallback={<div className="min-h-48" aria-busy="true" />}>
+        {renderExamContestContent(template, data)}
+      </Suspense>
+    </ExamContestShell>
+  );
 }

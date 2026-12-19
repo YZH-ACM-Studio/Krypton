@@ -99,92 +99,16 @@ export interface JudgeConfig {
 /*  Time / memory parsing & formatting                                 */
 /* ────────────────────────────────────────────────────────────────── */
 
-/** Parse a hydro time string ('1s', '1500ms', '0.5s') → milliseconds, or null. */
-export function parseTimeMS(input: string | number | undefined | null): number | null {
-  if (input == null) return null;
-  if (typeof input === 'number') return Number.isFinite(input) ? input : null;
-  const s = String(input).trim().toLowerCase();
-  if (!s) return null;
-  // Allow bare numbers; default unit ms
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(ms|s|seconds?|secs?)?$/);
-  if (!m) return null;
-  const value = Number.parseFloat(m[1]);
-  if (!Number.isFinite(value)) return null;
-  const unit = m[2] || 'ms';
-  if (unit === 'ms') return Math.round(value);
-  return Math.round(value * 1000);
-}
-
-/** Parse a hydro memory string ('256m', '512k', '1g') → megabytes (float), or null. */
-export function parseMemoryMB(input: string | number | undefined | null): number | null {
-  if (input == null) return null;
-  const s = String(input).trim().toLowerCase();
-  if (!s) return null;
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*([bkmg]|kb|mb|gb)?$/);
-  if (!m) return null;
-  const value = Number.parseFloat(m[1]);
-  if (!Number.isFinite(value)) return null;
-  const unit = m[2] || 'mb';
-  if (unit === 'b') return value / (1024 * 1024);
-  if (unit === 'k' || unit === 'kb') return value / 1024;
-  if (unit === 'g' || unit === 'gb') return value * 1024;
-  return value; // m / mb
-}
-
-/** Format milliseconds as a human-friendly Hydro time string. */
-export function formatTime(ms: number | null | undefined, preferUnit?: 'ms' | 's'): string {
-  if (ms == null || !Number.isFinite(ms)) return '';
-  if (preferUnit === 'ms') return `${Math.round(ms)}ms`;
-  if (preferUnit === 's') return `${(ms / 1000).toString()}s`;
-  if (ms < 1000 || ms % 1000 !== 0) return `${Math.round(ms)}ms`;
-  return `${ms / 1000}s`;
-}
-
-/** Format megabytes as a Hydro memory string. */
-export function formatMemory(mb: number | null | undefined, preferUnit?: 'k' | 'm' | 'g'): string {
-  if (mb == null || !Number.isFinite(mb)) return '';
-  if (preferUnit === 'k') return `${Math.round(mb * 1024)}k`;
-  if (preferUnit === 'g') return `${(mb / 1024).toString()}g`;
-  if (preferUnit === 'm') return `${Math.round(mb)}m`;
-  if (mb >= 1024 && mb % 1024 === 0) return `${mb / 1024}g`;
-  if (mb < 1 && mb > 0) return `${Math.round(mb * 1024)}k`;
-  return `${Math.round(mb)}m`;
-}
-
-/**
- * Split a Hydro time string into `{ value: number, unit: 'ms' | 's' }`
- * for the dual-input picker. Empty/invalid → `{ value: '', unit: 's' }`.
- */
-export function splitTime(input: string | number | undefined | null): { value: string; unit: 'ms' | 's' } {
-  if (typeof input === 'number') return { value: String(input), unit: 'ms' };
-  if (!input) return { value: '', unit: 's' };
-  const s = String(input).trim().toLowerCase();
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(ms|s)?$/);
-  if (!m) return { value: '', unit: 's' };
-  const unit = m[2] === 'ms' || (!m[2] && Number.isSafeInteger(Number(m[1]))) ? 'ms' : 's';
-  return { value: m[1], unit };
-}
-
-/** Split a Hydro memory string into `{ value, unit: 'k'|'m'|'g' }`. */
-export function splitMemory(input: string | number | undefined | null): { value: string; unit: 'k' | 'm' | 'g' } {
-  if (typeof input === 'number') return { value: String(input), unit: 'm' };
-  if (!input) return { value: '', unit: 'm' };
-  const s = String(input).trim().toLowerCase();
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*([bkmg]|kb|mb|gb)?$/);
-  if (!m) return { value: '', unit: 'm' };
-  const unit = m[2] === 'k' || m[2] === 'kb' ? 'k' : m[2] === 'g' || m[2] === 'gb' ? 'g' : 'm';
-  return { value: m[1], unit };
-}
-
-export function joinTime(value: string, unit: 'ms' | 's'): string | undefined {
-  if (!value.trim()) return undefined;
-  return `${value}${unit}`;
-}
-
-export function joinMemory(value: string, unit: 'k' | 'm' | 'g'): string | undefined {
-  if (!value.trim()) return undefined;
-  return `${value}${unit}`;
-}
+export {
+  formatMemory,
+  formatTime,
+  joinMemory,
+  joinTime,
+  parseMemoryMB,
+  parseTimeMS,
+  splitMemory,
+  splitTime,
+} from './judge-limits';
 
 /* ────────────────────────────────────────────────────────────────── */
 /*  Parsing                                                           */

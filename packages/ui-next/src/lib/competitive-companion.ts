@@ -15,7 +15,7 @@
  */
 
 import { fetchHydroResponse, readHydroResponseError } from './error-presenter';
-import { parseMemoryMB, parseTimeMS } from './judge-config';
+import { parseMemoryMB, parseTimeMS } from './judge-limits';
 import { extractSamples } from './samples';
 
 export const CPH_PORT = 27121;
@@ -195,13 +195,13 @@ function withTrailingNewline(text: string): string {
 
 export function companionTimeLimitMs(value: unknown, fallback = 1000): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
-  const parsed = parseTimeMS(value == null ? null : String(value));
-  return parsed && parsed > 0 ? parsed : fallback;
+  const parsed = parseTimeMS(value);
+  return parsed && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
 export function companionMemoryLimitMb(value: unknown, fallback = 256): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.max(1, Math.floor(value));
-  const parsed = parseMemoryMB(value == null ? null : String(value));
+  const parsed = parseMemoryMB(value);
   return parsed && parsed > 0 ? Math.max(1, Math.floor(parsed)) : fallback;
 }
 

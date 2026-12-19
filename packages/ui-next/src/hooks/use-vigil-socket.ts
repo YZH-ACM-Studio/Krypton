@@ -28,8 +28,13 @@
  * `/api/admin/vigil/dashboard-token` endpoint used by lib/vigil-api.ts.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchHydroResponse } from '@/lib/error-presenter';
-import type { VigilEventSeverity, VigilStudentStatus } from '@/lib/vigil-api';
+import {
+  getVigilDashboardCredentials,
+  isAbortError,
+  VigilOfflineError,
+  type VigilEventSeverity,
+  type VigilStudentStatus,
+} from '@/lib/vigil-api';
 
 /* ─── Message types ────────────────────────────────────────────────────── */
 
@@ -45,6 +50,8 @@ export interface SnapshotMsg {
 interface ApprovalRequestMsg {
   type: 'approval_request';
   approval: unknown;
+  oj_contest_id?: string;
+  contestId?: string;
 }
 
 interface ApprovalResolvedMsg {
@@ -52,6 +59,8 @@ interface ApprovalResolvedMsg {
   approvalId: string;
   status: 'approved' | 'rejected';
   sessionId: string | null;
+  oj_contest_id?: string;
+  contestId?: string;
 }
 
 interface SessionLifecycleMsg {
@@ -209,8 +218,15 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
     if (!enabled) return undefined;
     let cancelled = false;
     let opened = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    function isTerminalCredentialFailure(error: unknown): boolean {
+      return error instanceof VigilOfflineError && (error.reason === 'not_configured' || error.reason === 'auth_error');
+    }
 
     function retry() {
+      if (cancelled || signal.aborted) return;
       const backoff = Math.min(1000 * 2 ** reconnectAttempt.current, 30_000);
       reconnectAttempt.current += 1;
       reconnectTimer.current = setTimeout(connect, backoff);
@@ -218,14 +234,13 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
 
     async function connect() {
       try {
-        const tk = await fetchHydroResponse('/api/admin/vigil/dashboard-token', { credentials: 'include' })
-          .then((r) => r.json() as Promise<{ token: string; vigilWsUrl: string }>);
-        if (cancelled) return;
+        const tk = await getVigilDashboardCredentials(signal);
+        if (cancelled || signal.aborted) return;
         const url = `${tk.vigilWsUrl}?token=${encodeURIComponent(tk.token)}`;
         const ws = new WebSocket(url);
         wsRef.current = ws;
         ws.onopen = () => {
-          if (cancelled) return;
+          if (cancelled || signal.aborted) return;
           setConnected(true);
           reconnectAttempt.current = 0;
           if (subscriptionRef.current) sendSubscription(subscriptionRef.current);
@@ -233,12 +248,12 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
           opened = true;
         };
         ws.onclose = () => {
-          if (cancelled) return;
+          if (cancelled || signal.aborted) return;
           setConnected(false);
           retry();
         };
         ws.onmessage = (ev) => {
-          if (cancelled) return;
+          if (cancelled || signal.aborted) return;
           let msg: VigilEventMessage;
           try {
             msg = JSON.parse(ev.data) as VigilEventMessage;
@@ -250,15 +265,29 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
           handlers.current.onMessage?.(msg);
         };
       } catch (error) {
-        if (cancelled) return;
-        console.error('[vigil] 监考连接建立失败，将重试', { attempt: reconnectAttempt.current + 1, reason: error instanceof Error ? error.name : 'unknown' });
+        if (cancelled || signal.aborted || isAbortError(error)) return;
+        if (isTerminalCredentialFailure(error)) {
+          console.error('[vigil] 监考连接已停止自动重连', {
+            reason: error instanceof VigilOfflineError ? error.reason : 'terminal',
+            status: error instanceof VigilOfflineError ? error.status : undefined,
+          });
+          return;
+        }
+        console.error('[vigil] 监考连接建立失败，将重试', {
+          attempt: reconnectAttempt.current + 1,
+          reason: error instanceof VigilOfflineError ? error.reason : error instanceof Error ? error.name : 'unknown',
+        });
         retry();
       }
     }
-    connect();
+    void connect();
     return () => {
       cancelled = true;
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+      controller.abort();
+      if (reconnectTimer.current) {
+        clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
       wsRef.current?.close();
       wsRef.current = null;
     };

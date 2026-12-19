@@ -9,19 +9,36 @@ import {
   readSource,
 } from '../helpers.ts';
 
+const ANNOUNCE_SHARED = 'src/pages/announcement/shared.tsx';
+const ANNOUNCE_LIST = 'src/pages/announcement/index.tsx';
+const ANNOUNCE_DETAIL = 'src/pages/announcement/detail.tsx';
+const ANNOUNCE_ADMIN_LIST = 'src/pages/announcement/admin-list.tsx';
+const ANNOUNCE_ADMIN_EDITOR = 'src/pages/announcement/admin-editor.tsx';
+const ANNOUNCE_ADMIN_CATEGORIES = 'src/pages/announcement/admin-categories.tsx';
+const ANNOUNCE_CATEGORY_DIALOG = 'src/pages/announcement/category-editor-dialog.tsx';
+
+const ANNOUNCE_ADMIN_FILES = [
+  ANNOUNCE_ADMIN_LIST,
+  ANNOUNCE_ADMIN_EDITOR,
+  ANNOUNCE_ADMIN_CATEGORIES,
+  ANNOUNCE_CATEGORY_DIALOG,
+] as const;
+
 const LANE_FILES = [
   'src/pages/admin-collect/index.tsx',
-  'src/pages/announcement/index.tsx',
+  ANNOUNCE_SHARED,
+  ANNOUNCE_LIST,
+  ANNOUNCE_DETAIL,
+  ...ANNOUNCE_ADMIN_FILES,
 ] as const;
 
 const COLLECT = 'src/pages/admin-collect/index.tsx';
-const ANNOUNCE = 'src/pages/announcement/index.tsx';
 const MODULE_WORKSPACE = 'src/components/management/module-workspace.tsx';
 
 const ADMIN_ANNOUNCE_PAGES = [
-  'AdminAnnounceListPage',
-  'AdminAnnounceEditorPage',
-  'AdminAnnounceCategoriesPage',
+  { name: 'AdminAnnounceListPage', file: ANNOUNCE_ADMIN_LIST },
+  { name: 'AdminAnnounceEditorPage', file: ANNOUNCE_ADMIN_EDITOR },
+  { name: 'AdminAnnounceCategoriesPage', file: ANNOUNCE_ADMIN_CATEGORIES },
 ] as const;
 
 const SAVE_FORM_OPERATIONS = ['delete', 'archive', 'close', 'reopen'] as const;
@@ -118,9 +135,8 @@ function lastTableOpen(source: string, before: number): string {
   return found;
 }
 
-function adminAnnounceSource(source: string): string {
-  const start = source.indexOf('export function AdminAnnounceListPage');
-  return start < 0 ? '' : source.slice(start);
+function adminAnnounceSource(): string {
+  return ANNOUNCE_ADMIN_FILES.map((file) => readSource(file)).join('\n');
 }
 
 /** 只认控件自己的 className。contentClassName 里的 min-h-10 只抬高选项，不算触发器。 */
@@ -149,12 +165,24 @@ describe('m04 collection administration and announcements', () => {
     });
   });
 
-  it('页面结构 announcement/index.tsx', () => {
-    expectPageStructure(ANNOUNCE, {
-      widths: ['wide', 'prose'],
+  it('页面结构 announcement 模块', () => {
+    expectPageStructure(ANNOUNCE_LIST, {
+      widths: ['wide'],
       workspace: 'forbidden',
-      minPageHeaders: 2,
+      minPageHeaders: 1,
     });
+    expectPageStructure(ANNOUNCE_DETAIL, {
+      widths: ['prose'],
+      workspace: 'forbidden',
+      minPageHeaders: 1,
+    });
+    for (const file of [ANNOUNCE_SHARED, ...ANNOUNCE_ADMIN_FILES]) {
+      expectPageStructure(file, {
+        widths: [],
+        workspace: 'forbidden',
+        minPageHeaders: 0,
+      });
+    }
   });
 
   it.each(SAVE_FORM_OPERATIONS)('管理端保存表单不提交 value="%s"', (operation) => {
@@ -227,7 +255,7 @@ describe('m04 collection administration and announcements', () => {
   });
 
   it('学生列表 AnnounceListPage 使用 Page width="wide" 与 PageHeader', () => {
-    const body = functionBody(readSource(ANNOUNCE), 'AnnounceListPage');
+    const body = functionBody(readSource(ANNOUNCE_LIST), 'AnnounceListPage');
     expect(body.length).toBeGreaterThan(0);
     expect(body).toMatch(/<Page\b[^>]+width="wide"/);
     expect(body).toMatch(/<PageHeader\b/);
@@ -237,7 +265,7 @@ describe('m04 collection administration and announcements', () => {
   });
 
   it('学生详情 AnnounceDetailPage 使用 Page width="prose" 与 PageHeader', () => {
-    const body = functionBody(readSource(ANNOUNCE), 'AnnounceDetailPage');
+    const body = functionBody(readSource(ANNOUNCE_DETAIL), 'AnnounceDetailPage');
     expect(body.length).toBeGreaterThan(0);
     expect(body).toMatch(/<Page\b[^>]+width="prose"/);
     expect(body).toMatch(/<PageHeader\b/);
@@ -249,9 +277,8 @@ describe('m04 collection administration and announcements', () => {
   it('三个管理页保持 AdminPage', () => {
     // 既有契约要求恰好三个 ModuleWorkspace；ModuleWorkspace 内部渲染 AdminPage。
     expect(readSource(MODULE_WORKSPACE)).toMatch(/<AdminPage\b/);
-    const src = readSource(ANNOUNCE);
-    for (const name of ADMIN_ANNOUNCE_PAGES) {
-      const body = functionBody(src, name);
+    for (const { name, file } of ADMIN_ANNOUNCE_PAGES) {
+      const body = functionBody(readSource(file), name);
       expect(body.length, name).toBeGreaterThan(0);
       expect(body, name).toMatch(/<ModuleWorkspace\b/);
       expect(body, name).not.toMatch(/<Page(?=[\s>])/);
@@ -260,13 +287,13 @@ describe('m04 collection administration and announcements', () => {
   });
 
   it('公告管理的三个下拉选项至少 40px 高', () => {
-    const admin = adminAnnounceSource(readSource(ANNOUNCE));
+    const admin = adminAnnounceSource();
     expect(admin.length).toBeGreaterThan(0);
     expect(countMatches(admin, /contentClassName="\[&_\[role=option\]\]:min-h-10"/g)).toBe(3);
   });
 
   it('公告管理控件至少 40px 高', () => {
-    const admin = adminAnnounceSource(readSource(ANNOUNCE));
+    const admin = adminAnnounceSource();
     expect(admin.length).toBeGreaterThan(0);
     // 编辑 / 置顶 / 删除是 TableAction（默认约 28px），输入框和下拉触发器同样要到 40px。
     // 每类必须全部带上，不能各页只留一处 min-h-10。

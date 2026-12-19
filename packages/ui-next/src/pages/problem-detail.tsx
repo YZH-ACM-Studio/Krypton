@@ -66,8 +66,17 @@ import {
   type PracticeIntegrityPageContext,
 } from '@/lib/practice-integrity';
 import { companionProblemName } from '@/lib/competitive-companion';
+import {
+  formatHumanMemory,
+  formatHumanTime,
+  formatLimitRange,
+  parseMemoryMB,
+  parseTimeMS,
+} from '@/lib/judge-limits';
 import { extractSamples, type SampleCase } from '@/lib/samples';
 import { readAntiAiMarkerClientView, type AntiAiMarkerClientMarker } from '@/lib/anti-ai-marker';
+
+export { formatLimitRange };
 
 const KryptonIDE = lazy(() => import('@/components/krypton-ide').then((mod) => ({ default: mod.KryptonIDE })));
 
@@ -339,25 +348,10 @@ function NoTestdataWarning() {
   );
 }
 
-function formatMemory(kb: number | undefined): string {
+function formatRecordMemoryKB(kb: number | undefined): string {
   if (!kb) return '—';
   if (kb >= 1024) return `${(kb / 1024).toFixed(0)} MB`;
   return `${kb} KB`;
-}
-
-function formatTime(ms: number | undefined | null): string {
-  if (!ms) return '—';
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${ms} ms`;
-}
-
-export function formatLimitRange(min: number | null | undefined, max: number | null | undefined, unit: string): string {
-  const lower = typeof min === 'number' && Number.isFinite(min) ? min : undefined;
-  const upper = typeof max === 'number' && Number.isFinite(max) ? max : undefined;
-  if (lower != null && upper != null && lower !== upper) return `${lower}\u2013${upper} ${unit}`;
-  const single = lower ?? upper;
-  if (single == null) return '';
-  return `${single} ${unit}`;
 }
 
 function buildUrlWithQuery(baseUrl: string, params: Record<string, unknown>) {
@@ -756,14 +750,14 @@ function organizeAllowedLangs(ids: string[]): LangGroup[] {
 function LimitsSection({ config }: { config: ProblemConfig }) {
   if (typeof config === 'string' || !config) return null;
 
-  const timeMin = parseConfigTimeMS(config.timeMin);
-  const timeMax = parseConfigTimeMS(config.timeMax);
-  const memMin = parseConfigMemoryMB(config.memoryMin);
-  const memMax = parseConfigMemoryMB(config.memoryMax);
+  const timeMin = parseTimeMS(config.timeMin);
+  const timeMax = parseTimeMS(config.timeMax);
+  const memMin = parseMemoryMB(config.memoryMin);
+  const memMax = parseMemoryMB(config.memoryMax);
   const langs: string[] = config.langs || [];
 
-  const baseTimeMs = parseConfigTimeMS(config.time);
-  const baseMemMb = parseConfigMemoryMB(config.memory);
+  const baseTimeMs = parseTimeMS(config.time);
+  const baseMemMb = parseMemoryMB(config.memory);
   const displayTimeMin = baseTimeMs ?? timeMin;
   const displayTimeMax = baseTimeMs ?? timeMax ?? timeMin;
   const displayMemMin = baseMemMb ?? memMin;
@@ -792,7 +786,7 @@ function LimitsSection({ config }: { config: ProblemConfig }) {
           <div>
             <p className="text-2xs text-fg-subtle">时间</p>
             <p className="font-mono text-xs font-medium tabular">
-              {hasTimeVariation ? `${formatTime(displayTimeMin)} — ${formatTime(displayTimeMax)}` : formatTime(displayTimeMax ?? displayTimeMin)}
+              {hasTimeVariation ? `${formatHumanTime(displayTimeMin)} — ${formatHumanTime(displayTimeMax)}` : formatHumanTime(displayTimeMax ?? displayTimeMin)}
             </p>
           </div>
         </div>
@@ -802,8 +796,8 @@ function LimitsSection({ config }: { config: ProblemConfig }) {
             <p className="text-2xs text-fg-subtle">内存</p>
             <p className="font-mono text-xs font-medium tabular">
               {hasMemoryVariation
-                ? `${formatConfigMemory(displayMemMin)} — ${formatConfigMemory(displayMemMax)}`
-                : formatConfigMemory(displayMemMax ?? displayMemMin)}
+                ? `${formatHumanMemory(displayMemMin)} — ${formatHumanMemory(displayMemMax)}`
+                : formatHumanMemory(displayMemMax ?? displayMemMin)}
             </p>
           </div>
         </div>
@@ -881,49 +875,6 @@ function AllowedLangs({ ids }: { ids: string[] }) {
       })}
     </div>
   );
-}
-
-/** Parse a Hydro time string ('1s', '1500ms') → milliseconds; tolerant. */
-function parseConfigTimeMS(input: unknown): number | null {
-  if (input == null) return null;
-  if (typeof input === 'number' && Number.isFinite(input)) return input;
-  const s = String(input).trim().toLowerCase();
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(ms|s)?$/);
-  if (!m) return null;
-  const v = Number.parseFloat(m[1]);
-  if (!Number.isFinite(v)) return null;
-  return m[2] === 'ms' || !m[2] ? Math.round(v) : Math.round(v * 1000);
-}
-
-function parseConfigMemoryMB(input: unknown): number | null {
-  if (input == null) return null;
-  if (typeof input === 'number' && Number.isFinite(input)) return input;
-  const s = String(input).trim().toLowerCase();
-  const m = s.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))\s*([bkmg]|kb|mb|gb)?$/);
-  if (!m) return null;
-  const v = Number.parseFloat(m[1]);
-  if (!Number.isFinite(v)) return null;
-  const u = m[2] || 'mb';
-  if (u === 'b') return v / (1024 * 1024);
-  if (u === 'k' || u === 'kb') return v / 1024;
-  if (u === 'g' || u === 'gb') return v * 1024;
-  return v;
-}
-
-function formatHumanTime(ms: number): string {
-  if (ms < 1000 || ms % 1000 !== 0) return `${Math.round(ms)}ms`;
-  return `${ms / 1000}s`;
-}
-
-function formatHumanMemory(mb: number): string {
-  if (mb >= 1024 && mb % 1024 === 0) return `${mb / 1024}GB`;
-  if (mb < 1) return `${Math.round(mb * 1024)}KB`;
-  return `${Math.round(mb)}MB`;
-}
-
-function formatConfigMemory(mb: number | undefined | null): string {
-  if (mb == null || !Number.isFinite(mb)) return '—';
-  return formatHumanMemory(mb);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1027,7 +978,7 @@ function IdeRecordsPanelBodyImpl({
                 <td className="whitespace-nowrap px-3 py-1.5 text-fg">{getLangEntry(r.lang).label}</td>
                 <td className="px-3 py-1.5 text-right font-mono tabular">{r.score ?? '—'}</td>
                 <td className="px-3 py-1.5 text-right font-mono tabular">{r.time != null ? `${r.time} ms` : '—'}</td>
-                <td className="px-3 py-1.5 text-right font-mono tabular">{r.memory != null ? formatMemory(r.memory) : '—'}</td>
+                <td className="px-3 py-1.5 text-right font-mono tabular">{r.memory != null ? formatRecordMemoryKB(r.memory) : '—'}</td>
                 <td className="whitespace-nowrap px-3 py-1.5 text-fg-subtle">{formatRecordTimestamp(r.timestamp)}</td>
                 <td className="px-3 py-1.5">
                   {teamCodeReadOnly ? (
@@ -1230,14 +1181,14 @@ export function ProblemDetailPage() {
   const ctdocs: RelatedContestDoc[] = data.ctdocs || EMPTY_RELATED_CONTESTS;
   const htdocs: RelatedContestDoc[] = data.htdocs || EMPTY_RELATED_CONTESTS;
   const rate = nSubmit > 0 ? Math.round((nAccept / nSubmit) * 100) : 0;
-  const canonicalTimeMs = parseConfigTimeMS(config.time);
+  const canonicalTimeMs = parseTimeMS(config.time);
   const headerTimeLimit = canonicalTimeMs != null
-    ? formatTime(canonicalTimeMs)
-    : formatLimitRange(parseConfigTimeMS(config.timeMin), parseConfigTimeMS(config.timeMax), 'ms') || '—';
-  const canonicalMemoryMb = parseConfigMemoryMB(config.memory);
+    ? formatHumanTime(canonicalTimeMs)
+    : formatLimitRange(parseTimeMS(config.timeMin), parseTimeMS(config.timeMax), 'ms') || '—';
+  const canonicalMemoryMb = parseMemoryMB(config.memory);
   const headerMemoryLimit = canonicalMemoryMb != null
-    ? formatConfigMemory(canonicalMemoryMb)
-    : formatLimitRange(parseConfigMemoryMB(config.memoryMin), parseConfigMemoryMB(config.memoryMax), 'MB') || '—';
+    ? formatHumanMemory(canonicalMemoryMb)
+    : formatLimitRange(parseMemoryMB(config.memoryMin), parseMemoryMB(config.memoryMax), 'MB') || '—';
 
   /* ── Contest mode ── */
   const tdoc: ContestDoc | null = data.tdoc || null;
@@ -1400,8 +1351,8 @@ export function ProblemDetailPage() {
     const extracted = extractSamples(content);
     return extracted.length ? extracted : EMPTY_SAMPLES;
   }, [content, structuredStatement]);
-  const companionTimeMs = parseConfigTimeMS(config.time) ?? parseConfigTimeMS(config.timeMin) ?? 1000;
-  const companionMemoryMb = Math.max(1, Math.floor(parseConfigMemoryMB(config.memory) ?? parseConfigMemoryMB(config.memoryMin) ?? 256));
+  const companionTimeMs = parseTimeMS(config.time) ?? parseTimeMS(config.timeMin) ?? 1000;
+  const companionMemoryMb = Math.max(1, Math.floor(parseMemoryMB(config.memory) ?? parseMemoryMB(config.memoryMin) ?? 256));
   const companionName = companionProblemName(String(pid), baseTitle);
   const companionGroup = inContest && tdoc?.title ? `Krypton - ${tdoc.title}` : 'Krypton';
   const companionUrl = typeof window === 'undefined' ? problemUrl : window.location.href;

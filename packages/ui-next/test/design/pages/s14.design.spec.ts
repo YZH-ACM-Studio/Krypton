@@ -7,8 +7,24 @@ import {
   readSource,
 } from '../helpers.ts';
 
+const ACCOUNT_SHELL = 'src/pages/user-account-shell.tsx';
+const ACCOUNT_SETTINGS = 'src/pages/user-account-settings-page.tsx';
+const ACCOUNT_SECURITY = 'src/pages/user-account.tsx';
+const ACCOUNT_SECURITY_ENTRY = 'src/pages/user-account-security-page.tsx';
+const ACCOUNT_MESSAGES = 'src/pages/user-account-messages-page.tsx';
+const ACCOUNT_FILES_PAGE = 'src/pages/user-account-files-page.tsx';
+
+const ACCOUNT_FILES = [
+  ACCOUNT_SHELL,
+  ACCOUNT_SETTINGS,
+  ACCOUNT_SECURITY,
+  ACCOUNT_SECURITY_ENTRY,
+  ACCOUNT_MESSAGES,
+  ACCOUNT_FILES_PAGE,
+] as const;
+
 const LANE_FILES = [
-  'src/pages/user-account.tsx',
+  ...ACCOUNT_FILES,
   'src/pages/user-account-settings.ts',
   'src/pages/messages/panel.tsx',
   'src/pages/messages/thread.tsx',
@@ -18,7 +34,6 @@ const LANE_FILES = [
   'src/pages/messages/content.tsx',
 ] as const;
 
-const ACCOUNT = 'src/pages/user-account.tsx';
 const PANEL = 'src/pages/messages/panel.tsx';
 const CONVERSATION_LIST = 'src/pages/messages/conversation-list.tsx';
 
@@ -53,32 +68,44 @@ describe('s14 user account and messages', () => {
     expectExplicitButtonVariants([...LANE_FILES]);
   });
 
-  it('页面结构 user-account.tsx', () => {
-    expectPageStructure(ACCOUNT, {
+  it('页面结构 user-account-shell.tsx 与各子页', () => {
+    expectPageStructure(ACCOUNT_SHELL, {
       widths: ['wide', 'form'],
       workspace: 'forbidden',
       minPageHeaders: 1,
     });
+    for (const file of [ACCOUNT_SETTINGS, ACCOUNT_SECURITY, ACCOUNT_MESSAGES, ACCOUNT_FILES_PAGE]) {
+      expectPageStructure(file, {
+        widths: [],
+        workspace: 'forbidden',
+        minPageHeaders: 0,
+      });
+    }
   });
 
   it('账户设置顶栏在窄宽度下横向滚动，页签不被裁掉', () => {
-    expect(readSource(ACCOUNT)).toMatch(/\boverflow-x-auto\b/);
+    expect(readSource(ACCOUNT_SHELL)).toMatch(/\boverflow-x-auto\b/);
   });
 
   it('账户设置主列铺满页面，不再收成 max-w-3xl', () => {
-    expect(readSource(ACCOUNT)).not.toMatch(/\bmax-w-3xl\b/);
+    for (const file of ACCOUNT_FILES) {
+      expect(readSource(file), file).not.toMatch(/\bmax-w-3xl\b/);
+    }
   });
 
   it('大屏设置表单按三列排布', () => {
-    expect(readSource(ACCOUNT)).toMatch(/\blg:grid-cols-3\b/);
+    expect(readSource(ACCOUNT_SECURITY)).toMatch(/\blg:grid-cols-3\b/);
   });
 
   it('设置页的操作行和页脚允许换行，避免窄屏挤出视口', () => {
-    expect(readSource(ACCOUNT)).toMatch(/\bflex-wrap\b/);
+    expect(readSource(ACCOUNT_SETTINGS)).toMatch(/\bflex-wrap\b/);
+    expect(readSource(ACCOUNT_SECURITY)).toMatch(/\bflex-wrap\b/);
   });
 
   it('设置页不再使用 200px 标签列加剩余内容列的旧网格', () => {
-    expect(readSource(ACCOUNT)).not.toContain('sm:grid-cols-[200px_1fr]');
+    for (const file of ACCOUNT_FILES) {
+      expect(readSource(file), file).not.toContain('sm:grid-cols-[200px_1fr]');
+    }
   });
 
   it('长最后一条消息的预览带 truncate，且不靠该类名查找节点', () => {
@@ -120,7 +147,7 @@ describe('s14 user account and messages', () => {
   });
 
   it('把 StudentIdentityCard 换成 Panel 与 DescriptionList', () => {
-    const body = functionBody(readSource(ACCOUNT), 'StudentIdentityCard');
+    const body = functionBody(readSource(ACCOUNT_SETTINGS), 'StudentIdentityCard');
     expect(body.length).toBeGreaterThan(0);
     expect(body).toMatch(/<Panel(?=[\s>/])/);
     expect(body).toMatch(/<DescriptionList(?=[\s>/])/);

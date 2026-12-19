@@ -22,7 +22,6 @@ const loadAdmin = () => import('@/pages/admin');
 const loadAdminAccounts = () => import('@/pages/admin-accounts');
 const loadAdminCollect = () => import('@/pages/admin-collect');
 const loadAdminTasks = () => import('@/pages/admin-tasks');
-const loadAnnouncement = () => import('@/pages/announcement');
 const loadAuth = () => import('@/pages/auth');
 const loadBasicObjectiveEditors = () => import('@/pages/basic-objective-editors');
 const loadBlog = () => import('@/pages/blog');
@@ -73,11 +72,11 @@ const AdminTasksListPage = lazyPage(loadAdminTasks, 'AdminTasksListPage');
 const AdminTasksScoresPage = lazyPage(loadAdminTasks, 'AdminTasksScoresPage');
 const AdminTasksSettingsPage = lazyPage(loadAdminTasks, 'AdminTasksSettingsPage');
 const AdminTasksStatsPage = lazyPage(loadAdminTasks, 'AdminTasksStatsPage');
-const AdminAnnounceCategoriesPage = lazyPage(loadAnnouncement, 'AdminAnnounceCategoriesPage');
-const AdminAnnounceEditorPage = lazyPage(loadAnnouncement, 'AdminAnnounceEditorPage');
-const AdminAnnounceListPage = lazyPage(loadAnnouncement, 'AdminAnnounceListPage');
-const AnnounceDetailPage = lazyPage(loadAnnouncement, 'AnnounceDetailPage');
-const AnnounceListPage = lazyPage(loadAnnouncement, 'AnnounceListPage');
+const AdminAnnounceCategoriesPage = lazyPage(() => import('@/pages/announcement/admin-categories'), 'AdminAnnounceCategoriesPage');
+const AdminAnnounceEditorPage = lazyPage(() => import('@/pages/announcement/admin-editor'), 'AdminAnnounceEditorPage');
+const AdminAnnounceListPage = lazyPage(() => import('@/pages/announcement/admin-list'), 'AdminAnnounceListPage');
+const AnnounceDetailPage = lazyPage(() => import('@/pages/announcement/detail'), 'AnnounceDetailPage');
+const AnnounceListPage = lazyPage(() => import('@/pages/announcement'), 'AnnounceListPage');
 const ChangeMailSentPage = lazyPage(loadAuth, 'ChangeMailSentPage');
 const LoginPage = lazyPage(loadAuth, 'LoginPage');
 const LogoutPage = lazyPage(loadAuth, 'LogoutPage');
@@ -211,7 +210,10 @@ const StudentSetsPage = lazyPage(() => import('@/pages/problem-sets/list'), 'Stu
 const SetWorkspacePage = lazyPage(() => import('@/pages/set-workspace/page'), 'SetWorkspacePage');
 const UserDetailPage = lazyPage(() => import('@/pages/user'), 'UserDetailPage');
 const UserSolutionsPage = lazyPage(() => import('@/pages/user-solutions'), 'UserSolutionsPage');
-const UserAccountPage = lazyPage(() => import('@/pages/user-account'), 'UserAccountPage');
+const UserFilesPage = lazyPage(() => import('@/pages/user-account-files-page'), 'UserFilesPage');
+const UserMessagesPage = lazyPage(() => import('@/pages/user-account-messages-page'), 'UserMessagesPage');
+const UserSecurityPage = lazyPage(() => import('@/pages/user-account-security-page'), 'UserSecurityPage');
+const UserSettingsPage = lazyPage(() => import('@/pages/user-account-settings-page'), 'UserSettingsPage');
 const AdminUserbindGroupDetailPage = lazyPage(loadUserbind, 'AdminUserbindGroupDetailPage');
 const AdminUserbindGroupsPage = lazyPage(loadUserbind, 'AdminUserbindGroupsPage');
 const AdminUserbindOverviewPage = lazyPage(loadUserbind, 'AdminUserbindOverviewPage');
@@ -351,11 +353,11 @@ const PAGE_MAP: Record<string, PageComponent> = {
   // User pages
   'user_detail.html': UserDetailPage,
   'user_solutions.html': UserSolutionsPage,
-  'home_security.html': UserAccountPage,
-  'home_settings.html': UserAccountPage,
+  'home_security.html': UserSecurityPage,
+  'home_settings.html': UserSettingsPage,
   'home_domain.html': DomainsPage,
-  'home_messages.html': UserAccountPage,
-  'home_files.html': UserAccountPage,
+  'home_messages.html': UserMessagesPage,
+  'home_files.html': UserFilesPage,
 
   // Domain admin
   'domain_create.html': DomainCreatePage,

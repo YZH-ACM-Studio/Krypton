@@ -14,7 +14,7 @@ import { collectFileHref, parseCollectDetailPayload } from '../src/pages/collect
 import { CourseDetailPage } from '../src/pages/course/detail';
 import { DiscussionDetailPage } from '../src/pages/discussions';
 import { TeamBatchStudentPage } from '../src/pages/team-batch/student';
-import { UserAccountPage } from '../src/pages/user-account';
+import { UserSecurityPage } from '../src/pages/user-account-security-page';
 import { UserBindClaimPage } from '../src/pages/userbind';
 
 function makeBootstrap(templateName: string, data: unknown, overrides: Partial<KryptonBootstrap> = {}): KryptonBootstrap {
@@ -186,7 +186,7 @@ describe('s5.4, S5.5, and S5.6 student/account guards', () => {
     window.history.replaceState(null, '', '/d/schoolA/home/security');
     render(
       <BootstrapProvider bootstrap={makeBootstrap('home_security.html', { sessions: [] })}>
-        <UserAccountPage />
+        <UserSecurityPage />
       </BootstrapProvider>,
     );
     expect(screen.getByRole('link', { name: '删除账号' }).getAttribute('href')).toBe('/d/schoolA/user/delete');

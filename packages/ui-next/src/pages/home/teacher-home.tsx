@@ -1,4 +1,4 @@
-import { teachPath } from '@hydrooj/common';
+import { isRecord, parseTeachType, teachPath } from '@hydrooj/common';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ChevronRight, Plus } from 'lucide-react';
 import { AnnouncementHomeBlock } from '@/components/announcement-home-block';
@@ -14,7 +14,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { useExamNow } from '@/lib/exam-server-clock';
 import { getJson, teachApi } from '@/pages/teach/api';
 import { parseTeachCourseListPayload, type TeachCourseListPayload, type TeachCourseRow } from '@/pages/teach/courses';
-import { parseTeachListPayload, type TeachListRow } from '@/pages/teach/model';
+import type { TeachListRow } from '@/pages/teach/model';
 import { teachSetTypeLabel } from '@/pages/teach/shared-preview-dialog';
 
 const SETS_FAILED = '题目集列表暂时不能查看。';
@@ -30,8 +30,13 @@ const NOT_STARTED = '\u2014';
 
 type SetStatus = 'running' | 'upcoming';
 
+type HomeSetRowSummary = Pick<
+  TeachListRow,
+  'type' | 'id' | 'rule' | 'title' | 'status' | 'beginAt' | 'endAt' | 'participantCount'
+>;
+
 interface HomeSetRow {
-  row: TeachListRow;
+  row: HomeSetRowSummary;
   beginMs: number;
   endMs: number | null;
 }
@@ -42,6 +47,10 @@ interface HomeSetList {
 }
 
 type Load<T> = { status: 'loading' } | { status: 'ready'; data: T } | { status: 'error'; message: string };
+
+function isAbortError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && error.name === 'AbortError';
+}
 
 function visibleError(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim() !== '') return error.message;
@@ -60,13 +69,17 @@ function optionalMs(value: string | null, label: string): number | null {
   return requireMs(value, label);
 }
 
-function listPath(status: SetStatus, page: number): string {
-  const params = new URLSearchParams({ scope: 'mine', status });
-  if (page > 1) params.set('page', String(page));
+function listPath(status: SetStatus, limit: number): string {
+  const params = new URLSearchParams({
+    view: 'home',
+    scope: 'mine',
+    status,
+    limit: String(limit),
+  });
   return teachApi.list(params);
 }
 
-function timedRow(row: TeachListRow, status: SetStatus): HomeSetRow {
+function timedRow(row: HomeSetRowSummary, status: SetStatus): HomeSetRow {
   if (row.status !== status) throw new TypeError(`teacher_home_status_mismatch:${row.id}`);
   return {
     row,
@@ -75,72 +88,122 @@ function timedRow(row: TeachListRow, status: SetStatus): HomeSetRow {
   };
 }
 
-function readPageCount(pageCount: number): number {
-  if (!Number.isSafeInteger(pageCount) || pageCount < 1) throw new TypeError(`teacher_home_page_count_invalid:${pageCount}`);
-  return pageCount;
+function parseHomeSetRow(raw: unknown, index: number, expectedStatus: SetStatus): HomeSetRow {
+  if (!isRecord(raw)) throw new TypeError(`teacher_home_row_invalid:${index}`);
+  const type = parseTeachType(raw.type);
+  if (typeof raw.id !== 'string' || raw.id === '') throw new TypeError(`teacher_home_id_invalid:${index}`);
+  if (typeof raw.rule !== 'string') throw new TypeError(`teacher_home_rule_invalid:${raw.id}`);
+  if (typeof raw.title !== 'string') throw new TypeError(`teacher_home_title_invalid:${raw.id}`);
+  if (raw.status !== expectedStatus) throw new TypeError(`teacher_home_status_mismatch:${raw.id}`);
+  if (raw.beginAt !== null && typeof raw.beginAt !== 'string') throw new TypeError(`teacher_home_begin_invalid:${raw.id}`);
+  if (raw.endAt !== null && typeof raw.endAt !== 'string') throw new TypeError(`teacher_home_end_invalid:${raw.id}`);
+  if (typeof raw.participantCount !== 'number' || !Number.isSafeInteger(raw.participantCount) || raw.participantCount < 0) {
+    throw new TypeError(`teacher_home_participants_invalid:${raw.id}`);
+  }
+  return timedRow(
+    {
+      type,
+      id: raw.id,
+      rule: raw.rule,
+      title: raw.title,
+      status: expectedStatus,
+      beginAt: raw.beginAt,
+      endAt: raw.endAt,
+      participantCount: raw.participantCount,
+    },
+    expectedStatus,
+  );
 }
 
-async function readListPage(status: SetStatus, page: number) {
-  const payload = parseTeachListPayload(await getJson(listPath(status, page), SETS_FAILED));
-  if (payload.page !== page) throw new TypeError(`teacher_home_page_mismatch:${payload.page}`);
-  return payload;
-}
-
-async function loadSetList(status: SetStatus): Promise<HomeSetList> {
-  const first = await readListPage(status, 1);
-  const pageCount = readPageCount(first.pageCount);
-  const rest = pageCount === 1
-    ? []
-    : await Promise.all(Array.from({ length: pageCount - 1 }, (_item, index) => readListPage(status, index + 2)));
+function parseHomeSetPayload(raw: unknown, expectedStatus: SetStatus): HomeSetList {
+  if (!isRecord(raw) || raw.view !== 'home') throw new TypeError('teacher_home_payload_invalid');
+  if (raw.status !== expectedStatus) throw new TypeError(`teacher_home_payload_status_mismatch:${String(raw.status)}`);
+  if (typeof raw.total !== 'number' || !Number.isSafeInteger(raw.total) || raw.total < 0) {
+    throw new TypeError(`teacher_home_total_invalid:${String(raw.total)}`);
+  }
+  if (!Array.isArray(raw.rows)) throw new TypeError('teacher_home_rows_invalid');
   const seen = new Set<string>();
   const rows: HomeSetRow[] = [];
-  for (const row of [first, ...rest].flatMap((page) => page.rows)) {
-    if (seen.has(row.id)) continue;
-    seen.add(row.id);
-    rows.push(timedRow(row, status));
+  for (let index = 0; index < raw.rows.length; index += 1) {
+    const parsed = parseHomeSetRow(raw.rows[index], index, expectedStatus);
+    if (seen.has(parsed.row.id)) continue;
+    seen.add(parsed.row.id);
+    rows.push(parsed);
   }
   rows.sort((left, right) => left.beginMs - right.beginMs || left.row.id.localeCompare(right.row.id));
-  return { total: first.total, rows };
+  return { total: raw.total, rows };
 }
 
-function useSetList(status: SetStatus): Load<HomeSetList> {
-  const [state, setState] = useState<Load<HomeSetList>>({ status: 'loading' });
+async function loadSetList(status: SetStatus, limit: number, signal?: AbortSignal): Promise<HomeSetList> {
+  const raw = await getJson(listPath(status, limit), SETS_FAILED, signal ? { signal } : undefined);
+  return parseHomeSetPayload(raw, status);
+}
+
+function useHomeSets(): { running: Load<HomeSetList>; upcoming: Load<HomeSetList> } {
+  const [running, setRunning] = useState<Load<HomeSetList>>({ status: 'loading' });
+  const [upcoming, setUpcoming] = useState<Load<HomeSetList>>({ status: 'loading' });
+
   useEffect(() => {
-    let cancelled = false;
-    loadSetList(status)
-      .then((data) => {
-        if (cancelled) return;
-        setState({ status: 'ready', data });
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        console.error('[teacher-home] request failed', { status, error });
-        setState({ status: 'error', message: visibleError(error, SETS_FAILED) });
-      });
-    return () => {
-      cancelled = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    const load = async () => {
+      let runningRowsCount = 0;
+      let nextRunning: Load<HomeSetList>;
+      try {
+        const data = await loadSetList('running', SET_LIMIT, signal);
+        runningRowsCount = data.rows.length;
+        nextRunning = { status: 'ready', data };
+      } catch (error: unknown) {
+        if (signal.aborted || isAbortError(error)) return;
+        console.error('[teacher-home] request failed', { status: 'running', error });
+        nextRunning = { status: 'error', message: visibleError(error, SETS_FAILED) };
+      }
+      if (signal.aborted) return;
+
+      const upcomingLimit = Math.max(0, SET_LIMIT - runningRowsCount);
+      let nextUpcoming: Load<HomeSetList>;
+      try {
+        const data = await loadSetList('upcoming', upcomingLimit, signal);
+        nextUpcoming = { status: 'ready', data };
+      } catch (error: unknown) {
+        if (signal.aborted || isAbortError(error)) return;
+        console.error('[teacher-home] request failed', { status: 'upcoming', error });
+        nextUpcoming = { status: 'error', message: visibleError(error, SETS_FAILED) };
+      }
+      if (signal.aborted) return;
+
+      setRunning(nextRunning);
+      setUpcoming(nextUpcoming);
     };
-  }, [status]);
-  return state;
+
+    void load();
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  return { running, upcoming };
 }
 
 function useTeacherJson<T>(path: string, fallback: string, parse: (raw: unknown) => T): Load<T> {
   const [state, setState] = useState<Load<T>>({ status: 'loading' });
   useEffect(() => {
-    let cancelled = false;
-    getJson(path, fallback)
+    const controller = new AbortController();
+    const { signal } = controller;
+    getJson(path, fallback, { signal })
       .then((raw) => {
         const data = parse(raw);
-        if (cancelled) return;
+        if (signal.aborted) return;
         setState({ status: 'ready', data });
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (signal.aborted || isAbortError(error)) return;
         console.error('[teacher-home] request failed', { path, error });
         setState({ status: 'error', message: visibleError(error, fallback) });
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [path, fallback, parse]);
   return state;
@@ -372,8 +435,7 @@ function CoursesPanel({ courses }: { courses: Load<TeachCourseListPayload> }) {
 
 export function TeacherHomePage() {
   const bs = useBootstrap();
-  const running = useSetList('running');
-  const upcoming = useSetList('upcoming');
+  const { running, upcoming } = useHomeSets();
   const courses = useTeacherJson(COURSES_PATH, COURSES_FAILED, parseTeachCourseListPayload);
   const showSearch = bs.user.canBrowseProblemBank === true;
 

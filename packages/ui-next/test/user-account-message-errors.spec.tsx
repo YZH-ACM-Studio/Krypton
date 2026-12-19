@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
-import { MessagesPanel } from '../src/pages/user-account';
+import { MessagesPanel } from '../src/pages/messages';
 
 const failureBody = JSON.stringify({
   error: {

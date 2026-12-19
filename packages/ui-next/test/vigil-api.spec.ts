@@ -7,8 +7,10 @@ import {
   executeRecordingDelete,
   fetchApprovals,
   fetchClients,
+  fetchEvents,
   fetchExamSessions,
   getCachedVigilBaseUrl,
+  getVigilDashboardCredentials,
   invalidateExamSession,
   invalidateVigilTokenCache,
   isVigilAnomalySeverity,
@@ -127,15 +129,108 @@ describe('vigil dashboard token', () => {
     expect((err as VigilOfflineError).detail).to.equal('请求失败');
   });
 
-  it('maps a non-2xx token response to token_failed with the status', async () => {
+  it('maps a 5xx token response to token_failed with the status', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => mockResponse({ status: 403, json: canonicalError(403, '访问被拒绝。') })),
+      vi.fn(async () => mockResponse({ status: 502, json: canonicalError(502, '网关异常。') })),
     );
     const err = await captureError(ensureVigilToken());
+    expect(err).to.be.instanceOf(VigilOfflineError);
     expect((err as VigilOfflineError).reason).to.equal('token_failed');
+    expect((err as VigilOfflineError).status).to.equal(502);
+    expect((err as VigilOfflineError).detail).to.equal('网关异常。');
+  });
+
+  it.each([401, 403] as const)('maps HTTP %i from dashboard-token to terminal auth_error', async (status) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => mockResponse({ status, json: canonicalError(status, '访问被拒绝。') })),
+    );
+    const err = await captureError(getVigilDashboardCredentials());
+    expect(err).to.be.instanceOf(VigilOfflineError);
+    expect((err as VigilOfflineError).reason).to.equal('auth_error');
+    expect((err as VigilOfflineError).status).to.equal(status);
     expect((err as VigilOfflineError).detail).to.equal('访问被拒绝。');
   });
+
+  it('deduplicates 4 concurrent vigil requests into a single dashboard-token fetch', async () => {
+    let resolveToken!: (res: Response) => void;
+    let tokenCalls = 0;
+    const fn = vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      if (url === TOKEN_ENDPOINT) {
+        tokenCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveToken = resolve;
+        });
+      }
+      return Promise.resolve(mockResponse({ json: [] }));
+    });
+    vi.stubGlobal('fetch', fn);
+
+    const p1 = fetchClients();
+    const p2 = fetchExamSessions();
+    const p3 = fetchApprovals(undefined, false);
+    const p4 = fetchEvents({ limit: '50' });
+    const p5 = getVigilDashboardCredentials();
+
+    expect(tokenCalls).to.equal(1);
+    resolveToken(mockResponse({ json: tokenBody() }));
+    const [clients, sessions, approvals, events, creds] = await Promise.all([p1, p2, p3, p4, p5]);
+    expect(tokenCalls).to.equal(1);
+    expect(clients).to.deep.equal([]);
+    expect(sessions).to.deep.equal([]);
+    expect(approvals).to.deep.equal([]);
+    expect(events).to.deep.equal([]);
+    expect(creds.vigilWsUrl).to.equal('ws://vigil.example/ws');
+  });
+
+  it('clears inFlightToken on failure and on invalidateVigilTokenCache, and isolates per-caller aborts', async () => {
+    let calls = 0;
+    const fn = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError('transient');
+      return mockResponse({ json: tokenBody({ vigilWsUrl: 'wss://vigil.example/api/ws/dashboard' }) });
+    });
+    vi.stubGlobal('fetch', fn);
+
+    await expect(getVigilDashboardCredentials()).rejects.toBeInstanceOf(VigilOfflineError);
+    const second = await getVigilDashboardCredentials();
+    expect(calls).to.equal(2);
+    expect(second.vigilWsUrl).to.equal('wss://vigil.example/api/ws/dashboard');
+
+    invalidateVigilTokenCache();
+    let resolvePending!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolvePending = resolve;
+          }),
+      ),
+    );
+    const controller = new AbortController();
+    const abortedCaller = getVigilDashboardCredentials(controller.signal);
+    const healthyCaller = getVigilDashboardCredentials();
+    controller.abort();
+    await expect(abortedCaller).rejects.toMatchObject({ name: 'AbortError' });
+    resolvePending(mockResponse({ json: tokenBody({ token: 'tk-2' }) }));
+    expect((await healthyCaller).token).to.equal('tk-2');
+  });
+
+  it.each(['', '/api/ws/dashboard', 'http://vigil.example/ws', 'javascript:alert(1)'])(
+    'rejects invalid vigilWsUrl (%s) in getVigilDashboardCredentials as not_configured',
+    async (vigilWsUrl) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => mockResponse({ json: tokenBody({ vigilWsUrl }) })),
+      );
+      const err = await captureError(getVigilDashboardCredentials());
+      expect(err).to.be.instanceOf(VigilOfflineError);
+      expect((err as VigilOfflineError).reason).to.equal('not_configured');
+    },
+  );
 
   it('maps an unparseable token body to token_failed', async () => {
     vi.stubGlobal(

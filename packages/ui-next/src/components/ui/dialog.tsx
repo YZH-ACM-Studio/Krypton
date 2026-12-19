@@ -22,6 +22,7 @@ import { Button } from './button';
 import { Input } from './input';
 import { useBreakpoint } from './media';
 import { MOTION } from './motion';
+import { acquireBodyScrollLock, isTopOverlay, registerOverlay } from './overlay-stack';
 
 export type DialogSize = 'sm' | 'md' | 'lg' | 'xl' | 'full' | 'screen';
 
@@ -70,7 +71,6 @@ interface OpenDialogEntry {
 
 const openDialogs: OpenDialogEntry[] = [];
 const originalInert = new Map<Element, boolean>();
-let originalBodyOverflow: string | null = null;
 let outsideFocusTrackerCount = 0;
 let lastOutsideFocusTarget: HTMLElement | null = null;
 
@@ -134,13 +134,10 @@ function restoreElementInert(element: Element) {
 function syncDialogEnvironment() {
   const topmost = openDialogs[openDialogs.length - 1]?.root || null;
   if (!topmost) {
-    document.body.style.overflow = originalBodyOverflow || '';
-    originalBodyOverflow = null;
     originalInert.forEach((_value, element) => restoreElementInert(element));
     originalInert.clear();
     return;
   }
-  document.body.style.overflow = 'hidden';
   Array.from(document.body.children).forEach((element) => {
     if (!originalInert.has(element)) originalInert.set(element, element.hasAttribute('inert'));
     if (element === topmost) restoreElementInert(element);
@@ -150,7 +147,6 @@ function syncDialogEnvironment() {
 
 function registerDialogRoot(root: HTMLElement, restoreTarget: HTMLElement | null) {
   if (openDialogs.some((entry) => entry.root === root)) throw new Error('Dialog root is already registered');
-  if (!openDialogs.length) originalBodyOverflow = document.body.style.overflow;
   openDialogs.push({ root, restoreTarget });
   syncDialogEnvironment();
 }
@@ -329,6 +325,8 @@ export function Dialog({ open, onOpenChange, children, closeOnOverlayClick = tru
       initialRestoreTarget = initialActive;
     }
     restoreFocusRef.current = initialRestoreTarget;
+    const releaseScrollLock = acquireBodyScrollLock();
+    const overlay = registerOverlay(() => requestCloseRef.current());
     registerDialogRoot(root, restoreFocusRef.current);
 
     if (!dialog.contains(document.activeElement)) {
@@ -336,12 +334,7 @@ export function Dialog({ open, onOpenChange, children, closeOnOverlayClick = tru
     }
 
     const handler = (e: KeyboardEvent) => {
-      if (openDialogs[openDialogs.length - 1]?.root !== root) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        requestCloseRef.current();
-        return;
-      }
+      if (!isTopOverlay(overlay.id) || openDialogs[openDialogs.length - 1]?.root !== root) return;
       if (e.key !== 'Tab') return;
       const focusable = focusableElements(dialog);
       if (!focusable.length) {
@@ -365,7 +358,9 @@ export function Dialog({ open, onOpenChange, children, closeOnOverlayClick = tru
     document.addEventListener('keydown', handler);
     return () => {
       document.removeEventListener('keydown', handler);
+      overlay.unregister();
       const { removed, wasTopmost, remainingTopmost } = unregisterDialogRoot(root);
+      releaseScrollLock();
       if (wasTopmost) {
         const restoreTarget = removed.restoreTarget;
         if (restoreTarget?.isConnected && (!remainingTopmost || remainingTopmost.contains(restoreTarget))) {

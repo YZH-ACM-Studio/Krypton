@@ -269,39 +269,15 @@ function hydroError(message: string, status: number): Response {
   }, status);
 }
 
-function canCreate(open: boolean) {
+function homeListBody(status: SetStatus, rows: readonly SetFixture[], limit: number) {
+  const ordered = [...rows].sort((left, right) => Date.parse(left.beginAt) - Date.parse(right.beginAt) || left.id.localeCompare(right.id));
+  const sliced = ordered.slice(0, limit);
   return {
-    practice: open,
-    homework: open,
-    exam: open,
-    acm: open,
-    oi: open,
-  };
-}
-
-function listBody(
-  status: SetStatus,
-  rows: readonly SetFixture[],
-  paging?: { page: number; pageCount: number; total: number },
-) {
-  const page = paging?.page ?? 1;
-  const pageCount = paging?.pageCount ?? 1;
-  const total = paging?.total ?? rows.length;
-  return {
+    view: 'home',
     scope: 'mine',
-    canSeeAll: true,
-    filter: { type: 'all', status, q: '' },
-    typeCounts: {
-      all: total,
-      practice: 0,
-      homework: total,
-      exam: 0,
-      contest: 0,
-    },
-    page,
-    pageCount,
-    total,
-    rows: rows.map((row) => ({
+    status,
+    total: rows.length,
+    rows: sliced.map((row) => ({
       type: row.type,
       id: row.id,
       rule: row.rule,
@@ -319,27 +295,15 @@ function listBody(
       shared: false,
       createdAt: CREATED_AT,
     })),
-    sharedRows: [],
-    canCreate: canCreate(true),
   };
 }
 
-function pageNumber(url: URL): number {
-  const raw = url.searchParams.get('page');
-  if (raw === null || raw === '') return 1;
-  const page = Number(raw);
-  if (!Number.isSafeInteger(page) || page < 1) return 1;
-  return page;
-}
-
-function upcomingBody(rows: readonly SetFixture[], page: number) {
-  if (rows.length <= LIST_PAGE_SIZE) return listBody('upcoming', rows);
-  // 服务端按新近程度分页，不按 beginAt。较晚的 20 条在第 1 页，最早的一条在第 2 页。
-  const laterFirst = [...rows].sort((left, right) => Date.parse(right.beginAt) - Date.parse(left.beginAt) || right.id.localeCompare(left.id));
-  const total = laterFirst.length;
-  const pageCount = Math.ceil(total / LIST_PAGE_SIZE);
-  const start = (page - 1) * LIST_PAGE_SIZE;
-  return listBody('upcoming', laterFirst.slice(start, start + LIST_PAGE_SIZE), { page, pageCount, total });
+function limitNumber(url: URL): number {
+  const raw = url.searchParams.get('limit');
+  if (raw === null || raw === '') return 5;
+  const limit = Number(raw);
+  if (!Number.isSafeInteger(limit) || limit < 0) return 5;
+  return limit;
 }
 
 function courseBody(rows: readonly CourseFixture[]) {
@@ -370,13 +334,14 @@ function installFetch(fixture: HomeFixture): string[] {
         }],
       }));
     }
+    const view = url.searchParams.get('view');
     const scope = url.searchParams.get('scope');
     const status = url.searchParams.get('status');
-    if (url.pathname === '/teach' && scope === 'mine' && status === 'running') {
-      return Promise.resolve(jsonResponse(listBody('running', fixture.running)));
+    if (url.pathname === '/teach' && view === 'home' && scope === 'mine' && status === 'running') {
+      return Promise.resolve(jsonResponse(homeListBody('running', fixture.running, limitNumber(url))));
     }
-    if (url.pathname === '/teach' && scope === 'mine' && status === 'upcoming') {
-      return Promise.resolve(jsonResponse(upcomingBody(fixture.upcoming, pageNumber(url))));
+    if (url.pathname === '/teach' && view === 'home' && scope === 'mine' && status === 'upcoming') {
+      return Promise.resolve(jsonResponse(homeListBody('upcoming', fixture.upcoming, limitNumber(url))));
     }
     if (url.pathname === '/teach/courses' && scope === 'mine') {
       if (fixture.courseError !== undefined) return Promise.resolve(hydroError(fixture.courseError, 403));
@@ -408,8 +373,8 @@ function asked(urls: readonly string[], pathname: string, params: Record<string,
 }
 
 function expectDataRequests(urls: readonly string[]) {
-  expect(asked(urls, '/teach', { scope: 'mine', status: 'running' })).toBe(true);
-  expect(asked(urls, '/teach', { scope: 'mine', status: 'upcoming' })).toBe(true);
+  expect(asked(urls, '/teach', { view: 'home', scope: 'mine', status: 'running', limit: '5' })).toBe(true);
+  expect(asked(urls, '/teach', { view: 'home', scope: 'mine', status: 'upcoming' })).toBe(true);
   expect(asked(urls, '/teach/courses', { scope: 'mine' })).toBe(true);
 }
 
@@ -752,8 +717,8 @@ describe('teacher home page', () => {
     expect(afternoon).not.toHaveTextContent('3 天后');
   });
 
-  it('keeps the upcoming total when the earliest row is on the next page', async () => {
-    await renderTeacherHome({
+  it('keeps the upcoming total and fetches only one home page when there are many upcoming sets', async () => {
+    const urls = await renderTeacherHome({
       running: [RETAKE, LOOP],
       upcoming: PAGED_UPCOMING,
       courses: [],
@@ -767,6 +732,62 @@ describe('teacher home page', () => {
     const shown = linksMatching(SET_HREF);
     expect(shown).toHaveLength(5);
     expect(shown.some((link) => (link.textContent ?? '').includes(EARLIEST_UPCOMING.title))).toBe(true);
+    const upcomingCalls = urls.filter((raw) => raw.includes('status=upcoming'));
+    expect(upcomingCalls).toHaveLength(1);
+    expect(asked(urls, '/teach', { view: 'home', scope: 'mine', status: 'upcoming', limit: '3' })).toBe(true);
+  });
+
+  it('requests upcoming count-only (limit=0) when running sets already fill all five slots', async () => {
+    const runningSix = Array.from({ length: 6 }, (_item, index) => {
+      const beginMs = Date.parse('2026-10-18T00:00:00.000Z') + index * 3600_000;
+      return setFixture(70 + index, 'homework', `进行中场次${index + 1}`, 'running', new Date(beginMs).toISOString(), '2026-10-22T04:00:00.000Z', index + 1);
+    });
+    const urls = await renderTeacherHome({
+      running: runningSix,
+      upcoming: PAGED_UPCOMING,
+      courses: [],
+    });
+
+    await waitFor(() => {
+      expect(metricValue('进行中')).toBe('6');
+      expect(metricValue('即将开始')).toBe('21');
+    });
+
+    expect(linksMatching(SET_HREF)).toHaveLength(5);
+    expect(screen.queryByText(EARLIEST_UPCOMING.title)).toBeNull();
+    expect(asked(urls, '/teach', { view: 'home', scope: 'mine', status: 'running', limit: '5' })).toBe(true);
+    expect(asked(urls, '/teach', { view: 'home', scope: 'mine', status: 'upcoming', limit: '0' })).toBe(true);
+    expect(urls.filter((raw) => raw.includes('status=upcoming'))).toHaveLength(1);
+  });
+
+  it('aborts in-flight set and course requests on unmount without logging errors', async () => {
+    const signals: AbortSignal[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url.pathname === '/api/announce/homepage') return Promise.resolve(jsonResponse({ docs: [] }));
+        if (init?.signal) signals.push(init.signal);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }),
+    );
+
+    const TeacherHomePage = await loadTeacherHomePage();
+    const view = render(
+      <BootstrapProvider bootstrap={makeBootstrap(true)}>
+        <TeacherHomePage />
+      </BootstrapProvider>,
+    );
+
+    await waitFor(() => expect(signals.length).toBeGreaterThanOrEqual(2));
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+    view.unmount();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    await Promise.resolve();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it('submits problem search to the problem list', async () => {

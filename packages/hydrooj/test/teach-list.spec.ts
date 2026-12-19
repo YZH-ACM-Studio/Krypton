@@ -56,6 +56,7 @@ interface ListQuery {
     status?: string;
     q?: string;
     page?: string;
+    limit?: string;
 }
 
 const groupA = new ObjectId('64b00000000000000000000a');
@@ -1392,6 +1393,92 @@ describe('teach list', () => {
         const rows = rowsOf(body);
         expect(rows).to.have.length(3);
         expect(rowById(rows, oiA).rule).to.equal('ioi');
+    });
+
+    it('serves a lightweight view=home fast path sorted by beginAt ascending with bounded limit and minimal queries', async () => {
+        const origContestCount = contestExports.count;
+        const origTrainingCount = trainingExports.count;
+        const origCountStatus = documentExports.countStatus;
+        let contestCountCalls = 0;
+        let trainingCountCalls = 0;
+        let statusCountCalls = 0;
+        contestExports.count = (domainId, query) => {
+            contestCountCalls += 1;
+            return origContestCount(domainId, query);
+        };
+        trainingExports.count = (domainId, query) => {
+            trainingCountCalls += 1;
+            return origTrainingCount(domainId, query);
+        };
+        documentExports.countStatus = (domainId, docType, query) => {
+            statusCountCalls += 1;
+            return origCountStatus(domainId, docType, query);
+        };
+        try {
+            const handler = await callList(user15, { view: 'home', scope: 'mine', status: 'upcoming', limit: '5' }, PAGE_DOMAIN);
+            expect(handler.response.template).to.equal(null);
+            const body = handler.response.body as Record<string, unknown>;
+            expect(body.view).to.equal('home');
+            expect(body.scope).to.equal('mine');
+            expect(body.status).to.equal('upcoming');
+            expect(body.total).to.equal(PAGE_EACH);
+            expect(body.typeCounts).to.equal(undefined);
+            const rows = recordRows(body.rows, 'home upcoming rows');
+            expect(rows).to.have.length(5);
+            // Earliest 5 by beginAt ascending (ranks 1, 3, 5, 7, 9) — opposite of _id descending!
+            const expectedIds = pageWaveDocs
+                .filter((doc) => doc.docType === TYPE_CONTEST)
+                .sort((a, b) => (a.beginAt as Date).getTime() - (b.beginAt as Date).getTime())
+                .slice(0, 5)
+                .map((doc) => doc.docId.toHexString());
+            expect(rows.map((row) => row.id)).to.deep.equal(expectedIds);
+            expect(contestCountCalls).to.equal(1);
+            expect(trainingCountCalls).to.equal(0);
+            expect(statusCountCalls).to.equal(5);
+
+            // limit=0 returns total count only with zero participantCount queries
+            contestCountCalls = 0;
+            trainingCountCalls = 0;
+            statusCountCalls = 0;
+            const countOnly = await callList(user15, { view: 'home', scope: 'mine', status: 'upcoming', limit: '0' }, PAGE_DOMAIN);
+            const countBody = countOnly.response.body as Record<string, unknown>;
+            expect(countBody.view).to.equal('home');
+            expect(countBody.total).to.equal(PAGE_EACH);
+            expect(countBody.rows).to.deep.equal([]);
+            expect(contestCountCalls).to.equal(1);
+            expect(trainingCountCalls).to.equal(0);
+            expect(statusCountCalls).to.equal(0);
+
+            // running status also works and preserves participant counts
+            const runningHandler = await callList(user9, { view: 'home', scope: 'mine', status: 'running' });
+            const runningBody = runningHandler.response.body as Record<string, unknown>;
+            expect(runningBody.view).to.equal('home');
+            expect(runningBody.status).to.equal('running');
+            expect(runningBody.total).to.equal(1);
+            const runningRows = recordRows(runningBody.rows, 'home running rows');
+            expect(runningRows.map((row) => row.id)).to.deep.equal([acmA.docId.toHexString()]);
+            expect(runningRows[0].participantCount).to.equal(3);
+        } finally {
+            contestExports.count = origContestCount;
+            trainingExports.count = origTrainingCount;
+            documentExports.countStatus = origCountStatus;
+        }
+    });
+
+    it('validates view=home status, scope, limit, and scope=all permissions', async () => {
+        for (const query of [
+            { view: 'home', status: 'all' },
+            { view: 'home', status: 'ended' },
+            { view: 'home', status: 'open' },
+            { view: 'home', scope: 'shared', status: 'running' },
+            { view: 'home', status: 'running', limit: '-1' },
+            { view: 'home', status: 'running', limit: '21' },
+            { view: 'home', status: 'running', limit: '1.5' },
+            { view: 'home', status: 'running', limit: 'abc' },
+        ]) {
+            await expectNamedError(() => callList(user7, query), ValidationError);
+        }
+        await expectNamedError(() => callList(user7, { view: 'home', scope: 'all', status: 'running' }), PermissionError);
     });
 });
 

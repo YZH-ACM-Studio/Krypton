@@ -225,14 +225,64 @@ describe('contest views in Vigil', () => {
     }
   });
 
-  it('updates the pending approvals from the card wall socket while the approvals table is closed', async () => {
+  it('updates the pending approvals from the card wall socket, ignores other contests, and coalesces bursts', async () => {
     await openDetail();
-    expect(api.fetchApprovals).toHaveBeenCalledExactlyOnceWith('current', false);
-    await act(async () => socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'current' } }));
-    expect(api.fetchApprovals).toHaveBeenCalledTimes(2);
-    await act(async () => socket.emit({ type: 'approval_resolved', approvalId: 'req1', status: 'approved', sessionId: 's1' }));
-    expect(api.fetchApprovals).toHaveBeenCalledTimes(3);
-    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', false);
+    expect(api.fetchApprovals).toHaveBeenCalledExactlyOnceWith('current', false, { signal: expect.any(AbortSignal) });
+
+    vi.useFakeTimers();
+    try {
+      // Messages explicitly belonging to another contest must be ignored.
+      await act(async () => {
+        socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'other' } });
+        socket.emit({ type: 'approval_resolved', approvalId: 'req-other', status: 'approved', sessionId: 's-other', oj_contest_id: 'other' });
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(api.fetchApprovals).toHaveBeenCalledTimes(1);
+
+      // Leading event refreshes immediately; burst events within 1500ms coalesce into one trailing refresh.
+      await act(async () => {
+        socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'current' } });
+      });
+      expect(api.fetchApprovals).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'current' } });
+        socket.emit({ type: 'approval_resolved', approvalId: 'req1', status: 'approved', sessionId: 's1' });
+        socket.emit({ type: 'approval_request', approval: { oj_contest_id: 'current' } });
+      });
+      expect(api.fetchApprovals).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(api.fetchApprovals).toHaveBeenCalledTimes(3);
+      expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', false, { signal: expect.any(AbortSignal) });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts prior in-flight useVigilData requests on retry and unmount', async () => {
+    const signals: AbortSignal[] = [];
+    api.fetchApprovals.mockImplementation((_cid: string, _inc: boolean, opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) signals.push(opts.signal);
+      return new Promise(() => {});
+    });
+
+    const view = render(<AdminVigilExamDetailPage />);
+    await screen.findByText('此比赛暂无学生客户端会话接入。');
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    // Reconnect triggers approvalsQ.retry(), aborting the first in-flight request.
+    await act(async () => socket.reconnect());
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+
+    // Unmount aborts the second in-flight request.
+    view.unmount();
+    expect(signals[1].aborted).toBe(true);
   });
 
   it('refreshes this contest’s open approvals table after reconnecting', async () => {
@@ -245,7 +295,7 @@ describe('contest views in Vigil', () => {
       is_unknown: false, matched_oj_user_id: 17,
     }]);
     await act(async () => socket.reconnect());
-    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true);
+    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true, { signal: expect.any(AbortSignal) });
     expect(await screen.findByText('重连后可见')).toBeInTheDocument();
   });
 
@@ -257,7 +307,7 @@ describe('contest views in Vigil', () => {
     }]);
     const show = await openDetail();
     await show('审批表');
-    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true);
+    expect(api.fetchApprovals).toHaveBeenLastCalledWith('current', true, { signal: expect.any(AbortSignal) });
     await userEvent.click(await screen.findByRole('button', { name: '批准' }));
     if (unknown) {
       await screen.findByText('未知考生审批');
@@ -276,11 +326,11 @@ describe('contest views in Vigil', () => {
     expect(api.listContestRecordings).not.toHaveBeenCalled();
     await show('会话表');
     await screen.findByText('此考试暂无会话。');
-    expect(api.fetchExamSessions).toHaveBeenCalledExactlyOnceWith('current');
+    expect(api.fetchExamSessions).toHaveBeenCalledExactlyOnceWith('current', { signal: expect.any(AbortSignal) });
     expect(api.listContestEvents).not.toHaveBeenCalled();
     await show('录像');
     await screen.findByText('此比赛暂无录像。');
-    expect(api.listContestRecordings).toHaveBeenCalledExactlyOnceWith('current');
+    expect(api.listContestRecordings).toHaveBeenCalledExactlyOnceWith('current', { signal: expect.any(AbortSignal) });
     expect(api.fetchExamSessions).toHaveBeenCalledTimes(1);
     expect(api.fetchApprovals).toHaveBeenCalledTimes(1);
     expect(api.fetchEvents).not.toHaveBeenCalled();
@@ -308,13 +358,13 @@ describe('contest views in Vigil', () => {
     expect(screen.queryByText('此考试暂无风险事件。')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: '重试' }));
     await screen.findByText('登录前事件');
-    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', undefined);
+    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', undefined, { signal: expect.any(AbortSignal) });
     await userEvent.click(screen.getByRole('button', { name: '下一页事件' }));
     await screen.findByText('事件加载失败：翻页失败');
     expect(screen.queryByText('登录前事件')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: '重试' }));
     await screen.findByText('旧会话事件');
-    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', next);
+    expect(api.listContestEvents).toHaveBeenLastCalledWith('current', next, { signal: expect.any(AbortSignal) });
     expect(screen.getByRole('button', { name: '下一页事件' })).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: '上一页事件' }));
     await screen.findByText('登录前事件');

@@ -22,6 +22,7 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea, type ScrollAreaProps } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/cn';
 import { MOTION } from './motion';
+import { acquireBodyScrollLock, registerOverlay } from './overlay-stack';
 
 type SheetSide = 'left' | 'right' | 'top' | 'bottom';
 
@@ -94,7 +95,9 @@ export function Sheet({ open, onOpenChange, children }: SheetProps) {
   const titleId = useId();
   const openRef = useRef(open);
   openRef.current = open;
-  const lockedOverflow = useRef<string | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const releaseScrollLockRef = useRef<(() => void) | null>(null);
   const aliveRef = useRef(true);
   // Keep the portal through the exit. Dropping it when open becomes false
   // unmounts AnimatePresence before the leave can finish.
@@ -104,25 +107,22 @@ export function Sheet({ open, onOpenChange, children }: SheetProps) {
   }
 
   const releaseScrollLock = () => {
-    if (lockedOverflow.current === null) return;
-    document.body.style.overflow = lockedOverflow.current;
-    lockedOverflow.current = null;
+    const release = releaseScrollLockRef.current;
+    if (!release) return;
+    releaseScrollLockRef.current = null;
+    release();
   };
 
   useEffect(() => {
     if (!open) return;
-    if (lockedOverflow.current === null) {
-      lockedOverflow.current = document.body.style.overflow;
+    if (releaseScrollLockRef.current === null) {
+      releaseScrollLockRef.current = acquireBodyScrollLock();
     }
-    document.body.style.overflow = 'hidden';
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onOpenChange(false);
-    };
-    document.addEventListener('keydown', onKeyDown);
+    const overlay = registerOverlay(() => onOpenChangeRef.current(false));
     return () => {
-      document.removeEventListener('keydown', onKeyDown);
+      overlay.unregister();
     };
-  }, [open, onOpenChange]);
+  }, [open]);
 
   useEffect(() => {
     aliveRef.current = true;

@@ -8,6 +8,8 @@ import {
 } from '../helpers.ts';
 
 const PAGE = 'src/pages/user.tsx';
+const CHART = 'src/pages/user-rating-chart.tsx';
+const LANE_FILES = [PAGE, CHART] as const;
 const RATING_ROW_TOKENS = ['grid', 'w-full', 'min-w-0', 'gap-6'] as const;
 
 // expectPageStructure only rejects widths that were not listed. These checks
@@ -86,11 +88,11 @@ function tagWraps(source: string, tag: string, child: string): boolean {
 
 describe('s13 user profile', () => {
   it('门禁零违规', () => {
-    expectGateClean([PAGE]);
+    expectGateClean([...LANE_FILES]);
   });
 
   it('按钮显式写 variant', () => {
-    expectExplicitButtonVariants([PAGE]);
+    expectExplicitButtonVariants([...LANE_FILES]);
   });
 
   it('页面结构 user.tsx', () => {
@@ -119,9 +121,9 @@ describe('s13 user profile', () => {
   });
 
   it('rating 历史图固定 240px 高、全宽且允许收缩', () => {
-    const block = functionBody(readSource(PAGE), 'ExternalRatingSiteBlock');
-    expect(block).toContain('<EChart');
-    expect(block).toContain('h-[240px] w-full min-w-0');
+    const chart = functionBody(readSource(CHART), 'UserRatingChart');
+    expect(chart).toContain('<EChart');
+    expect(chart).toContain('h-[240px] w-full min-w-0');
   });
 
   it('两个站点都公开时，渲染出的 Rating 行在中屏是两列', () => {
@@ -150,13 +152,15 @@ describe('s13 user profile', () => {
 
   it('有历史点时挂载的图表高度为 240px', () => {
     const block = functionBody(readSource(PAGE), 'ExternalRatingSiteBlock');
-    expect(block).toMatch(/history\.length\s*>=\s*1[\s\S]*<EChart\b[^>]+h-\[240px\]/);
+    const chart = functionBody(readSource(CHART), 'UserRatingChart');
+    expect(block).toMatch(/history\.length\s*>=\s*1[\s\S]*<LazyUserRatingChart\b/);
+    expect(chart).toMatch(/<EChart\b[^>]+h-\[240px\]/);
   });
 
   it('本人仍能看到未公开手柄留下的历史图，且高度为 240px', () => {
-    const block = functionBody(readSource(PAGE), 'ExternalRatingSiteBlock');
-    expect(block).toContain('h-[240px]');
-    expect(block).toMatch(/<EChart\b/);
+    const chart = functionBody(readSource(CHART), 'UserRatingChart');
+    expect(chart).toContain('h-[240px]');
+    expect(chart).toMatch(/<EChart\b/);
   });
 
   it('completionList 的标题保留 break-words', () => {
@@ -186,12 +190,15 @@ describe('s13 user profile', () => {
 
   it('图表外层 Panel', () => {
     const src = readSource(PAGE);
+    const chartSrc = readSource(CHART);
     expect(src).toMatch(/import\s+\{[\s\S]*?\bPanel\b[\s\S]*?\}\s+from\s+['"]@\/components\/ui\/panel['"]/);
     const block = functionBody(src, 'ExternalRatingSiteBlock');
+    const chart = functionBody(chartSrc, 'UserRatingChart');
     const detail = functionBody(src, 'UserDetailPage');
     // §6.28：Rating 区的 Card 换成一层 Panel。图表里再套 Panel 仍是卡片套卡片。
-    expect(`${detail}\n${block}`).not.toMatch(/<Card(?:Header|Title|Description|Content|Footer)?(?=[\s>/])/);
+    expect(`${detail}\n${block}\n${chart}`).not.toMatch(/<Card(?:Header|Title|Description|Content|Footer)?(?=[\s>/])/);
     expect(tagWraps(detail, 'Panel', '<ExternalRatingSiteBlock')).toBe(true);
-    expect(tagWraps(block, 'Panel', '<EChart')).toBe(false);
+    expect(tagWraps(block, 'Panel', '<LazyUserRatingChart')).toBe(false);
+    expect(tagWraps(chart, 'Panel', '<EChart')).toBe(false);
   });
 });

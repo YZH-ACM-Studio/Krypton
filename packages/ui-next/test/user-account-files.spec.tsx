@@ -1,7 +1,7 @@
 import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
-import { UserAccountPage } from '../src/pages/user-account';
+import { UserFilesPage } from '../src/pages/user-account-files-page';
 
 function filesBootstrap(): KryptonBootstrap {
   return {
@@ -34,7 +34,7 @@ describe('userAccountPage FilesPanel upload operation', () => {
   it('submits operation=upload_file on the personal file upload form so /file does not return 405', () => {
     const { container } = render(
       <BootstrapProvider bootstrap={filesBootstrap()}>
-        <UserAccountPage />
+        <UserFilesPage />
       </BootstrapProvider>,
     );
 

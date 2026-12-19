@@ -20,6 +20,7 @@ vi.mock('@/components/ui/echart', async () => {
 });
 
 const profileSource = readFileSync(resolve(import.meta.dirname, '../src/pages/user.tsx'), 'utf8');
+const chartSource = readFileSync(resolve(import.meta.dirname, '../src/pages/user-rating-chart.tsx'), 'utf8');
 
 function makeBootstrap(data: Record<string, unknown>, viewerId = 2): KryptonBootstrap {
   return {
@@ -54,15 +55,20 @@ function ratingRow() {
 
 describe('user profile external rating source', () => {
   it('keeps the two-site rating row full width without max-w-xl', () => {
-    expect(profileSource).to.include("from '@/components/ui/echart'");
+    expect(profileSource).not.to.include("from '@/components/ui/echart'");
+    expect(profileSource).to.include("import('./user-rating-chart')");
+    expect(chartSource).to.include("from '@/components/ui/echart'");
     expect(profileSource).to.include('visibleExternalRatingSites.length > 1');
     expect(profileSource).not.to.include('echarts.init');
+    expect(chartSource).not.to.include('echarts.init');
     expect(profileSource).not.to.include('codeforces.com/api');
+    expect(chartSource).not.to.include('codeforces.com/api');
   });
 
   it('renders EChart only when a visible site history array length >= 1', () => {
     expect(profileSource).to.include('history.length >= 1');
     expect(profileSource).to.include('externalRatingHistory');
+    expect(chartSource).to.include('<EChart');
   });
 });
 
@@ -95,7 +101,7 @@ describe('user profile external rating view', () => {
     expect(screen.queryByTestId('krypton-echart')).to.equal(null);
   });
 
-  it('renders EChart when history has at least one point', () => {
+  it('renders EChart when history has at least one point', async () => {
     renderProfile({
       udoc: { _id: 9, uname: 'alice', rp: 12 },
       externalRating: {
@@ -105,7 +111,7 @@ describe('user profile external rating view', () => {
         codeforces: [{ ratedAt: '2026-01-01T00:00:00.000Z', rating: 1680, contestName: 'Codeforces Round 999' }],
       },
     });
-    const chart = screen.getByTestId('krypton-echart');
+    const chart = await screen.findByTestId('krypton-echart');
     expect(chart).not.to.equal(null);
     expect(chart.textContent).to.include('Codeforces Round 999');
     expect(chart.textContent).to.include('1680');
@@ -125,7 +131,7 @@ describe('user profile external rating view', () => {
     expect(screen.queryByTestId('krypton-echart')).to.equal(null);
   });
 
-  it('renders EChart for a privileged viewer when handle is unset but history remains', () => {
+  it('renders EChart for a privileged viewer when handle is unset but history remains', async () => {
     renderProfile(
       {
         udoc: { _id: 9, uname: 'alice', rp: 12 },
@@ -139,14 +145,14 @@ describe('user profile external rating view', () => {
       },
       9,
     );
-    const chart = screen.getByTestId('krypton-echart');
+    const chart = await screen.findByTestId('krypton-echart');
     expect(chart).not.to.equal(null);
     expect(chart.textContent).to.include('Codeforces Round 999');
     expect(chart.textContent).to.include('1680');
     expect(screen.getByText('外站 Rating')).not.to.equal(null);
   });
 
-  it('does not leak a hidden public site snapshot or history to strangers', () => {
+  it('does not leak a hidden public site snapshot or history to strangers', async () => {
     renderProfile(
       {
         udoc: { _id: 9, uname: 'alice', rp: 12 },
@@ -173,6 +179,6 @@ describe('user profile external rating view', () => {
     expect(screen.queryByText('3333')).to.equal(null);
     expect(screen.queryByText('未公开')).to.equal(null);
     expect(screen.queryByText('未找到该用户')).to.equal(null);
-    expect(screen.getAllByTestId('krypton-echart')).to.have.length(1);
+    expect(await screen.findAllByTestId('krypton-echart')).to.have.length(1);
   });
 });

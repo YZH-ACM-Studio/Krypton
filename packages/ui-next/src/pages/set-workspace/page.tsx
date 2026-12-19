@@ -2,7 +2,7 @@ import { endSaveDue, saveEndCodeDrafts } from './end-save';
 import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
 import { isRecord, isOnePerPageKind } from '@hydrooj/common';
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode, RefObject } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -28,14 +28,18 @@ import {
 import type {
   DraftMap, OpenTarget, SectionQuery, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem,
 } from './model';
-import { ObjectiveKindPage } from './objective-page';
 import type { ObjectiveAnswerActions } from './objective-page';
-import { WorkspaceOverview } from './overview';
-import { ProgramProblemPage } from './program-page';
-import {
-  ClarifySection, NoticeSection, PrintSection, RankingSection, RecordsSection,
-} from './sections';
 import { SetWorkspaceShell } from './shell';
+
+const loadSections = () => import('./sections');
+const LazyObjectiveKindPage = lazy(() => import('./objective-page').then((mod) => ({ default: mod.ObjectiveKindPage })));
+const LazyWorkspaceOverview = lazy(() => import('./overview').then((mod) => ({ default: mod.WorkspaceOverview })));
+const LazyProgramProblemPage = lazy(() => import('./program-page').then((mod) => ({ default: mod.ProgramProblemPage })));
+const LazyClarifySection = lazy(() => loadSections().then((mod) => ({ default: mod.ClarifySection })));
+const LazyNoticeSection = lazy(() => loadSections().then((mod) => ({ default: mod.NoticeSection })));
+const LazyPrintSection = lazy(() => loadSections().then((mod) => ({ default: mod.PrintSection })));
+const LazyRankingSection = lazy(() => loadSections().then((mod) => ({ default: mod.RankingSection })));
+const LazyRecordsSection = lazy(() => loadSections().then((mod) => ({ default: mod.RecordsSection })));
 
 const MINUTE_MS = 60_000;
 const COLUMN_COLLAPSED = '1';
@@ -375,17 +379,17 @@ function ConfirmDialog({
 function sectionBody(ws: SetWorkspace, section: SectionQuery['section']): ReactElement | null {
   switch (section) {
     case 'overview':
-      return <WorkspaceOverview ws={ws} />;
+      return <LazyWorkspaceOverview ws={ws} />;
     case 'records':
-      return <RecordsSection ws={ws} />;
+      return <LazyRecordsSection ws={ws} />;
     case 'ranking':
-      return <RankingSection ws={ws} />;
+      return <LazyRankingSection ws={ws} />;
     case 'notice':
-      return <NoticeSection ws={ws} />;
+      return <LazyNoticeSection ws={ws} />;
     case 'clar':
-      return <ClarifySection ws={ws} />;
+      return <LazyClarifySection ws={ws} />;
     case 'print':
-      return <PrintSection ws={ws} />;
+      return <LazyPrintSection ws={ws} />;
     case 'problems':
       return null;
     default: {
@@ -414,7 +418,7 @@ function ProblemBodyImpl({
 }): ReactElement {
   if (focus.mode === 'objective') {
     return (
-      <ObjectiveKindPage
+      <LazyObjectiveKindPage
         key={ws.tid}
         ws={ws}
         group={focus.group}
@@ -426,7 +430,7 @@ function ProblemBodyImpl({
     );
   }
   return (
-    <ProgramProblemPage
+    <LazyProgramProblemPage
       ws={ws}
       item={focus.item}
       problems={problems}
@@ -867,7 +871,9 @@ export function SetWorkspacePage(): ReactElement {
             />
           </div>
         ) : null}
-        {body}
+        <Suspense fallback={<div className="min-h-0 flex-1" aria-busy="true" />}>
+          {body}
+        </Suspense>
       </div>
       {startOpen ? (
         <StartConfirmDialog

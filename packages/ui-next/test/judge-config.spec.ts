@@ -34,37 +34,34 @@ describe('parseTimeMS', () => {
     expect(parseTimeMS('   ')).to.equal(null);
   });
 
-  it('parses seconds and milliseconds suffixes', () => {
+  it('parses seconds, milliseconds, and microseconds suffixes matching Hydro common.ts', () => {
     expect(parseTimeMS('1s')).to.equal(1000);
     expect(parseTimeMS('1500ms')).to.equal(1500);
     expect(parseTimeMS('0.5s')).to.equal(500);
-  });
-
-  it('treats bare numbers as milliseconds', () => {
-    expect(parseTimeMS('500')).to.equal(500);
-    expect(parseTimeMS('0')).to.equal(0);
-  });
-
-  it('rounds fractional milliseconds to the nearest integer', () => {
-    expect(parseTimeMS('1.4')).to.equal(1);
-    expect(parseTimeMS('1.5')).to.equal(2);
-    expect(parseTimeMS('0.0015s')).to.equal(2);
-  });
-
-  it('accepts long-form second units, spacing, and mixed case', () => {
-    expect(parseTimeMS('2 seconds')).to.equal(2000);
-    expect(parseTimeMS('3 sec')).to.equal(3000);
+    expect(parseTimeMS('500us')).to.equal(0);
+    expect(parseTimeMS('1500us')).to.equal(1);
     expect(parseTimeMS(' 1S ')).to.equal(1000);
   });
 
-  it('accepts a leading-dot decimal and negative values', () => {
-    expect(parseTimeMS('.5s')).to.equal(500);
-    expect(parseTimeMS('-1s')).to.equal(-1000);
+  it('treats bare integers as milliseconds and bare decimals as seconds (common.ts parity)', () => {
+    expect(parseTimeMS('500')).to.equal(500);
+    expect(parseTimeMS('1500')).to.equal(1500);
+    expect(parseTimeMS('0')).to.equal(0);
+    expect(parseTimeMS('1.4')).to.equal(1400);
+    expect(parseTimeMS('1.5')).to.equal(1500);
+    expect(parseTimeMS('0.0015s')).to.equal(1);
   });
 
-  it('rejects unknown units, exponents, and garbage', () => {
-    expect(parseTimeMS('1m')).to.equal(null);
-    expect(parseTimeMS('1e3')).to.equal(null);
+  it('rejects negative values, unsupported long units, and garbage', () => {
+    expect(parseTimeMS('-1s')).to.equal(null);
+    expect(parseTimeMS('-100')).to.equal(null);
+    expect(parseTimeMS(-500)).to.equal(null);
+    expect(parseTimeMS('2 seconds')).to.equal(null);
+    expect(parseTimeMS('2sec')).to.equal(null);
+    expect(parseTimeMS('2seconds')).to.equal(null);
+    expect(parseTimeMS('3 sec')).to.equal(null);
+    expect(parseTimeMS('.5s')).to.equal(null);
+    expect(parseTimeMS('1h')).to.equal(null);
     expect(parseTimeMS('fast')).to.equal(null);
   });
 });
@@ -76,26 +73,25 @@ describe('parseMemoryMB', () => {
     expect(parseMemoryMB('  ')).to.equal(null);
   });
 
-  it('parses every supported unit into megabytes', () => {
+  it('parses every Hydro-supported unit into megabytes with ceiling rounding', () => {
     expect(parseMemoryMB('256m')).to.equal(256);
     expect(parseMemoryMB('256mb')).to.equal(256);
-    expect(parseMemoryMB('512k')).to.equal(0.5);
-    expect(parseMemoryMB('512kb')).to.equal(0.5);
+    expect(parseMemoryMB('512k')).to.equal(1);
+    expect(parseMemoryMB('512kb')).to.equal(1);
     expect(parseMemoryMB('1g')).to.equal(1024);
     expect(parseMemoryMB('2gb')).to.equal(2048);
-    expect(parseMemoryMB('1048576b')).to.equal(1);
   });
 
-  it('treats bare numbers as megabytes', () => {
+  it('treats bare safe integers as megabytes and scales fractional gigabytes', () => {
     expect(parseMemoryMB('128')).to.equal(128);
-  });
-
-  it('handles fractional and negative values', () => {
     expect(parseMemoryMB('0.5g')).to.equal(512);
-    expect(parseMemoryMB('-1g')).to.equal(-1024);
   });
 
-  it('rejects unknown units and garbage', () => {
+  it('rejects negative values, bare bytes, unknown units, and garbage', () => {
+    expect(parseMemoryMB('-1g')).to.equal(null);
+    expect(parseMemoryMB('-128')).to.equal(null);
+    expect(parseMemoryMB(-64)).to.equal(null);
+    expect(parseMemoryMB('1048576b')).to.equal(null);
     expect(parseMemoryMB('256t')).to.equal(null);
     expect(parseMemoryMB('lots')).to.equal(null);
   });
@@ -164,7 +160,8 @@ describe('splitTime', () => {
   it('splits value and unit for the picker', () => {
     expect(splitTime('1500ms')).to.deep.equal({ value: '1500', unit: 'ms' });
     expect(splitTime('2s')).to.deep.equal({ value: '2', unit: 's' });
-    expect(splitTime(' 0.5 S ')).to.deep.equal({ value: '0.5', unit: 's' });
+    expect(splitTime(' 0.5S ')).to.deep.equal({ value: '0.5', unit: 's' });
+    expect(splitTime('2000us')).to.deep.equal({ value: '2', unit: 'ms' });
   });
 
   it('uses the same units as the judge for YAML numbers and unqualified strings', () => {
@@ -194,10 +191,8 @@ describe('splitMemory', () => {
     expect(splitMemory('64')).to.deep.equal({ value: '64', unit: 'm' });
   });
 
-  it('collapses the bytes unit to megabytes, changing the magnitude', () => {
-    // Documented quirk: '100b' (100 bytes) splits to 100 with unit 'm'; the
-    // byte suffix has no picker unit, so the raw value is reinterpreted.
-    expect(splitMemory('100b')).to.deep.equal({ value: '100', unit: 'm' });
+  it('rejects unsupported byte suffixes instead of reinterpreting them as megabytes', () => {
+    expect(splitMemory('100b')).to.deep.equal({ value: '', unit: 'm' });
   });
 });
 

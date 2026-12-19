@@ -1,4 +1,4 @@
-import { Readable } from 'stream';
+import { open as openFile, type FileHandle } from 'node:fs/promises';
 import decodeHTML from 'decode-html';
 import type { ObjectId } from 'mongodb';
 import xml2js from 'xml2js';
@@ -38,7 +38,104 @@ function fpsImportLimit(handler: Handler): number {
     return limit;
 }
 
-class FpsProblemImportHandler extends Handler {
+export interface DecompressionBudget {
+    readonly limit: number;
+    consumed: number;
+}
+
+export function isZipHeader(header: Uint8Array, bytesRead = header.byteLength): boolean {
+    if (bytesRead < 4) return false;
+    if (header[0] !== 0x50 || header[1] !== 0x4b) return false;
+    return (
+        (header[2] === 0x03 && header[3] === 0x04)
+        || (header[2] === 0x05 && header[3] === 0x06)
+        || (header[2] === 0x07 && header[3] === 0x08)
+    );
+}
+
+export class FileHandleZipReader extends Zip.Reader<unknown> {
+    constructor(
+        private readonly fh: FileHandle,
+        size: number,
+    ) {
+        super(undefined);
+        this.size = size;
+    }
+
+    async init(): Promise<void> {
+        await super.init?.();
+    }
+
+    async readUint8Array(index: number, length: number): Promise<Uint8Array> {
+        if (index < 0 || index >= this.size || length <= 0) return new Uint8Array(0);
+        const toRead = Math.min(length, this.size - index);
+        // Dedicated Uint8Array guarantees byteOffset === 0, required by @zip.js/zip.js DataView readers.
+        const buf = new Uint8Array(toRead);
+        let offset = 0;
+        while (offset < toRead) {
+            const { bytesRead } = await this.fh.read(buf, offset, toRead - offset, index + offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+        }
+        return offset === toRead ? buf : buf.slice(0, offset);
+    }
+}
+
+export class BudgetedTextWriter extends Zip.Writer<string> {
+    private chunks: Buffer[] = [];
+    private entryBytes = 0;
+    exceeded = false;
+
+    constructor(
+        private readonly budget: DecompressionBudget,
+        private readonly abortController?: AbortController,
+    ) {
+        super();
+    }
+
+    async writeUint8Array(array: Uint8Array): Promise<void> {
+        const len = array.byteLength;
+        if (this.budget.consumed + len > this.budget.limit) {
+            this.exceeded = true;
+            this.chunks.length = 0;
+            this.entryBytes = 0;
+            const err = new FileTooLargeError();
+            this.abortController?.abort(err);
+            throw err;
+        }
+        this.budget.consumed += len;
+        this.entryBytes += len;
+        this.chunks.push(Buffer.from(array));
+    }
+
+    async getData(): Promise<string> {
+        const text = Buffer.concat(this.chunks, this.entryBytes).toString('utf-8');
+        this.chunks.length = 0;
+        this.entryBytes = 0;
+        return text;
+    }
+}
+
+async function parseZipEntryXml(entry: Zip.FileEntry, budget: DecompressionBudget): Promise<any | null> {
+    const abortController = new AbortController();
+    const writer = new BudgetedTextWriter(budget, abortController);
+    let content: string;
+    try {
+        content = await entry.getData(writer, { signal: abortController.signal });
+    } catch (err: any) {
+        if (writer.exceeded) throw new FileTooLargeError();
+        if (err instanceof ValidationError) throw err;
+        const msg = err?.message || String(err);
+        throw localizeErrorParameter(new ValidationError('zip', null, msg), 2, 'Unable to read the archive: {0}', msg);
+    }
+    try {
+        return await xml2js.parseStringPromise(content);
+    } catch {
+        return null;
+    }
+}
+
+export class FpsProblemImportHandler extends Handler {
     async get() {
         this.response.body = { knowledgeMaps: await ProblemModel.listKnowledgeMapsForProblemSelection() };
         this.response.template = 'problem_import_fps.html';
@@ -125,46 +222,86 @@ class FpsProblemImportHandler extends Handler {
     async post({ domainId }, knowledgeMapId?: string) {
         const file = this.request.files.file;
         if (!file) throw new ValidationError('file');
+        const limit = fpsImportLimit(this);
+        if (file.size > limit) throw new FileTooLargeError();
         const knowledge = await ProblemModel.resolveProgrammingKnowledgeMap(knowledgeMapId);
-        const tasks = [];
+
+        let fh: FileHandle | null = await openFile(file.filepath, 'r');
         try {
-            if (file.size > fpsImportLimit(this)) throw new FileTooLargeError();
-            const content = await fs.readFile(file.filepath, 'utf-8');
-            const result = await xml2js.parseStringPromise(content);
-            tasks.push(result);
-        } catch (e) {
-            if (e instanceof ValidationError) throw e;
-            console.log(e);
-            const zip = new Zip.ZipReader(Readable.toWeb(fs.createReadStream(file.filepath)));
-            let entries: Zip.Entry[];
-            try {
-                entries = await zip.getEntries();
-            } catch (err) {
-                throw localizeErrorParameter(new ValidationError('zip', null, err.message), 2, 'Unable to read the archive: {0}', err.message);
-            }
-            for (const entry of entries) {
+            const stat = await fh.stat();
+            if (stat.size > limit) throw new FileTooLargeError();
+            const header = Buffer.alloc(4);
+            const { bytesRead } = await fh.read(header, 0, 4, 0);
+
+            if (!isZipHeader(header, bytesRead)) {
+                await fh.close();
+                fh = null;
+                const content = await fs.readFile(file.filepath, 'utf-8');
+                let result: any;
                 try {
+                    result = await xml2js.parseStringPromise(content);
+                } catch {
+                    throw new ValidationError('file', null, localizedErrorText`No valid fps format file found`);
+                }
+                await this.run(domainId, result, knowledge.mapId);
+                this.response.redirect = this.url('problem_main');
+                return;
+            }
+
+            const zip = new Zip.ZipReader(new FileHandleZipReader(fh, stat.size), { useWebWorkers: false });
+            let importedCount = 0;
+            try {
+                // Fast pre-check over central directory metadata before importing any entry.
+                let declaredTotal = 0;
+                const precheckIter = zip.getEntriesGenerator();
+                while (true) {
+                    let next: IteratorResult<Zip.Entry>;
+                    try {
+                        next = await precheckIter.next();
+                    } catch (err: any) {
+                        const msg = err?.message || String(err);
+                        throw localizeErrorParameter(new ValidationError('zip', null, msg), 2, 'Unable to read the archive: {0}', msg);
+                    }
+                    if (next.done) break;
+                    const entry = next.value;
                     if (entry.directory === true) continue;
-                    if (entry.uncompressedSize > fpsImportLimit(this)) throw new FileTooLargeError();
-                    const content = await entry.getData(new Zip.TextWriter());
-                    const result = await xml2js.parseStringPromise(content);
-                    tasks.push(result);
-                } catch (err) {
-                    if (err instanceof ValidationError) throw err;
-                    if (err instanceof Error && err.message === 'CANT_EXTRACT_FILE') {
-                        throw localizeErrorParameter(
-                            new ValidationError('zip', null, err.message),
-                            2,
-                            'Unable to read the archive: {0}',
-                            err.message,
-                        );
+                    if (typeof entry.uncompressedSize === 'number' && entry.uncompressedSize > 0) {
+                        declaredTotal += entry.uncompressedSize;
+                        if (declaredTotal > limit) throw new FileTooLargeError();
                     }
                 }
+
+                // Authoritative streaming decompression with actual cumulative byte budget.
+                const budget: DecompressionBudget = { limit, consumed: 0 };
+                const entriesIter = zip.getEntriesGenerator();
+                while (true) {
+                    let next: IteratorResult<Zip.Entry>;
+                    try {
+                        next = await entriesIter.next();
+                    } catch (err: any) {
+                        const msg = err?.message || String(err);
+                        throw localizeErrorParameter(new ValidationError('zip', null, msg), 2, 'Unable to read the archive: {0}', msg);
+                    }
+                    if (next.done) break;
+                    const entry = next.value;
+                    if (entry.directory === true) continue;
+                    const remaining = budget.limit - budget.consumed;
+                    if (typeof entry.uncompressedSize === 'number' && entry.uncompressedSize > remaining) {
+                        throw new FileTooLargeError();
+                    }
+                    const result = await parseZipEntryXml(entry, budget);
+                    if (!result) continue;
+                    await this.run(domainId, result, knowledge.mapId);
+                    importedCount++;
+                }
+            } finally {
+                await zip.close();
             }
+            if (!importedCount) throw new ValidationError('file', null, localizedErrorText`No valid fps format file found`);
+            this.response.redirect = this.url('problem_main');
+        } finally {
+            if (fh) await fh.close();
         }
-        if (!tasks.length) throw new ValidationError('file', null, localizedErrorText`No valid fps format file found`);
-        for (const task of tasks) await this.run(domainId, task, knowledge.mapId);
-        this.response.redirect = this.url('problem_main');
     }
 }
 

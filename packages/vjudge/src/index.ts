@@ -17,6 +17,7 @@ import {
     Time,
     yaml,
 } from 'hydrooj';
+import { DEFAULT_JUDGE_WAIT_TIMEOUT_MS } from './fetch';
 import { BasicProvider, IBasicProvider, RemoteAccount } from './interface';
 import providers from './providers/index';
 
@@ -25,7 +26,7 @@ const collMount = db.collection('vjudge.mount');
 const logger = new Logger('vjudge');
 const syncing = {};
 
-class AccountService {
+export class AccountService {
     api: IBasicProvider;
     problemLists: Set<string>;
     syncing = false;
@@ -88,9 +89,54 @@ class AccountService {
                         if (data.cases) for (const x of data.cases) delete x.message;
                         return next(data);
                     };
-                    await this.api.waitForSubmission(rid, task.config?.detail === false ? nextFunction : next, end);
-                    if (context.awaitingEnd) {
-                        await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: 'Remote judge finished without terminal result' });
+                    const accountWaitTimeoutMs = (this.account as { waitTimeoutMs?: number }).waitTimeoutMs;
+                    const waitTimeoutMs =
+                        typeof accountWaitTimeoutMs === 'number' && Number.isFinite(accountWaitTimeoutMs) && accountWaitTimeoutMs > 0
+                            ? accountWaitTimeoutMs
+                            : DEFAULT_JUDGE_WAIT_TIMEOUT_MS;
+                    let timedOut = false;
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    const guardedNext = (data) => {
+                        if (timedOut || !context.awaitingEnd) return;
+                        return (task.config?.detail === false ? nextFunction : next)(data);
+                    };
+                    const guardedEnd = (data) => {
+                        if (timedOut || !context.awaitingEnd) return;
+                        return end(data);
+                    };
+                    const waitPromise = Promise.resolve(this.api.waitForSubmission(rid, guardedNext, guardedEnd));
+                    waitPromise.catch((err) => {
+                        if (timedOut) {
+                            logger.warn(
+                                'Remote judge %s/%s rid=%s rejected after timeout: %s',
+                                this.account.type,
+                                this.account.handle,
+                                rid,
+                                err?.message || err,
+                            );
+                        }
+                    });
+                    const timeoutPromise = new Promise<'timeout'>((resolve) => {
+                        timer = setTimeout(() => {
+                            timedOut = true;
+                            resolve('timeout');
+                        }, waitTimeoutMs);
+                        if (typeof (timer as { unref?: () => void }).unref === 'function') {
+                            (timer as { unref: () => void }).unref();
+                        }
+                    });
+                    try {
+                        const outcome = await Promise.race([waitPromise.then(() => 'done' as const), timeoutPromise]);
+                        if (outcome === 'timeout' && context.awaitingEnd) {
+                            await end({
+                                status: STATUS.STATUS_SYSTEM_ERROR,
+                                message: `Remote judge timed out after ${waitTimeoutMs}ms`,
+                            });
+                        } else if (context.awaitingEnd) {
+                            await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: 'Remote judge finished without terminal result' });
+                        }
+                    } finally {
+                        if (timer !== undefined) clearTimeout(timer);
                     }
                 }
             }
@@ -226,7 +272,7 @@ declare module 'cordis' {
     }
 }
 
-class VJudgeService extends Service {
+export class VJudgeService extends Service {
     constructor(ctx: Context) {
         super(ctx, 'vjudge');
     }
@@ -234,6 +280,7 @@ class VJudgeService extends Service {
     accounts: RemoteAccount[] = [];
     private providers: Record<string, any> = {};
     private pool: Record<string, AccountService> = {};
+    private langUpdateQueue: Promise<void> = Promise.resolve();
     async [Service.init]() {
         if (process.env.NODE_APP_INSTANCE !== '0') return;
         if (process.env.HYDRO_CLI) return;
@@ -258,31 +305,42 @@ class VJudgeService extends Service {
                 delete this.providers[type];
             };
         });
-        // FIXME: potential race condition
-        if (provider.Langs) this.updateLangs(type, provider.Langs);
+        if (provider.Langs) {
+            void this.updateLangs(type, provider.Langs).catch(() => {
+                // Error already logged in updateLangs queue tail
+            });
+        }
         // TODO dispose session
     }
 
-    async updateLangs(provider: string, mapping: Record<string, Partial<LangConfig>>) {
-        const config = yaml.load(SystemModel.get('hydrooj.langs')) as Record<string, Partial<LangConfig>>;
-        const old = yaml.dump(config);
-        const existingMappings: Set<string> = new Set();
-        for (const key in config) {
-            const target = config[key]?.validAs?.[provider];
-            if (target) existingMappings.add(target);
-        }
-        for (const key in mapping) {
-            if (existingMappings.has(mapping[key].key)) continue;
-            config[key] ||= {
-                execute: '/bin/echo For remote judge only',
-                hidden: true,
-                ...mapping[key],
-            };
-            config[key].validAs ||= {};
-            config[key].validAs[provider] = mapping[key].key;
-        }
-        const newConfig = yaml.dump(config);
-        if (old !== newConfig) await SystemModel.set('hydrooj.langs', newConfig);
+    updateLangs(provider: string, mapping: Record<string, Partial<LangConfig>>) {
+        const run = async () => {
+            const raw = SystemModel.get('hydrooj.langs');
+            const config = ((raw ? yaml.load(raw) : {}) || {}) as Record<string, Partial<LangConfig>>;
+            const old = yaml.dump(config);
+            const existingMappings: Set<string> = new Set();
+            for (const key in config) {
+                const target = config[key]?.validAs?.[provider];
+                if (target) existingMappings.add(target);
+            }
+            for (const key in mapping) {
+                if (existingMappings.has(mapping[key].key)) continue;
+                config[key] ||= {
+                    execute: '/bin/echo For remote judge only',
+                    hidden: true,
+                    ...mapping[key],
+                };
+                config[key].validAs ||= {};
+                config[key].validAs[provider] = mapping[key].key;
+            }
+            const newConfig = yaml.dump(config);
+            if (old !== newConfig) await SystemModel.set('hydrooj.langs', newConfig);
+        };
+        const task = this.langUpdateQueue.then(run, run);
+        this.langUpdateQueue = task.catch((err) => {
+            logger.error('Failed to update hydrooj.langs for provider %s: %o', provider, err);
+        });
+        return task;
     }
 
     async sync() {

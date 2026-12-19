@@ -67,7 +67,7 @@ function _descriptor(v: ParamOption<any>) {
             const domainIdStyle = firstArg.toLowerCase().startsWith('domainid');
             target.__param[target.constructor.name][funcName] = [];
             obj.value = function validate(this: Handler, rawArgs: any, ...extra: any[]) {
-                if (typeof rawArgs !== 'object' || extra.length) return originalMethod.call(this, rawArgs, ...extra);
+                if (!rawArgs || typeof rawArgs !== 'object' || extra.length) return originalMethod.call(this, rawArgs, ...extra);
                 const c = [];
                 const arglist: ParamOption<any>[] = target.__param[target.constructor.name][funcName];
                 if (typeof rawArgs.domainId !== 'string' || !rawArgs.domainId) throw new ValidationError('domainId');
@@ -76,13 +76,14 @@ function _descriptor(v: ParamOption<any>) {
                         item.source === 'all'
                             ? rawArgs
                             : item.source === 'get'
-                              ? this.request.query
+                              ? this.request?.query
                               : item.source === 'route'
-                                ? { ...this.request.params, domainId: this.args.domainId }
-                                : this.request.body;
-                    const value = src[item.name];
-                    if (!item.isOptional || value) {
-                        if (value === undefined || value === null || value === '') throw new ValidationError(item.name);
+                                ? { ...this.request?.params, domainId: this.args?.domainId }
+                                : this.request?.body;
+                    const value = src && typeof src === 'object' && !Array.isArray(src) ? src[item.name] : undefined;
+                    const isEmpty = value === undefined || value === null || value === '';
+                    if (!item.isOptional || !isEmpty) {
+                        if (isEmpty) throw new ValidationError(item.name);
                         if (item.validate && !item.validate(value)) throw new ValidationError(item.name);
                         if (item.convert) c.push(item.convert(value));
                         else c.push(value);

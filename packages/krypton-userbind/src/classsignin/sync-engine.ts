@@ -50,6 +50,7 @@ const logger = new Logger('userbind.classsignin.sync');
 const STUDENT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const REAL_NAME_MAX = 32;
 const MAX_CHANGE_PAGES_PER_RUN = 50;
+const AUTO_BIND_CANDIDATE_BATCH_SIZE = 500;
 export const SHADOW_REPORT_SAMPLE_LIMIT = 200;
 
 export type SyncRunStatus = 'disabled' | 'busy' | 'completed' | 'failed' | 'unconfigured' | 'no_mappings';
@@ -164,12 +165,122 @@ function isUserCompatibleWithSchool(user: { parentSchoolId?: unknown }, schoolId
     });
 }
 
+interface AutoBindCandidateUserDoc {
+    _id: unknown;
+    studentId?: unknown;
+    realName?: unknown;
+    isTemporary?: unknown;
+    parentSchoolId?: unknown;
+    boundStudentRecordId?: unknown;
+}
+
+interface AutoBindPrefetchCache {
+    usersByIdentity: Map<string, AutoBindCandidateUserDoc[]>;
+    boundRecordsByUid?: Map<number, Array<{ _id: ObjectId; studentId: string }>>;
+    boundRecordsById?: Map<string, { _id: ObjectId; studentId: string; boundUserId: number | null }>;
+}
+
+function autoBindIdentityKey(studentId: string, realName: string): string {
+    return `${studentId}\0${realName}`;
+}
+
+function removeUidFromPrefetch(prefetch: AutoBindPrefetchCache, studentId: string, realName: string, uid: number): void {
+    const key = autoBindIdentityKey(studentId, realName);
+    const bucket = prefetch.usersByIdentity.get(key);
+    if (!bucket) return;
+    const filtered = bucket.filter((u) => Number(u._id) !== uid);
+    if (filtered.length > 0) prefetch.usersByIdentity.set(key, filtered);
+    else prefetch.usersByIdentity.delete(key);
+}
+
+async function prefetchAutoBindCandidates(
+    domainId: string,
+    studentIds: Iterable<string>,
+    options: { includeOccupiedBindings?: boolean } = {},
+): Promise<AutoBindPrefetchCache> {
+    const uniqueStudentIds = Array.from(new Set(studentIds)).filter((id) => id.length > 0);
+    const usersByIdentity = new Map<string, AutoBindCandidateUserDoc[]>();
+    const candidateUids = new Set<number>();
+    const boundRefIds: ObjectId[] = [];
+    const seenBoundRefHex = new Set<string>();
+
+    for (let i = 0; i < uniqueStudentIds.length; i += AUTO_BIND_CANDIDATE_BATCH_SIZE) {
+        const chunk = uniqueStudentIds.slice(i, i + AUTO_BIND_CANDIDATE_BATCH_SIZE);
+        const docs = await UserModel.coll
+            .find(
+                { studentId: { $in: chunk, $type: 'string' }, realName: { $type: 'string' } } as any,
+                { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
+            )
+            .toArray();
+        for (const doc of docs as AutoBindCandidateUserDoc[]) {
+            if (typeof doc.studentId !== 'string' || typeof doc.realName !== 'string') continue;
+            const key = autoBindIdentityKey(doc.studentId, doc.realName);
+            const bucket = usersByIdentity.get(key);
+            if (bucket) bucket.push(doc);
+            else usersByIdentity.set(key, [doc]);
+
+            if (options.includeOccupiedBindings && Number.isSafeInteger(doc._id) && Number(doc._id) > 1 && doc.isTemporary !== true) {
+                candidateUids.add(Number(doc._id));
+                const boundRef = doc.boundStudentRecordId;
+                if (boundRef) {
+                    const hex =
+                        typeof (boundRef as { toHexString?: unknown }).toHexString === 'function'
+                            ? (boundRef as ObjectId).toHexString()
+                            : String(boundRef);
+                    if (!seenBoundRefHex.has(hex)) {
+                        seenBoundRefHex.add(hex);
+                        boundRefIds.push(boundRef as ObjectId);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!options.includeOccupiedBindings) {
+        return { usersByIdentity };
+    }
+
+    const boundRecordsByUid = new Map<number, Array<{ _id: ObjectId; studentId: string }>>();
+    const uidList = Array.from(candidateUids);
+    for (let i = 0; i < uidList.length; i += AUTO_BIND_CANDIDATE_BATCH_SIZE) {
+        const chunk = uidList.slice(i, i + AUTO_BIND_CANDIDATE_BATCH_SIZE);
+        const bindings = await studentsColl
+            .find({ domainId, boundUserId: { $in: chunk } } as any, { projection: { _id: 1, studentId: 1, boundUserId: 1 } })
+            .toArray();
+        for (const rec of bindings) {
+            if (typeof rec.boundUserId !== 'number') continue;
+            const entry = { _id: rec._id, studentId: rec.studentId };
+            const bucket = boundRecordsByUid.get(rec.boundUserId);
+            if (bucket) bucket.push(entry);
+            else boundRecordsByUid.set(rec.boundUserId, [entry]);
+        }
+    }
+
+    const boundRecordsById = new Map<string, { _id: ObjectId; studentId: string; boundUserId: number | null }>();
+    for (let i = 0; i < boundRefIds.length; i += AUTO_BIND_CANDIDATE_BATCH_SIZE) {
+        const chunk = boundRefIds.slice(i, i + AUTO_BIND_CANDIDATE_BATCH_SIZE);
+        const refs = await studentsColl
+            .find({ domainId, _id: { $in: chunk } } as any, { projection: { _id: 1, studentId: 1, boundUserId: 1 } })
+            .toArray();
+        for (const ref of refs) {
+            boundRecordsById.set(ref._id.toHexString(), {
+                _id: ref._id,
+                studentId: ref.studentId,
+                boundUserId: ref.boundUserId,
+            });
+        }
+    }
+
+    return { usersByIdentity, boundRecordsByUid, boundRecordsById };
+}
+
 async function findAutoBindCandidateUsers(
     domainId: string,
     schoolId: ObjectId,
     studentId: string,
     realName: string,
     excludeRecordId?: ObjectId,
+    prefetchCache?: AutoBindPrefetchCache,
 ): Promise<
     | { kind: 'none' }
     | { kind: 'unique'; uid: number }
@@ -177,12 +288,14 @@ async function findAutoBindCandidateUsers(
     | { kind: 'occupied'; uid: number; conflictStudentId: string }
 > {
     // Strictly match studentId + realName only; never inspect uname / nickname.
-    const rawUsers = await UserModel.coll
-        .find(
-            { studentId, realName } as any,
-            { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
-        )
-        .toArray();
+    const rawUsers = prefetchCache
+        ? prefetchCache.usersByIdentity.get(autoBindIdentityKey(studentId, realName)) ?? []
+        : await UserModel.coll
+              .find(
+                  { studentId, realName } as any,
+                  { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
+              )
+              .toArray();
 
     const matched = rawUsers.filter((u: any) => {
         if (!Number.isSafeInteger(u._id) || u._id <= 1) return false;
@@ -198,16 +311,31 @@ async function findAutoBindCandidateUsers(
     }
 
     const uid = Number(matched[0]._id);
-    const existingFilter: Record<string, unknown> = { domainId, boundUserId: uid };
-    if (excludeRecordId) existingFilter._id = { $ne: excludeRecordId };
-    const existingBinding = await studentsColl.findOne(existingFilter as any, { projection: { _id: 1, studentId: 1 } });
-    if (existingBinding) {
-        return { kind: 'occupied', uid, conflictStudentId: existingBinding.studentId };
+    if (prefetchCache?.boundRecordsByUid) {
+        const existingBinding = prefetchCache.boundRecordsByUid
+            .get(uid)
+            ?.find((b) => !excludeRecordId || !b._id.equals(excludeRecordId));
+        if (existingBinding) {
+            return { kind: 'occupied', uid, conflictStudentId: existingBinding.studentId };
+        }
+    } else {
+        const existingFilter: Record<string, unknown> = { domainId, boundUserId: uid };
+        if (excludeRecordId) existingFilter._id = { $ne: excludeRecordId };
+        const existingBinding = await studentsColl.findOne(existingFilter as any, { projection: { _id: 1, studentId: 1 } });
+        if (existingBinding) {
+            return { kind: 'occupied', uid, conflictStudentId: existingBinding.studentId };
+        }
     }
 
     const boundRef = (matched[0] as any).boundStudentRecordId;
     if (boundRef && (!excludeRecordId || String(boundRef) !== excludeRecordId.toHexString())) {
-        const refRecord = await studentsColl.findOne({ domainId, _id: boundRef }, { projection: { _id: 1, studentId: 1, boundUserId: 1 } });
+        const refHex =
+            typeof (boundRef as { toHexString?: unknown }).toHexString === 'function'
+                ? (boundRef as ObjectId).toHexString()
+                : String(boundRef);
+        const refRecord = prefetchCache?.boundRecordsById
+            ? prefetchCache.boundRecordsById.get(refHex) ?? null
+            : await studentsColl.findOne({ domainId, _id: boundRef }, { projection: { _id: 1, studentId: 1, boundUserId: 1 } });
         if (refRecord && refRecord.boundUserId === uid) {
             return { kind: 'occupied', uid, conflictStudentId: refRecord.studentId };
         }
@@ -245,10 +373,18 @@ async function tryAutoBindRecord(
         sourceRealName: string;
         sourceRevision: string;
     },
+    prefetchCache?: AutoBindPrefetchCache,
 ): Promise<{ status: 'bound'; uid: number } | { status: 'none' } | { status: 'conflict' }> {
     if (record.boundUserId !== null) return { status: 'none' };
 
-    const candidate = await findAutoBindCandidateUsers(domainId, record.schoolId, record.studentId, record.realName, record._id);
+    const candidate = await findAutoBindCandidateUsers(
+        domainId,
+        record.schoolId,
+        record.studentId,
+        record.realName,
+        record._id,
+        prefetchCache,
+    );
     if (candidate.kind === 'none') return { status: 'none' };
 
     if (candidate.kind === 'ambiguous') {
@@ -671,6 +807,15 @@ async function pullFromUpstream(
     };
 }
 
+type ShadowReportWithMeta = ClassSigninShadowReport & { mappingSignature?: string };
+
+function buildActiveMappingSignature(mappings: ClassSigninSchoolMapping[]): string {
+    return mappings
+        .map((m) => `${m.sourceSchoolId}:${m.localSchoolId.toHexString()}`)
+        .sort()
+        .join(',');
+}
+
 async function buildShadowReport(
     domainId: string,
     sourceInstanceId: string,
@@ -678,7 +823,7 @@ async function buildShadowReport(
     mappings: ClassSigninSchoolMapping[],
     fullSnapshotCompleted: boolean,
     sampleLimit = SHADOW_REPORT_SAMPLE_LIMIT,
-): Promise<ClassSigninShadowReport> {
+): Promise<ShadowReportWithMeta> {
     const counts = {
         willCreateStudents: 0,
         willAutoBind: 0,
@@ -688,7 +833,7 @@ async function buildShadowReport(
         willArchiveGroups: 0,
     };
     let truncated = false;
-    const report: ClassSigninShadowReport = {
+    const report: ShadowReportWithMeta = {
         generatedAt: new Date(),
         sourceInstanceId,
         epoch,
@@ -703,6 +848,7 @@ async function buildShadowReport(
         counts,
         truncated: false,
         sampleLimit,
+        mappingSignature: buildActiveMappingSignature(mappings),
     };
     const pushBounded = <K extends keyof typeof counts>(
         key: K,
@@ -741,6 +887,22 @@ async function buildShadowReport(
         const matchedLocalIds = new Set<string>();
         const studentMirrors = mirrors.filter((m) => m.kind === 'student');
         const activeSourceStudentIds = new Set<string>();
+
+        const candidateStudentIdsForPrefetch: string[] = [];
+        for (const mirror of studentMirrors) {
+            const payload = mirror.payload as unknown as ClassSigninStudentEntity;
+            if (mirror.archived || payload.state === 'disabled') continue;
+            const studentNumber = normalizeStudentId(payload.studentNumber || '');
+            const realName = normalizeRealName(payload.realName || '');
+            if (!isValidStudentId(studentNumber) || !isValidRealName(realName)) continue;
+            const localRecord = bySourceStudentId.get(mirror.sourceId) ?? byStudentId.get(studentNumber);
+            if (!localRecord || localRecord.boundUserId === null) {
+                candidateStudentIdsForPrefetch.push(studentNumber);
+            }
+        }
+        const autoBindPrefetch = await prefetchAutoBindCandidates(domainId, candidateStudentIdsForPrefetch, {
+            includeOccupiedBindings: true,
+        });
 
         for (const mirror of studentMirrors) {
             const payload = mirror.payload as unknown as ClassSigninStudentEntity;
@@ -803,6 +965,7 @@ async function buildShadowReport(
                         studentNumber,
                         realName,
                         matchedSource._id,
+                        autoBindPrefetch,
                     );
                     if (cand.kind === 'unique') {
                         pushBounded('willAutoBind', {
@@ -888,6 +1051,7 @@ async function buildShadowReport(
                         studentNumber,
                         realName,
                         existingLocal._id,
+                        autoBindPrefetch,
                     );
                     if (cand.kind === 'unique') {
                         pushBounded('willAutoBind', {
@@ -934,7 +1098,14 @@ async function buildShadowReport(
                 realName,
             });
             if (!isDisabledOrArchived) {
-                const cand = await findAutoBindCandidateUsers(domainId, mapping.localSchoolId, studentNumber, realName);
+                const cand = await findAutoBindCandidateUsers(
+                    domainId,
+                    mapping.localSchoolId,
+                    studentNumber,
+                    realName,
+                    undefined,
+                    autoBindPrefetch,
+                );
                 if (cand.kind === 'unique') {
                     pushBounded('willAutoBind', {
                         schoolId: mapping.localSchoolId.toHexString(),
@@ -1163,6 +1334,16 @@ async function applyMirrorsToDatabase(
         // 1) Student projection
         const activeRecordBySourceId = new Map<string, StudentRecord>();
         const seenSourceStudentIds = new Set<string>();
+        const candidateStudentIdsForApply: string[] = [];
+        for (const mirror of studentMirrors) {
+            const payload = mirror.payload as unknown as ClassSigninStudentEntity;
+            if (mirror.archived === true || payload.state === 'disabled') continue;
+            const studentNumber = normalizeStudentId(payload.studentNumber || '');
+            const realName = normalizeRealName(payload.realName || '');
+            if (!isValidStudentId(studentNumber) || !isValidRealName(realName)) continue;
+            candidateStudentIdsForApply.push(studentNumber);
+        }
+        const autoBindPrefetch = await prefetchAutoBindCandidates(domainId, candidateStudentIdsForApply);
 
         for (const mirror of studentMirrors) {
             seenSourceStudentIds.add(mirror.sourceId);
@@ -1298,6 +1479,8 @@ async function applyMirrorsToDatabase(
                 }
 
                 const oldSchoolId = record.schoolId;
+                const prevStudentId = record.studentId;
+                const prevRealName = record.realName;
                 await withStudentWrites([record._id], async () => {
                     const updated = await studentsColl.findOneAndUpdate(
                         { domainId, _id: record!._id },
@@ -1316,6 +1499,9 @@ async function applyMirrorsToDatabase(
                         record = updated;
                         if (updated.boundUserId !== null) {
                             await writeBoundUserProfile(updated, updated.boundUserId, oldSchoolId);
+                            if (prevStudentId !== updated.studentId || prevRealName !== updated.realName) {
+                                removeUidFromPrefetch(autoBindPrefetch, prevStudentId, prevRealName, updated.boundUserId);
+                            }
                         }
                     }
                 });
@@ -1446,14 +1632,19 @@ async function applyMirrorsToDatabase(
 
             let hadConflict = false;
             if (record.boundUserId === null) {
-                const autoBindRes = await tryAutoBindRecord(domainId, record, {
-                    sourceInstanceId,
-                    sourceSchoolId: mapping.sourceSchoolId,
-                    sourceStudentId: mirror.sourceId,
-                    sourceStudentNumber: studentNumber,
-                    sourceRealName: realName,
-                    sourceRevision: mirror.revision,
-                });
+                const autoBindRes = await tryAutoBindRecord(
+                    domainId,
+                    record,
+                    {
+                        sourceInstanceId,
+                        sourceSchoolId: mapping.sourceSchoolId,
+                        sourceStudentId: mirror.sourceId,
+                        sourceStudentNumber: studentNumber,
+                        sourceRealName: realName,
+                        sourceRevision: mirror.revision,
+                    },
+                    autoBindPrefetch,
+                );
                 if (autoBindRes.status === 'bound') {
                     autoBoundStudents += 1;
                     record = (await studentsColl.findOne({ _id: record._id })) || record;
@@ -2091,7 +2282,7 @@ export async function pushChangedGroupsForDomain(
 
 export async function runClassSigninSync(
     domainId = 'system',
-    options: { forceFullSnapshot?: boolean; client?: ClassSigninClient } = {},
+    options: { forceFullSnapshot?: boolean; forceShadowReport?: boolean; client?: ClassSigninClient } = {},
 ): Promise<SyncRunResult> {
     const config = getClassSigninConfig();
     if (config.mode === 'disabled') {
@@ -2174,16 +2365,33 @@ export async function runClassSigninSync(
 
         if (config.mode === 'shadow') {
             stage = 'shadow_report';
-            const shadowReport = await buildShadowReport(
-                domainId,
-                pullRes.sourceInstanceId,
-                pullRes.epoch,
-                activeMappings,
-                pullRes.fullSnapshotCompleted,
-            );
+            const existingState = await getOrInitSyncState(domainId, 'shadow');
+            const existingShadow = (existingState.shadowReport ?? null) as ShadowReportWithMeta | null;
+            const currentMappingSignature = buildActiveMappingSignature(activeMappings);
+            const canReuseShadowReport =
+                !options.forceShadowReport &&
+                !pullRes.fullSnapshotCompleted &&
+                pullRes.pulledEntities === 0 &&
+                existingState.mode === 'shadow' &&
+                existingShadow !== null &&
+                existingShadow.sourceInstanceId === pullRes.sourceInstanceId &&
+                existingShadow.epoch === pullRes.epoch &&
+                existingShadow.schoolCount === activeMappings.length &&
+                typeof existingShadow.mappingSignature === 'string' &&
+                existingShadow.mappingSignature === currentMappingSignature;
+
+            const shadowReport = canReuseShadowReport
+                ? existingShadow
+                : await buildShadowReport(
+                      domainId,
+                      pullRes.sourceInstanceId,
+                      pullRes.epoch,
+                      activeMappings,
+                      pullRes.fullSnapshotCompleted,
+                  );
             await updateSyncState(domainId, {
                 mode: 'shadow',
-                shadowReport,
+                ...(canReuseShadowReport ? {} : { shadowReport }),
                 consecutiveFailures: 0,
                 lastError: null,
             });

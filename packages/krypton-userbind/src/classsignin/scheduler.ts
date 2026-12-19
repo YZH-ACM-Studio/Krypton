@@ -35,7 +35,7 @@ export function isSyncRunning(domainId = 'system'): boolean {
 
 export async function runSyncNow(
     domainId = 'system',
-    options: { forceFullSnapshot?: boolean; coalesce?: boolean } = {},
+    options: { forceFullSnapshot?: boolean; forceShadowReport?: boolean; coalesce?: boolean } = {},
 ): Promise<SyncRunResult> {
     const config = getClassSigninConfig();
     if (config.mode === 'disabled') {
@@ -83,6 +83,7 @@ export async function runSyncNow(
         if (pushWait) await pushWait.catch(() => undefined);
         return await runClassSigninSync(domainId, {
             forceFullSnapshot: options.forceFullSnapshot,
+            forceShadowReport: options.forceShadowReport,
         });
     })();
 

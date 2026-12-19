@@ -17,6 +17,7 @@ export async function ensureIndexes(): Promise<void> {
     if (indexesEnsured) return;
     try {
         await Promise.all([
+            requestsColl.createIndex({ domainId: 1, updatedAt: -1 }),
             requestsColl.createIndex({ domainId: 1, status: 1, dueAt: 1 }),
             requestsColl.createIndex({ domainId: 1, ownerUid: 1 }),
             requestsColl.createIndex({ domainId: 1, schoolId: 1 }),

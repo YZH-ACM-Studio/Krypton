@@ -187,18 +187,30 @@ export class HUSTOJ extends BasicFetcher implements IBasicProvider {
 
     async waitForSubmission(rid, next, end) {
         let url = this.config.monit.endpoint.replace('{uid}', this.state.username).replace('{pid}', this.state.pid);
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(1000);
+        const deadline = Date.now() + deadlineMs;
 
         const RE = new RegExp(
             `<tr.*?class="evenrow".*?><td>${rid}</td>.*?</td><td>.*?</td><td><font color=".*?">(.*?)</font></td><td>(.*?)<font color="red">kb</font></td><td>(.*?)<font color="red">ms`,
             'gim',
         );
         const res = await this.get(url);
-        let [, status, time, memory] = RE.exec(res.text);
+        RE.lastIndex = 0;
+        let match = RE.exec(res.text);
+        if (!match) return;
+        let [, status, time, memory] = match;
+        let attempts = 0;
         while (isProcessing(status)) {
+            if (attempts >= maxAttempts || Date.now() >= deadline) return;
+            attempts++;
             next({ status: STATUS.STATUS_JUDGING, progress: 0 });
-            await sleep(1000);
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) return;
             const resp = await this.get(url);
-            [, status, time, memory] = RE.exec(resp.text);
+            RE.lastIndex = 0;
+            match = RE.exec(resp.text);
+            if (!match) return;
+            [, status, time, memory] = match;
         }
         if (VERDICT[status] === STATUS.STATUS_COMPILE_ERROR) {
             url = this.config.ceInfo.endpoint.replace('{rid}', rid);
@@ -262,6 +274,8 @@ export class XJOI extends HUSTOJ {
     }
 
     async waitForSubmission(rid, next, end) {
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(1000);
+        const deadline = Date.now() + deadlineMs;
         const SUPERMONIT = [
             // eslint-disable-next-line regexp/no-super-linear-backtracking
             /<textarea .*?>([\s\S]*?)<\/textarea>/gi,
@@ -269,11 +283,21 @@ export class XJOI extends HUSTOJ {
         ];
         const url = `/detail${rid}`;
         let res = await this.get(url);
-        let msg = SUPERMONIT[0].exec(res.text)[1].split('\n');
+        SUPERMONIT[0].lastIndex = 0;
+        let match = SUPERMONIT[0].exec(res.text);
+        if (!match) return;
+        let msg = match[1].split('\n');
+        let attempts = 0;
         while (isProcessing(msg[0])) {
-            await sleep(1000);
+            if (attempts >= maxAttempts || Date.now() >= deadline) return;
+            attempts++;
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) return;
             res = await this.get(url);
-            msg = SUPERMONIT[1].exec(res.text)[1].split('\n');
+            SUPERMONIT[0].lastIndex = 0;
+            match = SUPERMONIT[0].exec(res.text);
+            if (!match) return;
+            msg = match[1].split('\n');
         }
         if (VERDICT[msg[0]] === STATUS.STATUS_COMPILE_ERROR) {
             end({

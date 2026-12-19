@@ -5,13 +5,15 @@
  * and does not send 站内信.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import {
     assertGroupsAttachable,
     describeGroupRefs,
     listAttachableGroups,
     nanoid,
     ObjectId,
+    PRIV,
     StorageModel,
     studentDirectory,
     UserModel,
@@ -60,6 +62,7 @@ import {
     type CollectFileDoc,
     type CollectKind,
     type CollectRequestDoc,
+    type CollectRequestStatus,
     type CollectSlot,
     type CollectSubmissionDoc,
 } from './types';
@@ -996,13 +999,350 @@ export async function deleteRequestIfEmpty(
     });
 }
 
+export const ADMIN_COLLECT_DEFAULT_PAGE_SIZE = 50;
+export const ADMIN_COLLECT_MAX_PAGE_SIZE = 100;
+export const COLLECT_DUPLICATE_STUDENT_IDS_LIMIT = 20;
+const UPLOAD_STREAM_HIGH_WATER_MARK = 64 * 1024;
+
+export type CollectListStatusFilter = CollectRequestStatus | 'active' | 'all';
+
+export interface ListRequestsForTeacherPageOptions {
+    page?: number;
+    limit?: number;
+    status?: CollectListStatusFilter;
+}
+
+export interface ListRequestsForTeacherPageResult {
+    docs: CollectRequestDoc[];
+    total: number;
+    page: number;
+    limit: number;
+    pageCount: number;
+    status: CollectListStatusFilter;
+}
+
+export interface CollectAdminListSummary {
+    id: string;
+    submitted: number;
+    total: number;
+    hasSubmissions: boolean;
+    hasFiles: boolean;
+}
+
+export function parseCollectListStatusFilter(raw: unknown): CollectListStatusFilter {
+    if (raw === undefined || raw === null || raw === '') return 'all';
+    if (
+        raw === 'all'
+        || raw === 'active'
+        || raw === 'draft'
+        || raw === 'published'
+        || raw === 'closed'
+        || raw === 'archived'
+    ) {
+        return raw;
+    }
+    rejectFile('状态筛选不合法');
+}
+
+function buildTeacherRequestFilter(
+    domainId: string,
+    actor: CollectActor,
+    status: CollectListStatusFilter = 'all',
+): Filter<CollectRequestDoc> {
+    const filter: Filter<CollectRequestDoc> = { domainId };
+    if (status === 'active') {
+        filter.status = { $in: ['draft', 'published', 'closed'] };
+    } else if (status !== 'all') {
+        filter.status = status;
+    }
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+        return filter;
+    }
+    if (canManageAllCollect(actor)) {
+        filter.$or = [
+            { kind: 'files' },
+            { kind: null as unknown as CollectKind },
+            { collaboratorUids: actor._id },
+        ];
+        return filter;
+    }
+    if (canCreateCollect(actor)) {
+        filter.$or = [
+            { ownerUid: actor._id, kind: 'files' },
+            { ownerUid: actor._id, kind: null as unknown as CollectKind },
+            { collaboratorUids: actor._id },
+        ];
+        return filter;
+    }
+    filter.$or = [
+        { ownerUid: actor._id, kind: 'files' },
+        { ownerUid: actor._id, kind: null as unknown as CollectKind },
+    ];
+    return filter;
+}
+
 export async function listRequestsForTeacher(domainId: string, actor: CollectActor): Promise<CollectRequestDoc[]> {
     assertDomainId(domainId);
-    const filter: Filter<CollectRequestDoc> = canManageAllCollect(actor)
-        ? { domainId }
-        : { domainId, $or: [{ ownerUid: actor._id }, { collaboratorUids: actor._id }] };
+    const filter = buildTeacherRequestFilter(domainId, actor, 'all');
     const docs = await requestsColl.find(filter).sort({ updatedAt: -1, _id: -1 }).toArray();
     return docs.filter((doc) => canViewCollect(actor, doc));
+}
+
+export async function listRequestsForTeacherPage(
+    domainId: string,
+    actor: CollectActor,
+    options: ListRequestsForTeacherPageOptions = {},
+): Promise<ListRequestsForTeacherPageResult> {
+    assertDomainId(domainId);
+    const page = options.page ?? 1;
+    if (!Number.isSafeInteger(page) || page < 1) rejectFile('分页参数不合法');
+    const rawLimit = options.limit ?? ADMIN_COLLECT_DEFAULT_PAGE_SIZE;
+    if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) rejectFile('分页参数不合法');
+    const limit = Math.min(ADMIN_COLLECT_MAX_PAGE_SIZE, rawLimit);
+    const status = parseCollectListStatusFilter(options.status);
+    const filter = buildTeacherRequestFilter(domainId, actor, status);
+    const skip = (page - 1) * limit;
+    const [total, rawDocs] = await Promise.all([
+        requestsColl.countDocuments(filter),
+        requestsColl.find(filter).sort({ updatedAt: -1, _id: -1 }).skip(skip).limit(limit).toArray(),
+    ]);
+    const docs = rawDocs.filter((doc) => canViewCollect(actor, doc));
+    const pageCount = Math.max(1, Math.ceil(total / limit));
+    return { docs, total, page, limit, pageCount, status };
+}
+
+function uniqueObjectIds(lists: ReadonlyArray<readonly ObjectId[]>): ObjectId[] {
+    const out: ObjectId[] = [];
+    const seen = new Set<string>();
+    for (const list of lists) {
+        for (const id of list) {
+            const key = String(id);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push(id);
+        }
+    }
+    return out;
+}
+
+export async function summarizeRequestsForAdminList(
+    domainId: string,
+    docs: readonly CollectRequestDoc[],
+): Promise<Map<string, CollectAdminListSummary>> {
+    assertDomainId(domainId);
+    const out = new Map<string, CollectAdminListSummary>();
+    if (!docs.length) return out;
+
+    const fileDocs: CollectRequestDoc[] = [];
+    const signingDocs: CollectRequestDoc[] = [];
+    for (const doc of docs) {
+        if (collectKind(doc) === 'signing') signingDocs.push(doc);
+        else fileDocs.push(doc);
+    }
+
+    const ub = await userbindOrThrow();
+
+    if (fileDocs.length) {
+        const fileRequestIds = fileDocs.map((doc) => doc._id);
+        const fileGroupIds = uniqueObjectIds(fileDocs.map((doc) => doc.groupIds));
+        const [boundStudents, submittedAgg, fileAgg] = await Promise.all([
+            fileGroupIds.length ? ub.findBoundStudentsByGroupIds(domainId, fileGroupIds) : Promise.resolve([]),
+            submissionsColl.aggregate<{ _id: ObjectId; submittedUids: number[] }>([
+                { $match: { domainId, requestId: { $in: fileRequestIds }, status: 'submitted' } },
+                { $group: { _id: '$requestId', submittedUids: { $addToSet: '$uid' } } },
+            ]).toArray(),
+            filesColl.aggregate<{ _id: ObjectId }>([
+                { $match: { domainId, requestId: { $in: fileRequestIds } } },
+                { $group: { _id: '$requestId' } },
+            ]).toArray(),
+        ]);
+
+        const boundBySchoolGroup = new Map<string, Set<number>>();
+        for (const student of boundStudents) {
+            const uid = boundUid(student);
+            if (uid == null) continue;
+            if (student.schoolId == null) {
+                throw new TypeError('userbind student record is missing schoolId');
+            }
+            const schoolKey = String(student.schoolId);
+            for (const gid of student.groupIds || []) {
+                const key = `${schoolKey}:${String(gid)}`;
+                let set = boundBySchoolGroup.get(key);
+                if (!set) {
+                    set = new Set();
+                    boundBySchoolGroup.set(key, set);
+                }
+                set.add(uid);
+            }
+        }
+
+        const submittedUidsByReq = new Map<string, number[]>(
+            submittedAgg.map((row) => [String(row._id), Array.isArray(row.submittedUids) ? row.submittedUids : []]),
+        );
+        const hasFileReqIds = new Set<string>(fileAgg.map((row) => String(row._id)));
+
+        for (const doc of fileDocs) {
+            const id = String(doc._id);
+            const dueUids = new Set<number>();
+            const schoolKey = String(doc.schoolId);
+            for (const gid of doc.groupIds) {
+                const groupUids = boundBySchoolGroup.get(`${schoolKey}:${String(gid)}`);
+                if (!groupUids) continue;
+                for (const uid of groupUids) dueUids.add(uid);
+            }
+            const submittedUids = submittedUidsByReq.get(id) || [];
+            let submitted = 0;
+            for (const uid of submittedUids) {
+                if (dueUids.has(uid)) submitted += 1;
+            }
+            const hasSubmissions = submittedUids.length > 0;
+            out.set(id, {
+                id,
+                submitted,
+                total: dueUids.size,
+                hasSubmissions,
+                hasFiles: hasFileReqIds.has(id) || hasSubmissions,
+            });
+        }
+    }
+
+    if (signingDocs.length) {
+        const signingRequestIds = signingDocs.map((doc) => doc._id);
+        const signingGroupIds = uniqueObjectIds(signingDocs.map((doc) => doc.groupIds));
+        if (signingGroupIds.length && typeof ub.findStudentsByGroupIds !== 'function') {
+            throw new TypeError('userbind.findStudentsByGroupIds is unavailable');
+        }
+        const [signingStudents, signingSubs] = await Promise.all([
+            signingGroupIds.length ? ub.findStudentsByGroupIds!(domainId, signingGroupIds) : Promise.resolve([]),
+            submissionsColl.find(
+                { domainId, requestId: { $in: signingRequestIds }, kind: 'signing' },
+                { projection: { requestId: 1, studentRecordId: 1, currentFiles: 1, 'signing.acceptedFileIds': 1 } },
+            ).toArray(),
+        ]);
+
+        const signingKeys = new Set<string>();
+        for (const doc of signingDocs) {
+            const schoolKey = String(doc.schoolId);
+            for (const gid of doc.groupIds) signingKeys.add(`${schoolKey}:${String(gid)}`);
+        }
+
+        const signingStudentsBySchoolGroup = new Map<string, Set<string>>();
+        for (const row of signingStudents) {
+            if (
+                !(row._id instanceof ObjectId)
+                || !(row.schoolId instanceof ObjectId)
+                || !Array.isArray(row.groupIds)
+                || row.groupIds.some((id) => !(id instanceof ObjectId))
+            ) {
+                throw new TypeError('签署花名册的记录、学校或分组不正确');
+            }
+            if (row.boundUserId != null && boundUid(row) === null) {
+                throw new TypeError('签署花名册的账号绑定不正确');
+            }
+            const schoolKey = String(row.schoolId);
+            const matchedKeys: string[] = [];
+            for (const gid of row.groupIds) {
+                const key = `${schoolKey}:${String(gid)}`;
+                if (signingKeys.has(key)) matchedKeys.push(key);
+            }
+            if (!matchedKeys.length) continue;
+            if (!row.studentId?.trim() || !row.realName?.trim()) {
+                throw new TypeError('签署花名册缺少学号或姓名');
+            }
+            const recordId = String(row._id);
+            for (const key of matchedKeys) {
+                let set = signingStudentsBySchoolGroup.get(key);
+                if (!set) {
+                    set = new Set();
+                    signingStudentsBySchoolGroup.set(key, set);
+                }
+                set.add(recordId);
+            }
+        }
+
+        const signedStudentsByReq = new Map<string, Set<string>>();
+        const acceptedFileIdsByReq = new Map<string, Set<string>>();
+        const allAcceptedFileIds = new Set<string>();
+        for (const sub of signingSubs) {
+            const reqKey = String(sub.requestId);
+            const accepted = sub.signing?.acceptedFileIds || [];
+            if (accepted.length) {
+                let reqAccepted = acceptedFileIdsByReq.get(reqKey);
+                if (!reqAccepted) {
+                    reqAccepted = new Set();
+                    acceptedFileIdsByReq.set(reqKey, reqAccepted);
+                }
+                for (const fileId of accepted) {
+                    reqAccepted.add(fileId);
+                    allAcceptedFileIds.add(fileId);
+                }
+            }
+            const currentFileId = sub.currentFiles?.[0]?.fileId;
+            if (currentFileId && accepted.includes(currentFileId) && sub.studentRecordId) {
+                let signed = signedStudentsByReq.get(reqKey);
+                if (!signed) {
+                    signed = new Set();
+                    signedStudentsByReq.set(reqKey, signed);
+                }
+                signed.add(String(sub.studentRecordId));
+            }
+        }
+
+        const existingFilesByReq = new Map<string, Set<string>>();
+        if (allAcceptedFileIds.size) {
+            const fileAgg = await filesColl.aggregate<{ _id: ObjectId; fileIds: string[] }>([
+                {
+                    $match: {
+                        domainId,
+                        requestId: { $in: signingRequestIds },
+                        fileId: { $in: [...allAcceptedFileIds] },
+                    },
+                },
+                { $group: { _id: '$requestId', fileIds: { $addToSet: '$fileId' } } },
+            ]).toArray();
+            for (const row of fileAgg) {
+                existingFilesByReq.set(String(row._id), new Set(row.fileIds || []));
+            }
+        }
+
+        for (const doc of signingDocs) {
+            const id = String(doc._id);
+            const audienceIds = new Set<string>();
+            const schoolKey = String(doc.schoolId);
+            for (const gid of doc.groupIds) {
+                const set = signingStudentsBySchoolGroup.get(`${schoolKey}:${String(gid)}`);
+                if (!set) continue;
+                for (const recordId of set) audienceIds.add(recordId);
+            }
+            const signed = signedStudentsByReq.get(id);
+            let submitted = 0;
+            if (signed) {
+                for (const recordId of audienceIds) {
+                    if (signed.has(recordId)) submitted += 1;
+                }
+            }
+            const accepted = acceptedFileIdsByReq.get(id);
+            const existing = existingFilesByReq.get(id);
+            let hasAcceptedFiles = false;
+            if (accepted && existing) {
+                for (const fileId of accepted) {
+                    if (existing.has(fileId)) {
+                        hasAcceptedFiles = true;
+                        break;
+                    }
+                }
+            }
+            out.set(id, {
+                id,
+                submitted,
+                total: audienceIds.size,
+                hasSubmissions: hasAcceptedFiles,
+                hasFiles: hasAcceptedFiles,
+            });
+        }
+    }
+
+    return out;
 }
 
 function studentAudienceFilter(
@@ -1220,7 +1560,7 @@ export async function ensureSubmission(
     }
 }
 
-async function loadUploadBody(
+export async function loadUploadBody(
     bytes: Buffer | Uint8Array | undefined,
     tempPath: string | undefined,
 ): Promise<{ header: Uint8Array; sha256: string; size: number; body: Buffer | string }> {
@@ -1234,11 +1574,30 @@ async function loadUploadBody(
         };
     }
     if (typeof tempPath === 'string' && tempPath) {
-        const buf = await readFile(tempPath);
+        const hash = createHash('sha256');
+        const headerBuf = Buffer.allocUnsafeSlow(8);
+        let headerLen = 0;
+        let size = 0;
+        const stream = createReadStream(tempPath, { highWaterMark: UPLOAD_STREAM_HIGH_WATER_MARK });
+        try {
+            for await (const rawChunk of stream) {
+                const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+                if (headerLen < 8 && chunk.length > 0) {
+                    const toCopy = Math.min(8 - headerLen, chunk.length);
+                    chunk.copy(headerBuf, headerLen, 0, toCopy);
+                    headerLen += toCopy;
+                }
+                hash.update(chunk);
+                size += chunk.length;
+            }
+        } catch (error) {
+            stream.destroy();
+            throw error;
+        }
         return {
-            header: buf.subarray(0, Math.min(8, buf.length)),
-            sha256: createHash('sha256').update(buf).digest('hex'),
-            size: buf.length,
+            header: headerLen === 8 ? headerBuf : headerBuf.subarray(0, headerLen),
+            sha256: hash.digest('hex'),
+            size,
             body: tempPath,
         };
     }
@@ -1621,7 +1980,9 @@ export function nextAssignedNameForSlot(
 
 export function annotateProgressDuplicates(
     rows: ReadonlyArray<Omit<CollectProgressRow, 'currentFiles'> & { currentFiles: readonly CollectCurrentFileRef[] }>,
+    maxDuplicateStudentIds = COLLECT_DUPLICATE_STUDENT_IDS_LIMIT,
 ): CollectProgressRow[] {
+    const sampleLimit = Math.max(0, Math.floor(maxDuplicateStudentIds));
     const peopleByHash = new Map<string, Map<number, string>>();
     for (const row of rows) {
         for (const file of row.currentFiles) {
@@ -1633,17 +1994,42 @@ export function annotateProgressDuplicates(
             people.set(row.uid, row.studentId);
         }
     }
+    // Sort each sha256 bucket once (O(K log K)) and retain at most sampleLimit + 1 entries
+    // so every row can exclude itself and take up to sampleLimit deterministic sorted peers.
+    const sortedBuckets = new Map<string, { count: number; top: Array<[number, string]> }>();
+    for (const [sha256, people] of peopleByHash) {
+        if (people.size <= 1 || sampleLimit === 0) {
+            sortedBuckets.set(sha256, { count: people.size, top: [] });
+            continue;
+        }
+        const sorted = [...people.entries()].sort(
+            ([leftUid, leftId], [rightUid, rightId]) => leftId.localeCompare(rightId) || leftUid - rightUid,
+        );
+        sortedBuckets.set(sha256, {
+            count: people.size,
+            top: sorted.slice(0, sampleLimit + 1),
+        });
+    }
     return rows.map((row) => ({
         ...row,
         currentFiles: row.currentFiles.map((file) => {
-            const people = peopleByHash.get(file.sha256) || new Map();
-            const duplicateStudentIds = [...people.entries()]
-                .filter(([uid]) => uid !== row.uid)
-                .map(([, studentId]) => studentId)
-                .sort((left, right) => left.localeCompare(right));
+            const bucket = sortedBuckets.get(file.sha256);
+            if (!bucket || bucket.count <= 1) {
+                return {
+                    ...file,
+                    duplicateCount: bucket?.count ?? 0,
+                    duplicateStudentIds: [],
+                };
+            }
+            const duplicateStudentIds: string[] = [];
+            for (const [uid, studentId] of bucket.top) {
+                if (uid === row.uid) continue;
+                duplicateStudentIds.push(studentId);
+                if (duplicateStudentIds.length >= sampleLimit) break;
+            }
             return {
                 ...file,
-                duplicateCount: people.size,
+                duplicateCount: bucket.count,
                 duplicateStudentIds,
             };
         }),

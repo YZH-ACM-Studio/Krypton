@@ -849,6 +849,11 @@ export async function apply() {
                 name: 'tempStudentLookup',
                 partialFilterExpression: { isTemporary: true },
             },
+            {
+                key: { studentId: 1, realName: 1 },
+                name: 'studentIdentityLookup',
+                partialFilterExpression: { studentId: { $type: 'string' }, realName: { $type: 'string' } },
+            },
         ),
         db.ensureIndexes(collV, { key: { unameLower: 1 }, name: 'uname', unique: true }, { key: { mailLower: 1 }, name: 'mail', unique: true }),
         db.ensureIndexes(collGroup, { key: { domainId: 1, name: 1 }, name: 'name', unique: true }, { key: { domainId: 1, uids: 1 }, name: 'uid' }),

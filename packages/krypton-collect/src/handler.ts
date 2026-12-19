@@ -26,8 +26,9 @@ import {
     type CollectExamGateCache,
 } from './course-exam-complete';
 import { filesColl, submissionsColl } from './db';
-import { CollectForbiddenError, CollectNotFoundError } from './errors';
+import { CollectFileRejectedError, CollectForbiddenError, CollectNotFoundError } from './errors';
 import {
+    ADMIN_COLLECT_DEFAULT_PAGE_SIZE,
     archiveRequest,
     assignedNameForFile,
     nextAssignedNameForSlot,
@@ -45,16 +46,18 @@ import {
     listPendingForUser,
     listProgress,
     listRequestsAndSubmissionsForStudent,
-    listRequestsForTeacher,
+    listRequestsForTeacherPage,
     listSubmittedCsvRows,
     nudgeUnsubmitted,
     parseCollectDueAt,
+    parseCollectListStatusFilter,
     parseRequireCourseExamComplete,
     publishRequest,
     putStudentFile,
     reopenRequest,
     replaceFile,
     resolveAudience,
+    summarizeRequestsForAdminList,
     updateRequest,
     userbindOrThrow,
     type CreateCollectRequestInput,
@@ -159,6 +162,23 @@ async function notifyUids(uids: number[], title: string, path: string): Promise<
     } catch (error) {
         console.error('[krypton-collect] notify failed', error);
     }
+}
+
+async function loadSchoolsCatalog(domainId: string) {
+    const ub = await userbindOrThrow();
+    const schools = typeof ub.listSchools === 'function' ? await ub.listSchools(domainId) : [];
+    return {
+        schools: (schools as Array<{ _id: ObjectId; name: string }>).map((row) => ({ _id: String(row._id), name: row.name })),
+    };
+}
+
+function parseOptionalPositiveInt(raw: unknown, fallback: number): number {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const value = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+    if (!Number.isSafeInteger(value) || value < 1) {
+        throw new CollectFileRejectedError('分页参数不合法');
+    }
+    return value;
 }
 
 async function loadCatalog(domainId: string) {
@@ -524,41 +544,37 @@ class AdminCollectListHandler extends CollectBaseHandler {
         if (!canCreateCollect(this.user)) throw new PermissionError(PERM.PERM_CREATE_COLLECT);
     }
 
-    async get() {
+    @param('page', Types.Int, true)
+    @param('limit', Types.Int, true)
+    @param('status', Types.String, true)
+    async get(_domainId?: string, page?: number, limit?: number, status?: string) {
         const domainId = domainIdOf(this);
         const actor = actorOf(this);
-        const catalog = await loadCatalog(domainId);
-        const docs = await listRequestsForTeacher(domainId, actor);
+        const rawQuery = this.request?.query as Record<string, unknown> | undefined;
+        const resolvedPage = parseOptionalPositiveInt(page ?? rawQuery?.page, 1);
+        const resolvedLimit = parseOptionalPositiveInt(limit ?? rawQuery?.limit, ADMIN_COLLECT_DEFAULT_PAGE_SIZE);
+        const resolvedStatus = parseCollectListStatusFilter(status ?? rawQuery?.status);
+        const [catalog, pageResult] = await Promise.all([
+            loadSchoolsCatalog(domainId),
+            listRequestsForTeacherPage(domainId, actor, {
+                page: resolvedPage,
+                limit: resolvedLimit,
+                status: resolvedStatus,
+            }),
+        ]);
         const schoolName = new Map(catalog.schools.map((row) => [row._id, row.name]));
-        const extras = await Promise.all(docs.map(async (doc) => {
-            if (collectKind(doc) === 'signing') {
-                const { signingProgress } = require('./signing-model') as typeof import('./signing-model');
-                const progress = await signingProgress(doc);
-                return { id: String(doc._id), submitted: progress.rows.filter((row) => row.status === 'signed').length,
-                    total: progress.rows.length, hasSubmissions: !!progress.files.length, hasFiles: !!progress.files.length };
-            }
-            const [rows, file] = await Promise.all([
-                listProgress(doc),
-                filesColl.findOne({ domainId, requestId: doc._id }),
-            ]);
-            const due = rows.filter((row) => !row.leftGroup);
-            const submitted = due.filter((row) => row.status === 'submitted').length;
-            const leftSubmitted = rows.some((row) => row.leftGroup && row.status === 'submitted');
-            return {
-                id: String(doc._id),
-                submitted,
-                total: due.length,
-                hasSubmissions: submitted > 0 || leftSubmitted,
-                hasFiles: !!file || submitted > 0 || leftSubmitted,
-            };
-        }));
-        const byId = new Map(extras.map((row) => [row.id, row]));
+        const byId = await summarizeRequestsForAdminList(domainId, pageResult.docs);
         this.response.template = 'admin_collect.html';
         this.response.body = {
             schools: catalog.schools,
             canCreate: canCreateCollect(this.user),
             canCreateSigning: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
-            requests: docs.map((doc) => {
+            page: pageResult.page,
+            limit: pageResult.limit,
+            total: pageResult.total,
+            pageCount: pageResult.pageCount,
+            status: pageResult.status,
+            requests: pageResult.docs.map((doc) => {
                 const extra = byId.get(String(doc._id));
                 return {
                     ...serializeRequest(doc, {

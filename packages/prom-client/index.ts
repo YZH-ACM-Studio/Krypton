@@ -1,5 +1,5 @@
 import { hostname } from 'os';
-import { AggregatorRegistry, Metric } from 'prom-client';
+import { AggregatorRegistry, MetricObjectWithValues, MetricValue } from 'prom-client';
 import { Context, Handler, Schema, superagent, SystemModel } from 'hydrooj';
 import { createRegistry } from './metrics';
 
@@ -15,9 +15,38 @@ declare module 'hydrooj' {
     }
 }
 
-const instances: Record<string, Metric[]> = {};
+export interface InstanceMetricsEntry {
+    metrics: MetricObjectWithValues<MetricValue<string>>[];
+    updatedAt: number;
+}
 
-class MetricsHandler extends Handler {
+export const PUSH_GATEWAY_TIMEOUT = { response: 4000, deadline: 4500 } as const;
+
+export const instances: Record<string, InstanceMetricsEntry> = {};
+let activeCollectIntervalMs = 5000;
+
+export function getCollectIntervalMs(): number {
+    const rate = +SystemModel.get('prom-client.collect_rate') || 1;
+    return 5000 * (Number.isFinite(rate) && rate > 0 ? rate : 1);
+}
+
+export function getInstanceTtlMs(collectIntervalMs = activeCollectIntervalMs): number {
+    return Math.max(3 * collectIntervalMs, 60000);
+}
+
+export function evictStaleInstances(now = Date.now(), collectIntervalMs = activeCollectIntervalMs): string[] {
+    const ttlMs = getInstanceTtlMs(collectIntervalMs);
+    const evicted: string[] = [];
+    for (const [id, entry] of Object.entries(instances)) {
+        if (!entry || typeof entry.updatedAt !== 'number' || now - entry.updatedAt > ttlMs) {
+            delete instances[id];
+            evicted.push(id);
+        }
+    }
+    return evicted;
+}
+
+export class MetricsHandler extends Handler {
     noCheckPermView = true;
     notUsage = true;
 
@@ -35,7 +64,8 @@ class MetricsHandler extends Handler {
             this.response.body = {};
             return;
         }
-        this.response.body = await AggregatorRegistry.aggregate(Object.values(instances)).metrics();
+        evictStaleInstances(Date.now(), activeCollectIntervalMs);
+        this.response.body = await AggregatorRegistry.aggregate(Object.values(instances).map((entry) => entry.metrics)).metrics();
         this.response.type = 'text/plain';
     }
 }
@@ -53,27 +83,48 @@ export function apply(ctx: Context) {
     );
     if (process.env.HYDRO_CLI) return;
     const registry = createRegistry(ctx);
+    const collectIntervalMs = getCollectIntervalMs();
+    activeCollectIntervalMs = collectIntervalMs;
+    const clearInstances = () => {
+        for (const key of Object.keys(instances)) delete instances[key];
+    };
+    ctx.on('dispose', clearInstances);
+    if (typeof (ctx as { effect?: unknown }).effect === 'function') {
+        ctx.effect(() => clearInstances);
+    }
     ctx.on('metrics', (id, metrics) => {
-        instances[id] = metrics;
+        instances[id] = { metrics, updatedAt: Date.now() };
     });
     let pushError = '';
+    let collecting = false;
     ctx.interval(
         async () => {
+            if (collecting) return;
+            collecting = true;
             try {
+                evictStaleInstances(Date.now(), collectIntervalMs);
                 const [gateway, name, pass] = SystemModel.getMany(['prom-client.gateway', 'prom-client.name', 'prom-client.password']);
+                const instanceId = process.env.NODE_APP_INSTANCE || '0';
                 if (gateway) {
                     const prefix = gateway.endsWith('/') ? gateway : `${gateway}/`;
-                    const endpoint = `${prefix}metrics/job/hydro-web/instance/${encodeURIComponent(hostname())}:${process.env.NODE_APP_INSTANCE}`;
-                    let req = superagent.post(endpoint);
+                    const endpoint = `${prefix}metrics/job/hydro-web/instance/${encodeURIComponent(hostname())}:${instanceId}`;
+                    let req = superagent.post(endpoint).timeout(PUSH_GATEWAY_TIMEOUT);
                     if (name) req = req.auth(name, pass, { type: 'basic' });
                     await req.send(await registry.metrics());
-                } else ctx.broadcast('metrics', `${hostname()}/${process.env.NODE_APP_INSTANCE}`, await registry.getMetricsAsJSON());
+                } else {
+                    const id = `${hostname()}/${instanceId}`;
+                    const metrics = await registry.getMetricsAsJSON();
+                    instances[id] = { metrics, updatedAt: Date.now() };
+                    ctx.broadcast('metrics', id, metrics);
+                }
                 pushError = '';
             } catch (e) {
                 pushError = e.message;
+            } finally {
+                collecting = false;
             }
         },
-        5000 * (+SystemModel.get('prom-client.collect_rate') || 1),
+        collectIntervalMs,
     );
     ctx.inject(['check'], (c) => {
         const gateway = SystemModel.get('prom-client.gateway');

@@ -171,8 +171,13 @@ export default class HDUOJProvider extends BasicFetcher implements IBasicProvide
     }
 
     async waitForSubmission(id: string, next, end) {
-        while (true) {
-            await sleep(3000);
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(3000);
+        const deadline = Date.now() + deadlineMs;
+        let attempts = 0;
+        while (attempts < maxAttempts && Date.now() < deadline) {
+            attempts++;
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) break;
             const { text } = await this.get(`/status.php?first=${id}`);
             const {
                 window: { document },

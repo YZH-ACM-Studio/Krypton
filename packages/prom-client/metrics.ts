@@ -10,15 +10,15 @@ declare module 'cordis' {
 export function createRegistry(ctx: Context) {
     const registry = new Registry();
 
-    registry.setDefaultLabels({ instanceid: process.env.NODE_APP_INSTANCE });
+    const instanceId = process.env.NODE_APP_INSTANCE || '0';
+    registry.setDefaultLabels({ instanceid: instanceId });
     function createMetric<Q extends string, T extends new (a: any) => Metric<Q>>(
         C: T,
         name: string,
         help: string,
         extra?: T extends new (a: infer R) => any ? Partial<R> : never,
     ): T extends new (a) => Gauge<Q> ? Gauge<Q> : T extends new (a) => Counter<Q> ? Counter<Q> : Metric<Q> {
-        const metric = new C({ name, help, ...extra });
-        registry.registerMetric(metric);
+        const metric = new C({ name, help, registers: [registry], ...extra });
         return metric as any;
     }
 
@@ -30,11 +30,15 @@ export function createRegistry(ctx: Context) {
     const judgeCounter = createMetric(Counter, 'hydro_judgecount', 'judgecount');
     ctx.on('record/judge', () => judgeCounter.inc());
 
-    createMetric(Gauge, 'hydro_regcount', 'regcount', {
-        async collect() {
-            this.set({}, await db.collection('user').countDocuments());
-        },
-    });
+    const isPrimaryWorker = instanceId === '0';
+
+    if (isPrimaryWorker) {
+        createMetric(Gauge, 'hydro_regcount', 'regcount', {
+            async collect() {
+                this.set({}, await db.collection('user').estimatedDocumentCount());
+            },
+        });
+    }
 
     const submissionCounter = createMetric(Counter, 'hydro_submission', 'submissioncount', {
         labelNames: ['lang', 'domainId'],
@@ -53,17 +57,19 @@ export function createRegistry(ctx: Context) {
         connectionGauge.dec({ domainId: (h as any).category || h.args.domainId });
     });
 
-    const taskColl = db.collection('task');
-    createMetric(Gauge, 'hydro_task', 'taskcount', {
-        async collect() {
-            const data = await taskColl.aggregate([{ $group: { _id: '$type', count: { $sum: 1 } } }]).toArray();
-            this.reset();
-            for (const line of data) {
-                this.set({ type: line._id as unknown as string }, line.count);
-            }
-        },
-        labelNames: ['type'],
-    });
+    if (isPrimaryWorker) {
+        const taskColl = db.collection('task');
+        createMetric(Gauge, 'hydro_task', 'taskcount', {
+            async collect() {
+                const data = await taskColl.aggregate([{ $group: { _id: '$type', count: { $sum: 1 } } }]).toArray();
+                this.reset();
+                for (const line of data) {
+                    this.set({ type: line._id as unknown as string }, line.count);
+                }
+            },
+            labelNames: ['type'],
+        });
+    }
 
     ctx.inject(['server'], () => {
         const gauge = createMetric(Gauge, 'hydro_active_handler', 'active handler count', {

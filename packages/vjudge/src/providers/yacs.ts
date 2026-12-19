@@ -113,8 +113,13 @@ export default class YACSProvider extends BasicFetcher implements IBasicProvider
 
     async waitForSubmission(id: string, next, end) {
         const done = {};
-        while (true) {
-            await sleep(3000);
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(3000);
+        const deadline = Date.now() + deadlineMs;
+        let attempts = 0;
+        while (attempts < maxAttempts && Date.now() < deadline) {
+            attempts++;
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) break;
             const { submission } = await this.getData(`/submission/${id}`);
             const status = VERDICT[submission.finalStatus];
             if (status === STATUS.STATUS_COMPILE_ERROR) {
@@ -146,11 +151,13 @@ export default class YACSProvider extends BasicFetcher implements IBasicProvider
                     });
                 }
             }
-            await next({
-                status,
-                score: submission.finalScoreGet,
-                cases,
-            });
+            if (cases.length > 0) {
+                await next({
+                    status,
+                    score: submission.finalScoreGet,
+                    cases,
+                });
+            }
             if (status !== STATUS.STATUS_JUDGING) {
                 return await end({
                     status,

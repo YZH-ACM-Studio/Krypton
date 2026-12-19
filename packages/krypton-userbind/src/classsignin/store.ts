@@ -226,6 +226,13 @@ export interface UpsertSchoolMappingInput {
     actorUid?: number;
 }
 
+export async function clearCachedShadowReport(domainId: string): Promise<void> {
+    await classSigninSyncStateColl.updateOne(
+        { _id: domainId },
+        { $set: { shadowReport: null, updatedAt: new Date() } },
+    );
+}
+
 export async function upsertSchoolMapping(
     domainId: string,
     input: UpsertSchoolMappingInput,
@@ -271,6 +278,7 @@ export async function upsertSchoolMapping(
                 },
             },
         );
+        await clearCachedShadowReport(domainId);
         return (await classSigninSchoolMappingsColl.findOne({ _id: existing._id }))!;
     }
 
@@ -287,6 +295,7 @@ export async function upsertSchoolMapping(
         ...(input.actorUid !== undefined ? { createdBy: input.actorUid } : {}),
     };
     await classSigninSchoolMappingsColl.insertOne(doc);
+    await clearCachedShadowReport(domainId);
     return doc;
 }
 
@@ -300,12 +309,19 @@ export async function setSchoolMappingEnabled(
         { $set: { enabled: Boolean(enabled), updatedAt: new Date() } },
         { returnDocument: 'after' },
     );
+    if (res) {
+        await clearCachedShadowReport(domainId);
+    }
     return res ?? null;
 }
 
 export async function deleteSchoolMapping(domainId: string, mappingId: ObjectId): Promise<boolean> {
     const res = await classSigninSchoolMappingsColl.deleteOne({ _id: mappingId, domainId });
-    return res.deletedCount === 1;
+    if (res.deletedCount === 1) {
+        await clearCachedShadowReport(domainId);
+        return true;
+    }
+    return false;
 }
 
 export async function getSyncState(domainId: string): Promise<ClassSigninSyncState | null> {

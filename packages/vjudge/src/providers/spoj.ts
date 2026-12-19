@@ -106,8 +106,13 @@ langs: ${JSON.stringify(langs)}`),
 
     async waitForSubmission(id: string, next, end) {
         logger.debug('Waiting for %s', id);
-        while (true) {
-            await sleep(3000);
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(3000);
+        const deadline = Date.now() + deadlineMs;
+        let attempts = 0;
+        while (attempts < maxAttempts && Date.now() < deadline) {
+            attempts++;
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) break;
             const { text } = await this.get(`/status/ns=${id}`);
             if (!text.includes(id)) {
                 return await end({

@@ -60,13 +60,14 @@ const statusPrivate = {
 
 function submissionBase(tdoc: Tdoc, rdoc: RecordDoc, uid?: number) {
     // NOTE: rdoc can be either record, or a tsdoc detail entry
-    const submit = new ObjectId(rdoc._id || (rdoc as any).rid).getTimestamp().getTime();
+    const submissionObjectId = new ObjectId(rdoc._id || (rdoc as any).rid);
+    const submit = submissionObjectId.getTimestamp().getTime();
     return {
         problem_id: tdoc.pids.indexOf(rdoc.pid),
         team_id: `${uid || rdoc.uid}`,
         timestamp: Math.floor(submit - tdoc.beginAt.getTime()),
         language: rdoc.lang || '',
-        submission_id: rdoc._id,
+        submission_id: submissionObjectId.toHexString(),
     };
 }
 
@@ -89,17 +90,23 @@ async function loadContestState(tdoc: Tdoc, realtime: boolean) {
             group: [...(udoc.group || []).filter((g) => !Number.isSafeInteger(+g)), i.unrank ? 'unofficial' : 'official'],
         };
     });
+    const submissions = tsdocs.flatMap((i) =>
+        (i.journal || []).map((j) => {
+            const submit = new ObjectId(j.rid as string).getTimestamp().getTime();
+            const curStatus = (ended ? status : statusPrivate)[j.status] || 'SYSTEM_ERROR';
+            return {
+                ...submissionBase(tdoc, j, i.uid),
+                status: ContestModel.isLocked(tdoc) && tdoc.lockAt && submit > tdoc.lockAt.getTime() && !realtime ? 'FROZEN' : curStatus,
+            };
+        }),
+    );
+    const submissionMap = new Map<string, (typeof submissions)[number]>();
+    for (const sub of submissions) {
+        submissionMap.set(sub.submission_id, sub);
+    }
     return {
-        submissions: tsdocs.flatMap((i) =>
-            (i.journal || []).map((j) => {
-                const submit = new ObjectId(j.rid as string).getTimestamp().getTime();
-                const curStatus = (ended ? status : statusPrivate)[j.status] || 'SYSTEM_ERROR';
-                return {
-                    ...submissionBase(tdoc, j, i.uid),
-                    status: ContestModel.isLocked(tdoc) && submit > tdoc.lockAt.getTime() && !realtime ? 'FROZEN' : curStatus,
-                };
-            }),
-        ),
+        submissions,
+        submissionMap,
         teams,
     };
 }
@@ -141,18 +148,30 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>) {
             const pub = lru.get(`${rdoc.contest.toHexString()}/public`);
             if (!realtime && !pub) return;
             const tdoc = await ContestModel.get(rdoc.domainId, rdoc.contest);
-            const submit = new ObjectId(rdoc._id).getTimestamp().getTime();
-            const isLocked = ContestModel.isLocked(tdoc) && submit > tdoc.lockAt.getTime();
-            const statusStr = statusPrivate[rdoc.status] || 'SYSTEM_ERROR';
+            if (!tdoc) return;
+            const submissionObjectId = new ObjectId(rdoc._id);
+            const submissionId = submissionObjectId.toHexString();
+            const submit = submissionObjectId.getTimestamp().getTime();
+            const isLocked = Boolean(ContestModel.isLocked(tdoc) && tdoc.lockAt && submit > tdoc.lockAt.getTime());
+            const statusStr = (ContestModel.isDone(tdoc) ? status : statusPrivate)[rdoc.status] || 'SYSTEM_ERROR';
             if (realtime) {
-                const found = realtime.submissions.find((i) => i.submission_id === rdoc._id.toHexString());
+                const found = realtime.submissionMap.get(submissionId);
                 if (found) found.status = statusStr;
-                else realtime.submissions.push({ ...submissionBase(tdoc, rdoc), status: statusStr });
+                else {
+                    const entry = { ...submissionBase(tdoc, rdoc), status: statusStr };
+                    realtime.submissions.push(entry);
+                    realtime.submissionMap.set(submissionId, entry);
+                }
             }
             if (pub) {
-                const found = pub.submissions.find((i) => i.submission_id === rdoc._id.toHexString());
-                if (found && !isLocked) found.status = statusStr;
-                else pub.submissions.push({ ...submissionBase(tdoc, rdoc), status: isLocked ? 'FROZEN' : statusStr });
+                const found = pub.submissionMap.get(submissionId);
+                const pubStatus = isLocked ? 'FROZEN' : statusStr;
+                if (found) found.status = pubStatus;
+                else {
+                    const entry = { ...submissionBase(tdoc, rdoc), status: pubStatus };
+                    pub.submissions.push(entry);
+                    pub.submissionMap.set(submissionId, entry);
+                }
             }
         });
     }
@@ -169,9 +188,15 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const getJson = async (tdoc, realtime: boolean, cfg: Partial<ReturnType<typeof PublishConfig>>) => {
         const isLocked = ContestModel.isLocked(tdoc);
         const cacheKey = `${tdoc.docId.toHexString()}/${isLocked && realtime ? 'realtime' : 'public'}`;
-        const state = lru.get(cacheKey) || (await loadContestState(tdoc, realtime));
-        if (cfg.cacheTTL) lru.set(cacheKey, state);
-        const relatedGroups = state.teams.flatMap((i) => i.group);
+        let state = config.cacheTTL ? lru.get(cacheKey) : undefined;
+        if (!state) {
+            state = await loadContestState(tdoc, realtime);
+            if (config.cacheTTL) lru.set(cacheKey, state);
+        }
+        const relatedGroups = new Set<string>();
+        for (const team of state.teams) {
+            for (const group of team.group) relatedGroups.add(group);
+        }
         return {
             contest: {
                 contest_name: tdoc.title,
@@ -184,7 +209,7 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>) {
                 group: {
                     official: '正式队伍',
                     unofficial: '打星队伍',
-                    ...Object.fromEntries(cfg.groups?.filter((i) => relatedGroups.includes(i.name)).map((i) => [i.name, i.name]) || []),
+                    ...Object.fromEntries(cfg.groups?.filter((i) => relatedGroups.has(i.name)).map((i) => [i.name, i.name]) || []),
                 },
                 ...(cfg.badge ? { badge: 'Badge' } : {}),
                 organization: 'School',
@@ -209,9 +234,10 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>) {
                 options: {
                     submission_timestamp_unit: 'millisecond',
                 },
-                ...(typeof cfg.override === 'object' ? cfg.override || {} : {}),
+                ...(typeof config.override === 'object' && config.override !== null ? config.override : {}),
             },
-            ...state,
+            submissions: state.submissions,
+            teams: state.teams,
         };
     };
 

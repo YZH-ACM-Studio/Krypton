@@ -331,8 +331,14 @@ export default class CodeforcesProvider extends BasicFetcher implements IBasicPr
     async waitForSubmission(id: string, next, end) {
         let i = 1;
         const start = Date.now();
-        while (true) {
-            await sleep(3000);
+        const { maxAttempts, deadlineMs, pollIntervalMs } = this.getPollLimits(3000);
+        const deadline = start + deadlineMs;
+        let attempts = 0;
+        let finished = false;
+        while (attempts < maxAttempts && Date.now() < deadline) {
+            attempts++;
+            if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+            if (Date.now() >= deadline) break;
             const contestId = id.includes('#') ? id.split('#')[0] : null;
             const { body } = await this.post('/data/submitSource')
                 .set('referer', contestId ? `https://codeforces.com/gym/${contestId}/my` : 'https://codeforces.com/problemset/status?my=on')
@@ -348,6 +354,7 @@ export default class CodeforcesProvider extends BasicFetcher implements IBasicPr
                     time: 0,
                     memory: 0,
                 });
+                finished = true;
                 break;
             }
             const time = Math.sum(
@@ -382,10 +389,11 @@ export default class CodeforcesProvider extends BasicFetcher implements IBasicPr
                 time,
                 memory,
             });
+            finished = true;
             break;
         }
         // TODO better rate limiting
         // Codeforces only allow 20 submission per 5 minute
-        if (Date.now() - start < 16000) await sleep(Date.now() - start);
+        if (finished && pollIntervalMs > 0 && Date.now() - start < 16000) await sleep(Date.now() - start);
     }
 }

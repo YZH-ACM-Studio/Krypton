@@ -389,7 +389,7 @@ export class AdminClassSigninHandler extends ClassSigninAdminBaseHandler {
     @param('forceFullSnapshot', Types.Any, true)
     async postSyncNow({ domainId }: { domainId: string }, forceFullSnapshot?: unknown) {
         const force = parseOptionalBoolean(forceFullSnapshot, 'forceFullSnapshot') ?? false;
-        const result = await runSyncNow(domainId, { forceFullSnapshot: force });
+        const result = await runSyncNow(domainId, { forceFullSnapshot: force, forceShadowReport: true });
         await OplogModel.log(this, 'userbind.classsignin.sync_now', {
             domainId,
             forceFullSnapshot: force,
@@ -578,7 +578,7 @@ export class AdminClassSigninSyncNowHandler extends ClassSigninAdminBaseHandler 
     @param('forceFullSnapshot', Types.Any, true)
     async post({ domainId }: { domainId: string }, forceFullSnapshot?: unknown) {
         const force = parseOptionalBoolean(forceFullSnapshot, 'forceFullSnapshot') ?? false;
-        const result = await runSyncNow(domainId, { forceFullSnapshot: force });
+        const result = await runSyncNow(domainId, { forceFullSnapshot: force, forceShadowReport: true });
         await OplogModel.log(this, 'userbind.classsignin.sync_now', {
             domainId,
             forceFullSnapshot: force,

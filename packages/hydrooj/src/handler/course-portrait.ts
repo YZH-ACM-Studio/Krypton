@@ -4,7 +4,6 @@ import {
     parseCoursePortraitConfigInput,
     PORTRAIT_ARCHETYPE_DEFAULTS,
     PORTRAIT_MAX_SOURCES,
-    readStoredSetConfig,
     suggestedPortraitSources,
     type CoursePortraitConfig,
     type CoursePortraitResult,
@@ -25,13 +24,12 @@ import {
     TrainingNotFoundError,
     ValidationError,
 } from '../error';
-import type { Tdoc, TrainingDoc } from '../interface';
+import type { TrainingDoc } from '../interface';
 import { assertCourseAccessible, canManageCourse, isCourseHidden } from '../lib/course-access';
 import { computeCoursePortrait } from '../lib/course-portrait-engine';
 import { csvTable } from '../lib/course-video-csv';
 import { isCourseKind } from '../lib/training-kind';
 import { PERM, PRIV } from '../model/builtin';
-import * as contest from '../model/contest';
 import {
     isPortraitResultStale,
     loadCoursePortraitDoc,
@@ -39,8 +37,8 @@ import {
     saveCoursePortraitCas,
 } from '../model/course-portrait';
 import {
-    collectCourseDagTids,
     collectCoursePortraitData,
+    findInvalidPortraitSourceTids,
     listCandidatePortraitSources,
     loadStudentIdentitiesByUids,
     type PortraitSourceEdit,
@@ -395,63 +393,12 @@ function portraitSourcesEqual(a: readonly PortraitSourceItem[], b: readonly Port
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
     if (a.length !== b.length) return false;
     const left = new Set(a);
-    if (left.size !== a.length) return false;
-    for (const item of b) {
+    const right = new Set(b);
+    if (left.size !== a.length || right.size !== left.size) return false;
+    for (const item of right) {
         if (!left.has(item)) return false;
     }
     return true;
-}
-
-function isPortraitSourcePublished(cdoc: Tdoc): boolean {
-    if (cdoc.setConfig !== undefined) {
-        try {
-            return readStoredSetConfig(cdoc).publication === 'published';
-        } catch {
-            return false;
-        }
-    }
-    return true;
-}
-
-function portraitSourcePurposeOf(cdoc: Tdoc): PortraitCandidateSource['purpose'] {
-    if (cdoc.setConfig !== undefined) {
-        const cfg = readStoredSetConfig(cdoc);
-        if (cfg.purpose === 'homework') return 'homework';
-        if (cfg.purpose === 'exam') return 'exam';
-        return 'contest';
-    }
-    if (cdoc.rule === 'homework') return 'homework';
-    if (cdoc.rule === 'exam') return 'exam';
-    return 'contest';
-}
-
-function buildSelectedCandidateSources(
-    course: TrainingDoc,
-    sources: readonly PortraitSourceItem[],
-    docsByTid: ReadonlyMap<string, Tdoc>,
-    now: Date,
-): PortraitCandidateSource[] {
-    const dagSet = collectCourseDagTids(course);
-    const nowMs = now.getTime();
-    const out: PortraitCandidateSource[] = [];
-    for (const item of sources) {
-        const cdoc = docsByTid.get(item.tid);
-        if (!cdoc || !isPortraitSourcePublished(cdoc)) continue;
-        const hex = cdoc.docId.toHexString();
-        const endMs = cdoc.endAt instanceof Date ? cdoc.endAt.getTime() : 0;
-        out.push({
-            tid: hex,
-            title: String(cdoc.title || hex),
-            purpose: portraitSourcePurposeOf(cdoc),
-            beginAt: cdoc.beginAt instanceof Date ? cdoc.beginAt.toISOString() : new Date(0).toISOString(),
-            endAt: cdoc.endAt instanceof Date ? cdoc.endAt.toISOString() : new Date(0).toISOString(),
-            closed: endMs > 0 && endMs <= nowMs,
-            problemCount: Array.isArray(cdoc.pids) ? cdoc.pids.length : 0,
-            inCourseDag: dagSet.has(hex),
-            hasSubmissions: true,
-        });
-    }
-    return out;
 }
 
 function applyArchetypeOverridesInPlace(
@@ -498,55 +445,32 @@ class CoursePortraitConfigHandler extends Handler {
 
         const now = new Date();
         let latestIdentities = new Map<number, StudentIdentityView>();
-        let usedFastPath = false;
-        let fastCandidates: PortraitCandidateSource[] = [];
         const saved = await saveCoursePortraitCas({
             domainId,
             courseId: tid,
             actorUid: this.user._id,
             now,
             input: parsedInput,
-            compute: async (cfg, previous) => {
-                usedFastPath = false;
-                fastCandidates = [];
+            compute: async (cfg, existingDoc) => {
+                const previous = existingDoc?.config;
                 if (
+                    existingDoc &&
                     previous &&
+                    existingDoc.result &&
                     portraitSourcesEqual(previous.sources, cfg.sources) &&
                     previous.requestedK === cfg.requestedK
                 ) {
-                    const existingDoc = await loadCoursePortraitDoc(domainId, tid);
-                    if (existingDoc && existingDoc.config.revision === previous.revision && existingDoc.result) {
-                        const sourceOids = cfg.sources
-                            .map((item) => item.tid)
-                            .filter((id) => ObjectId.isValid(id))
-                            .map((id) => new ObjectId(id));
-                        const sourceDocs = sourceOids.length
-                            ? (await contest.getMulti(domainId, { docId: { $in: sourceOids } }).toArray()).filter(
-                                  (c) => String(c.domainId) === domainId,
-                              )
-                            : [];
-                        const docsByTid = new Map<string, Tdoc>();
-                        for (const cdoc of sourceDocs) docsByTid.set(cdoc.docId.toHexString(), cdoc);
-                        const currentInvalidSourceTids: string[] = [];
-                        for (const item of cfg.sources) {
-                            const cdoc = docsByTid.get(item.tid);
-                            if (!cdoc || !isPortraitSourcePublished(cdoc)) {
-                                currentInvalidSourceTids.push(item.tid);
-                            }
-                        }
-                        if (sameStringSet(currentInvalidSourceTids, existingDoc.result.invalidSourceTids || [])) {
-                            usedFastPath = true;
-                            latestIdentities = await loadStudentIdentitiesByUids(
-                                domainId,
-                                existingDoc.result.students.map((s) => s.uid),
-                            );
-                            fastCandidates = buildSelectedCandidateSources(course, cfg.sources, docsByTid, now);
-                            return applyArchetypeOverridesInPlace(
-                                existingDoc.result,
-                                previous.archetypeOverrides || {},
-                                cfg,
-                            );
-                        }
+                    const currentInvalidSourceTids = await findInvalidPortraitSourceTids(domainId, cfg.sources);
+                    if (sameStringSet(currentInvalidSourceTids, existingDoc.result.invalidSourceTids || [])) {
+                        latestIdentities = await loadStudentIdentitiesByUids(
+                            domainId,
+                            existingDoc.result.students.map((s) => s.uid),
+                        );
+                        return applyArchetypeOverridesInPlace(
+                            existingDoc.result,
+                            previous.archetypeOverrides || {},
+                            cfg,
+                        );
                     }
                 }
                 const computed = await computePortraitAndIdentities(domainId, course, cfg, now, {
@@ -566,9 +490,7 @@ class CoursePortraitConfigHandler extends Handler {
             requestedK: saved.config.requestedK,
         });
 
-        const candidates = usedFastPath
-            ? fastCandidates
-            : await listCandidatePortraitSources(domainId, this.user, course, now);
+        const candidates = await listCandidatePortraitSources(domainId, this.user, course, now);
         this.response.body = serializeTeacherPortrait({
             courseId: tid.toHexString(),
             courseTitle: String(course.title || ''),

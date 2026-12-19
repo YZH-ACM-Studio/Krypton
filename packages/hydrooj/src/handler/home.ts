@@ -229,9 +229,22 @@ export class HomeHandler extends Handler {
             return [[], {}];
         }
         const psdocs = await ProblemModel.getMultiStatus(currentDomainId, { uid: this.user._id, star: true }).sort('_id', 1).limit(limit).toArray();
+        if (!psdocs.length) return [[]];
+        const pids = psdocs.map((psdoc) => psdoc.docId);
+        const pdict = await ProblemModel.getListViewableAuthorized(
+            currentDomainId,
+            pids,
+            this.user as any,
+            ProblemModel.PROJECTION_LIST,
+            false,
+            true,
+        );
         const pdocs = [];
-        for (const psdoc of psdocs) {
-            const pdoc = await ProblemModel.getViewableAuthorized(currentDomainId, psdoc.docId, this.user as any);
+        const seen = new Set<number>();
+        for (const pid of pids) {
+            if (seen.has(pid)) continue;
+            seen.add(pid);
+            const pdoc = pdict[pid];
             if (pdoc) pdocs.push(pdoc);
         }
         return [pdocs];
@@ -754,11 +767,19 @@ class HomeDomainCreateHandler extends Handler {
     }
 }
 
-class HomeMessagesHandler extends Handler {
+export class HomeMessagesHandler extends Handler {
     async get() {
         // TODO(iceboy): projection, pagination.
         const messages = await message.getByUser(this.user._id);
-        const uids = new Set<number>([...messages.map((mdoc) => mdoc.from), ...messages.flatMap((mdoc) => mdoc.to)]);
+        const uids = new Set<number>();
+        for (const m of messages) {
+            const raw = m.from === this.user._id ? m.to : m.from;
+            if (Array.isArray(raw)) {
+                for (const target of raw) uids.add(target);
+            } else {
+                uids.add(raw);
+            }
+        }
         const udict = await user.getList('system', Array.from(uids));
         // TODO(twd2): improve here:
         const parsed = {};

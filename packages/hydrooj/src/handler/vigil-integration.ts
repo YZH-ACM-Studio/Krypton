@@ -13,7 +13,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { escape, escapeRegExp } from 'lodash';
-import { ObjectId } from 'mongodb';
+import { type Collection, ObjectId } from 'mongodb';
 import {
     LocalizedErrorText,
     localizedErrorText,
@@ -31,6 +31,7 @@ import {
     UserFacingError,
     UserModel,
     ValidationError,
+    type VigilClientSessionDoc,
 } from 'hydrooj';
 import * as contestModel from '../model/contest';
 import * as contestTeam from '../model/contest-team';
@@ -41,6 +42,7 @@ import db from '../service/db';
 import {
     buildContestNetworkSyncPayload,
     classifyVigilBridgeFailure,
+    closeSessionOnVigil,
     executeRecordingDelete,
     parseVigilExamNetworkProjection,
     previewRecordingDelete,
@@ -76,37 +78,69 @@ function vigilMediaFields(tdoc: any) {
     };
 }
 
-async function persistVigilClientSession(sid: string, result: VerifiedVigilSession, vigilSessionId: string, role: VigilContestRoleResolution) {
-    const clientSessionsColl = (db as any).collection('vigil.client_sessions');
-    const now = new Date();
-    const binding = {
-        sid,
-        machineId: result.machineId,
-        clientProtocolVersion: result.clientProtocolVersion,
-        clientVersion: result.clientVersion,
-        updatedAt: now,
-        expiresAt: new Date(now.getTime() + 12 * 60 * 60 * 1000),
-    };
-    const identity = {
-        vigilSessionId,
-        domainId: result.ojDomainId,
-        contestId: new ObjectId(result.ojContestId),
-        uid: result.ojUserId,
-        active: true,
-        participationMode: role.participationMode,
-    };
-    if (role.participationMode === 'team') {
-        const attached = await clientSessionsColl.updateOne(identity, { $set: binding });
-        if (attached.matchedCount !== 1) throw new Error(`Vigil team session was not activated before token exchange: ${vigilSessionId}`);
-        return;
-    }
-    await clientSessionsColl.updateOne(
-        { vigilSessionId },
-        {
-            $set: { ...identity, ...binding, isTemporary: result.isTemporary, scopeOverride: result.scopeOverride },
-            $setOnInsert: { createdAt: now },
+interface VigilClientSessionWriteHelpers {
+    persistVigilClientSession: (
+        input: {
+            sid: string;
+            vigilSessionId: string;
+            domainId: string;
+            contestId: ObjectId | string;
+            uid: number;
+            machineId: string;
+            clientProtocolVersion?: number;
+            clientVersion?: string;
+            participationMode: 'individual' | 'team';
+            isTemporary: boolean;
+            scopeOverride: boolean;
+            now?: Date;
         },
-        { upsert: true },
+        coll?: Collection<VigilClientSessionDoc>,
+    ) => Promise<void>;
+    activateVigilClientSession: (
+        input: {
+            sessionId: string;
+            domainId: string;
+            contestId: ObjectId | string;
+            uid: number;
+            machineId: string;
+            clientProtocolVersion: number;
+            clientVersion: string;
+            role: VigilContestRoleResolution;
+            now?: Date;
+        },
+        coll?: Collection<VigilClientSessionDoc>,
+    ) => Promise<void>;
+    deleteClientSessionByVigilSessionId: (
+        vigilSessionId: string,
+        coll?: Collection<VigilClientSessionDoc>,
+    ) => Promise<number>;
+}
+
+let cachedVigilClientSessionHelpers: VigilClientSessionWriteHelpers | null = null;
+function loadVigilClientSessionHelpers(): VigilClientSessionWriteHelpers {
+    if (!cachedVigilClientSessionHelpers) {
+        cachedVigilClientSessionHelpers = require('@hydrooj/krypton-vigilguard/src/helpers') as VigilClientSessionWriteHelpers;
+    }
+    return cachedVigilClientSessionHelpers;
+}
+
+async function persistVigilClientSession(sid: string, result: VerifiedVigilSession, vigilSessionId: string, role: VigilContestRoleResolution) {
+    const clientSessionsColl = db.collection('vigil.client_sessions');
+    await loadVigilClientSessionHelpers().persistVigilClientSession(
+        {
+            sid,
+            vigilSessionId,
+            domainId: result.ojDomainId,
+            contestId: result.ojContestId,
+            uid: result.ojUserId,
+            machineId: result.machineId,
+            clientProtocolVersion: result.clientProtocolVersion,
+            clientVersion: result.clientVersion,
+            participationMode: role.participationMode,
+            isTemporary: result.isTemporary,
+            scopeOverride: result.scopeOverride,
+        },
+        clientSessionsColl,
     );
 }
 
@@ -147,50 +181,19 @@ async function activateVigilClientSession(
     clientVersion: string,
     role: VigilContestRoleResolution,
 ) {
-    const coll = (db as any).collection('vigil.client_sessions');
-    const tid = new ObjectId(contestId);
-    const now = new Date();
-    if (role.participationMode === 'team') {
-        await coll.updateMany(
-            {
-                domainId,
-                contestId: tid,
-                uid,
-                participationMode: 'team',
-                active: true,
-                vigilSessionId: { $ne: sessionId },
-            },
-            { $set: { active: false, updatedAt: now, expiresAt: now } },
-        );
-    }
-    await coll.updateOne(
-        { vigilSessionId: sessionId },
+    const coll = db.collection('vigil.client_sessions');
+    await loadVigilClientSessionHelpers().activateVigilClientSession(
         {
-            $set: {
-                vigilSessionId: sessionId,
-                domainId,
-                contestId: tid,
-                uid,
-                machineId,
-                active: true,
-                participationMode: role.participationMode,
-                teamId: role.teamId ? new ObjectId(role.teamId) : null,
-                teamRole: role.role,
-                teamRevision: role.teamRevision ?? null,
-                capabilities: role.capabilities || null,
-                clientProtocolVersion,
-                clientVersion,
-                isTemporary: false,
-                scopeOverride: false,
-                updatedAt: now,
-                expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
-            },
-            $setOnInsert: {
-                sid: `vigil:${sessionId}`,
-                createdAt: now,
-            },
+            sessionId,
+            domainId,
+            contestId,
+            uid,
+            machineId,
+            clientProtocolVersion,
+            clientVersion,
+            role,
         },
-        { upsert: true },
+        coll,
     );
 }
 
@@ -204,8 +207,10 @@ function roleAccessError(role: VigilContestRoleResolution, clientProtocolVersion
 
 async function deleteLocalClientSession(vigilSessionId: string) {
     if (!vigilSessionId) return 0;
-    const res = await (db as any).collection('vigil.client_sessions').deleteOne({ vigilSessionId });
-    return res.deletedCount || 0;
+    return await loadVigilClientSessionHelpers().deleteClientSessionByVigilSessionId(
+        vigilSessionId,
+        db.collection('vigil.client_sessions'),
+    );
 }
 
 async function verifyStudentFinishIdentity(
@@ -850,10 +855,11 @@ class VigilForceFinalizeHandler extends VigilApiHandler {
     @param('ojUserId', Types.Int)
     @param('ojContestId', Types.String)
     async post(_args: any, sessionId: string, ojUserId: number, ojContestId: string) {
+        if (!ObjectId.isValid(ojContestId)) throw new ValidationError('ojContestId');
         const tid = new ObjectId(ojContestId);
 
         // We don't know which OJ domain — pull it from the contest doc.
-        const tdoc: any = await db.collection('document').findOne({ docId: tid, docType: 30 /* TYPE_CONTEST */ });
+        const tdoc: any = await db.collection('document').findOne({ docId: tid, docType: document.TYPE_CONTEST });
         if (!tdoc) {
             this.response.status = 404;
             this.response.body = { error: 'contest not found' };
@@ -867,7 +873,6 @@ class VigilForceFinalizeHandler extends VigilApiHandler {
         });
 
         // Close the session via the outbound bridge.
-        const { closeSessionOnVigil } = require('../service/vigil-bridge');
         await closeSessionOnVigil(ojContestId, sessionId, 'force_finalize');
         await deleteLocalClientSession(sessionId);
 

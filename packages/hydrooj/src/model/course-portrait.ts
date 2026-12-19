@@ -2,8 +2,11 @@ import { MongoServerError, ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import type { CoursePortraitConfig, CoursePortraitConfigInput, CoursePortraitResult } from '@hydrooj/common';
 import { Context } from '../context';
-import { CoursePortraitConflictError, localizedErrorText, ValidationError } from '../error';
+import { CoursePortraitConflictError, localizedErrorText, TrainingNotFoundError, ValidationError } from '../error';
+import { isCourseKind } from '../lib/training-kind';
 import db from '../service/db';
+import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
+import * as training from './training';
 
 const logger = new Logger('course-portrait');
 
@@ -73,13 +76,19 @@ function casConflictError() {
     return new CoursePortraitConflictError();
 }
 
+async function assertCourseExists(domainId: string, courseId: ObjectId): Promise<void> {
+    const tdoc = await training.get(domainId, courseId);
+    if (!isCourseKind(tdoc.kind)) throw new TrainingNotFoundError(domainId, courseId);
+}
+
 export async function saveCoursePortraitCas(params: {
     domainId: string;
     courseId: ObjectId;
     actorUid: number;
     now: Date;
     input: CoursePortraitConfigInput;
-    compute: (config: CoursePortraitConfig, previous: CoursePortraitConfig | undefined) => Promise<CoursePortraitResult>;
+    compute: (config: CoursePortraitConfig, existing: CoursePortraitDoc | null) => Promise<CoursePortraitResult>;
+    verifyCourseExists?: () => Promise<void>;
 }): Promise<CoursePortraitDoc> {
     return withCoursePortraitBoundary(params.domainId, params.courseId, async () => {
         const existing = await loadCoursePortraitDoc(params.domainId, params.courseId);
@@ -108,9 +117,19 @@ export async function saveCoursePortraitCas(params: {
             updatedBy: params.actorUid,
         };
 
-        const nextResult = await params.compute(nextConfig, existing?.config);
+        const verifyCourse = !existing
+            ? (params.verifyCourseExists ?? (() => assertCourseExists(params.domainId, params.courseId)))
+            : null;
+        if (verifyCourse) {
+            await verifyCourse();
+        }
+
+        const nextResult = await params.compute(nextConfig, existing);
 
         if (!existing) {
+            if (verifyCourse) {
+                await verifyCourse();
+            }
             const created: CoursePortraitDoc = {
                 _id: new ObjectId(),
                 domainId: params.domainId,
@@ -183,15 +202,19 @@ export async function refreshCoursePortraitResult(params: {
     now: Date;
     compute: (config: CoursePortraitConfig) => Promise<CoursePortraitResult>;
     defaultInitialConfig?: () => Promise<CoursePortraitConfig>;
+    verifyCourseExists?: () => Promise<void>;
 }): Promise<CoursePortraitDoc> {
     return withCoursePortraitBoundary(params.domainId, params.courseId, async () => {
         const existing = await loadCoursePortraitDoc(params.domainId, params.courseId);
         if (!existing) {
+            const verifyCourse = params.verifyCourseExists ?? (() => assertCourseExists(params.domainId, params.courseId));
+            await verifyCourse();
             if (!params.defaultInitialConfig) {
                 throw new ValidationError('portrait', null, localizedErrorText`请先选择并保存画像作业配置`);
             }
             const initialConfig = await params.defaultInitialConfig();
             const result = await params.compute(initialConfig);
+            await verifyCourse();
             const created: CoursePortraitDoc = {
                 _id: new ObjectId(),
                 domainId: params.domainId,
@@ -212,7 +235,7 @@ export async function refreshCoursePortraitResult(params: {
         }
 
         const refreshed = await params.compute(existing.config);
-        await coursePortraitColl.updateOne(
+        const writeResult = await coursePortraitColl.updateOne(
             {
                 domainId: params.domainId,
                 courseId: params.courseId,
@@ -222,6 +245,16 @@ export async function refreshCoursePortraitResult(params: {
                 $set: { result: refreshed },
             },
         );
+        if (writeResult.matchedCount !== 1) {
+            logger.warn(
+                'Course portrait refresh CAS mismatch domain=%s course=%s actor=%d expected=%d',
+                params.domainId,
+                params.courseId,
+                params.actorUid,
+                existing.config.revision,
+            );
+            throw casConflictError();
+        }
         logger.info(
             'Course portrait refreshed domain=%s course=%s actor=%d rev=%d active=%d',
             params.domainId,
@@ -238,7 +271,9 @@ export async function refreshCoursePortraitResult(params: {
 }
 
 export async function deleteCoursePortrait(domainId: string, courseId: ObjectId): Promise<void> {
-    await coursePortraitColl.deleteMany({ domainId, courseId });
+    await withCoursePortraitBoundary(domainId, courseId, async () => {
+        await coursePortraitColl.deleteMany({ domainId, courseId });
+    });
 }
 
 export async function ensureIndexes(): Promise<void> {
@@ -250,5 +285,7 @@ export async function ensureIndexes(): Promise<void> {
 
 export async function apply(ctx: Context): Promise<void> {
     await ensureIndexes();
-    ctx.on('domain/delete', (domainId: string) => coursePortraitColl.deleteMany({ domainId }));
+    ctx.on('domain/delete', async (domainId: string) => {
+        await settleDomainCleanupOperations(domainId, [() => coursePortraitColl.deleteMany({ domainId })]);
+    });
 }

@@ -28,6 +28,7 @@ export interface EventMap {
     'app/started': () => void;
     'app/ready': () => VoidReturn;
     'app/exit': () => VoidReturn;
+    dispose: () => VoidReturn;
     'app/before-reload': (entries: Set<string>) => VoidReturn;
     'app/reload': (entries: Set<string>) => VoidReturn;
 
@@ -52,7 +53,7 @@ export interface EventMap {
 
     'user/message': (uid: number[], mdoc: Omit<MessageDoc, 'to'>) => void;
     'user/get': (udoc: User) => void;
-    'user/delcache': (content: string | true) => void;
+    'user/delcache': (content: string | true, origin?: string) => void;
 
     'user/import/parse': (payload: any, messages?: string[]) => VoidReturn;
     'user/import/create': (uid: number, udoc: any) => VoidReturn;
@@ -163,7 +164,9 @@ export function apply(ctx: Context) {
         pm2.launchBus((err, bus) => {
             if (err) throw new Error('cannot launch pm2 bus');
             bus.on('hydro:broadcast', (packet) => {
-                (app.parallel as any)(packet.data.event, ...BSON.EJSON.parse(packet.data.payload));
+                void parallelAllSettled(packet.data.event, ...(BSON.EJSON.parse(packet.data.payload) as any)).catch((error) => {
+                    console.error('pm2 broadcast listener failed:', packet.data.event, error);
+                });
             });
             ctx.on('bus/broadcast', (event, payload) => {
                 process.send({ type: 'hydro:broadcast', data: { event, payload: BSON.EJSON.stringify(payload) } });
@@ -171,8 +174,31 @@ export function apply(ctx: Context) {
             console.debug('Using pm2 event bus');
         });
     } catch (e) {
-        ctx.on('bus/broadcast', (event, payload) => app.parallel(event, ...payload));
+        ctx.on('bus/broadcast', (event, payload) => parallelAllSettled(event, ...(payload as any)));
         console.debug('Using mongodb external event bus');
+    }
+}
+
+export async function broadcastAsync<K extends keyof EventMap>(event: K, ...payload: Parameters<EventMap[K]>): Promise<void> {
+    if (typeof app.broadcastAsync === 'function') {
+        return await app.broadcastAsync(event, ...payload);
+    }
+    const trace = process.env.TRACE_BROADCAST ? new Error().stack : null;
+    const dispatchArgs: any[] = ['bus/broadcast', event, payload, trace];
+    const listeners = app.events.dispatch('emit', dispatchArgs);
+    if (!listeners.length) {
+        return await parallelAllSettled(event, ...payload);
+    }
+    const results = await Promise.allSettled(
+        listeners.map((listener) => Promise.resolve().then(() => listener(...dispatchArgs))),
+    );
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failures.length === 1) throw failures[0].reason;
+    if (failures.length > 1) {
+        throw new AggregateError(
+            failures.map((failure) => failure.reason),
+            `Multiple broadcast handlers failed for ${String(event)}`,
+        );
     }
 }
 

@@ -8,7 +8,7 @@ import * as contestTeam from '../model/contest-team';
 import * as contestTeamCode from '../model/contest-team-code';
 import * as oplog from '../model/oplog';
 import user from '../model/user';
-import bus from '../service/bus';
+import bus, { broadcastAsync } from '../service/bus';
 import { getTeamCodePresenceOnVigil } from '../service/vigil-bridge';
 import { Handler, param, Types } from '../service/server';
 import { hideAssignRestrictedContest } from './contest';
@@ -48,6 +48,13 @@ function publicSnapshot(snapshot: contestTeamCode.TeamCodeSnapshotDoc, users: Re
 
 function rejectionReason(error: any): string {
     return String(error?.params?.[0] || error?.code || error?.name || 'Error');
+}
+
+function formatWakeupError(error: unknown): string {
+    if (error instanceof AggregateError && Array.isArray(error.errors) && error.errors.length) {
+        return error.errors.map((item) => String((item as any)?.message || item)).join('; ');
+    }
+    return String((error as any)?.message || error);
 }
 
 export class ContestTeamCodeHandler extends Handler {
@@ -195,18 +202,20 @@ export class ContestTeamCodeHandler extends Handler {
         }
 
         const notificationFailures: Array<{ snapshotId: string; targetUid: number; reason: string }> = [];
+        const dispatchWakeup = typeof bus.broadcastAsync === 'function' ? bus.broadcastAsync.bind(bus) : broadcastAsync;
         for (const snapshot of snapshots) {
             const id = snapshot._id.toHexString();
             try {
-                await bus.broadcast('contest/team-code-snapshot', {
+                await dispatchWakeup('contest/team-code-snapshot', {
                     domainId: this.domainId,
                     contestId: tid,
                     teamId: snapshot.teamId,
                     targetUid: snapshot.targetUid,
                     snapshotId: snapshot._id,
                 });
-            } catch (error: any) {
-                notificationFailures.push({ snapshotId: id, targetUid: snapshot.targetUid, reason: String(error?.message || error) });
+            } catch (error: unknown) {
+                const reason = formatWakeupError(error);
+                notificationFailures.push({ snapshotId: id, targetUid: snapshot.targetUid, reason });
                 logger.error(
                     'Team-code browser wake-up failed domain=%s tid=%s team=%s actor=%d target=%d snapshot=%s error=%s',
                     this.domainId,
@@ -215,7 +224,7 @@ export class ContestTeamCodeHandler extends Handler {
                     this.user._id,
                     snapshot.targetUid,
                     id,
-                    String(error?.message || error),
+                    reason,
                 );
             }
         }

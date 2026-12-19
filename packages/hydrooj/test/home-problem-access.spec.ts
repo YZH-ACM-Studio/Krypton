@@ -21,6 +21,7 @@ const calls = {
     getMulti: [] as any[],
     getMultiStatus: [] as any[],
     getViewableAuthorized: [] as any[],
+    getListViewableAuthorized: [] as any[],
     homeworkQueries: [] as any[],
 };
 let recentDocs: any[] = [];
@@ -45,6 +46,7 @@ function cursor(docs: any[]) {
 }
 
 const problemStub = {
+    PROJECTION_LIST: ['domainId', 'docId', 'pid', 'title', 'tag', 'hidden'],
     buildProblemBankScope: (user: any) => user.problemBankScope,
     canBrowseProblemBank: (user: any) => user.canBrowseProblemBank === true,
     getList(...args: any[]) {
@@ -66,6 +68,21 @@ const problemStub = {
     async getViewableAuthorized(domainId: string, pid: number, user: any) {
         calls.getViewableAuthorized.push({ domainId, pid, user });
         return user.viewableProblemIds.has(pid) ? starredDocs[pid] || null : null;
+    },
+    async getListViewableAuthorized(
+        domainId: string,
+        pids: number[],
+        user: any,
+        projection?: unknown,
+        rawConfig?: boolean,
+        indexByDocIdOnly?: boolean,
+    ) {
+        calls.getListViewableAuthorized.push({ domainId, pids, user, projection, rawConfig, indexByDocIdOnly });
+        const result: Record<number, any> = {};
+        for (const pid of pids) {
+            if (user.viewableProblemIds.has(pid) && starredDocs[pid]) result[pid] = starredDocs[pid];
+        }
+        return result;
     },
 };
 
@@ -246,10 +263,19 @@ describe('P2.11 homepage problem enumeration', () => {
 
         expect(await handler.getStarredProblems('system', 50)).to.deep.equal([[starredDocs[7]]]);
         expect(calls.getList).to.deep.equal([]);
-        expect(calls.getViewableAuthorized.map(({ domainId, pid }) => ({ domainId, pid }))).to.deep.equal([
-            { domainId: 'system', pid: 7 },
-            { domainId: 'system', pid: 8 },
-            { domainId: 'system', pid: 9 },
+        expect(calls.getViewableAuthorized).to.deep.equal([]);
+        expect(calls.getListViewableAuthorized.map(({ domainId, pids, projection, indexByDocIdOnly }) => ({
+            domainId,
+            pids,
+            projection,
+            indexByDocIdOnly,
+        }))).to.deep.equal([
+            {
+                domainId: 'system',
+                pids: [7, 8, 9],
+                projection: problemStub.PROJECTION_LIST,
+                indexByDocIdOnly: true,
+            },
         ]);
     });
 });

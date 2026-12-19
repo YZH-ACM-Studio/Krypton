@@ -2,7 +2,6 @@ import { hostname } from 'os';
 import cac from 'cac';
 import { BSON, Filter, ObjectId } from 'mongodb';
 import { nanoid } from 'nanoid';
-import { sleep } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
 import { EventDoc, Task } from '../interface';
 import { Logger } from '../logger';
@@ -226,43 +225,115 @@ const id = process.env.exec_mode === 'cluster_mode' ? hostname() : nanoid();
 export async function apply(ctx: Context) {
     ctx.on('domain/delete', (domainId) => coll.deleteMany({ domainId }));
     ctx.on('bus/broadcast', (event, payload, trace) => {
-        collEvent.insertOne({
-            ack: [id],
-            event,
-            payload: BSON.EJSON.stringify(payload),
-            expire: new Date(Date.now() + 10000),
-            trace,
-        });
+        try {
+            void Promise.resolve(
+                collEvent.insertOne({
+                    ack: [id],
+                    event,
+                    payload: BSON.EJSON.stringify(payload),
+                    expire: new Date(Date.now() + 10000),
+                    trace,
+                }),
+            ).catch((err) => {
+                logger.error('Failed to persist broadcast event %s: %o', String(event), err);
+            });
+        } catch (err) {
+            logger.error('Failed to serialize broadcast event %s: %o', String(event), err);
+        }
     });
 
     if (process.env.NODE_APP_INSTANCE !== '0') return;
+    let stopped = false;
+    let polling = false;
+    let wakeSleep: (() => void) | undefined;
+    const waitOrStop = (ms: number) =>
+        new Promise<void>((resolve) => {
+            if (stopped) {
+                resolve();
+                return;
+            }
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (wakeSleep === finish) wakeSleep = undefined;
+                resolve();
+            };
+            const timer = setTimeout(finish, ms);
+            wakeSleep = finish;
+        });
+
     const stream = collEvent.watch();
+    const cleanup = () => {
+        if (stopped) return;
+        stopped = true;
+        wakeSleep?.();
+        if (typeof stream?.close === 'function') {
+            try {
+                void Promise.resolve(stream.close()).catch((err) => {
+                    logger.error('Failed to close event change stream: %o', err);
+                });
+            } catch (err) {
+                logger.error('Failed to close event change stream: %o', err);
+            }
+        }
+    };
+    ctx.on('dispose', cleanup);
+    ctx.on('app/exit', cleanup);
+    if (typeof (ctx as { effect?: unknown }).effect === 'function') {
+        ctx.effect(() => cleanup);
+    }
+
     const handleEvent = async (doc: EventDoc) => {
         process.send?.({ type: 'hydro:broadcast', data: doc });
         const payload = BSON.EJSON.parse(doc.payload);
         await (bus.parallel as any)(doc.event, ...payload);
     };
     stream.on('change', async (change) => {
+        if (stopped || polling) return;
         if (change.operationType !== 'insert') return;
-        if (change.fullDocument.ack.includes(id)) return;
-        await handleEvent(change.fullDocument);
+        if (!change.fullDocument || change.fullDocument.ack?.includes(id)) return;
+        try {
+            await handleEvent(change.fullDocument);
+        } catch (err) {
+            logger.error('Failed to handle change stream event %s: %o', change.fullDocument?.event, err);
+        }
     });
     stream.on('error', async () => {
+        if (stopped || polling) return;
+        polling = true;
         // The $changeStream stage is only supported on replica sets
         logger.info('No replica set found.');
-        while (true) {
-            let res;
-            try {
-                res = await collEvent.findOneAndUpdate({ expire: { $gt: new Date() }, ack: { $nin: [id] } }, { $push: { ack: id } });
-            } catch (e) {
-                logger.error(e);
+        try {
+            while (!stopped) {
+                let res: EventDoc | null;
+                try {
+                    res = await collEvent.findOneAndUpdate(
+                        { expire: { $gt: new Date() }, ack: { $nin: [id] } },
+                        { $push: { ack: id } },
+                    );
+                } catch (e) {
+                    logger.error(e);
 
-                await sleep(50); // This allows exiting when shutting down
-                continue;
+                    await waitOrStop(50); // This allows exiting when shutting down
+                    continue;
+                }
+                if (stopped) break;
+                if (argv.options.showEvent) logger.info('Event: %o', res);
+
+                if (res) {
+                    try {
+                        await handleEvent(res);
+                    } catch (e) {
+                        logger.error('Failed to handle polled event %s: %o', res.event, e);
+                    }
+                } else {
+                    await waitOrStop(500);
+                }
             }
-            if (argv.options.showEvent) logger.info('Event: %o', res);
-
-            await (res ? handleEvent(res) : sleep(500));
+        } finally {
+            polling = false;
         }
     });
     await db.ensureIndexes(collEvent, { name: 'expire', key: { expire: 1 }, expireAfterSeconds: 0 });

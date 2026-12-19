@@ -29,7 +29,14 @@ const CHANNEL = 'judge';
  * 真排队记录的 judgeAt 为 null/缺失（record.add 不设、record.reset 置 null）。
  */
 const QUEUED_WAITING = { status: STATUS.STATUS_WAITING, judgeAt: null };
+const PENDING_STATUSES = [
+    STATUS.STATUS_WAITING,
+    STATUS.STATUS_JUDGING,
+    STATUS.STATUS_COMPILING,
+    STATUS.STATUS_FETCHED,
+];
 const PENDING_QUERY = {
+    status: { $in: PENDING_STATUSES },
     $or: [{ status: { $in: [STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED] } }, QUEUED_WAITING],
 };
 /** A pending record older than this (minutes) is considered stuck. */
@@ -68,32 +75,55 @@ class JudgeApiHandler extends Handler {
 
 // ─── GET /api/judge/queue ────────────────────────────────────────────────────
 
-class JudgeQueueHandler extends JudgeApiHandler {
+export class JudgeQueueHandler extends JudgeApiHandler {
     async get() {
         this.checkPerm(PERM.PERM_REJUDGE_PROBLEM);
         const domainId = judgeDomain();
-        const [waiting, judging, compiling, fetched, oldest, pulse] = await Promise.all([
-            record.count(domainId, QUEUED_WAITING),
-            record.count(domainId, { status: STATUS.STATUS_JUDGING }),
-            record.count(domainId, { status: STATUS.STATUS_COMPILING }),
-            record.count(domainId, { status: STATUS.STATUS_FETCHED }),
-            record.getMulti(domainId, PENDING_QUERY).project({ _id: 1 }).sort({ _id: 1 }).limit(1).toArray(),
-            record.stat(domainId),
+        const [pendingRows, d5min, d1h, day] = await Promise.all([
+            record.coll
+                .aggregate<{ _id: number; count: number; oldestId: ObjectId }>([
+                    { $match: { domainId, ...PENDING_QUERY } },
+                    {
+                        $group: {
+                            _id: '$status',
+                            count: { $sum: 1 },
+                            oldestId: { $min: '$_id' },
+                        },
+                    },
+                ])
+                .toArray(),
+            record.count(domainId, { _id: { $gte: cutoffOid(5) } }),
+            record.count(domainId, { _id: { $gte: cutoffOid(60) } }),
+            record.count(domainId, { _id: { $gte: cutoffOid(24 * 60) } }),
         ]);
+        let waiting = 0;
+        let judging = 0;
+        let compiling = 0;
+        let fetched = 0;
+        let oldestId: ObjectId | null = null;
+        for (const row of pendingRows) {
+            if (row._id === STATUS.STATUS_WAITING) waiting = row.count;
+            else if (row._id === STATUS.STATUS_JUDGING) judging = row.count;
+            else if (row._id === STATUS.STATUS_COMPILING) compiling = row.count;
+            else if (row._id === STATUS.STATUS_FETCHED) fetched = row.count;
+            if (row.oldestId && (!oldestId || row.oldestId.toHexString() < oldestId.toHexString())) {
+                oldestId = row.oldestId;
+            }
+        }
         const totalPending = waiting + judging + compiling + fetched;
         this.response.body = {
             domainId,
             pending: { waiting, judging, compiling, fetched },
             totalPending,
-            oldestPendingAgeSec: oldest.length ? ageSec(oldest[0]._id) : 0,
-            pulse: { d5min: pulse.d5min, d1h: pulse.d1h, day: pulse.day },
+            oldestPendingAgeSec: oldestId ? ageSec(oldestId) : 0,
+            pulse: { d5min, d1h, day },
         };
     }
 }
 
 // ─── GET /api/judge/stuck ────────────────────────────────────────────────────
 
-class JudgeStuckHandler extends JudgeApiHandler {
+export class JudgeStuckHandler extends JudgeApiHandler {
     async get() {
         this.checkPerm(PERM.PERM_REJUDGE_PROBLEM);
         const domainId = judgeDomain();
@@ -180,7 +210,7 @@ export class JudgeRejudgeHandler extends JudgeApiHandler {
         if (stuckOnly === true) {
             // 与 stuck 清单同口径：已判完的「待人工评分」记录（WAITING 且
             // judgeAt 非空）绝不进批量重判，否则人工分被冲掉（Rev.12）。
-            delete selector.status;
+            selector.status = { $in: PENDING_STATUSES };
             selector.$or = PENDING_QUERY.$or;
             selector._id = { ...(selector._id || {}), $lt: cutoffOid(STUCK_MIN) };
             hasSelector = true;

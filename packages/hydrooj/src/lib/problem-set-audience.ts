@@ -19,7 +19,15 @@ export function canonicalProblemSetAudience(input: unknown): { public: boolean; 
     const rawGroups = (input as { groupIds?: unknown }).groupIds;
     if (rawGroups === undefined) return { public: publicValue, groupIds: [] };
     if (!Array.isArray(rawGroups)) throw new TypeError('problemSetAudience.groupIds must be an array');
-    return { public: publicValue, groupIds: rawGroups.map((groupId) => new ObjectId(canonicalGroupId(groupId))) };
+    const seen = new Set<string>();
+    const groupIds: ObjectId[] = [];
+    for (const groupId of rawGroups) {
+        const hex = canonicalGroupId(groupId);
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        groupIds.push(new ObjectId(hex));
+    }
+    return { public: publicValue, groupIds };
 }
 
 export function isLegacyPublicProblemSet(tdoc: Pick<TrainingDoc, 'problemSetAudience'>): boolean {

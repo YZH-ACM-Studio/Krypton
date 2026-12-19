@@ -13,6 +13,7 @@ import { assertCourseExamWatchGate } from './course-exam-gate';
 import { assertSetAudience } from './set-participation-access';
 import { canUseSetCapability } from './set-permissions';
 import { practicePurpose, storedSetConfigOrNull } from './set-publication';
+import { canManageTeachContainer } from './teach-permissions';
 
 const logger = new Logger('set-practice');
 export interface PracticePaper { key: string; pids: number[]; points?: SetPaperPoints }
@@ -58,7 +59,7 @@ export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Dat
     if (now < unlock) return reject('before_unlock');
     const { user } = handler;
     const homework = purpose === 'homework';
-    if (user.own(tdoc) || user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST)) return reject('manager');
+    if (canManageTeachContainer(user, homework ? 'homework' : 'exam', tdoc)) return reject('manager');
     if (!user.hasPriv(PRIV.PRIV_USER_PROFILE) || !user.hasPerm(PERM.PERM_SUBMIT_PROBLEM)
         || !user.hasPerm(homework ? PERM.PERM_VIEW_HOMEWORK : PERM.PERM_VIEW_CONTEST)
         || !user.hasPerm(homework ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST)) return reject('participant_permission');

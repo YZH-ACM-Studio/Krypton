@@ -1,5 +1,8 @@
 import type { Readable } from 'stream';
+import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ValidationError } from '../error';
+
+const logger = new Logger('storage-replacement');
 
 export interface StoredObjectMeta {
     metaData: unknown;
@@ -15,15 +18,17 @@ function isMissingUploadSource(file: string | Buffer | Readable, error: unknown)
 }
 
 /**
- * Write the replacement bytes before retiring the previous object.
- * A missing upload temp must not hide the live file.
+ * Write and register the replacement object before retiring the previous live rows.
+ * Any failure in readMeta, metadata validation, or insertOne cleans up the new orphan
+ * blob and leaves existing live rows untouched.
  */
 export async function replaceStoredObject(
     file: string | Buffer | Readable,
     writeBlob: () => Promise<void>,
     readMeta: () => Promise<StoredObjectMeta>,
-    retirePrevious: () => Promise<void>,
     insert: (meta: StoredObjectMeta) => Promise<void>,
+    retirePrevious: () => Promise<void>,
+    cleanupBlob?: () => Promise<unknown>,
 ): Promise<void> {
     try {
         await writeBlob();
@@ -33,7 +38,18 @@ export async function replaceStoredObject(
         }
         throw error;
     }
-    const meta = await readMeta();
+    try {
+        const meta = await readMeta();
+        await insert(meta);
+    } catch (error) {
+        if (cleanupBlob) {
+            try {
+                await cleanupBlob();
+            } catch (cleanupError) {
+                logger.error('Failed to remove orphan storage blob after replacement error: %s', cleanupError);
+            }
+        }
+        throw error;
+    }
     await retirePrevious();
-    await insert(meta);
 }

@@ -1,8 +1,10 @@
 import { extname } from 'path';
 import { escapeRegExp, omit } from 'lodash';
 import moment from 'moment-timezone';
+import type { Filter, ObjectId } from 'mongodb';
 import { nanoid } from 'nanoid';
 import type { Readable } from 'stream';
+import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
 import { FileNode } from '../interface';
 import { allSettledOrThrow } from '../lib/all-settled';
@@ -12,6 +14,16 @@ import db from '../service/db';
 import storage, { encodeRFC5987ValueChars } from '../service/storage';
 import ScheduleModel from './schedule';
 import system from './system';
+
+const logger = new Logger('storage');
+
+export const STORAGE_PRUNE_BATCH_SIZE = 100;
+export const STORAGE_PRUNE_MAX_BATCHES = 100;
+export const STORAGE_PRUNE_MAX_FAILURES = 50;
+
+export interface StorageDeleteOptions {
+    excludeIds?: ReadonlyArray<string | ObjectId>;
+}
 
 export { encodeRFC5987ValueChars };
 
@@ -56,7 +68,6 @@ export class StorageModel {
             file,
             () => storage.put(_id, file, meta),
             () => storage.getMeta(_id),
-            () => StorageModel.del([path]),
             async ({ metaData, size, etag }) => {
                 assertStorageMetaRecord(metaData);
                 await StorageModel.coll.insertOne({
@@ -69,17 +80,24 @@ export class StorageModel {
                     owner,
                 });
             },
+            () => StorageModel.del([path], owner, { excludeIds: [_id] }),
+            () => storage.del(_id),
         );
         return path;
     }
 
-    static async get(path: string, savePath?: string) {
+    static get(path: string): Promise<Readable>;
+    static get(path: string, savePath: string): Promise<null>;
+    static get(path: string, savePath?: string): Promise<Readable | null>;
+    static async get(path: string, savePath?: string): Promise<Readable | null> {
         const value = await StorageModel.coll.findOneAndUpdate(
             { path, autoDelete: null },
             { $set: { lastUsage: new Date() } },
             { returnDocument: 'after' },
         );
-        return await storage.get(value?.link || value?._id || path, savePath);
+        const target = value?.link || value?._id || path;
+        if (savePath !== undefined) return await storage.get(target, savePath);
+        return await storage.get(target);
     }
 
     static async getRange(path: string, start: number, end: number) {
@@ -116,17 +134,31 @@ export class StorageModel {
         );
     }
 
-    static async del(path: string[], operator = 1) {
+    static async del(path: string[], operator = 1, options?: StorageDeleteOptions) {
         if (!path.length) return;
+        const excludeIds = options?.excludeIds?.length ? [...options.excludeIds] : undefined;
         // files pending to be deleted
-        const pendingDelete = await StorageModel.coll.find({ path: { $in: path }, autoDelete: null }).toArray();
+        const pendingFilter: Filter<FileNode> = {
+            path: { $in: path },
+            autoDelete: null,
+            ...(excludeIds ? { _id: { $nin: excludeIds as unknown as string[] } } : {}),
+        };
+        const pendingDelete = await StorageModel.coll.find(pendingFilter).toArray();
         if (!pendingDelete.length) return;
         // all files not going to be deleted but affected (referencing to the files to be deleted)
-        const linked = await StorageModel.coll.find({ link: { $in: pendingDelete.map((i) => i._id) }, path: { $nin: path } }).toArray();
-        const fileIds = [];
+        const pendingIds = pendingDelete.map((i) => i._id);
+        const linked = await StorageModel.coll.find({ link: { $in: pendingIds }, path: { $nin: path } }).toArray();
+        const linkedByTarget = new Map<string, FileNode[]>();
+        for (const row of linked) {
+            if (!row.link) continue;
+            const bucket = linkedByTarget.get(row.link);
+            if (bucket) bucket.push(row);
+            else linkedByTarget.set(row.link, [row]);
+        }
+        const fileIds: string[] = [];
         for (const i of pendingDelete) {
-            const affected = linked.filter((t) => t.link === i._id);
-            if (!affected.length) {
+            const affected = linkedByTarget.get(i._id);
+            if (!affected?.length) {
                 fileIds.push(i._id);
                 continue;
             }
@@ -248,25 +280,66 @@ export class StorageModel {
     }
 }
 
-async function cleanFiles() {
+export async function cleanFiles() {
     const submissionKeepDate = system.get('submission.saveDays');
     if (submissionKeepDate) {
         const shouldDelete = moment().subtract(submissionKeepDate, 'day').toDate();
         const res = await StorageModel.coll
             .find({
-                path: /^submission\//g,
+                path: /^submission\//,
                 lastModified: { $lt: shouldDelete },
+                autoDelete: null,
             })
             .toArray();
         const paths = res.map((i) => i.path);
         await StorageModel.del(paths);
     }
     if (system.get('server.keepFiles')) return;
-    let res = await StorageModel.coll.findOneAndDelete({ autoDelete: { $lte: new Date() } });
-    while (res) {
-        if (!res.link) await storage.del(res._id);
+    const now = new Date();
+    const failedIds: string[] = [];
+    for (let batchIndex = 0; batchIndex < STORAGE_PRUNE_MAX_BATCHES; batchIndex++) {
+        const filter: Filter<FileNode> = {
+            autoDelete: { $type: 'date', $lte: now },
+            ...(failedIds.length ? { _id: { $nin: failedIds } } : {}),
+        };
+        const batch = await StorageModel.coll
+            .find(filter)
+            .sort({ autoDelete: 1, _id: 1 })
+            .limit(STORAGE_PRUNE_BATCH_SIZE)
+            .toArray();
+        if (!batch.length) break;
 
-        res = await StorageModel.coll.findOneAndDelete({ autoDelete: { $lte: new Date() } });
+        const deletableIds: string[] = [];
+        let hitFailureCap = false;
+        for (const doc of batch) {
+            if (!doc.link) {
+                try {
+                    await storage.del(doc._id);
+                } catch (error) {
+                    failedIds.push(doc._id);
+                    logger.error('Failed to delete expired storage blob id=%s path=%s: %s', doc._id, doc.path, error);
+                    if (failedIds.length >= STORAGE_PRUNE_MAX_FAILURES) {
+                        hitFailureCap = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            deletableIds.push(doc._id);
+        }
+
+        if (deletableIds.length) {
+            await StorageModel.coll.deleteMany({
+                _id: { $in: deletableIds },
+                autoDelete: { $type: 'date', $lte: now },
+            });
+        }
+
+        if (hitFailureCap) {
+            logger.warn('Aborted remaining storage prune batches after %d blob deletion failures', failedIds.length);
+            break;
+        }
+        if (batch.length < STORAGE_PRUNE_BATCH_SIZE) break;
     }
 }
 
@@ -294,6 +367,7 @@ export async function apply(ctx: Context) {
         StorageModel.coll,
         { key: { path: 1 }, name: 'path' },
         { key: { path: 1, autoDelete: 1 }, sparse: true, name: 'autoDelete' },
+        { key: { autoDelete: 1 }, name: 'autoDeleteAt', partialFilterExpression: { autoDelete: { $type: 'date' } } },
         { key: { link: 1 }, sparse: true, name: 'link' },
     );
     if (!(await ScheduleModel.count({ type: 'schedule', subType: 'storage.prune' }))) {

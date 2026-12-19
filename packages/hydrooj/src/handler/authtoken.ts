@@ -145,9 +145,7 @@ class AuthTokenCapabilitiesHandler extends Handler {
 }
 
 export async function apply(ctx: Context) {
-    ensureAuthTokenIndexes().catch((e) => {
-        console.error('[authtoken] ensureIndexes failed:', e);
-    });
+    await ensureAuthTokenIndexes();
     ctx.Route('authtoken_admin', '/admin/authtoken', AuthTokenAdminHandler, PRIV.PRIV_EDIT_SYSTEM);
     ctx.Route('authtoken_capabilities', '/api/me/capabilities', AuthTokenCapabilitiesHandler);
 }

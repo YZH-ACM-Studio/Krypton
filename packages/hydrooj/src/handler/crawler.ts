@@ -317,9 +317,7 @@ async function ensureCrawlerIndexes() {
 }
 
 export async function apply(ctx: Context) {
-    ensureCrawlerIndexes().catch((e) => {
-        console.error('[crawler] ensureIndexes failed:', e);
-    });
+    await ensureCrawlerIndexes();
     // Token-gated (channel `crawler`); no PRIV gate — prepare() enforces.
     ctx.Route('crawler_problem', '/api/crawler/problem', CrawlerProblemHandler);
     ctx.Route('crawler_testdata', '/api/crawler/testdata', CrawlerTestdataHandler);

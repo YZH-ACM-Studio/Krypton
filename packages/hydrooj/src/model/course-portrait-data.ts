@@ -172,6 +172,22 @@ async function loadSourceDocs(domainId: string, tids: readonly string[]): Promis
     return docs.filter((c) => String(c.domainId) === domainId);
 }
 
+export async function findInvalidPortraitSourceTids(
+    domainId: string,
+    sources: readonly PortraitSourceItem[],
+): Promise<string[]> {
+    const docs = await loadSourceDocs(domainId, sources.map((s) => s.tid));
+    const byTid = new Map(docs.map((c) => [c.docId.toHexString(), c]));
+    const invalidSourceTids: string[] = [];
+    for (const item of sources) {
+        const cdoc = byTid.get(item.tid);
+        if (!cdoc || !isSourcePublished(cdoc)) {
+            invalidSourceTids.push(item.tid);
+        }
+    }
+    return invalidSourceTids;
+}
+
 export interface PortraitSourceEdit {
     actor: TeachActor;
     previousSources: readonly PortraitSourceItem[];

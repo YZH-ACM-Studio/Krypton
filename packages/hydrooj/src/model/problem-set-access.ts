@@ -75,6 +75,7 @@ export interface ProblemSetAccessServiceOptions {
     idFactory?: () => ObjectId;
     findStudentGroupIds?: (domainId: string, uid: number) => Promise<Set<string>>;
     getEnrollment?: (domainId: string, tid: ObjectId, uid: number) => Promise<{ enroll?: number } | null>;
+    getEnrollments?: (domainId: string, tids: ObjectId[], uid: number) => Promise<ReadonlyMap<string, boolean>>;
 }
 
 function assertObjectId(value: ObjectId, field: string): ObjectId {
@@ -102,13 +103,44 @@ async function defaultFindStudentGroupIds(domainId: string, uid: number): Promis
     return new Set((student?.groupIds || []).map((groupId: ObjectId) => String(groupId)));
 }
 
+async function defaultGetEnrollments(domainId: string, tids: ObjectId[], uid: number): Promise<Map<string, boolean>> {
+    const enrolled = new Map<string, boolean>();
+    if (!tids.length || !uid || uid <= 1) return enrolled;
+    if (typeof document.getMultiStatus === 'function') {
+        const cursor = document.getMultiStatus(domainId, document.TYPE_TRAINING, {
+            uid,
+            enroll: 1,
+            docId: { $in: tids },
+        });
+        const rows = await (typeof cursor.project === 'function' ? cursor.project({ _id: 0, docId: 1, enroll: 1 }) : cursor).toArray();
+        for (const row of rows) {
+            if (row?.enroll === 1) enrolled.set(String(row.docId), true);
+        }
+        return enrolled;
+    }
+    const training = global.Hydro?.model?.training;
+    if (typeof training?.getListStatus === 'function') {
+        const tsdict = await training.getListStatus(domainId, uid, tids);
+        for (const [key, status] of Object.entries(tsdict || {})) {
+            if ((status as { enroll?: number })?.enroll === 1) enrolled.set(String(key), true);
+        }
+        return enrolled;
+    }
+    if (typeof training?.getStatus !== 'function') throw new TypeError('training.getStatus is unavailable');
+    const statuses = await Promise.all(tids.map(async (tid) => [String(tid), (await training.getStatus(domainId, tid, uid))?.enroll === 1] as const));
+    for (const [key, isEnrolled] of statuses) {
+        if (isEnrolled) enrolled.set(key, true);
+    }
+    return enrolled;
+}
+
 export class ProblemSetAccessService {
     private readonly entitlements: EntitlementCollection;
     private readonly courses: CourseCollection;
     private readonly now: () => Date;
     private readonly idFactory: () => ObjectId;
     private readonly findStudentGroupIds: (domainId: string, uid: number) => Promise<Set<string>>;
-    private readonly getEnrollment: (domainId: string, tid: ObjectId, uid: number) => Promise<{ enroll?: number } | null>;
+    private readonly getEnrollments: (domainId: string, tids: ObjectId[], uid: number) => Promise<ReadonlyMap<string, boolean>>;
     private indexesPromise?: Promise<void>;
 
     constructor(options: ProblemSetAccessServiceOptions) {
@@ -117,13 +149,22 @@ export class ProblemSetAccessService {
         this.now = options.now || (() => new Date());
         this.idFactory = options.idFactory || (() => new ObjectId());
         this.findStudentGroupIds = options.findStudentGroupIds || defaultFindStudentGroupIds;
-        this.getEnrollment =
-            options.getEnrollment ||
-            (async (domainId, tid, uid) => {
-                const training = global.Hydro?.model?.training;
-                if (typeof training?.getStatus !== 'function') throw new TypeError('training.getStatus is unavailable');
-                return training.getStatus(domainId, tid, uid);
-            });
+        if (options.getEnrollments) {
+            this.getEnrollments = options.getEnrollments;
+        } else if (options.getEnrollment) {
+            const getEnrollment = options.getEnrollment;
+            this.getEnrollments = async (domainId, tids, uid) => {
+                const map = new Map<string, boolean>();
+                if (!tids.length || !uid || uid <= 1) return map;
+                const rows = await Promise.all(
+                    tids.map(async (tid) => [String(tid), (await getEnrollment(domainId, tid, uid))?.enroll === 1] as const),
+                );
+                for (const [key, isEnrolled] of rows) map.set(key, isEnrolled);
+                return map;
+            };
+        } else {
+            this.getEnrollments = defaultGetEnrollments;
+        }
     }
 
     async ensureIndexes(): Promise<void> {
@@ -174,14 +215,31 @@ export class ProblemSetAccessService {
             }
             return result;
         }
-        const groupIds = await this.findStudentGroupIds(domainId, user._id);
-        const [entitlements, courseEntitlements, courses] = await Promise.all([
+        const uniqueSetIds: ObjectId[] = [];
+        const seenSetIds = new Set<string>();
+        for (const tdoc of tdocs) {
+            if (!isProblemSetKind(tdoc.kind)) continue;
+            const key = String(tdoc.docId);
+            if (!seenSetIds.has(key)) {
+                seenSetIds.add(key);
+                uniqueSetIds.push(tdoc.docId);
+            }
+        }
+        if (!uniqueSetIds.length) {
+            for (const tdoc of tdocs) {
+                result.set(String(tdoc.docId), { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
+            }
+            return result;
+        }
+        const missingEnrollmentTids = user._id > 1 ? uniqueSetIds.filter((tid) => !enrollments?.has(String(tid))) : [];
+        const [groupIds, entitlements, courseEntitlements, courses, loadedEnrollments] = await Promise.all([
+            this.findStudentGroupIds(domainId, user._id),
             this.entitlements
                 .find({
                     domainId,
                     uid: user._id,
                     targetKind: { $in: ['problem_set', 'problem_set_stage'] },
-                    targetId: { $in: tdocs.map((tdoc) => tdoc.docId) },
+                    targetId: { $in: uniqueSetIds },
                     source: 'redemption',
                     revokedAt: null,
                 } as Filter<AccessEntitlementDoc>)
@@ -200,9 +258,12 @@ export class ProblemSetAccessService {
                     domainId,
                     docType: document.TYPE_TRAINING,
                     ...courseKindClause(),
-                    'dag.problemSetId': { $in: tdocs.map((tdoc) => tdoc.docId) },
+                    'dag.problemSetId': { $in: uniqueSetIds },
                 } as Filter<TrainingDoc>)
                 .toArray(),
+            missingEnrollmentTids.length
+                ? this.getEnrollments(domainId, missingEnrollmentTids, user._id)
+                : Promise.resolve<ReadonlyMap<string, boolean>>(new Map()),
         ]);
         const entitledCourseIds = new Set(courseEntitlements.map((row) => String(row.targetId)));
         const entitlementsBySet = new Map<string, AccessEntitlementDoc[]>();
@@ -230,69 +291,66 @@ export class ProblemSetAccessService {
                 courseStageIdsBySet.set(key, stageGrant);
             }
         }
-        await Promise.all(
-            tdocs.map(async (tdoc) => {
-                if (!isProblemSetKind(tdoc.kind)) {
-                    result.set(String(tdoc.docId), { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
-                    return;
+        for (const tdoc of tdocs) {
+            const key = String(tdoc.docId);
+            if (!isProblemSetKind(tdoc.kind)) {
+                result.set(key, { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
+                continue;
+            }
+            const sources: ProblemSetAccessSource[] = [];
+            if (canManageProblemSet(user, tdoc)) sources.push({ kind: 'manage' });
+            const audience = problemSetAudienceOf(tdoc);
+            if (audience.public) sources.push({ kind: 'public' });
+            for (const groupId of audience.groupIds) {
+                if (groupIds.has(groupId)) sources.push({ kind: 'group', groupId });
+            }
+            for (const course of coursesBySet.get(key) || []) {
+                sources.push({ kind: 'course', courseId: String(course.docId) });
+            }
+            const grantedStageIds = new Set<number>();
+            let wholeSetRedemption = false;
+            for (const entitlement of entitlementsBySet.get(key) || []) {
+                if (entitlement.targetKind === 'problem_set' && entitlement.stageId === ACCESS_ENTITLEMENT_WHOLE_SET_STAGE) {
+                    wholeSetRedemption = true;
+                    sources.push({ kind: 'redemption', entitlementId: String(entitlement._id) });
+                    continue;
                 }
-                const sources: ProblemSetAccessSource[] = [];
-                if (canManageProblemSet(user, tdoc)) sources.push({ kind: 'manage' });
-                const audience = problemSetAudienceOf(tdoc);
-                if (audience.public) sources.push({ kind: 'public' });
-                for (const groupId of audience.groupIds) {
-                    if (groupIds.has(groupId)) sources.push({ kind: 'group', groupId });
+                if (entitlement.targetKind === 'problem_set_stage') {
+                    grantedStageIds.add(entitlement.stageId);
+                    sources.push({ kind: 'redemption', entitlementId: String(entitlement._id), stageId: entitlement.stageId });
                 }
-                for (const course of coursesBySet.get(String(tdoc.docId)) || []) {
-                    sources.push({ kind: 'course', courseId: String(course.docId) });
-                }
-                const grantedStageIds = new Set<number>();
-                let wholeSetRedemption = false;
-                for (const entitlement of entitlementsBySet.get(String(tdoc.docId)) || []) {
-                    if (entitlement.targetKind === 'problem_set' && entitlement.stageId === ACCESS_ENTITLEMENT_WHOLE_SET_STAGE) {
-                        wholeSetRedemption = true;
-                        sources.push({ kind: 'redemption', entitlementId: String(entitlement._id) });
-                        continue;
-                    }
-                    if (entitlement.targetKind === 'problem_set_stage') {
-                        grantedStageIds.add(entitlement.stageId);
-                        sources.push({ kind: 'redemption', entitlementId: String(entitlement._id), stageId: entitlement.stageId });
-                    }
-                }
-                const enrolled =
-                    enrollments?.get(String(tdoc.docId)) ??
-                    (user._id > 1 ? (await this.getEnrollment(domainId, tdoc.docId, user._id))?.enroll === 1 : false);
-                const courseGrant = courseStageIdsBySet.get(String(tdoc.docId));
-                if (courseGrant && !courseGrant.wholeSet) {
-                    for (const stageId of courseGrant.stageIds) {
-                        try {
-                            for (const granted of computePrerequisiteClosure(tdoc.dag || [], stageId)) grantedStageIds.add(granted);
-                        } catch (error) {
-                            if (!(error instanceof ProblemSetStageGraphError)) throw error;
-                            logger.warn(
-                                'Course stage grant skipped invalid DAG closure domain=%s tid=%s stageId=%d reason=%s stage=evaluate result=fail-closed',
-                                domainId,
-                                tdoc.docId,
-                                stageId,
-                                error.reason,
-                            );
-                        }
+            }
+            const enrolled = enrollments?.has(key) ? !!enrollments.get(key) : user._id > 1 ? !!loadedEnrollments.get(key) : false;
+            const courseGrant = courseStageIdsBySet.get(key);
+            if (courseGrant && !courseGrant.wholeSet) {
+                for (const stageId of courseGrant.stageIds) {
+                    try {
+                        for (const granted of computePrerequisiteClosure(tdoc.dag || [], stageId)) grantedStageIds.add(granted);
+                    } catch (error) {
+                        if (!(error instanceof ProblemSetStageGraphError)) throw error;
+                        logger.warn(
+                            'Course stage grant skipped invalid DAG closure domain=%s tid=%s stageId=%d reason=%s stage=evaluate result=fail-closed',
+                            domainId,
+                            tdoc.docId,
+                            stageId,
+                            error.reason,
+                        );
                     }
                 }
-                const wholeSetAccess =
-                    sources.some((source) => source.kind === 'public' || source.kind === 'group' || source.kind === 'manage') ||
-                    wholeSetRedemption ||
-                    !!courseGrant?.wholeSet;
-                const granted = sources.length > 0;
-                result.set(String(tdoc.docId), {
-                    discoverable: granted,
-                    accessible: granted,
-                    enrolled: !!enrolled,
-                    sources,
-                    stageAccess: wholeSetAccess ? 'all' : Array.from(grantedStageIds).sort((left, right) => left - right),
-                });
-            }),
-        );
+            }
+            const wholeSetAccess =
+                sources.some((source) => source.kind === 'public' || source.kind === 'group' || source.kind === 'manage') ||
+                wholeSetRedemption ||
+                !!courseGrant?.wholeSet;
+            const granted = sources.length > 0;
+            result.set(key, {
+                discoverable: granted,
+                accessible: granted,
+                enrolled,
+                sources,
+                stageAccess: wholeSetAccess ? 'all' : Array.from(grantedStageIds).sort((left, right) => left - right),
+            });
+        }
         return result;
     }
 

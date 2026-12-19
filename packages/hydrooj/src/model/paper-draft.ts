@@ -18,7 +18,9 @@
 import { ObjectId } from 'mongodb';
 import type { QuestionKind } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
+import type { Context } from '../context';
 import db from '../service/db';
+import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 
 const logger = new Logger('paper-draft');
 
@@ -55,15 +57,20 @@ export interface PaperDraft {
 
 export const coll = db.collection<PaperDraft>('vigil.paper_draft');
 
-let indexesEnsured = false;
-async function ensureIndexes(): Promise<void> {
-    if (indexesEnsured) return;
-    indexesEnsured = true;
-    await Promise.all([
-        coll.createIndex({ domainId: 1, tid: 1, uid: 1, pid: 1 }, { unique: true }),
-        coll.createIndex({ domainId: 1, tid: 1 }),
-        coll.createIndex({ uid: 1, tid: 1 }),
-    ]);
+let indexesPromise: Promise<void> | null = null;
+export function ensureIndexes(): Promise<void> {
+    if (!indexesPromise) {
+        indexesPromise = (async () => {
+            await Promise.all([
+                coll.createIndex({ domainId: 1, tid: 1, uid: 1, pid: 1 }, { unique: true }),
+                coll.createIndex({ uid: 1, tid: 1 }),
+            ]);
+        })().catch((error) => {
+            indexesPromise = null;
+            throw error;
+        });
+    }
+    return indexesPromise;
 }
 
 export interface UpsertDraftPayload {
@@ -98,8 +105,15 @@ export async function upsertDraft(domainId: string, tid: ObjectId, pid: number, 
     if (payload.code !== undefined) $set.code = payload.code;
     if (payload.lang !== undefined) $set.lang = payload.lang;
 
-    await coll.updateOne({ domainId, tid, pid, uid }, { $set, $setOnInsert: setOnInsert as any }, { upsert: true });
-    return (await coll.findOne({ domainId, tid, pid, uid }))!;
+    const doc = await coll.findOneAndUpdate(
+        { domainId, tid, uid, pid },
+        { $set, $setOnInsert: setOnInsert as any },
+        { upsert: true, returnDocument: 'after' },
+    );
+    if (!doc) {
+        throw new Error(`Paper draft upsert returned no document domain=${domainId} tid=${tid} uid=${uid} pid=${pid}`);
+    }
+    return doc;
 }
 
 /** Remember the answers a homework kind-submit just accepted. Papers never read this field. */
@@ -141,8 +155,11 @@ export async function getDraftsForUser(domainId: string, tid: ObjectId, uid: num
  */
 export async function lockKind(domainId: string, tid: ObjectId, pid: number, uid: number, kind: QuestionKind): Promise<QuestionKind[]> {
     await ensureIndexes();
-    await coll.updateOne({ domainId, tid, pid, uid }, { $addToSet: { lockedKinds: kind as any } as any, $set: { updatedAt: new Date() } });
-    const doc = await coll.findOne({ domainId, tid, pid, uid });
+    const doc = await coll.findOneAndUpdate(
+        { domainId, tid, uid, pid },
+        { $addToSet: { lockedKinds: kind as any } as any, $set: { updatedAt: new Date() } },
+        { returnDocument: 'after' },
+    );
     return doc?.lockedKinds || [];
 }
 
@@ -182,6 +199,13 @@ export async function setJudgeResults(
     await coll.updateOne({ domainId, tid, pid, uid }, { $set });
 }
 
+export async function apply(ctx: Context): Promise<void> {
+    await ensureIndexes();
+    ctx.on('domain/delete', async (domainId: string) => {
+        await settleDomainCleanupOperations(domainId, [() => coll.deleteMany({ domainId })]);
+    });
+}
+
 export default {
     upsertDraft,
     markDraftSubmitted,
@@ -192,5 +216,6 @@ export default {
     clearDrafts,
     getDraftsForContest,
     setJudgeResults,
+    ensureIndexes,
     coll,
 };

@@ -8,11 +8,90 @@
  *   - Anything that needs to touch `userbind.students` or
  *     `vigil.client_sessions` lives here.
  */
-import type { ObjectId, Tdoc } from 'hydrooj';
+import { ObjectId } from 'mongodb';
+import type { Tdoc } from 'hydrooj';
 import { ContestTeamConflictError } from 'hydrooj/src/error';
-import * as contest from 'hydrooj/src/model/contest';
-import { clientSessionsColl } from './db';
 import type { ClientSessionDoc } from './types';
+
+type ContestPredicateModule = Pick<typeof import('hydrooj/src/model/contest'), 'hasParticipantScope' | 'isClientRequired'>;
+
+export interface ClientSessionWriteCollection {
+    updateOne: (filter: any, update: any, options?: { upsert?: boolean }) => Promise<{ matchedCount?: number; modifiedCount?: number }>;
+    updateMany: (filter: any, update: any) => Promise<{ modifiedCount?: number }>;
+    deleteOne: (filter: any) => Promise<{ deletedCount?: number }>;
+}
+
+interface ClientSessionReadWriteCollection extends ClientSessionWriteCollection {
+    findOne: (...args: any[]) => Promise<ClientSessionDoc | null>;
+    find: (...args: any[]) => { toArray: () => Promise<ClientSessionDoc[]> };
+}
+
+function isUnbootedDbError(error: unknown): boolean {
+    const hasBootedDb = Boolean((global as { app?: { get?: (key: string) => unknown } }).app?.get?.('db'));
+    if (hasBootedDb) return false;
+    return error instanceof ReferenceError || error instanceof TypeError;
+}
+
+let contestMod: ContestPredicateModule | null = null;
+try {
+    contestMod = require('hydrooj/src/model/contest') as ContestPredicateModule;
+} catch (error) {
+    if (!isUnbootedDbError(error)) throw error;
+}
+
+function getContestMod(): ContestPredicateModule {
+    if (!contestMod) contestMod = require('hydrooj/src/model/contest') as ContestPredicateModule;
+    return contestMod;
+}
+
+let defaultClientSessionsColl: ClientSessionReadWriteCollection | null = null;
+try {
+    defaultClientSessionsColl = (require('./db') as typeof import('./db')).clientSessionsColl as unknown as ClientSessionReadWriteCollection;
+} catch (error) {
+    if (!isUnbootedDbError(error)) throw error;
+}
+
+function getClientSessionsColl(): ClientSessionReadWriteCollection {
+    if (!defaultClientSessionsColl) {
+        defaultClientSessionsColl = (require('./db') as typeof import('./db')).clientSessionsColl as unknown as ClientSessionReadWriteCollection;
+    }
+    return defaultClientSessionsColl;
+}
+
+export interface PersistVigilClientSessionInput {
+    sid: string;
+    vigilSessionId: string;
+    domainId: string;
+    contestId: ObjectId | string;
+    uid: number;
+    machineId: string;
+    clientProtocolVersion?: number;
+    clientVersion?: string;
+    participationMode: 'individual' | 'team';
+    isTemporary: boolean;
+    scopeOverride: boolean;
+    now?: Date;
+}
+
+export interface ActivateVigilClientSessionInput {
+    sessionId: string;
+    domainId: string;
+    contestId: ObjectId | string;
+    uid: number;
+    machineId: string;
+    clientProtocolVersion: number;
+    clientVersion: string;
+    role: {
+        participationMode: 'individual' | 'team';
+        teamId?: string | null;
+        role: 'captain' | 'member' | 'individual' | 'none';
+        teamRevision?: number | null;
+        capabilities?: ClientSessionDoc['capabilities'];
+    };
+    now?: Date;
+}
+
+const CLIENT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
 // ── Participant scope check ───────────────────────────────────────────────
 
@@ -30,7 +109,7 @@ import type { ClientSessionDoc } from './types';
  * DESIGN §6.1. See `effectiveAccessAllowed` below.
  */
 export async function hitsParticipantScope(domainId: string, tdoc: Tdoc, uid: number): Promise<boolean> {
-    if (!contest.hasParticipantScope(tdoc)) return true;
+    if (!getContestMod().hasParticipantScope(tdoc)) return true;
     // Admins / contest owner / maintainer should bypass — but that decision
     // belongs in the caller (it usually has the `Handler` and `User`),
     // not here.
@@ -87,7 +166,7 @@ export function clientSessionKeyFromSession(session: any): string {
  */
 export async function currentClientSession(sid: string): Promise<ClientSessionDoc | null> {
     if (!sid) return null;
-    const doc = await clientSessionsColl.findOne({ sid });
+    const doc = await getClientSessionsColl().findOne({ sid });
     if (!doc) return null;
     if (doc.active === false) return null;
     if (doc.expiresAt && doc.expiresAt.getTime() < Date.now()) return null;
@@ -161,7 +240,7 @@ export async function refreshActiveTeamSessionRoles(
     const removed = before.memberUids.filter((uid) => !remaining.has(uid));
     let invalidated = 0;
     if (removed.length) {
-        const result = await clientSessionsColl.updateMany(
+        const result = await getClientSessionsColl().updateMany(
             {
                 domainId: before.domainId,
                 contestId: before.contestId,
@@ -186,7 +265,7 @@ export async function refreshActiveTeamSessionRoles(
     let updated = 0;
     for (const uid of remaining) {
         const captain = uid === after.captainUid;
-        const result = await clientSessionsColl.updateMany(
+        const result = await getClientSessionsColl().updateMany(
             {
                 domainId: before.domainId,
                 contestId: before.contestId,
@@ -217,9 +296,100 @@ export async function refreshActiveTeamSessionRoles(
     return { updated, invalidated };
 }
 
-export async function deleteClientSessionByVigilSessionId(vigilSessionId: string): Promise<number> {
+export async function persistVigilClientSession(
+    input: PersistVigilClientSessionInput,
+    coll: Pick<ClientSessionWriteCollection, 'updateOne'> = getClientSessionsColl(),
+): Promise<void> {
+    const now = input.now ?? new Date();
+    const binding = {
+        sid: input.sid,
+        machineId: input.machineId,
+        clientProtocolVersion: input.clientProtocolVersion,
+        clientVersion: input.clientVersion,
+        updatedAt: now,
+        expiresAt: new Date(now.getTime() + CLIENT_SESSION_TTL_MS),
+    };
+    const identity = {
+        vigilSessionId: input.vigilSessionId,
+        domainId: input.domainId,
+        contestId: input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId),
+        uid: input.uid,
+        active: true,
+        participationMode: input.participationMode,
+    };
+    if (input.participationMode === 'team') {
+        const attached = await coll.updateOne(identity, { $set: binding });
+        if (attached.matchedCount !== 1) {
+            throw new Error(`Vigil team session was not activated before token exchange: ${input.vigilSessionId}`);
+        }
+        return;
+    }
+    await coll.updateOne(
+        { vigilSessionId: input.vigilSessionId },
+        {
+            $set: { ...identity, ...binding, isTemporary: input.isTemporary, scopeOverride: input.scopeOverride },
+            $setOnInsert: { createdAt: now },
+        },
+        { upsert: true },
+    );
+}
+
+export async function activateVigilClientSession(
+    input: ActivateVigilClientSessionInput,
+    coll: Pick<ClientSessionWriteCollection, 'updateOne' | 'updateMany'> = getClientSessionsColl(),
+): Promise<void> {
+    const tid = input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId);
+    const now = input.now ?? new Date();
+    if (input.role.participationMode === 'team') {
+        await coll.updateMany(
+            {
+                domainId: input.domainId,
+                contestId: tid,
+                uid: input.uid,
+                participationMode: 'team',
+                active: true,
+                vigilSessionId: { $ne: input.sessionId },
+            },
+            { $set: { active: false, updatedAt: now, expiresAt: now } },
+        );
+    }
+    await coll.updateOne(
+        { vigilSessionId: input.sessionId },
+        {
+            $set: {
+                vigilSessionId: input.sessionId,
+                domainId: input.domainId,
+                contestId: tid,
+                uid: input.uid,
+                machineId: input.machineId,
+                active: true,
+                participationMode: input.role.participationMode,
+                teamId: input.role.teamId ? new ObjectId(input.role.teamId) : null,
+                teamRole: input.role.role,
+                teamRevision: input.role.teamRevision ?? null,
+                capabilities: input.role.capabilities || null,
+                clientProtocolVersion: input.clientProtocolVersion,
+                clientVersion: input.clientVersion,
+                updatedAt: now,
+                expiresAt: new Date(now.getTime() + CLIENT_SESSION_TTL_MS),
+            },
+            $setOnInsert: {
+                sid: `vigil:${input.sessionId}`,
+                isTemporary: false,
+                scopeOverride: false,
+                createdAt: now,
+            },
+        },
+        { upsert: true },
+    );
+}
+
+export async function deleteClientSessionByVigilSessionId(
+    vigilSessionId: string,
+    coll: Pick<ClientSessionWriteCollection, 'deleteOne'> = getClientSessionsColl(),
+): Promise<number> {
     if (!vigilSessionId) return 0;
-    const result = await clientSessionsColl.deleteOne({ vigilSessionId });
+    const result = await coll.deleteOne({ vigilSessionId });
     return result.deletedCount || 0;
 }
 
@@ -241,7 +411,7 @@ export async function isValidClientSessionForContest(sid: string, domainId: stri
  * delete-contest pre-check and admin overview pages.
  */
 export async function listActiveSessionsForContest(domainId: string, contestId: ObjectId): Promise<ClientSessionDoc[]> {
-    return await clientSessionsColl
+    return await getClientSessionsColl()
         .find({
             domainId,
             contestId,
@@ -298,7 +468,7 @@ export async function effectiveContestAccess(
     }
 
     // (2) client_required gate
-    if (contest.isClientRequired(tdoc) && sidForClientCheck !== undefined) {
+    if (getContestMod().isClientRequired(tdoc) && sidForClientCheck !== undefined) {
         const ok = await isValidClientSessionForContest(sidForClientCheck, domainId, tdoc.docId, uid);
         if (!ok) return { ok: false, reason: 'client_only' };
     }

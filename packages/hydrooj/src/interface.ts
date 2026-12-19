@@ -1112,6 +1112,39 @@ export interface LockDoc {
     daemonId: string;
 }
 
+export interface VigilClientSessionCapabilities {
+    canBrowseProblems: boolean;
+    canViewTeamRecords: boolean;
+    canEditCode: boolean;
+    canRun: boolean;
+    canSubmit: boolean;
+    canUseVirtualPrint: boolean;
+    canMinimize: boolean;
+}
+
+export interface VigilClientSessionDoc {
+    _id: ObjectId;
+    sid: string;
+    vigilSessionId: string;
+    domainId: string;
+    contestId: ObjectId;
+    uid: number;
+    machineId: string;
+    active?: boolean;
+    participationMode?: 'individual' | 'team';
+    teamId?: ObjectId | null;
+    teamRole?: 'captain' | 'member' | 'individual' | 'none';
+    teamRevision?: number | null;
+    capabilities?: VigilClientSessionCapabilities | null;
+    clientProtocolVersion?: number;
+    clientVersion?: string;
+    isTemporary: boolean;
+    scopeOverride: boolean;
+    createdAt: Date;
+    expiresAt: Date;
+    updatedAt?: Date;
+}
+
 declare module './service/db' {
     interface Collections {
         blacklist: BlacklistDoc;
@@ -1177,6 +1210,7 @@ declare module './service/db' {
         'exam.seatAssignmentPublications': import('./model/exam-seat-assignment').ExamSeatAssignmentPublicationDoc;
         'exam.preloginBatches': import('./model/exam-prelogin').ExamPreloginBatchDoc;
         'exam.preloginTickets': import('./model/exam-prelogin').ExamPreloginTicketDoc;
+        'vigil.client_sessions': VigilClientSessionDoc;
         lock: LockDoc;
     }
 }

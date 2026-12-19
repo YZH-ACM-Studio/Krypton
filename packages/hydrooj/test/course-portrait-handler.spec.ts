@@ -1498,9 +1498,24 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
         });
     });
 
-    it('reuses existing result without scanning records or 200 candidates when only display toggles or archetype overrides change (F27)', async () => {
+    it('reuses existing result without scanning records while returning complete model-derived candidateSources with real hasSubmissions (F27 & ARCH-010)', async () => {
         await withStudentDirectory(directoryAdapter, async () => {
-            const { courseId, hw1Id, hw2Id } = seedFixture();
+            const { courseId, hw1Id, hw2Id, ongoingHwId } = seedFixture();
+            const noSubmissionHwId = new ObjectId('66b700000000000000000b06');
+            const nowMs = Date.now();
+            contestsStore.set(docKey(DOMAIN_ID, noSubmissionHwId), {
+                docId: noSubmissionHwId,
+                domainId: DOMAIN_ID,
+                title: '实验四：尚未提交作业',
+                rule: 'homework',
+                owner: TEACHER_A_UID,
+                maintainer: [],
+                beginAt: new Date(nowMs - 3600_000),
+                endAt: new Date(nowMs + 3 * 86400_000),
+                pids: [1, 2],
+            });
+            coursesStore.get(docKey(DOMAIN_ID, courseId)).dag[0].tids.push(noSubmissionHwId);
+
             const teacherA = makeActor(TEACHER_A_UID, [
                 PERM.PERM_CREATE_COURSE,
                 PERM.PERM_CREATE_HOMEWORK,
@@ -1523,7 +1538,8 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const firstCluster = initialSave.response.body.result.clusters[0];
             expect(firstCluster).to.not.equal(undefined);
 
-            // Display-only toggle + custom archetype override -> fast path (0 record finds, 0 record aggregates, computedAt unchanged)
+            // Display-only toggle + custom archetype override -> fast path (0 record finds, computedAt unchanged)
+            // while returning complete model-derived candidateSources including unselected & zero-submission sources
             recordFindCount = 0;
             recordAggregateCount = 0;
             const displaySave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
@@ -1541,7 +1557,7 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             });
             await displaySave.post(DOMAIN_ID, courseId);
             expect(recordFindCount).to.equal(0);
-            expect(recordAggregateCount).to.equal(0);
+            expect(recordAggregateCount).to.equal(1);
             expect(displaySave.response.body.config.revision).to.equal(2);
             expect(displaySave.response.body.config.published).to.equal(true);
             expect(displaySave.response.body.config.showSpeedBurstAward).to.equal(false);
@@ -1549,10 +1565,15 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             expect(displaySave.response.body.result.configRevision).to.equal(2);
             expect(displaySave.response.body.result.clusters[0].name).to.equal('快车道领航员');
             expect(displaySave.response.body.result.clusters[0].tagline).to.equal('早早完成并保持高通过率');
-            expect(displaySave.response.body.candidateSources.map((c: { tid: string }) => c.tid)).to.deep.equal([
+            const fastCandidates = displaySave.response.body.candidateSources as Array<{ tid: string; hasSubmissions: boolean }>;
+            expect(fastCandidates.map((c) => c.tid)).to.have.members([
                 hw1Id.toHexString(),
                 hw2Id.toHexString(),
+                ongoingHwId.toHexString(),
+                noSubmissionHwId.toHexString(),
             ]);
+            expect(fastCandidates.find((c) => c.tid === hw1Id.toHexString())?.hasSubmissions).to.equal(true);
+            expect(fastCandidates.find((c) => c.tid === noSubmissionHwId.toHexString())?.hasSubmissions).to.equal(false);
 
             // Clearing override restores default name/tagline while staying on fast path
             recordFindCount = 0;
@@ -1570,7 +1591,7 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             });
             await clearOverride.post(DOMAIN_ID, courseId);
             expect(recordFindCount).to.equal(0);
-            expect(recordAggregateCount).to.equal(0);
+            expect(recordAggregateCount).to.equal(1);
             expect(clearOverride.response.body.result.computedAt).to.equal(initialComputedAt);
             expect(clearOverride.response.body.result.clusters[0].name).to.equal(firstCluster.name);
         });

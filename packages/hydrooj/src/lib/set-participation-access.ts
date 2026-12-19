@@ -3,14 +3,14 @@ import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { ContestClientFinishedError, ContestNotFoundError, localizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
-import { PERM, PRIV } from '../model/builtin';
+import { PERM } from '../model/builtin';
 import * as contest from '../model/contest';
 import { assertHomeworkAccess } from '../model/homework-access';
 import type { Handler } from '../service/server';
 import { decideContainerVisibility } from './container-visibility';
 import { assertCourseExamWatchGate } from './course-exam-gate';
 import { allowsPostContestView } from './contest-correction';
-import { assertSetCapability } from './set-permissions';
+import { assertSetCapability, isSetManager } from './set-permissions';
 
 const logger = new Logger('set-access');
 
@@ -48,8 +48,7 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     const domainId = handler.domain._id;
     const uid = handler.user._id;
     if (tdoc.domainId !== domainId) throw new ContestNotFoundError(domainId, tdoc.docId);
-    const manager = handler.user.own(tdoc) || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-        || handler.user.hasPerm(config.purpose === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
+    const manager = isSetManager(tdoc, handler.user);
     contest.requirePublishedForStudent(tdoc, manager);
     if (!writing) assertSetPreviewWindow(tdoc, manager);
     if (config.publication !== 'published' && (writing || !manager)) throw new ValidationError('round', null, localizedErrorText`请先发布题目集。`);

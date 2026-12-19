@@ -22,6 +22,7 @@ declare module 'cordis' {
         provideModule: typeof provideModule;
         injectUI: typeof inject;
         broadcast: Context['emit'];
+        broadcastAsync: <K extends keyof EventMap>(event: K, ...payload: Parameters<EventMap[K]>) => Promise<void>;
         geoip?: GeoIP;
     }
 }
@@ -55,6 +56,25 @@ export class ApiMixin extends Service {
     broadcast = (event: keyof EventMap, ...payload) =>
         this.ctx.emit('bus/broadcast', event, payload, process.env.TRACE_BROADCAST ? new Error().stack : null);
 
+    broadcastAsync = async <K extends keyof EventMap>(event: K, ...payload: Parameters<EventMap[K]>): Promise<void> => {
+        const trace = process.env.TRACE_BROADCAST ? new Error().stack : null;
+        const dispatchArgs: any[] = ['bus/broadcast', event, payload, trace];
+        const broadcastListeners = this.ctx.events.dispatch('emit', dispatchArgs);
+        const invokeArgs = broadcastListeners.length ? dispatchArgs : ([event, ...payload] as any[]);
+        const listeners = broadcastListeners.length ? broadcastListeners : this.ctx.events.dispatch('emit', invokeArgs);
+        const results = await Promise.allSettled(
+            listeners.map((listener) => Promise.resolve().then(() => listener(...invokeArgs))),
+        );
+        const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (failures.length === 1) throw failures[0].reason;
+        if (failures.length > 1) {
+            throw new AggregateError(
+                failures.map((failure) => failure.reason),
+                `Multiple broadcast handlers failed for ${String(event)}`,
+            );
+        }
+    };
+
     setImmediate<TArgs extends any[]>(callback: (...args: TArgs) => void, ...args: TArgs): () => void {
         let timer: NodeJS.Immediate | undefined;
         let cb: ((...args: TArgs) => void) | undefined = callback;
@@ -84,6 +104,6 @@ export class ApiMixin extends Service {
 
     constructor(ctx) {
         super(ctx, '$api');
-        ctx.mixin('$api', ['addScript', 'setImmediate', 'provideModule', 'injectUI', 'broadcast']);
+        ctx.mixin('$api', ['addScript', 'setImmediate', 'provideModule', 'injectUI', 'broadcast', 'broadcastAsync']);
     }
 }

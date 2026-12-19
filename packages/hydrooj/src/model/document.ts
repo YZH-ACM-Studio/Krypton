@@ -556,6 +556,11 @@ export async function apply(ctx: Context) {
             name: 'problemSelectedMindmapNode',
             ...onlyFor(TYPE_PROBLEM),
         },
+        {
+            key: { docType: 1, 'reference.domainId': 1, 'reference.pid': 1 },
+            name: 'problemReference',
+            partialFilterExpression: { 'reference.pid': { $exists: true } },
+        },
         // For problem solution
         { key: { domainId: 1, docType: 1, parentType: 1, parentId: 1, vote: -1, docId: -1 }, name: 'solution', sparse: true },
         // For discussion

@@ -1,11 +1,12 @@
 import { escapeRegExp, omit, pick, uniq } from 'lodash';
 import { LRUCache } from 'lru-cache';
 import { Collection, Filter, ObjectId } from 'mongodb';
+import { nanoid } from 'nanoid';
 import { AccountStateConflictError, localizedErrorText, LoginError, UserAlreadyExistError, UserNotFoundError, ValidationError } from '../error';
 import { Authenticator, BaseUserDict, FileInfo, GDoc, OwnerInfo, Udict, Udoc, VUdoc } from '../interface';
 import avatar from '../lib/avatar';
 import pwhash from '../lib/hash.hydro';
-import { cacheKeyMatchesIdentity, loadAndCommitWhenGenerationIsStable, UserCacheGenerationTracker } from '../lib/user-cache-generation';
+import { loadAndCommitWhenGenerationIsStable, UserCacheGenerationTracker } from '../lib/user-cache-generation';
 import { renameUsernameRecord } from '../lib/user-rename';
 import bus from '../service/bus';
 import db from '../service/db';
@@ -21,39 +22,167 @@ export const coll: Collection<Udoc> = db.collection('user');
 // Virtual user, only for display in contest.
 export const collV: Collection<VUdoc> = db.collection('vuser');
 export const collGroup: Collection<GDoc> = db.collection('user.group');
-const cache = new LRUCache<string, User>({ max: 10000, ttl: 300 * 1000 });
-const cacheGeneration = new UserCacheGenerationTracker();
+interface UserCacheIdentity {
+    _id: number;
+    uname?: string;
+    mail?: string;
+    unameLower?: string;
+    mailLower?: string;
+}
+type DeleteUserCacheTarget = UserCacheIdentity | readonly UserCacheIdentity[] | string | true | undefined | null;
 
-function identityCacheKeys(udoc: { _id: number; uname: string; mail: string; unameLower?: string; mailLower?: string }) {
-    return [`id/${udoc._id}`, `name/${udoc.unameLower || udoc.uname.trim().toLowerCase()}`, `mail/${udoc.mailLower || handleMailLower(udoc.mail)}`];
+const cacheKeysByIdentity = new Map<string, Set<string>>();
+const cacheKeysByDomain = new Map<string, Set<string>>();
+const cacheBroadcastOrigin = nanoid();
+let activeSelfBroadcastPayload: string | null = null;
+
+function parseUserCacheKey(cacheKey: string): { identityKey: string; domainId: string } | null {
+    const sep = cacheKey.lastIndexOf('/');
+    if (sep <= 0 || sep >= cacheKey.length - 1) return null;
+    return {
+        identityKey: cacheKey.slice(0, sep),
+        domainId: cacheKey.slice(sep + 1),
+    };
 }
 
-export function deleteUserCache(
-    udoc: { _id: number; uname: string; mail: string; unameLower?: string; mailLower?: string } | string | true | undefined | null,
-    receiver = false,
-) {
+function indexUserCacheKey(cacheKey: string) {
+    const parsed = parseUserCacheKey(cacheKey);
+    if (!parsed) return;
+    let identitySet = cacheKeysByIdentity.get(parsed.identityKey);
+    if (!identitySet) {
+        identitySet = new Set();
+        cacheKeysByIdentity.set(parsed.identityKey, identitySet);
+    }
+    identitySet.add(cacheKey);
+    let domainSet = cacheKeysByDomain.get(parsed.domainId);
+    if (!domainSet) {
+        domainSet = new Set();
+        cacheKeysByDomain.set(parsed.domainId, domainSet);
+    }
+    domainSet.add(cacheKey);
+}
+
+function unindexUserCacheKey(cacheKey: string) {
+    const parsed = parseUserCacheKey(cacheKey);
+    if (!parsed) return;
+    const identitySet = cacheKeysByIdentity.get(parsed.identityKey);
+    if (identitySet) {
+        identitySet.delete(cacheKey);
+        if (!identitySet.size) cacheKeysByIdentity.delete(parsed.identityKey);
+    }
+    const domainSet = cacheKeysByDomain.get(parsed.domainId);
+    if (domainSet) {
+        domainSet.delete(cacheKey);
+        if (!domainSet.size) cacheKeysByDomain.delete(parsed.domainId);
+    }
+}
+
+const cache = new LRUCache<string, User>({
+    max: 10000,
+    ttl: 300 * 1000,
+    dispose: (_value, key, reason) => {
+        if (reason === 'set') return;
+        unindexUserCacheKey(key);
+    },
+});
+const rawCacheSet = cache.set.bind(cache);
+cache.set = ((key: string, value: User, options?: any) => {
+    const result = rawCacheSet(key, value, options);
+    if (value !== undefined) indexUserCacheKey(key);
+    else unindexUserCacheKey(key);
+    return result;
+}) as typeof cache.set;
+const rawCacheClear = cache.clear.bind(cache);
+cache.clear = (() => {
+    rawCacheClear();
+    cacheKeysByIdentity.clear();
+    cacheKeysByDomain.clear();
+}) as typeof cache.clear;
+const cacheGeneration = new UserCacheGenerationTracker();
+
+function identityCacheKeys(udoc: UserCacheIdentity) {
+    const keys: string[] = [];
+    if (udoc._id !== undefined && udoc._id !== null) keys.push(`id/${udoc._id}`);
+    const unameLower = udoc.unameLower || (typeof udoc.uname === 'string' ? udoc.uname.trim().toLowerCase() : '');
+    if (unameLower) keys.push(`name/${unameLower}`);
+    const mailLower = udoc.mailLower || (typeof udoc.mail === 'string' && udoc.mail.length > 0 ? handleMailLower(udoc.mail) : '');
+    if (mailLower) keys.push(`mail/${mailLower}`);
+    return keys;
+}
+
+function evictCachedIdentities(identities: readonly string[]) {
+    for (const identityKey of identities) {
+        const keys = cacheKeysByIdentity.get(identityKey);
+        if (!keys) continue;
+        for (const cacheKey of Array.from(keys)) {
+            cache.delete(cacheKey);
+        }
+    }
+}
+
+function broadcastUserDelcache(payload: unknown) {
+    const serialized = JSON.stringify(payload);
+    const prevPayload = activeSelfBroadcastPayload;
+    activeSelfBroadcastPayload = serialized;
+    try {
+        bus.broadcast('user/delcache', serialized, cacheBroadcastOrigin);
+    } finally {
+        activeSelfBroadcastPayload = prevPayload;
+    }
+}
+
+export function deleteUserCache(udoc: DeleteUserCacheTarget, receiver = false) {
     if (!udoc) return false;
     if (udoc === true) {
         cacheGeneration.invalidateAll();
         cache.clear();
-    } else if (typeof udoc === 'string') {
+        if (!receiver) broadcastUserDelcache(true);
+        return true;
+    }
+    if (typeof udoc === 'string') {
         cacheGeneration.invalidateDomain(udoc);
         // is domainId
-        for (const key of [...cache.keys()].filter((i) => i.endsWith(`/${udoc}`))) cache.delete(key);
-    } else {
-        const id = identityCacheKeys(udoc);
-        cacheGeneration.invalidateIdentities(id);
-        for (const key of [...cache.keys()].filter((cacheKey) => cacheKeyMatchesIdentity(cacheKey, id))) {
-            cache.delete(key);
+        const domainKeys = cacheKeysByDomain.get(udoc);
+        if (domainKeys) {
+            for (const key of Array.from(domainKeys)) cache.delete(key);
         }
+        if (!receiver) broadcastUserDelcache(udoc);
+        return true;
     }
+    if (Array.isArray(udoc)) {
+        const items = (udoc as readonly UserCacheIdentity[]).filter((item): item is UserCacheIdentity => !!item);
+        if (!items.length) return false;
+        const identities: string[] = [];
+        const seen = new Set<string>();
+        for (const item of items) {
+            for (const key of identityCacheKeys(item)) {
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    identities.push(key);
+                }
+            }
+        }
+        cacheGeneration.invalidateIdentities(identities);
+        evictCachedIdentities(identities);
+        if (!receiver) {
+            broadcastUserDelcache(items.map((item) => pick(item, ['uname', 'mail', '_id'])));
+        }
+        return true;
+    }
+    const single = udoc as UserCacheIdentity;
+    const id = identityCacheKeys(single);
+    cacheGeneration.invalidateIdentities(id);
+    evictCachedIdentities(id);
     if (!receiver) {
-        const payload = typeof udoc === 'string' || udoc === true ? udoc : pick(udoc, ['uname', 'mail', '_id']);
-        bus.broadcast('user/delcache', JSON.stringify(payload));
+        broadcastUserDelcache(pick(single, ['uname', 'mail', '_id']));
     }
     return true;
 }
-bus.on('user/delcache', (content) => deleteUserCache(typeof content === 'string' ? JSON.parse(content) : content, true));
+bus.on('user/delcache', (content, origin) => {
+    if (origin === cacheBroadcastOrigin) return;
+    if (origin === undefined && typeof content === 'string' && content === activeSelfBroadcastPayload) return;
+    deleteUserCache(typeof content === 'string' ? JSON.parse(content) : content, true);
+});
 
 export class User {
     _id: number;
@@ -428,8 +557,8 @@ class UserModel {
             identityBefore = await coll.findOne({ _id: uid });
         }
         const res = await coll.findOneAndUpdate({ _id: uid }, op, { returnDocument: 'after' });
-        if (identityBefore) deleteUserCache(identityBefore);
-        deleteUserCache(res);
+        if (identityBefore && res) deleteUserCache([identityBefore, res]);
+        else deleteUserCache(res || identityBefore);
         return res;
     }
 
@@ -467,7 +596,7 @@ class UserModel {
         const udocs = await coll.find({ _id: { $in: ids } }).toArray();
         if (udocs.length !== ids.length) throw new UserNotFoundError(_id);
         await coll.updateMany({ _id: { $in: ids } }, { $inc: { [field]: n } });
-        for (const udoc of udocs) deleteUserCache(udoc);
+        deleteUserCache(udocs);
         return udocs;
     }
 
@@ -710,6 +839,11 @@ export async function apply() {
             coll,
             { key: { unameLower: 1 }, name: 'uname', unique: true },
             { key: { mailLower: 1 }, name: 'mail', unique: true },
+            {
+                key: { loginip: 1, _id: 1 },
+                name: 'loginip',
+                partialFilterExpression: { loginip: { $gt: '' } },
+            },
             {
                 key: { tempStudentIdInput: 1, tempRealNameInput: 1 },
                 name: 'tempStudentLookup',

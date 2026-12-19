@@ -165,7 +165,7 @@ async function blockNormalBrowserLoginIfNeeded(this: Handler, domainId: string, 
     return true;
 }
 
-class UserLoginHandler extends Handler {
+export class UserLoginHandler extends Handler {
     noCheckPermView = true;
 
     @param('redirect', Types.String, true)
@@ -196,8 +196,8 @@ class UserLoginHandler extends Handler {
         if (system.get('system.contestmode') && !udoc.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
             if (udoc._loginip && udoc._loginip !== this.request.ip) throw new ValidationError('ip');
             if (system.get('system.contestmode') === 'strict') {
-                const udocs = await user.getMulti({ loginip: this.request.ip, _id: { $ne: udoc._id } }).toArray();
-                if (udocs.length) throw new ValidationError('ip');
+                const conflict = await user.coll.findOne({ loginip: this.request.ip, _id: { $ne: udoc._id } }, { projection: { _id: 1 } });
+                if (conflict) throw new ValidationError('ip');
             }
         }
         await Promise.all([
@@ -285,7 +285,7 @@ class UserTFAHandler extends Handler {
     }
 }
 
-class UserWebauthnHandler extends Handler {
+export class UserWebauthnHandler extends Handler {
     noCheckPermView = true;
 
     getAuthnHost() {
@@ -372,8 +372,8 @@ class UserWebauthnHandler extends Handler {
             if (system.get('system.contestmode') && !loginUser.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
                 if (loginUser._loginip && loginUser._loginip !== this.request.ip) throw new ValidationError('ip');
                 if (system.get('system.contestmode') === 'strict') {
-                    const udocs = await user.getMulti({ loginip: this.request.ip, _id: { $ne: loginUser._id } }).toArray();
-                    if (udocs.length) throw new ValidationError('ip');
+                    const conflict = await user.coll.findOne({ loginip: this.request.ip, _id: { $ne: loginUser._id } }, { projection: { _id: 1 } });
+                    if (conflict) throw new ValidationError('ip');
                 }
             }
             await this.limitRate('user_login', 60, 30);
@@ -1025,13 +1025,27 @@ class OauthCallbackHandler extends Handler {
     }
 }
 
-class ContestModeHandler extends Handler {
-    async get() {
-        const bindings = await user
-            .getMulti({ loginip: { $exists: true } })
-            .project<{ _id: number; loginip: string }>({ _id: 1, loginip: 1 })
-            .toArray();
-        this.response.body = { bindings };
+const CONTEST_MODE_DEFAULT_LIMIT = 200;
+const CONTEST_MODE_MAX_LIMIT = 500;
+
+export class ContestModeHandler extends Handler {
+    @param('page', Types.PositiveInt, true)
+    @param('limit', Types.PositiveInt, true)
+    async get(_domainId: string, page = 1, limit = CONTEST_MODE_DEFAULT_LIMIT) {
+        const pageSize = Math.min(Math.max(1, limit), CONTEST_MODE_MAX_LIMIT);
+        const filter: Filter<Udoc> = { loginip: { $gt: '' } };
+        const [bindings, total] = await Promise.all([
+            user
+                .getMulti(filter)
+                .sort({ loginip: 1, _id: 1 })
+                .skip((page - 1) * pageSize)
+                .limit(pageSize)
+                .project<{ _id: number; loginip: string }>({ _id: 1, loginip: 1 })
+                .toArray(),
+            user.coll.countDocuments(filter),
+        ]);
+        const pcount = Math.ceil(total / pageSize);
+        this.response.body = { bindings, page, pcount, total, limit: pageSize };
         this.response.template = 'contest_mode.html';
     }
 

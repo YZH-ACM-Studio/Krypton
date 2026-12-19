@@ -197,22 +197,33 @@ export class DiscussionDetailHandler extends DiscussionHandler {
     @param('did', Types.ObjectId)
     @param('page', Types.PositiveInt, true)
     async get(domainId: string, did: ObjectId, page = 1) {
-        const dsdoc = this.user.hasPriv(PRIV.PRIV_USER_PROFILE) ? await discussion.getStatus(domainId, did, this.user._id) : null;
+        const hasUserProfile = this.user.hasPriv(PRIV.PRIV_USER_PROFILE);
+        const dsdoc = hasUserProfile ? await discussion.getStatus(domainId, did, this.user._id) : null;
         const [drdocs, pcount, drcount] = await this.paginate(discussion.getMultiReply(domainId, did), page, 'reply');
         const uids = [...(this.vnode.owner ? [this.vnode.owner] : []), this.ddoc.owner, ...drdocs.map((drdoc) => drdoc.owner)];
         for (const drdoc of drdocs) {
             if (drdoc.reply) uids.push(...drdoc.reply.map((drrdoc) => drrdoc.owner));
         }
-        const reactions = { [did.toHexString()]: dsdoc?.react || {} };
-        await Promise.all(
-            drdocs.map((drdoc) =>
-                discussion.getReaction(domainId, document.TYPE_DISCUSSION_REPLY, drdoc._id, this.user._id).then((reaction) => {
-                    reactions[drdoc._id.toHexString()] = reaction;
-                }),
-            ),
-        );
+        const reactions: Record<string, Record<string, number>> = { [did.toHexString()]: dsdoc?.react || {} };
+        for (const drdoc of drdocs) {
+            reactions[drdoc._id.toHexString()] = {};
+        }
+        if (hasUserProfile && drdocs.length) {
+            const replyStatuses = await document
+                .getMultiStatus(domainId, document.TYPE_DISCUSSION_REPLY, {
+                    docId: { $in: drdocs.map((drdoc) => drdoc._id) },
+                    uid: this.user._id,
+                })
+                .project({ docId: 1, react: 1 })
+                .toArray();
+            for (const sdoc of replyStatuses) {
+                if (!sdoc?.docId) continue;
+                const key = typeof sdoc.docId.toHexString === 'function' ? sdoc.docId.toHexString() : String(sdoc.docId);
+                reactions[key] = sdoc.react || {};
+            }
+        }
         const udict = await user.getList(domainId, uids);
-        if (!dsdoc?.view && this.user.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+        if (!dsdoc?.view && hasUserProfile) {
             await Promise.all([discussion.inc(domainId, did, 'views', 1), discussion.setStatus(domainId, did, this.user._id, { view: true })]);
         }
         const replyPermissions = Object.fromEntries(

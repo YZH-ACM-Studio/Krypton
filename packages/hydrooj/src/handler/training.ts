@@ -13,7 +13,7 @@ import {
     ValidationError,
 } from '../error';
 import { Tdoc, TrainingDoc } from '../interface';
-import { problemSetAudienceOf } from '../lib/problem-set-audience';
+import { canonicalProblemSetAudience, problemSetAudienceOf } from '../lib/problem-set-audience';
 import { problemSetIntroPids, serializeProblemSetIntro } from '../lib/problem-set-stage';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { isProblemSetKind } from '../lib/training-kind';
@@ -117,6 +117,12 @@ async function _parseDagJson(domainId: string, _dag: string): Promise<Tdoc['dag'
  * course 的班级可见性 / PERM_EDIT_COURSE 会被训练路由绕过（对抗性审查
  * #1/#2）。
  */
+const OPTIONAL_BOOLEAN = [
+    (v: unknown) => (v === undefined || v === null || v === '' ? undefined : !!(v && !['false', 'off', 'no', '0'].includes(String(v)))),
+    null,
+    'convert',
+] as unknown as typeof Types.Boolean;
+
 function assertProblemSet(tdoc: { kind?: string }): void {
     if (!isProblemSetKind(tdoc?.kind)) throw new NotFoundError(localizedErrorText`training`);
 }
@@ -341,7 +347,7 @@ class TrainingEditHandler extends Handler {
     @param('dag', Types.Content)
     @param('pin', Types.UnsignedInt)
     @param('description', Types.Content, true)
-    @param('audiencePublic', Types.Boolean, true)
+    @param('audiencePublic', OPTIONAL_BOOLEAN)
     @param('audienceGroupIds', Types.CommaSeperatedArray, true)
     async post(
         _domainId: string,
@@ -363,6 +369,20 @@ class TrainingEditHandler extends Handler {
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, existingPids);
         await assertPracticeProblemKinds(authoritativeDomainId, 'practice', pids, existingPids);
         const created = !tid;
+        let problemSetAudience: TrainingDoc['problemSetAudience'];
+        if (audiencePublic !== undefined) {
+            try {
+                problemSetAudience = canonicalProblemSetAudience({
+                    public: !!audiencePublic,
+                    groupIds: audienceGroupIds || [],
+                });
+            } catch (error) {
+                if (error instanceof TypeError) {
+                    throw new ValidationError('audienceGroupIds', null, localizedErrorText`可见班级配置无效。`);
+                }
+                throw error;
+            }
+        }
         if (created) {
             try {
                 assertSetCreateAllowed(
@@ -377,7 +397,9 @@ class TrainingEditHandler extends Handler {
             } catch (error) {
                 rejectSetConfigError('rule', error);
             }
-            tid = await training.add(authoritativeDomainId, title, content, this.user._id, dag, description, pin);
+            tid = problemSetAudience !== undefined
+                ? await training.add(authoritativeDomainId, title, content, this.user._id, dag, description, pin, { problemSetAudience })
+                : await training.add(authoritativeDomainId, title, content, this.user._id, dag, description, pin);
         } else {
             await training.edit(authoritativeDomainId, tid, {
                 title,
@@ -385,12 +407,7 @@ class TrainingEditHandler extends Handler {
                 dag,
                 description,
                 pin,
-            });
-        }
-        if (audiencePublic !== undefined) {
-            await training.setProblemSetAudience(authoritativeDomainId, tid, {
-                public: !!audiencePublic,
-                groupIds: audienceGroupIds || [],
+                ...(problemSetAudience !== undefined ? { problemSetAudience } : {}),
             });
         }
         logger.info(

@@ -53,19 +53,25 @@ export function hashToken(plaintext: string): string {
     return createHash('sha256').update(plaintext.trim(), 'utf8').digest('hex');
 }
 
-let indexesEnsured = false;
-export async function ensureAuthTokenIndexes(): Promise<void> {
-    if (indexesEnsured) return;
-    indexesEnsured = true;
-    await db.ensureIndexes(
-        coll,
-        { key: { hash: 1 }, name: 'hash', unique: true },
-        { key: { uid: 1 }, name: 'uid', sparse: true },
-        { key: { domainId: 1, createdAt: -1 }, name: 'list' },
-        // TTL: reap rows whose expiresAt is a past Date. Rows with expiresAt:null
-        // are not Date-typed → mongo TTL skips them → they never expire.
-        { key: { expiresAt: 1 }, name: 'expire', expireAfterSeconds: 0 },
-    );
+let indexesPromise: Promise<void> | null = null;
+export function ensureAuthTokenIndexes(): Promise<void> {
+    if (!indexesPromise) {
+        indexesPromise = (async () => {
+            await db.ensureIndexes(
+                coll,
+                { key: { hash: 1 }, name: 'hash', unique: true },
+                { key: { uid: 1 }, name: 'uid', sparse: true },
+                { key: { domainId: 1, createdAt: -1 }, name: 'list' },
+                // TTL: reap rows whose expiresAt is a past Date. Rows with expiresAt:null
+                // are not Date-typed → mongo TTL skips them → they never expire.
+                { key: { expiresAt: 1 }, name: 'expire', expireAfterSeconds: 0 },
+            );
+        })().catch((error) => {
+            indexesPromise = null;
+            throw error;
+        });
+    }
+    return indexesPromise;
 }
 
 export interface IssueOpts {

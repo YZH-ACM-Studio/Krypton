@@ -93,32 +93,58 @@ export class TeamBatchListHandler extends Handler {
             this.domainId(),
             batches.map((batch) => batch.createdBy),
         );
-        const summaries = await Promise.all(
-            batches.map(async (batch) => {
-                const [teamCount, memberCount, ownTeam, pendingInvites] = await Promise.all([
-                    teamBatch.countBatchTeams(this.domainId(), batch.batchId),
-                    teamBatch.countBatchMembers(this.domainId(), batch.batchId),
-                    teamBatch.getTeamByMember(this.domainId(), batch.batchId, this.user._id),
-                    batch.status === 'open'
-                        ? teamBatch.inviteColl.countDocuments({
-                              domainId: this.domainId(),
-                              batchId: batch.batchId,
-                              inviteeUid: this.user._id,
-                              status: 'pending',
-                          })
-                        : Promise.resolve(0),
-                ]);
-                return {
-                    ...publicBatch(batch),
-                    createdBy: batch.createdBy,
-                    creatorName: creators[String(batch.createdBy)]?.displayName || `UID ${batch.createdBy}`,
-                    teamCount,
-                    memberCount,
-                    ownTeam: ownTeam ? { teamId: ownTeam.teamId, name: ownTeam.name, captainUid: ownTeam.captainUid } : null,
-                    pendingInviteCount: pendingInvites,
-                };
-            }),
-        );
+        const batchIds = batches.map((batch) => batch.batchId);
+        const openBatchIds = batches.filter((batch) => batch.status === 'open').map((batch) => batch.batchId);
+        let statsByBatch: Map<string, { teamCount: number; memberCount: number }>;
+        let ownTeamByBatch: Map<string, teamBatch.TeamBatchTeamDoc>;
+        let pendingInvitesByBatch: Map<string, number>;
+        if (
+            typeof teamBatch.countBatchesStats === 'function' &&
+            typeof teamBatch.getTeamsByMemberForBatches === 'function' &&
+            typeof teamBatch.countPendingInvitesForBatches === 'function'
+        ) {
+            [statsByBatch, ownTeamByBatch, pendingInvitesByBatch] = await Promise.all([
+                teamBatch.countBatchesStats(this.domainId(), batchIds),
+                teamBatch.getTeamsByMemberForBatches(this.domainId(), batchIds, this.user._id),
+                teamBatch.countPendingInvitesForBatches(this.domainId(), openBatchIds, this.user._id),
+            ]);
+        } else {
+            const perBatch = await Promise.all(
+                batches.map(async (batch) => {
+                    const [teamCount, memberCount, ownTeam, pendingInvites] = await Promise.all([
+                        teamBatch.countBatchTeams(this.domainId(), batch.batchId),
+                        teamBatch.countBatchMembers(this.domainId(), batch.batchId),
+                        teamBatch.getTeamByMember(this.domainId(), batch.batchId, this.user._id),
+                        batch.status === 'open'
+                            ? teamBatch.inviteColl.countDocuments({
+                                  domainId: this.domainId(),
+                                  batchId: batch.batchId,
+                                  inviteeUid: this.user._id,
+                                  status: 'pending',
+                              })
+                            : Promise.resolve(0),
+                    ]);
+                    return { key: batch.batchId.toHexString(), teamCount, memberCount, ownTeam, pendingInvites };
+                }),
+            );
+            statsByBatch = new Map(perBatch.map((row) => [row.key, { teamCount: row.teamCount, memberCount: row.memberCount }]));
+            ownTeamByBatch = new Map(perBatch.flatMap((row) => (row.ownTeam ? [[row.key, row.ownTeam] as const] : [])));
+            pendingInvitesByBatch = new Map(perBatch.map((row) => [row.key, row.pendingInvites]));
+        }
+        const summaries = batches.map((batch) => {
+            const key = batch.batchId.toHexString();
+            const stats = statsByBatch.get(key);
+            const ownTeam = ownTeamByBatch.get(key) || null;
+            return {
+                ...publicBatch(batch),
+                createdBy: batch.createdBy,
+                creatorName: creators[String(batch.createdBy)]?.displayName || `UID ${batch.createdBy}`,
+                teamCount: stats?.teamCount ?? 0,
+                memberCount: stats?.memberCount ?? 0,
+                ownTeam: ownTeam ? { teamId: ownTeam.teamId, name: ownTeam.name, captainUid: ownTeam.captainUid } : null,
+                pendingInviteCount: pendingInvitesByBatch.get(key) ?? 0,
+            };
+        });
         this.response.template = 'team_batches.html';
         this.response.body = {
             batches: summaries,
@@ -323,11 +349,20 @@ export class TeamBatchDetailHandler extends Handler {
         const { ownTeam, invitationViews, eligible, closed } = await this.loadParticipation(batchId);
         const query = teamSearch ? { nameKey: { $regex: teamNameSearch(teamSearch) } } : {};
         const [teams, teamPageCount, teamCount] = await this.paginate(teamBatch.getMultiTeam(this.domainId(), batchId, query), page, 20);
-        const [batchTeamCount, memberCount, copiedFromBatch] = await Promise.all([
-            teamBatch.countBatchTeams(this.domainId(), batchId),
-            teamBatch.countBatchMembers(this.domainId(), batchId),
+        const [batchStats, copiedFromBatch] = await Promise.all([
+            typeof teamBatch.countBatchesStats === 'function'
+                ? teamBatch.countBatchesStats(this.domainId(), [batchId]).then((stats) => {
+                      const row = stats.get(batchId.toHexString());
+                      return { teamCount: row?.teamCount ?? 0, memberCount: row?.memberCount ?? 0 };
+                  })
+                : Promise.all([
+                      teamBatch.countBatchTeams(this.domainId(), batchId),
+                      teamBatch.countBatchMembers(this.domainId(), batchId),
+                  ]).then(([btCount, mCount]) => ({ teamCount: btCount, memberCount: mCount })),
             this.batch.copiedFromBatchId ? teamBatch.getBatch(this.domainId(), this.batch.copiedFromBatchId) : Promise.resolve(null),
         ]);
+        const batchTeamCount = batchStats.teamCount;
+        const memberCount = batchStats.memberCount;
         const allUids = new Set<number>();
         if (ownTeam) ownTeam.memberUids.forEach((uid) => allUids.add(uid));
         for (const invitation of invitationViews) {

@@ -39,7 +39,7 @@ import {
     participantGroupObjectIds,
 } from '../model/homework-access';
 import * as contest from '../model/contest';
-import { getMultiBatch, getPendingInvitesForUser, getTeamByMember } from '../model/contest-team-batch';
+import { batchColl, getMultiBatch, getPendingInvitesForUser, getTeamByMember } from '../model/contest-team-batch';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { getTeamByMember as getContestTeamByMember } from '../model/contest-team';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
@@ -52,6 +52,21 @@ const CONTEST_RULES = ['exam', 'acm', 'oi', 'ioi', 'strictioi', 'ledo'] as const
 const ENDED_PAGE_SIZE = 20;
 const TABS: readonly StudentSetsTab[] = ['running', 'upcoming', 'practice', 'ended'];
 const ENDED_TYPES = ['all', 'exam', 'homework'] as const;
+const ENDED_PROJECTION = {
+    _id: 1,
+    domainId: 1,
+    docId: 1,
+    title: 1,
+    rule: 1,
+    beginAt: 1,
+    endAt: 1,
+    setConfig: 1,
+    setPoints: 1,
+    statusRecalcToken: 1,
+    participationMode: 1,
+    plannedTeamBatchId: 1,
+    teamBatchId: 1,
+} as const;
 
 type EndedType = (typeof ENDED_TYPES)[number];
 
@@ -172,16 +187,6 @@ function batchTitle(batch: { name?: unknown; title?: unknown }): string {
     if (typeof batch.name === 'string') return batch.name;
     if (typeof batch.title === 'string') return batch.title;
     throw new TypeError('batch name must be a string');
-}
-
-function compareEnded(left: Tdoc, right: Tdoc): number {
-    const byEnd = right.endAt.getTime() - left.endAt.getTime();
-    if (byEnd !== 0) return byEnd;
-    const leftId = left.docId.toHexString();
-    const rightId = right.docId.toHexString();
-    if (leftId < rightId) return -1;
-    if (leftId > rightId) return 1;
-    return 0;
 }
 
 function compareCalendar(left: Tdoc, right: Tdoc): number {
@@ -338,6 +343,42 @@ export async function loadStudentCalendar(
     };
 }
 
+function buildVisibleSetFilter(
+    contestRules: readonly string[],
+    contestVisibility: Filter<Tdoc>,
+    homeworkVisibility: Filter<Tdoc>,
+    base: Filter<Tdoc>,
+): Filter<Tdoc> {
+    const hasContestVis = Object.keys(contestVisibility).length > 0;
+    const hasHomeworkVis = Object.keys(homeworkVisibility).length > 0;
+    if (!hasContestVis && !hasHomeworkVis) {
+        return { ...base, ...ruleClause([...contestRules, 'homework']) };
+    }
+    const contestBranch: Filter<Tdoc> = hasContestVis
+        ? { $and: [ruleClause(contestRules), contestVisibility] }
+        : ruleClause(contestRules);
+    const homeworkBranch: Filter<Tdoc> = hasHomeworkVis
+        ? { $and: [ruleClause(['homework']), homeworkVisibility] }
+        : ruleClause(['homework']);
+    return { ...base, $or: [contestBranch, homeworkBranch] };
+}
+
+async function countOpenTeamBatches(domainId: string): Promise<number> {
+    if (typeof batchColl?.countDocuments === 'function') {
+        return batchColl.countDocuments({ domainId, status: 'open' });
+    }
+    const batches = await getMultiBatch(domainId, { status: 'open' }).project({ _id: 1 }).toArray();
+    return batches.length;
+}
+
+async function countEndedSets(domainId: string, filter: Filter<Tdoc>): Promise<number> {
+    if (typeof contest.count === 'function') {
+        return contest.count(domainId, filter);
+    }
+    const rows = await contest.getMulti(domainId, filter).project({ _id: 1 }).toArray();
+    return rows.length;
+}
+
 export async function loadStudentSets(
     domainId: string,
     actor: StudentSetsActor,
@@ -354,34 +395,40 @@ export async function loadStudentSets(
     const practicePageSize = query.practicePageSize;
     const visibility = studentSetVisibility(domainId, actor);
     const contestRules = registeredContestRules();
-    const loadDocs = async (kind: 'contest' | 'homework', window: 'open' | 'ended', type: EndedType): Promise<Tdoc[]> => {
-        const rules = kind === 'homework' ? ['homework'] : contestRules;
-        const filter: Filter<Tdoc> = {
-            ...ruleClause(rules),
-            ...publishedSetClause(),
-            ...(type === 'all' ? {} : { 'setConfig.purpose': type === 'exam' ? { $in: ['exam', 'contest'] } : 'homework' }),
-            ...(window === 'open' ? { endAt: { $gt: now } } : { endAt: { $lte: now }, ...titleClause(q) }),
-            ...(await visibility.filterFor(kind)),
-        };
-        return contest.getMulti(domainId, filter).toArray();
-    };
-    const openDocs = [
-        ...(await loadDocs('contest', 'open', 'all')),
-        ...(await loadDocs('homework', 'open', 'all')),
-    ];
-    const openRows = await serializeVisibleContests(domainId, actor._id, openDocs, hrefs, now, visibility.permissionsFor);
-    if (query.view === 'home') return { view: 'home', rows: openRows };
-    const contestRunning = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'running');
-    const contestUpcoming = openRows.filter((row) => classifyWindow(new Date(row.beginAt), new Date(row.endAt), now) === 'upcoming');
-    const teams = visibility.contestClass === 'teacher' ? [] : await loadTeamRows(domainId, actor._id, hrefs);
-    const runningRows = sortRunning([...teams, ...contestRunning], now);
-    const upcomingRows = sortUpcoming(contestUpcoming);
+    const [contestVisibility, homeworkVisibility] = await Promise.all([
+        visibility.filterFor('contest'),
+        visibility.filterFor('homework'),
+    ]);
+    const openFilter = buildVisibleSetFilter(contestRules, contestVisibility, homeworkVisibility, {
+        ...publishedSetClause(),
+        endAt: { $gt: now },
+    });
+    if (query.view === 'home') {
+        const openDocs = await contest.getMulti(domainId, openFilter).toArray();
+        const openRows = await serializeVisibleContests(domainId, actor._id, openDocs, hrefs, now, visibility.permissionsFor);
+        return { view: 'home', rows: openRows };
+    }
+    const [openWindows, openTeamCount] = await Promise.all([
+        contest.getMulti(domainId, openFilter).project<{ beginAt: Date; endAt: Date }>({ _id: 0, beginAt: 1, endAt: 1 }).toArray(),
+        visibility.contestClass === 'teacher' ? Promise.resolve(0) : countOpenTeamBatches(domainId),
+    ]);
+    let runningContestCount = 0;
+    let upcomingContestCount = 0;
+    for (const item of openWindows) {
+        const window = classifyWindow(item.beginAt, item.endAt, now);
+        if (window === 'running') runningContestCount += 1;
+        else if (window === 'upcoming') upcomingContestCount += 1;
+    }
     const practiceArgs = {
         pageSize: practicePageSize,
         hrefFor: hrefs.practice,
         buildScopedProgress,
     };
-    const counts = { running: runningRows.length, upcoming: upcomingRows.length, practice: 0 };
+    const counts: StudentSetCounts = {
+        running: runningContestCount + openTeamCount,
+        upcoming: upcomingContestCount,
+        practice: 0,
+    };
     const tab = requestedTab ?? pickDefaultTab(counts);
     const firstPracticePage = tab === 'practice' && q === '' && page === 1;
     const practiceCount = await loadPracticeList(domainId, actor, { q: '', page: 1, ...practiceArgs, countOnly: !firstPracticePage });
@@ -399,13 +446,24 @@ export async function loadStudentSets(
         };
     }
     if (tab === 'ended') {
-        const endedDocs = [
-            ...(await loadDocs('contest', 'ended', endedType)),
-            ...(await loadDocs('homework', 'ended', endedType)),
-        ].sort(compareEnded);
-        const pageCount = Math.max(1, Math.ceil(endedDocs.length / ENDED_PAGE_SIZE));
-        const pageDocs = endedDocs.slice((page - 1) * ENDED_PAGE_SIZE, page * ENDED_PAGE_SIZE);
-        const rounds = await participantRounds(domainId, actor._id, pageDocs);
+        const endedFilter = buildVisibleSetFilter(contestRules, contestVisibility, homeworkVisibility, {
+            ...publishedSetClause(),
+            ...(endedType === 'all' ? {} : { 'setConfig.purpose': endedType === 'exam' ? { $in: ['exam', 'contest'] } : 'homework' }),
+            endAt: { $lte: now },
+            ...titleClause(q),
+        });
+        const [total, pageDocs] = await Promise.all([
+            countEndedSets(domainId, endedFilter),
+            contest
+                .getMulti(domainId, endedFilter)
+                .project<Tdoc>(ENDED_PROJECTION)
+                .sort({ endAt: -1, docId: 1 })
+                .skip((page - 1) * ENDED_PAGE_SIZE)
+                .limit(ENDED_PAGE_SIZE)
+                .toArray(),
+        ]);
+        const pageCount = Math.max(1, Math.ceil(total / ENDED_PAGE_SIZE));
+        const rounds = pageDocs.length ? await participantRounds(domainId, actor._id, pageDocs) : new Map<string, RoundDoc[]>();
         return {
             tab,
             counts,
@@ -429,16 +487,32 @@ export async function loadStudentSets(
                 })),
                 page,
                 pageCount,
-                total: endedDocs.length,
+                total,
                 type: endedType,
                 q,
             },
         };
     }
+    if (tab === 'running') {
+        const [runningDocs, teams] = await Promise.all([
+            runningContestCount > 0 ? contest.getMulti(domainId, { ...openFilter, beginAt: { $lte: now } }).toArray() : Promise.resolve([]),
+            openTeamCount > 0 ? loadTeamRows(domainId, actor._id, hrefs) : Promise.resolve([]),
+        ]);
+        const contestRunning = await serializeVisibleContests(domainId, actor._id, runningDocs, hrefs, now, visibility.permissionsFor);
+        return {
+            tab,
+            counts,
+            rows: sortRunning([...teams, ...contestRunning], now),
+            practice: null,
+            ended: null,
+        };
+    }
+    const upcomingDocs = upcomingContestCount > 0 ? await contest.getMulti(domainId, { ...openFilter, beginAt: { $gt: now } }).toArray() : [];
+    const contestUpcoming = await serializeVisibleContests(domainId, actor._id, upcomingDocs, hrefs, now, visibility.permissionsFor);
     return {
         tab,
         counts,
-        rows: tab === 'running' ? runningRows : upcomingRows,
+        rows: sortUpcoming(contestUpcoming),
         practice: null,
         ended: null,
     };

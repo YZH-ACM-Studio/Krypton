@@ -1149,6 +1149,59 @@ export async function countBoundStudentsByGroupIds(domainId: string, groupIds: O
     return await studentsColl.countDocuments({ domainId, groupIds: { $in: groupIds }, boundUserId: { $gt: 1 } });
 }
 
+/**
+ * Batch-count unique bound students (uid > 1) per group set in one projected,
+ * unsorted query over all unique groupIds. Preserves per-set uniqueness when
+ * one student belongs to multiple groups within the same set.
+ */
+export async function countBoundStudentsByGroupSets(
+    domainId: string,
+    groupSets: ReadonlyArray<readonly ObjectId[]>,
+): Promise<number[]> {
+    if (!groupSets.length) return [];
+    const setIndexesByGroup = new Map<string, number[]>();
+    const uniqueGroupIds: ObjectId[] = [];
+    for (let i = 0; i < groupSets.length; i += 1) {
+        const seenInSet = new Set<string>();
+        for (const gid of groupSets[i]) {
+            const hex = gid.toHexString();
+            if (seenInSet.has(hex)) continue;
+            seenInSet.add(hex);
+            let indexes = setIndexesByGroup.get(hex);
+            if (!indexes) {
+                indexes = [];
+                setIndexesByGroup.set(hex, indexes);
+                uniqueGroupIds.push(gid);
+            }
+            indexes.push(i);
+        }
+    }
+    const counts = Array.from({ length: groupSets.length }, () => 0);
+    if (!uniqueGroupIds.length) return counts;
+    const students = await studentsColl
+        .find(
+            { domainId, groupIds: { $in: uniqueGroupIds }, boundUserId: { $gt: 1 } },
+            { projection: { _id: 1, groupIds: 1 } },
+        )
+        .toArray();
+    const seenStudents = new Set<string>();
+    for (const student of students) {
+        const studentKey = student._id instanceof ObjectId ? student._id.toHexString() : String(student._id);
+        if (seenStudents.has(studentKey)) continue;
+        seenStudents.add(studentKey);
+        if (!Array.isArray(student.groupIds)) continue;
+        const matchedSets = new Set<number>();
+        for (const gid of student.groupIds) {
+            const hex = gid instanceof ObjectId ? gid.toHexString() : String(gid);
+            const indexes = setIndexesByGroup.get(hex);
+            if (!indexes) continue;
+            for (const setIndex of indexes) matchedSets.add(setIndex);
+        }
+        for (const setIndex of matchedSets) counts[setIndex] += 1;
+    }
+    return counts;
+}
+
 /** Student records in the groups, bound or not. One record is one roster person. */
 export async function findStudentsByGroupIds(domainId: string, groupIds: ObjectId[]): Promise<StudentRecord[]> {
     if (!groupIds.length) return [];
@@ -1396,6 +1449,7 @@ export const userBindModel = {
     searchBoundStudents,
     findBoundStudentsByGroupIds,
     countBoundStudentsByGroupIds,
+    countBoundStudentsByGroupSets,
     findStudentsByGroupIds,
     loadExamRosterUserbindSnapshot,
     updateStudent,

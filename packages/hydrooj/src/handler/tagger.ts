@@ -24,18 +24,38 @@
  *   POST /api/tagger/retag     → dry-run inventory only; flat tag rewrites are rejected
  */
 import yaml from 'js-yaml';
-import { Context, db, Handler, OplogModel, param, PERM, PermissionError, Types } from 'hydrooj';
+import { Context, Handler, OplogModel, param, PERM, PermissionError, Types } from 'hydrooj';
 import { ObjectId } from 'mongodb';
 import { requireAuthToken } from '../lib/auth-token';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import { Logger } from '../logger';
 import { ProblemTagConflictError } from '../error';
 import * as document from '../model/document';
+import { withProgrammingTagNormalizationBatch } from '../model/managed-problem-authoring';
 import problem, { type ProblemDoc } from '../model/problem';
 import system from '../model/system';
 
 const CHANNEL = 'tagger';
 const MAX_APPLY_ITEMS = 1000;
+const TAGGER_DEFAULT_PAGE_LIMIT = 500;
+const TAGGER_MAX_PAGE_LIMIT = 1000;
+const TAGGER_MAX_UNPAGINATED_LIMIT = 10000;
+const AUDIT_YAML_YIELD_BATCH = 50;
+const PROBLEMS_YIELD_BATCH = 200;
+const APPLY_PROJECTION = [
+    'domainId',
+    'docId',
+    'pid',
+    'owner',
+    'tag',
+    'title',
+    'problemKind',
+    'authoringMode',
+    'managedAuthoring',
+    'structureRevision',
+    'knowledgeMapId',
+    'knowledgeNodeIds',
+] as const;
 const logger = new Logger('tagger');
 interface MindmapNodeDocument {
     _id: unknown;
@@ -53,14 +73,65 @@ interface SerializedMindmapNode {
     tags: string[];
 }
 
-interface KnowledgeMapDocument {
-    _id: ObjectId;
-    title: unknown;
-    visibility: unknown;
+interface TaggerMindmapActor {
+    _id: number;
+    hasPriv: (...privs: number[]) => boolean;
 }
 
-const mindmapNodes = db.collection<MindmapNodeDocument>('mindmap.nodes');
-const knowledgeMaps = db.collection<KnowledgeMapDocument>('mindmap.maps');
+interface HydroMindmapSnapshotService {
+    getPublicSnapshot?: (
+        id?: ObjectId | string | null,
+        options?: { actor?: TaggerMindmapActor | null; includeHiddenCourses?: boolean },
+    ) => Promise<{
+        config: { _id: unknown; title: unknown; visibility: unknown };
+        nodes: MindmapNodeDocument[];
+    } | null>;
+}
+
+function getMindmapSnapshotService() {
+    const hydro = globalThis as typeof globalThis & {
+        Hydro?: { model?: { mindmap?: HydroMindmapSnapshotService } };
+    };
+    const getPublicSnapshot = hydro.Hydro?.model?.mindmap?.getPublicSnapshot;
+    if (typeof getPublicSnapshot !== 'function') {
+        throw new TypeError('krypton-mindmap getPublicSnapshot is not registered');
+    }
+    return getPublicSnapshot;
+}
+
+function yieldToEventLoop(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+function resolveTaggerPagination(cursor?: number, limit?: number, page?: number):
+    | { ok: false; error: string }
+    | { ok: true; paginated: boolean; cursor?: number; page?: number; skip: number; limit: number } {
+    if (cursor !== undefined && page !== undefined) {
+        return { ok: false, error: 'cursor_and_page_mutually_exclusive' };
+    }
+    if (cursor !== undefined || page !== undefined || limit !== undefined) {
+        const pageLimit = Math.max(1, Math.min(limit ?? TAGGER_DEFAULT_PAGE_LIMIT, TAGGER_MAX_PAGE_LIMIT));
+        const skip = page !== undefined ? (page - 1) * pageLimit : 0;
+        return { ok: true, paginated: true, cursor, page, skip, limit: pageLimit };
+    }
+    return { ok: true, paginated: false, cursor: undefined, page: undefined, skip: 0, limit: TAGGER_MAX_UNPAGINATED_LIMIT };
+}
+
+async function readBoundedCursor<T>(cursor: { toArray?: () => Promise<T[]>; [Symbol.asyncIterator]?: () => AsyncIterator<T> }, maxRows: number): Promise<T[]> {
+    if (typeof cursor[Symbol.asyncIterator] === 'function') {
+        const out: T[] = [];
+        for await (const row of cursor as AsyncIterable<T>) {
+            out.push(row);
+            if (out.length >= maxRows) break;
+        }
+        return out;
+    }
+    if (typeof cursor.toArray === 'function') {
+        const rows = await cursor.toArray();
+        return rows.length > maxRows ? rows.slice(0, maxRows) : rows;
+    }
+    throw new TypeError('database cursor must be iterable or support toArray()');
+}
 
 function serializeMindmapNode(node: MindmapNodeDocument, expectedMapId: string): SerializedMindmapNode {
     if (node._id === null || node._id === undefined) throw new TypeError('mindmap node id must be present');
@@ -85,23 +156,25 @@ function serializeMindmapNode(node: MindmapNodeDocument, expectedMapId: string):
     return { id, mapId: expectedMapId, parentId, topic: node.topic, tags: node.tags as string[] };
 }
 
-async function loadMindmap(mapIdInput: unknown) {
+async function loadMindmap(mapIdInput: unknown, actor: TaggerMindmapActor) {
     const mapId = canonicalObjectId(mapIdInput, 'mapId');
-    const mapDoc = await knowledgeMaps.findOne(
-        { _id: new ObjectId(mapId), visibility: 'public' },
-        { projection: { _id: 1, title: 1, visibility: 1 } },
-    );
-    if (!mapDoc) return null;
+    const snapshot = await getMindmapSnapshotService()(mapId, { actor });
+    if (!snapshot) return null;
+    const mapDoc = snapshot.config;
+    if (!mapDoc || typeof mapDoc !== 'object') {
+        throw new TypeError(`knowledge map ${mapId} config must be present`);
+    }
+    if (String(mapDoc._id) !== mapId) {
+        throw new TypeError(`knowledge map ${mapId} mismatch`);
+    }
     if (typeof mapDoc.title !== 'string' || !mapDoc.title.trim() || mapDoc.title !== mapDoc.title.trim()) {
         throw new TypeError(`knowledge map ${mapId} title must be a trimmed non-empty string`);
     }
     if (mapDoc.visibility !== 'public') throw new TypeError(`knowledge map ${mapId} visibility must be public`);
-    const nodes = await mindmapNodes
-        .find({ mapId: new ObjectId(mapId) }, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1 } })
-        .toArray();
+    if (!Array.isArray(snapshot.nodes)) throw new TypeError(`knowledge map ${mapId} nodes must be an array`);
     return {
         map: { id: mapId, title: mapDoc.title, visibility: 'public' as const },
-        nodes: nodes.map((node) => serializeMindmapNode(node, mapId)),
+        nodes: snapshot.nodes.map((node) => serializeMindmapNode(node, mapId)),
     };
 }
 
@@ -312,30 +385,56 @@ class TaggerApiHandler extends Handler {
 // ─── GET /api/tagger/problems ────────────────────────────────────────────────
 
 class TaggerProblemsHandler extends TaggerApiHandler {
-    async get() {
+    @param('cursor', Types.UnsignedInt, true)
+    @param('limit', Types.PositiveInt, true)
+    @param('page', Types.PositiveInt, true)
+    async get(_args?: any, cursor?: number, limit?: number, page?: number) {
         const scope = await this.problemBankScope();
+        const paging = resolveTaggerPagination(cursor, limit, page);
+        if ('error' in paging) {
+            this.response.status = 400;
+            this.response.body = { error: paging.error };
+            return;
+        }
         const domainId = taggerDomain();
-        const pdocs = await problem
-            .getMulti(domainId, { $and: [scope, { hidden: { $ne: true } }] }, [
-                'docId',
-                'pid',
-                'title',
-                'tag',
-                'authoringMode',
-                'managedAuthoring',
-                'knowledgeMapId',
-                'knowledgeNodeIds',
-            ])
-            .toArray();
-        this.response.body = {
-            domainId,
-            problems: pdocs.map((p) => ({
+        const query =
+            paging.cursor !== undefined
+                ? { $and: [scope, { hidden: { $ne: true }, docId: { $gt: paging.cursor } }] }
+                : { $and: [scope, { hidden: { $ne: true } }] };
+        let dbCursor: any = problem.getMulti(domainId, query, [
+            'docId',
+            'pid',
+            'title',
+            'tag',
+            'authoringMode',
+            'managedAuthoring',
+            'knowledgeMapId',
+            'knowledgeNodeIds',
+        ]);
+        if (typeof dbCursor.sort === 'function') dbCursor = dbCursor.sort({ docId: 1 });
+        if (paging.skip > 0 && typeof dbCursor.skip === 'function') dbCursor = dbCursor.skip(paging.skip);
+        if (typeof dbCursor.limit === 'function') dbCursor = dbCursor.limit(paging.limit + 1);
+        const rawDocs = await readBoundedCursor<any>(dbCursor, paging.limit + 1);
+        const hasMore = rawDocs.length > paging.limit;
+        const pageDocs = hasMore ? rawDocs.slice(0, paging.limit) : rawDocs;
+        const problems: any[] = [];
+        for (let i = 0; i < pageDocs.length; i += 1) {
+            const p = pageDocs[i];
+            problems.push({
                 docId: p.docId,
                 pid: p.pid || '',
                 title: p.title || '',
                 tag: Array.isArray(p.tag) ? p.tag : [],
                 ...canonicalProblemFields(p),
-            })),
+            });
+            if ((i + 1) % PROBLEMS_YIELD_BATCH === 0) await yieldToEventLoop();
+        }
+        this.response.body = {
+            domainId,
+            problems,
+            hasMore,
+            nextCursor: hasMore && problems.length ? problems[problems.length - 1].docId : null,
+            ...(paging.paginated ? { limit: paging.limit, ...(paging.page !== undefined ? { page: paging.page } : {}) } : {}),
         };
     }
 }
@@ -374,49 +473,80 @@ class TaggerVocabHandler extends TaggerApiHandler {
 // non-sensitive counts/flags. The client runs the rule engine locally.
 
 class TaggerAuditHandler extends TaggerApiHandler {
-    async get() {
+    @param('cursor', Types.UnsignedInt, true)
+    @param('limit', Types.PositiveInt, true)
+    @param('page', Types.PositiveInt, true)
+    async get(_args?: any, cursor?: number, limit?: number, page?: number) {
         // Returns HIDDEN problems too (the 假上线 check needs the flag). The
         // canonical author scope restricts those rows to owned/maintained docs;
         // a global hidden-view permission must not widen the problem bank.
         const scope = await this.problemBankScope();
+        const paging = resolveTaggerPagination(cursor, limit, page);
+        if ('error' in paging) {
+            this.response.status = 400;
+            this.response.body = { error: paging.error };
+            return;
+        }
         const domainId = taggerDomain();
-        const pdocs = await problem
-            .getMulti(domainId, scope, [
-                'docId',
-                'pid',
-                'title',
-                'tag',
-                'hidden',
-                'difficulty',
-                'nSubmit',
-                'nAccept',
-                'config',
-                'data',
-                'authoringMode',
-                'managedAuthoring',
-                'knowledgeMapId',
-                'knowledgeNodeIds',
-            ])
-            .toArray();
+        const match: Record<string, unknown> = {
+            domainId,
+            docType: document.TYPE_PROBLEM,
+            $and: paging.cursor !== undefined ? [scope, { docId: { $gt: paging.cursor } }] : [scope],
+        };
+        const pipeline: Record<string, unknown>[] = [
+            { $match: match },
+            { $sort: { docId: 1 } },
+            ...(paging.skip > 0 ? [{ $skip: paging.skip }] : []),
+            { $limit: paging.limit + 1 },
+            {
+                $project: {
+                    _id: 0,
+                    docId: 1,
+                    pid: 1,
+                    title: 1,
+                    tag: 1,
+                    hidden: 1,
+                    difficulty: 1,
+                    nSubmit: 1,
+                    nAccept: 1,
+                    config: 1,
+                    dataCount: { $cond: [{ $isArray: '$data' }, { $size: '$data' }, 0] },
+                    authoringMode: 1,
+                    managedAuthoring: 1,
+                    knowledgeMapId: 1,
+                    knowledgeNodeIds: 1,
+                },
+            },
+        ];
+        const rawDocs = await readBoundedCursor<any>(document.coll.aggregate(pipeline), paging.limit + 1);
+        const hasMore = rawDocs.length > paging.limit;
+        const pageDocs = hasMore ? rawDocs.slice(0, paging.limit) : rawDocs;
+        const problems: any[] = [];
+        for (let i = 0; i < pageDocs.length; i += 1) {
+            const p = pageDocs[i];
+            const c = auditConfig(p.config);
+            problems.push({
+                docId: p.docId,
+                pid: p.pid || '',
+                title: p.title || '',
+                hidden: p.hidden === true,
+                tag: Array.isArray(p.tag) ? p.tag : [],
+                difficulty: Number(p.difficulty) || 0,
+                nSubmit: Number(p.nSubmit) || 0,
+                nAccept: Number(p.nAccept) || 0,
+                dataCount: typeof p.dataCount === 'number' ? p.dataCount : Array.isArray(p.data) ? p.data.length : 0,
+                configOk: c.ok,
+                scoreSum: c.scoreSum,
+                ...canonicalProblemFields(p),
+            });
+            if ((i + 1) % AUDIT_YAML_YIELD_BATCH === 0) await yieldToEventLoop();
+        }
         this.response.body = {
             domainId,
-            problems: pdocs.map((p) => {
-                const c = auditConfig((p as any).config);
-                return {
-                    docId: p.docId,
-                    pid: p.pid || '',
-                    title: p.title || '',
-                    hidden: (p as any).hidden === true,
-                    tag: Array.isArray(p.tag) ? p.tag : [],
-                    difficulty: Number((p as any).difficulty) || 0,
-                    nSubmit: Number((p as any).nSubmit) || 0,
-                    nAccept: Number((p as any).nAccept) || 0,
-                    dataCount: Array.isArray((p as any).data) ? (p as any).data.length : 0,
-                    configOk: c.ok,
-                    scoreSum: c.scoreSum,
-                    ...canonicalProblemFields(p),
-                };
-            }),
+            problems,
+            hasMore,
+            nextCursor: hasMore && problems.length ? problems[problems.length - 1].docId : null,
+            ...(paging.paginated ? { limit: paging.limit, ...(paging.page !== undefined ? { page: paging.page } : {}) } : {}),
         };
     }
 }
@@ -436,7 +566,11 @@ class TaggerMindmapHandler extends TaggerApiHandler {
             this.response.body = { error: 'bad_mapId' };
             return;
         }
-        const loaded = await loadMindmap(canonicalMapId);
+        const actor: TaggerMindmapActor = {
+            _id: Number(this.user?._id) || 0,
+            hasPriv: (...privs: number[]) => (typeof this.user?.hasPriv === 'function' ? this.user.hasPriv(...privs) : false),
+        };
+        const loaded = await loadMindmap(canonicalMapId, actor);
         if (!loaded) {
             this.response.status = 404;
             this.response.body = { error: 'mindmap_not_found' };
@@ -571,132 +705,158 @@ class TaggerApplyHandler extends TaggerApiHandler {
         const domainId = taggerDomain();
         const results: any[] = [];
         const changes: any[] = [];
+        const uniqueDocIds: number[] = [];
+        const remainingCountByDocId = new Map<number, number>();
+        let hasCanonicalEdits = false;
         for (let index = 0; index < items.length; index++) {
             const item = items[index];
             const docId = Number(item?.docId);
-            if (!Number.isSafeInteger(docId)) {
-                results.push({ docId: item?.docId, ok: false, error: 'bad_docId' });
-                continue;
-            }
+            if (!Number.isSafeInteger(docId)) continue;
             const hasTag = item.tag !== undefined && item.tag !== null;
             const hasTitle = typeof item.title === 'string';
-            const expectedTag = expectedTags[index];
             const canonicalEdit = canonicalEdits[index];
-            if (!hasTag && !hasTitle && !canonicalEdit) {
-                results.push({ docId, ok: false, error: 'nothing_to_change' });
-                continue;
-            }
-            try {
-                const old = await problem.get(domainId, docId, [
-                    'domainId',
-                    'docId',
-                    'pid',
-                    'owner',
-                    'tag',
-                    'title',
-                    'problemKind',
-                    'authoringMode',
-                    'managedAuthoring',
-                    'structureRevision',
-                    'knowledgeMapId',
-                    'knowledgeNodeIds',
-                ]);
-                const canEdit =
-                    old &&
-                    (canonicalEdit
-                        ? problem.canEditProblemTags(this.user as any, old)
-                        : hasTitle
-                          ? canApplyTaggerTitle(this.user, old)
-                          : problem.canMaintainProblem(this.user as any, old));
-                if (!old || !canEdit) {
-                    results.push({ docId, ok: false, error: 'not_found' });
-                    continue;
-                }
-                const currentTags = validateExpectedTags(old.tag || []);
-                if (expectedTag && !sameStrings(currentTags, expectedTag)) {
-                    results.push({ docId, ok: false, error: 'tag_conflict' });
-                    continue;
-                }
-                if (canonicalEdit) {
-                    const currentCanonical = canonicalProblemFields(old);
-                    if (
-                        currentCanonical.knowledgeMapId !== canonicalEdit.expectedKnowledgeMapId ||
-                        !sameStrings(currentCanonical.knowledgeNodeIds, canonicalEdit.expectedKnowledgeNodeIds)
-                    ) {
-                        results.push({ docId, ok: false, error: 'canonical_conflict' });
-                        continue;
-                    }
-                    const preview = await problem.previewProgrammingTagNormalization({
-                        domainId,
-                        docId,
-                        problemKind: old.problemKind,
-                        structureRevision: old.structureRevision,
-                        currentTags,
-                        currentKnowledgeMapId: old.knowledgeMapId,
-                        currentKnowledgeNodeIds: currentCanonical.knowledgeNodeIds,
-                        targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
-                        selectedNodeIds: canonicalEdit.knowledgeNodeIds,
-                    });
-                    const applied = await problem.applyProgrammingTagNormalization({
-                        domainId,
-                        pid: docId,
-                        user: this.user as any,
-                        targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
-                        selectedNodeIds: canonicalEdit.knowledgeNodeIds,
-                        previewFingerprint: preview.fingerprint,
-                    });
-                    changes.push({
-                        docId,
-                        pid: old.pid,
-                        before: { tag: currentTags, ...currentCanonical },
-                        after: {
-                            tag: applied.preview.nextTags,
-                            knowledgeMapId: String(applied.preview.knowledgeMapId),
-                            knowledgeNodeIds: applied.preview.selectedNodeIds.map(String),
-                        },
-                    });
-                } else {
-                    if (hasTag && !sameStrings(normalizeTags(item.tag), currentTags)) {
-                        results.push({ docId, ok: false, error: 'canonical_nodes_required' });
-                        continue;
-                    }
-                    if (!hasTitle) {
-                        results.push({ docId, ok: false, error: 'nothing_to_change' });
-                        continue;
-                    }
-                    const title = String(item.title).trim();
-                    if (!title) {
-                        results.push({ docId, ok: false, error: 'empty_title' });
-                        continue;
-                    }
-                    const draftManaged = old.authoringMode === 'managed' && old.managedAuthoring?.metadataStatus === 'draft';
-                    const titlePatch: Partial<ProblemDoc> = draftManaged
-                        ? {
-                              title: `待审核 · ${title}`,
-                              managedAuthoring: {
-                                  ...old.managedAuthoring,
-                                  workingTitle: title,
-                                  metadataStatus: 'draft',
-                              },
-                          }
-                        : { title };
-                    await problem.editAuthorized(domainId, docId, titlePatch, this.user as any);
-                    changes.push({
-                        docId,
-                        pid: old.pid,
-                        before: { tag: currentTags, title: old.title || '' },
-                        after: { tag: currentTags, title: titlePatch.title },
-                    });
-                }
-                results.push({ docId, ok: true });
-            } catch (e: any) {
-                if (e instanceof ProblemTagConflictError) {
-                    results.push({ docId, ok: false, error: canonicalEdit ? 'canonical_conflict' : 'tag_conflict' });
-                    continue;
-                }
-                results.push({ docId, ok: false, error: e?.message || 'edit_failed' });
-            }
+            if (!hasTag && !hasTitle && !canonicalEdit) continue;
+            if (canonicalEdit) hasCanonicalEdits = true;
+            const previous = remainingCountByDocId.get(docId) ?? 0;
+            if (previous === 0) uniqueDocIds.push(docId);
+            remainingCountByDocId.set(docId, previous + 1);
         }
+        const docsById = new Map<number, any>();
+        if (uniqueDocIds.length === 1) {
+            const doc = await problem.get(domainId, uniqueDocIds[0], [...APPLY_PROJECTION]);
+            if (doc) docsById.set(doc.docId, doc);
+        } else if (uniqueDocIds.length > 1) {
+            const docs = await problem.getMulti(domainId, { docId: { $in: uniqueDocIds } }, [...APPLY_PROJECTION]).toArray();
+            for (const doc of docs) docsById.set(doc.docId, doc);
+        }
+        const staleDocIds = new Set<number>();
+        const processItems = async () => {
+            for (let index = 0; index < items.length; index++) {
+                const item = items[index];
+                const docId = Number(item?.docId);
+                if (!Number.isSafeInteger(docId)) {
+                    results.push({ docId: item?.docId, ok: false, error: 'bad_docId' });
+                    continue;
+                }
+                const hasTag = item.tag !== undefined && item.tag !== null;
+                const hasTitle = typeof item.title === 'string';
+                const expectedTag = expectedTags[index];
+                const canonicalEdit = canonicalEdits[index];
+                if (!hasTag && !hasTitle && !canonicalEdit) {
+                    results.push({ docId, ok: false, error: 'nothing_to_change' });
+                    continue;
+                }
+                remainingCountByDocId.set(docId, (remainingCountByDocId.get(docId) ?? 1) - 1);
+                try {
+                    let old: any;
+                    if (staleDocIds.delete(docId)) {
+                        old = await problem.get(domainId, docId, [...APPLY_PROJECTION]);
+                        if (old) docsById.set(docId, old);
+                        else docsById.delete(docId);
+                    } else {
+                        old = docsById.get(docId) ?? null;
+                    }
+                    const canEdit =
+                        old &&
+                        (canonicalEdit
+                            ? problem.canEditProblemTags(this.user as any, old)
+                            : hasTitle
+                              ? canApplyTaggerTitle(this.user, old)
+                              : problem.canMaintainProblem(this.user as any, old));
+                    if (!old || !canEdit) {
+                        results.push({ docId, ok: false, error: 'not_found' });
+                        continue;
+                    }
+                    const currentTags = validateExpectedTags(old.tag || []);
+                    if (expectedTag && !sameStrings(currentTags, expectedTag)) {
+                        results.push({ docId, ok: false, error: 'tag_conflict' });
+                        continue;
+                    }
+                    if (canonicalEdit) {
+                        const currentCanonical = canonicalProblemFields(old);
+                        if (
+                            currentCanonical.knowledgeMapId !== canonicalEdit.expectedKnowledgeMapId ||
+                            !sameStrings(currentCanonical.knowledgeNodeIds, canonicalEdit.expectedKnowledgeNodeIds)
+                        ) {
+                            results.push({ docId, ok: false, error: 'canonical_conflict' });
+                            continue;
+                        }
+                        const preview = await problem.previewProgrammingTagNormalization({
+                            domainId,
+                            docId,
+                            problemKind: old.problemKind,
+                            structureRevision: old.structureRevision,
+                            currentTags,
+                            currentKnowledgeMapId: old.knowledgeMapId,
+                            currentKnowledgeNodeIds: currentCanonical.knowledgeNodeIds,
+                            targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
+                            selectedNodeIds: canonicalEdit.knowledgeNodeIds,
+                        });
+                        const applied = await problem.applyProgrammingTagNormalization({
+                            domainId,
+                            pid: docId,
+                            user: this.user as any,
+                            targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
+                            selectedNodeIds: canonicalEdit.knowledgeNodeIds,
+                            previewFingerprint: preview.fingerprint,
+                        });
+                        if ((remainingCountByDocId.get(docId) ?? 0) > 0) staleDocIds.add(docId);
+                        changes.push({
+                            docId,
+                            pid: old.pid,
+                            before: { tag: currentTags, ...currentCanonical },
+                            after: {
+                                tag: applied.preview.nextTags,
+                                knowledgeMapId: String(applied.preview.knowledgeMapId),
+                                knowledgeNodeIds: applied.preview.selectedNodeIds.map(String),
+                            },
+                        });
+                    } else {
+                        if (hasTag && !sameStrings(normalizeTags(item.tag), currentTags)) {
+                            results.push({ docId, ok: false, error: 'canonical_nodes_required' });
+                            continue;
+                        }
+                        if (!hasTitle) {
+                            results.push({ docId, ok: false, error: 'nothing_to_change' });
+                            continue;
+                        }
+                        const title = String(item.title).trim();
+                        if (!title) {
+                            results.push({ docId, ok: false, error: 'empty_title' });
+                            continue;
+                        }
+                        const draftManaged = old.authoringMode === 'managed' && old.managedAuthoring?.metadataStatus === 'draft';
+                        const titlePatch: Partial<ProblemDoc> = draftManaged
+                            ? {
+                                  title: `待审核 · ${title}`,
+                                  managedAuthoring: {
+                                      ...old.managedAuthoring,
+                                      workingTitle: title,
+                                      metadataStatus: 'draft',
+                                  },
+                              }
+                            : { title };
+                        await problem.editAuthorized(domainId, docId, titlePatch, this.user as any);
+                        if ((remainingCountByDocId.get(docId) ?? 0) > 0) staleDocIds.add(docId);
+                        changes.push({
+                            docId,
+                            pid: old.pid,
+                            before: { tag: currentTags, title: old.title || '' },
+                            after: { tag: currentTags, title: titlePatch.title },
+                        });
+                    }
+                    results.push({ docId, ok: true });
+                } catch (e: any) {
+                    if (e instanceof ProblemTagConflictError) {
+                        results.push({ docId, ok: false, error: canonicalEdit ? 'canonical_conflict' : 'tag_conflict' });
+                        continue;
+                    }
+                    results.push({ docId, ok: false, error: e?.message || 'edit_failed' });
+                }
+            }
+        };
+        if (hasCanonicalEdits) await withProgrammingTagNormalizationBatch(domainId, processItems);
+        else await processItems();
         if (changes.length) {
             await OplogModel.log(this as any, 'tagger.apply', {
                 worker: this.workerLabel,

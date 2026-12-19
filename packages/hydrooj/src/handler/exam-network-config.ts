@@ -130,32 +130,53 @@ function serializeConfig(config: ExamEventNetworkConfigDoc | null) {
     };
 }
 
-async function loadTargetPickerSources(domainId: string, schoolId: ObjectId) {
-    const classrooms = (await examClassroomService.listDomain(domainId, false, 500).toArray()).filter((classroom) =>
-        classroom.schoolId.equals(schoolId),
-    );
+export async function loadTargetPickerSources(domainId: string, schoolId: ObjectId) {
+    const rawClassrooms =
+        typeof examClassroomService.list === 'function'
+            ? await examClassroomService.list(domainId, schoolId, false, 500).toArray()
+            : await examClassroomService.listDomain(domainId, false, 500).toArray();
+    const classrooms = rawClassrooms.filter((classroom) => classroom.schoolId.equals(schoolId));
+    const classroomEntries = classrooms.map((classroom) => {
+        const seats = examClassroomService.layout(classroom, classroom.layoutRevision).snapshot.seats;
+        return {
+            classroom,
+            seatCount: seats.length,
+            seatLabels: new Map(seats.map((seat) => [seat.sourceSeatId, seat.label])),
+        };
+    });
+    let bindingsByClassroom = new Map<string, Array<{ sourceSeatId: string; status: string; endpointId?: string | null }>>();
+    const classroomIds = classroomEntries.map(({ classroom }) => classroom._id);
+    if (classroomIds.length) {
+        if (typeof endpointSeatBindingService.listActiveClassroomBindingsBatch === 'function') {
+            bindingsByClassroom = await endpointSeatBindingService.listActiveClassroomBindingsBatch(domainId, schoolId, classroomIds);
+        } else {
+            const perClassroom = await Promise.all(
+                classroomIds.map((classroomId) => endpointSeatBindingService.listClassroomBindings(domainId, classroomId)),
+            );
+            classroomIds.forEach((classroomId, index) => {
+                bindingsByClassroom.set(classroomId.toHexString(), perClassroom[index]);
+            });
+        }
+    }
     const boundEndpoints: Array<{ endpointId: string; label: string }> = [];
     const seen = new Set<string>();
-    for (const classroom of classrooms) {
-        const seats = new Map(
-            examClassroomService.layout(classroom, classroom.layoutRevision).snapshot.seats.map((seat) => [seat.sourceSeatId, seat.label]),
-        );
-        const bindings = await endpointSeatBindingService.listClassroomBindings(domainId, classroom._id);
+    for (const { classroom, seatLabels } of classroomEntries) {
+        const bindings = bindingsByClassroom.get(classroom._id.toHexString()) || [];
         for (const binding of bindings) {
             if (binding.status !== 'active' || !binding.endpointId) continue;
-            const seatLabel = seats.get(binding.sourceSeatId);
+            const seatLabel = seatLabels.get(binding.sourceSeatId);
             if (seatLabel === undefined || seen.has(binding.endpointId)) continue;
             seen.add(binding.endpointId);
             boundEndpoints.push({ endpointId: binding.endpointId, label: `${classroom.name} / ${seatLabel}` });
         }
     }
     return {
-        classrooms: classrooms.map((classroom) => ({
+        classrooms: classroomEntries.map(({ classroom, seatCount }) => ({
             classroomId: classroom._id.toHexString(),
             schoolId: classroom.schoolId.toHexString(),
             name: classroom.name,
             layoutRevision: classroom.layoutRevision,
-            seatCount: examClassroomService.layout(classroom, classroom.layoutRevision).snapshot.seats.length,
+            seatCount,
         })),
         boundEndpoints,
     };

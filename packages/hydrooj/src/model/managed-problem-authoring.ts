@@ -1,6 +1,7 @@
 import { isPlainObject } from '@hydrooj/common/object-guards';
 import { getManagedSourceTemplate, listManagedSourceTemplates } from './problem-source-template';
 import { ObjectId } from 'mongodb';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ManagedProblemMetadataConflictError, ValidationError } from '../error';
@@ -143,6 +144,7 @@ interface MindmapNodeRecord {
     topic: string;
     tags: string[];
     courseVisibility?: 'public' | 'hidden';
+    ownerUids?: number[];
     updatedAt: Date;
 }
 
@@ -168,9 +170,22 @@ interface PidCounterDoc {
     updatedAt: Date;
 }
 
-const mindmapNodesColl = db.collection<MindmapNodeRecord>('mindmap.nodes');
-const knowledgeMapsColl = db.collection<KnowledgeMapRecord>('mindmap.maps');
 export const managedPidCountersColl = db.collection<PidCounterDoc>('problem.pid_counters');
+
+interface HydroMindmapSnapshotStamp {
+    mapId: string;
+    mapUpdatedAtMs: number;
+    nodeCount: number;
+    maxNodeUpdatedAtMs: number;
+    latestNodeId: string | null;
+}
+
+interface HydroMindmapSnapshot {
+    config: KnowledgeMapRecord;
+    nodes: MindmapNodeRecord[];
+    byId?: ReadonlyMap<string, MindmapNodeRecord>;
+    stamp?: HydroMindmapSnapshotStamp;
+}
 
 interface HydroMindmapMaterializeResult {
     mapId: ObjectId;
@@ -186,19 +201,227 @@ interface HydroMindmapMaterializeOptions {
     requirePublicMap?: boolean;
     field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
     includePathVersion?: boolean;
+    snapshot?: HydroMindmapSnapshot;
 }
 
 type HydroMindmapMaterialize = (mapId: unknown, nodeIds: unknown, options?: HydroMindmapMaterializeOptions) => Promise<HydroMindmapMaterializeResult>;
 
+interface HydroMindmapService {
+    materialize?: HydroMindmapMaterialize;
+    getMergedMap?: () => Promise<KnowledgeMapRecord>;
+    listPublicMaps?: () => Promise<KnowledgeMapRecord[]>;
+    getPublicSnapshot?: (
+        id?: ObjectId | string | null,
+        options?: {
+            actor?: { _id: number; hasPriv: (...privs: number[]) => boolean } | null;
+            includeHiddenCourses?: boolean;
+            withStamp?: boolean;
+            cachedSnapshot?: {
+                config: KnowledgeMapRecord;
+                nodes: MindmapNodeRecord[];
+                stamp: HydroMindmapSnapshotStamp;
+            };
+        },
+    ) => Promise<{
+        config: KnowledgeMapRecord;
+        nodes: MindmapNodeRecord[];
+        stamp?: HydroMindmapSnapshotStamp;
+        reused?: boolean;
+    } | null>;
+}
+
+interface SourceTemplateStamp {
+    count: number;
+    revision: number;
+    updatedAtMs: number;
+}
+
+interface ProgrammingTagNormalizationBatchState {
+    domainId: string;
+    sourceTemplates?: Awaited<ReturnType<typeof listManagedSourceTemplates>>;
+    sourceTemplateStamp?: SourceTemplateStamp;
+    mindmapSnapshot?: HydroMindmapSnapshot & { stamp: HydroMindmapSnapshotStamp };
+}
+
+const normalizationBatchStorage = new AsyncLocalStorage<ProgrammingTagNormalizationBatchState>();
+
+/**
+ * Reuse one validated mindmap snapshot and source-template catalog across a
+ * batch of tag normalizations within a single request (e.g. POST /api/tagger/apply),
+ * re-checking live stamps on every call so mid-batch mutations immediately invalidate.
+ */
+export function withProgrammingTagNormalizationBatch<T>(domainId: string, fn: () => Promise<T>): Promise<T> {
+    return normalizationBatchStorage.run({ domainId }, fn);
+}
+
+function getHydroMindmapService(): HydroMindmapService | undefined {
+    const hydro = globalThis as typeof globalThis & {
+        Hydro?: { model?: { mindmap?: HydroMindmapService } };
+    };
+    return hydro.Hydro?.model?.mindmap;
+}
+
 function getMindmapMaterialize(): HydroMindmapMaterialize {
     const hydro = globalThis as typeof globalThis & {
-        Hydro?: { model?: { mindmap?: { materialize?: HydroMindmapMaterialize } } };
+        Hydro?: { model?: { mindmap?: HydroMindmapService } };
     };
     const materialize = hydro.Hydro?.model?.mindmap?.materialize;
     if (typeof materialize !== 'function') {
         throw new TypeError('krypton-mindmap materialize is not registered');
     }
     return materialize;
+}
+
+function requireCanonicalMapRecord(raw: unknown): KnowledgeMapRecord {
+    if (!raw || typeof raw !== 'object') {
+        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱元数据无效`);
+    }
+    const map = raw as Partial<KnowledgeMapRecord>;
+    const id = normalizeMapId(map._id, 'knowledgeMapId');
+    const rootNodeId = normalizeMapId(map.rootNodeId, 'rootNodeId');
+    if (!id || !rootNodeId || typeof map.title !== 'string' || !map.title.trim() || map.visibility !== 'public') {
+        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱元数据无效`);
+    }
+    return {
+        _id: id,
+        title: map.title,
+        rootNodeId,
+        visibility: map.visibility,
+        updatedAt: map.updatedAt instanceof Date ? map.updatedAt : new Date(0),
+    };
+}
+
+async function loadMergedMindmapMeta(): Promise<KnowledgeMapRecord> {
+    const service = getHydroMindmapService();
+    try {
+        if (typeof service?.getMergedMap === 'function') {
+            return requireCanonicalMapRecord(await service.getMergedMap());
+        }
+        if (typeof service?.listPublicMaps === 'function') {
+            const maps = await service.listPublicMaps();
+            if (!Array.isArray(maps) || maps.length !== 1) {
+                throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱尚未合并或不可用`);
+            }
+            return requireCanonicalMapRecord(maps[0]);
+        }
+    } catch (error) {
+        rethrowKnowledgeMaterializeError(error);
+    }
+    throw new TypeError('krypton-mindmap read service is not registered');
+}
+
+async function loadCanonicalMindmapSnapshot(
+    requestedMapId: ObjectId | null,
+    includeHiddenCourses: boolean,
+): Promise<HydroMindmapSnapshot | null> {
+    const service = getHydroMindmapService();
+    if (typeof service?.getPublicSnapshot !== 'function') {
+        throw new TypeError('krypton-mindmap getPublicSnapshot is not registered');
+    }
+    let raw: { config: KnowledgeMapRecord; nodes: MindmapNodeRecord[] } | null;
+    try {
+        raw = await service.getPublicSnapshot(requestedMapId, { includeHiddenCourses });
+    } catch (error) {
+        rethrowKnowledgeMaterializeError(error);
+    }
+    if (!raw) return null;
+    const config = requireCanonicalMapRecord(raw.config);
+    if (!Array.isArray(raw.nodes)) {
+        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱节点数据无效`);
+    }
+    const nodes = raw.nodes;
+    const byId = new Map<string, MindmapNodeRecord>(nodes.map((node) => [node._id.toHexString(), node]));
+    return { config, nodes, byId };
+}
+
+function sameSourceTemplateStamp(left: SourceTemplateStamp, right: SourceTemplateStamp): boolean {
+    return left.count === right.count && left.revision === right.revision && left.updatedAtMs === right.updatedAtMs;
+}
+
+async function readSourceTemplateStamp(domainId: string): Promise<SourceTemplateStamp | null> {
+    let coll: {
+        findOne?: (filter: Record<string, unknown>, options?: Record<string, unknown>) => Promise<{ revision?: unknown; updatedAt?: unknown } | null>;
+        countDocuments?: (filter: Record<string, unknown>) => Promise<number>;
+    };
+    try {
+        coll = db.collection('problem.source_templates') as unknown as typeof coll;
+    } catch {
+        return null;
+    }
+    if (typeof coll?.findOne !== 'function') return null;
+    const [doc, count] = await Promise.all([
+        coll.findOne({ _id: domainId }, { projection: { _id: 1, revision: 1, updatedAt: 1 } }),
+        typeof coll.countDocuments === 'function' ? coll.countDocuments({ _id: domainId }) : Promise.resolve(1),
+    ]);
+    if (!doc || typeof doc.revision !== 'number' || !Number.isSafeInteger(doc.revision)) return null;
+    const updatedAtMs = doc.updatedAt instanceof Date ? doc.updatedAt.getTime() : 0;
+    return { count, revision: doc.revision, updatedAtMs };
+}
+
+async function batchSourceTemplates(
+    domainId: string,
+    batch: ProgrammingTagNormalizationBatchState | undefined,
+): Promise<Awaited<ReturnType<typeof listManagedSourceTemplates>>> {
+    if (!batch) return listManagedSourceTemplates(domainId);
+    const liveStamp = await readSourceTemplateStamp(domainId);
+    if (liveStamp && batch.sourceTemplates && batch.sourceTemplateStamp && sameSourceTemplateStamp(batch.sourceTemplateStamp, liveStamp)) {
+        return batch.sourceTemplates;
+    }
+    const templates = await listManagedSourceTemplates(domainId);
+    if (liveStamp) {
+        batch.sourceTemplates = templates;
+        batch.sourceTemplateStamp = liveStamp;
+    } else {
+        batch.sourceTemplates = undefined;
+        batch.sourceTemplateStamp = undefined;
+    }
+    return templates;
+}
+
+async function batchMindmapSnapshot(
+    batch: ProgrammingTagNormalizationBatchState | undefined,
+): Promise<HydroMindmapSnapshot | undefined> {
+    if (!batch) return undefined;
+    const service = getHydroMindmapService();
+    if (typeof service?.getPublicSnapshot !== 'function') return undefined;
+    const cached = batch.mindmapSnapshot;
+    let raw: Awaited<ReturnType<NonNullable<HydroMindmapService['getPublicSnapshot']>>>;
+    try {
+        raw = await service.getPublicSnapshot(null, {
+            includeHiddenCourses: true,
+            withStamp: true,
+            ...(cached
+                ? {
+                      cachedSnapshot: {
+                          config: cached.config,
+                          nodes: cached.nodes,
+                          stamp: cached.stamp,
+                      },
+                  }
+                : {}),
+        });
+    } catch (error) {
+        batch.mindmapSnapshot = undefined;
+        rethrowKnowledgeMaterializeError(error);
+    }
+    if (!raw) {
+        batch.mindmapSnapshot = undefined;
+        return undefined;
+    }
+    if (raw.reused && cached) return cached;
+    const config = requireCanonicalMapRecord(raw.config);
+    if (!Array.isArray(raw.nodes)) {
+        batch.mindmapSnapshot = undefined;
+        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱节点数据无效`);
+    }
+    const byId = new Map<string, MindmapNodeRecord>(raw.nodes.map((node) => [node._id.toHexString(), node]));
+    const fresh: HydroMindmapSnapshot = { config, nodes: raw.nodes, byId, stamp: raw.stamp };
+    if (raw.stamp) {
+        batch.mindmapSnapshot = { ...fresh, stamp: raw.stamp };
+    } else {
+        batch.mindmapSnapshot = undefined;
+    }
+    return fresh;
 }
 
 function isNamedError(error: unknown, name: string): error is Error & { params?: unknown[] } {
@@ -276,12 +499,6 @@ function normalizeMapId(value: unknown, field = 'knowledgeMapId'): ObjectId | nu
     return new ObjectId(normalized);
 }
 
-async function loadMindmapNodes(mapId: ObjectId): Promise<MindmapNodeRecord[]> {
-    return mindmapNodesColl
-        .find({ mapId }, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, courseVisibility: 1, updatedAt: 1 } })
-        .toArray();
-}
-
 function knowledgeMindmapListRequest(
     mapIdInput: unknown,
     includeHiddenMaps: boolean,
@@ -296,21 +513,11 @@ function knowledgeMindmapListRequest(
     return { mapId: mapIdInput.mapId, includeHiddenMaps, includeHiddenCourses: flag !== false };
 }
 
-/** A merged graph's direct children are course nodes and carry courseVisibility. Legacy maps do not. */
-function mapUsesCourseNodes(nodes: readonly MindmapNodeRecord[], rootNodeId: ObjectId): boolean {
-    return nodes.some(
-        (node) =>
-            node.parentId instanceof ObjectId &&
-            node.parentId.equals(rootNodeId) &&
-            (node.courseVisibility === 'public' || node.courseVisibility === 'hidden'),
-    );
-}
-
 function nodeHasSelectableTag(node: MindmapNodeRecord): boolean {
     return Array.isArray(node.tags) && node.tags.some((tag) => typeof tag === 'string' && tag.trim());
 }
 
-function buildNodePath(node: MindmapNodeRecord, byId: Map<string, MindmapNodeRecord>, expectedRootNodeId: ObjectId): MindmapNodeRecord[] {
+function buildNodePath(node: MindmapNodeRecord, byId: ReadonlyMap<string, MindmapNodeRecord>, expectedRootNodeId: ObjectId): MindmapNodeRecord[] {
     const path: MindmapNodeRecord[] = [];
     const visited = new Set<string>();
     let current: MindmapNodeRecord | undefined = node;
@@ -331,53 +538,37 @@ function buildNodePath(node: MindmapNodeRecord, byId: Map<string, MindmapNodeRec
 }
 
 export async function listKnowledgeMapsForProblemSelection(includeHidden = false): Promise<KnowledgeMapOption[]> {
-    const maps = await knowledgeMapsColl
-        .find(includeHidden ? {} : { visibility: 'public' }, { projection: { _id: 1, title: 1, visibility: 1 } })
-        .sort({ title: 1, _id: 1 })
-        .toArray();
-    return maps.map((map) => ({ id: map._id.toHexString(), title: map.title, visibility: map.visibility }));
+    void includeHidden;
+    const map = await loadMergedMindmapMeta();
+    return [{ id: map._id.toHexString(), title: map.title, visibility: map.visibility }];
 }
 
 export async function listKnowledgeMindmapOptions(mapIdInput?: unknown, includeHidden = false): Promise<KnowledgeMindmapOption[]> {
     const request = knowledgeMindmapListRequest(mapIdInput, includeHidden);
     const requestedMapId = normalizeMapId(request.mapId);
-    const maps = await knowledgeMapsColl
-        .find(
-            {
-                ...(requestedMapId ? { _id: requestedMapId } : {}),
-                ...(request.includeHiddenMaps ? {} : { visibility: 'public' }),
-            },
-            { projection: { _id: 1, title: 1, rootNodeId: 1, visibility: 1 } },
-        )
-        .sort({ title: 1, _id: 1 })
-        .toArray();
-    if (requestedMapId && maps.length !== 1) throw new ManagedProblemMetadataConflictError(localizedErrorText`所属导图不存在或不可选`);
+    const snapshot = await loadCanonicalMindmapSnapshot(requestedMapId, request.includeHiddenCourses);
+    if (!snapshot) throw new ManagedProblemMetadataConflictError(localizedErrorText`所属导图不存在或不可选`);
+    const map = snapshot.config;
+    const nodes = snapshot.nodes;
+    const byId = snapshot.byId ?? new Map(nodes.map((node) => [node._id.toHexString(), node]));
     const options: KnowledgeMindmapOption[] = [];
-    for (const map of maps) {
-        const nodes = await loadMindmapNodes(map._id);
-        const byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
-        const merged = mapUsesCourseNodes(nodes, map.rootNodeId);
-        for (const node of nodes) {
-            if (!nodeHasSelectableTag(node)) continue;
-            const path = buildNodePath(node, byId, map.rootNodeId);
-            let labelPath = path;
-            if (merged) {
-                if (path.length < 2) continue;
-                const visibility = path[1].courseVisibility;
-                if (visibility !== 'public' && visibility !== 'hidden') {
-                    throw new ManagedProblemMetadataConflictError(localizedErrorText`课程节点缺少公开状态`);
-                }
-                if (!request.includeHiddenCourses && visibility === 'hidden') continue;
-                labelPath = path.slice(1);
-            }
-            options.push({
-                id: node._id.toHexString(),
-                mapId: map._id.toHexString(),
-                mapTitle: map.title,
-                label: labelPath.map((part) => part.topic).join(' / '),
-                tags: [...new Set(node.tags.map((tag) => tag.trim()).filter(Boolean))],
-            });
+    for (const node of nodes) {
+        if (!nodeHasSelectableTag(node)) continue;
+        const path = buildNodePath(node, byId, map.rootNodeId);
+        if (path.length < 2) continue;
+        const visibility = path[1].courseVisibility;
+        if (visibility !== 'public' && visibility !== 'hidden') {
+            throw new ManagedProblemMetadataConflictError(localizedErrorText`课程节点缺少公开状态`);
         }
+        if (!request.includeHiddenCourses && visibility === 'hidden') continue;
+        const labelPath = path.slice(1);
+        options.push({
+            id: node._id.toHexString(),
+            mapId: map._id.toHexString(),
+            mapTitle: map.title,
+            label: labelPath.map((part) => part.topic).join(' / '),
+            tags: [...new Set(node.tags.map((tag) => tag.trim()).filter(Boolean))],
+        });
     }
     return options.sort((left, right) => left.mapTitle.localeCompare(right.mapTitle, 'zh-CN') || left.label.localeCompare(right.label, 'zh-CN'));
 }
@@ -408,6 +599,12 @@ export async function previewProgrammingTagNormalization(input: {
     if (input.structureRevision !== undefined && (!Number.isSafeInteger(input.structureRevision) || input.structureRevision < 1)) {
         throw new TypeError('programming problem structureRevision must be a positive integer');
     }
+    const store = normalizationBatchStorage.getStore();
+    const activeBatch = store && store.domainId === input.domainId ? store : undefined;
+    const [snapshot, templates] = await Promise.all([
+        batchMindmapSnapshot(activeBatch),
+        batchSourceTemplates(input.domainId, activeBatch),
+    ]);
     const knowledge = await materializeKnowledgeMindmapState(input.selectedNodeIds, {
         required: true,
         knowledgeMapId: input.targetKnowledgeMapId,
@@ -415,10 +612,10 @@ export async function previewProgrammingTagNormalization(input: {
         requirePublicMap: true,
         field: 'knowledgeNodeIds',
         includePathVersion: true,
+        ...(snapshot ? { snapshot } : {}),
     });
     const currentKnowledgeMapId = normalizeMapId(input.currentKnowledgeMapId);
     if (!currentKnowledgeMapId) throw new ManagedProblemMetadataConflictError(localizedErrorText`题目缺少所属导图，请先完成站点迁移`);
-    const templates = await listManagedSourceTemplates(input.domainId);
     return computeProgrammingTagNormalizationPreview({
         domainId: input.domainId,
         docId: input.docId,
@@ -490,6 +687,7 @@ async function materializeKnowledgeMindmapState(
         knowledgeMapId?: unknown;
         field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
         includePathVersion?: boolean;
+        snapshot?: HydroMindmapSnapshot;
     } = {},
 ): Promise<{
     mapId: ObjectId;
@@ -502,13 +700,8 @@ async function materializeKnowledgeMindmapState(
     const nodeIds = normalizeNodeIds(nodeIdsInput, options.required === true, options.field || 'knowledgeNodeIds');
     let mapId = normalizeMapId(options.knowledgeMapId);
     if (!mapId && options.allowSolePublicMap) {
-        const maps = await knowledgeMapsColl
-            .find({ visibility: 'public' }, { projection: { _id: 1 } })
-            .sort({ title: 1, _id: 1 })
-            .limit(2)
-            .toArray();
-        if (maps.length === 1) mapId = maps[0]._id;
-        else if (maps.length > 1) throw new ValidationError('knowledgeMapId', null, localizedErrorText`存在多张公开导图，请明确选择所属导图`);
+        const map = await loadMergedMindmapMeta();
+        mapId = map._id;
     }
     if (!mapId) {
         if (options.requireMap !== false) throw new ValidationError('knowledgeMapId');
@@ -520,6 +713,7 @@ async function materializeKnowledgeMindmapState(
             requirePublicMap: options.requirePublicMap,
             field: options.field || 'knowledgeNodeIds',
             includePathVersion: options.includePathVersion === true,
+            ...(options.snapshot ? { snapshot: options.snapshot } : {}),
         });
         return {
             mapId: result.mapId,

@@ -62,10 +62,54 @@ function indexGroupNames(rows: unknown, domainId: string): Map<string, string> {
     return names;
 }
 
-async function boundStudentCount(domainId: string, groupIds: readonly ObjectId[]): Promise<number> {
-    const students = await studentDirectory().findBoundStudentsByGroupIds(domainId, [...groupIds]);
-    if (!Array.isArray(students)) invalid('boundStudentCount', localizedErrorText`课程的学生人数无效。`);
-    return students.length;
+interface BatchedBoundStudentDirectory {
+    countBoundStudentsByGroupSets?(domainId: string, groupSets: ReadonlyArray<readonly ObjectId[]>): Promise<number[]>;
+    countBoundStudentsByGroupIds?(domainId: string, groupIds: ObjectId[]): Promise<number>;
+}
+
+function readStudentCount(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        invalid('boundStudentCount', localizedErrorText`课程的学生人数无效。`);
+    }
+    return value;
+}
+
+async function boundStudentCounts(domainId: string, groupIds: ReadonlyArray<readonly ObjectId[]>): Promise<Array<number | null>> {
+    const counts: Array<number | null> = Array.from({ length: groupIds.length }, () => null);
+    const nonEmptyIndexes: number[] = [];
+    const nonEmptySets: Array<readonly ObjectId[]> = [];
+    for (let index = 0; index < groupIds.length; index += 1) {
+        if (groupIds[index].length > 0) {
+            nonEmptyIndexes.push(index);
+            nonEmptySets.push(groupIds[index]);
+        }
+    }
+    if (!nonEmptySets.length) return counts;
+    const directory = studentDirectory() as ReturnType<typeof studentDirectory> & BatchedBoundStudentDirectory;
+    if (typeof directory.countBoundStudentsByGroupSets === 'function') {
+        const batched = await directory.countBoundStudentsByGroupSets(domainId, nonEmptySets);
+        if (!Array.isArray(batched) || batched.length !== nonEmptySets.length) {
+            invalid('boundStudentCount', localizedErrorText`课程的学生人数无效。`);
+        }
+        for (let i = 0; i < nonEmptyIndexes.length; i += 1) {
+            counts[nonEmptyIndexes[i]] = readStudentCount(batched[i]);
+        }
+        return counts;
+    }
+    const fallback = await Promise.all(
+        nonEmptySets.map(async (ids) => {
+            if (typeof directory.countBoundStudentsByGroupIds === 'function') {
+                return readStudentCount(await directory.countBoundStudentsByGroupIds(domainId, [...ids]));
+            }
+            const students = await directory.findBoundStudentsByGroupIds(domainId, [...ids]);
+            if (!Array.isArray(students)) invalid('boundStudentCount', localizedErrorText`课程的学生人数无效。`);
+            return students.length;
+        }),
+    );
+    for (let i = 0; i < nonEmptyIndexes.length; i += 1) {
+        counts[nonEmptyIndexes[i]] = fallback[i];
+    }
+    return counts;
 }
 
 async function rowsOf(domainId: string, actorId: number, docs: readonly TrainingDoc[]): Promise<TeachCourseRow[]> {
@@ -73,7 +117,7 @@ async function rowsOf(domainId: string, actorId: number, docs: readonly Training
     const needsDirectory = groupIds.some((ids) => ids.length > 0);
     const [directory, counts] = await Promise.all([
         needsDirectory ? studentDirectory().listUserGroups(domainId).then((groups) => indexGroupNames(groups, domainId)) : Promise.resolve(new Map<string, string>()),
-        Promise.all(groupIds.map((ids) => (ids.length ? boundStudentCount(domainId, ids) : Promise.resolve(null)))),
+        boundStudentCounts(domainId, groupIds),
     ]);
     return docs.map((doc, index) => teachCourseRow(doc, actorId, directory, counts[index]));
 }

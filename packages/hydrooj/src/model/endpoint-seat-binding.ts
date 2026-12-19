@@ -1809,6 +1809,50 @@ export class EndpointSeatBindingService {
         return rows;
     }
 
+    async listActiveClassroomBindingsBatch(
+        domainId: string,
+        schoolId: ObjectId,
+        classroomIds: ObjectId[],
+    ): Promise<Map<string, EndpointSeatBindingDoc[]>> {
+        canonicalDomainId(domainId);
+        assertObjectId(schoolId, 'school_id');
+        if (!Array.isArray(classroomIds)) throw new EndpointSeatBindingError('classroom_id_invalid');
+        const classroomById = new Map<string, ObjectId>();
+        for (const classroomId of classroomIds) {
+            assertObjectId(classroomId, 'classroom_id');
+            const key = classroomId.toHexString();
+            if (!classroomById.has(key)) classroomById.set(key, classroomId);
+        }
+        const grouped = new Map<string, EndpointSeatBindingDoc[]>();
+        const uniqueClassroomIds = [...classroomById.values()];
+        if (!uniqueClassroomIds.length) return grouped;
+        const rows = await this.bindings
+            .find({ domainId, schoolId, classroomId: { $in: uniqueClassroomIds }, status: 'active' })
+            .toArray();
+        const seenActiveEndpoints = new Set<string>();
+        for (const row of rows) {
+            const rawClassroomId = row && typeof row === 'object' ? (row as { classroomId?: unknown }).classroomId : undefined;
+            if (!(rawClassroomId instanceof ObjectId)) throw new EndpointSeatBindingError('binding_canonical_invalid');
+            const key = rawClassroomId.toHexString();
+            const expectedClassroomId = classroomById.get(key);
+            if (!expectedClassroomId) throw new EndpointSeatBindingError('binding_canonical_invalid');
+            assertEndpointSeatBindingListRow(row, domainId, expectedClassroomId);
+            if (row.status !== 'active' || !row.schoolId.equals(schoolId) || !row.endpointId) {
+                throw new EndpointSeatBindingError('binding_canonical_invalid');
+            }
+            if (seenActiveEndpoints.has(row.endpointId)) throw new EndpointSeatBindingError('binding_uniqueness_conflict');
+            seenActiveEndpoints.add(row.endpointId);
+            const list = grouped.get(key) || [];
+            list.push(row);
+            grouped.set(key, list);
+        }
+        for (const list of grouped.values()) {
+            assertClassroomBindingListUniqueness(list);
+            list.sort((left, right) => left.sourceSeatId.localeCompare(right.sourceSeatId));
+        }
+        return grouped;
+    }
+
     async getBindingById(domainId: string, bindingId: ObjectId): Promise<EndpointSeatBindingDoc | null> {
         canonicalDomainId(domainId);
         assertObjectId(bindingId, 'binding_id');

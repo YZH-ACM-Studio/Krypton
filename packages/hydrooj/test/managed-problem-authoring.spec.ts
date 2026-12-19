@@ -37,22 +37,44 @@ function matchesObjectId(value: unknown, expected: unknown): boolean {
 const collectionStub = (name: string) => {
     if (name === 'mindmap.nodes') {
         return {
-            async countDocuments(filter: { coursePins: { $exists: boolean } }) {
-                return mindmapDocs.filter((doc) => Object.hasOwn(doc, 'coursePins') === filter.coursePins.$exists).length;
+            async countDocuments(filter: { coursePins?: { $exists: boolean }; mapId?: ObjectId } = {}) {
+                if (filter.coursePins) {
+                    return mindmapDocs.filter((doc) => Object.hasOwn(doc, 'coursePins') === filter.coursePins!.$exists).length;
+                }
+                return mindmapDocs.filter((doc) => !filter.mapId || matchesObjectId(doc.mapId, filter.mapId)).length;
             },
             find(filter: any = {}) {
+                let limit = Number.POSITIVE_INFINITY;
+                let sortSpec: Record<string, number> | null = null;
                 const cursor = {
-                    sort() {
+                    sort(spec?: Record<string, number>) {
+                        sortSpec = spec || null;
+                        return cursor;
+                    },
+                    limit(value: number) {
+                        limit = value;
+                        return cursor;
+                    },
+                    project() {
                         return cursor;
                     },
                     async toArray() {
-                        return mindmapDocs
+                        let rows = mindmapDocs
                             .filter(
                                 (node) =>
                                     (!filter.mapId || matchesObjectId(node.mapId, filter.mapId)) &&
                                     (!filter._id || matchesObjectId(node._id, filter._id)),
                             )
-                            .map((node) => ({ ...node, tags: [...node.tags] }));
+                            .map((node) => ({ ...node, tags: [...node.tags], ...(node.ownerUids ? { ownerUids: [...node.ownerUids] } : {}) }));
+                        if (sortSpec?.updatedAt) {
+                            rows = rows.sort((a, b) => {
+                                const at = a.updatedAt instanceof Date ? a.updatedAt.getTime() : 0;
+                                const bt = b.updatedAt instanceof Date ? b.updatedAt.getTime() : 0;
+                                if (at !== bt) return (at - bt) * sortSpec!.updatedAt;
+                                return a._id.toHexString().localeCompare(b._id.toHexString()) * (sortSpec!._id || 1);
+                            });
+                        }
+                        return rows.slice(0, limit);
                     },
                 };
                 return cursor;
@@ -205,17 +227,35 @@ const authoring = require(modulePath) as typeof import('../src/model/managed-pro
 const sourceTemplates = require('../src/model/managed-problem-source').MANAGED_SOURCE_TEMPLATES;
 
 const mindmapModelPath = require.resolve('../../krypton-mindmap/src/model.ts');
+const mindmapDbPath = require.resolve('../../krypton-mindmap/src/db.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename.includes('/krypton-mindmap/src/') && request === 'hydrooj') {
-        return { CreateError, UserFacingError, localizeError, localizedErrorText, ObjectId, db: { collection: collectionStub } };
+        return {
+            CreateError,
+            UserFacingError,
+            localizeError,
+            localizedErrorText,
+            NotFoundError: class NotFoundError extends Error {},
+            PrivilegeError: class PrivilegeError extends Error {},
+            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+            ObjectId,
+            db: { collection: collectionStub },
+        };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
 let MindmapNotMergedError: new () => Error;
 try {
     MindmapNotMergedError = require('../../krypton-mindmap/src/error.ts').MindmapNotMergedError;
-    (global as any).Hydro.model.mindmap = { materialize: require(mindmapModelPath).materialize };
+    const mindmapModel = require(mindmapModelPath);
+    const mindmapDb = require(mindmapDbPath);
+    (global as any).Hydro.model.mindmap = {
+        materialize: mindmapModel.materialize,
+        getPublicSnapshot: mindmapModel.getPublicKnowledgeMapSnapshot,
+        listPublicMaps: () => mindmapModel.listKnowledgeMaps(false),
+        getMergedMap: mindmapDb.getMergedMap,
+    };
 } finally {
     Module._load = originalLoad;
 }
@@ -543,6 +583,7 @@ describe('P2.14 managed problem source templates', () => {
 });
 
 describe('P2.14 managed problem mindmap tags', () => {
+    const mergedRoot = new ObjectId('64b000000000000000000000');
     const root = new ObjectId('64b000000000000000000001');
     const parent = new ObjectId('64b000000000000000000002');
     const leaf = new ObjectId('64b000000000000000000003');
@@ -552,7 +593,7 @@ describe('P2.14 managed problem mindmap tags', () => {
             {
                 _id: primaryMapId,
                 title: '算法知识图谱',
-                rootNodeId: root,
+                rootNodeId: mergedRoot,
                 visibility: 'public',
                 layoutDirection: 'RIGHT',
                 createdAt: new Date('2026-07-20T00:00:00.000Z'),
@@ -560,7 +601,8 @@ describe('P2.14 managed problem mindmap tags', () => {
             },
         ];
         mindmapDocs = [
-            { _id: root, mapId: primaryMapId, parentId: null, topic: '数据结构', tags: ['数据结构'] },
+            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [] },
+            { _id: root, mapId: primaryMapId, parentId: mergedRoot, topic: '数据结构', tags: ['数据结构'], courseVisibility: 'public', ownerUids: [] },
             { _id: parent, mapId: primaryMapId, parentId: root, topic: '线段树', tags: ['线段树'] },
             { _id: leaf, mapId: primaryMapId, parentId: parent, topic: '基础线段树', tags: ['基础线段树'] },
         ];
@@ -648,6 +690,7 @@ describe('P2.14 managed problem mindmap tags', () => {
 });
 
 describe('P2.17 legacy programming tag normalization', () => {
+    const mergedRoot = new ObjectId('64b000000000000000000020');
     const root = new ObjectId('64b000000000000000000021');
     const unique = new ObjectId('64b000000000000000000022');
     const duplicateA = new ObjectId('64b000000000000000000023');
@@ -659,7 +702,7 @@ describe('P2.17 legacy programming tag normalization', () => {
             {
                 _id: primaryMapId,
                 title: '算法知识图谱',
-                rootNodeId: root,
+                rootNodeId: mergedRoot,
                 visibility: 'public',
                 layoutDirection: 'RIGHT',
                 createdAt: new Date(mindmapVersion.getTime()),
@@ -667,7 +710,17 @@ describe('P2.17 legacy programming tag normalization', () => {
             },
         ];
         mindmapDocs = [
-            { _id: root, mapId: primaryMapId, parentId: null, topic: '算法', tags: ['算法'], updatedAt: new Date(mindmapVersion.getTime()) },
+            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [], updatedAt: new Date(mindmapVersion.getTime()) },
+            {
+                _id: root,
+                mapId: primaryMapId,
+                parentId: mergedRoot,
+                topic: '算法',
+                tags: ['算法'],
+                courseVisibility: 'public',
+                ownerUids: [],
+                updatedAt: new Date(mindmapVersion.getTime()),
+            },
             { _id: unique, mapId: primaryMapId, parentId: root, topic: '二分', tags: ['二分'], updatedAt: new Date(mindmapVersion.getTime()) },
             {
                 _id: duplicateA,
@@ -824,27 +877,31 @@ describe('P2.17 legacy programming tag normalization', () => {
 describe('P2.29 single-map problem knowledge ownership', () => {
     const mapA = new ObjectId('64a000000000000000000011');
     const mapB = new ObjectId('64a000000000000000000012');
+    const mergedRootA = new ObjectId('64b000000000000000000030');
     const rootA = new ObjectId('64b000000000000000000031');
     const leafA = new ObjectId('64b000000000000000000032');
+    const mergedRootB = new ObjectId('64b000000000000000000035');
     const rootB = new ObjectId('64b000000000000000000033');
     const leafB = new ObjectId('64b000000000000000000034');
     const version = new Date('2026-07-20T00:00:00.000Z');
 
     beforeEach(() => {
         mindmapMaps = [
-            { _id: mapA, title: '算法图', rootNodeId: rootA, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
-            { _id: mapB, title: '面向对象图', rootNodeId: rootB, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: mapA, title: '算法图', rootNodeId: mergedRootA, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: mapB, title: '面向对象图', rootNodeId: mergedRootB, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
         ];
         mindmapDocs = [
-            { _id: rootA, mapId: mapA, parentId: null, topic: '算法', tags: ['基础'], updatedAt: version },
+            { _id: mergedRootA, mapId: mapA, parentId: null, topic: '知识图谱', tags: [], updatedAt: version },
+            { _id: rootA, mapId: mapA, parentId: mergedRootA, topic: '算法', tags: ['基础'], courseVisibility: 'public', ownerUids: [], updatedAt: version },
             { _id: leafA, mapId: mapA, parentId: rootA, topic: '模拟', tags: ['共享标签'], updatedAt: version },
-            { _id: rootB, mapId: mapB, parentId: null, topic: '面向对象', tags: ['OOP'], updatedAt: version },
+            { _id: mergedRootB, mapId: mapB, parentId: null, topic: '知识图谱', tags: [], updatedAt: version },
+            { _id: rootB, mapId: mapB, parentId: mergedRootB, topic: '面向对象', tags: ['OOP'], courseVisibility: 'public', ownerUids: [], updatedAt: version },
             { _id: leafB, mapId: mapB, parentId: rootB, topic: '类', tags: ['共享标签'], updatedAt: version },
         ];
     });
 
     it('rejects unmerged maps even with an explicit map id and resumes after the merge', async () => {
-        await expectReject(authoring.materializeManagedMindmapTags([leafA]), TestValidationError);
+        await expectReject(authoring.materializeManagedMindmapTags([leafA]), MindmapNotMergedError);
         await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapA }), MindmapNotMergedError);
         mindmapMaps = [mindmapMaps[0]];
         const materialized = await authoring.materializeKnowledgeMindmapTags([leafA], {
@@ -857,19 +914,24 @@ describe('P2.29 single-map problem knowledge ownership', () => {
     });
 
     it('scopes same-name tags by map and rejects cross-map node injection', async () => {
+        await expectReject(authoring.listKnowledgeMindmapOptions(mapA), MindmapNotMergedError);
+        const [firstMap, secondMap] = mindmapMaps;
+        mindmapMaps = [firstMap];
         const optionsA = await authoring.listKnowledgeMindmapOptions(mapA);
-        const optionsB = await authoring.listKnowledgeMindmapOptions(mapB);
         expect(optionsA.map((option) => option.mapId)).to.deep.equal([mapA.toHexString(), mapA.toHexString()]);
-        expect(optionsB.map((option) => option.mapId)).to.deep.equal([mapB.toHexString(), mapB.toHexString()]);
         expect(optionsA.find((option) => option.id === leafA.toHexString())?.label).to.equal('算法 / 模拟');
-        expect(optionsB.find((option) => option.id === leafB.toHexString())?.label).to.equal('面向对象 / 类');
-        mindmapMaps = [mindmapMaps[0]];
+        await expectReject(authoring.listKnowledgeMindmapOptions(mapB), TestMetadataConflictError);
         await expectReject(authoring.materializeKnowledgeMindmapTags([leafB], { knowledgeMapId: mapA, required: true }), TestMetadataConflictError);
         await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapB, required: true }), TestMetadataConflictError);
         await expectReject(
             authoring.materializeKnowledgeMindmapTags([leafA, 123] as any, { knowledgeMapId: mapA, required: true }),
             TestValidationError,
         );
+
+        mindmapMaps = [secondMap];
+        const optionsB = await authoring.listKnowledgeMindmapOptions(mapB);
+        expect(optionsB.map((option) => option.mapId)).to.deep.equal([mapB.toHexString(), mapB.toHexString()]);
+        expect(optionsB.find((option) => option.id === leafB.toHexString())?.label).to.equal('面向对象 / 类');
     });
 
     it('includes both map identities in the CAS fingerprint when replacing a legacy map reference', async () => {
@@ -926,7 +988,7 @@ describe('P2.29 single-map problem knowledge ownership', () => {
 
     it('rejects a hidden map at every new problem selection and switch boundary', async () => {
         mindmapMaps = [{ ...mindmapMaps[1], visibility: 'hidden' }];
-        await expectReject(authoring.listKnowledgeMindmapOptions(mapB), TestMetadataConflictError);
+        await expectReject(authoring.listKnowledgeMindmapOptions(mapB), MindmapNotMergedError);
         await expectReject(authoring.materializeManagedMindmapTags([leafB], mapB), MindmapNotMergedError);
         await expectReject(
             authoring.previewProgrammingTagNormalization({

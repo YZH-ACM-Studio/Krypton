@@ -51,7 +51,7 @@ export async function udoc(report) {
                 nLiked: stat.nLiked || 0,
             },
         });
-        if (bulk.batches.length > 100) {
+        if (bulk.length >= 100) {
             await bulk.execute();
             bulk = db.collection('domain.user').initializeUnorderedBulkOp();
         }
@@ -70,12 +70,12 @@ export async function udoc(report) {
                 nLiked: 0,
             },
         });
-        if (bulk.batches.length > 100) {
+        if (bulk.length >= 100) {
             await bulk.execute();
             bulk = db.collection('domain.user').initializeUnorderedBulkOp();
         }
     }
-    if (bulk.batches.length) await bulk.execute();
+    if (bulk.length) await bulk.execute();
 }
 
 export function buildProblemStatPipeline() {
@@ -162,7 +162,7 @@ export async function pdoc(report) {
             docType: document.TYPE_PROBLEM,
             docId: adoc._id.pid,
         }).updateOne({ $set });
-        if (bulk.batches.length > 100) {
+        if (bulk.length >= 100) {
             await bulk.execute();
             cnt++;
             report({ message: `${cnt * 100} pdocs updated` });
@@ -190,14 +190,14 @@ export async function pdoc(report) {
                 stats: {},
             },
         });
-        if (bulk.batches.length > 100) {
+        if (bulk.length >= 100) {
             await bulk.execute();
             cnt++;
             report({ message: `${cnt * 100} pdocs updated` });
             bulk = db.collection('document').initializeUnorderedBulkOp();
         }
     }
-    if (bulk.batches.length) await bulk.execute();
+    if (bulk.length) await bulk.execute();
 }
 
 export const apply = (ctx) =>

@@ -12,7 +12,7 @@ import type { ExamEventDoc } from './exam-event';
 import { endpointSeatBindingService } from './endpoint-seat-binding';
 import { examSeatPlanService, isExamSeatPlanV2 } from './exam-seat-plan';
 import UserModel from './user';
-import { studentDirectory } from '../service/student-directory';
+import { studentDirectory, type StudentDirectoryStudent } from '../service/student-directory';
 
 function compareText(left: string, right: string): number {
     return left < right ? -1 : left > right ? 1 : 0;
@@ -43,8 +43,50 @@ export class ExamPreloginRetryReadinessError extends TypeError {
     }
 }
 
-async function contestEligibility(event: ExamEventDoc, uid: number, observedAt: Date): Promise<{ uid: number; eligible: boolean; reason?: string }> {
-    if (event.type !== 'krypton' || !event.contestId) return { uid, eligible: false, reason: 'external_workspace_unavailable' };
+function hitsParticipantScopeFromStudent(
+    scopeMode: string | undefined,
+    wantIds: ReadonlySet<string>,
+    student: StudentDirectoryStudent | null | undefined,
+): boolean {
+    if (scopeMode !== 'schools' && scopeMode !== 'groups') return true;
+    if (!student) return false;
+    if (scopeMode === 'schools') {
+        const have = student.schoolId?.toString();
+        return Boolean(have && wantIds.has(have));
+    }
+    const have = Array.isArray(student.groupIds) ? student.groupIds : [];
+    return have.some((groupId) => wantIds.has(groupId.toString()));
+}
+
+async function loadStudentsMapByUids(domainId: string, uniqueUids: number[]): Promise<Map<number, StudentDirectoryStudent | null>> {
+    const map = new Map<number, StudentDirectoryStudent | null>();
+    if (!uniqueUids.length) return map;
+    const userbind = studentDirectory();
+    if (typeof userbind.findStudentsByUserIds === 'function') {
+        const studentDict = await userbind.findStudentsByUserIds(domainId, uniqueUids);
+        for (const uid of uniqueUids) {
+            const student = studentDict[String(uid)] as StudentDirectoryStudent | undefined;
+            map.set(uid, student && student.boundUserId === uid ? student : null);
+        }
+        return map;
+    }
+    const rows = await Promise.all(uniqueUids.map((uid) => userbind.findStudentByUserId(domainId, uid)));
+    uniqueUids.forEach((uid, index) => {
+        const student = rows[index] as StudentDirectoryStudent | null | undefined;
+        map.set(uid, student && student.boundUserId === uid ? student : null);
+    });
+    return map;
+}
+
+async function contestEligibilityBatch(
+    event: ExamEventDoc,
+    uids: number[],
+    studentsByUidPromise: Promise<ReadonlyMap<number, StudentDirectoryStudent | null>>,
+    observedAt: Date,
+): Promise<Array<{ uid: number; eligible: boolean; reason?: string }>> {
+    if (!uids.length) return [];
+    const allIneligible = (reason: string) => uids.map((uid) => ({ uid, eligible: false, reason }));
+    if (event.type !== 'krypton' || !event.contestId) return allIneligible('external_workspace_unavailable');
     try {
         const contest = await contestModel.get(event.domainId, event.contestId);
         const contestId = contest.docId || contest._id;
@@ -54,15 +96,16 @@ async function contestEligibility(event: ExamEventDoc, uid: number, observedAt: 
             (contest._code !== undefined && typeof contest._code !== 'string') ||
             (contest.assign !== undefined && !Array.isArray(contest.assign))
         ) {
-            return { uid, eligible: false, reason: 'contest_audience_invalid' };
+            return allIneligible('contest_audience_invalid');
         }
-        const assign = (contest.assign ?? []) as unknown[];
+        const rawAssign = (contest.assign ?? []) as unknown[];
         if (
-            assign.some((name) => typeof name !== 'string' || !name.trim() || name !== name.trim() || name.length > 64) ||
-            new Set(assign).size !== assign.length
+            rawAssign.some((name) => typeof name !== 'string' || !name.trim() || name !== name.trim() || name.length > 64) ||
+            new Set(rawAssign).size !== rawAssign.length
         ) {
-            return { uid, eligible: false, reason: 'contest_audience_invalid' };
+            return allIneligible('contest_audience_invalid');
         }
+        const assign = rawAssign as string[];
         if (
             contest.domainId !== event.domainId ||
             !(contestId instanceof ObjectId) ||
@@ -79,50 +122,159 @@ async function contestEligibility(event: ExamEventDoc, uid: number, observedAt: 
             observedAt < new Date(contest.beginAt.getTime() - loginBefore * 60_000) ||
             observedAt >= contest.endAt
         ) {
-            return { uid, eligible: false, reason: 'contest_not_enterable' };
+            return allIneligible('contest_not_enterable');
         }
-        const status = await contestModel.getStatus(event.domainId, event.contestId, uid);
-        if (contestModel.isClientFinished(status)) return { uid, eligible: false, reason: 'contest_already_finished' };
-        if (contestModel.getParticipationMode(contest) === 'team') {
-            if (contestModel.isTeamBatchFinalizationPending(contest)) {
-                return { uid, eligible: false, reason: 'team_batch_not_finalized' };
+
+        const uniqueUids = [...new Set(uids)];
+        const isTeamMode = contestModel.getParticipationMode(contest) === 'team';
+        const teamBatchPending = isTeamMode && contestModel.isTeamBatchFinalizationPending(contest);
+        const scopeMode = contest.participantScopeMode as string | undefined;
+        const hasScope =
+            typeof contestModel.hasParticipantScope === 'function'
+                ? contestModel.hasParticipantScope(contest)
+                : scopeMode === 'schools' || scopeMode === 'groups';
+        const vigilguard = (
+            global.Hydro.model as typeof global.Hydro.model & {
+                vigilguard?: { hitsParticipantScope?: (domainId: string, contest: unknown, uid: number) => Promise<boolean> };
             }
-            try {
-                await contestTeam.assertContestTeamEligibility(event.domainId, contest, uid);
-            } catch (error) {
-                return { uid, eligible: false, reason: error instanceof Error ? error.message : 'active_team_required' };
+        ).vigilguard;
+        const vigilguardAvailable = Boolean(vigilguard && typeof vigilguard.hitsParticipantScope === 'function');
+        const wantScopeIds = new Set<string>(
+            scopeMode === 'schools'
+                ? (contest.participantSchoolIds || []).map((id: ObjectId) => id.toString())
+                : scopeMode === 'groups'
+                  ? (contest.participantGroupIds || []).map((id: ObjectId) => id.toString())
+                  : [],
+        );
+
+        const loadStatuses = async () => {
+            const map = new Map<number, { attend?: number; [key: string]: unknown }>();
+            if (typeof contestModel.getMultiStatus === 'function') {
+                const rows = await contestModel.getMultiStatus(event.domainId, { docId: event.contestId, uid: { $in: uniqueUids } }).toArray();
+                for (const row of rows) {
+                    if (typeof row?.uid === 'number') map.set(row.uid, row);
+                }
+            } else {
+                const rows = await Promise.all(uniqueUids.map((uid) => contestModel.getStatus(event.domainId, event.contestId!, uid)));
+                uniqueUids.forEach((uid, index) => {
+                    if (rows[index]) map.set(uid, rows[index]);
+                });
             }
-            const team = await contestTeam.getTeamByMember(event.domainId, event.contestId, uid);
-            if (!team || !team.active || !team.memberUids.includes(uid)) {
-                return { uid, eligible: false, reason: 'active_team_required' };
+            return map;
+        };
+
+        const loadUsers = async () => {
+            const map = new Map<number, { _id?: number; hasPerm: (...perms: bigint[]) => boolean } | null>();
+            if (typeof UserModel.getList === 'function') {
+                const dict = await UserModel.getList(event.domainId, uniqueUids);
+                for (const uid of uniqueUids) map.set(uid, dict[uid] ?? null);
+            } else {
+                const rows = await Promise.all(uniqueUids.map((uid) => UserModel.getById(event.domainId, uid)));
+                uniqueUids.forEach((uid, index) => map.set(uid, rows[index] ?? null));
             }
-        } else {
-            const user = await UserModel.getById(event.domainId, uid);
+            return map;
+        };
+
+        const loadAssignedUids = async () => {
+            const set = new Set<number>();
+            if (!assign.length) return set;
+            if (UserModel.collGroup && typeof UserModel.collGroup.find === 'function') {
+                const groupDocs = await UserModel.collGroup.find({ domainId: event.domainId, name: { $in: assign } }).toArray();
+                for (const group of groupDocs) {
+                    if (!Array.isArray(group.uids)) continue;
+                    for (const memberUid of group.uids) {
+                        if (typeof memberUid === 'number') set.add(memberUid);
+                    }
+                }
+            } else {
+                await Promise.all(
+                    uniqueUids.map(async (uid) => {
+                        const groups = await UserModel.listGroup(event.domainId, uid);
+                        if (assign.some((name) => groups.some((group) => group.name === name))) set.add(uid);
+                    }),
+                );
+            }
+            return set;
+        };
+
+        const loadTeamsByUid = async () => {
+            const map = new Map<number, contestTeam.ContestTeamDoc>();
+            if (!isTeamMode || teamBatchPending) return map;
+            if (typeof contestTeam.listTeams === 'function') {
+                const teams = await contestTeam.listTeams(event.domainId, event.contestId!);
+                for (const team of teams) {
+                    if (!team?.active || !Array.isArray(team.memberUids)) continue;
+                    for (const memberUid of team.memberUids) map.set(memberUid, team);
+                }
+            } else {
+                const teams = await Promise.all(uniqueUids.map((uid) => contestTeam.getTeamByMember(event.domainId, event.contestId!, uid)));
+                uniqueUids.forEach((uid, index) => {
+                    const team = teams[index];
+                    if (team?.active) map.set(uid, team);
+                });
+            }
+            return map;
+        };
+
+        const [statusByUid, userByUid, assignedUids, teamByUid, studentsByUid] = await Promise.all([
+            loadStatuses(),
+            teamBatchPending ? Promise.resolve(new Map<number, { _id?: number; hasPerm: (...perms: bigint[]) => boolean } | null>()) : loadUsers(),
+            teamBatchPending ? Promise.resolve(new Set<number>()) : loadAssignedUids(),
+            loadTeamsByUid(),
+            studentsByUidPromise,
+        ]);
+
+        const assignSet = new Set(assign);
+        const evaluateUid = (uid: number): { uid: number; eligible: boolean; reason?: string } => {
+            const status = statusByUid.get(uid);
+            if (contestModel.isClientFinished(status)) return { uid, eligible: false, reason: 'contest_already_finished' };
+            if (isTeamMode) {
+                if (teamBatchPending) return { uid, eligible: false, reason: 'team_batch_not_finalized' };
+                const user = userByUid.get(uid);
+                if (!user?._id || !user.hasPerm(PERM.PERM_VIEW_CONTEST) || !user.hasPerm(PERM.PERM_ATTEND_CONTEST)) {
+                    return { uid, eligible: false, reason: 'contest_permission_changed' };
+                }
+                if (assign.length && !assignSet.has(String(uid)) && !assignedUids.has(uid)) {
+                    return { uid, eligible: false, reason: 'contest_assign_changed' };
+                }
+                if (scopeMode && !['none', 'schools', 'groups'].includes(scopeMode)) {
+                    return { uid, eligible: false, reason: 'contest_scope_changed' };
+                }
+                if (hasScope) {
+                    if (!vigilguardAvailable) return { uid, eligible: false, reason: 'participant_scope_resolver_unavailable' };
+                    if (!hitsParticipantScopeFromStudent(scopeMode, wantScopeIds, studentsByUid.get(uid))) {
+                        return { uid, eligible: false, reason: 'contest_scope_changed' };
+                    }
+                }
+                if (contest._code && !status?.attend) return { uid, eligible: false, reason: 'contest_not_attended' };
+                const team = teamByUid.get(uid);
+                if (!team || !team.active || !team.memberUids.includes(uid)) {
+                    return { uid, eligible: false, reason: 'active_team_required' };
+                }
+                return { uid, eligible: true };
+            }
+            const user = userByUid.get(uid);
             if (!user?._id || !user.hasPerm(PERM.PERM_VIEW_CONTEST) || !user.hasPerm(PERM.PERM_ATTEND_CONTEST)) {
                 return { uid, eligible: false, reason: 'contest_permission_changed' };
             }
-            if (assign.length) {
-                const groups = await UserModel.listGroup(event.domainId, uid);
-                if (!assign.some((name) => groups.some((group) => group.name === name))) {
-                    return { uid, eligible: false, reason: 'contest_assign_changed' };
-                }
+            if (assign.length && !assignSet.has(String(uid)) && !assignedUids.has(uid)) {
+                return { uid, eligible: false, reason: 'contest_assign_changed' };
             }
-            const vigilguard = (
-                global.Hydro.model as typeof global.Hydro.model & {
-                    vigilguard?: { hitsParticipantScope?: (domainId: string, contest: unknown, uid: number) => Promise<boolean> };
-                }
-            ).vigilguard;
-            if (!vigilguard || typeof vigilguard.hitsParticipantScope !== 'function') {
+            if (!vigilguardAvailable) {
                 return { uid, eligible: false, reason: 'participant_scope_resolver_unavailable' };
             }
-            if (!(await vigilguard.hitsParticipantScope(event.domainId, contest, uid))) {
+            if (hasScope && !hitsParticipantScopeFromStudent(scopeMode, wantScopeIds, studentsByUid.get(uid))) {
                 return { uid, eligible: false, reason: 'contest_scope_changed' };
             }
             if (contest._code && status?.attend !== 1) return { uid, eligible: false, reason: 'contest_not_attended' };
-        }
-        return { uid, eligible: true };
+            return { uid, eligible: true };
+        };
+
+        const byUid = new Map<number, { uid: number; eligible: boolean; reason?: string }>();
+        for (const uid of uniqueUids) byUid.set(uid, evaluateUid(uid));
+        return uids.map((uid) => byUid.get(uid)!);
     } catch (error) {
-        return { uid, eligible: false, reason: error instanceof Error ? error.message : 'contest_not_enterable' };
+        return allIneligible(error instanceof Error ? error.message : 'contest_not_enterable');
     }
 }
 
@@ -236,25 +388,21 @@ export async function loadExamPreloginPreparation(
                 : [],
         );
     }
-    const userbind = studentDirectory();
-    const [studentRows, eligibilityRows] = await Promise.all([
-        Promise.all(
-            assignments.map(async (entry) => {
-                const student = (await userbind.findStudentByUserId(event.domainId, entry.uid)) as {
-                    _id?: unknown;
-                    schoolId?: unknown;
-                    boundUserId?: unknown;
-                } | null;
-                const current = student?.boundUserId === entry.uid;
-                return {
-                    uid: entry.uid,
-                    studentRecordId: current && student?._id instanceof ObjectId ? student._id : null,
-                    schoolId: current && student?.schoolId instanceof ObjectId ? student.schoolId : null,
-                };
-            }),
-        ),
-        Promise.all(assignments.map((entry) => contestEligibility(event, entry.uid, observedAt))),
+    const uids = assignments.map((entry) => entry.uid);
+    const uniqueUids = [...new Set(uids)];
+    const studentsByUidPromise = loadStudentsMapByUids(event.domainId, uniqueUids);
+    const [studentsByUid, eligibilityRows] = await Promise.all([
+        studentsByUidPromise,
+        contestEligibilityBatch(event, uids, studentsByUidPromise, observedAt),
     ]);
+    const studentRows = assignments.map((entry) => {
+        const student = studentsByUid.get(entry.uid);
+        return {
+            uid: entry.uid,
+            studentRecordId: student?._id instanceof ObjectId ? student._id : null,
+            schoolId: student?.schoolId instanceof ObjectId ? student.schoolId : null,
+        };
+    });
     const bindingsBySeat = new Map(activeBindings.map((binding) => [binding.seatKey, binding]));
     const subjects = assignments
         .flatMap((assignmentEntry) => {
@@ -429,16 +577,14 @@ export async function validateExamPreloginTicketCurrent(
         ) {
             throw new TypeError('exam_prelogin_activity_changed');
         }
-        const userbind = studentDirectory();
-        const [student, eligibility, readiness] = await Promise.all([
-            userbind.findStudentByUserId(event.domainId, ticket.uid) as Promise<{
-                _id?: unknown;
-                schoolId?: unknown;
-                boundUserId?: unknown;
-            } | null>,
-            contestEligibility(event, ticket.uid, observedAt),
+        const studentsByUidPromise = loadStudentsMapByUids(event.domainId, [ticket.uid]);
+        const [studentsByUid, eligibilityRows, readiness] = await Promise.all([
+            studentsByUidPromise,
+            contestEligibilityBatch(event, [ticket.uid], studentsByUidPromise, observedAt),
             preflightEndpoints([{ endpointId: ticket.endpointId, uid: ticket.uid, contestId: event.contestId?.toHexString() || null }]),
         ]);
+        const student = studentsByUid.get(ticket.uid) ?? null;
+        const eligibility = eligibilityRows[0];
         if (readiness.length !== 1 || readiness[0].endpointId !== ticket.endpointId) {
             throw new TypeError('exam_prelogin_endpoint_preflight_identity_mismatch');
         }
@@ -596,8 +742,9 @@ export async function validateExamPreloginTicketsCurrent(
         throw new TypeError('exam_prelogin_activity_changed');
     }
     const readinessFailures: ExamPreloginRetryReadinessFailure[] = [];
+    const preparationItemByUid = new Map(preparation.items.map((candidate) => [candidate.uid, candidate]));
     for (const ticket of tickets) {
-        const item = preparation.items.find((candidate) => candidate.uid === ticket.uid);
+        const item = preparationItemByUid.get(ticket.uid);
         if (
             !item ||
             !item.studentRecordId.equals(ticket.studentRecordId) ||

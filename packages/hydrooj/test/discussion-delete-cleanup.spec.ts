@@ -16,6 +16,7 @@ interface RecordedCall {
 
 const calls: RecordedCall[] = [];
 const historyDeletes: unknown[] = [];
+const ensuredIndexes: Array<{ coll: unknown; specs: unknown[] }> = [];
 let discussionDoc: { _id: ObjectId; docId: ObjectId } | null = null;
 let discussionDocs: Array<{ _id: ObjectId; docId: ObjectId }> = [];
 let replyDocs: Array<{ _id: ObjectId; docId?: ObjectId; reply?: Array<{ _id: ObjectId }> }> = [];
@@ -81,7 +82,17 @@ const discussionPath = require.resolve('../src/model/discussion.ts');
 Module._load = function load(request: string, parent: NodeModule, main: boolean) {
     if (parent.filename === discussionPath) {
         if (request === '../context') return {};
-        if (request === '../service/db') return { __esModule: true, default: { collection: () => historyCollStub } };
+        if (request === '../service/db') {
+            return {
+                __esModule: true,
+                default: {
+                    collection: () => historyCollStub,
+                    ensureIndexes: async (coll: unknown, ...specs: unknown[]) => {
+                        ensuredIndexes.push({ coll, specs });
+                    },
+                },
+            };
+        }
         if (request === '../service/bus') return { default: {} };
         if (request === '../utils') return { buildProjection: () => ({}) };
         if (request === './document') return documentStub;
@@ -116,6 +127,12 @@ beforeEach(() => {
 });
 
 describe('discussion deletion and lifecycle cleanup (ARCH-153)', () => {
+    it('ensures { domainId: 1, docId: 1, time: -1 } index on discussion.history in apply()', () => {
+        assert.equal(ensuredIndexes.length, 1);
+        assert.equal(ensuredIndexes[0].coll, historyCollStub);
+        assert.deepEqual((ensuredIndexes[0].specs[0] as { key: unknown }).key, { domainId: 1, docId: 1, time: -1 });
+    });
+
     it('deletes discussion, replies, tail reply history, and reply statuses without duplicate TYPE_DISCUSSION deleteMultiStatus', async () => {
         const did = new ObjectId();
         const dr1 = new ObjectId();

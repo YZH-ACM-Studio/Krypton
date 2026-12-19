@@ -143,7 +143,7 @@ export const coreScripts: MigrationScript[] = [
         await iterateAllProblem(['pid', '_id'], async (pdoc) => {
             bulk.find({ _id: pdoc._id }).updateOne({ $set: { sort: sortable(pdoc.pid || `P${pdoc.docId}`) } });
         });
-        if (bulk.batches.length) await bulk.execute();
+        if (bulk.length) await bulk.execute();
         return true;
     },
     async function _55_56() {
@@ -541,12 +541,12 @@ export const coreScripts: MigrationScript[] = [
                         lang: doc.lang,
                     },
                 });
-            if (bulk.batches.length > 500) {
+            if (bulk.length >= 500) {
                 await bulk.execute();
                 bulk = RecordModel.collStat.initializeUnorderedBulkOp();
             }
         }
-        if (bulk.batches.length) await bulk.execute();
+        if (bulk.length) await bulk.execute();
         return true;
     },
     async function _89_90() {

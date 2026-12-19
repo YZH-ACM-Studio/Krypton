@@ -3,6 +3,11 @@ import { Collection, ObjectId } from 'mongodb';
 import db from '../service/db';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 import {
+    type ExamDomainExistsCheck,
+    registerExamDomainExistsCheck,
+    withExamDomainMutation,
+} from './exam-event-boundary';
+import {
     canonicalExamNetworkPolicy,
     ExamNetworkControlPlane,
     ExamNetworkPolicy,
@@ -369,7 +374,17 @@ export class ExamNetworkConfigService {
         private readonly configs: ConfigCollection,
         private readonly now: () => Date = () => new Date(),
         private readonly idFactory: () => ObjectId = () => new ObjectId(),
+        private readonly domainExists?: ExamDomainExistsCheck,
     ) {}
+
+    private runDomainWrite<T>(domainId: string, work: () => Promise<T>): Promise<T> {
+        return withExamDomainMutation(domainId, work, {
+            domainExists: this.domainExists,
+            onMissingDomain: () => {
+                throw new ExamNetworkConfigError('domain_not_found');
+            },
+        });
+    }
 
     ensureIndexes(): Promise<void> {
         this.indexesPromise ||= Promise.all([
@@ -396,33 +411,37 @@ export class ExamNetworkConfigService {
         if (input.templateId !== undefined) assertObjectId(input.templateId, 'templateId');
         assertUid(input.ownerUid);
         const policy = canonicalExamNetworkPolicy(input.policy);
-        const now = this.now();
-        const _id = input.templateId ? new ObjectId(input.templateId) : this.idFactory();
-        const doc: ExamPolicyTemplateDoc = {
-            _id,
-            domainId: input.domainId,
-            schoolId: new ObjectId(input.schoolId),
-            name: canonicalName(input.name),
-            ownerUid: input.ownerUid,
-            collaboratorUids: canonicalCollaborators(input.ownerUid, input.collaboratorUids),
-            status: 'active',
-            revision: 1,
-            auditRef: templateAuditRef(_id, 1),
-            draft: {
-                version: 1,
-                policy,
-                fingerprint: examNetworkPolicyFingerprint(policy),
+        const name = canonicalName(input.name);
+        const collaboratorUids = canonicalCollaborators(input.ownerUid, input.collaboratorUids);
+        return this.runDomainWrite(input.domainId, async () => {
+            const now = this.now();
+            const _id = input.templateId ? new ObjectId(input.templateId) : this.idFactory();
+            const doc: ExamPolicyTemplateDoc = {
+                _id,
+                domainId: input.domainId,
+                schoolId: new ObjectId(input.schoolId),
+                name,
+                ownerUid: input.ownerUid,
+                collaboratorUids,
+                status: 'active',
+                revision: 1,
+                auditRef: templateAuditRef(_id, 1),
+                draft: {
+                    version: 1,
+                    policy,
+                    fingerprint: examNetworkPolicyFingerprint(policy),
+                    updatedAt: now,
+                    updatedBy: input.ownerUid,
+                },
+                revisions: [],
+                createdAt: now,
+                createdBy: input.ownerUid,
                 updatedAt: now,
                 updatedBy: input.ownerUid,
-            },
-            revisions: [],
-            createdAt: now,
-            createdBy: input.ownerUid,
-            updatedAt: now,
-            updatedBy: input.ownerUid,
-        };
-        await this.templates.insertOne(doc);
-        return doc;
+            };
+            await this.templates.insertOne(doc);
+            return doc;
+        });
     }
 
     getTemplate(domainId: string, templateId: ObjectId): Promise<ExamPolicyTemplateDoc | null> {
@@ -458,41 +477,43 @@ export class ExamNetworkConfigService {
         assertObjectId(input.templateId, 'templateId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
-        const current = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
-        if (!current) throw new ExamNetworkConfigError('template_not_found');
-        if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
-        if (input.name === undefined && input.collaboratorUids === undefined && input.policy === undefined) {
-            throw new ExamNetworkConfigError('empty_update');
-        }
-        const policy = input.policy === undefined ? current.draft.policy : canonicalExamNetworkPolicy(input.policy);
-        const now = this.now();
-        const revision = input.expectedRevision + 1;
-        const updated = await this.templates.findOneAndUpdate(
-            { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
-            {
-                $set: {
-                    name: input.name === undefined ? current.name : canonicalName(input.name),
-                    collaboratorUids:
-                        input.collaboratorUids === undefined
-                            ? current.collaboratorUids
-                            : canonicalCollaborators(current.ownerUid, input.collaboratorUids),
-                    draft: {
-                        version: current.draft.version + 1,
-                        policy,
-                        fingerprint: examNetworkPolicyFingerprint(policy),
+        return this.runDomainWrite(input.domainId, async () => {
+            const current = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
+            if (!current) throw new ExamNetworkConfigError('template_not_found');
+            if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
+            if (input.name === undefined && input.collaboratorUids === undefined && input.policy === undefined) {
+                throw new ExamNetworkConfigError('empty_update');
+            }
+            const policy = input.policy === undefined ? current.draft.policy : canonicalExamNetworkPolicy(input.policy);
+            const now = this.now();
+            const revision = input.expectedRevision + 1;
+            const updated = await this.templates.findOneAndUpdate(
+                { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
+                {
+                    $set: {
+                        name: input.name === undefined ? current.name : canonicalName(input.name),
+                        collaboratorUids:
+                            input.collaboratorUids === undefined
+                                ? current.collaboratorUids
+                                : canonicalCollaborators(current.ownerUid, input.collaboratorUids),
+                        draft: {
+                            version: current.draft.version + 1,
+                            policy,
+                            fingerprint: examNetworkPolicyFingerprint(policy),
+                            updatedAt: now,
+                            updatedBy: input.actorUid,
+                        },
+                        revision,
+                        auditRef: templateAuditRef(input.templateId, revision),
                         updatedAt: now,
                         updatedBy: input.actorUid,
                     },
-                    revision,
-                    auditRef: templateAuditRef(input.templateId, revision),
-                    updatedAt: now,
-                    updatedBy: input.actorUid,
                 },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     async publishTemplate(input: {
@@ -507,37 +528,39 @@ export class ExamNetworkConfigService {
         assertObjectId(input.templateId, 'templateId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
-        const current = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
-        if (!current) throw new ExamNetworkConfigError('template_not_found');
-        if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
-        if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
-        await validateExamNetworkPolicyResolution(current.draft.policy, input.resolveHost, input.controlPlane);
-        const now = this.now();
-        const publishedRevision = (current.latestPublishedRevision || 0) + 1;
-        const revision = input.expectedRevision + 1;
-        const published: ExamPolicyRevision = {
-            revision: publishedRevision,
-            policy: clonePolicy(current.draft.policy),
-            fingerprint: current.draft.fingerprint,
-            publishedAt: now,
-            publishedBy: input.actorUid,
-        };
-        const updated = await this.templates.findOneAndUpdate(
-            { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
-            {
-                $set: {
-                    latestPublishedRevision: publishedRevision,
-                    revision,
-                    auditRef: templateAuditRef(input.templateId, revision),
-                    updatedAt: now,
-                    updatedBy: input.actorUid,
+        return this.runDomainWrite(input.domainId, async () => {
+            const current = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
+            if (!current) throw new ExamNetworkConfigError('template_not_found');
+            if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
+            if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
+            await validateExamNetworkPolicyResolution(current.draft.policy, input.resolveHost, input.controlPlane);
+            const now = this.now();
+            const publishedRevision = (current.latestPublishedRevision || 0) + 1;
+            const revision = input.expectedRevision + 1;
+            const published: ExamPolicyRevision = {
+                revision: publishedRevision,
+                policy: clonePolicy(current.draft.policy),
+                fingerprint: current.draft.fingerprint,
+                publishedAt: now,
+                publishedBy: input.actorUid,
+            };
+            const updated = await this.templates.findOneAndUpdate(
+                { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
+                {
+                    $set: {
+                        latestPublishedRevision: publishedRevision,
+                        revision,
+                        auditRef: templateAuditRef(input.templateId, revision),
+                        updatedAt: now,
+                        updatedBy: input.actorUid,
+                    },
+                    $push: { revisions: published },
                 },
-                $push: { revisions: published },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     async archiveTemplate(input: {
@@ -550,25 +573,27 @@ export class ExamNetworkConfigService {
         assertObjectId(input.templateId, 'templateId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
-        const now = this.now();
-        const revision = input.expectedRevision + 1;
-        const updated = await this.templates.findOneAndUpdate(
-            { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
-            {
-                $set: {
-                    status: 'archived',
-                    revision,
-                    auditRef: templateAuditRef(input.templateId, revision),
-                    archivedAt: now,
-                    archivedBy: input.actorUid,
-                    updatedAt: now,
-                    updatedBy: input.actorUid,
+        return this.runDomainWrite(input.domainId, async () => {
+            const now = this.now();
+            const revision = input.expectedRevision + 1;
+            const updated = await this.templates.findOneAndUpdate(
+                { domainId: input.domainId, _id: input.templateId, revision: input.expectedRevision, status: 'active' },
+                {
+                    $set: {
+                        status: 'archived',
+                        revision,
+                        auditRef: templateAuditRef(input.templateId, revision),
+                        archivedAt: now,
+                        archivedBy: input.actorUid,
+                        updatedAt: now,
+                        updatedBy: input.actorUid,
+                    },
                 },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     getAssignment(domainId: string, eventId: ObjectId): Promise<ExamTargetAssignmentDoc | null> {
@@ -593,50 +618,52 @@ export class ExamNetworkConfigService {
         assertRevision(input.expectedRevision, true);
         assertUid(input.actorUid);
         const sources = canonicalExamTargetSources(input.sources);
-        const current = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
-        const now = this.now();
-        if (!current) {
-            if (input.expectedRevision !== 0) throw new ExamNetworkConfigError('revision_conflict');
-            const _id = input.assignmentId ? new ObjectId(input.assignmentId) : this.idFactory();
-            const doc: ExamTargetAssignmentDoc = {
-                _id,
-                domainId: input.domainId,
-                eventId: new ObjectId(input.eventId),
-                schoolId: new ObjectId(input.schoolId),
-                revision: 1,
-                auditRef: assignmentAuditRef(_id, 1),
-                draft: { version: 1, sources, updatedAt: now, updatedBy: input.actorUid },
-                revisions: [],
-                createdAt: now,
-                createdBy: input.actorUid,
-                updatedAt: now,
-                updatedBy: input.actorUid,
-            };
-            try {
-                await this.assignments.insertOne(doc);
-            } catch (error) {
-                if (eventUniqueDuplicate(error, input.domainId, input.eventId)) throw new ExamNetworkConfigError('revision_conflict');
-                throw error;
-            }
-            return doc;
-        }
-        if (!current.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
-        const revision = input.expectedRevision + 1;
-        const updated = await this.assignments.findOneAndUpdate(
-            { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision, schoolId: input.schoolId },
-            {
-                $set: {
-                    draft: { version: current.draft.version + 1, sources, updatedAt: now, updatedBy: input.actorUid },
-                    revision,
-                    auditRef: assignmentAuditRef(current._id, revision),
+        return this.runDomainWrite(input.domainId, async () => {
+            const current = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
+            const now = this.now();
+            if (!current) {
+                if (input.expectedRevision !== 0) throw new ExamNetworkConfigError('revision_conflict');
+                const _id = input.assignmentId ? new ObjectId(input.assignmentId) : this.idFactory();
+                const doc: ExamTargetAssignmentDoc = {
+                    _id,
+                    domainId: input.domainId,
+                    eventId: new ObjectId(input.eventId),
+                    schoolId: new ObjectId(input.schoolId),
+                    revision: 1,
+                    auditRef: assignmentAuditRef(_id, 1),
+                    draft: { version: 1, sources, updatedAt: now, updatedBy: input.actorUid },
+                    revisions: [],
+                    createdAt: now,
+                    createdBy: input.actorUid,
                     updatedAt: now,
                     updatedBy: input.actorUid,
+                };
+                try {
+                    await this.assignments.insertOne(doc);
+                } catch (error) {
+                    if (eventUniqueDuplicate(error, input.domainId, input.eventId)) throw new ExamNetworkConfigError('revision_conflict');
+                    throw error;
+                }
+                return doc;
+            }
+            if (!current.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
+            const revision = input.expectedRevision + 1;
+            const updated = await this.assignments.findOneAndUpdate(
+                { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision, schoolId: input.schoolId },
+                {
+                    $set: {
+                        draft: { version: current.draft.version + 1, sources, updatedAt: now, updatedBy: input.actorUid },
+                        revision,
+                        auditRef: assignmentAuditRef(current._id, revision),
+                        updatedAt: now,
+                        updatedBy: input.actorUid,
+                    },
                 },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     async previewTargets(input: {
@@ -724,42 +751,44 @@ export class ExamNetworkConfigService {
         assertObjectId(input.schoolId, 'schoolId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
-        const current = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
-        if (!current) throw new ExamNetworkConfigError('target_assignment_not_found');
-        if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
-        const preview = await this.previewTargets(input);
-        if (preview.previewFingerprint !== input.confirmationFingerprint) throw new ExamNetworkConfigError('target_confirmation_stale');
-        const now = this.now();
-        const publishedRevision = (current.latestPublishedRevision || 0) + 1;
-        const revision = input.expectedRevision + 1;
-        const published: ExamTargetRevision = {
-            revision: publishedRevision,
-            sources: preview.sources,
-            sourceFingerprint: preview.sourceFingerprint,
-            targetFingerprint: sha256({ endpointIds: preview.endpointIds }),
-            endpointIds: [...preview.endpointIds],
-            targetCount: preview.targetCount,
-            publishedAt: now,
-            publishedBy: input.actorUid,
-        };
-        const updated = await this.assignments.findOneAndUpdate(
-            { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision, schoolId: input.schoolId },
-            {
-                $set: {
-                    latestPublishedRevision: publishedRevision,
-                    'draft.sourceFingerprint': preview.sourceFingerprint,
-                    'draft.previewFingerprint': preview.previewFingerprint,
-                    revision,
-                    auditRef: assignmentAuditRef(current._id, revision),
-                    updatedAt: now,
-                    updatedBy: input.actorUid,
+        return this.runDomainWrite(input.domainId, async () => {
+            const current = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
+            if (!current) throw new ExamNetworkConfigError('target_assignment_not_found');
+            if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
+            const preview = await this.previewTargets(input);
+            if (preview.previewFingerprint !== input.confirmationFingerprint) throw new ExamNetworkConfigError('target_confirmation_stale');
+            const now = this.now();
+            const publishedRevision = (current.latestPublishedRevision || 0) + 1;
+            const revision = input.expectedRevision + 1;
+            const published: ExamTargetRevision = {
+                revision: publishedRevision,
+                sources: preview.sources,
+                sourceFingerprint: preview.sourceFingerprint,
+                targetFingerprint: sha256({ endpointIds: preview.endpointIds }),
+                endpointIds: [...preview.endpointIds],
+                targetCount: preview.targetCount,
+                publishedAt: now,
+                publishedBy: input.actorUid,
+            };
+            const updated = await this.assignments.findOneAndUpdate(
+                { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision, schoolId: input.schoolId },
+                {
+                    $set: {
+                        latestPublishedRevision: publishedRevision,
+                        'draft.sourceFingerprint': preview.sourceFingerprint,
+                        'draft.previewFingerprint': preview.previewFingerprint,
+                        revision,
+                        auditRef: assignmentAuditRef(current._id, revision),
+                        updatedAt: now,
+                        updatedBy: input.actorUid,
+                    },
+                    $push: { revisions: published },
                 },
-                $push: { revisions: published },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     getEventConfig(domainId: string, eventId: ObjectId): Promise<ExamEventNetworkConfigDoc | null> {
@@ -783,71 +812,77 @@ export class ExamNetworkConfigService {
         assertRevision(input.expectedRevision, true);
         assertUid(input.actorUid);
         if (Boolean(input.policy) === Boolean(input.target)) throw new ExamNetworkConfigError('single_reference_required');
-        let field: 'policy' | 'target';
-        let reference: ExamNetworkRevisionRef;
         if (input.policy) {
             assertObjectId(input.policy.templateId, 'templateId');
             assertRevision(input.policy.revision);
-            const template = await this.templates.findOne({ domainId: input.domainId, _id: input.policy.templateId });
-            if (!template) throw new ExamNetworkConfigError('template_not_found');
-            if (!template.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
-            const revision = template.revisions.find((item) => item.revision === input.policy?.revision);
-            if (!revision) throw new ExamNetworkConfigError('policy_revision_not_found');
-            field = 'policy';
-            reference = { id: new ObjectId(template._id), revision: revision.revision, fingerprint: revision.fingerprint };
         } else {
             const target = input.target!;
             assertObjectId(target.assignmentId, 'assignmentId');
             assertRevision(target.revision);
-            const assignment = await this.assignments.findOne({ domainId: input.domainId, _id: target.assignmentId, eventId: input.eventId });
-            if (!assignment) throw new ExamNetworkConfigError('target_revision_not_found');
-            if (!assignment.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
-            const revision = assignment.revisions.find((item) => item.revision === target.revision);
-            if (!revision) throw new ExamNetworkConfigError('target_revision_not_found');
-            field = 'target';
-            reference = { id: new ObjectId(assignment._id), revision: revision.revision, fingerprint: revision.targetFingerprint };
         }
-        const current = await this.configs.findOne({ domainId: input.domainId, eventId: input.eventId });
-        const now = this.now();
-        if (!current) {
-            if (input.expectedRevision !== 0) throw new ExamNetworkConfigError('revision_conflict');
-            const _id = this.idFactory();
-            const doc: ExamEventNetworkConfigDoc = {
-                _id,
-                domainId: input.domainId,
-                eventId: new ObjectId(input.eventId),
-                revision: 1,
-                auditRef: configAuditRef(input.eventId, 1),
-                [field]: reference,
-                createdAt: now,
-                createdBy: input.actorUid,
-                updatedAt: now,
-                updatedBy: input.actorUid,
-            };
-            try {
-                await this.configs.insertOne(doc);
-            } catch (error) {
-                if (eventUniqueDuplicate(error, input.domainId, input.eventId)) throw new ExamNetworkConfigError('revision_conflict');
-                throw error;
+        return this.runDomainWrite(input.domainId, async () => {
+            let field: 'policy' | 'target';
+            let reference: ExamNetworkRevisionRef;
+            if (input.policy) {
+                const template = await this.templates.findOne({ domainId: input.domainId, _id: input.policy.templateId });
+                if (!template) throw new ExamNetworkConfigError('template_not_found');
+                if (!template.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
+                const revision = template.revisions.find((item) => item.revision === input.policy?.revision);
+                if (!revision) throw new ExamNetworkConfigError('policy_revision_not_found');
+                field = 'policy';
+                reference = { id: new ObjectId(template._id), revision: revision.revision, fingerprint: revision.fingerprint };
+            } else {
+                const target = input.target!;
+                const assignment = await this.assignments.findOne({ domainId: input.domainId, _id: target.assignmentId, eventId: input.eventId });
+                if (!assignment) throw new ExamNetworkConfigError('target_revision_not_found');
+                if (!assignment.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
+                const revision = assignment.revisions.find((item) => item.revision === target.revision);
+                if (!revision) throw new ExamNetworkConfigError('target_revision_not_found');
+                field = 'target';
+                reference = { id: new ObjectId(assignment._id), revision: revision.revision, fingerprint: revision.targetFingerprint };
             }
-            return doc;
-        }
-        const revision = input.expectedRevision + 1;
-        const updated = await this.configs.findOneAndUpdate(
-            { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision },
-            {
-                $set: {
+            const current = await this.configs.findOne({ domainId: input.domainId, eventId: input.eventId });
+            const now = this.now();
+            if (!current) {
+                if (input.expectedRevision !== 0) throw new ExamNetworkConfigError('revision_conflict');
+                const _id = this.idFactory();
+                const doc: ExamEventNetworkConfigDoc = {
+                    _id,
+                    domainId: input.domainId,
+                    eventId: new ObjectId(input.eventId),
+                    revision: 1,
+                    auditRef: configAuditRef(input.eventId, 1),
                     [field]: reference,
-                    revision,
-                    auditRef: configAuditRef(input.eventId, revision),
+                    createdAt: now,
+                    createdBy: input.actorUid,
                     updatedAt: now,
                     updatedBy: input.actorUid,
+                };
+                try {
+                    await this.configs.insertOne(doc);
+                } catch (error) {
+                    if (eventUniqueDuplicate(error, input.domainId, input.eventId)) throw new ExamNetworkConfigError('revision_conflict');
+                    throw error;
+                }
+                return doc;
+            }
+            const revision = input.expectedRevision + 1;
+            const updated = await this.configs.findOneAndUpdate(
+                { domainId: input.domainId, eventId: input.eventId, revision: input.expectedRevision },
+                {
+                    $set: {
+                        [field]: reference,
+                        revision,
+                        auditRef: configAuditRef(input.eventId, revision),
+                        updatedAt: now,
+                        updatedBy: input.actorUid,
+                    },
                 },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ExamNetworkConfigError('revision_conflict');
-        return updated;
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new ExamNetworkConfigError('revision_conflict');
+            return updated;
+        });
     }
 
     async assertEventSchoolChangeAllowed(domainId: string, eventId: ObjectId): Promise<void> {
@@ -900,7 +935,17 @@ export class ExamNetworkConfigService {
 export const examPolicyTemplateColl = db.collection<ExamPolicyTemplateDoc>('exam.policyTemplates');
 export const examTargetAssignmentColl = db.collection<ExamTargetAssignmentDoc>('exam.targetAssignments');
 export const examEventNetworkConfigColl = db.collection<ExamEventNetworkConfigDoc>('exam.eventNetworkConfigs');
-export const examNetworkConfigService = new ExamNetworkConfigService(examPolicyTemplateColl, examTargetAssignmentColl, examEventNetworkConfigColl);
+const domainColl = db.collection<{ _id: string }>('domain');
+const productionDomainExists: ExamDomainExistsCheck = async (domainId) =>
+    Boolean(await domainColl.findOne({ _id: domainId }, { projection: { _id: 1 } }));
+export const examNetworkConfigService = new ExamNetworkConfigService(
+    examPolicyTemplateColl,
+    examTargetAssignmentColl,
+    examEventNetworkConfigColl,
+    undefined,
+    undefined,
+    productionDomainExists,
+);
 
 export function loadExamPolicyRevisionByFrozenRef(input: {
     domainId: string;
@@ -983,6 +1028,7 @@ export function requireExamNetworkControlPlaneResolver(): ExamNetworkControlPlan
 }
 
 export async function apply(ctx: any): Promise<void> {
+    registerExamDomainExistsCheck(productionDomainExists);
     await examNetworkConfigService.ensureIndexes();
     ctx.on('domain/delete', async (domainId: string) => {
         await settleDomainCleanupOperations(domainId, [

@@ -980,30 +980,107 @@ export async function countBatchTeams(domainId: string, batchId: ObjectId): Prom
 }
 
 export async function countBatchMembers(domainId: string, batchId: ObjectId): Promise<number> {
-    const teams = await teamColl.find({ domainId, batchId, active: true }).project({ memberUids: 1 }).toArray();
-    return teams.reduce((sum, team) => sum + team.memberUids.length, 0);
+    const [row] = await teamColl
+        .aggregate<{ memberCount: number }>([
+            { $match: { domainId, batchId, active: true } },
+            {
+                $group: {
+                    _id: null,
+                    memberCount: { $sum: { $cond: [{ $isArray: '$memberUids' }, { $size: '$memberUids' }, 0] } },
+                },
+            },
+        ])
+        .toArray();
+    return row?.memberCount ?? 0;
+}
+
+export async function countBatchesStats(
+    domainId: string,
+    batchIds: ObjectId[],
+): Promise<Map<string, { teamCount: number; memberCount: number }>> {
+    const stats = new Map<string, { teamCount: number; memberCount: number }>();
+    if (!batchIds.length) return stats;
+    const rows = await teamColl
+        .aggregate<{ _id: ObjectId; teamCount: number; memberCount: number }>([
+            { $match: { domainId, batchId: { $in: batchIds }, active: true } },
+            {
+                $group: {
+                    _id: '$batchId',
+                    teamCount: { $sum: 1 },
+                    memberCount: { $sum: { $cond: [{ $isArray: '$memberUids' }, { $size: '$memberUids' }, 0] } },
+                },
+            },
+        ])
+        .toArray();
+    for (const row of rows) {
+        stats.set(row._id.toHexString(), { teamCount: row.teamCount, memberCount: row.memberCount });
+    }
+    return stats;
+}
+
+export async function getTeamsByMemberForBatches(
+    domainId: string,
+    batchIds: ObjectId[],
+    uid: number,
+): Promise<Map<string, TeamBatchTeamDoc>> {
+    const byBatch = new Map<string, TeamBatchTeamDoc>();
+    if (!batchIds.length) return byBatch;
+    const teams = await teamColl.find({ domainId, batchId: { $in: batchIds }, memberUids: uid, active: true }).toArray();
+    for (const team of teams) {
+        byBatch.set(team.batchId.toHexString(), team);
+    }
+    return byBatch;
+}
+
+export async function countPendingInvitesForBatches(
+    domainId: string,
+    batchIds: ObjectId[],
+    inviteeUid: number,
+): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (!batchIds.length) return counts;
+    const rows = await inviteColl
+        .aggregate<{ _id: ObjectId; count: number }>([
+            { $match: { domainId, batchId: { $in: batchIds }, inviteeUid, status: 'pending' } },
+            { $group: { _id: '$batchId', count: { $sum: 1 } } },
+        ])
+        .toArray();
+    for (const row of rows) {
+        counts.set(row._id.toHexString(), row.count);
+    }
+    return counts;
 }
 
 export async function listClosedBatches(domainId: string): Promise<Array<TeamBatchDoc & { teamCount: number; memberCount: number }>> {
     const batches = await batchColl.find({ domainId, status: 'closed' }).sort({ closedAt: -1, batchId: -1 }).toArray();
-    return await Promise.all(
-        batches.map(async (batch) => ({
-            ...batch,
-            teamCount: await countBatchTeams(domainId, batch.batchId),
-            memberCount: await countBatchMembers(domainId, batch.batchId),
-        })),
+    const statsByBatch = await countBatchesStats(
+        domainId,
+        batches.map((batch) => batch.batchId),
     );
+    return batches.map((batch) => {
+        const stats = statsByBatch.get(batch.batchId.toHexString());
+        return {
+            ...batch,
+            teamCount: stats?.teamCount ?? 0,
+            memberCount: stats?.memberCount ?? 0,
+        };
+    });
 }
 
 export async function listBatches(domainId: string): Promise<Array<TeamBatchDoc & { teamCount: number; memberCount: number }>> {
     const batches = await getMultiBatch(domainId).toArray();
-    return await Promise.all(
-        batches.map(async (batch) => ({
-            ...batch,
-            teamCount: await countBatchTeams(domainId, batch.batchId),
-            memberCount: await countBatchMembers(domainId, batch.batchId),
-        })),
+    const statsByBatch = await countBatchesStats(
+        domainId,
+        batches.map((batch) => batch.batchId),
     );
+    return batches.map((batch) => {
+        const stats = statsByBatch.get(batch.batchId.toHexString());
+        return {
+            ...batch,
+            teamCount: stats?.teamCount ?? 0,
+            memberCount: stats?.memberCount ?? 0,
+        };
+    });
 }
 
 function snapshotHash(batch: TeamBatchDoc, teams: TeamBatchTeamDoc[]): string {
@@ -1895,6 +1972,9 @@ global.Hydro.model.contestTeamBatch = {
     getPendingInvitesForUser,
     countBatchTeams,
     countBatchMembers,
+    countBatchesStats,
+    getTeamsByMemberForBatches,
+    countPendingInvitesForBatches,
     listBatches,
     listClosedBatches,
     checkContestReadiness,

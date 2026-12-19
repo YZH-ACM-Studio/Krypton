@@ -441,7 +441,55 @@ abstract class ExamSeatAssignmentBaseHandler extends Handler {
         });
     }
 
-    protected async sourceV2(event: ExamEventDoc, seatPlanRevision: number, liveStatus = false): Promise<AssignmentV2Source> {
+    protected async fetchV2LiveStatus(event: ExamEventDoc, endpointIds: string[]): Promise<Map<string, boolean>> {
+        if (!endpointIds.length) return new Map();
+        try {
+            const items = await preflightExamNetworkOnVigil(endpointIds);
+            return new Map(items.map((item) => [item.endpointId, item.online]));
+        } catch (error) {
+            const failure = classifyVigilBridgeFailure(error);
+            logger.warn(
+                'Exam seat assignment v2 live status unavailable event=%s stage=source reason=%s errorName=%s httpStatus=%s',
+                event._id.toHexString(),
+                failure.reason,
+                failure.errorName,
+                failure.httpStatus ?? '-',
+            );
+            return new Map();
+        }
+    }
+
+    protected async preflightV2LiveStatusForPlan(event: ExamEventDoc, seatPlan: ExamSeatPlanV2Doc): Promise<Map<string, boolean>> {
+        const domainId = String(this.domain._id);
+        if (
+            !seatPlan.schoolId ||
+            !seatPlan.schoolId.equals(event.schoolId) ||
+            !Array.isArray(seatPlan.classrooms) ||
+            !seatPlan.classrooms.length
+        ) {
+            return new Map();
+        }
+        const endpointIdsByClassroom = await Promise.all(
+            seatPlan.classrooms.map(async (classroomRef) => {
+                const candidateSet = new Set(classroomRef.candidateSeatIds);
+                const bindings = await endpointSeatBindingService.listClassroomBindings(domainId, classroomRef.classroomId);
+                return bindings.flatMap((binding) =>
+                    binding.status === 'active' && binding.endpointId && candidateSet.has(binding.sourceSeatId)
+                        ? [binding.endpointId]
+                        : [],
+                );
+            }),
+        );
+        const endpointIds = endpointIdsByClassroom.flat();
+        if (!endpointIds.length || new Set(endpointIds).size !== endpointIds.length) return new Map();
+        return this.fetchV2LiveStatus(event, endpointIds);
+    }
+
+    protected async sourceV2(
+        event: ExamEventDoc,
+        seatPlanRevision: number,
+        liveOnlineByEndpoint: ReadonlyMap<string, boolean> | null = null,
+    ): Promise<AssignmentV2Source> {
         const domainId = String(this.domain._id);
         if (event.type === 'krypton' && (await getExamContestAudienceState(event)) !== 'fixed') {
             throw new ExamSeatAssignmentError('assignment_roster_source_changed');
@@ -516,22 +564,7 @@ abstract class ExamSeatAssignmentBaseHandler extends Handler {
         const seatFacts = seatFactsByClassroom.flat();
         const endpointIds = seatFacts.flatMap((fact) => (fact.endpointId ? [fact.endpointId] : []));
         if (new Set(endpointIds).size !== endpointIds.length) throw new ExamSeatAssignmentError('assignment_endpoint_duplicate');
-        let onlineByEndpoint = new Map<string, boolean>();
-        if (liveStatus && endpointIds.length) {
-            try {
-                const items = await preflightExamNetworkOnVigil(endpointIds);
-                onlineByEndpoint = new Map(items.map((item) => [item.endpointId, item.online]));
-            } catch (error) {
-                const failure = classifyVigilBridgeFailure(error);
-                logger.warn(
-                    'Exam seat assignment v2 live status unavailable event=%s stage=source reason=%s errorName=%s httpStatus=%s',
-                    event._id.toHexString(),
-                    failure.reason,
-                    failure.errorName,
-                    failure.httpStatus ?? '-',
-                );
-            }
-        }
+        const onlineByEndpoint = liveOnlineByEndpoint ?? new Map<string, boolean>();
         return {
             seatPlan,
             roster,
@@ -929,7 +962,7 @@ class ExamSeatAssignmentCollectionHandler extends ExamSeatAssignmentBaseHandler 
                     ) {
                         throw new ExamSeatAssignmentError('assignment_v2_not_current');
                     }
-                    const source = await this.sourceV2(current, assignment.seatPlan.revision, true);
+                    const source = await this.sourceV2(current, assignment.seatPlan.revision, null);
                     this.assertCurrentV2Source(assignment, source);
                     return examSeatAssignmentService.publishRevision({
                         domainId,
@@ -961,6 +994,19 @@ class ExamSeatAssignmentCollectionHandler extends ExamSeatAssignmentBaseHandler 
                 if (action === 'generateV2') {
                     exactBody(this.request.body, ['action', 'expectedPreviousRevision', 'seatPlanRevision', 'strategy']);
                     if (!strategy || !seatPlanRevision) throw new ValidationError('seatPlanRevision');
+                    const preEvent = await this.event(eventId);
+                    this.assertWritableEvent(preEvent);
+                    const [prePlan, preLatest] = await Promise.all([
+                        examSeatPlanService.latestSeatPlanRevision(domainId, eventId),
+                        examSeatAssignmentService.latestRevision(domainId, eventId),
+                    ]);
+                    if (!prePlan || !isExamSeatPlanV2(prePlan) || prePlan.revision !== seatPlanRevision) {
+                        throw new ExamSeatAssignmentError('seat_plan_v2_not_current');
+                    }
+                    if ((preLatest?.revision || 0) !== expectedPreviousRevision) {
+                        throw new ExamSeatAssignmentError('assignment_revision_conflict');
+                    }
+                    const liveOnlineByEndpoint = await this.preflightV2LiveStatusForPlan(preEvent, prePlan);
                     created = await withExamEventBoundary(domainId, eventId, async () => {
                         const current = await this.event(eventId);
                         this.assertWritableEvent(current);
@@ -974,7 +1020,7 @@ class ExamSeatAssignmentCollectionHandler extends ExamSeatAssignmentBaseHandler 
                         if ((latest?.revision || 0) !== expectedPreviousRevision) {
                             throw new ExamSeatAssignmentError('assignment_revision_conflict');
                         }
-                        const source = await this.sourceV2(current, seatPlanRevision, true);
+                        const source = await this.sourceV2(current, seatPlanRevision, liveOnlineByEndpoint);
                         const samePlan = Boolean(
                             latest &&
                             isExamSeatAssignmentV2(latest) &&
@@ -1003,6 +1049,23 @@ class ExamSeatAssignmentCollectionHandler extends ExamSeatAssignmentBaseHandler 
                     if (!baseAssignmentRevision) throw new ValidationError('baseAssignmentRevision');
                     if (action === 'adjustV2') exactBody(this.request.body, ['action', 'baseAssignmentRevision', 'lockedUids', 'mappings']);
                     else exactBody(this.request.body, ['action', 'baseAssignmentRevision']);
+                    const preEvent = await this.event(eventId);
+                    this.assertWritableEvent(preEvent);
+                    const [preBase, preLatestPlan] = await Promise.all([
+                        examSeatAssignmentService.getRevision(domainId, eventId, baseAssignmentRevision),
+                        examSeatPlanService.latestSeatPlanRevision(domainId, eventId),
+                    ]);
+                    if (!preBase || !isExamSeatAssignmentV2(preBase)) throw new ExamSeatAssignmentError('assignment_v2_not_found');
+                    if (
+                        !preLatestPlan ||
+                        !isExamSeatPlanV2(preLatestPlan) ||
+                        !preLatestPlan._id.equals(preBase.seatPlan.seatPlanId) ||
+                        preLatestPlan.revision !== preBase.seatPlan.revision ||
+                        preLatestPlan.fingerprint !== preBase.seatPlan.fingerprint
+                    ) {
+                        throw new ExamSeatAssignmentError('seat_plan_v2_not_current');
+                    }
+                    const liveOnlineByEndpoint = await this.preflightV2LiveStatusForPlan(preEvent, preLatestPlan);
                     created = await withExamEventBoundary(domainId, eventId, async () => {
                         const current = await this.event(eventId);
                         this.assertWritableEvent(current);
@@ -1020,7 +1083,7 @@ class ExamSeatAssignmentCollectionHandler extends ExamSeatAssignmentBaseHandler 
                         ) {
                             throw new ExamSeatAssignmentError('seat_plan_v2_not_current');
                         }
-                        const source = await this.sourceV2(current, base.seatPlan.revision, true);
+                        const source = await this.sourceV2(current, base.seatPlan.revision, liveOnlineByEndpoint);
                         this.assertCurrentV2Source(base, source);
                         let lockedAssignments: ExamSeatAssignmentV2Mapping[];
                         let manualAssignments: ExamSeatAssignmentV2Mapping[];

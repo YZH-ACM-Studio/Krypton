@@ -1,8 +1,9 @@
-import { timingSafeEqual } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
+import { rename, rm } from 'node:fs/promises';
 import os from 'os';
 import { basename, dirname, resolve } from 'path';
 import { Readable } from 'stream';
-import { pipeline } from 'stream/promises';
+import { pipeline } from 'node:stream/promises';
 import { URL } from 'url';
 import {
     DeleteObjectCommand,
@@ -24,7 +25,7 @@ import Schema from 'schemastery';
 import { Context } from '../context';
 import { Logger } from '../logger';
 import { MaybeArray } from '../typeutils';
-import { hmac, streamToBuffer } from '../utils';
+import { hmac } from '../utils';
 
 const logger = new Logger('storage');
 
@@ -365,7 +366,16 @@ export class LocalStorageService {
         await ensureDir(dirname(target));
         if (typeof file === 'string') await copyFile(file, target);
         else if (Buffer.isBuffer(file)) await writeFile(target, file);
-        else await writeFile(target, await streamToBuffer(file));
+        else {
+            const tmpTarget = `${target}.tmp-${process.pid}-${randomUUID()}`;
+            try {
+                await pipeline(file, createWriteStream(tmpTarget));
+                await rename(tmpTarget, target);
+            } catch (error) {
+                await rm(tmpTarget, { force: true }).catch(() => undefined);
+                throw error;
+            }
+        }
     }
 
     async get(target: string): Promise<Readable>;

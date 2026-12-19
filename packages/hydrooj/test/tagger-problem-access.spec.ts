@@ -224,8 +224,17 @@ async function previewProgrammingTagNormalizationStub(input: any) {
 const documentStub = {
     TYPE_PROBLEM: 10,
     coll: {
-        aggregate(pipeline: unknown[]) {
+        aggregate(pipeline: Array<Record<string, any>>) {
             calls.aggregates.push(structuredClone(pipeline));
+            const isAudit = pipeline.some((stage) => stage.$project && Object.hasOwn(stage.$project, 'dataCount'));
+            if (isAudit) {
+                return cursor(
+                    listDocs.map((doc) => ({
+                        ...doc,
+                        dataCount: Array.isArray(doc.data) ? doc.data.length : 0,
+                    })),
+                );
+            }
             return cursor(aggregateRows);
         },
     },
@@ -280,7 +289,7 @@ const hydroojStub = {
     param: noopDecorator,
     PERM,
     PermissionError: TestPermissionError,
-    Types: { Any: () => ({}), String: () => ({}) },
+    Types: { Any: () => ({}), String: () => ({}), UnsignedInt: () => ({}), PositiveInt: () => ({}) },
 };
 
 async function requireAuthTokenStub(handler: any, channel: string) {
@@ -296,6 +305,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === '../lib/auth-token') return { requireAuthToken: requireAuthTokenStub };
     if (request === '../logger') return { Logger: TestLogger };
     if (request === '../model/document') return documentStub;
+    if (request === '../model/managed-problem-authoring') {
+        return { withProgrammingTagNormalizationBatch: async (_domainId: string, fn: () => Promise<unknown>) => fn() };
+    }
     if (request === '../model/problem') return problemStub;
     if (request === '../model/system') {
         return { get: (key: string) => (key === 'serviceToken.tagger.domain' ? 'system' : {}) };
@@ -417,6 +429,23 @@ beforeEach(() => {
         _problemAclLoaded: true,
     });
     installAclLoader();
+    (global as any).Hydro.model.mindmap = {
+        async getPublicSnapshot(mapIdInput: unknown, options: { actor?: unknown } = {}) {
+            const mapId = String(mapIdInput || '');
+            calls.mindmapLists.push({ mapId, options });
+            const matchedMap = mindmapMaps.find((map) => map.id === mapId && map.visibility === 'public');
+            if (!matchedMap) return null;
+            calls.mindmapFinds.push({ query: { mapId } });
+            return {
+                config: {
+                    _id: matchedMap.id,
+                    title: matchedMap.title,
+                    visibility: matchedMap.visibility,
+                },
+                nodes: mindmapDocs.filter((node) => !mapId || String(node.mapId) === mapId),
+            };
+        },
+    };
 });
 
 describe('P2.11 tagger token-user ACL preload', () => {
@@ -543,7 +572,6 @@ describe('P2.11 tagger enumeration gates and scopes', () => {
 
         expect(calls.getMulti.map(({ query }) => query)).to.deep.equal([
             { $and: [scope, { hidden: { $ne: true } }] },
-            scope,
             { $and: [scope, { tag: { $in: ['old'] }, hidden: { $ne: true } }] },
         ]);
         expect(calls.aggregates[0][0]).to.deep.equal({
@@ -551,6 +579,13 @@ describe('P2.11 tagger enumeration gates and scopes', () => {
                 domainId: 'system',
                 docType: documentStub.TYPE_PROBLEM,
                 $and: [scope, { hidden: { $ne: true } }],
+            },
+        });
+        expect(calls.aggregates[1][0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                docType: documentStub.TYPE_PROBLEM,
+                $and: [scope],
             },
         });
     });
@@ -569,8 +604,12 @@ describe('P2.11 tagger enumeration gates and scopes', () => {
 
         await handler.get();
 
-        expect(calls.getMulti[0].query).to.deep.equal({
-            'aclMutationLocks.uid': { $ne: 1 },
+        expect(calls.aggregates[0][0]).to.deep.equal({
+            $match: {
+                domainId: 'system',
+                docType: documentStub.TYPE_PROBLEM,
+                $and: [{ 'aclMutationLocks.uid': { $ne: 1 } }],
+            },
         });
     });
 
@@ -636,13 +675,15 @@ describe('auto tagger read context', () => {
         await audit.prepare();
         await audit.get();
         expect(audit.response.body.problems[0].knowledgeNodeIds).to.deep.equal([NODE_A]);
-        expect(calls.getMulti[1].projection).to.include.members(['authoringMode', 'managedAuthoring']);
+        const auditProject = calls.aggregates[0].find((stage: any) => '$project' in stage)!.$project;
+        expect(auditProject).to.include({ authoringMode: 1, managedAuthoring: 1 });
+        expect(Object.hasOwn(auditProject, 'data')).to.equal(false);
 
         const context = makeHandler('tagger_problem_context');
         await context.prepare();
         await context.get({}, 7);
         expect(context.response.body.problem.knowledgeNodeIds).to.deep.equal([NODE_A]);
-        expect(calls.getMulti[2].projection).to.include.members(['authoringMode', 'managedAuthoring']);
+        expect(calls.getMulti[1].projection).to.include.members(['authoringMode', 'managedAuthoring']);
     });
 
     it('returns only the requested public map even when another map reuses the same flat tag', async () => {

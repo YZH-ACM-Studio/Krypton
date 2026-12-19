@@ -344,11 +344,32 @@ function isTrainingDiscussionAccessError(error: unknown): boolean {
     return error instanceof TrainingNotFoundError || (error instanceof Error && error.name === 'TrainingNotFoundError');
 }
 
-export async function getVnode(domainId: string, type: number, id: string, userOrUid?: User | number) {
+interface PrefetchedVnodeMaps {
+    nodes?: Map<string, any>;
+    problems?: Record<number | string, any>;
+    contests?: Map<string, any>;
+    contestStatuses?: Map<string, any>;
+    trainings?: Map<string, any>;
+    trainingStatuses?: Map<string, any>;
+}
+
+async function resolveVnode(
+    domainId: string,
+    type: number,
+    id: string,
+    userOrUid?: User | number,
+    prefetched?: PrefetchedVnodeMaps,
+) {
     if (type === document.TYPE_PROBLEM) {
         if (typeof userOrUid !== 'object') throw new TypeError('problem discussion vnode reads require the current user');
         const problemId = Number.isSafeInteger(+id) ? +id : id;
-        const pdoc = await problem.getViewableAuthorized(domainId, problemId, userOrUid, problem.PROJECTION_LIST);
+        let pdoc;
+        if (prefetched?.problems && typeof problemId === 'number') {
+            const candidate = prefetched.problems[problemId] ?? null;
+            pdoc = candidate && candidate.docId === problemId ? candidate : null;
+        } else {
+            pdoc = await problem.getViewableAuthorized(domainId, problemId, userOrUid, problem.PROJECTION_LIST);
+        }
         if (!pdoc) throw new DiscussionNodeNotFoundError(domainId, `problem/${id}`);
         return { ...pdoc, type, id: pdoc.docId };
     }
@@ -356,14 +377,20 @@ export async function getVnode(domainId: string, type: number, id: string, userO
         if (typeof userOrUid !== 'object') throw new TypeError('training discussion vnode reads require the current user');
         if (!ObjectId.isValid(id)) throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
         const _id = new ObjectId(id);
+        const key = _id.toHexString();
         let tdoc;
-        try {
-            tdoc = await training.get(domainId, _id);
-        } catch (error) {
-            if (error instanceof TrainingNotFoundError || (error instanceof Error && error.name === 'TrainingNotFoundError')) {
-                throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
+        if (prefetched?.trainings) {
+            const loaded = prefetched.trainings.get(key);
+            tdoc = loaded ? { ...loaded } : null;
+        } else {
+            try {
+                tdoc = await training.get(domainId, _id);
+            } catch (error) {
+                if (error instanceof TrainingNotFoundError || (error instanceof Error && error.name === 'TrainingNotFoundError')) {
+                    throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
+                }
+                throw error;
             }
-            throw error;
         }
         if (!tdoc) throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
         if (!isProblemSetKind(tdoc.kind)) throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
@@ -373,7 +400,9 @@ export async function getVnode(domainId: string, type: number, id: string, userO
             if (isTrainingDiscussionAccessError(error)) throw new DiscussionNodeNotFoundError(domainId, `training/${id}`);
             throw error;
         }
-        const tsdoc = await training.getStatus(domainId, _id, userOrUid._id);
+        const tsdoc = prefetched?.trainingStatuses
+            ? prefetched.trainingStatuses.get(key)
+            : await training.getStatus(domainId, _id, userOrUid._id);
         tdoc.attend = tsdoc?.attend || tsdoc?.enroll;
         return {
             ...tdoc,
@@ -385,17 +414,39 @@ export async function getVnode(domainId: string, type: number, id: string, userO
     if (type === document.TYPE_CONTEST) {
         if (!ObjectId.isValid(id)) throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
         const _id = new ObjectId(id);
+        const key = _id.toHexString();
         let tdoc;
-        try {
-            tdoc = await contest.get(domainId, _id);
-        } catch (error) {
-            if (error instanceof ContestNotFoundError) throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
-            if (error instanceof Error && error.name === 'ContestNotFoundError') {
-                throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
+        if (prefetched?.contests) {
+            const loaded = prefetched.contests.get(key);
+            tdoc = loaded ? { ...loaded } : null;
+        } else {
+            try {
+                tdoc = await contest.get(domainId, _id);
+            } catch (error) {
+                if (error instanceof ContestNotFoundError) throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
+                if (error instanceof Error && error.name === 'ContestNotFoundError') {
+                    throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
+                }
+                throw error;
             }
-            throw error;
         }
         if (!tdoc) throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
+        const uid = typeof userOrUid === 'number' ? userOrUid : userOrUid?._id;
+        let cachedTsdoc: any;
+        let hasCachedTsdoc = false;
+        if (prefetched?.contestStatuses && uid) {
+            cachedTsdoc = prefetched.contestStatuses.get(key) ?? null;
+            hasCachedTsdoc = true;
+        }
+        const readContestStatus = async (targetUid: number) => {
+            if (hasCachedTsdoc && targetUid === uid) return cachedTsdoc;
+            const status = await contest.getStatus(domainId, _id, targetUid);
+            if (targetUid === uid) {
+                cachedTsdoc = status;
+                hasCachedTsdoc = true;
+            }
+            return status;
+        };
         if (tdoc.setConfig) {
             if (typeof userOrUid !== 'object') throw new TypeError('Problem set discussion requires the current user');
             const manager = isSetManager(tdoc, userOrUid);
@@ -413,7 +464,7 @@ export async function getVnode(domainId: string, type: number, id: string, userO
                 || !await contest.studentRecordHitsContestScope(domainId, userOrUid._id, tdoc))) {
                 throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
             }
-            if (!manager && tdoc._code && !(await contest.getStatus(domainId, _id, userOrUid._id))?.attend) {
+            if (!manager && tdoc._code && !(await readContestStatus(userOrUid._id))?.attend) {
                 throw new DiscussionNodeNotFoundError(domainId, `contest/${id}`);
             }
             tdoc = await projectCurrentSetTdoc(tdoc, userOrUid._id, manager);
@@ -433,9 +484,8 @@ export async function getVnode(domainId: string, type: number, id: string, userO
                 throw error;
             }
         }
-        const uid = typeof userOrUid === 'number' ? userOrUid : userOrUid?._id;
         if (uid) {
-            const tsdoc = await contest.getStatus(domainId, _id, uid);
+            const tsdoc = await readContestStatus(uid);
             tdoc.attend = tsdoc?.attend || tsdoc?.enroll;
         }
         return {
@@ -445,13 +495,18 @@ export async function getVnode(domainId: string, type: number, id: string, userO
             hidden: false,
         };
     }
+    const ndoc = prefetched?.nodes ? prefetched.nodes.get(id) : await getNode(domainId, id);
     return {
         title: id,
-        ...(await getNode(domainId, id)),
+        ...(ndoc || {}),
         type,
         id,
         owner: 1,
     };
+}
+
+export async function getVnode(domainId: string, type: number, id: string, userOrUid?: User | number) {
+    return resolveVnode(domainId, type, id, userOrUid);
 }
 
 export function getNodes(domainId: string) {
@@ -460,10 +515,91 @@ export function getNodes(domainId: string) {
 
 export async function getListVnodes(domainId: string, ddocs: any, user: User) {
     const res = {};
+    const uniqueByKey = new Map<string, DiscussionDoc>();
+    const nodeIds: string[] = [];
+    const problemIds: number[] = [];
+    const contestIds: ObjectId[] = [];
+    const trainingIds: ObjectId[] = [];
+    for (const ddoc of ddocs as DiscussionDoc[]) {
+        const parentKey = `${ddoc.parentType}:${String(ddoc.parentId)}`;
+        if (uniqueByKey.has(parentKey)) continue;
+        uniqueByKey.set(parentKey, ddoc);
+        const idStr = String(ddoc.parentId);
+        if (ddoc.parentType === document.TYPE_PROBLEM) {
+            const numeric = +idStr;
+            if (Number.isSafeInteger(numeric)) problemIds.push(numeric);
+        } else if (ddoc.parentType === document.TYPE_CONTEST) {
+            if (ObjectId.isValid(idStr)) contestIds.push(new ObjectId(idStr));
+        } else if (ddoc.parentType === document.TYPE_TRAINING) {
+            if (ObjectId.isValid(idStr)) trainingIds.push(new ObjectId(idStr));
+        } else {
+            nodeIds.push(idStr);
+        }
+    }
+    const prefetched: PrefetchedVnodeMaps = {};
+    const prefetchTasks: Promise<unknown>[] = [];
+    if (nodeIds.length && typeof document.getMulti === 'function') {
+        prefetchTasks.push(
+            document
+                .getMulti(domainId, document.TYPE_DISCUSSION_NODE, { docId: { $in: nodeIds } })
+                .toArray()
+                .then((docs) => {
+                    prefetched.nodes = new Map(docs.map((doc) => [String(doc.docId), doc]));
+                }),
+        );
+    }
+    if (problemIds.length && typeof problem.getListViewableAuthorized === 'function') {
+        prefetchTasks.push(
+            problem.getListViewableAuthorized(domainId, problemIds, user, problem.PROJECTION_LIST, false, true).then((pdict) => {
+                prefetched.problems = pdict;
+            }),
+        );
+    }
+    if (contestIds.length && typeof contest.getMulti === 'function') {
+        prefetchTasks.push(
+            contest
+                .getMulti(domainId, { docId: { $in: contestIds } })
+                .toArray()
+                .then((docs) => {
+                    prefetched.contests = new Map(docs.map((doc) => [doc.docId.toHexString(), doc]));
+                }),
+        );
+        if (user?._id && typeof contest.getMultiStatus === 'function') {
+            prefetchTasks.push(
+                contest
+                    .getMultiStatus(domainId, { docId: { $in: contestIds }, uid: user._id })
+                    .toArray()
+                    .then((statuses) => {
+                        prefetched.contestStatuses = new Map(statuses.map((status) => [status.docId.toHexString(), status]));
+                    }),
+            );
+        }
+    }
+    if (trainingIds.length && typeof training.getMulti === 'function') {
+        prefetchTasks.push(
+            training
+                .getMulti(domainId, { docId: { $in: trainingIds } })
+                .toArray()
+                .then((docs) => {
+                    prefetched.trainings = new Map(docs.map((doc) => [doc.docId.toHexString(), doc]));
+                }),
+        );
+        if (user?._id && typeof training.getMultiStatus === 'function') {
+            prefetchTasks.push(
+                training
+                    .getMultiStatus(domainId, { docId: { $in: trainingIds }, uid: user._id })
+                    .toArray()
+                    .then((statuses) => {
+                        prefetched.trainingStatuses = new Map(statuses.map((status) => [status.docId.toHexString(), status]));
+                    }),
+            );
+        }
+    }
+    await Promise.all(prefetchTasks);
     async function task(ddoc: DiscussionDoc) {
         let vnode;
         try {
-            vnode = await getVnode(domainId, ddoc.parentType, ddoc.parentId.toString(), user);
+            vnode = await resolveVnode(domainId, ddoc.parentType, ddoc.parentId.toString(), user, prefetched);
         } catch (error) {
             if (error instanceof DiscussionNodeNotFoundError) return;
             throw error;
@@ -478,7 +614,7 @@ export async function getListVnodes(domainId: string, ddocs: any, user: User) {
         if (!checkVNodeVisibility(ddoc.parentType, vnode, user)) return;
         res[ddoc.parentType][ddoc.parentId] = vnode;
     }
-    await Promise.all(ddocs.map((ddoc) => task(ddoc)));
+    await Promise.all([...uniqueByKey.values()].map((ddoc) => task(ddoc)));
     return res;
 }
 
@@ -586,6 +722,10 @@ export function apply(ctx: Context) {
             .toArray();
         return await document.coll.updateMany({ _id: { $in: dids } }, { $set: { hidden: result.hidden } });
     });
+    return (ctx.db || db).ensureIndexes(
+        coll,
+        { key: { domainId: 1, docId: 1, time: -1 }, name: 'basic' },
+    );
 }
 
 global.Hydro.model.discussion = {

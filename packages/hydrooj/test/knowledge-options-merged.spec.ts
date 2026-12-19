@@ -24,6 +24,7 @@ interface MindmapNodeFixture {
     topic: string;
     tags: string[];
     courseVisibility?: 'public' | 'hidden';
+    ownerUids?: number[];
 }
 
 interface KnowledgeOption {
@@ -237,8 +238,9 @@ interface MindmapTestHooks {
         nodeIds: unknown,
         options?: unknown,
     ) => Promise<{ mapId: unknown; mapTitle: string; nodeIds: unknown[]; nodePaths: unknown[]; tags: string[] }>;
+    getMergedMap?: () => Promise<unknown>;
     listPublicMaps?: () => Promise<unknown[]>;
-    getPublicSnapshot?: (id: unknown) => Promise<{ config: object; nodes: object[] } | null>;
+    getPublicSnapshot?: (id?: unknown, options?: { includeHiddenCourses?: boolean }) => Promise<{ config: object; nodes: object[] } | null>;
 }
 
 function mindmapModel(): { mindmap?: MindmapTestHooks } {
@@ -372,6 +374,7 @@ function mergedTree(): MindmapNodeFixture[] {
             topic: '程序设计基础(I)',
             tags: ['基础'],
             courseVisibility: 'public',
+            ownerUids: [],
         },
         { _id: arrayNodeId, mapId: mergedMapId, parentId: basicCourseId, topic: '六、数组', tags: ['数组'] },
         { _id: vectorNodeId, mapId: mergedMapId, parentId: arrayNodeId, topic: '一维数组', tags: ['一维数组'] },
@@ -383,6 +386,7 @@ function mergedTree(): MindmapNodeFixture[] {
             topic: '操作系统',
             tags: [],
             courseVisibility: 'public',
+            ownerUids: [],
         },
         { _id: processNodeId, mapId: mergedMapId, parentId: osCourseId, topic: '进程', tags: ['进程'] },
         {
@@ -392,6 +396,7 @@ function mergedTree(): MindmapNodeFixture[] {
             topic: '面向对象程序设计',
             tags: ['面向对象'],
             courseVisibility: 'hidden',
+            ownerUids: [],
         },
         { _id: classNodeId, mapId: mergedMapId, parentId: hiddenCourseId, topic: '类与对象', tags: ['类'] },
         { _id: blankHiddenId, mapId: mergedMapId, parentId: hiddenCourseId, topic: '无标签隐藏', tags: [] },
@@ -402,6 +407,44 @@ describe('merged knowledge options', () => {
     beforeEach(() => {
         mindmapMaps = [{ _id: mergedMapId, title: '知识图谱', rootNodeId: mergedRootId, visibility: 'public' }];
         mindmapNodes = mergedTree();
+        const getMergedMap = async () => {
+            if (mindmapMaps.length !== 1 || mindmapMaps[0].visibility !== 'public') {
+                throw new Error('mindmap not merged');
+            }
+            return { ...mindmapMaps[0], updatedAt: new Date('2026-07-20T00:00:00.000Z') };
+        };
+        mindmapModel().mindmap = {
+            getMergedMap,
+            async listPublicMaps() {
+                return [await getMergedMap()];
+            },
+            async getPublicSnapshot(id?: unknown, options?: { includeHiddenCourses?: boolean }) {
+                const map = await getMergedMap();
+                if (id instanceof ObjectId && !map._id.equals(id)) return null;
+                if (typeof id === 'string' && id && map._id.toHexString() !== id) return null;
+                const nodes = mindmapNodes.filter((node) => node.mapId.equals(map._id));
+                if (options?.includeHiddenCourses) return { config: map, nodes };
+                const byParent = new Map<string, string[]>();
+                for (const node of nodes) {
+                    if (!node.parentId) continue;
+                    const key = node.parentId.toHexString();
+                    const list = byParent.get(key) || [];
+                    list.push(node._id.toHexString());
+                    byParent.set(key, list);
+                }
+                const hidden = new Set<string>();
+                for (const node of nodes) {
+                    if (!node.parentId?.equals(map.rootNodeId) || node.courseVisibility === 'public') continue;
+                    const queue = [node._id.toHexString()];
+                    for (const cur of queue) {
+                        if (hidden.has(cur)) continue;
+                        hidden.add(cur);
+                        queue.push(...(byParent.get(cur) || []));
+                    }
+                }
+                return { config: map, nodes: nodes.filter((node) => !hidden.has(node._id.toHexString())) };
+            },
+        };
     });
 
     it('labels a node from its course and does not start with the merged root', async () => {
@@ -438,6 +481,7 @@ describe('merged knowledge options', () => {
 
     it('resolves allowSolePublicMap to the single public map', async () => {
         mindmapModel().mindmap = {
+            ...mindmapModel().mindmap,
             async materialize(mapId: unknown) {
                 return { mapId, mapTitle: '知识图谱', nodeIds: [], nodePaths: [], tags: [] };
             },

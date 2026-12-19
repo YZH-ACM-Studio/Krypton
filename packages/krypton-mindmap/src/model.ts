@@ -2,7 +2,7 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, NotFoundError, ObjectId, PRIV, PrivilegeError, db } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
 import type { ClientSession } from 'mongodb';
-import { canEditCourseSubtree, courseNodeInTree, type CourseNodeView, type MindmapActor } from './course-nodes';
+import { canEditCourseSubtree, canSeeCourseNode, courseNodeInTree, type CourseNodeView, type MindmapActor } from './course-nodes';
 import { getMergedMap, mapsColl, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
 import type { KnowledgeMapDoc, MindmapMaterializeOptions, MindmapMaterializeResult, MindmapNode, MindmapPathVersion } from './types';
@@ -536,19 +536,166 @@ export async function getPublicKnowledgeMap(id: ObjectId | string): Promise<Know
     return await getKnowledgeMap(id);
 }
 
-export async function getPublicKnowledgeMapSnapshot(id: ObjectId | string): Promise<{ config: KnowledgeMapDoc; nodes: MindmapNode[] } | null> {
+export interface MindmapSnapshotStamp {
+    mapId: string;
+    mapUpdatedAtMs: number;
+    nodeCount: number;
+    maxNodeUpdatedAtMs: number;
+    latestNodeId: string | null;
+}
+
+export interface MindmapSnapshotOptions {
+    actor?: MindmapActor | null;
+    includeHiddenCourses?: boolean;
+    withStamp?: boolean;
+    cachedSnapshot?: {
+        config: KnowledgeMapDoc;
+        nodes: MindmapNode[];
+        stamp: MindmapSnapshotStamp;
+    };
+}
+
+export interface MindmapMaterializeSnapshot {
+    config: KnowledgeMapDoc;
+    nodes: MindmapNode[];
+    byId?: ReadonlyMap<string, MindmapNode>;
+}
+
+function sameSnapshotStamp(left: MindmapSnapshotStamp, right: MindmapSnapshotStamp): boolean {
+    return (
+        left.mapId === right.mapId &&
+        left.mapUpdatedAtMs === right.mapUpdatedAtMs &&
+        left.nodeCount === right.nodeCount &&
+        left.maxNodeUpdatedAtMs === right.maxNodeUpdatedAtMs &&
+        left.latestNodeId === right.latestNodeId
+    );
+}
+
+function computeSnapshotStamp(map: KnowledgeMapDoc, nodes: readonly MindmapNode[]): MindmapSnapshotStamp {
+    let maxNodeUpdatedAtMs = 0;
+    let latestNodeId: string | null = null;
+    for (const node of nodes) {
+        const updatedAtMs = node.updatedAt instanceof Date ? node.updatedAt.getTime() : 0;
+        const idHex = node._id.toHexString();
+        if (
+            latestNodeId === null ||
+            updatedAtMs > maxNodeUpdatedAtMs ||
+            (updatedAtMs === maxNodeUpdatedAtMs && idHex > latestNodeId)
+        ) {
+            maxNodeUpdatedAtMs = updatedAtMs;
+            latestNodeId = idHex;
+        }
+    }
+    return {
+        mapId: map._id.toHexString(),
+        mapUpdatedAtMs: map.updatedAt.getTime(),
+        nodeCount: nodes.length,
+        maxNodeUpdatedAtMs,
+        latestNodeId,
+    };
+}
+
+export async function getLiveMindmapStamp(): Promise<{ map: KnowledgeMapDoc; stamp: MindmapSnapshotStamp }> {
     const map = await getMergedMap();
-    const mapId = objectId(id, 'mapId');
-    if (!sameId(map._id, mapId)) return null;
+    const [nodeCount, latestRows] = await Promise.all([
+        nodesColl.countDocuments({ mapId: map._id }),
+        nodesColl
+            .find({ mapId: map._id })
+            .sort({ updatedAt: -1, _id: -1 })
+            .limit(1)
+            .project<{ _id: ObjectId; updatedAt?: Date }>({ _id: 1, updatedAt: 1 })
+            .toArray(),
+    ]);
+    const latest = latestRows[0];
+    const maxNodeUpdatedAtMs = latest?.updatedAt instanceof Date ? latest.updatedAt.getTime() : 0;
+    const latestNodeId = latest?._id instanceof ObjectId ? latest._id.toHexString() : latest?._id ? String(latest._id) : null;
+    return {
+        map,
+        stamp: {
+            mapId: map._id.toHexString(),
+            mapUpdatedAtMs: map.updatedAt.getTime(),
+            nodeCount,
+            maxNodeUpdatedAtMs,
+            latestNodeId,
+        },
+    };
+}
+
+function assertCourseNodeInvariants(map: KnowledgeMapDoc, nodes: MindmapNode[]): Map<string, CourseNodeView> {
+    const courses = new Map<string, CourseNodeView>();
+    for (const node of nodes) {
+        if (sameId(node.parentId, map.rootNodeId)) {
+            if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
+                conflict(localizedErrorText`课程节点缺少公开状态`, 'course-visibility-missing');
+            }
+            if (
+                !Array.isArray(node.ownerUids) ||
+                node.ownerUids.some((uid) => typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid < 1)
+            ) {
+                conflict(localizedErrorText`课程节点缺少负责教师`, 'course-owners-invalid');
+            }
+            courses.set(node._id.toHexString(), {
+                id: node._id.toHexString(),
+                title: node.topic,
+                order: node.order,
+                visibility: node.courseVisibility,
+                ownerUids: [...node.ownerUids],
+            });
+        } else if (Object.hasOwn(node, 'courseVisibility') || Object.hasOwn(node, 'ownerUids')) {
+            conflict(localizedErrorText`非课程节点不能包含课程属性`, 'non-course-metadata');
+        }
+    }
+    return courses;
+}
+
+export async function getPublicKnowledgeMapSnapshot(
+    id?: ObjectId | string | null,
+    options: MindmapSnapshotOptions = {},
+): Promise<{ config: KnowledgeMapDoc; nodes: MindmapNode[]; stamp?: MindmapSnapshotStamp; reused?: boolean } | null> {
+    let map: KnowledgeMapDoc;
+    if (options.cachedSnapshot && options.includeHiddenCourses) {
+        const live = await getLiveMindmapStamp();
+        map = live.map;
+        if (id !== undefined && id !== null && id !== '') {
+            const mapId = objectId(id, 'mapId');
+            if (!sameId(map._id, mapId)) return null;
+        }
+        if (sameSnapshotStamp(live.stamp, options.cachedSnapshot.stamp)) {
+            return {
+                config: options.cachedSnapshot.config,
+                nodes: options.cachedSnapshot.nodes,
+                stamp: options.cachedSnapshot.stamp,
+                reused: true,
+            };
+        }
+    } else {
+        map = await getMergedMap();
+        if (id !== undefined && id !== null && id !== '') {
+            const mapId = objectId(id, 'mapId');
+            if (!sameId(map._id, mapId)) return null;
+        }
+    }
     const nodes = await nodesColl.find({ mapId: map._id }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
     const { children } = indexMapTree(map, nodes);
-    const hidden = new Set<string>();
-    for (const node of nodes) {
-        if (!sameId(node.parentId, map.rootNodeId) || node.courseVisibility === 'public') continue;
-        for (const descendant of descendantsOf(node._id.toHexString(), children)) hidden.add(descendant);
+    const courses = assertCourseNodeInvariants(map, nodes);
+    const stamp = options.withStamp || options.cachedSnapshot ? computeSnapshotStamp(map, nodes) : undefined;
+    if (options.includeHiddenCourses) {
+        return { config: map, nodes, ...(stamp ? { stamp, reused: false } : {}) };
     }
-    return { config: map, nodes: nodes.filter((node) => !hidden.has(node._id.toHexString())) };
+    const actor = options.actor ?? null;
+    const hidden = new Set<string>();
+    for (const course of courses.values()) {
+        if (canSeeCourseNode(actor, course)) continue;
+        for (const descendant of descendantsOf(course.id, children)) hidden.add(descendant);
+    }
+    return {
+        config: map,
+        nodes: nodes.filter((node) => !hidden.has(node._id.toHexString())),
+        ...(stamp ? { stamp, reused: false } : {}),
+    };
 }
+
+export const getActorKnowledgeMapSnapshot = getPublicKnowledgeMapSnapshot;
 
 export async function getKnowledgeMapUsage(id: ObjectId | string): Promise<KnowledgeMapUsage> {
     const map = await getMergedMap();
@@ -671,7 +818,7 @@ function normalizeMaterializeNodeIds(nodeIds: unknown, required: boolean, field:
     return [...new Set(normalized)].sort();
 }
 
-function buildMaterializePath(node: MindmapNode, byId: Map<string, MindmapNode>, expectedRootNodeId: ObjectId): MindmapNode[] {
+function buildMaterializePath(node: MindmapNode, byId: ReadonlyMap<string, MindmapNode>, expectedRootNodeId: ObjectId): MindmapNode[] {
     const path: MindmapNode[] = [];
     const visited = new Set<string>();
     let current: MindmapNode | undefined = node;
@@ -700,15 +847,23 @@ function buildMaterializePath(node: MindmapNode, byId: Map<string, MindmapNode>,
 export async function materialize(
     mapIdInput: unknown,
     nodeIdsInput: unknown,
-    options: MindmapMaterializeOptions = {},
+    options: MindmapMaterializeOptions & { snapshot?: MindmapMaterializeSnapshot } = {},
 ): Promise<MindmapMaterializeResult> {
     const field = options.field === 'mindmapNodeIds' ? 'mindmapNodeIds' : 'knowledgeNodeIds';
     const mapId = normalizeMaterializeMapId(mapIdInput);
-    const map = await getMergedMap();
-    if (!sameId(map._id, mapId)) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
+    let map: KnowledgeMapDoc;
+    let byId: ReadonlyMap<string, MindmapNode>;
+    if (options.snapshot) {
+        map = options.snapshot.config;
+        if (!sameId(map._id, mapId)) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
+        byId = options.snapshot.byId ?? new Map(options.snapshot.nodes.map((node) => [node._id.toHexString(), node]));
+    } else {
+        map = await getMergedMap();
+        if (!sameId(map._id, mapId)) conflict(localizedErrorText`所属导图已删除`, 'map-missing');
+        const nodes = await nodesColl.find({ mapId: map._id }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
+        byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
+    }
     const nodeIds = normalizeMaterializeNodeIds(nodeIdsInput, options.required === true, field);
-    const nodes = await nodesColl.find({ mapId: map._id }).sort({ parentId: 1, order: 1, _id: 1 }).toArray();
-    const byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
     if (nodeIds.length && nodeIds.some((id) => !byId.has(id))) {
         conflict(localizedErrorText`所选知识节点已删除或不属于指定导图`, 'selection-not-in-map');
     }

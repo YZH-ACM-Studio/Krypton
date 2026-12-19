@@ -4,7 +4,7 @@ import { gte } from 'semver';
 import { ParseEntry } from 'shell-quote';
 import { STATUS } from '@hydrooj/common';
 import * as sysinfo from '@hydrooj/utils/lib/sysinfo';
-import { getConfig } from './config';
+import { getConfig, onConfigChange } from './config';
 import { FormatError, SystemError } from './error';
 import { Logger } from './log';
 import client from './sandbox/client';
@@ -212,7 +212,23 @@ export async function get(fileId: string, dest?: string) {
     return await client.getFile(fileId, dest);
 }
 
-const queue = new PQueue({ concurrency: getConfig('concurrency') || getConfig('parallelism') });
+function resolveSandboxConcurrency(): number {
+    const raw = getConfig('concurrency') || getConfig('parallelism') || 1;
+    const numeric = typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw);
+    return Number.isFinite(numeric) ? Math.max(1, numeric) : 1;
+}
+
+const queue = new PQueue({ concurrency: resolveSandboxConcurrency() });
+
+export function getSandboxConcurrency(): number {
+    return queue.concurrency;
+}
+
+if (typeof onConfigChange === 'function') {
+    onConfigChange(() => {
+        queue.concurrency = resolveSandboxConcurrency();
+    });
+}
 
 export function runQueued(
     execute: Parameter[],

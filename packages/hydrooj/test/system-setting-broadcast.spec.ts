@@ -114,6 +114,7 @@ let builtinHost: { apply: (ctx: unknown) => Promise<void> | void };
 let compilerVersionCalls = 0;
 let setConcurrencyCalls: number[] = [];
 let builtinParallelism = 2;
+const builtinConfigListeners = new Set<() => void>();
 
 const decorator = () => () => undefined;
 
@@ -217,6 +218,12 @@ try {
                         if (key === 'tmp_dir') return '/tmp/hydro-test';
                         return undefined;
                     },
+                    onConfigChange(fn: () => void) {
+                        builtinConfigListeners.add(fn);
+                        return () => {
+                            builtinConfigListeners.delete(fn);
+                        };
+                    },
                 };
             }
         }
@@ -297,6 +304,7 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
         compilerVersionCalls = 0;
         setConcurrencyCalls = [];
         builtinParallelism = 2;
+        builtinConfigListeners.clear();
         judgeSends = [];
         disposers = [];
 
@@ -477,9 +485,13 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
         assert.equal(worker0.get('demo'), 'v2');
         assert.equal(worker1.get('demo'), 'v2', 'peer worker must synchronize config from broadcast');
 
-        // Builtin host also reacts to config broadcast by refreshing concurrency and compiler info.
+        // Builtin host must not racily call setConcurrency on raw system/setting before loader reloads config;
+        // concurrency and compiler info refresh once config-change notification fires after overrideConfig.
         builtinParallelism = 4;
         bus.broadcast('system/setting', { config: 'parallelism: 4\n' });
+        assert.deepEqual(setConcurrencyCalls, []);
+        assert.equal(compilerVersionCalls, 0);
+        for (const listener of [...builtinConfigListeners]) listener();
         assert.deepEqual(setConcurrencyCalls, [4]);
         assert.equal(compilerVersionCalls, 1);
 

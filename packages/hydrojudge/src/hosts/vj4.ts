@@ -13,6 +13,9 @@ import { Session } from '../interface';
 import log from '../log';
 import { JudgeTask } from '../task';
 import { pipeRequest } from '../utils';
+import { extractSid, mergeCookieHeader } from './cookie';
+
+export { extractSid, mergeCookieHeader } from './cookie';
 
 function removeNixPath(text: string) {
     return text.replace(/\/nix\/store\/[a-z0-9]{32}-/g, '/nix/');
@@ -23,7 +26,7 @@ const langs = parseLang(fs.readFileSync(process.env.VJ4_LANGS || findFileSync('@
 export default class VJ4 implements Session {
     config: any;
     progress = 0;
-    ws: WebSocket;
+    ws: WebSocket | null = null;
     private retryTimer: NodeJS.Timeout | null = null;
     private cookieInterval: NodeJS.Timeout | null = null;
     private disposed = false;
@@ -123,7 +126,9 @@ export default class VJ4 implements Session {
         await this.ensureLogin();
         if (this.cookieInterval) clearInterval(this.cookieInterval);
         this.cookieInterval = setInterval(() => {
-            this.get('judge/noop').catch((e) => log.error(e));
+            this.get('judge/noop')
+                .then((res) => this.updateCookieFromHeaders(res?.headers))
+                .catch((e) => log.error(e));
         }, 30000000);
     }
 
@@ -198,8 +203,15 @@ export default class VJ4 implements Session {
     }
 
     async consume(queue: PQueue<any>) {
+        if (this.disposed) return;
         log.info('正在连接 %sjudge/consume-conn', this.config.server_url);
         const res = await this.get('judge/consume-conn/info');
+        if (this.disposed) return;
+        if (res?.headers?.['set-cookie']) await this.updateCookieFromHeaders(res.headers);
+        if (this.disposed) return;
+        if (!extractSid(this.config.cookie)) {
+            throw new Error(`[${this.config.host}] Missing or malformed sid cookie`);
+        }
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
@@ -209,6 +221,7 @@ export default class VJ4 implements Session {
         });
         this.ws = ws;
         ws.on('message', (data) => {
+            if (this.disposed || this.ws !== ws) return;
             const request = JSON.parse(data.toString());
             if (!request.event) {
                 request.domainId = request.domain_id;
@@ -223,9 +236,13 @@ export default class VJ4 implements Session {
         await new Promise<void>((resolve, reject) => {
             let opened = false;
             const handleDisconnect = (err?: unknown) => {
+                const isCurrent = this.ws === ws;
+                if (isCurrent) {
+                    this.ws = null;
+                }
                 if (!opened) {
                     reject(err instanceof Error ? err : new Error('WebSocket closed before opening'));
-                } else {
+                } else if (isCurrent) {
                     this.scheduleRetry(queue);
                 }
             };
@@ -238,15 +255,36 @@ export default class VJ4 implements Session {
                 handleDisconnect(e);
             });
             ws.once('open', () => {
+                if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                    try {
+                        ws.close();
+                    } catch {
+                        /* ignore */
+                    }
+                    resolve();
+                    return;
+                }
                 opened = true;
                 resolve();
             });
         });
-        log.info(`[${this.config.host}] 已连接`);
+        if (!this.disposed && this.ws === ws) {
+            log.info(`[${this.config.host}] 已连接`);
+        }
     }
 
-    async setCookie(cookie: string) {
-        this.config.cookie = cookie;
+    async setCookie(cookie: string | string[]) {
+        if (Array.isArray(cookie)) this.config.cookie = mergeCookieHeader('', cookie);
+        else this.config.cookie = typeof cookie === 'string' ? cookie : '';
+    }
+
+    private async updateCookieFromHeaders(headers?: Record<string, any>) {
+        const setCookie = headers?.['set-cookie'];
+        if (!setCookie || (Array.isArray(setCookie) && !setCookie.length)) return;
+        const merged = mergeCookieHeader(this.config.cookie, setCookie);
+        if (merged !== this.config.cookie) {
+            await this.setCookie(merged);
+        }
     }
 
     async login() {
@@ -258,12 +296,18 @@ export default class VJ4 implements Session {
         })
             .redirects(0)
             .ok((i) => i.status === 302);
-        await this.setCookie(res.headers['set-cookie']);
+        await this.setCookie(mergeCookieHeader('', res.headers?.['set-cookie']));
     }
 
     async ensureLogin() {
+        if (!extractSid(this.config.cookie)) {
+            await this.login();
+            return;
+        }
         try {
-            await this.get('/judge/noop');
+            const res = await this.get('/judge/noop');
+            await this.updateCookieFromHeaders(res?.headers);
+            if (!extractSid(this.config.cookie)) await this.login();
         } catch (e) {
             await this.login();
         }
@@ -331,9 +375,14 @@ export default class VJ4 implements Session {
 
     async retry(queue: PQueue<any>) {
         if (this.disposed) return;
-        this.consume(queue).catch(() => {
+        try {
+            await this.ensureLogin();
+            if (this.disposed) return;
+            await this.consume(queue);
+        } catch (e) {
+            log.error(`[${this.config.host}] 重连失败:`, e);
             this.scheduleRetry(queue);
-        });
+        }
     }
 
     dispose() {
@@ -346,6 +395,8 @@ export default class VJ4 implements Session {
             clearInterval(this.cookieInterval);
             this.cookieInterval = null;
         }
-        this.ws?.close?.();
+        const ws = this.ws;
+        this.ws = null;
+        ws?.close?.();
     }
 }

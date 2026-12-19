@@ -61,7 +61,12 @@ async function daemon() {
         hosts[i] = _hosts[i].type === 'vj4' ? new Vj4Host(_hosts[i]) : new HydroHost(_hosts[i]);
         await hosts[i].init();
     }
-    for (const i in hosts) hosts[i].consume(queue);
+    for (const i in hosts) {
+        hosts[i].consume(queue).catch((e) => {
+            log.error(`[${hosts[i].config.host}] 初始连接失败:`, e);
+            hosts[i].retry(queue);
+        });
+    }
 }
 
 if (require.main === module) daemon();

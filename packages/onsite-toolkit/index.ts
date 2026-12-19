@@ -43,9 +43,12 @@ declare module 'hydrooj' {
     }
 }
 const coll = db.collection('iplogin');
-const ipLoginCache = new LRUCache<string, IpLoginInfo>({ max: 1000, ttl: 60 * 1000 });
+const IP_LOGIN_MISS = Symbol('ipLoginMiss');
+type IpLoginCacheEntry = IpLoginInfo | typeof IP_LOGIN_MISS;
+const ipLoginCache = new LRUCache<string, IpLoginCacheEntry>({ max: 1000, ttl: 60 * 1000 });
 
 function normalizeIp(ip: string) {
+    if (!ip) return '';
     if (ip.startsWith('::ffff:')) return ip.slice(7);
     return ip;
 }
@@ -78,23 +81,31 @@ export const Config = Schema.object({
 export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     if (config.ipLogin) {
         ctx.on('handler/init', async (that) => {
-            const iplogin = ipLoginCache.get(normalizeIp(that.request.ip)) || (await coll.findOne({ _id: normalizeIp(that.request.ip) }));
-            if (!iplogin) {
-                if (that.session.ipLoggedIn && that.session.ipLoggedIn !== normalizeIp(that.request.ip)) {
-                    that.session.uid = 0;
-                    that.session.user = await UserModel.getById(that.domain._id, 0);
+            const ip = normalizeIp(that.request.ip);
+            let cached = ipLoginCache.get(ip);
+            if (cached === undefined) {
+                const doc = await coll.findOne({ _id: ip });
+                cached = doc ?? IP_LOGIN_MISS;
+                ipLoginCache.set(ip, cached);
+            }
+            if (cached === IP_LOGIN_MISS) {
+                if (that.session.ipLoggedIn && normalizeIp(String(that.session.ipLoggedIn)) !== ip) {
+                    if (that.session.uid !== 0) that.session.uid = 0;
+                    that.session.ipLoggedIn = '';
+                    const guest = await UserModel.getById(that.domain._id, 0);
+                    that.user = guest ? await guest.private() : guest;
                 }
                 return;
             }
-            ipLoginCache.set(normalizeIp(that.request.ip), iplogin);
-            that.user = await UserModel.getById(that.domain._id, iplogin.uid);
-            if (!that.user) {
-                that.user = await UserModel.getById(that.domain._id, 0);
-                throw new ForbiddenError(localizedErrorText`User ${iplogin.uid} not found`);
+            const user = await UserModel.getById(that.domain._id, cached.uid);
+            if (!user) {
+                const guest = await UserModel.getById(that.domain._id, 0);
+                that.user = guest ? await guest.private() : guest;
+                throw new ForbiddenError(localizedErrorText`User ${cached.uid} not found`);
             }
-            that.session.ipLoggedIn = that.request.ip;
-            that.session.uid = iplogin.uid;
-            that.session.user = that.user;
+            that.user = await user.private();
+            if (that.session.ipLoggedIn !== ip) that.session.ipLoggedIn = ip;
+            if (that.session.uid !== cached.uid) that.session.uid = cached.uid;
         });
     }
 
@@ -420,7 +431,11 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
                     await ContestModel.setStatus('system', tdoc.docId, team._id, { unrank: !line.rank });
                 }
             }
-            if (line.ip) await coll.updateOne({ _id: normalizeIp(line.ip) }, { $set: { uid: team._id } }, { upsert: true });
+            if (line.ip) {
+                const normalized = normalizeIp(line.ip);
+                await coll.updateOne({ _id: normalized }, { $set: { uid: team._id } }, { upsert: true });
+                ipLoginCache.delete(normalized);
+            }
         }
     };
 
@@ -437,7 +452,9 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
                 console.warn(`User ${seat} not found`);
                 continue;
             }
-            await coll.updateOne({ _id: normalizeIp(ip) }, { $set: { uid: user._id } }, { upsert: true });
+            const normalized = normalizeIp(ip);
+            await coll.updateOne({ _id: normalized }, { $set: { uid: user._id } }, { upsert: true });
+            ipLoginCache.delete(normalized);
         }
     };
 

@@ -265,6 +265,7 @@ export async function ensureIndexes(force = false): Promise<void> {
         }),
 
         ensureIndexSafe(bindTokensColl, { domainId: 1, studentRecordId: 1 }),
+        ensureIndexSafe(bindTokensColl, { domainId: 1, createdAt: -1 }, { name: 'domainId_1_createdAt_-1' }),
         ensureIndexSafe(bindTokensColl, { used: 1, expiresAt: 1 }),
 
         ensureIndexSafe(bindingRequestsColl, { domainId: 1, status: 1, createdAt: -1 }),

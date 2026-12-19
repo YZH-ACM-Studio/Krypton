@@ -1,4 +1,4 @@
-import { basename, join } from 'path';
+import { basename, join, relative } from 'path';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase } from '@hydrooj/common';
 import { sourceLanguageIds } from '@hydrooj/common/cases';
@@ -26,6 +26,17 @@ const testlibFile = {
     src: findFileSync('@hydrooj/hydrojudge/vendor/testlib/testlib.h'),
 };
 
+function computeEtagsSnapshot(etags: Record<string, unknown>): string {
+    const entries = Object.entries(etags)
+        .filter(([key, value]) => key !== '*cache' && typeof value === 'string')
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return md5(JSON.stringify(entries));
+}
+
+function buildCompileCacheKey(type: string, sourceFile: string, langId: string, sourceEtagSnapshot: string): string {
+    return JSON.stringify([type, sourceFile, langId, sourceEtagSnapshot]);
+}
+
 export class JudgeTask {
     source: string;
     rid: string;
@@ -44,6 +55,7 @@ export class JudgeTask {
     env: Record<string, string>;
     callbackCache?: TestCase[];
     compileCache: Record<string, Pick<Execute, 'execute' | 'copyIn' | typeof Symbol.asyncDispose>> = {};
+    etagsSnapshot: string | null = null;
     tracer = trace.getTracer('hydrojudge');
     span = this.tracer.startSpan('judge.task');
     mainContext = trace.setSpan(context.active(), this.span);
@@ -138,23 +150,27 @@ export class JudgeTask {
         try {
             await fs.ensureDir(filePath);
             if (!files?.length) throw new FormatError('Problem data not found.');
-            let etags: Record<string, string> = {};
+            let etags: Record<string, any> = {};
             try {
                 etags = JSON.parse(await fs.readFile(join(filePath, 'etags'), 'utf-8'));
             } catch (e) {
                 /* ignore */
             }
-            this.compileCache = (etags['*cache'] as any) || {};
+            this.compileCache = (etags['*cache'] && typeof etags['*cache'] === 'object' ? etags['*cache'] : {}) as Record<
+                string,
+                Pick<Execute, 'execute' | 'copyIn' | typeof Symbol.asyncDispose>
+            >;
             delete etags['*cache'];
-            const version = {};
-            const filenames = [];
+            const version: Record<string, string> = {};
+            const filenames: string[] = [];
             const allFiles = new Set<string>();
             for (const file of files) {
                 allFiles.add(file.name);
                 version[file.name] = file.etag + file.lastModified;
                 if (etags[file.name] !== file.etag + file.lastModified) filenames.push(file.name);
             }
-            const allFilesToRemove = Object.keys(etags).filter((name) => !allFiles.has(name) && fs.existsSync(join(filePath, name)));
+            const removedKeys = Object.keys(etags).filter((name) => !allFiles.has(name));
+            const allFilesToRemove = removedKeys.filter((name) => fs.existsSync(join(filePath, name)));
             await Promise.all(allFilesToRemove.map((name) => fs.remove(join(filePath, name))));
             if (filenames.length) {
                 span.setAttribute('files', filenames);
@@ -166,11 +182,12 @@ export class JudgeTask {
                     Object.fromEntries(files.filter((i) => filenames.includes(i.name)).map((i) => [i.name, join(filePath, i.name)])),
                     this,
                 );
-                this.compileCache = {};
             }
-            if (allFilesToRemove.length || filenames.length) {
+            if (allFilesToRemove.length || removedKeys.length || filenames.length) {
+                this.compileCache = {};
                 await fs.writeFile(join(filePath, 'etags'), JSON.stringify(version));
             }
+            this.etagsSnapshot = computeEtagsSnapshot(version);
             await fs.writeFile(join(filePath, 'lastUsage'), Date.now().toString());
             return filePath;
         } catch (e) {
@@ -269,19 +286,6 @@ export class JudgeTask {
             };
         }
         if (type === 'checker' && !checkers[checkerType]) throw new FormatError('Unknown checker type {0}.', [checkerType]);
-        if (this.compileCache?.[type]) {
-            return {
-                ...this.compileCache[type],
-                clean: () => Promise.resolve(null),
-            };
-        }
-        using span = this.startChildSpan('judge.compileLocalFile', { type, checkerType: checkerType || '', cached: false });
-        const withTestlib = type !== 'std' && (type !== 'checker' || checkerType === 'testlib');
-        const extra = type === 'std' ? this.config.user_extra_files : this.config.judge_extra_files;
-        const copyIn = {
-            ...Object.fromEntries((extra || []).map((i) => [basename(i), { src: i }])),
-            ...(withTestlib ? { 'testlib.h': testlibFile } : {}),
-        } as CopyIn;
         let [file, langId] = typeof source === 'string' ? [source, 'auto'] : [source.file, source.lang];
         if (!file.startsWith('/')) file = join(this.folder, file);
         let lang;
@@ -292,6 +296,30 @@ export class JudgeTask {
             }
         } else lang = this.session.getLang(langId, false);
         if (!lang) throw new FormatError(`Unknown ${type} language: ${langId}.`);
+        const sourceFile = this.folder ? relative(this.folder, file) : file;
+        const snapshot = this.etagsSnapshot ?? '';
+        const cacheKey = buildCompileCacheKey(type, sourceFile, langId, snapshot);
+        const cached = this.compileCache?.[cacheKey];
+        if (cached) {
+            const copyInValues = Object.values(cached.copyIn || {});
+            const missingCachedFile = copyInValues.some(
+                (entry) => entry && typeof entry === 'object' && 'src' in entry && typeof entry.src === 'string' && !fs.existsSync(entry.src),
+            );
+            if (!missingCachedFile) {
+                return {
+                    ...cached,
+                    clean: () => Promise.resolve(null),
+                    [Symbol.asyncDispose]: () => Promise.resolve(null),
+                };
+            }
+        }
+        using span = this.startChildSpan('judge.compileLocalFile', { type, checkerType: checkerType || '', cached: false });
+        const withTestlib = type !== 'std' && (type !== 'checker' || checkerType === 'testlib');
+        const extra = type === 'std' ? this.config.user_extra_files : this.config.judge_extra_files;
+        const copyIn = {
+            ...Object.fromEntries((extra || []).map((i) => [basename(i), { src: i }])),
+            ...(withTestlib ? { 'testlib.h': testlibFile } : {}),
+        } as CopyIn;
         span.setAttribute('lang', langId);
         // TODO cache compiled binary
         const result = await compile(lang, { src: file }, copyIn);
@@ -300,21 +328,45 @@ export class JudgeTask {
             return result;
         }
         span.setAttribute('cacheable', true);
+        if (!this.etagsSnapshot) {
+            await this.pushClean(result.clean);
+            return result;
+        }
         await Lock.acquire(this.folder);
         try {
-            const loc = join(this.folder, `_${type}.cache`);
+            let diskEtags: Record<string, any> | null = null;
+            try {
+                const raw = await fs.readFile(join(this.folder, 'etags'), 'utf-8');
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') diskEtags = parsed;
+            } catch (e) {
+                logger.warn('Skipping compile cache write because etags could not be read: %s %o', this.folder, e);
+            }
+            if (!diskEtags || computeEtagsSnapshot(diskEtags) !== this.etagsSnapshot) {
+                logger.info('Skipping stale compile cache write for %s (%s): etags snapshot changed', this.folder, cacheKey);
+                return result;
+            }
+            const cacheFilename = `_${type}_${md5(cacheKey)}.cache`;
+            const loc = join(this.folder, cacheFilename);
             const newCopyIn = { ...result.copyIn, [result._cacheable]: { src: loc } };
             // compiled checker should no longer need header file
             // delete this copyIn as it's shipped with hydrojudge and may disappear after upgrade
             delete newCopyIn['testlib.h'];
-            this.compileCache[type] = {
+            await get((result.copyIn[result._cacheable] as PreparedFile).fileId, loc);
+            const cacheEntry = {
                 execute: result.execute,
                 copyIn: newCopyIn,
+            };
+            const existingCache = diskEtags['*cache'] && typeof diskEtags['*cache'] === 'object' ? diskEtags['*cache'] : {};
+            const mergedCache = {
+                ...existingCache,
+                [cacheKey]: cacheEntry,
+            };
+            await fs.writeFile(join(this.folder, 'etags'), JSON.stringify({ ...diskEtags, '*cache': mergedCache }));
+            this.compileCache[cacheKey] = {
+                ...cacheEntry,
                 [Symbol.asyncDispose]: () => Promise.resolve(null),
             };
-            await get((result.copyIn[result._cacheable] as PreparedFile).fileId, loc);
-            const currEtag = await fs.readFile(join(this.folder, 'etags'), 'utf-8');
-            await fs.writeFile(join(this.folder, 'etags'), JSON.stringify({ ...JSON.parse(currEtag), '*cache': this.compileCache }));
         } finally {
             await this.pushClean(result.clean);
             Lock.release(this.folder);

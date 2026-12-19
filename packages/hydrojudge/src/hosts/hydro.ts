@@ -13,13 +13,16 @@ import { compilerVersions, stackSize as getStackSize } from '../info';
 import { Session } from '../interface';
 import log from '../log';
 import { JudgeTask } from '../task';
+import { extractSid, mergeCookieHeader } from './cookie';
+
+export { extractSid, mergeCookieHeader } from './cookie';
 
 function removeNixPath(text: string) {
     return text.replace(/\/nix\/store\/[a-z0-9]{32}-/g, '/nix/');
 }
 
 export default class Hydro implements Session {
-    ws: WebSocket;
+    ws: WebSocket | null = null;
     language: Record<string, LangConfig>;
     private retryTimer: NodeJS.Timeout | null = null;
     private cookieInterval: NodeJS.Timeout | null = null;
@@ -51,7 +54,9 @@ export default class Hydro implements Session {
         await this.ensureLogin();
         if (this.cookieInterval) clearInterval(this.cookieInterval);
         this.cookieInterval = setInterval(() => {
-            this.get('').catch((e) => log.error(e));
+            this.get('')
+                .then((res) => this.updateCookieFromHeaders(res?.headers))
+                .catch((e) => log.error(e));
         }, 30000000); // Cookie refresh only
     }
 
@@ -159,15 +164,21 @@ export default class Hydro implements Session {
     }
 
     async consume(queue: PQueue) {
+        if (this.disposed) return;
         log.info('正在连接 %sjudge/conn', this.config.server_url);
         this.stopStatusInterval();
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
         }
+        const sid = extractSid(this.config.cookie);
+        if (!sid) {
+            throw new Error(`[${this.config.host}] Missing or malformed sid cookie`);
+        }
+        if (this.disposed) return;
         const ws = new WebSocket(`${this.config.server_url.replace(/^http/i, 'ws')}judge/conn`, {
             headers: {
-                Authorization: `Bearer ${this.config.cookie.split('sid=')[1].split(';')[0]}`,
+                Authorization: `Bearer ${sid}`,
             },
         });
         this.ws = ws;
@@ -180,6 +191,7 @@ export default class Hydro implements Session {
         let sendStatus = () => {};
         let stackSize = 0;
         ws.on('message', (data) => {
+            if (this.disposed || this.ws !== ws) return;
             if (data.toString() === 'ping') {
                 ws.send('pong');
                 return;
@@ -198,10 +210,14 @@ export default class Hydro implements Session {
         await new Promise<void>((resolve, reject) => {
             let opened = false;
             const handleDisconnect = (err?: unknown) => {
-                this.stopStatusInterval();
+                const isCurrent = this.ws === ws;
+                if (isCurrent) {
+                    this.stopStatusInterval();
+                    this.ws = null;
+                }
                 if (!opened) {
                     reject(err instanceof Error ? err : new Error('WebSocket closed before opening'));
-                } else {
+                } else if (isCurrent) {
                     this.scheduleRetry(queue);
                 }
             };
@@ -214,29 +230,57 @@ export default class Hydro implements Session {
                 handleDisconnect(e);
             });
             ws.once('open', async () => {
+                if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                    try {
+                        ws.close();
+                    } catch {
+                        /* ignore */
+                    }
+                    resolve();
+                    return;
+                }
                 opened = true;
                 ws.send(content);
                 ws.send('{"key":"start"}');
                 if (!this.config.noStatus) {
-                    const info = await sysinfo.get();
-                    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                    let info: Awaited<ReturnType<typeof sysinfo.get>>;
+                    try {
+                        info = await sysinfo.get();
+                    } catch (err) {
+                        log.error(`[${this.config.host}] Failed to collect sysinfo:`, err);
+                        if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                            try {
+                                ws.close();
+                            } catch {
+                                /* ignore */
+                            }
+                        }
+                        resolve();
+                        return;
+                    }
+                    if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                        try {
+                            ws.close();
+                        } catch {
+                            /* ignore */
+                        }
                         resolve();
                         return;
                     }
                     ws.send(JSON.stringify({ key: 'status', info: { ...info, stackSize } }));
                     sendStatus = () => {
-                        if (ws.readyState === WebSocket.OPEN) {
+                        if (!this.disposed && this.ws === ws && ws.readyState === WebSocket.OPEN) {
                             ws.send(JSON.stringify({ key: 'status', info: { ...info, compilers, stackSize } }));
                         }
                     };
                     this.stopStatusInterval();
                     this.statusInterval = setInterval(async () => {
-                        if (ws.readyState !== WebSocket.OPEN) {
-                            this.stopStatusInterval();
+                        if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+                            if (this.disposed || this.ws === ws) this.stopStatusInterval();
                             return;
                         }
                         const [mid, inf] = await sysinfo.update();
-                        if (ws.readyState !== WebSocket.OPEN) return;
+                        if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
                         ws.send(
                             JSON.stringify({
                                 key: 'status',
@@ -253,7 +297,9 @@ export default class Hydro implements Session {
                 resolve();
             });
         });
-        log.info(`[${this.config.host}] 已连接`);
+        if (!this.disposed && this.ws === ws) {
+            log.info(`[${this.config.host}] 已连接`);
+        }
     }
 
     dispose() {
@@ -267,11 +313,22 @@ export default class Hydro implements Session {
             clearInterval(this.cookieInterval);
             this.cookieInterval = null;
         }
-        this.ws?.close?.();
+        const ws = this.ws;
+        this.ws = null;
+        ws?.close?.();
     }
 
     async setCookie(cookie: string) {
-        this.config.cookie = cookie;
+        this.config.cookie = typeof cookie === 'string' ? cookie : '';
+    }
+
+    private async updateCookieFromHeaders(headers?: Record<string, any>) {
+        const setCookie = headers?.['set-cookie'];
+        if (!setCookie || (Array.isArray(setCookie) && !setCookie.length)) return;
+        const merged = mergeCookieHeader(this.config.cookie, setCookie);
+        if (merged !== this.config.cookie) {
+            await this.setCookie(merged);
+        }
     }
 
     async login() {
@@ -282,15 +339,20 @@ export default class Hydro implements Session {
             rememberme: 'on',
             judge: 'on',
         });
-        const setCookie = res.headers['set-cookie'];
-        await this.setCookie(Array.isArray(setCookie) ? setCookie.join(';') : setCookie);
+        const setCookie = res.headers?.['set-cookie'];
+        await this.setCookie(mergeCookieHeader('', setCookie));
     }
 
     async ensureLogin() {
+        if (!extractSid(this.config.cookie)) {
+            await this.login();
+            return;
+        }
         try {
             const res = await this.get('judge/files').set('Accept', 'application/json');
+            await this.updateCookieFromHeaders(res?.headers);
             // Redirected to /login
-            if (res.body.url) await this.login();
+            if (res.body?.url || !extractSid(this.config.cookie)) await this.login();
         } catch (e) {
             await this.login();
         }
@@ -298,8 +360,13 @@ export default class Hydro implements Session {
 
     async retry(queue: PQueue) {
         if (this.disposed) return;
-        this.consume(queue).catch(() => {
+        try {
+            await this.ensureLogin();
+            if (this.disposed) return;
+            await this.consume(queue);
+        } catch (e) {
+            log.error(`[${this.config.host}] 重连失败:`, e);
             this.scheduleRetry(queue);
-        });
+        }
     }
 }

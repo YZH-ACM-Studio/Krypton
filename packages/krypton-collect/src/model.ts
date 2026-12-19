@@ -1431,20 +1431,22 @@ export async function deleteCurrentFile(
     uid: number,
     fileId: string,
 ): Promise<CollectSubmissionDoc> {
-    return withCollectLock(collectUserLockKey(requestInput.domainId, String(requestInput._id), uid), async () => {
-        const request = await loadRequest(requestInput.domainId, requestInput._id);
-        assertOpenWindow(request);
-        assertSafeUid(uid);
-        if (!(await isAudienceMember(request.domainId, uid, request))) throw new CollectForbiddenError('不在收集名单中');
-        const unmarked = await filesColl.updateOne(
-            { domainId: request.domainId, requestId: request._id, uid, fileId, current: true },
-            { $set: { current: false } },
-        );
-        if (unmarked.matchedCount !== 1) rejectFile('文件不是当前版本');
-        const submission = await submissionsColl.findOne({ domainId: request.domainId, requestId: request._id, uid });
-        if (!submission) throw new CollectNotFoundError();
-        return syncSubmissionFiles(request, submission);
-    });
+    const { domainId, _id } = requestInput;
+    return withCollectLock(collectUserLockKey(domainId, String(_id), uid), () =>
+        withLockedRequest(domainId, _id, async (request) => {
+            assertOpenWindow(request);
+            assertSafeUid(uid);
+            if (!(await isAudienceMember(request.domainId, uid, request))) throw new CollectForbiddenError('不在收集名单中');
+            const unmarked = await filesColl.updateOne(
+                { domainId: request.domainId, requestId: request._id, uid, fileId, current: true },
+                { $set: { current: false } },
+            );
+            if (unmarked.matchedCount !== 1) rejectFile('文件不是当前版本');
+            const submission = await submissionsColl.findOne({ domainId: request.domainId, requestId: request._id, uid });
+            if (!submission) throw new CollectNotFoundError();
+            return syncSubmissionFiles(request, submission);
+        }),
+    );
 }
 
 export async function confirmSubmit(requestInput: CollectRequestDoc, uid: number): Promise<CollectSubmissionDoc> {

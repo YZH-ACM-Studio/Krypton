@@ -90,8 +90,21 @@ let config = global.Hydro
           return JudgeSettings(cfg);
       })();
 
+type ConfigChangeListener = (nextConfig: ReturnType<typeof JudgeSettings>) => void;
+const configChangeListeners = new Set<ConfigChangeListener>();
+
+export function onConfigChange(listener: ConfigChangeListener): () => void {
+    configChangeListeners.add(listener);
+    return () => {
+        configChangeListeners.delete(listener);
+    };
+}
+
 export function overrideConfig(update: ReturnType<typeof JudgeSettings>) {
     config = JudgeSettings(update);
+    for (const listener of [...configChangeListeners]) {
+        listener(config);
+    }
 }
 
 export const getConfig: <K extends keyof typeof config>(key: K) => (typeof config)[K] = (key) => config[key];

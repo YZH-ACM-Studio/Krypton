@@ -15,7 +15,7 @@ import {
     TaskModel,
 } from 'hydrooj';
 import { langs } from 'hydrooj/src/model/setting';
-import { getConfig } from '../config';
+import { getConfig, onConfigChange } from '../config';
 import { SystemError } from '../error';
 import { compilerVersions, stackSize } from '../info';
 import { JudgeRequest, Session } from '../interface';
@@ -24,8 +24,12 @@ import { versionCheck } from '../sandbox';
 import { JudgeTask } from '../task';
 import { initTracing } from '../tracing';
 
-const session: Omit<Session, 'getReporter'> = {
-    config: { detail: getConfig('detail') },
+export const session: Omit<Session, 'getReporter'> = {
+    config: {
+        get detail() {
+            return getConfig('detail');
+        },
+    },
     async fetchFile(namespace, files) {
         if (namespace === null) {
             const name = Object.keys(files)[0].split('#')[0];
@@ -88,7 +92,7 @@ export async function apply(ctx: HydroContext) {
             throw error;
         }
     };
-    const parallelism = getConfig('parallelism');
+    const parallelism = Math.max(1, getConfig('parallelism') || 1);
     async function collectInfo() {
         const coll = db.collection('status');
         const [compilers, size] = await Promise.all([compilerVersions(langs), stackSize()]);
@@ -97,21 +101,22 @@ export async function apply(ctx: HydroContext) {
     ctx.effect(() => {
         const taskConsumer = TaskModel.consume({ type: 'judge' }, handle, false, parallelism);
         collectInfo();
-        const dispose = ctx.on('system/setting', (args?: Record<string, any>) => {
+        const disposeSettingListener = ctx.on('system/setting', (args?: Record<string, any>) => {
             if (!args || typeof args !== 'object') return;
-            const langChanged = Object.hasOwn(args, 'hydrooj.langs');
-            const judgeConfigChanged = Object.hasOwn(args, 'config')
-                || Object.keys(args).some((key) => key.startsWith('hydrojudge.') || key === 'parallelism');
-            if (judgeConfigChanged) {
-                taskConsumer.setConcurrency(getConfig('parallelism'));
-            }
-            if (langChanged || judgeConfigChanged) {
+            if (Object.hasOwn(args, 'hydrooj.langs')) {
                 collectInfo();
             }
         });
+        const disposeConfigListener = typeof onConfigChange === 'function'
+            ? onConfigChange(() => {
+                taskConsumer.setConcurrency?.(Math.max(1, getConfig('parallelism') || 1));
+                collectInfo();
+            })
+            : undefined;
         return () => {
             taskConsumer.destroy();
-            dispose();
+            disposeSettingListener();
+            disposeConfigListener?.();
         };
     });
     ctx.effect(() => {

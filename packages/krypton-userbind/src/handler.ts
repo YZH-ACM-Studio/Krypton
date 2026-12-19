@@ -8,6 +8,7 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, Context, Handler, isSchoolInStaffScope, NotFoundError, ObjectId, OplogModel, param, PRIV, Types, UserModel, ValidationError } from 'hydrooj';
 import { collectSigningReturnFromPath, parseCollectSigningReturn, withCollectSigningReturn } from 'hydrooj/src/lib/collect-signing-return';
 import type { CollectSigningReturn } from 'hydrooj/src/lib/collect-signing-return';
+import type { ListInviteTokensFilter, ListInviteTokensPageOptions, ListInviteTokensPageResult } from './binding';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
 import { getClassSigninConfig, getStudentBindSyncStatus, isSchoolSynced, listSyncedSchoolIds } from './classsignin/store';
 import { BindingRequiredError } from './errors';
@@ -949,30 +950,91 @@ class AdminStudentImportHandler extends UserbindAdminHandler {
     }
 }
 
-class AdminTokensHandler extends UserbindAdminHandler {
+export class AdminTokensHandler extends UserbindAdminHandler {
     @param('kind', Types.String, true)
     @param('unusedOnly', Types.Boolean, true)
-    async get({ domainId }: { domainId: string }, kind?: string, unusedOnly = false) {
+    @param('page', Types.PositiveInt, true)
+    async get({ domainId }: { domainId: string }, kind?: string, unusedOnly = false, page = 1) {
         const validKind = kind === 'student' || kind === 'school' || kind === 'user_group' ? kind : undefined;
-        const tokens = await userBindModel.listInviteTokens(domainId, { kind: validKind, unusedOnly });
-        // Resolve target names for display.
-        const tokenInfos: any[] = [];
+        const listPaginated = (userBindModel as typeof userBindModel & {
+            listInviteTokensPaginated?: (
+                domainId: string,
+                filter?: ListInviteTokensFilter,
+                options?: ListInviteTokensPageOptions,
+            ) => Promise<ListInviteTokensPageResult>;
+        }).listInviteTokensPaginated ?? (require('./binding') as typeof import('./binding')).listInviteTokensPaginated;
+        const { tokens, total, page: currentPage, pageCount } = await listPaginated(
+            domainId,
+            { kind: validKind, unusedOnly },
+            { page, limit: 50 },
+        );
+
+        // Batch-resolve target names for display with at most 3 parallel $in queries.
+        const studentIds = new Map<string, ObjectId>();
+        const schoolIds = new Map<string, ObjectId>();
+        const groupIds = new Map<string, ObjectId>();
         for (const t of tokens) {
+            if (t.kind === 'student' && t.studentRecordId) {
+                studentIds.set(t.studentRecordId.toString(), t.studentRecordId);
+            } else if (t.kind === 'school' && t.schoolId) {
+                schoolIds.set(t.schoolId.toString(), t.schoolId);
+            } else if (t.kind === 'user_group' && t.userGroupId) {
+                groupIds.set(t.userGroupId.toString(), t.userGroupId);
+            }
+        }
+
+        const [students, schools, groups] = await Promise.all([
+            studentIds.size > 0
+                ? studentsColl
+                    .find(
+                        { _id: { $in: [...studentIds.values()] } },
+                        { projection: { _id: 1, studentId: 1, realName: 1 } },
+                    )
+                    .toArray()
+                : Promise.resolve([]),
+            schoolIds.size > 0
+                ? schoolsColl
+                    .find(
+                        { _id: { $in: [...schoolIds.values()] } },
+                        { projection: { _id: 1, name: 1 } },
+                    )
+                    .toArray()
+                : Promise.resolve([]),
+            groupIds.size > 0
+                ? userGroupsColl
+                    .find(
+                        { _id: { $in: [...groupIds.values()] } },
+                        { projection: { _id: 1, name: 1 } },
+                    )
+                    .toArray()
+                : Promise.resolve([]),
+        ]);
+
+        const studentLabelById = new Map(students.map((s) => [s._id.toString(), `${s.studentId} ${s.realName}`]));
+        const schoolLabelById = new Map(schools.map((s) => [s._id.toString(), s.name]));
+        const groupLabelById = new Map(groups.map((g) => [g._id.toString(), g.name]));
+
+        const tokenInfos = tokens.map((t) => {
             let targetLabel = '';
             if (t.kind === 'student' && t.studentRecordId) {
-                const s = await studentsColl.findOne({ _id: t.studentRecordId });
-                targetLabel = s ? `${s.studentId} ${s.realName}` : '(已删除)';
+                targetLabel = studentLabelById.get(t.studentRecordId.toString()) ?? '(已删除)';
             } else if (t.kind === 'school' && t.schoolId) {
-                const s = await schoolsColl.findOne({ _id: t.schoolId });
-                targetLabel = s ? s.name : '(已删除)';
+                targetLabel = schoolLabelById.get(t.schoolId.toString()) ?? '(已删除)';
             } else if (t.kind === 'user_group' && t.userGroupId) {
-                const g = await userGroupsColl.findOne({ _id: t.userGroupId });
-                targetLabel = g ? g.name : '(已删除)';
+                targetLabel = groupLabelById.get(t.userGroupId.toString()) ?? '(已删除)';
             }
-            tokenInfos.push({ ...t, targetLabel });
-        }
+            return { ...t, targetLabel };
+        });
+
         this.response.template = 'admin_userbind_tokens.html';
-        this.response.body = { tokens: tokenInfos, kind: validKind, unusedOnly };
+        this.response.body = {
+            tokens: tokenInfos,
+            kind: validKind,
+            unusedOnly,
+            page: currentPage,
+            pageCount,
+            total,
+        };
     }
 
     @param('tokenId', Types.String)

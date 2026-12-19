@@ -491,7 +491,19 @@ export interface ListInviteTokensFilter {
     unusedOnly?: boolean;
 }
 
-export async function listInviteTokens(domainId: string, filter: ListInviteTokensFilter = {}): Promise<BindToken[]> {
+export interface ListInviteTokensPageOptions {
+    page?: number;
+    limit?: number;
+}
+
+export interface ListInviteTokensPageResult {
+    tokens: BindToken[];
+    total: number;
+    page: number;
+    pageCount: number;
+}
+
+function buildInviteTokensFilter(domainId: string, filter: ListInviteTokensFilter = {}): Filter<BindToken> {
     const mongo: Filter<BindToken> = { domainId } as any;
     if (filter.studentRecordId) (mongo as any).studentRecordId = filter.studentRecordId;
     if (filter.schoolId) (mongo as any).schoolId = filter.schoolId;
@@ -499,7 +511,33 @@ export async function listInviteTokens(domainId: string, filter: ListInviteToken
     if (filter.kind) (mongo as any).kind = filter.kind;
     if (filter.usedOnly) (mongo as any).used = true;
     if (filter.unusedOnly) (mongo as any).used = false;
+    return mongo;
+}
+
+export async function listInviteTokens(domainId: string, filter: ListInviteTokensFilter = {}): Promise<BindToken[]> {
+    const mongo = buildInviteTokensFilter(domainId, filter);
     return (await bindTokensColl.find(mongo).sort({ createdAt: -1 }).toArray()) as BindToken[];
+}
+
+export async function listInviteTokensPaginated(
+    domainId: string,
+    filter: ListInviteTokensFilter = {},
+    options: ListInviteTokensPageOptions = {},
+): Promise<ListInviteTokensPageResult> {
+    const mongo = buildInviteTokensFilter(domainId, filter);
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit || 50)));
+    const page = Math.max(1, Math.floor(options.page || 1));
+    const [total, tokens] = await Promise.all([
+        bindTokensColl.countDocuments(mongo),
+        bindTokensColl
+            .find(mongo)
+            .sort({ createdAt: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .toArray() as Promise<BindToken[]>,
+    ]);
+    const pageCount = Math.max(1, Math.ceil(total / limit));
+    return { tokens, total, page, pageCount };
 }
 
 export async function revokeInviteToken(tokenId: string): Promise<void> {
@@ -1016,6 +1054,9 @@ userBindModel.joinUserGroup = joinUserGroup;
 userBindModel.getInviteToken = getInviteToken;
 userBindModel.rosterLookup = rosterLookup;
 userBindModel.listInviteTokens = listInviteTokens;
+(userBindModel as typeof userBindModel & {
+    listInviteTokensPaginated?: typeof listInviteTokensPaginated;
+}).listInviteTokensPaginated = listInviteTokensPaginated;
 userBindModel.revokeInviteToken = revokeInviteToken;
 userBindModel.submitBindingRequest = submitBindingRequest;
 userBindModel.listBindingRequests = listBindingRequests;

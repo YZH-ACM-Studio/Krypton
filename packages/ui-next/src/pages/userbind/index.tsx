@@ -2012,10 +2012,24 @@ export function AdminUserbindTokensPage() {
     }>;
     kind?: string;
     unusedOnly: boolean;
+    page?: number;
+    pageCount?: number;
+    total?: number;
   };
+  const page = typeof data.page === 'number' && Number.isInteger(data.page) && data.page >= 1 ? data.page : 1;
+  const pageCount = typeof data.pageCount === 'number' && Number.isInteger(data.pageCount) && data.pageCount >= 1 ? data.pageCount : 1;
+  const total = typeof data.total === 'number' && Number.isInteger(data.total) && data.total >= 0 ? data.total : data.tokens.length;
+  const buildTokensHref = (nextKind?: string, nextUnusedOnly?: boolean) => {
+    const params = new URLSearchParams();
+    if (nextKind) params.set('kind', nextKind);
+    if (nextUnusedOnly) params.set('unusedOnly', '1');
+    const query = params.toString();
+    return query ? `/admin/userbind/tokens?${query}` : '/admin/userbind/tokens';
+  };
+  const tokensBaseUrl = buildTokensHref(data.kind, data.unusedOnly);
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return (
-    <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="邀请令牌">
+    <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="邀请令牌" description={`共 ${total} 条`}>
       <Card>
         <CardContent className="p-5">
           <div className="flex min-w-0 flex-wrap items-center gap-3">
@@ -2024,10 +2038,10 @@ export function AdminUserbindTokensPage() {
               <MiniTabs
                 value={data.kind || 'all'}
                 items={[
-                  { value: 'all', label: '全部', href: '/admin/userbind/tokens' },
-                  { value: 'school', label: '学校共享', href: '/admin/userbind/tokens?kind=school' },
-                  { value: 'user_group', label: '用户组共享', href: '/admin/userbind/tokens?kind=user_group' },
-                  { value: 'student', label: '单人', href: '/admin/userbind/tokens?kind=student' },
+                  { value: 'all', label: '全部', href: buildTokensHref(undefined, data.unusedOnly) },
+                  { value: 'school', label: '学校共享', href: buildTokensHref('school', data.unusedOnly) },
+                  { value: 'user_group', label: '用户组共享', href: buildTokensHref('user_group', data.unusedOnly) },
+                  { value: 'student', label: '单人', href: buildTokensHref('student', data.unusedOnly) },
                 ]}
               />
             </div>
@@ -2108,6 +2122,11 @@ export function AdminUserbindTokensPage() {
             </TableBody>
           </Table>
         </CardContent>
+        {pageCount > 1 ? (
+          <div className="overflow-x-auto border-t border-line-subtle px-5 py-3">
+            <Pagination current={page} total={pageCount} baseUrl={tokensBaseUrl} />
+          </div>
+        ) : null}
       </Card>
     </ModuleWorkspace>
   );

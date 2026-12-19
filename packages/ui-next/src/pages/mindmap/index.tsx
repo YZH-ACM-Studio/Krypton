@@ -257,7 +257,7 @@ function ProblemPanel({
 
 export function MindmapPage() {
   const bootstrap = useBootstrap();
-  const data = readPublicMindmapPage(bootstrap.page.data);
+  const data = useMemo(() => readPublicMindmapPage(bootstrap.page.data), [bootstrap.page.data]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [problems, setProblems] = useState<PanelProblem[]>([]);
   const [loading, setLoading] = useState(false);

@@ -50,10 +50,9 @@ const LAYOUT_OPTIONS = [
 
 export function AdminMindmapPage() {
   const bootstrap = useBootstrap();
-  const initial = readMindmapSnapshot(bootstrap.page.data);
-  const [snapshot, setSnapshot] = useState(initial);
-  const [selectedId, setSelectedId] = useState<string | null>(initial.config?.rootNodeId || null);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(initial.config?.rootNodeId ? [initial.config.rootNodeId] : []));
+  const [snapshot, setSnapshot] = useState(() => readMindmapSnapshot(bootstrap.page.data));
+  const [selectedId, setSelectedId] = useState<string | null>(() => snapshot.config?.rootNodeId || null);
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(snapshot.config?.rootNodeId ? [snapshot.config.rootNodeId] : []));
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [failure, setFailure] = useState<OperationFailure | null>(null);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
@@ -61,10 +60,10 @@ export function AdminMindmapPage() {
   const [createRequest, setCreateRequest] = useState<{ parent: MindmapNode; kind: 'child' | 'sibling' } | null>(null);
   const [deleteRequest, setDeleteRequest] = useState<MindmapNode | null>(null);
   const [previewCollapsed, setPreviewCollapsed] = useState<Set<string>>(() =>
-    initialCollapsedNodes(initial.nodes, initial.config?.rootNodeId || null),
+    initialCollapsedNodes(snapshot.nodes, snapshot.config?.rootNodeId || null),
   );
-  const [mapTitle, setMapTitle] = useState(initial.config?.title ?? '');
-  const [layoutDraft, setLayoutDraft] = useState<'RIGHT' | 'DOWN'>(initial.config?.layoutDirection ?? 'RIGHT');
+  const [mapTitle, setMapTitle] = useState(() => snapshot.config?.title ?? '');
+  const [layoutDraft, setLayoutDraft] = useState<'RIGHT' | 'DOWN'>(() => snapshot.config?.layoutDirection ?? 'RIGHT');
   const [inspectorDirty, setInspectorDirty] = useState(false);
   const mutationInFlight = useRef(false);
 
@@ -80,19 +79,31 @@ export function AdminMindmapPage() {
   useEffect(() => {
     if (!selectedId) return;
     setPreviewCollapsed((current) => {
-      const next = new Set(current);
-      for (const pathNode of nodePath(snapshot.nodes, selectedId)) next.delete(pathNode._id);
-      return next;
+      const path = nodePath(snapshot.nodes, selectedId);
+      let next: Set<string> | null = null;
+      for (const pathNode of path) {
+        if (!current.has(pathNode._id)) continue;
+        next ??= new Set(current);
+        next.delete(pathNode._id);
+      }
+      return next ?? current;
     });
   }, [selectedId, snapshot.nodes]);
 
   const selectNode = (id: string | null) => {
     setSelectedId(id);
     if (!id) return;
-    const next = new Set(expanded);
-    const path = nodePath(snapshot.nodes, id);
-    for (const node of path.slice(0, -1)) next.add(node._id);
-    setExpanded(next);
+    setExpanded((current) => {
+      const path = nodePath(snapshot.nodes, id);
+      let next: Set<string> | null = null;
+      for (let i = 0; i < path.length - 1; i += 1) {
+        const ancestorId = path[i]._id;
+        if (current.has(ancestorId)) continue;
+        next ??= new Set(current);
+        next.add(ancestorId);
+      }
+      return next ?? current;
+    });
   };
 
   const recordFailure = (error: unknown, fallback: string) => {
@@ -201,7 +212,7 @@ export function AdminMindmapPage() {
       expectedParentUpdatedAt: parent.updatedAt,
     });
     if (next) {
-      setExpanded((current) => new Set(current).add(parent._id));
+      setExpanded((current) => (current.has(parent._id) ? current : new Set(current).add(parent._id)));
       setSelectedId(node._id);
     }
   };
@@ -228,7 +239,7 @@ export function AdminMindmapPage() {
     if (!next) return false;
     const created = next.nodes.find((node) => !before.has(node._id));
     setCreateRequest(null);
-    setExpanded((current) => new Set(current).add(createRequest.parent._id));
+    setExpanded((current) => (current.has(createRequest.parent._id) ? current : new Set(current).add(createRequest.parent._id)));
     if (created) setSelectedId(created._id);
     return true;
   };

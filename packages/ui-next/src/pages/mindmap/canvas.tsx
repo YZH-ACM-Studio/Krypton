@@ -242,6 +242,12 @@ export function MindmapCanvas({
   const [flowEdges, setFlowEdges] = useState<Awaited<ReturnType<typeof computeMindmapLayout>>['edges']>([]);
   const [layoutError, setLayoutError] = useState<string | null>(null);
   const selectedIdRef = useRef(selectedId);
+  const emphasizedIdsRef = useRef(emphasizedIds);
+  emphasizedIdsRef.current = emphasizedIds;
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const setCollapsedRef = useRef(setCollapsed);
+  setCollapsedRef.current = setCollapsed;
   const layoutPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const editingViewRef = useRef({ editable, renamingId, counts });
   const onRenameCommitRef = useRef(onRenameCommit);
@@ -250,6 +256,8 @@ export function MindmapCanvas({
   onRenameCommitRef.current = onRenameCommit;
   onRenameCancelRef.current = onRenameCancel;
   const { fitView, getIntersectingNodes } = useReactFlow();
+  const fitViewRef = useRef(fitView);
+  fitViewRef.current = fitView;
   const colorMode = useColorMode();
   const renameActions = useMemo<CanvasRenameActions>(
     () => ({
@@ -259,24 +267,40 @@ export function MindmapCanvas({
     [],
   );
 
-  const toggleCollapse = useCallback(
-    (id: string) => {
-      const next = new Set(collapsed);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      setCollapsed(next);
-    },
-    [collapsed, setCollapsed],
-  );
+  const toggleCollapse = useCallback((id: string) => {
+    const next = new Set(collapsedRef.current);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setCollapsedRef.current(next);
+  }, []);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
-    setFlowNodes((current) =>
-      current.map((node) =>
-        node.data.selected === (node.id === selectedId) ? node : { ...node, data: { ...node.data, selected: node.id === selectedId } },
-      ),
-    );
+    setFlowNodes((current) => {
+      let changed = false;
+      const next = current.map((node) => {
+        const isSelected = node.id === selectedId;
+        if (node.data.selected === isSelected) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, selected: isSelected } };
+      });
+      return changed ? next : current;
+    });
   }, [selectedId]);
+
+  useEffect(() => {
+    emphasizedIdsRef.current = emphasizedIds;
+    setFlowNodes((current) => {
+      let changed = false;
+      const next = current.map((node) => {
+        const dimmed = emphasizedIds ? !emphasizedIds.has(node.id) : false;
+        if (node.data.dimmed === dimmed) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, dimmed } };
+      });
+      return changed ? next : current;
+    });
+  }, [emphasizedIds]);
 
   useEffect(() => {
     const view = editingViewRef.current;
@@ -300,6 +324,7 @@ export function MindmapCanvas({
       .then((layout) => {
         if (cancelled) return;
         const view = editingViewRef.current;
+        const currentEmphasized = emphasizedIdsRef.current;
         layoutPositionsRef.current = new Map(layout.nodes.map((node) => [node.id, { x: node.position.x, y: node.position.y }]));
         setFlowNodes(
           layout.nodes.map((node) => ({
@@ -307,7 +332,7 @@ export function MindmapCanvas({
             data: {
               ...node.data,
               selected: node.id === selectedIdRef.current,
-              dimmed: emphasizedIds ? !emphasizedIds.has(node.id) : false,
+              dimmed: currentEmphasized ? !currentEmphasized.has(node.id) : false,
               onToggleCollapse: () => toggleCollapse(node.id),
               problemCount: view.counts?.[node.id],
               renaming: view.renamingId === node.id,
@@ -316,7 +341,7 @@ export function MindmapCanvas({
         );
         setFlowEdges(layout.edges);
         window.requestAnimationFrame(() => {
-          if (!cancelled) void fitView({ padding: 0.16, maxZoom: fitMaxZoom });
+          if (!cancelled) void fitViewRef.current({ padding: 0.16, maxZoom: fitMaxZoom });
         });
       })
       .catch((error) => {
@@ -329,7 +354,7 @@ export function MindmapCanvas({
     return () => {
       cancelled = true;
     };
-  }, [nodes, config.rootNodeId, config.layoutDirection, collapsed, toggleCollapse, fitView, emphasizedIds, fitMaxZoom]);
+  }, [nodes, config.rootNodeId, config.layoutDirection, collapsed, toggleCollapse, fitMaxZoom]);
 
   const onNodesChange = useCallback((changes: NodeChange<RFNode<CanvasNodeData>>[]) => {
     if (!editingViewRef.current.editable) return;

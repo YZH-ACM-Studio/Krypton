@@ -1,4 +1,3 @@
-import { isRecord } from '@hydrooj/common';
 import type { TeachTab, TeachType } from '@hydrooj/common';
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -12,20 +11,18 @@ import {
   Shield,
   Users,
 } from 'lucide-react';
-import { useEffect, useState, type ReactElement, type ReactNode } from 'react';
+import { useState, type ReactElement, type ReactNode } from 'react';
 import { PracticeIntegrityPolicyPanel } from '@/components/practice-integrity-policy-panel';
 import { Alert } from '@/components/ui/alert';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
 import { ContestExamSeatEntry } from '@/pages/contest-manage';
-import { getJson } from '../api';
 import {
   OtherContestSettingsSection,
   PlannedTeamBatchSection,
   VerifierSection,
   VigilEntrySection,
 } from '../advanced/contest-sections';
-import { legacyEditPath } from '../legacy-forms';
 import { usesAcmScoring, type TeachLinks, type TeachWorkbenchPayload } from '../model';
 import { useLegacySnapshot } from '../settings-kit';
 
@@ -48,176 +45,26 @@ interface RelatedRow {
   icon: LucideIcon;
 }
 
-interface ExamSeatContest {
-  _id?: string;
-  docId?: string;
-  title?: string;
-  rule?: string;
-  setConfig?: unknown;
-  beginAt?: string;
-  endAt?: string;
-  participationMode?: string;
-  participantScopeMode?: 'none' | 'schools' | 'groups';
-  participantSchoolIds?: string[];
-  participantGroupIds?: string[];
-  plannedTeamBatchId?: string;
-  teamBatchId?: string;
-  assign?: string[];
-  code?: string;
-  _code?: string;
-}
-
-interface ExamSeatGroup {
-  _id: unknown;
-  name: string;
-  schoolId?: unknown;
-  archivedAt?: unknown;
-}
-
-interface ExamSeatModel {
-  contest: ExamSeatContest;
-  scopeGroups: ExamSeatGroup[];
-}
-
 const RELATED_TITLE = '相关页面';
 const RELATED_DESCRIPTION = '打开附件、打印和现场管理工具。';
 const SEAT_LOAD_FAILED = '机房座位没有加载出来。';
 const SEAT_READING = '正在读取机房座位。';
 const TEAM_BATCH_NEEDS_TEAM = '先在「学生」里打开组队参赛，才能预绑定批次。';
-const SCOPE_MODES = ['none', 'schools', 'groups'] as const;
 
 const LINK_CLASS = 'flex min-w-0 items-center gap-3 px-4 py-3 outline-none hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&_svg]:size-4';
 const ICON_BOX_CLASS = 'grid size-8 shrink-0 place-items-center rounded-md bg-surface-active text-fg-subtle';
 
-function messageOf(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim() !== '') return error.message;
-  return fallback;
-}
-
-function invalidSeat(path: string): Error {
-  return new Error(`机房座位数据无效（${path}）。`);
-}
-
-function readRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!isRecord(value)) throw invalidSeat(path);
-  return value;
-}
-
-function readOptionalString(record: Record<string, unknown>, key: string, path: string): string | undefined {
-  if (!Object.hasOwn(record, key) || record[key] == null) return undefined;
-  const value = record[key];
-  if (typeof value !== 'string') throw invalidSeat(path);
-  return value;
-}
-
-function readStringList(record: Record<string, unknown>, key: string, path: string): string[] | undefined {
-  if (!Object.hasOwn(record, key) || record[key] == null) return undefined;
-  const value = record[key];
-  if (!Array.isArray(value)) throw invalidSeat(path);
-  const list: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string') throw invalidSeat(path);
-    list.push(item);
-  }
-  return list;
-}
-
-function isScopeMode(value: string): value is (typeof SCOPE_MODES)[number] {
-  return (SCOPE_MODES as readonly string[]).includes(value);
-}
-
-function readScopeMode(record: Record<string, unknown>): ExamSeatContest['participantScopeMode'] {
-  if (!Object.hasOwn(record, 'participantScopeMode') || record.participantScopeMode == null) return undefined;
-  const value = record.participantScopeMode;
-  if (typeof value !== 'string' || !isScopeMode(value)) throw invalidSeat('tdoc.participantScopeMode');
-  return value;
-}
-
-function assignString<T extends object, K extends keyof T>(target: T, key: K, value: T[K] | undefined): void {
-  if (value !== undefined) target[key] = value;
-}
-
-function readSeatContest(tdoc: Record<string, unknown>, contestId: string): ExamSeatContest {
-  const id = readOptionalString(tdoc, '_id', 'tdoc._id');
-  const docId = readOptionalString(tdoc, 'docId', 'tdoc.docId');
-  if (id !== contestId && docId !== contestId) throw invalidSeat('tdoc._id');
-  const contest: ExamSeatContest = {};
-  assignString(contest, '_id', id);
-  assignString(contest, 'docId', docId);
-  assignString(contest, 'title', readOptionalString(tdoc, 'title', 'tdoc.title'));
-  assignString(contest, 'rule', readOptionalString(tdoc, 'rule', 'tdoc.rule'));
-  if (Object.hasOwn(tdoc, 'setConfig')) contest.setConfig = tdoc.setConfig;
-  assignString(contest, 'beginAt', readOptionalString(tdoc, 'beginAt', 'tdoc.beginAt'));
-  assignString(contest, 'endAt', readOptionalString(tdoc, 'endAt', 'tdoc.endAt'));
-  assignString(contest, 'participationMode', readOptionalString(tdoc, 'participationMode', 'tdoc.participationMode'));
-  assignString(contest, 'participantScopeMode', readScopeMode(tdoc));
-  assignString(contest, 'participantSchoolIds', readStringList(tdoc, 'participantSchoolIds', 'tdoc.participantSchoolIds'));
-  assignString(contest, 'participantGroupIds', readStringList(tdoc, 'participantGroupIds', 'tdoc.participantGroupIds'));
-  assignString(contest, 'plannedTeamBatchId', readOptionalString(tdoc, 'plannedTeamBatchId', 'tdoc.plannedTeamBatchId'));
-  assignString(contest, 'teamBatchId', readOptionalString(tdoc, 'teamBatchId', 'tdoc.teamBatchId'));
-  assignString(contest, 'assign', readStringList(tdoc, 'assign', 'tdoc.assign'));
-  assignString(contest, 'code', readOptionalString(tdoc, 'code', 'tdoc.code'));
-  assignString(contest, '_code', readOptionalString(tdoc, '_code', 'tdoc._code'));
-  return contest;
-}
-
-function readScopeGroups(value: unknown): ExamSeatGroup[] {
-  if (value == null) return [];
-  if (!Array.isArray(value)) throw invalidSeat('scopeGroups');
-  return value.map((item, index) => {
-    const row = readRecord(item, `scopeGroups[${index}]`);
-    if (!Object.hasOwn(row, '_id')) throw invalidSeat(`scopeGroups[${index}]._id`);
-    if (typeof row.name !== 'string') throw invalidSeat(`scopeGroups[${index}].name`);
-    const group: ExamSeatGroup = { _id: row._id, name: row.name };
-    if (Object.hasOwn(row, 'schoolId')) group.schoolId = row.schoolId;
-    if (Object.hasOwn(row, 'archivedAt')) group.archivedAt = row.archivedAt;
-    return group;
-  });
-}
-
-function readInviteCode(record: Record<string, unknown>): string | undefined {
-  if (!Object.hasOwn(record, 'inviteCode') || record.inviteCode == null) return undefined;
-  if (typeof record.inviteCode !== 'string') throw invalidSeat('inviteCode');
-  if (record.inviteCode === '') return undefined;
-  return record.inviteCode;
-}
-
-function readSeatModel(raw: unknown, contestId: string): ExamSeatModel {
-  const record = readRecord(raw, 'document');
-  const contest = readSeatContest(readRecord(record.tdoc, 'tdoc'), contestId);
-  // Edit JSON keeps the invite code only at the top level; tdoc._code is dropped.
-  const inviteCode = readInviteCode(record);
-  if (inviteCode !== undefined) contest.code = inviteCode;
-  return {
-    contest,
-    scopeGroups: readScopeGroups(record.scopeGroups),
-  };
-}
-
 function ExamSeatSection({ contestId }: { contestId: string }): ReactElement {
-  const [model, setModel] = useState<ExamSeatModel | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    getJson(legacyEditPath('exam', contestId), SEAT_LOAD_FAILED)
-      .then((raw) => {
-        if (cancelled) return;
-        setModel(readSeatModel(raw, contestId));
-        setError(null);
-      })
-      .catch((caught: unknown) => {
-        console.error('teach exam seat load failed', { contestId, error: caught });
-        if (!cancelled) setError(messageOf(caught, SEAT_LOAD_FAILED));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [contestId]);
-
-  if (error) return <Alert tone="danger">{error}</Alert>;
-  if (!model) return <p className="text-sm text-fg-muted">{SEAT_READING}</p>;
-  return <ContestExamSeatEntry tdoc={model.contest} contestId={contestId} scopeGroups={model.scopeGroups} />;
+  const legacy = useLegacySnapshot();
+  if (legacy.status === 'loading') return <p className="text-sm text-fg-muted">{SEAT_READING}</p>;
+  if (legacy.status === 'error' || !legacy.snapshot) {
+    return <Alert tone="danger">{legacy.error ?? SEAT_LOAD_FAILED}</Alert>;
+  }
+  if (legacy.snapshot.kind !== 'contest' || legacy.snapshot.value.tid !== contestId || !legacy.snapshot.value.seat) {
+    return <Alert tone="danger">{SEAT_LOAD_FAILED}</Alert>;
+  }
+  const { contest, scopeGroups } = legacy.snapshot.value.seat;
+  return <ContestExamSeatEntry tdoc={contest} contestId={contestId} scopeGroups={scopeGroups} />;
 }
 
 function TeamBatchSection({ payload }: { payload: TeachWorkbenchPayload }): ReactElement {
@@ -329,20 +176,52 @@ function RelatedLink({ item }: { item: RelatedRow }): ReactElement {
 
 export function AdvancedTab({ payload }: TeachTabProps): ReactElement {
   const sections = sectionsFor(payload);
-  const [category, setCategory] = useState(sections[0]?.title ?? 'tools');
   const links = payload.container.type === 'practice' || payload.container.type === 'homework'
     ? relatedRows(payload.container.type, payload.container.links) : [];
+  const initialCategory = sections[0]?.title ?? 'tools';
+  const containerKey = `${payload.container.type}:${payload.container.id}`;
+  const [tabState, setTabState] = useState<{
+    containerKey: string;
+    category: string;
+    visitedCategories: ReadonlySet<string>;
+  }>(() => ({
+    containerKey,
+    category: initialCategory,
+    visitedCategories: new Set([initialCategory]),
+  }));
+  const sameContainer = tabState.containerKey === containerKey;
+  const requestedCategory = sameContainer ? tabState.category : initialCategory;
+  const activeCategory = sections.some((section) => section.title === requestedCategory)
+    || (requestedCategory === 'tools' && links.length > 0)
+    ? requestedCategory
+    : initialCategory;
+  const visitedCategories = sameContainer ? tabState.visitedCategories : new Set([initialCategory]);
+  const handleCategoryChange = (next: string) => {
+    setTabState((current) => {
+      const baseVisited = current.containerKey === containerKey
+        ? current.visitedCategories
+        : new Set([initialCategory]);
+      if (current.containerKey === containerKey && current.category === next && baseVisited.has(next)) {
+        return current;
+      }
+      const nextVisited = new Set(baseVisited);
+      nextVisited.add(next);
+      return { containerKey, category: next, visitedCategories: nextVisited };
+    });
+  };
   return <div className="flex min-w-0 flex-col gap-5">
     <MiniTabs
 aria-label="高级设置分类"
 size="md"
-value={category}
-onValueChange={setCategory}
+value={activeCategory}
+onValueChange={handleCategoryChange}
       items={[...sections.map((section) => ({ value: section.title, label: section.title, icon: section.icon })), ...(links.length ? [{ value: 'tools', label: '管理工具' }] : [])]} />
-    {sections.map((section) => <div key={section.title} hidden={category !== section.title} className={category === section.title ? 'min-w-0' : 'hidden'}>
-      <Panel title={section.title} description={section.description}>{section.body}</Panel>
-    </div>)}
-    {category === 'tools' && links.length > 0 ? <Panel flush title={RELATED_TITLE} description={RELATED_DESCRIPTION}>
+    {sections.map((section) => (activeCategory === section.title || visitedCategories.has(section.title) ? (
+      <div key={section.title} hidden={activeCategory !== section.title} className={activeCategory === section.title ? 'min-w-0' : 'hidden'}>
+        <Panel title={section.title} description={section.description}>{section.body}</Panel>
+      </div>
+    ) : null))}
+    {activeCategory === 'tools' && links.length > 0 ? <Panel flush title={RELATED_TITLE} description={RELATED_DESCRIPTION}>
       <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-3">{links.map((item) => <RelatedLink key={item.title} item={item} />)}</div>
     </Panel> : null}
   </div>;

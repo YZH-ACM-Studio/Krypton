@@ -71,10 +71,13 @@ function stackRoleAt(source: string, role: 'title' | 'meta'): number {
   return found;
 }
 
-function hasStackMobile(source: string): boolean {
-  return source.includes('mobile="stack"')
-    || source.includes("mobile={'stack'}")
-    || source.includes('mobile={"stack"}');
+function hasSingleBranchTableAndStack(source: string): boolean {
+  return (
+    source.includes("useBreakpoint('md')")
+    && source.includes('mobile="scroll"')
+    && !source.includes('mobile="stack"')
+    && source.includes('<ul className="divide-y divide-line-subtle">')
+  );
 }
 
 function matchBrace(source: string, openIndex: number): number {
@@ -263,10 +266,10 @@ describe('lane S02 problem list', () => {
     expect(root).not.toMatch(/\bmx-auto\b/);
   });
 
-  it('表格改为 DataTable mobile="stack"，标题列 title、难度列 meta，卡片模式题号与标题同行', () => {
+  it('桌面用 DataTable、窄屏用单分支卡片列表，标题列 title、难度列 meta，卡片模式题号与标题同行', () => {
     const src = readSource(PROBLEMS);
     expect(src).toContain('<DataTable');
-    expect(hasStackMobile(src)).toBe(true);
+    expect(hasSingleBranchTableAndStack(src)).toBe(true);
     const titleAt = stackRoleAt(src, 'title');
     const metaAt = stackRoleAt(src, 'meta');
     expect(titleAt).toBeGreaterThanOrEqual(0);

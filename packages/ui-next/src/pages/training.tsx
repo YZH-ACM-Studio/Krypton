@@ -1,5 +1,5 @@
 import { Award, Check, CheckCircle2, ChevronDown, LayoutGrid, List, Lock, Minus, PlayCircle, Search, Users, X } from 'lucide-react';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { RedeemDialogButton } from '@/components/redeem-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
@@ -32,8 +32,9 @@ import {
   type ProblemSetListBucket,
 } from './training-access';
 import {
+  buildTrainingProblemIndex,
+  filterTrainingProblemIndex,
   resolveTrainingListProgress,
-  searchTrainingProblems,
   type TrainingListContextualProgress,
   type TrainingProblemSearchRow,
 } from './training-search';
@@ -554,12 +555,22 @@ function visibleStagePids(node: TrainingDagNode, pdict: Record<string, TrainingP
   return listedStagePids(node).filter((pid) => Object.hasOwn(pdict, String(pid)));
 }
 
+const EMPTY_DAG: TrainingDagNode[] = [];
+const EMPTY_PDICT: Record<string, TrainingProblemDoc> = {};
+const EMPTY_PSDICT: Record<string, TrainingProblemStatusDoc> = {};
+const EMPTY_TSDOC: TrainingStatusDoc = {};
+const EMPTY_NDICT: Record<string, TrainingDagNode> = {};
+const EMPTY_NSDICT: Record<string, TrainingNodeStatus> = {};
+const EMPTY_NS: TrainingNodeStatus = {};
+const EMPTY_DONE_SET: ReadonlySet<number> = new Set();
+const EMPTY_STAGE_TOTALS = { done: 0, total: 0, complete: false } as const;
+
 function stageTotals(
   node: TrainingDagNode,
+  doneSet: ReadonlySet<number>,
   ns: TrainingNodeStatus,
 ): { done: number; total: number; complete: boolean } {
   const pids = listedStagePids(node);
-  const doneSet = new Set((ns.donePids || []).map(Number));
   const done = pids.filter((pid) => doneSet.has(pid)).length;
   return { done, total: pids.length, complete: ns.isDone === true };
 }
@@ -573,11 +584,11 @@ function problemStatusDoc(
 
 function problemMark(
   pid: number,
-  ns: TrainingNodeStatus,
+  doneSet: ReadonlySet<number>,
   ps: TrainingProblemStatusDoc | undefined,
   controlled: boolean,
 ): PracticeMark {
-  if ((ns.donePids || []).map(Number).includes(pid)) return 'passed';
+  if (doneSet.has(pid)) return 'passed';
   if (controlled) return 'none';
   const score = ps?.score;
   if (typeof score === 'number' && Number.isFinite(score) && score > 0 && score < 100) return 'partial';
@@ -602,13 +613,13 @@ function PracticeProblemMark({ kind }: { kind: PracticeMark }) {
 
 function stageLockCopy(
   node: TrainingDagNode,
-  dag: TrainingDagNode[],
+  dagById: ReadonlyMap<number, TrainingDagNode>,
   ndict: Record<string, TrainingDagNode>,
   nsdict: Record<string, TrainingNodeStatus>,
 ): string {
   if (stageLockReason(nsdict[node._id] || {}) === 'no_access') return '未获得访问权';
   for (const rid of node.requireNids || []) {
-    const req = dag.find((item) => item._id === Number(rid)) || ndict[rid] || ndict[String(rid)];
+    const req = dagById.get(Number(rid)) || ndict[rid] || ndict[String(rid)];
     const reqNs = nsdict[Number(rid)] || nsdict[String(rid)] || {};
     if (reqNs.isDone !== true) return `完成「${req?.title || `阶段 ${rid}`}」后解锁`;
   }
@@ -623,20 +634,19 @@ function searchEntryChapter(row: TrainingProblemSearchRow, nsdict: Record<string
 function searchMark(
   row: TrainingProblemSearchRow,
   nsdict: Record<string, TrainingNodeStatus>,
+  doneByStage: ReadonlyMap<number, ReadonlySet<number>>,
   psdict: Record<string, TrainingProblemStatusDoc>,
   controlled: boolean,
 ): PracticeMark {
   const chapter = searchEntryChapter(row, nsdict);
   if (chapter) {
-    const ns = nsdict[chapter.id] || {};
-    if ((ns.donePids || []).map(Number).includes(row.docId)) return 'passed';
-    return problemMark(row.docId, ns, problemStatusDoc(psdict, row.docId), controlled);
+    const doneSet = doneByStage.get(chapter.id) ?? EMPTY_DONE_SET;
+    return problemMark(row.docId, doneSet, problemStatusDoc(psdict, row.docId), controlled);
   }
   for (const item of row.chapters) {
-    const ns = nsdict[item.id] || {};
-    if ((ns.donePids || []).map(Number).includes(row.docId)) return 'passed';
+    if (doneByStage.get(item.id)?.has(row.docId)) return 'passed';
   }
-  return problemMark(row.docId, {}, problemStatusDoc(psdict, row.docId), controlled);
+  return problemMark(row.docId, EMPTY_DONE_SET, problemStatusDoc(psdict, row.docId), controlled);
 }
 
 function searchEnterableCopy(row: TrainingProblemSearchRow, nsdict: Record<string, TrainingNodeStatus>): string {
@@ -650,7 +660,9 @@ function searchEnterableCopy(row: TrainingProblemSearchRow, nsdict: Record<strin
 function PracticeStageSection({
   stage: s,
   ns,
-  dag,
+  doneSet,
+  totals,
+  dagById,
   ndict,
   nsdict,
   pdict,
@@ -659,11 +671,13 @@ function PracticeStageSection({
   expanded,
   onSelect,
   selectChapter,
-  problemHref,
+  problemEntryUrl,
 }: {
   stage: TrainingDagNode;
   ns: TrainingNodeStatus;
-  dag: TrainingDagNode[];
+  doneSet: ReadonlySet<number>;
+  totals: { done: number; total: number; complete: boolean };
+  dagById: ReadonlyMap<number, TrainingDagNode>;
   ndict: Record<string, TrainingDagNode>;
   nsdict: Record<string, TrainingNodeStatus>;
   pdict: Record<string, TrainingProblemDoc>;
@@ -672,29 +686,31 @@ function PracticeStageSection({
   expanded: boolean;
   onSelect: () => void;
   selectChapter: (chapterId: number) => void;
-  problemHref: (pid: number) => string;
+  problemEntryUrl: (pid: string | number, scopeId: number) => string;
 }) {
   const motion = useMotionTokens();
   const enterable = isStageEnterable(ns);
-  const totals = stageTotals(s, ns);
   const title = s.title || `阶段 ${s._id}`;
   const subtitle = enterable
     ? `${totals.done} / ${totals.total}${ns.isDone === true ? ' · 已完成' : ''}`
-    : stageLockCopy(s, dag, ndict, nsdict);
+    : stageLockCopy(s, dagById, ndict, nsdict);
   const pct = totals.total > 0 ? Math.round((totals.done / totals.total) * 100) : 0;
   const ease = motion.state.ease;
-  const rows = visibleStagePids(s, pdict).map((pid) => {
-    const problem = pdict[String(pid)] || {};
-    const kind = problemMark(pid, ns, problemStatusDoc(psdict, pid), controlled);
-    return {
-      pid,
-      label: String(problem.pid || pid),
-      title: problem.title || '未命名',
-      kind,
-      stateText: practiceStatusText(kind),
-      href: problemHref(pid),
-    };
-  });
+  const rows = useMemo(() => {
+    if (!expanded) return [];
+    return visibleStagePids(s, pdict).map((pid) => {
+      const problem = pdict[String(pid)] || {};
+      const kind = problemMark(pid, doneSet, problemStatusDoc(psdict, pid), controlled);
+      return {
+        pid,
+        label: String(problem.pid || pid),
+        title: problem.title || '未命名',
+        kind,
+        stateText: practiceStatusText(kind),
+        href: problemEntryUrl(pid, s._id),
+      };
+    });
+  }, [controlled, doneSet, expanded, pdict, problemEntryUrl, psdict, s]);
 
   return (
     <div>
@@ -741,7 +757,7 @@ function PracticeStageSection({
           {(s.requireNids || []).length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5 px-4 py-2">
               {(s.requireNids || []).map((rid) => {
-                const req = ndict[rid] || ndict[String(rid)] || dag.find((item) => item._id === Number(rid));
+                const req = ndict[rid] || ndict[String(rid)] || dagById.get(Number(rid));
                 return (
                   <Button
                     key={String(rid)}
@@ -791,18 +807,43 @@ export function TrainingDetailPage() {
   const bs = useBootstrap();
   const data = bs.page.data as TrainingPageData;
   const tdoc: TrainingDoc = data.tdoc || ({} as TrainingDoc);
-  const pdict: Record<string, TrainingProblemDoc> = data.pdict || {};
-  const psdict: Record<string, TrainingProblemStatusDoc> = data.psdict || {};
-  const tsdoc: TrainingStatusDoc = data.tsdoc || {};
-  const ndict: Record<string, TrainingDagNode> = data.ndict || {};
-  const nsdict: Record<string, TrainingNodeStatus> = data.nsdict || {};
+  const pdict: Record<string, TrainingProblemDoc> = data.pdict ?? EMPTY_PDICT;
+  const psdict: Record<string, TrainingProblemStatusDoc> = data.psdict ?? EMPTY_PSDICT;
+  const tsdoc: TrainingStatusDoc = data.tsdoc ?? EMPTY_TSDOC;
+  const ndict: Record<string, TrainingDagNode> = data.ndict ?? EMPTY_NDICT;
+  const nsdict: Record<string, TrainingNodeStatus> = data.nsdict ?? EMPTY_NSDICT;
   const access = (data.access && 'sources' in data.access ? data.access : undefined) as ProblemSetAccessDecision | undefined;
   const enrolled = !!tsdoc.enroll || !!access?.enrolled;
   const accessSources = problemSetAccessSources(access);
   const integrityControlled = data.integrityControlled === true;
-  const dag = Array.isArray(tdoc.dag) ? tdoc.dag : [];
-  const countedProblems = dag.reduce((sum, node) => sum + visibleStagePids(node, pdict).length, 0);
-  const listedProblems = dag.reduce((sum, node) => sum + (Array.isArray(node.pids) ? node.pids.length : 0), 0);
+  const dag = Array.isArray(tdoc.dag) ? tdoc.dag : EMPTY_DAG;
+  const dagById = useMemo(() => new Map(dag.map((node) => [node._id, node] as const)), [dag]);
+  const doneByStage = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (const node of dag) {
+      const ns = nsdict[node._id] || nsdict[String(node._id)];
+      map.set(node._id, new Set((ns?.donePids || []).map(Number)));
+    }
+    return map;
+  }, [dag, nsdict]);
+  const stageTotalsById = useMemo(() => {
+    const map = new Map<number, { done: number; total: number; complete: boolean }>();
+    for (const node of dag) {
+      const ns = nsdict[node._id] || {};
+      const doneSet = doneByStage.get(node._id) ?? EMPTY_DONE_SET;
+      map.set(node._id, stageTotals(node, doneSet, ns));
+    }
+    return map;
+  }, [dag, doneByStage, nsdict]);
+  const { countedProblems, listedProblems } = useMemo(() => {
+    let counted = 0;
+    let listed = 0;
+    for (const node of dag) {
+      counted += visibleStagePids(node, pdict).length;
+      listed += Array.isArray(node.pids) ? node.pids.length : 0;
+    }
+    return { countedProblems: counted, listedProblems: listed };
+  }, [dag, pdict]);
   const totalProblems = Number.isSafeInteger(data.totalProblemCount) ? Number(data.totalProblemCount) : countedProblems || listedProblems;
   const doneProblems = Number.isSafeInteger(data.completedProblemCount)
     ? Number(data.completedProblemCount)
@@ -810,28 +851,31 @@ export function TrainingDetailPage() {
       ? tsdoc.donePids.length
       : 0;
   const overallPct = totalProblems > 0 ? Math.round((doneProblems / totalProblems) * 100) : 0;
-  const problemEntryUrl = (pid: string | number, scopeId: number) => {
-    const base = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pid) });
-    return practiceProblemEntryUrl(base, {
-      containerKind: 'problemSet',
-      containerId: String(tdoc.docId),
-      scopeKind: 'stage',
-      scopeId,
-    });
-  };
-  const firstEnterableProblem = (unfinishedOnly: boolean) => {
+  const problemEntryUrl = useCallback(
+    (pid: string | number, scopeId: number) => {
+      const base = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pid) });
+      return practiceProblemEntryUrl(base, {
+        containerKind: 'problemSet',
+        containerId: String(tdoc.docId),
+        scopeKind: 'stage',
+        scopeId,
+      });
+    },
+    [bs.urls.problemDetail, tdoc.docId],
+  );
+  const practiceTarget = useMemo(() => {
+    let firstFallback: { pid: number; stageId: number } | null = null;
     for (const node of dag) {
       const ns = nsdict[node._id] || {};
       if (!isStageEnterable(ns)) continue;
-      const done = new Set((ns.donePids || []).map(Number));
+      const done = doneByStage.get(node._id) ?? EMPTY_DONE_SET;
       for (const pid of visibleStagePids(node, pdict)) {
-        if (unfinishedOnly && done.has(pid)) continue;
-        return { pid, stageId: node._id };
+        if (!firstFallback) firstFallback = { pid, stageId: node._id };
+        if (!done.has(pid)) return { pid, stageId: node._id };
       }
     }
-    return null;
-  };
-  const practiceTarget = firstEnterableProblem(true) ?? firstEnterableProblem(false);
+    return firstFallback;
+  }, [dag, doneByStage, nsdict, pdict]);
   const practiceHref = practiceTarget ? problemEntryUrl(practiceTarget.pid, practiceTarget.stageId) : null;
   const practiceLabel = doneProblems <= 0 ? '开始练习' : '继续练习';
   const summary = doneProblems <= 0
@@ -839,10 +883,14 @@ export function TrainingDetailPage() {
     : totalProblems > 0 && doneProblems >= totalProblems
       ? '已全部完成'
       : `已完成 ${overallPct}%`;
-  const firstUnfinishedEnterableId = dag.find((node) => {
-    const ns = nsdict[node._id] || {};
-    return isStageEnterable(ns) && ns.isDone !== true;
-  })?._id ?? null;
+  const firstUnfinishedEnterableId = useMemo(
+    () =>
+      dag.find((node) => {
+        const ns = nsdict[node._id] || {};
+        return isStageEnterable(ns) && ns.isDone !== true;
+      })?._id ?? null,
+    [dag, nsdict],
+  );
   const preferredNid = firstUnfinishedEnterableId
     ?? dag.find((node) => isStageEnterable(nsdict[node._id] || {}))?._id
     ?? dag[0]?._id
@@ -858,16 +906,21 @@ export function TrainingDetailPage() {
   const sourceLabel = accessSources[0] ? problemSetSourceLabel(accessSources[0]) : '';
   const hasStageOrder = dag.some((node) => (node.requireNids || []).length > 0);
   const [problemQuery, setProblemQuery] = useState('');
+  const deferredProblemQuery = useDeferredValue(problemQuery);
+  const problemSearchIndex = useMemo(
+    () => buildTrainingProblemIndex({ dag, pdict, psdict, nsdict, controlled: integrityControlled }),
+    [dag, integrityControlled, nsdict, pdict, psdict],
+  );
   const problemSearch = useMemo(
-    () => searchTrainingProblems({ dag, pdict, psdict, nsdict, controlled: integrityControlled, query: problemQuery }),
-    [dag, integrityControlled, nsdict, pdict, problemQuery, psdict],
+    () => filterTrainingProblemIndex(problemSearchIndex, deferredProblemQuery),
+    [deferredProblemQuery, problemSearchIndex],
   );
   const problemSearchEntryUrl = (row: TrainingProblemSearchRow) => {
     const chapter = searchEntryChapter(row, nsdict);
     if (!chapter) return null;
     return problemEntryUrl(row.docId, chapter.id);
   };
-  const queryActive = problemQuery.trim().length > 0;
+  const queryActive = deferredProblemQuery.trim().length > 0;
   const metaCounts = `${dag.length > 1 ? `${dag.length} 个阶段 · ` : ''}${totalProblems} 题${sourceLabel ? ` · ${sourceLabel}` : ''}`;
 
   return (
@@ -987,7 +1040,7 @@ export function TrainingDetailPage() {
                       return (
                         <TableRow key={row.docId}>
                           <TableCell className="w-12">
-                            <PracticeProblemMark kind={searchMark(row, nsdict, psdict, integrityControlled)} />
+                            <PracticeProblemMark kind={searchMark(row, nsdict, doneByStage, psdict, integrityControlled)} />
                           </TableCell>
                           <TableCell className="font-mono text-fg-muted">{row.displayPid}</TableCell>
                           <TableCell>
@@ -1005,10 +1058,7 @@ export function TrainingDetailPage() {
                             <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
                               <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:max-w-1/2 sm:justify-end">
                                 {row.chapters.map((chapter) => {
-                                  const node = dag.find((item) => item._id === chapter.id);
-                                  const totals = node
-                                    ? stageTotals(node, nsdict[chapter.id] || {})
-                                    : { done: 0, total: 0, complete: false };
+                                  const totals = stageTotalsById.get(chapter.id) ?? EMPTY_STAGE_TOTALS;
                                   return (
                                     <Button
                                       key={chapter.id}
@@ -1056,8 +1106,10 @@ export function TrainingDetailPage() {
                   <PracticeStageSection
                     key={String(s._id)}
                     stage={s}
-                    ns={nsdict[s._id] || {}}
-                    dag={dag}
+                    ns={nsdict[s._id] ?? EMPTY_NS}
+                    doneSet={doneByStage.get(s._id) ?? EMPTY_DONE_SET}
+                    totals={stageTotalsById.get(s._id) ?? EMPTY_STAGE_TOTALS}
+                    dagById={dagById}
                     ndict={ndict}
                     nsdict={nsdict}
                     pdict={pdict}
@@ -1066,7 +1118,7 @@ export function TrainingDetailPage() {
                     expanded={expandedId === s._id}
                     onSelect={() => selectChapter(s._id)}
                     selectChapter={selectChapter}
-                    problemHref={(pid) => problemEntryUrl(pid, s._id)}
+                    problemEntryUrl={problemEntryUrl}
                   />
                 ))}
               </div>

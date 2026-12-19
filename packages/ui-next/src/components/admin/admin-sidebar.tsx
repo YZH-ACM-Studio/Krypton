@@ -1,8 +1,10 @@
 import { useMemo } from 'react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { canSeeAdminAffordance, hasPriv, type PrivBit } from '@/lib/perms';
-import { getAdminNavSections } from '@/lib/admin-nav-registry';
+import { BUILTIN_ADMIN_NAV_SECTIONS } from '@/lib/admin-nav-builtins';
+import { mergeAdminNavSections } from '@/lib/admin-nav-registry';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Badge } from '@/components/ui/badge';
 
@@ -21,7 +23,7 @@ export function AdminSidebar({ currentTemplate }: { currentTemplate: string }) {
 
   const sections = useMemo(() => {
     const userCtx = { priv, role, signedIn };
-    return getAdminNavSections().filter((section) => {
+    return mergeAdminNavSections(BUILTIN_ADMIN_NAV_SECTIONS).filter((section) => {
       if (section.requiredPriv && !hasPriv(priv, section.requiredPriv as PrivBit)) return false;
       if (section.requiredAccess && !canSeeAdminAffordance(userCtx, section.requiredAccess)) return false;
       return true;
@@ -54,7 +56,7 @@ export function AdminSidebar({ currentTemplate }: { currentTemplate: string }) {
                     return (
                       <li key={item.key}>
                         <a
-                          href={item.href}
+                          href={domainPath(item.href)}
                           aria-current={active ? 'page' : undefined}
                           className={cn(
                             navItemClass,

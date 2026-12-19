@@ -1,6 +1,6 @@
 import type { TeachTab } from '@hydrooj/common';
 import { RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { DataTable, type Column } from '@/components/ui/data-table';
@@ -12,15 +12,16 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect, type SimpleSelectOption } from '@/components/ui/select';
 import { STATUS_DISPLAY, Verdict } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
-import { useExamNow } from '@/lib/exam-server-clock';
+import { scheduleClockTarget, useClockDayNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { getJson, teachApi } from '../api';
 import { parseTeachParticipants } from '../model';
 import type { TeachParticipant, TeachWorkbenchPayload } from '../model';
-import { paperFromPayload, paperNumbering } from '../paper';
+import { paperFromPayload, paperNumbering, type PaperState } from '../paper';
 
 const RECORD_LOAD_FAILED = '读取提交记录失败';
 const PARTICIPANT_LOAD_FAILED = '读取学生名单失败';
 const OBJECT_ID = /^[0-9a-fA-F]{24}$/;
+const SHANGHAI_TZ_OFFSET_MINUTES = -480;
 
 /** Chinese names for the common Hydro statuses. Codes stay the STATUS_DISPLAY keys. */
 const RESULT_FILTERS = [
@@ -219,8 +220,42 @@ function isResultStatus(value: string): boolean {
   return RESULT_FILTERS.some((filter) => String(filter.status) === value);
 }
 
-function paperProblemLabels(payload: TeachWorkbenchPayload): Map<number, string> {
-  const paper = paperFromPayload(payload.paper, payload.container);
+function localDayStart(ms: number): number {
+  const date = new Date(ms);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+function nextLocalMidnight(ms: number): number {
+  const date = new Date(ms);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+}
+
+/**
+ * Tracks the start of the teacher's local calendar day on the exam server clock.
+ * Delegates to `useClockDayNow` (aligned to Asia/Shanghai midnight) and only arms
+ * a local-midnight fallback when the browser timezone differs from UTC+8.
+ */
+function useLocalDayAnchor(clock: ExamServerClock): number {
+  const shanghaiNow = useClockDayNow(clock);
+  const [localRoll, setLocalRoll] = useState<{ clock: ExamServerClock; now: number }>(() => ({
+    clock,
+    now: shanghaiNow,
+  }));
+  const effectiveNow = localRoll.clock === clock ? Math.max(shanghaiNow, localRoll.now) : shanghaiNow;
+  const dayStart = localDayStart(effectiveNow);
+  const needsLocalBoundary = new Date(effectiveNow).getTimezoneOffset() !== SHANGHAI_TZ_OFFSET_MINUTES;
+
+  useEffect(() => {
+    if (!needsLocalBoundary) return undefined;
+    return scheduleClockTarget(clock, nextLocalMidnight(dayStart), () => {
+      setLocalRoll({ clock, now: clock.now() });
+    });
+  }, [clock, dayStart, needsLocalBoundary]);
+
+  return dayStart;
+}
+
+function paperProblemLabels(paper: PaperState): Map<number, string> {
   const numbers = paperNumbering(paper);
   const labels = new Map<number, string>();
   for (const item of paper.items) {
@@ -231,8 +266,7 @@ function paperProblemLabels(payload: TeachWorkbenchPayload): Map<number, string>
   return labels;
 }
 
-function problemOptions(payload: TeachWorkbenchPayload, labels: Map<number, string>): SimpleSelectOption[] {
-  const paper = paperFromPayload(payload.paper, payload.container);
+function problemOptions(paper: PaperState, labels: Map<number, string>): SimpleSelectOption[] {
   return [
     { value: '', label: '全部题目' },
     ...paper.items.map((item) => {
@@ -241,6 +275,14 @@ function problemOptions(payload: TeachWorkbenchPayload, labels: Map<number, stri
       return { value: String(item.docId), label };
     }),
   ];
+}
+
+function submissionRowKey(row: Submission): string {
+  return row.id;
+}
+
+function submissionRowHref(row: Submission): string {
+  return `/record/${row.id}`;
 }
 
 function submissionProblemLabel(row: Submission, labels: Map<number, string>): string {
@@ -313,8 +355,15 @@ export function RecordsTab(props: {
   const { payload } = props;
   const containerId = payload.container.id;
   const containerType = payload.container.type;
-  const now = useExamNow(useBootstrap().generatedAt);
-  const labels = paperProblemLabels(payload);
+  const clock = useExamClock(useBootstrap().generatedAt);
+  const dayNow = useLocalDayAnchor(clock);
+  const paper = useMemo(
+    () => paperFromPayload(payload.paper, payload.container),
+    [payload.paper, payload.container],
+  );
+  const labels = useMemo(() => paperProblemLabels(paper), [paper]);
+  const problemSelectOptions = useMemo(() => problemOptions(paper, labels), [paper, labels]);
+  const resultSelectOptions = useMemo(() => resultOptions(), []);
   const initial = useRef(new URLSearchParams(window.location.search)).current;
   const [page, setPage] = useState(() => Math.max(1, Number(initial.get('page')) || 1));
   const [problemId, setProblemId] = useState(initial.get('pid') || '');
@@ -329,6 +378,10 @@ export function RecordsTab(props: {
   const [recordState, setRecordState] = useState<RecordState>({ phase: 'loading' });
   const [participantsState, setParticipantsState] = useState<ParticipantsState>({ status: 'loading' });
   const [languageOptions, setLanguageOptions] = useState<SimpleSelectOption[]>([]);
+  const languageSelectOptions = useMemo<SimpleSelectOption[]>(
+    () => [{ value: '', label: '全部语言' }, ...languageOptions],
+    [languageOptions],
+  );
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -407,7 +460,15 @@ export function RecordsTab(props: {
     };
   }, [containerId, page, problemId, status, uidApplied, lang, from, to, refreshToken]);
 
-  const rows = recordState.phase === 'ready' ? parseRecordList(recordState.raw) : null;
+  const rows = useMemo(
+    () => (recordState.phase === 'ready' ? parseRecordList(recordState.raw) : null),
+    [recordState],
+  );
+  const identities = useMemo(() => participantIndex(participantsState), [participantsState]);
+  const columns = useMemo(
+    () => columnsFor(labels, identities, dayNow),
+    [labels, identities, dayNow],
+  );
   const identitiesPending = participantsState.status === 'loading';
   const shown = identitiesPending ? null : rows;
   const participantError = participantsState.status === 'error' ? participantsState.message : null;
@@ -422,10 +483,10 @@ export function RecordsTab(props: {
     body = (
       <DataTable
         mobile="stack"
-        columns={columnsFor(labels, participantIndex(participantsState), now)}
+        columns={columns}
         rows={shown}
-        rowKey={(row) => row.id}
-        rowHref={(row) => `/record/${row.id}`}
+        rowKey={submissionRowKey}
+        rowHref={submissionRowHref}
       />
     );
   }
@@ -444,7 +505,7 @@ export function RecordsTab(props: {
           ariaLabel="题目"
           className="w-64 max-w-full"
           value={problemId}
-          options={problemOptions(payload, labels)}
+          options={problemSelectOptions}
           onValueChange={(next) => {
             if (next !== '' && !labels.has(Number(next))) throw new TypeError(`record_problem_filter_invalid:${next}`);
             setProblemId(next);
@@ -455,7 +516,7 @@ export function RecordsTab(props: {
           ariaLabel="结果"
           className="w-40 max-w-full"
           value={status}
-          options={resultOptions()}
+          options={resultSelectOptions}
           onValueChange={(next) => {
             if (next !== '' && !isResultStatus(next)) throw new TypeError(`record_status_filter_invalid:${next}`);
             setStatus(next);
@@ -483,7 +544,7 @@ export function RecordsTab(props: {
           ariaLabel="语言"
           className="w-40 max-w-full"
           value={lang}
-          options={[{ value: '', label: '全部语言' }, ...languageOptions]}
+          options={languageSelectOptions}
           onValueChange={(value) => { setLang(value); setPage(1); }}
         />
         <FormField label="开始日期（北京时间）" htmlFor="record-from" className="w-full sm:w-48">

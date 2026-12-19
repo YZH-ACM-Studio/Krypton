@@ -441,10 +441,6 @@ function presentedScore(cell: ScoreCell | undefined, full: number | null): { tex
   return { text, tone: scoreTone(numeric, full) };
 }
 
-function kindContribution(cell: ScoreCell): number {
-  return scoreNumber(cell) ?? 0;
-}
-
 function sumKind(row: ScoreboardRow | null, docIds: readonly number[], full: number | null): { text: string; tone: Tone } {
   if (!row) return { text: DASH, tone: null };
   let sum = 0;
@@ -452,8 +448,11 @@ function sumKind(row: ScoreboardRow | null, docIds: readonly number[], full: num
   for (const docId of docIds) {
     const cell = row.cells.get(docId);
     if (!cell) return { text: DASH, tone: null };
-    if (scoreNumber(cell) !== null) sawNumber = true;
-    sum += kindContribution(cell);
+    const num = scoreNumber(cell);
+    if (num !== null) {
+      sawNumber = true;
+      sum += num;
+    }
   }
   if (!sawNumber) return { text: DASH, tone: null };
   return { text: formatScore(sum), tone: scoreTone(sum, full) };
@@ -697,8 +696,12 @@ function columnCounts(ids: readonly number[], counts: ReadonlyMap<number, Scoreb
   return { counts: total };
 }
 
-function matrixGradeColumns(type: TeachType, paper: PaperState, counts: ReadonlyMap<number, ScoreboardProblemCounts>): GradeColumn[] {
-  const scoreColumns = matrixColumns(paper).map((column): GradeColumn => ({
+function matrixGradeColumns(
+  type: TeachType,
+  matrixCols: readonly MatrixColumn[],
+  counts: ReadonlyMap<number, ScoreboardProblemCounts>,
+): GradeColumn[] {
+  const scoreColumns = matrixCols.map((column): GradeColumn => ({
     key: column.key,
     header: column.header,
     align: 'center',
@@ -716,9 +719,14 @@ function matrixGradeColumns(type: TeachType, paper: PaperState, counts: Readonly
   ];
 }
 
-function contestColumns(type: TeachType, paper: PaperState, board: ScoreboardTable | null): GradeColumn[] {
+function contestColumns(
+  type: TeachType,
+  paper: PaperState,
+  board: ScoreboardTable | null,
+  matrixCols: readonly MatrixColumn[] | null,
+): GradeColumn[] {
   const counts = new Map(board?.columns.flatMap((column) => column.counts ? [[column.docId, column.counts] as const] : []));
-  if (usesGradeMatrix(type, paper)) return matrixGradeColumns(type, paper, counts);
+  if (matrixCols !== null) return matrixGradeColumns(type, matrixCols, counts);
   const columns = IDENTITY.slice();
   const numbers = paperNumbering(paper);
   const problemColumns = paper.items.map((item): GradeColumn => {
@@ -738,7 +746,13 @@ function contestColumns(type: TeachType, paper: PaperState, board: ScoreboardTab
   return columns;
 }
 
-function matrixRecord(type: TeachType, paper: PaperState, draft: GradeDraft): {
+function matrixRecord(
+  type: TeachType,
+  paper: PaperState,
+  draft: GradeDraft,
+  matrixCols: readonly MatrixColumn[],
+  fullScore: number | null,
+): {
   entries: Array<{ key: string; text: string; tone: Tone }>;
   attempts: Record<string, GradeAttempt>;
 } {
@@ -747,12 +761,12 @@ function matrixRecord(type: TeachType, paper: PaperState, draft: GradeDraft): {
   const entries: Array<{ key: string; text: string; tone: Tone }> = [
     { key: 'student', text: studentLabel(draft.name, draft.studentId), tone: null },
   ];
-  for (const column of matrixColumns(paper)) {
+  for (const column of matrixCols) {
     const presented = sumKind(draft.board, column.docIds, column.full);
     entries.push({ key: column.key, text: presented.text, tone: presented.tone });
     if (presented.text !== DASH) attempts[column.key] = summarizeAttempts(column.docIds, facts, draft.board);
   }
-  const total = totalPresentation(draft.board, paperFullScore(paper));
+  const total = totalPresentation(draft.board, fullScore);
   entries.push({ key: 'total', text: total.text, tone: total.tone });
   if (type === 'homework') {
     entries.push({ key: 'late', text: String(lateProblemCount(paper.items, facts)), tone: null });
@@ -762,11 +776,15 @@ function matrixRecord(type: TeachType, paper: PaperState, draft: GradeDraft): {
   return { entries, attempts };
 }
 
-function contestEntries(type: TeachType, paper: PaperState, draft: GradeDraft): Array<{ key: string; text: string; tone: Tone }> {
+function contestEntries(
+  type: TeachType,
+  paper: PaperState,
+  draft: GradeDraft,
+  fullScore: number | null,
+): Array<{ key: string; text: string; tone: Tone }> {
   const entries = identityEntries(draft);
-  const full = paperFullScore(paper);
   if (type === 'exam' && paper.draw) {
-    const total = totalPresentation(draft.board, full);
+    const total = totalPresentation(draft.board, fullScore);
     entries.push({ key: 'total', text: total.text, tone: total.tone }, { key: 'status', text: attemptStatus(draft.participant), tone: null });
     return entries;
   }
@@ -793,7 +811,7 @@ function contestEntries(type: TeachType, paper: PaperState, draft: GradeDraft): 
     const presented = presentedScore(draft.board?.cells.get(item.docId), item.score);
     entries.push({ key: `problem:${item.docId}`, text: presented.text, tone: presented.tone });
   }
-  const total = totalPresentation(draft.board, full);
+  const total = totalPresentation(draft.board, fullScore);
   entries.push({ key: 'total', text: total.text, tone: total.tone });
   return entries;
 }
@@ -875,12 +893,18 @@ function buildContest(input: {
       participant: null,
     });
   }
+  const matrixCols = usesGradeMatrix(input.type, input.paper) ? matrixColumns(input.paper) : null;
+  const fullScore = paperFullScore(input.paper);
+  const paperItemsByDocId = new Map<number, PaperItem>();
+  for (const item of input.paper.items) {
+    if (!paperItemsByDocId.has(item.docId)) paperItemsByDocId.set(item.docId, item);
+  }
   const rows = drafts
     .map((draft, index) => ({ draft, index }))
     .sort((left, right) => compareDrafts(left.draft, right.draft) || left.index - right.index)
     .map(({ draft }) => {
-      const matrix = usesGradeMatrix(input.type, input.paper) ? matrixRecord(input.type, input.paper, draft) : null;
-      const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft), matrix?.attempts);
+      const matrix = matrixCols !== null ? matrixRecord(input.type, input.paper, draft, matrixCols, fullScore) : null;
+      const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft, fullScore), matrix?.attempts);
       if (practiceColumns.length) {
         const submitted = draft.board?.formalSubmitted ?? false;
         row.cells.formalStatus = submitted ? '已交' : '未交';
@@ -921,14 +945,14 @@ function buildContest(input: {
       }
       return row;
     });
-  const columns = contestColumns(input.type, input.paper, input.board);
+  const columns = contestColumns(input.type, input.paper, input.board, matrixCols);
   if (practiceColumns.length) {
     columns.push(
       { key: 'formalStatus', header: '正式交卷状态', align: 'center', exportOnly: true },
       { key: 'formalScore', header: '正式成绩', align: 'right', exportOnly: true },
     );
     for (const col of practiceColumns) {
-      const label = input.paper.items.find((item) => item.docId === col.docId)?.title || col.header;
+      const label = paperItemsByDocId.get(col.docId)?.title || col.header;
       columns.push(
         { key: `practiceState:${col.docId}`, header: `${label} 补题状态`, align: 'center', exportOnly: true },
         { key: `practiceScore:${col.docId}`, header: `${label} 补题最高分`, align: 'right', exportOnly: true },

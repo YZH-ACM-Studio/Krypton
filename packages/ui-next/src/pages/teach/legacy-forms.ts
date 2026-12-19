@@ -122,6 +122,37 @@ export interface PracticeFormState {
   audienceGroupIds: string[];
 }
 
+export interface ContestSeatContest {
+  _id?: string;
+  docId?: string;
+  title?: string;
+  rule?: string;
+  setConfig?: unknown;
+  beginAt?: string;
+  endAt?: string;
+  participationMode?: ContestFormState['participationMode'];
+  participantScopeMode?: ContestFormState['participantScopeMode'];
+  participantSchoolIds?: string[];
+  participantGroupIds?: string[];
+  plannedTeamBatchId?: string;
+  teamBatchId?: string;
+  assign?: string[];
+  code?: string;
+  _code?: string;
+}
+
+export interface ContestSeatGroup {
+  _id: string;
+  name: string;
+  schoolId?: unknown;
+  archivedAt?: unknown;
+}
+
+export interface ContestSeatSnapshot {
+  contest: ContestSeatContest;
+  scopeGroups: ContestSeatGroup[];
+}
+
 export interface ContestSnapshot {
   tid: string | null;
   state: ContestFormState;
@@ -136,6 +167,9 @@ export interface ContestSnapshot {
     teamBatchId: string | null;
     teamBatches: Array<{ batchId: string; name: string; status: string; teamCount: number; memberCount: number }>;
   };
+  networkLockdownModePresent: boolean;
+  verifiers: number[];
+  seat: ContestSeatSnapshot | null;
 }
 
 export interface HomeworkSnapshot {
@@ -823,6 +857,78 @@ function contestCatalogs(record: Record<string, unknown>): LegacyCatalogs {
   };
 }
 
+function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
+  if (!hasOwn(record, key) || record[key] == null) return undefined;
+  return requireString(record[key], key);
+}
+
+function readOptionalIsoString(record: Record<string, unknown>, key: string): string | undefined {
+  if (!hasOwn(record, key) || record[key] == null) return undefined;
+  const value = record[key];
+  if (typeof value === 'string') return value;
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  throw invalid(key);
+}
+
+function readVerifiers(value: unknown): number[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw invalid('verifiers');
+  return value.map((item, index) => {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+      throw invalid(`verifiers[${index}]`);
+    }
+    return item;
+  });
+}
+
+function readSeatGroups(value: unknown): ContestSeatGroup[] {
+  if (!Array.isArray(value)) throw invalid('scopeGroups');
+  return value.map((item, index) => {
+    const row = asRecord(item, `scopeGroups[${index}]`);
+    const id = requireString(row._id, 'scopeGroups');
+    const name = requireString(row.name, 'scopeGroups');
+    if (!id) throw invalid('scopeGroups');
+    const group: ContestSeatGroup = { _id: id, name };
+    if (hasOwn(row, 'schoolId')) group.schoolId = row.schoolId;
+    if (hasOwn(row, 'archivedAt')) group.archivedAt = row.archivedAt;
+    return group;
+  });
+}
+
+function readSeatContest(
+  tdoc: Record<string, unknown>,
+  state: ContestFormState,
+  teamBatchId: string | null,
+): ContestSeatContest {
+  const contest: ContestSeatContest = {
+    title: state.title,
+    rule: state.rule,
+    participationMode: state.participationMode,
+    participantScopeMode: state.participantScopeMode,
+    participantSchoolIds: state.participantSchoolIds.slice(),
+    participantGroupIds: state.participantGroupIds.slice(),
+    assign: state.assign.slice(),
+  };
+  const id = readOptionalString(tdoc, '_id');
+  if (id !== undefined) contest._id = id;
+  const docId = readOptionalString(tdoc, 'docId');
+  if (docId !== undefined) contest.docId = docId;
+  if (hasOwn(tdoc, 'setConfig')) contest.setConfig = tdoc.setConfig;
+  const beginAt = readOptionalIsoString(tdoc, 'beginAt');
+  if (beginAt !== undefined) contest.beginAt = beginAt;
+  const endAt = readOptionalIsoString(tdoc, 'endAt');
+  if (endAt !== undefined) contest.endAt = endAt;
+  if (state.plannedTeamBatchId !== null) contest.plannedTeamBatchId = state.plannedTeamBatchId;
+  if (teamBatchId !== null) contest.teamBatchId = teamBatchId;
+  const tdocCode = readOptionalString(tdoc, 'code');
+  if (tdocCode !== undefined) contest.code = tdocCode;
+  const privateCode = readOptionalString(tdoc, '_code');
+  if (privateCode !== undefined) contest._code = privateCode;
+  // Edit JSON keeps the invite code only at the top level; tdoc._code is dropped.
+  if (state.code !== '') contest.code = state.code;
+  return contest;
+}
+
 export function parseContestSnapshot(raw: unknown, createRule?: CreateContestRule): ContestSnapshot {
   const record = asRecord(raw, 'contest');
   if (isContestCreate(record)) {
@@ -832,14 +938,25 @@ export function parseContestSnapshot(raw: unknown, createRule?: CreateContestRul
       state: createContestState(record, createRule),
       catalogs: contestCatalogs(record),
       extras: contestExtras(record, null),
+      networkLockdownModePresent: false,
+      verifiers: [],
+      seat: null,
     };
   }
   const tdoc = asRecord(record.tdoc, 'tdoc');
+  const state = editContestState(record, tdoc);
+  const teamBatchId = readOptionalObjectId(tdoc, 'teamBatchId');
   return {
     tid: readDocumentId(tdoc),
-    state: editContestState(record, tdoc),
+    state,
     catalogs: contestCatalogs(record),
-    extras: contestExtras(record, readOptionalObjectId(tdoc, 'teamBatchId')),
+    extras: contestExtras(record, teamBatchId),
+    networkLockdownModePresent: hasOwn(tdoc, 'networkLockdownMode') && tdoc.networkLockdownMode != null,
+    verifiers: readVerifiers(tdoc.verifiers),
+    seat: {
+      contest: readSeatContest(tdoc, state, teamBatchId),
+      scopeGroups: readSeatGroups(record.scopeGroups),
+    },
   };
 }
 

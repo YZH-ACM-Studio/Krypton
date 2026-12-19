@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react';
+import { type Dispatch, type FormEvent, type SetStateAction, useEffect, useMemo, useState } from 'react';
 import { Archive, CheckCircle2, Copy, Eye, EyeOff, LockKeyhole, Pencil, SlidersHorizontal, Users, XCircle } from 'lucide-react';
 import { effectiveProblemKind, type ProblemKind } from '@hydrooj/common';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
@@ -11,6 +11,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { confirmFormSubmit, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DataTable, type Column } from '@/components/ui/data-table';
 import { EmptyState } from '@/components/ui/empty-state';
+import { useBreakpoint } from '@/components/ui/media';
 import { Panel } from '@/components/ui/panel';
 import { Input, SearchInput } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
@@ -80,6 +81,14 @@ interface ManagedTrainingListOption {
   title?: string;
   chapters?: Array<{ id: unknown; title?: string }>;
 }
+
+interface IndexedManagedTrainingOption {
+  training: ManagedTrainingListOption;
+  chaptersById: ReadonlyMap<unknown, { id: unknown; title?: string }>;
+}
+
+const EMPTY_SOURCE_TEMPLATES: ManagedSourceTemplateOption[] = [];
+const EMPTY_TRAINING_OPTIONS: ManagedTrainingListOption[] = [];
 
 interface ProblemsPageData {
   pdocs?: ProblemListDocument[];
@@ -411,24 +420,25 @@ function problemDifficultyLevel(value: string | number | undefined): number | un
 
 function ProblemManagedReview({
   pdoc,
-  managedSourceTemplates,
-  managedTrainingOptions,
+  sourceTemplateById,
+  trainingOptionById,
   pendingContributions,
   pendingFingerprint,
   contributionUdict,
 }: {
   pdoc: ProblemListDocument;
-  managedSourceTemplates: ManagedSourceTemplateOption[];
-  managedTrainingOptions: ManagedTrainingListOption[];
+  sourceTemplateById: ReadonlyMap<string, ManagedSourceTemplateOption>;
+  trainingOptionById: ReadonlyMap<string, IndexedManagedTrainingOption>;
   pendingContributions: Array<{ uid: number; scope: 'data' | 'tag' }>;
   pendingFingerprint: string;
   contributionUdict: Record<string, { _id: number; uname?: string }>;
 }) {
-  const sourceTemplate = managedSourceTemplates.find((template) => template.id === pdoc.sourceMeta?.template);
+  const sourceTemplate = pdoc.sourceMeta?.template ? sourceTemplateById.get(pdoc.sourceMeta.template) : undefined;
   const sourceFields = managedSourceFieldViews(pdoc.sourceMeta, sourceTemplate);
   const pendingPlacement = pdoc.managedAuthoring?.pendingTrainingPlacement;
-  const pendingTraining = managedTrainingOptions.find((training) => training.id === String(pendingPlacement?.trainingId || ''));
-  const pendingChapter = pendingTraining?.chapters?.find((chapter) => chapter.id === pendingPlacement?.chapterId);
+  const pendingTrainingEntry = pendingPlacement?.trainingId != null ? trainingOptionById.get(String(pendingPlacement.trainingId)) : undefined;
+  const pendingTraining = pendingTrainingEntry?.training;
+  const pendingChapter = pendingTrainingEntry?.chaptersById.get(pendingPlacement?.chapterId);
   return (
     <section className="space-y-3 rounded-lg border border-brand-line bg-brand-soft p-4" aria-label="托管草稿审核">
       <div className="grid gap-2 text-xs text-fg-subtle sm:grid-cols-2 lg:grid-cols-4">
@@ -473,42 +483,23 @@ function ProblemManagedReview({
   );
 }
 
-export function ProblemsPage() {
-  const bs = useBootstrap();
-  const data = bs.page.data as ProblemsPageData;
-  const pdocs = data.pdocs || [];
-  const page = Number(data.page) || 1;
-  const ppcount = Number(data.ppcount) || 1;
-  const pcount = Number(data.pcount) || pdocs.length;
-  const query = String(data.qs || '');
-  const sort = String(data.sort || 'default');
-  const filters: BankFilters = data.filters || {};
-  const problemKinds: Array<{ kind: ProblemKind; slug: string }> = data.problemKinds || [];
-  const contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }> = data.contestOptions || [];
-  const pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }> = data.pidNamespaces || [];
-  const ownerNames: Record<string, string> = data.ownerNames || {};
-  const canManageByDocId: Record<string, boolean> = data.canManageByDocId || {};
-  const canArchiveByDocId: Record<string, boolean> = data.canArchiveByDocId || {};
-  const canManageContributionsByDocId: Record<string, boolean> = data.canManageContributionsByDocId || {};
-  const canCloneByDocId: Record<string, boolean> = data.canCloneByDocId || {};
-  const managedReviewableByDocId: Record<string, boolean> = data.managedReviewableByDocId || {};
-  const pendingContributionsByDocId: Record<string, Array<{ uid: number; scope: 'data' | 'tag' }>> = data.pendingContributionsByDocId || {};
-  const pendingContributionFingerprintByDocId: Record<string, string> = data.pendingContributionFingerprintByDocId || {};
-  const contributionUdict: Record<string, { _id: number; uname?: string }> = data.contributionUdict || {};
-  const managedSourceTemplates: ManagedSourceTemplateOption[] = data.managedSourceTemplates || [];
-  const managedTrainingOptions = data.managedTrainingOptions || [];
-  const problemCreationCapabilities = data.problemCreationCapabilities as { canCreateAny: boolean; canImport: boolean } | undefined;
-  if (
-    !problemCreationCapabilities ||
-    typeof problemCreationCapabilities.canCreateAny !== 'boolean' ||
-    typeof problemCreationCapabilities.canImport !== 'boolean'
-  ) {
-    throw new Error('Problem creation capabilities are missing');
-  }
-  const psdict = data.psdict || {};
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [selectedContributionPids, setSelectedContributionPids] = useState<Set<number>>(new Set());
-  const [batchOpen, setBatchOpen] = useState(false);
+function BatchContributionDialog({
+  batchOpen,
+  onOpenChange,
+  pdocs,
+  selectedContributionPids,
+  setSelectedContributionPids,
+  domainId,
+  setBatchMessage,
+}: {
+  batchOpen: boolean;
+  onOpenChange: (open: boolean) => void;
+  pdocs: ProblemListDocument[];
+  selectedContributionPids: Set<number>;
+  setSelectedContributionPids: Dispatch<SetStateAction<Set<number>>>;
+  domainId: string;
+  setBatchMessage: (message: string) => void;
+}) {
   const [batchUser, setBatchUser] = useState<DomainUserOption[]>([]);
   const [batchDataScope, setBatchDataScope] = useState(true);
   const [batchTagScope, setBatchTagScope] = useState(false);
@@ -516,41 +507,13 @@ export function ProblemsPage() {
   const [batchVerifierResults, setBatchVerifierResults] = useState<BulkVerifierResponse | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const contributions = useContributionBatch();
-  const [batchMessage, setBatchMessage] = useState('');
   const [batchError, setBatchError] = useState('');
-  const filtersActive = Boolean(
-    query ||
-    filters.kind ||
-    filters.tag ||
-    filters.contest ||
-    filters.owner ||
-    (filters.visibility && filters.visibility !== 'all') ||
-    (filters.lifecycle && filters.lifecycle !== 'active') ||
-    (filters.managedReview && filters.managedReview !== 'all') ||
-    filters.pidNamespaceId ||
-    sort !== 'default',
-  );
-  const problemsBaseUrl = buildUrlWithQuery(bs.urls.problems, {
-    q: query,
-    kind: filters.kind,
-    tag: filters.tag,
-    contest: filters.contest,
-    owner: filters.owner,
-    visibility: filters.visibility === 'all' ? '' : filters.visibility,
-    lifecycle: filters.lifecycle === 'active' ? '' : filters.lifecycle,
-    managedReview: filters.managedReview === 'all' ? '' : filters.managedReview,
-    pidNamespaceId: filters.pidNamespaceId || '',
-    sort: sort === 'default' ? '' : sort,
-  });
 
-  function toggleContributionPid(pid: number, selected: boolean) {
-    setSelectedContributionPids((current) => {
-      const next = new Set(current);
-      if (selected) next.add(pid);
-      else next.delete(pid);
-      return next;
-    });
-  }
+  useEffect(() => {
+    if (!batchOpen) return;
+    setBatchError('');
+    setBatchVerifierResults(null);
+  }, [batchOpen]);
 
   function closeBatch() {
     if (batchBusy) return;
@@ -560,7 +523,7 @@ export function ProblemsPage() {
       setBatchUser([]);
       setBatchError('');
     }
-    setBatchOpen(false);
+    onOpenChange(false);
   }
 
   async function submitContributionBatch(event: FormEvent<HTMLFormElement>) {
@@ -629,12 +592,248 @@ export function ProblemsPage() {
       setBatchDataScope(true);
       setBatchTagScope(false);
       setBatchVerifierRole(false);
-      setBatchOpen(false);
+      onOpenChange(false);
     } catch (cause) {
       setBatchError(cause instanceof Error ? cause.message : '批量分配失败');
     } finally {
       setBatchBusy(false);
     }
+  }
+
+  return (
+    <Dialog open={batchOpen} onOpenChange={(open) => !open && closeBatch()}>
+      <DialogContent size="lg" onClose={closeBatch}>
+        <DialogHeader>
+          <DialogTitle>批量分配题目协作</DialogTitle>
+        </DialogHeader>
+        <form onSubmit={submitContributionBatch}>
+          <DialogBody className="space-y-4">
+            <p className="text-sm text-fg-muted">只处理本页已明确勾选的 {selectedContributionPids.size} 道题。</p>
+            {batchError ? (
+              <p role="alert" className="rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-sm text-fg">
+                {batchError}
+              </p>
+            ) : null}
+            <div className="space-y-1.5">
+              <label className="text-xs text-fg-subtle">目标用户</label>
+              <MultiSelect<DomainUserOption>
+                value={batchUser}
+                disabled={batchBusy || !!contributions.retry}
+                onChange={(next) => {
+                  setBatchVerifierResults(null);
+                  setBatchError('');
+                  setBatchMessage('');
+                  setBatchUser(next.length ? [next[next.length - 1]] : []);
+                }}
+                loadOptions={async (searchQuery) => {
+                  try {
+                    return await loadDomainUsers(domainId, searchQuery);
+                  } catch (cause) {
+                    setBatchError(cause instanceof Error ? cause.message : '用户搜索失败');
+                    throw cause;
+                  }
+                }}
+                getKey={(user) => String(user._id)}
+                getLabel={domainUserSearchLabel}
+                renderChip={(user) => `${user.uname || `uid:${user._id}`} · UID ${user._id}`}
+                renderOption={(user) => <DomainUserSearchOption user={user} />}
+                placeholder="输入 UID / 用户名 / 邮箱搜索"
+                emptyText="没有找到用户"
+              />
+            </div>
+            <fieldset className="space-y-2" disabled={batchBusy || !!contributions.retry}>
+              <legend className="text-xs text-fg-subtle">协作类型</legend>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={batchDataScope}
+                  onCheckedChange={(checked) => {
+                    setBatchVerifierResults(null);
+                    setBatchError('');
+                    setBatchMessage('');
+                    setBatchDataScope(checked);
+                    if (checked) setBatchVerifierRole(false);
+                  }}
+                />
+                数据贡献者
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={batchTagScope}
+                  onCheckedChange={(checked) => {
+                    setBatchVerifierResults(null);
+                    setBatchError('');
+                    setBatchMessage('');
+                    setBatchTagScope(checked);
+                    if (checked) setBatchVerifierRole(false);
+                  }}
+                />
+                标签贡献者
+              </label>
+              <label className="flex items-start gap-2 text-sm">
+                <Checkbox
+                  checked={batchVerifierRole}
+                  onCheckedChange={(checked) => {
+                    setBatchVerifierResults(null);
+                    setBatchError('');
+                    setBatchMessage('');
+                    setBatchVerifierRole(checked);
+                    if (checked) {
+                      setBatchDataScope(false);
+                      setBatchTagScope(false);
+                    }
+                  }}
+                />
+                <span>
+                  <span className="block">只读验题人</span>
+                  <span className="block text-xs text-fg-subtle">可查看题面、测试数据和提交记录，不能编辑题目。</span>
+                </span>
+              </label>
+            </fieldset>
+            <div className="space-y-1.5">
+              <label htmlFor="batch-contribution-note" className="text-xs text-fg-subtle">
+                备注（可选）
+              </label>
+              <Input id="batch-contribution-note" name="note" readOnly={batchBusy || !!contributions.retry} placeholder="会进入任务箱和站内信" />
+            </div>
+            {batchVerifierResults ? (
+              <div className="space-y-3 rounded-lg border border-line bg-surface-sunken p-3 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-medium">逐题结果</p>
+                  <p className="font-mono text-xs text-fg-subtle">{batchVerifierResults.requestId}</p>
+                </div>
+                {(
+                  [
+                    ['applied', '已新增'],
+                    ['already-present', '已是只读验题人'],
+                    ['conflict-higher-role', '已有更高角色，未降级'],
+                    ['failed', '失败，可重试'],
+                  ] as const
+                ).map(([status, label]) => {
+                  const items = batchVerifierResults.results.filter((item) => item.status === status);
+                  if (!items.length) return null;
+                  return (
+                    <div key={status} className="space-y-1">
+                      <p className="text-xs font-medium text-fg-subtle">
+                        {label} · {items.length}
+                      </p>
+                      <ul className="flex flex-wrap gap-1.5">
+                        {items.map((item) => (
+                          <li key={item.pid} className="rounded-md border border-line bg-surface px-2 py-1 font-mono text-xs">
+                            {item.publicPid}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="ghost" disabled={batchBusy} onClick={closeBatch}>
+              取消
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={batchBusy || !selectedContributionPids.size || !batchUser[0] || (!batchVerifierRole && !batchDataScope && !batchTagScope)}
+            >
+              {batchBusy ? '分配中…' : contributions.retry || (batchVerifierRole && batchVerifierResults?.retryPids.length) ? '重试失败项' : '确认分配'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function ProblemsPage() {
+  const bs = useBootstrap();
+  const data = bs.page.data as ProblemsPageData;
+  const pdocs = data.pdocs || [];
+  const page = Number(data.page) || 1;
+  const ppcount = Number(data.ppcount) || 1;
+  const pcount = Number(data.pcount) || pdocs.length;
+  const query = String(data.qs || '');
+  const sort = String(data.sort || 'default');
+  const filters: BankFilters = data.filters || {};
+  const problemKinds: Array<{ kind: ProblemKind; slug: string }> = data.problemKinds || [];
+  const contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }> = data.contestOptions || [];
+  const pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }> = data.pidNamespaces || [];
+  const ownerNames: Record<string, string> = data.ownerNames || {};
+  const canManageByDocId: Record<string, boolean> = data.canManageByDocId || {};
+  const canArchiveByDocId: Record<string, boolean> = data.canArchiveByDocId || {};
+  const canManageContributionsByDocId: Record<string, boolean> = data.canManageContributionsByDocId || {};
+  const canCloneByDocId: Record<string, boolean> = data.canCloneByDocId || {};
+  const managedReviewableByDocId: Record<string, boolean> = data.managedReviewableByDocId || {};
+  const pendingContributionsByDocId: Record<string, Array<{ uid: number; scope: 'data' | 'tag' }>> = data.pendingContributionsByDocId || {};
+  const pendingContributionFingerprintByDocId: Record<string, string> = data.pendingContributionFingerprintByDocId || {};
+  const contributionUdict: Record<string, { _id: number; uname?: string }> = data.contributionUdict || {};
+  const managedSourceTemplates = data.managedSourceTemplates ?? EMPTY_SOURCE_TEMPLATES;
+  const managedTrainingOptions = data.managedTrainingOptions ?? EMPTY_TRAINING_OPTIONS;
+  const problemCreationCapabilities = data.problemCreationCapabilities as { canCreateAny: boolean; canImport: boolean } | undefined;
+  if (
+    !problemCreationCapabilities ||
+    typeof problemCreationCapabilities.canCreateAny !== 'boolean' ||
+    typeof problemCreationCapabilities.canImport !== 'boolean'
+  ) {
+    throw new Error('Problem creation capabilities are missing');
+  }
+  const psdict = data.psdict || {};
+  const isDesktop = useBreakpoint('md');
+  const sourceTemplateById = useMemo(
+    () => new Map(managedSourceTemplates.map((template) => [template.id, template] as const)),
+    [managedSourceTemplates],
+  );
+  const trainingOptionById = useMemo(
+    () =>
+      new Map<string, IndexedManagedTrainingOption>(
+        managedTrainingOptions.map((training) => [
+          training.id,
+          {
+            training,
+            chaptersById: new Map((training.chapters || []).map((chapter) => [chapter.id, chapter] as const)),
+          },
+        ] as const),
+      ),
+    [managedTrainingOptions],
+  );
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [selectedContributionPids, setSelectedContributionPids] = useState<Set<number>>(new Set());
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchMessage, setBatchMessage] = useState('');
+  const filtersActive = Boolean(
+    query ||
+    filters.kind ||
+    filters.tag ||
+    filters.contest ||
+    filters.owner ||
+    (filters.visibility && filters.visibility !== 'all') ||
+    (filters.lifecycle && filters.lifecycle !== 'active') ||
+    (filters.managedReview && filters.managedReview !== 'all') ||
+    filters.pidNamespaceId ||
+    sort !== 'default',
+  );
+  const problemsBaseUrl = buildUrlWithQuery(bs.urls.problems, {
+    q: query,
+    kind: filters.kind,
+    tag: filters.tag,
+    contest: filters.contest,
+    owner: filters.owner,
+    visibility: filters.visibility === 'all' ? '' : filters.visibility,
+    lifecycle: filters.lifecycle === 'active' ? '' : filters.lifecycle,
+    managedReview: filters.managedReview === 'all' ? '' : filters.managedReview,
+    pidNamespaceId: filters.pidNamespaceId || '',
+    sort: sort === 'default' ? '' : sort,
+  });
+
+  function toggleContributionPid(pid: number, selected: boolean) {
+    setSelectedContributionPids((current) => {
+      const next = new Set(current);
+      if (selected) next.add(pid);
+      else next.delete(pid);
+      return next;
+    });
   }
 
   const showBankNav = !!data.canReviewManaged || !!data.canManagePidNamespaces;
@@ -655,11 +854,7 @@ export function ProblemsPage() {
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => {
-                  setBatchError('');
-                  setBatchVerifierResults(null);
-                  setBatchOpen(true);
-                }}
+                onClick={() => setBatchOpen(true)}
                 disabled={selectedContributionPids.size === 0}
               >
                 <Users />
@@ -691,11 +886,6 @@ export function ProblemsPage() {
       {batchMessage ? (
         <p role="status" className="rounded-lg border border-success-line bg-success-soft px-4 py-3 text-sm text-fg">
           {batchMessage}
-        </p>
-      ) : null}
-      {batchError ? (
-        <p role="alert" className="rounded-lg border border-danger-line bg-danger-soft px-4 py-3 text-sm text-fg">
-          {batchError}
         </p>
       ) : null}
 
@@ -851,8 +1041,8 @@ export function ProblemsPage() {
                       {canReviewManaged ? (
                         <ProblemManagedReview
                           pdoc={pdoc}
-                          managedSourceTemplates={managedSourceTemplates}
-                          managedTrainingOptions={managedTrainingOptions}
+                          sourceTemplateById={sourceTemplateById}
+                          trainingOptionById={trainingOptionById}
                           pendingContributions={pendingContributions}
                           pendingFingerprint={pendingContributionFingerprintByDocId[docId] || ''}
                           contributionUdict={contributionUdict}
@@ -935,179 +1125,42 @@ export function ProblemsPage() {
             }
             const metaColumn = columns.find((column) => column.stackRole === 'meta');
             const restColumns = columns.filter((column) => column !== titleColumn && column !== metaColumn && column.stackRole !== 'hidden');
-            return (
-              <>
-                <div className="hidden md:block">
-                  <DataTable
-                    mobile="stack"
-                    rows={pdocs}
-                    rowKey={(pdoc) => String(pdoc.docId)}
-                    empty={problemEmpty}
-                    columns={columns}
-                  />
-                </div>
-                <ul className="divide-y divide-line-subtle md:hidden">
-                  {pdocs.length === 0 ? <li>{problemEmpty}</li> : pdocs.map((pdoc) => (
-                    <li key={String(pdoc.docId)} className="flex flex-col gap-2 px-4 py-3">
-                      <div className="flex w-full items-start justify-between gap-3">
-                        <div className="min-w-0">{titleColumn.cell(pdoc)}</div>
-                        {metaColumn ? <div className="shrink-0">{metaColumn.cell(pdoc)}</div> : null}
-                      </div>
-                      {restColumns.map((column) => (
-                        <div key={column.key} className="min-w-0">{column.cell(pdoc)}</div>
-                      ))}
-                    </li>
-                  ))}
-                </ul>
-              </>
+            return isDesktop ? (
+              <DataTable
+                mobile="scroll"
+                rows={pdocs}
+                rowKey={(pdoc) => String(pdoc.docId)}
+                empty={problemEmpty}
+                columns={columns}
+              />
+            ) : (
+              <ul className="divide-y divide-line-subtle">
+                {pdocs.length === 0 ? <li>{problemEmpty}</li> : pdocs.map((pdoc) => (
+                  <li key={String(pdoc.docId)} className="flex flex-col gap-2 px-4 py-3">
+                    <div className="flex w-full items-start justify-between gap-3">
+                      <div className="min-w-0">{titleColumn.cell(pdoc)}</div>
+                      {metaColumn ? <div className="shrink-0">{metaColumn.cell(pdoc)}</div> : null}
+                    </div>
+                    {restColumns.map((column) => (
+                      <div key={column.key} className="min-w-0">{column.cell(pdoc)}</div>
+                    ))}
+                  </li>
+                ))}
+              </ul>
             );
           })()}
         </Panel>
       </section>
 
-      <Dialog open={batchOpen} onOpenChange={(open) => !open && closeBatch()}>
-        <DialogContent size="lg" onClose={closeBatch}>
-          <DialogHeader>
-            <DialogTitle>批量分配题目协作</DialogTitle>
-          </DialogHeader>
-          <form onSubmit={submitContributionBatch}>
-            <DialogBody className="space-y-4">
-            <p className="text-sm text-fg-muted">只处理本页已明确勾选的 {selectedContributionPids.size} 道题。</p>
-            {batchError ? (
-              <p role="alert" className="rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-sm text-fg">
-                {batchError}
-              </p>
-            ) : null}
-            <div className="space-y-1.5">
-              <label className="text-xs text-fg-subtle">目标用户</label>
-              <MultiSelect<DomainUserOption>
-                value={batchUser}
-                disabled={batchBusy || !!contributions.retry}
-                onChange={(next) => {
-                  setBatchVerifierResults(null);
-                  setBatchError('');
-                  setBatchMessage('');
-                  setBatchUser(next.length ? [next[next.length - 1]] : []);
-                }}
-                loadOptions={async (searchQuery) => {
-                  try {
-                    return await loadDomainUsers(bs.domain?.id || 'system', searchQuery);
-                  } catch (cause) {
-                    setBatchError(cause instanceof Error ? cause.message : '用户搜索失败');
-                    throw cause;
-                  }
-                }}
-                getKey={(user) => String(user._id)}
-                getLabel={domainUserSearchLabel}
-                renderChip={(user) => `${user.uname || `uid:${user._id}`} · UID ${user._id}`}
-                renderOption={(user) => <DomainUserSearchOption user={user} />}
-                placeholder="输入 UID / 用户名 / 邮箱搜索"
-                emptyText="没有找到用户"
-              />
-            </div>
-            <fieldset className="space-y-2" disabled={batchBusy || !!contributions.retry}>
-              <legend className="text-xs text-fg-subtle">协作类型</legend>
-              <label className="flex items-center gap-2 text-sm">
-                <Checkbox
-                  checked={batchDataScope}
-                  onCheckedChange={(checked) => {
-                    setBatchVerifierResults(null);
-                    setBatchError('');
-                    setBatchMessage('');
-                    setBatchDataScope(checked);
-                    if (checked) setBatchVerifierRole(false);
-                  }}
-                />
-                数据贡献者
-              </label>
-              <label className="flex items-center gap-2 text-sm">
-                <Checkbox
-                  checked={batchTagScope}
-                  onCheckedChange={(checked) => {
-                    setBatchVerifierResults(null);
-                    setBatchError('');
-                    setBatchMessage('');
-                    setBatchTagScope(checked);
-                    if (checked) setBatchVerifierRole(false);
-                  }}
-                />
-                标签贡献者
-              </label>
-              <label className="flex items-start gap-2 text-sm">
-                <Checkbox
-                  checked={batchVerifierRole}
-                  onCheckedChange={(checked) => {
-                    setBatchVerifierResults(null);
-                    setBatchError('');
-                    setBatchMessage('');
-                    setBatchVerifierRole(checked);
-                    if (checked) {
-                      setBatchDataScope(false);
-                      setBatchTagScope(false);
-                    }
-                  }}
-                />
-                <span>
-                  <span className="block">只读验题人</span>
-                  <span className="block text-xs text-fg-subtle">可查看题面、测试数据和提交记录，不能编辑题目。</span>
-                </span>
-              </label>
-            </fieldset>
-            <div className="space-y-1.5">
-              <label htmlFor="batch-contribution-note" className="text-xs text-fg-subtle">
-                备注（可选）
-              </label>
-              <Input id="batch-contribution-note" name="note" readOnly={batchBusy || !!contributions.retry} placeholder="会进入任务箱和站内信" />
-            </div>
-            {batchVerifierResults ? (
-              <div className="space-y-3 rounded-lg border border-line bg-surface-sunken p-3 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-medium">逐题结果</p>
-                  <p className="font-mono text-xs text-fg-subtle">{batchVerifierResults.requestId}</p>
-                </div>
-                {(
-                  [
-                    ['applied', '已新增'],
-                    ['already-present', '已是只读验题人'],
-                    ['conflict-higher-role', '已有更高角色，未降级'],
-                    ['failed', '失败，可重试'],
-                  ] as const
-                ).map(([status, label]) => {
-                  const items = batchVerifierResults.results.filter((item) => item.status === status);
-                  if (!items.length) return null;
-                  return (
-                    <div key={status} className="space-y-1">
-                      <p className="text-xs font-medium text-fg-subtle">
-                        {label} · {items.length}
-                      </p>
-                      <ul className="flex flex-wrap gap-1.5">
-                        {items.map((item) => (
-                          <li key={item.pid} className="rounded-md border border-line bg-surface px-2 py-1 font-mono text-xs">
-                            {item.publicPid}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-            </DialogBody>
-            <DialogFooter>
-              <Button type="button" variant="ghost" disabled={batchBusy} onClick={closeBatch}>
-                取消
-              </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={batchBusy || !selectedContributionPids.size || !batchUser[0] || (!batchVerifierRole && !batchDataScope && !batchTagScope)}
-              >
-                {batchBusy ? '分配中…' : contributions.retry || (batchVerifierRole && batchVerifierResults?.retryPids.length) ? '重试失败项' : '确认分配'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <BatchContributionDialog
+        batchOpen={batchOpen}
+        onOpenChange={setBatchOpen}
+        pdocs={pdocs}
+        selectedContributionPids={selectedContributionPids}
+        setSelectedContributionPids={setSelectedContributionPids}
+        domainId={bs.domain?.id || 'system'}
+        setBatchMessage={setBatchMessage}
+      />
     </Page>
   );
 }

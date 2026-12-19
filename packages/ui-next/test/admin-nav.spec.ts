@@ -83,18 +83,35 @@ describe('admin nav registry', () => {
 });
 
 describe('builtin admin nav sections', () => {
-  it('registers the four hydro sections in display order', () => {
-    expect(builtinSections.map((s) => s.key)).to.deep.equal(['overview', 'domain', 'content', 'system']);
-    expect(builtinSections.map((s) => s.order)).to.deep.equal([10, 20, 25, 50]);
+  it('registers all six builtin admin sections in display order', () => {
+    expect(builtinSections.map((s) => s.key)).to.deep.equal([
+      'overview',
+      'domain',
+      'content',
+      'authtoken',
+      'dropbox',
+      'system',
+    ]);
+    expect(builtinSections.map((s) => s.order)).to.deep.equal([10, 20, 25, 31, 32, 50]);
   });
 
-  it('gates the system section and all its items behind PRIV_EDIT_SYSTEM', () => {
+  it('gates system, authtoken, and dropbox sections and all their items behind PRIV_EDIT_SYSTEM', () => {
     const system = builtinSections.find((s) => s.key === 'system');
     expect(system?.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
     expect(system?.items.map((item) => item.key)).to.deep.equal(['manage_setting', 'manage_config', 'manage_script']);
     for (const item of system!.items) {
       expect(item.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
     }
+
+    const authtoken = builtinSections.find((s) => s.key === 'authtoken');
+    expect(authtoken?.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
+    expect(authtoken?.items.map((item) => item.href)).to.deep.equal(['/admin/authtoken']);
+    expect(authtoken?.items[0]?.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
+
+    const dropbox = builtinSections.find((s) => s.key === 'dropbox');
+    expect(dropbox?.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
+    expect(dropbox?.items.map((item) => item.href)).to.deep.equal(['/admin/dropbox']);
+    expect(dropbox?.items[0]?.requiredPriv).to.equal(PRIV.PRIV_EDIT_SYSTEM);
   });
 
   it('gates non-system sections with the domainAdmin access level', () => {

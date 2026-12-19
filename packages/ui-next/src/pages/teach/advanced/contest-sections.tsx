@@ -34,7 +34,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 import { COMMON_LANG_OPTIONS, resolveLangs, type LangOption } from '@/lib/multi-select-presets';
 import { isSystemAdmin } from '@/lib/perms';
-import { getJson, postForm } from '../api';
+import { postForm } from '../api';
 import {
   contestFormBody,
   legacyEditPath,
@@ -869,56 +869,22 @@ function VigilEntryForm({
   );
 }
 
-function networkLockWasMissing(raw: unknown): boolean {
-  if (!isRecord(raw) || !isRecord(raw.tdoc)) throw new TypeError('teach_payload_invalid:tdoc');
-  const rawLock = raw.tdoc.networkLockdownMode;
-  return rawLock === null || rawLock === undefined;
-}
-
 export function VigilEntrySection({ payload }: { payload: TeachWorkbenchPayload }): ReactElement {
   const legacy = useLegacySnapshot();
   const snapshot = legacy.status === 'ready' ? contestOrNull(legacy.snapshot) : null;
   const editable = snapshot !== null && sameContest(snapshot, payload);
-  const [networkFieldMissing, setNetworkFieldMissing] = useState<boolean | null>(null);
-  const [networkError, setNetworkError] = useState<string | null>(null);
-  const [probedTid, setProbedTid] = useState<string | null>(null);
-  const tid = editable && snapshot ? snapshot.tid : null;
-
-  useEffect(() => {
-    if (tid === null || probedTid === tid) return undefined;
-    let cancelled = false;
-    const requestTid = tid;
-    getJson(legacyEditPath(payload.container.type, requestTid), '机房监考设置没有加载出来。')
-      .then((raw) => {
-        if (cancelled) return;
-        setNetworkFieldMissing(networkLockWasMissing(raw));
-        setNetworkError(null);
-        setProbedTid(requestTid);
-      })
-      .catch((caught: unknown) => {
-        console.error('teach vigil network lock presence failed', { id: requestTid, error: caught });
-        if (!cancelled) setNetworkError(messageOf(caught, '机房监考设置没有加载出来。'));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [payload.container.type, probedTid, tid]);
 
   if (legacy.status === 'loading') return <SectionPending />;
   if (legacy.status === 'error' || !legacy.snapshot) {
     return <SectionRejected message={legacy.error ?? '题目集设置没有加载出来。'} />;
   }
   if (!snapshot || !editable) return <SectionRejected message="这里只能编辑当前这场比赛。" />;
-  if (probedTid !== null && probedTid !== snapshot.tid) return <SectionPending />;
-  if (networkError && probedTid !== snapshot.tid) return <SectionRejected message={networkError} />;
-  if (networkFieldMissing === null) {
-    return networkError ? <SectionRejected message={networkError} /> : <SectionPending />;
-  }
   return (
     <VigilEntryForm
+      key={snapshot.tid ?? payload.container.id}
       payload={payload}
       snapshot={snapshot}
-      networkFieldMissing={networkFieldMissing}
+      networkFieldMissing={!snapshot.networkLockdownModePresent}
     />
   );
 }
@@ -1199,52 +1165,18 @@ export function PlannedTeamBatchSection({ payload }: { payload: TeachWorkbenchPa
   return <PlannedTeamBatchForm key={`${snapshot.state.plannedTeamBatchId ?? ''}:${snapshot.extras.teamBatchId ?? ''}`} payload={payload} snapshot={snapshot} />;
 }
 
-function readVerifiers(raw: unknown): number[] {
-  if (!isRecord(raw) || !isRecord(raw.tdoc)) throw new TypeError('teach_payload_invalid:verifiers');
-  const list = raw.tdoc.verifiers;
-  if (list == null) return [];
-  if (!Array.isArray(list)) throw new TypeError('teach_payload_invalid:verifiers');
-  return list.map((item, index) => {
-    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
-      throw new TypeError(`teach_payload_invalid:verifiers[${index}]`);
-    }
-    return item;
-  });
-}
-
 export function VerifierSection({ payload }: { payload: TeachWorkbenchPayload }): ReactElement {
   const legacy = useLegacySnapshot();
-  const [verifiers, setVerifiers] = useState<number[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const snapshot = contestOrNull(legacy.snapshot);
-  const tid = snapshot && sameContest(snapshot, payload) ? snapshot.tid : null;
-
-  useEffect(() => {
-    if (legacy.status !== 'ready' || tid === null) return undefined;
-    let cancelled = false;
-    setVerifiers(null);
-    setError(null);
-    getJson(legacyEditPath(payload.container.type, tid), '验证人没有加载出来。')
-      .then((raw) => {
-        if (!cancelled) setVerifiers(readVerifiers(raw));
-      })
-      .catch((caught: unknown) => {
-        console.error('teach contest verifiers load failed', { id: tid, error: caught });
-        if (!cancelled) setError(messageOf(caught, '验证人没有加载出来。'));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [legacy.status, payload.container.type, tid]);
 
   if (legacy.status === 'loading') return <SectionPending />;
   if (legacy.status === 'error' || !legacy.snapshot) {
     return <SectionRejected message={legacy.error ?? '题目集设置没有加载出来。'} />;
   }
-  if (tid === null) return <SectionRejected message="这里只能编辑当前这场比赛。" />;
-  if (error) return <SectionRejected message={error} />;
-  if (verifiers === null) return <SectionPending />;
+  const snapshot = contestOrNull(legacy.snapshot);
+  const tid = snapshot && sameContest(snapshot, payload) ? snapshot.tid : null;
+  if (!snapshot || tid === null) return <SectionRejected message="这里只能编辑当前这场比赛。" />;
+  const verifiers = snapshot.verifiers;
 
   return (
     <div className="space-y-3 rounded-md bg-surface-sunken p-4">

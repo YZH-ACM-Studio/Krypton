@@ -20,6 +20,8 @@ const STATEMENT_LANG_ORDER = ['zh', 'zh-CN', 'zh_CN', 'en'] as const;
 export const PAPER_IDENTITY_LINE = `姓名 ${'_'.repeat(6)}  学号 ${'_'.repeat(6)}  班级 ${'_'.repeat(6)}`;
 export const PAPER_JUDGE_BLANK = '（\u3000\u3000）';
 export const PAPER_NO_ANSWER = '（无标准答案）';
+export const PAPER_IMAGE_FETCH_CONCURRENCY = 5;
+export const PAPER_IMAGE_FETCH_TIMEOUT_MS = 10_000;
 
 export type TeachPaperContainerType = (typeof PAPER_TYPES)[number];
 
@@ -54,6 +56,11 @@ export interface PaperExportImage {
   contentType: 'image/png' | 'image/jpeg' | 'image/gif';
   widthPx: number;
   heightPx: number;
+}
+
+export interface PaperDocxOptions {
+  concurrency?: number;
+  imageTimeoutMs?: number;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -286,15 +293,39 @@ function readCachedImage(value: PaperExportImage | undefined): PaperExportImage 
   };
 }
 
-async function fetchImage(url: string): Promise<PaperExportImage | null> {
+async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportImage | null> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let rejectTimeout: ((reason: Error) => void) | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  timeoutPromise.catch(() => {});
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+    rejectTimeout?.(new Error('paper_image_timeout'));
+  }, timeoutMs);
   try {
-    const response = await fetchHydroResponse(url, { credentials: 'same-origin' }, '试卷图片加载失败');
-    if (!response.ok) return null;
+    const response = await Promise.race([
+      fetchHydroResponse(url, { credentials: 'same-origin', signal: controller.signal }, '试卷图片加载失败'),
+      timeoutPromise,
+    ]);
+    if (timedOut || controller.signal.aborted || !response.ok) return null;
     const contentType = imageContentType(response.headers.get('content-type'));
     if (contentType === null) return null;
-    const data = new Uint8Array(await response.arrayBuffer());
+    const buffer = await Promise.race([response.arrayBuffer(), timeoutPromise]);
+    if (timedOut || controller.signal.aborted) return null;
+    const data = new Uint8Array(buffer);
     if (data.byteLength === 0) return null;
-    const bitmap = await createImageBitmap(new Blob([data], { type: contentType }));
+    const decodePromise = createImageBitmap(new Blob([data], { type: contentType })).then((bitmap) => {
+      if (timedOut || controller.signal.aborted) {
+        bitmap.close();
+        throw new Error('paper_image_timeout');
+      }
+      return bitmap;
+    });
+    const bitmap = await Promise.race([decodePromise, timeoutPromise]);
     const widthPx = bitmap.width;
     const heightPx = bitmap.height;
     bitmap.close();
@@ -302,30 +333,40 @@ async function fetchImage(url: string): Promise<PaperExportImage | null> {
     return { data, contentType, widthPx, heightPx };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function resolveImage(
-  url: string,
-  images: ReadonlyMap<string, PaperExportImage>,
+async function prefetchImages(
+  urls: readonly string[],
   resolved: Map<string, PaperExportImage | null>,
-): Promise<PaperExportImage | null> {
-  if (resolved.has(url)) return resolved.get(url) ?? null;
-  const cached = readCachedImage(images.get(url));
-  const image = cached ?? await fetchImage(url);
-  resolved.set(url, image);
-  return image;
+  concurrency: number,
+  timeoutMs: number,
+): Promise<void> {
+  if (urls.length === 0) return;
+  const workerCount = Math.min(concurrency, urls.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < urls.length) {
+      const index = cursor;
+      cursor += 1;
+      const url = urls[index];
+      if (url === undefined) return;
+      resolved.set(url, await fetchImage(url, timeoutMs));
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
 }
 
 function imageFallback(alt: string): DocxBlock {
   return { kind: 'paragraph', inlines: [{ text: `[图片${ANSWER_MARK}${alt}]` }] };
 }
 
-async function convertBlock(
+function convertBlock(
   block: MdBlock,
-  images: ReadonlyMap<string, PaperExportImage>,
-  resolved: Map<string, PaperExportImage | null>,
-): Promise<DocxBlock[]> {
+  resolved: ReadonlyMap<string, PaperExportImage | null>,
+): DocxBlock[] {
   switch (block.kind) {
     case 'heading':
       return [{ kind: 'heading', text: inlineText(block.inlines) }];
@@ -341,7 +382,7 @@ async function convertBlock(
     case 'math':
       return [{ kind: 'paragraph', inlines: [{ text: `$$${block.text}$$` }] }];
     case 'image': {
-      const image = await resolveImage(block.url, images, resolved);
+      const image = resolved.get(block.url) ?? null;
       if (!image) return [imageFallback(block.alt)];
       return [{
         kind: 'image',
@@ -385,14 +426,13 @@ function statementMarkdown(statement: string): string {
   return langs[first] ?? '';
 }
 
-async function statementBlocks(
-  statement: string,
-  images: ReadonlyMap<string, PaperExportImage>,
-  resolved: Map<string, PaperExportImage | null>,
-): Promise<DocxBlock[]> {
+function statementBlocks(
+  parsed: readonly MdBlock[],
+  resolved: ReadonlyMap<string, PaperExportImage | null>,
+): DocxBlock[] {
   const blocks: DocxBlock[] = [];
-  for (const block of markdownBlocks(statementMarkdown(statement))) {
-    blocks.push(...await convertBlock(block, images, resolved));
+  for (const block of parsed) {
+    blocks.push(...convertBlock(block, resolved));
   }
   return blocks;
 }
@@ -400,17 +440,47 @@ async function statementBlocks(
 export async function paperDocxBlocks(
   paper: TeachPaperExport,
   images: ReadonlyMap<string, PaperExportImage>,
+  options?: PaperDocxOptions,
 ): Promise<DocxBlock[]> {
   if (!(images instanceof Map)) throw new TypeError('paper images must be a map');
+  const concurrency = options?.concurrency ?? PAPER_IMAGE_FETCH_CONCURRENCY;
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new RangeError(`paper image fetch concurrency must be a positive integer, received ${concurrency}`);
+  }
+  const imageTimeoutMs = options?.imageTimeoutMs ?? PAPER_IMAGE_FETCH_TIMEOUT_MS;
+  if (!Number.isFinite(imageTimeoutMs) || imageTimeoutMs <= 0) {
+    throw new RangeError(`paper image fetch timeout must be positive finite, received ${imageTimeoutMs}`);
+  }
+
   const resolved = new Map<string, PaperExportImage | null>();
+  const seenUrls = new Set<string>();
+  const urlsToFetch: string[] = [];
+  const parsedStatements: MdBlock[][][] = paper.sections.map((section) => section.items.map((item) => {
+    const mdBlocks = markdownBlocks(statementMarkdown(item.statement));
+    for (const block of mdBlocks) {
+      if (block.kind !== 'image' || seenUrls.has(block.url)) continue;
+      seenUrls.add(block.url);
+      const cached = readCachedImage(images.get(block.url));
+      if (cached !== null) {
+        resolved.set(block.url, cached);
+      } else {
+        urlsToFetch.push(block.url);
+      }
+    }
+    return mdBlocks;
+  }));
+
+  await prefetchImages(urlsToFetch, resolved, concurrency, imageTimeoutMs);
+
   const blocks: DocxBlock[] = [{ kind: 'title', text: paper.title }];
   if (!paper.answers) blocks.push({ kind: 'paragraph', inlines: [{ text: PAPER_IDENTITY_LINE }] });
-  for (const section of paper.sections) {
+  paper.sections.forEach((section, sectionIndex) => {
     if (section.heading !== '') blocks.push({ kind: 'heading', text: section.heading });
     if (section.drawNote) blocks.push({ kind: 'paragraph', inlines: [{ text: section.drawNote }] });
-    for (const item of section.items) {
+    const sectionParsed = parsedStatements[sectionIndex] ?? [];
+    section.items.forEach((item, itemIndex) => {
       blocks.push({ kind: 'paragraph', inlines: [{ text: paperItemLabel(item), bold: true }] });
-      blocks.push(...await statementBlocks(item.statement, images, resolved));
+      blocks.push(...statementBlocks(sectionParsed[itemIndex] ?? [], resolved));
       if (paperShowsOptions(item.kind) && item.options !== null) {
         item.options.forEach((option, index) => {
           blocks.push({ kind: 'paragraph', inlines: [{ text: paperOptionLine(index, option) }] });
@@ -424,7 +494,7 @@ export async function paperDocxBlocks(
       if (paper.answers) {
         blocks.push({ kind: 'paragraph', inlines: [{ text: paperAnswerText(item.kind, item.answer) }] });
       }
-    }
-  }
+    });
+  });
   return blocks;
 }

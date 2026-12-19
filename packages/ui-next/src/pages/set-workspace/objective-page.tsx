@@ -89,10 +89,12 @@ function seedAnswers(group: WsGroup, drafts: DraftMap): Map<number, AnswerMap> {
 }
 
 function sameAnswers(left: AnswerMap, right: AnswerMap): boolean {
+  if (left === right) return true;
   const leftKeys = Object.keys(left);
   const rightKeys = Object.keys(right);
   if (leftKeys.length !== rightKeys.length) return false;
   for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key)) return false;
     const a = left[key];
     const b = right[key];
     if (Array.isArray(a) || Array.isArray(b)) {
@@ -571,7 +573,17 @@ function ObjectiveKindPageImpl({
   const wsRef = useRef(ws);
   wsRef.current = ws;
   const touchedKeysRef = useRef(new Map<number, Set<string>>());
-  const versionsRef = useRef(new Map([...drafts].map(([pid, draft]) => [pid, draft.version ?? 0])));
+  const versionsRef = useRef<Map<number, number> | null>(null);
+  const getVersions = (): Map<number, number> => {
+    if (versionsRef.current === null) {
+      const initial = new Map<number, number>();
+      for (const [pid, draft] of draftsRef.current) {
+        initial.set(pid, draft.version ?? 0);
+      }
+      versionsRef.current = initial;
+    }
+    return versionsRef.current;
+  };
   const pendingSaveRef = useRef<{ operationId: string; roundId: string; kind: ProblemKind; items: Array<{ pid: number; body: AnswerMap; baseVersion: number }> } | null>(null);
   const unconfirmedDrafts = useRef(new Set<number>());
   const savedAnswersRef = useRef(new Map<number, AnswerMap>());
@@ -579,16 +591,17 @@ function ObjectiveKindPageImpl({
   const aliveRef = useRef(true);
   const gradeGenRef = useRef(new Map<number, number>());
   const gradingRef = useRef(false);
-  const savedAnswer = (pid: number): AnswerMap => savedAnswersRef.current.get(pid) ?? storedAnswers(draftsRef.current, pid);
-  const unsavedItems = () => group.items.filter(({ pid, excluded }) => !excluded && (
-    unconfirmedDrafts.current.has(pid) || !sameAnswers(answersRef.current.get(pid) ?? {}, savedAnswer(pid))
-  ));
+  const readSavedAnswer = (pid: number, currentDrafts: DraftMap = draftsRef.current): AnswerMap =>
+    savedAnswersRef.current.get(pid) ?? currentDrafts.get(pid)?.answers ?? EMPTY_ANSWERS;
+  const isItemDirty = (pid: number, currentAnswers: ReadonlyMap<number, AnswerMap>, currentDrafts: DraftMap): boolean =>
+    unconfirmedDrafts.current.has(pid) || !sameAnswers(currentAnswers.get(pid) ?? EMPTY_ANSWERS, readSavedAnswer(pid, currentDrafts));
+  const unsavedItems = () => group.items.filter(({ pid, excluded }) => !excluded && isItemDirty(pid, answersRef.current, draftsRef.current));
   const groupKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}:${group.items.map((item) => item.pid).join(',')}`;
   const seededKey = useRef(groupKey);
   if (seededKey.current !== groupKey) {
     seededKey.current = groupKey;
     touchedKeysRef.current.clear();
-    const seeded = new Map(group.items.map((item) => [item.pid, copyAnswers(savedAnswer(item.pid))]));
+    const seeded = new Map(group.items.map((item) => [item.pid, copyAnswers(readSavedAnswer(item.pid))]));
     answersRef.current = seeded;
     setAnswers(seeded);
     setErrors(new Map());
@@ -613,16 +626,17 @@ function ObjectiveKindPageImpl({
   }, []);
 
   useEffect(() => {
+    const versions = getVersions();
     for (const [pid, draft] of drafts) {
-      if (draft.version !== undefined) versionsRef.current.set(pid, draft.version);
+      if (draft.version !== undefined) versions.set(pid, draft.version);
     }
     setAnswers((prev) => {
       const next = new Map(prev);
       let changed = false;
       for (const item of group.items) {
-        const incoming = savedAnswersRef.current.get(item.pid) ?? storedAnswers(drafts, item.pid);
-        const merged = overlayTouched(incoming, prev.get(item.pid) ?? {}, touchedKeysRef.current.get(item.pid));
-        const current = prev.get(item.pid) ?? {};
+        const incoming = readSavedAnswer(item.pid, drafts);
+        const merged = overlayTouched(incoming, prev.get(item.pid) ?? EMPTY_ANSWERS, touchedKeysRef.current.get(item.pid));
+        const current = prev.get(item.pid) ?? EMPTY_ANSWERS;
         if (!sameAnswers(current, merged)) {
           next.set(item.pid, merged);
           changed = true;
@@ -687,10 +701,11 @@ function ObjectiveKindPageImpl({
       const roundId = ws.officialRound?.id;
       if (!url || !roundId) throw new Error('当前没有可保存的作答轮次，请刷新页面。');
       if (!pendingSaveRef.current) {
+        const versionsMap = getVersions();
         const items = unsavedItems().map(({ pid }) => ({
           pid,
-          body: copyAnswers(answersRef.current.get(pid) ?? {}),
-          baseVersion: versionsRef.current.get(pid) ?? 0,
+          body: copyAnswers(answersRef.current.get(pid) ?? EMPTY_ANSWERS),
+          baseVersion: versionsMap.get(pid) ?? 0,
         }));
         if (items.length === 0) return true;
         validateSaveItems(items);
@@ -715,7 +730,7 @@ function ObjectiveKindPageImpl({
         const official = officialDrafts?.get(item.pid);
         if (officialDrafts && (!official || official.version !== version || !official.answers)) throw new TypeError(SAVE_SHAPE);
         const accepted = official?.answers ?? item.body;
-        versionsRef.current.set(item.pid, version);
+        getVersions().set(item.pid, version);
         savedAnswersRef.current.set(item.pid, copyAnswers(accepted));
         if (sameAnswers(answersRef.current.get(item.pid) ?? {}, item.body)) {
           const updated = new Map(answersRef.current);
@@ -748,7 +763,7 @@ function ObjectiveKindPageImpl({
     if (savingRef.current) throw new Error(SAVE_PENDING);
     unconfirmedDrafts.current.clear();
     touchedKeysRef.current.clear();
-    const restored = new Map(group.items.map((item) => [item.pid, copyAnswers(savedAnswer(item.pid))]));
+    const restored = new Map(group.items.map((item) => [item.pid, copyAnswers(readSavedAnswer(item.pid))]));
     answersRef.current = restored;
     setAnswers(restored);
     setErrors(new Map());
@@ -879,12 +894,26 @@ function ObjectiveKindPageImpl({
     setCollapsed(nextCollapsed);
   };
 
-  const pending = Math.max(unsavedItems().length, pendingSaveRef.current?.items.length ?? 0);
-  const answered = group.items.filter((item) => problemAnswered(answers.get(item.pid))).length;
+  const currentAnswers = answersRef.current;
+  const dirtyByPid = new Map<number, boolean>();
+  let unsavedCount = 0;
+  let answered = 0;
+  for (const item of group.items) {
+    const itemAnswers = currentAnswers.get(item.pid);
+    if (problemAnswered(itemAnswers)) answered += 1;
+    const dirty = isItemDirty(item.pid, currentAnswers, drafts);
+    dirtyByPid.set(item.pid, dirty);
+    if (!item.excluded && dirty) unsavedCount += 1;
+  }
+  const pending = Math.max(unsavedCount, pendingSaveRef.current?.items.length ?? 0);
   const homeworkSubmit = legacyHomework ? ws.urls.submitKind : null;
-  const unsubmitted = homeworkSubmit ? pendingCount(group, drafts) : 0;
+  const unsubmitted = useMemo(
+    () => (homeworkSubmit ? pendingCount(group, drafts) : 0),
+    [group, drafts, homeworkSubmit],
+  );
   const lockKind = paperLockKind(group.kind);
   const canLock = ws.kind === 'paper' && ws.paper?.submitByKind === true && lockKind !== null && !lockedKind;
+  const versions = getVersions();
 
   const runConfirmed = async () => {
     try {
@@ -920,8 +949,8 @@ function ObjectiveKindPageImpl({
         </div>
         {group.items.map((item) => {
           const problem = requireProblem(problems, item.pid);
-          const itemAnswers = answers.get(item.pid) ?? EMPTY_ANSWERS;
-          const savedItemAnswers = savedAnswersRef.current.get(item.pid) ?? drafts.get(item.pid)?.answers ?? EMPTY_ANSWERS;
+          const itemAnswers = currentAnswers.get(item.pid) ?? EMPTY_ANSWERS;
+          const savedItemAnswers = readSavedAnswer(item.pid, drafts);
           return (
             <ProblemBlock
               key={item.pid}
@@ -933,12 +962,12 @@ function ObjectiveKindPageImpl({
               saving={savingPids.has(item.pid)}
               error={errors.get(item.pid) ?? null}
               flagged={flaggedPids.has(item.pid)}
-              hideVerdict={unconfirmedDrafts.current.has(item.pid) || !sameAnswers(itemAnswers, savedItemAnswers)}
+              hideVerdict={dirtyByPid.get(item.pid) === true}
               verifyMode={verifyUrl !== null}
               questionGrades={questionGrades.get(item.pid)}
               author={ownerName(problem.raw, bootstrap.udict)}
               savedAnswers={savedItemAnswers}
-              savedVersion={versionsRef.current.get(item.pid)}
+              savedVersion={versions.get(item.pid)}
               onChange={updateAnswer}
               onToggleFlag={toggleFlag}
             />

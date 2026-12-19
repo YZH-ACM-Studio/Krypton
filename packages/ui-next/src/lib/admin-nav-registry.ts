@@ -52,6 +52,20 @@ export function getAdminNavSections(): AdminNavSection[] {
   return Array.from(sections.values()).sort((a, b) => a.order - b.order);
 }
 
+/**
+ * Merge static built-in sections with dynamically registered overrides/additions
+ * (registry entries win on key collision) and return in ascending display order.
+ */
+export function mergeAdminNavSections(
+  builtins: readonly AdminNavSection[],
+  registered: readonly AdminNavSection[] = getAdminNavSections(),
+): AdminNavSection[] {
+  const merged = new Map<string, AdminNavSection>();
+  for (const section of builtins) merged.set(section.key, section);
+  for (const section of registered) merged.set(section.key, section);
+  return Array.from(merged.values()).sort((a, b) => a.order - b.order);
+}
+
 /** For tests / hot-reload only. */
 export function clearAdminNavRegistry(): void {
   sections.clear();

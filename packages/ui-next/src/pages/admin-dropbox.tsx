@@ -7,7 +7,7 @@
  * Uses dropbox routes only. Do not call collect APIs or write collect/ blobs.
  */
 import { useMemo, useState } from 'react';
-import { Download, Inbox, Trash2 } from 'lucide-react';
+import { Download, Trash2 } from 'lucide-react';
 import { AdminPage } from '@/components/admin/admin-page';
 import { FileUploader } from '@/components/uploader';
 import { Badge } from '@/components/ui/badge';
@@ -20,7 +20,6 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
-import { registerAdminNavSection } from '@/lib/admin-nav-registry';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -33,23 +32,6 @@ const HARD_MAX_FILE_BYTES = 10 * 1024 * 1024 * 1024;
 const EXPIRE_DAY_OPTIONS = [1, 3, 7, 14, 30] as const;
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
-
-registerAdminNavSection({
-  key: 'dropbox',
-  label: '临时文件柜',
-  order: 32,
-  requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
-  items: [
-    {
-      key: 'files',
-      label: '临时文件柜',
-      href: DROPBOX_ENDPOINT,
-      icon: Inbox,
-      templateNames: ['admin_dropbox.html'],
-      requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
-    },
-  ],
-});
 
 interface DropboxFileView {
   _id: string;

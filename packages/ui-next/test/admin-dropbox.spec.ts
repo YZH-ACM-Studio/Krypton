@@ -20,13 +20,15 @@ function sliceBetween(text: string, startMarker: string, endMarker: string) {
 describe('admin dropbox PAGE_MAP contracts', () => {
   const resolver = source('packages/ui-next/src/pages/resolver.tsx');
   const page = source('packages/ui-next/src/pages/admin-dropbox.tsx');
+  const navBuiltins = source('packages/ui-next/src/lib/admin-nav-builtins.ts');
   const handler = source('packages/krypton-admin-dropbox/src/handler.ts');
   const pageMap = sliceBetween(resolver, 'const PAGE_MAP', 'export function PageResolver');
 
   it('registers admin_dropbox.html in PAGE_MAP without exam-mode or collect templates', () => {
     expect(resolver).to.include("import('@/pages/admin-dropbox')");
     expect(pageMap).to.include("'admin_dropbox.html': AdminDropboxPage");
-    expect(page).to.include("templateNames: ['admin_dropbox.html']");
+    expect(navBuiltins).to.include("templateNames: ['admin_dropbox.html']");
+    expect(page).not.to.include('registerAdminNavSection');
     expect(handler).to.include("this.response.template = 'admin_dropbox.html'");
     expect(pageMap).not.to.match(/'admin_dropbox\.html':\s*\w*Exam/);
     expect(pageMap).not.to.match(/'admin_dropbox\.html':\s*\w*Collect/);
@@ -35,6 +37,8 @@ describe('admin dropbox PAGE_MAP contracts', () => {
 
 describe('admin dropbox expiry and privilege contracts', () => {
   const page = source('packages/ui-next/src/pages/admin-dropbox.tsx');
+  const navBuiltins = source('packages/ui-next/src/lib/admin-nav-builtins.ts');
+  const dropboxNavSection = sliceBetween(navBuiltins, "key: 'dropbox'", "key: 'system'");
   const handler = source('packages/krypton-admin-dropbox/src/handler.ts');
   const types = source('packages/krypton-admin-dropbox/src/types.ts');
   const auth = source('packages/krypton-admin-dropbox/src/auth.ts');
@@ -50,7 +54,8 @@ describe('admin dropbox expiry and privilege contracts', () => {
   });
 
   it('gates the page, nav, and routes with PRIV_EDIT_SYSTEM', () => {
-    expect(page).to.include('requiredPriv: PRIV.PRIV_EDIT_SYSTEM');
+    expect(dropboxNavSection).to.include('requiredPriv: PRIV.PRIV_EDIT_SYSTEM');
+    expect(dropboxNavSection).to.include("href: '/admin/dropbox'");
     expect(page).to.include('requiredPriv={PRIV.PRIV_EDIT_SYSTEM}');
     expect(page).to.include('isSystemAdmin(bs.user.priv)');
     expect(handler).to.include('checkPriv(PRIV.PRIV_EDIT_SYSTEM)');

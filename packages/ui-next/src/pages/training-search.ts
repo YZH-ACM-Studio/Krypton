@@ -62,6 +62,117 @@ export function resolveTrainingListProgress(
   };
 }
 
+export interface TrainingProblemSearchIndexEntry {
+  row: TrainingProblemSearchRow;
+  displayPidLower: string;
+  docIdStr: string;
+  titleLower: string;
+}
+
+export type TrainingProblemSearchIndex = readonly TrainingProblemSearchIndexEntry[];
+
+export function buildTrainingProblemIndex({
+  dag,
+  pdict,
+  psdict,
+  nsdict = {},
+  controlled = false,
+}: {
+  dag: TrainingSearchNode[];
+  pdict: Record<string, TrainingSearchProblem | undefined>;
+  psdict: Record<string, TrainingSearchStatus | undefined>;
+  nsdict?: Record<string, TrainingSearchNodeStatus | undefined>;
+  controlled?: boolean;
+}): TrainingProblemSearchIndex {
+  const doneByChapter = new Map<number, Set<number>>();
+  if (controlled) {
+    for (const chapter of dag) {
+      if (doneByChapter.has(chapter._id)) continue;
+      const donePids = nsdict[String(chapter._id)]?.donePids;
+      doneByChapter.set(chapter._id, new Set((donePids || []).map(Number)));
+    }
+  }
+
+  const rows = new Map<number, TrainingProblemSearchRow>();
+  const seenChaptersByDocId = new Map<number, Set<number>>();
+  for (const chapter of dag) {
+    const chapterDone = controlled ? doneByChapter.get(chapter._id) : undefined;
+    for (const rawPid of chapter.pids || []) {
+      const pdoc = pdict[String(rawPid)];
+      const docId = Number(pdoc?.docId);
+      if (!Number.isSafeInteger(docId) || docId <= 0) continue;
+
+      let row = rows.get(docId);
+      let seenChapters = seenChaptersByDocId.get(docId);
+      if (!row || !seenChapters) {
+        const psdoc = psdict[String(docId)];
+        row = {
+          docId,
+          displayPid: String(pdoc?.pid || docId),
+          title: String(pdoc?.title || '未命名'),
+          status: psdoc?.status === 1 ? 'accepted' : psdoc ? 'attempted' : 'unattempted',
+          completedChapterCount: 0,
+          chapters: [],
+        };
+        seenChapters = new Set<number>();
+        rows.set(docId, row);
+        seenChaptersByDocId.set(docId, seenChapters);
+      }
+      if (!seenChapters.has(chapter._id)) {
+        seenChapters.add(chapter._id);
+        const completed = controlled && (chapterDone?.has(docId) ?? false);
+        row.chapters.push({
+          id: chapter._id,
+          title: String(chapter.title || `阶段 ${chapter._id}`),
+          ...(controlled ? { completed } : {}),
+        });
+        if (completed) row.completedChapterCount += 1;
+      }
+    }
+  }
+
+  const index: TrainingProblemSearchIndexEntry[] = [];
+  for (const row of rows.values()) {
+    if (controlled) {
+      if (row.completedChapterCount === row.chapters.length) row.status = 'accepted';
+      else if (row.completedChapterCount > 0) row.status = 'partiallyAccepted';
+      else if (psdict[String(row.docId)]?.status === 1) row.status = 'previouslyAccepted';
+      else row.status = 'unattempted';
+    }
+    index.push({
+      row,
+      displayPidLower: row.displayPid.toLocaleLowerCase(),
+      docIdStr: String(row.docId),
+      titleLower: row.title.toLocaleLowerCase(),
+    });
+  }
+  return index;
+}
+
+export function filterTrainingProblemIndex(
+  index: TrainingProblemSearchIndex,
+  query: string,
+  limit = 20,
+): { total: number; results: TrainingProblemSearchRow[] } {
+  const keyword = query.trim().toLocaleLowerCase();
+  if (!keyword) return { total: 0, results: [] };
+
+  const maxResults = Math.max(0, limit);
+  const results: TrainingProblemSearchRow[] = [];
+  let total = 0;
+  for (const entry of index) {
+    if (
+      entry.displayPidLower.includes(keyword)
+      || entry.docIdStr.includes(keyword)
+      || entry.titleLower.includes(keyword)
+    ) {
+      total += 1;
+      if (results.length < maxResults) results.push(entry.row);
+    }
+  }
+  return { total, results };
+}
+
 export function searchTrainingProblems({
   dag,
   pdict,
@@ -79,55 +190,7 @@ export function searchTrainingProblems({
   query: string;
   limit?: number;
 }): { total: number; results: TrainingProblemSearchRow[] } {
-  const keyword = query.trim().toLocaleLowerCase();
-  if (!keyword) return { total: 0, results: [] };
-
-  const rows = new Map<number, TrainingProblemSearchRow>();
-  for (const chapter of dag) {
-    for (const rawPid of chapter.pids || []) {
-      const pdoc = pdict[String(rawPid)];
-      const docId = Number(pdoc?.docId);
-      if (!Number.isSafeInteger(docId) || docId <= 0) continue;
-
-      let row = rows.get(docId);
-      if (!row) {
-        const psdoc = psdict[String(docId)];
-        row = {
-          docId,
-          displayPid: String(pdoc?.pid || docId),
-          title: String(pdoc?.title || '未命名'),
-          status: psdoc?.status === 1 ? 'accepted' : psdoc ? 'attempted' : 'unattempted',
-          completedChapterCount: 0,
-          chapters: [],
-        };
-        rows.set(docId, row);
-      }
-      if (!row.chapters.some((item) => item.id === chapter._id)) {
-        const completed = controlled && (nsdict[String(chapter._id)]?.donePids || []).map(Number).includes(docId);
-        row.chapters.push({
-          id: chapter._id,
-          title: String(chapter.title || `阶段 ${chapter._id}`),
-          ...(controlled ? { completed } : {}),
-        });
-        if (completed) row.completedChapterCount += 1;
-      }
-    }
-  }
-
-  if (controlled) {
-    for (const row of rows.values()) {
-      if (row.completedChapterCount === row.chapters.length) row.status = 'accepted';
-      else if (row.completedChapterCount > 0) row.status = 'partiallyAccepted';
-      else if (psdict[String(row.docId)]?.status === 1) row.status = 'previouslyAccepted';
-      else row.status = 'unattempted';
-    }
-  }
-
-  const matches = Array.from(rows.values()).filter((row) =>
-    [row.displayPid, row.docId, row.title].some((value) => String(value).toLocaleLowerCase().includes(keyword)),
-  );
-  return {
-    total: matches.length,
-    results: matches.slice(0, Math.max(0, limit)),
-  };
+  if (!query.trim()) return { total: 0, results: [] };
+  const index = buildTrainingProblemIndex({ dag, pdict, psdict, nsdict, controlled });
+  return filterTrainingProblemIndex(index, query, limit);
 }

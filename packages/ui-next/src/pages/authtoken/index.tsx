@@ -3,7 +3,6 @@ import { KeyRound, Plus, Copy, Check, Trash2, RefreshCw, Pencil } from 'lucide-r
 import { useBootstrap } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { PRIV } from '@/lib/perms';
-import { registerAdminNavSection } from '@/lib/admin-nav-registry';
 import { AdminPage } from '@/components/admin/admin-page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,24 +17,6 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { Spinner } from '@/components/ui/display';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-
-// ── sidebar nav (registered at module load — read by AdminSidebar) ──────────
-registerAdminNavSection({
-  key: 'authtoken',
-  label: '访问令牌',
-  order: 31,
-  requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
-  items: [
-    {
-      key: 'tokens',
-      label: '令牌管理',
-      href: '/admin/authtoken',
-      icon: KeyRound,
-      templateNames: ['admin_authtoken.html'],
-      requiredPriv: PRIV.PRIV_EDIT_SYSTEM,
-    },
-  ],
-});
 
 // User-bound auth-token channels. `vigil` is intentionally omitted: it is a
 // service-token channel (a separate store, validated via requireServiceToken),

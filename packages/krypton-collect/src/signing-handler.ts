@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import type { Readable } from 'node:stream';
 import { Context, Handler, MessageModel, ObjectId, OplogModel, param, PERM, PRIV, StorageModel, Types } from 'hydrooj';
 import { parseCollectSigningReturn, withCollectSigningReturn } from 'hydrooj/src/lib/collect-signing-return';
 import { canViewCollect } from './auth';
@@ -20,6 +21,7 @@ import {
     acceptedSigningFile,
     confirmSigningFields,
     copySigningDocument,
+    openSigningAssetStream,
     ownSigningSubmission,
     readSigningAsset,
     reopenStudentSigning,
@@ -32,6 +34,76 @@ import {
 import { cleanSignature, renderSignedPdf, withSigningWorker } from './signing-pdf';
 import { parseSigningFields, signingRoundOpen } from './signing-protocol';
 import { collectKind } from './types';
+
+function signingSourceUrl(
+    handler: Handler,
+    id: ObjectId,
+    request: { signing?: { pdf?: { sha256?: string } } } | null,
+): string | null {
+    if (!request?.signing) return null;
+    const version = request.signing.pdf?.sha256?.slice(0, 16);
+    return version
+        ? handler.url('collect_sign_source', { id, query: { v: version } })
+        : handler.url('collect_sign_source', { id });
+}
+
+function matchesIfNoneMatch(header: unknown, etag: string): boolean {
+    if (typeof header !== 'string' || !header.trim()) return false;
+    return header.split(',').some((candidate) => {
+        const trimmed = candidate.trim();
+        return trimmed === etag || trimmed === `W/${etag}` || trimmed === '*';
+    });
+}
+
+function attachSourceStreamCleanup(handler: Handler, stream: Readable): boolean {
+    const ctx = (handler as unknown as { context?: { res?: any; req?: any } }).context;
+    const res = ctx?.res;
+    const req = ctx?.req;
+    if (!res && !req) return false;
+    const socket = res?.socket ?? req?.socket;
+    let cleaned = false;
+
+    const detach = () => {
+        res?.off?.('close', onClose);
+        res?.off?.('error', onError);
+        req?.off?.('aborted', onAbort);
+        socket?.off?.('close', onClose);
+        socket?.off?.('error', onError);
+        stream.off('end', detach);
+        stream.off('close', detach);
+    };
+
+    const destroy = () => {
+        if (cleaned) return;
+        cleaned = true;
+        detach();
+        if (!stream.destroyed) {
+            if (stream.listenerCount('error') === 0) stream.once('error', () => {});
+            stream.destroy();
+        }
+    };
+
+    const onClose = () => {
+        if (!res?.writableFinished) destroy();
+        else detach();
+    };
+    const onError = () => destroy();
+    const onAbort = () => destroy();
+
+    if (res?.destroyed || res?.writableEnded || res?.closed || req?.aborted) {
+        destroy();
+        return true;
+    }
+
+    res?.once?.('close', onClose);
+    res?.once?.('error', onError);
+    req?.once?.('aborted', onAbort);
+    socket?.once?.('close', onClose);
+    socket?.once?.('error', onError);
+    stream.once('end', detach);
+    stream.once('close', detach);
+    return false;
+}
 
 class CollectSigningHandler extends Handler {
     noCheckPermView = true;
@@ -50,7 +122,7 @@ class CollectSigningHandler extends Handler {
         this.response.template = 'collect_sign.html';
         this.response.body = {
             request: { id: String(request._id), title: request.title, status: request.status, dueAt: request.dueAt },
-            sourceUrl: request.signing ? this.url('collect_sign_source', { id }) : null,
+            sourceUrl: signingSourceUrl(this, id, request),
         };
         if (this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
             this.response.body.mode = 'preview';
@@ -121,9 +193,32 @@ class SigningSourceHandler extends SigningPrivateHandler {
         const request = await signingRequest(domainId, id);
         if (!canViewCollect(this.user, request)) await signingStudent(request, this.user);
         if (!request.signing) throw new CollectNotFoundError();
+        const { pdf } = request.signing;
+        const versionTag = pdf.sha256.slice(0, 16);
+        const immutable = request.status !== 'draft' || !!request.publishedAt || this.request?.query?.v === versionTag;
+        const etag = `"${pdf.sha256}"`;
+        const cacheControl = immutable ? 'private, max-age=3600, immutable' : 'private, no-cache';
+        if (matchesIfNoneMatch(this.request?.headers?.['if-none-match'], etag)) {
+            this.response.type = 'application/pdf';
+            this.response.addHeader('ETag', etag);
+            this.response.addHeader('Vary', 'Cookie');
+            this.response.addHeader('Cache-Control', cacheControl);
+            this.response.status = 304;
+            this.response.body = null;
+            if (this.context) this.context.status = 304;
+            return;
+        }
+        const stream = await openSigningAssetStream(pdf);
         this.response.type = 'application/pdf';
-        this.response.addHeader('Cache-Control', 'private, no-store');
-        this.response.body = await readSigningAsset(request.signing.pdf);
+        this.response.addHeader('ETag', etag);
+        this.response.addHeader('Vary', 'Cookie');
+        this.response.addHeader('Cache-Control', cacheControl);
+        this.response.addHeader('Content-Length', String(pdf.size));
+        if (attachSourceStreamCleanup(this, stream)) {
+            this.response.body = null;
+            return;
+        }
+        this.response.body = stream;
     }
 }
 
@@ -191,7 +286,7 @@ class AdminSigningHandler extends SigningPrivateHandler {
                   }
                 : null,
             signUrl: id ? this.url('collect_sign', { id }) : null,
-            sourceUrl: id && request?.signing ? this.url('collect_sign_source', { id }) : null,
+            sourceUrl: id ? signingSourceUrl(this, id, request) : null,
             fileBaseUrl: id ? `${this.url('admin_collect_sign', { id })}/file/` : null,
             progress: request ? await signingProgress(request) : { rows: [], files: [] },
         };

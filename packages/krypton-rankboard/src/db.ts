@@ -6,26 +6,29 @@ export const peopleColl = db.collection<PersonRecord>('rankboard.people');
 export const configColl = db.collection<RankBoardConfig>('rankboard.config');
 export const importBatchesColl = db.collection<ImportBatch>('rankboard.import_batches');
 
-let indexesEnsured = false;
+let indexesPromise: Promise<void> | null = null;
 
 export async function ensureIndexes(): Promise<void> {
-    if (indexesEnsured) return;
-    indexesEnsured = true;
-    await Promise.all([
+    const pending = (indexesPromise ||= Promise.all([
         awardTypesColl.createIndex({ key: 1 }, { unique: true }),
         awardTypesColl.createIndex({ order: 1, hidden: 1 }),
         peopleColl.createIndex({ studentDocId: 1 }, { unique: true }),
         peopleColl.createIndex({ updatedAt: -1 }),
         peopleColl.createIndex({ 'awards.type': 1 }),
         peopleColl.createIndex({ 'awards.importBatchId': 1 }, { partialFilterExpression: { 'awards.importBatchId': { $exists: true } } }),
-        configColl.createIndex({ _id: 1 }),
         // 未回滚批次的 contentHash 唯一——把 check-then-insert 的并发竞态
         // 关死（第二个同内容 insert 直接 E11000）；已回滚批次不占位。
         // partial index 只支持等值，故用布尔 `rolledBack:false` 而非
         // `rolledBackAt $exists`（后者内部转 $not，partial index 不允许）。
         importBatchesColl.createIndex({ contentHash: 1 }, { unique: true, partialFilterExpression: { rolledBack: false } }),
         importBatchesColl.createIndex({ createdAt: -1 }),
-    ]);
+    ]).then(() => undefined));
+    try {
+        await pending;
+    } catch (error) {
+        if (indexesPromise === pending) indexesPromise = null;
+        throw error;
+    }
 }
 
 /**
@@ -58,9 +61,32 @@ export const PRESET_AWARD_TYPES: Array<Omit<AwardType, '_id'>> = [
 ];
 
 export async function seedAwardTypesIfEmpty(): Promise<void> {
-    const count = await awardTypesColl.estimatedDocumentCount();
-    if (count > 0) return;
-    await awardTypesColl.insertMany(PRESET_AWARD_TYPES.map((p) => ({ ...p }) as AwardType));
+    try {
+        await awardTypesColl.bulkWrite(
+            PRESET_AWARD_TYPES.map((preset) => ({
+                updateOne: {
+                    filter: { key: preset.key },
+                    update: { $setOnInsert: { ...preset } as AwardType },
+                    upsert: true,
+                },
+            })),
+            { ordered: false },
+        );
+    } catch (error: unknown) {
+        const bulkErr = error as {
+            code?: number;
+            writeErrors?: Array<{ code?: number }>;
+            result?: { hasWriteConcernError?: () => boolean };
+        };
+        const hasWriteConcernError = Boolean(bulkErr?.result?.hasWriteConcernError?.());
+        const writeErrors = Array.isArray(bulkErr?.writeErrors) ? bulkErr.writeErrors : null;
+        const onlyDuplicateKeys = !hasWriteConcernError && (
+            (writeErrors !== null && writeErrors.length > 0 && writeErrors.every((entry) => entry.code === 11000))
+            || (writeErrors === null && bulkErr?.code === 11000)
+        );
+        if (onlyDuplicateKeys) return;
+        throw error;
+    }
 }
 
 export async function getConfig(): Promise<{ baseScore: number }> {

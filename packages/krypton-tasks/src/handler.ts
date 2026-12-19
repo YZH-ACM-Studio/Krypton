@@ -66,7 +66,7 @@ import {
 } from './cacc';
 import { assignmentsColl, caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl, tasksColl } from './db';
 import { taskModel, TaskAssignmentTransitionError } from './model';
-import { isLivePreset, listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
+import { createTaskBatchCache, isLivePreset, listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
 import { buildTaskStatsCsv, defaultTaskGroupName } from './stats-export';
 import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, StoredTask, TaskAccess, TaskAssignmentDoc, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
 import { emptyTaskGraph } from './types';
@@ -641,18 +641,31 @@ async function tasksForAssignments(domainId: string, assignments: TaskAssignment
     return Object.fromEntries(tasks.map((task) => [task._id.toHexString(), task]));
 }
 
+function shouldCheckAssignmentProgress(assignment: TaskAssignmentDoc, task: StoredTask | undefined): boolean {
+    if (assignment.status === 'completed') return !!assignment.pendingStayAward;
+    if (assignment.status !== 'pending') return false;
+    if (assignment.progressUpdatedAt === null) return true;
+    return !!task?.isActive && task.graph.nodes.some((node) =>
+        node.type === 'task' && node.presetId && isLivePreset(node.presetId) && !assignment.progress?.[node.id]?.overridden,
+    );
+}
+
 async function loadAssignmentsWithProgress(domainId: string, load: () => Promise<TaskAssignmentDoc[]>, knownTask?: StoredTask) {
     const assignments = await load();
     const tasks = knownTask ? { [knownTask._id.toHexString()]: knownTask } : await tasksForAssignments(domainId, assignments);
-    const unchecked = assignments.filter((a) => {
-        if (a.status === 'completed') return a.pendingStayAward;
-        if (a.status !== 'pending') return false;
-        if (a.progressUpdatedAt === null) return true;
-        const task = tasks[a.taskId.toHexString()];
-        return task?.isActive && task.graph.nodes.some((node) =>
-            node.type === 'task' && node.presetId && isLivePreset(node.presetId) && !a.progress[node.id]?.overridden,
-        );
-    });
+    const unchecked = assignments.filter((a) => shouldCheckAssignmentProgress(a, tasks[a.taskId.toHexString()]));
+    if (!unchecked.length) return { assignments, tasks };
+    if (typeof taskModel.checkAssignmentsBatch === 'function') {
+        const result = await taskModel.checkAssignmentsBatch(domainId, unchecked, {
+            liveOnlyByAssignment: true,
+            concurrency: 8,
+            onError(assignment, error) {
+                console.error('[krypton-tasks] Progress check failed', { domainId, assignmentId: assignment._id }, error);
+            },
+        });
+        const mergedAssignments = assignments.map((a) => result.updatedById.get(a._id.toHexString()) ?? a);
+        return { assignments: mergedAssignments, tasks: { ...tasks, ...result.tasks } };
+    }
     for (const { _id, progressUpdatedAt } of unchecked) {
         try {
             await taskModel.checkTaskCompletion(domainId, _id, { liveOnly: progressUpdatedAt !== null });
@@ -661,7 +674,7 @@ async function loadAssignmentsWithProgress(domainId: string, load: () => Promise
             throw error;
         }
     }
-    return { assignments: unchecked.length ? await load() : assignments, tasks };
+    return { assignments: await load(), tasks };
 }
 
 class TaskMyHandler extends Handler {
@@ -690,10 +703,19 @@ class TaskDetailHandler extends Handler {
         if (!myAssignment && !canModifyTask(this.user, task) && (!task.isActive || !(await matchesAudience(task, myStudent)))) {
             throw taskNotFound();
         }
-        let progress: any = {};
-        if (myAssignment) {
-            const r = await taskModel.checkTaskCompletion(domainId, myAssignment._id);
+        let assignment: TaskAssignmentDoc | null = myAssignment ?? null;
+        let progress: any = assignment?.progress || {};
+        if (assignment && shouldCheckAssignmentProgress(assignment, task)) {
+            const batchCache = typeof createTaskBatchCache === 'function' ? createTaskBatchCache() : undefined;
+            if (batchCache) {
+                batchCache.studentsByUserId.set(`${domainId}:${this.user._id}`, Promise.resolve(myStudent ?? null));
+            }
+            const r = await taskModel.checkTaskCompletion(domainId, assignment._id, {
+                liveOnly: assignment.progressUpdatedAt !== null,
+                ...(batchCache ? { batchCache } : {}),
+            });
             progress = r.progress;
+            assignment = r.assignment ?? await taskModel.getAssignment(domainId, assignment._id);
         }
         const [creator, paramRefs] = await Promise.all([UserModel.getById(domainId, task.createdBy), resolveTaskParamRefs(domainId, task.graph)]);
         const selectedCanonicalTags = new Set(
@@ -707,7 +729,7 @@ class TaskDetailHandler extends Handler {
         this.response.template = 'tasks_detail.html';
         this.response.body = {
             task,
-            assignment: myAssignment ? await taskModel.getAssignment(domainId, myAssignment._id) : null,
+            assignment,
             progress,
             creatorName: creator?.uname || '系统',
             assignmentCount: task.currentAssignments,
@@ -1010,6 +1032,46 @@ async function runTaskBatch<T extends number | ObjectId>(
     await OplogModel.log(handler, event, { ...context, count: targets.length });
 }
 
+const STUDENT_BATCH_PAGE_SIZE = 1000;
+
+async function listAllBoundStudentUids(
+    domainId: string,
+    scopeFilter: { groupId: ObjectId } | { schoolId: ObjectId },
+): Promise<number[]> {
+    const uids: number[] = [];
+    const seen = new Set<number>();
+    let skip = 0;
+    for (;;) {
+        const page = await userBindModel.listStudents(domainId, {
+            ...scopeFilter,
+            boundOnly: true,
+            skip,
+            limit: STUDENT_BATCH_PAGE_SIZE,
+        });
+        const docs = page.docs || [];
+        const total = typeof page.total === 'number' ? page.total : null;
+        if (!docs.length) {
+            if (total !== null && skip < total) {
+                throw new ValidationError('targetId', null, localizedErrorText`目标学生列表未完整返回，请重试批量分配`);
+            }
+            break;
+        }
+        for (const student of docs) {
+            if (student.boundUserId && !seen.has(student.boundUserId)) {
+                seen.add(student.boundUserId);
+                uids.push(student.boundUserId);
+            }
+        }
+        skip += docs.length;
+        if (total !== null) {
+            if (skip >= total) break;
+        } else if (docs.length < STUDENT_BATCH_PAGE_SIZE) {
+            break;
+        }
+    }
+    return uids;
+}
+
 export class AdminTasksAssignHandler extends Handler {
     async prepare() {
         assertCanCreateTasks(this.user);
@@ -1059,16 +1121,23 @@ export class AdminTasksAssignHandler extends Handler {
                     unrestricted: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
                 });
             }
-            const { docs } = await userBindModel.listStudents(domainId, {
-                ...(groupId ? { groupId } : { schoolId: new ObjectId(targetId) }),
-                boundOnly: true,
-                limit: 5000,
-            });
-            uids = docs.map((s) => s.boundUserId!).filter(Boolean);
+            uids = await listAllBoundStudentUids(domainId, groupId ? { groupId } : { schoolId: new ObjectId(targetId) });
         }
-        await runTaskBatch(this, 'tasks.assign_batch', { taskId: tid, scope }, uids, (userId) =>
-            taskModel.assignTask(domainId, tid, userId, this.user._id, note || ''),
-        );
+        if (typeof taskModel.assignTasksBatch === 'function') {
+            try {
+                await taskModel.assignTasksBatch(domainId, tid, uids, this.user._id, note || '');
+            } catch (error) {
+                const failure = { taskId: tid, scope, count: 0, total: uids.length };
+                console.error('[krypton-tasks] tasks.assign_batch failed', failure, error);
+                await OplogModel.log(this, 'tasks.assign_batch_failed', failure);
+                throw error;
+            }
+            await OplogModel.log(this, 'tasks.assign_batch', { taskId: tid, scope, count: uids.length });
+        } else {
+            await runTaskBatch(this, 'tasks.assign_batch', { taskId: tid, scope }, uids, (userId) =>
+                taskModel.assignTask(domainId, tid, userId, this.user._id, note || ''),
+            );
+        }
         this.response.redirect = this.url('admin_tasks_assign', { tid });
     }
 
@@ -1214,10 +1283,34 @@ export class AdminTasksStatsHandler extends Handler {
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) throw taskNotFound();
         const assignments = await taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } });
-        const ids = assignments.map((assignment) => assignment._id);
-        await runTaskBatch(this, 'tasks.recheckAll', { tid: tid.toHexString() }, ids, (id) =>
-            taskModel.checkTaskCompletion(domainId, id, { force: true }),
-        );
+        if (typeof taskModel.checkAssignmentsBatch === 'function') {
+            const targets = assignments.filter((a) => a.status !== 'completed' || !!a.pendingStayAward);
+            let succeeded = 0;
+            let failedTarget: ObjectId | null = null;
+            try {
+                await taskModel.checkAssignmentsBatch(domainId, targets, {
+                    force: true,
+                    concurrency: 8,
+                    onSuccess() {
+                        succeeded++;
+                    },
+                    onError(assignment) {
+                        if (!failedTarget) failedTarget = assignment._id;
+                    },
+                });
+            } catch (error) {
+                const failure = { tid: tid.toHexString(), count: succeeded, total: targets.length, failedTarget };
+                console.error('[krypton-tasks] tasks.recheckAll failed', failure, error);
+                await OplogModel.log(this, 'tasks.recheckAll_failed', failure);
+                throw error;
+            }
+            await OplogModel.log(this, 'tasks.recheckAll', { tid: tid.toHexString(), count: targets.length });
+        } else {
+            const ids = assignments.map((assignment) => assignment._id);
+            await runTaskBatch(this, 'tasks.recheckAll', { tid: tid.toHexString() }, ids, (id) =>
+                taskModel.checkTaskCompletion(domainId, id, { force: true }),
+            );
+        }
         this.response.redirect = this.url('admin_tasks_stats', { tid });
     }
 }

@@ -50,17 +50,21 @@ export function attachHooks(ctx: Context) {
         if (!tdoc?._id || !tdoc.domainId) return;
         // The invitation handler owns the grant, including its actor, role and note.
         // Changing the problem list still requires a full source reconciliation.
-        const roster = previous?.verifiers || [];
+        // Unrelated edits on contests with no verifiers before or after skip sync completely.
+        const prevPids = previous?.pids || [];
+        const nextPids = tdoc.pids || [];
+        const prevVerifiers = previous?.verifiers || [];
+        const nextVerifiers = tdoc.verifiers || [];
+        const samePids = prevPids.length === nextPids.length && prevPids.every((pid, i) => nextPids[i] === pid);
         if (
             previous &&
-            tdoc.verifiers?.length === roster.length + 1 &&
-            roster.every((uid, i) => tdoc.verifiers[i] === uid) &&
-            previous.pids.length === tdoc.pids.length &&
-            previous.pids.every((pid, i) => tdoc.pids[i] === pid)
+            samePids &&
+            ((nextVerifiers.length === prevVerifiers.length + 1 && prevVerifiers.every((uid, i) => nextVerifiers[i] === uid)) ||
+                (prevVerifiers.length === 0 && nextVerifiers.length === 0))
         ) {
             return;
         }
-        await permitsModel.syncContestCurrentPids(tdoc.domainId, tdoc._id, tdoc.pids || [], tdoc.verifiers || [], tdoc.owner || 0, {
+        await permitsModel.syncContestCurrentPids(tdoc.domainId, tdoc._id, nextPids, nextVerifiers, tdoc.owner || 0, {
             requestId: `contest-edit:${tdoc.domainId}:${tdoc._id.toHexString()}`,
         });
     });

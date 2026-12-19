@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { ObjectId, PRIV, StorageModel } from 'hydrooj';
 import { canViewCollect } from './auth';
 import { filesColl, requestsColl, submissionsColl } from './db';
@@ -22,22 +23,143 @@ export async function signingRequest(domainId: string, id: ObjectId | string) {
 const studentLock = (request: CollectRequestDoc, recordId: ObjectId) => `collect:${request.domainId}:${request._id}:student:${recordId}`;
 
 export async function readSigningAsset(asset: SigningAsset): Promise<Buffer> {
+    if (!Number.isSafeInteger(asset.size) || asset.size < 0) throw new Error('Signing asset size mismatch');
     const stream = await StorageModel.get(asset.storagePath);
     if (!stream) throw new Error(`Signing asset missing: ${asset.storagePath}`);
-    const chunks: Buffer[] = [];
+    const hash = createHash('sha256');
+    const result = Buffer.allocUnsafe(asset.size);
     let length = 0;
-    for await (const chunk of stream) {
-        const bytes = Buffer.from(chunk);
-        length += bytes.length;
-        if (length > asset.size) {
-            stream.destroy();
-            throw new Error('Signing asset size mismatch');
+    try {
+        for await (const chunk of stream) {
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (length + bytes.length > asset.size) {
+                stream.destroy();
+                throw new Error('Signing asset size mismatch');
+            }
+            bytes.copy(result, length);
+            hash.update(bytes);
+            length += bytes.length;
         }
-        chunks.push(bytes);
+    } catch (error) {
+        if (!stream.destroyed) stream.destroy();
+        throw error;
     }
-    const result = Buffer.concat(chunks);
-    if (length !== asset.size || sha256(result) !== asset.sha256) throw new Error('Signing asset checksum mismatch');
+    if (length !== asset.size || hash.digest('hex') !== asset.sha256) throw new Error('Signing asset checksum mismatch');
     return result;
+}
+
+export async function openSigningAssetStream(asset: SigningAsset): Promise<Readable> {
+    if (!Number.isSafeInteger(asset.size) || asset.size < 0) throw new Error('Signing asset size mismatch');
+    const meta = await StorageModel.getMeta(asset.storagePath);
+    if (!meta) throw new Error(`Signing asset missing: ${asset.storagePath}`);
+    if (meta.size !== asset.size) throw new Error('Signing asset size mismatch');
+    const source = await StorageModel.get(asset.storagePath);
+    if (!source) throw new Error(`Signing asset missing: ${asset.storagePath}`);
+
+    if (source.readableFlowing === true) source.pause();
+    let started = false;
+    let ended = false;
+    let backpressured = false;
+    let transferred = 0;
+    let pendingError: Error | null = null;
+
+    const detachSource = () => {
+        source.off('data', onData);
+        source.off('end', onEnd);
+        source.off('error', onError);
+        source.off('close', onClose);
+    };
+
+    const cleanupSource = (err?: Error) => {
+        detachSource();
+        if (!source.destroyed) {
+            if (source.listenerCount('error') === 0) source.once('error', () => {});
+            if (err) source.destroy(err);
+            else source.destroy();
+        }
+    };
+
+    const fail = (err: Error) => {
+        if (!started) {
+            pendingError ||= err;
+            cleanupSource();
+            return;
+        }
+        if (!out.destroyed) out.destroy(err);
+    };
+
+    const onData = (chunk: Buffer | Uint8Array | string) => {
+        if (out.destroyed) return;
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        transferred += bytes.length;
+        if (transferred > asset.size) {
+            backpressured = true;
+            source.pause();
+            fail(new Error('Signing asset size mismatch'));
+            return;
+        }
+        if (!out.push(bytes)) {
+            backpressured = true;
+            source.pause();
+        }
+    };
+
+    const onEnd = () => {
+        if (out.destroyed) return;
+        ended = true;
+        if (transferred !== asset.size) {
+            fail(new Error('Signing asset size mismatch'));
+            return;
+        }
+        detachSource();
+        out.push(null);
+    };
+
+    const onError = (err: Error) => {
+        fail(err);
+    };
+
+    const onClose = () => {
+        if (!ended && !source.readableEnded) {
+            fail(new Error('Signing asset stream closed prematurely'));
+        }
+    };
+
+    // Capture premature upstream errors/closes while the stream is unconsumed so
+    // Node cannot crash with an unhandled 'error' event before the consumer attaches listeners.
+    source.on('error', onError);
+    source.once('close', onClose);
+
+    const out = new Readable({
+        read() {
+            if (out.destroyed) return;
+            if (pendingError) {
+                const err = pendingError;
+                pendingError = null;
+                out.destroy(err);
+                return;
+            }
+            backpressured = false;
+            if (!started) {
+                started = true;
+                if (source.readableEnded) {
+                    onEnd();
+                    return;
+                }
+                source.once('end', onEnd);
+                source.on('data', onData);
+            }
+            if (!out.destroyed && !ended && !backpressured) {
+                source.resume();
+            }
+        },
+        destroy(err, callback) {
+            cleanupSource(err ?? undefined);
+            callback(err);
+        },
+    });
+
+    return out;
 }
 
 async function putAsset(path: string, bytes: Buffer, uid: number): Promise<SigningAsset> {

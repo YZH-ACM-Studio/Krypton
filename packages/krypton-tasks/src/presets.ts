@@ -36,6 +36,55 @@ import type { TaskCheckerContext, TaskGraph, TaskPointParamSchema, TaskPointPres
 
 const logger = new Logger('krypton-tasks-presets');
 
+export interface ContestRankTable {
+    total: number;
+    rankByUid: Map<number, number>;
+}
+
+export interface TaskBatchCache {
+    contests: Map<string, Promise<any>>;
+    contestRanks: Map<string, Promise<ContestRankTable | null>>;
+    studentsByUserId: Map<string, Promise<any>>;
+    schools: Map<string, Promise<any>>;
+    userGroups: Map<string, Promise<any>>;
+    trainings: Map<string, Promise<any>>;
+    tagProblemIds: Map<string, Promise<any[]>>;
+}
+
+export function createTaskBatchCache(): TaskBatchCache {
+    return {
+        contests: new Map(),
+        contestRanks: new Map(),
+        studentsByUserId: new Map(),
+        schools: new Map(),
+        userGroups: new Map(),
+        trainings: new Map(),
+        tagProblemIds: new Map(),
+    };
+}
+
+declare module './types' {
+    interface TaskCheckerContext {
+        batchCache?: TaskBatchCache;
+    }
+}
+
+function cachedPromise<T>(
+    cache: Map<string, Promise<T>> | undefined,
+    key: string,
+    load: () => Promise<T>,
+): Promise<T> {
+    if (!cache) return load();
+    const existing = cache.get(key);
+    if (existing) return existing;
+    const promise = load();
+    cache.set(key, promise);
+    promise.catch(() => {
+        if (cache.get(key) === promise) cache.delete(key);
+    });
+    return promise;
+}
+
 // ============ shared helpers ============
 
 type DateLike = string | Date | null | undefined;
@@ -172,6 +221,56 @@ function pct(current: number, target: number, completed: boolean, details: strin
     return { current, target, completed, details };
 }
 
+async function getCachedStudent(ctx: TaskCheckerContext) {
+    return cachedPromise(
+        ctx.batchCache?.studentsByUserId,
+        `${ctx.domainId}:${ctx.userId}`,
+        async () => userBindModel.findStudentByUserId(ctx.domainId, ctx.userId),
+    );
+}
+
+async function getCachedSchool(domainId: string, id: ObjectId, batchCache?: TaskBatchCache) {
+    return cachedPromise(
+        batchCache?.schools,
+        `${domainId}:${id.toHexString()}`,
+        async () => userBindModel.getSchool(domainId, id),
+    );
+}
+
+async function getCachedUserGroup(domainId: string, id: ObjectId, batchCache?: TaskBatchCache) {
+    return cachedPromise(
+        batchCache?.userGroups,
+        `${domainId}:${id.toHexString()}`,
+        async () => userBindModel.getUserGroup(domainId, id),
+    );
+}
+
+async function getCachedTraining(domainId: string, id: ObjectId, batchCache?: TaskBatchCache) {
+    return cachedPromise(
+        batchCache?.trainings,
+        `${domainId}:${id.toHexString()}`,
+        async () =>
+            DocumentModel.coll.findOne({
+                domainId,
+                docType: DocumentModel.TYPE_TRAINING,
+                docId: id,
+            }),
+    );
+}
+
+async function getCachedTagProblemIds(domainId: string, tag: string, batchCache?: TaskBatchCache) {
+    return cachedPromise(
+        batchCache?.tagProblemIds,
+        `${domainId}:${tag}`,
+        async () =>
+            DocumentModel.coll.distinct('docId', {
+                domainId,
+                docType: DocumentModel.TYPE_PROBLEM,
+                tag,
+            }),
+    );
+}
+
 /**
  * Resolve the task user to their userbind student `_id` (= `studentDocId`, the
  * key for PAT/GPLT/CSP scores after the 2026-06-07 re-key). Returns null if the
@@ -179,7 +278,7 @@ function pct(current: number, target: number, completed: boolean, details: strin
  * (we can't know an unbound user's competition score). See docs/PLAN-2026-06-07.
  */
 async function scoreStudentDocId(ctx: TaskCheckerContext): Promise<ObjectId | null> {
-    const student = await userBindModel.findStudentByUserId(ctx.domainId, ctx.userId);
+    const student = await getCachedStudent(ctx);
     return student?._id ?? null;
 }
 
@@ -258,11 +357,7 @@ const tagAcCountPreset: TaskPointPreset = {
         if (!Number.isSafeInteger(target) || target <= 0) throw new PresetParameterError(tagValidationMessages['invalid-count']);
         const dateRange = strictTagDateRangeQuery(params.startDate, params.endDate);
         if ('reason' in dateRange) throw new PresetParameterError(tagValidationMessages[dateRange.reason]);
-        const problemIds = await DocumentModel.coll.distinct('docId', {
-            domainId: ctx.domainId,
-            docType: DocumentModel.TYPE_PROBLEM,
-            tag,
-        });
+        const problemIds = await getCachedTagProblemIds(ctx.domainId, tag, ctx.batchCache);
         if (!problemIds.length) return pct(0, target, false, `已 AC 0/${target} 道 ${tag} 题目`);
         if (problemIds.some((pid) => !Number.isSafeInteger(pid))) {
             throw new TypeError(`tag ${tag} resolved a non-integer problem docId`);
@@ -378,38 +473,79 @@ function compareByStatusSort(a: any, b: any, statusSort: Record<string, number>)
     return 0;
 }
 
-async function findContest(domainId: string, id: ObjectId) {
-    try {
-        return await ContestModel.get(domainId, id);
-    } catch (error) {
-        if (error instanceof ContestNotFoundError) return null;
-        throw error;
+async function findContest(domainId: string, id: ObjectId, batchCache?: TaskBatchCache) {
+    return cachedPromise(batchCache?.contests, `${domainId}:${id.toHexString()}`, async () => {
+        try {
+            return await ContestModel.get(domainId, id);
+        } catch (error) {
+            if (error instanceof ContestNotFoundError) return null;
+            throw error;
+        }
+    });
+}
+
+function journalEntryTime(entry: any): number {
+    const rid = entry?.rid;
+    if (rid instanceof ObjectId && rid.id instanceof Uint8Array && rid.id.length >= 4) {
+        return ((rid.id[0] * 0x1000000) + ((rid.id[1] << 16) | (rid.id[2] << 8) | rid.id[3])) * 1000;
     }
+    return rid.getTimestamp().getTime();
+}
+
+function sortJournalByTime(rawJournal: any[] | undefined): any[] {
+    if (!rawJournal?.length) return [];
+    if (rawJournal.length === 1) return [rawJournal[0]];
+    const withTime = rawJournal.map((entry, index) => ({
+        entry,
+        time: journalEntryTime(entry),
+        index,
+    }));
+    withTime.sort((a, b) => a.time - b.time || a.index - b.index);
+    return withTime.map((item) => item.entry);
+}
+
+async function loadContestRankTable(domainId: string, id: ObjectId, batchCache?: TaskBatchCache): Promise<ContestRankTable | null> {
+    return cachedPromise(batchCache?.contestRanks, `${domainId}:${id.toHexString()}`, async () => {
+        const tdoc = await findContest(domainId, id, batchCache);
+        if (!tdoc) return null;
+        const rule = ContestModel.RULES[tdoc.rule];
+        if (!rule) throw new PresetParameterError(localizedErrorText`该赛制不支持比赛排名任务点`);
+        const statuses = await DocumentModel.collStatus
+            .find(
+                {
+                    domainId,
+                    docType: DocumentModel.TYPE_CONTEST,
+                    docId: id,
+                    attend: 1,
+                },
+                { projection: { uid: 1, journal: 1 } },
+            )
+            .toArray();
+        const rows = statuses.map((ts: any) => ({
+            uid: ts.uid,
+            ...rule.stat(tdoc, sortJournalByTime(ts.journal)),
+        }));
+        rows.sort((a, b) => compareByStatusSort(a, b, rule.statusSort));
+        const rankByUid = new Map<number, number>();
+        let currentRank = 1;
+        for (let i = 0; i < rows.length; i++) {
+            if (i > 0 && compareByStatusSort(rows[i - 1], rows[i], rule.statusSort) < 0) {
+                currentRank = i + 1;
+            }
+            rankByUid.set(rows[i].uid, currentRank);
+        }
+        return { total: rows.length, rankByUid };
+    });
 }
 
 /** Rank by the contest rule. Ties share a rank, so only strictly better results count. */
 async function contestUserRank(ctx: TaskCheckerContext, contestId: string | ObjectId) {
     const id = typeof contestId === 'string' ? new ObjectId(contestId) : contestId;
-    const tdoc = await findContest(ctx.domainId, id);
-    if (!tdoc) return null;
-    const rule = ContestModel.RULES[tdoc.rule];
-    if (!rule) throw new PresetParameterError(localizedErrorText`该赛制不支持比赛排名任务点`);
-    const statuses = await DocumentModel.collStatus
-        .find({
-            domainId: ctx.domainId,
-            docType: DocumentModel.TYPE_CONTEST,
-            docId: id,
-            attend: 1,
-        })
-        .toArray();
-    const rows = statuses.map((ts: any) => {
-        const journal = [...(ts.journal || [])].sort((a: any, b: any) => a.rid.getTimestamp().getTime() - b.rid.getTimestamp().getTime());
-        return { uid: ts.uid, ...rule.stat(tdoc, journal) };
-    });
-    const me = rows.find((r) => r.uid === ctx.userId);
-    if (!me) return { attended: false, rank: 0, total: rows.length };
-    const rank = 1 + rows.filter((r) => compareByStatusSort(r, me, rule.statusSort) < 0).length;
-    return { attended: true, rank, total: rows.length };
+    const table = await loadContestRankTable(ctx.domainId, id, ctx.batchCache);
+    if (!table) return null;
+    const rank = table.rankByUid.get(ctx.userId);
+    if (rank === undefined) return { attended: false, rank: 0, total: table.total };
+    return { attended: true, rank, total: table.total };
 }
 
 const contestRankPreset: TaskPointPreset = {
@@ -610,19 +746,19 @@ const groupMembershipPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.targetId) return pct(0, 1, false, '未配置目标');
         const id = typeof params.targetId === 'string' ? new ObjectId(params.targetId) : params.targetId;
-        const student = await userBindModel.findStudentByUserId(ctx.domainId, ctx.userId);
+        const student = await getCachedStudent(ctx);
         if (!student) return pct(0, 1, false, '未绑定学生身份');
         if (params.scope === 'school') {
             const ok = student.schoolId.equals(id);
             if (ok) {
-                const school = await userBindModel.getSchool(ctx.domainId, id);
+                const school = await getCachedSchool(ctx.domainId, id, ctx.batchCache);
                 return pct(1, 1, true, `属于 ${school?.name || '该学校'}`);
             }
             return pct(0, 1, false, '不属于该学校');
         }
         const ok = (student.groupIds || []).some((g) => g.equals(id));
         if (ok) {
-            const g = await userBindModel.getUserGroup(ctx.domainId, id);
+            const g = await getCachedUserGroup(ctx.domainId, id, ctx.batchCache);
             return pct(1, 1, true, `属于 ${g?.name || '该用户组'}`);
         }
         return pct(0, 1, false, '不属于该用户组');
@@ -641,7 +777,7 @@ const homeworkProgressPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.homeworkId) return pct(0, 100, false, '未配置 homework');
         const id = typeof params.homeworkId === 'string' ? new ObjectId(params.homeworkId) : params.homeworkId;
-        const hw = await findContest(ctx.domainId, id);
+        const hw = await findContest(ctx.domainId, id, ctx.batchCache);
         if (!hw) return pct(0, 100, false, 'Homework 不存在');
         const total = hw.pids?.length || 0;
         if (!total) return pct(0, 100, false, '此 homework 没有题目');
@@ -671,11 +807,7 @@ const trainingProgressPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.trainingId) return pct(0, 1, false, '未配置 training');
         const id = typeof params.trainingId === 'string' ? new ObjectId(params.trainingId) : params.trainingId;
-        const tdoc = await DocumentModel.coll.findOne({
-            domainId: ctx.domainId,
-            docType: DocumentModel.TYPE_TRAINING,
-            docId: id,
-        });
+        const tdoc = await getCachedTraining(ctx.domainId, id, ctx.batchCache);
         if (!tdoc) return pct(0, 1, false, 'Training 不存在');
         const totalStages = (tdoc as any).dag?.length || 0;
         const target = params.stages == null || params.stages === '' ? totalStages : +params.stages;
@@ -756,7 +888,7 @@ const enrollmentYearPreset: TaskPointPreset = {
     async checker(ctx, params) {
         const years = Array.isArray(params.years) ? (params.years as any[]).map((y) => +y).filter((y) => Number.isInteger(y)) : [];
         if (!years.length) return pct(0, 1, false, '未配置年份');
-        const student = await userBindModel.findStudentByUserId(ctx.domainId, ctx.userId);
+        const student = await getCachedStudent(ctx);
         if (!student) return pct(0, 1, false, '未绑定学生身份');
         const y = student.enrollmentYear;
         if (y == null) return pct(0, 1, false, '档案缺失入学年份');
@@ -772,7 +904,7 @@ const boundToUserbindPreset: TaskPointPreset = {
     description: '用户 OJ 账号已绑定 userbind 学生档案（通过 invite-token 或 admin 手动绑定）',
     params: [],
     async checker(ctx, _params) {
-        const student = await userBindModel.findStudentByUserId(ctx.domainId, ctx.userId);
+        const student = await getCachedStudent(ctx);
         const ok = !!student;
         return pct(ok ? 1 : 0, 1, ok, ok ? '已绑定 ✓' : '未绑定学生身份');
     },

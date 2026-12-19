@@ -23,6 +23,7 @@ import {
     localizedErrorText,
     ContestModel,
     ContestNotFoundError,
+    DocumentModel,
     Handler,
     NotFoundError,
     ObjectId,
@@ -49,7 +50,34 @@ import type { ContestPermitRole, PermitRole, ProblemContributionScope, ProblemCo
 
 const PROBLEM_ROLES: PermitRole[] = ['verifier', 'author', 'maintainer'];
 const CONTEST_ROLES: ContestPermitRole[] = ['verifier', 'maintainer'];
+const MAX_PERMIT_GRANT_BATCH_SIZE = 100;
+const MAX_PERMIT_NOTIFICATION_CONCURRENCY = 10;
+const BULK_PROBLEM_ACL_PROJECTION = [
+    'domainId',
+    'docId',
+    'pid',
+    'title',
+    'owner',
+    'maintainer',
+    'authoringMode',
+    'structureRevision',
+] as const;
 const logger = new Logger('krypton-permits.handler');
+
+async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+    if (!items.length) return;
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    let nextIndex = 0;
+    await Promise.all(
+        Array.from({ length: limit }, async () => {
+            while (nextIndex < items.length) {
+                const index = nextIndex;
+                nextIndex += 1;
+                await worker(items[index]);
+            }
+        }),
+    );
+}
 const ProblemContributionBatchError = Err(
     'ProblemContributionBatchError',
     UserFacingError,
@@ -214,9 +242,12 @@ class ProblemPermitGrantHandler extends Handler {
         }
         const targetUids = Array.from(
             new Set([...(uid ? [uid] : []), ...(uids || []).map((i) => +i)].filter((i) => Number.isSafeInteger(i) && i > 0)),
-        );
+        ).sort((a, b) => a - b);
         if (!targetUids.length) {
             throw new ValidationError('uid', null, localizedErrorText`请选择至少一个目标用户`);
+        }
+        if (targetUids.length > MAX_PERMIT_GRANT_BATCH_SIZE) {
+            throw new ValidationError('uids', null, localizedErrorText`每次最多授予 ${MAX_PERMIT_GRANT_BATCH_SIZE} 个目标用户`);
         }
         const pdoc = await loadPermitProblem(domainId, pid, this.user);
         assertManagedPermitBody(this, pdoc, ['uid', 'uids', 'role', 'note', 'requestId']);
@@ -253,10 +284,7 @@ class ProblemPermitGrantHandler extends Handler {
             domainId,
             pdoc.docId,
             role,
-            targetUids
-                .slice()
-                .sort((a, b) => a - b)
-                .join(','),
+            targetUids.join(','),
         );
         let deniedInsideClaim = false;
         await ProblemModel.withAuthorizedWriteClaim(
@@ -288,15 +316,15 @@ class ProblemPermitGrantHandler extends Handler {
                     result: 'attempt',
                     requestId: mutationId,
                 });
-                await Promise.all(
-                    targetUids.map((targetUid) =>
-                        permitsModel.grant(domainId, pdoc.docId, targetUid, role as PermitRole, this.user._id, {
-                            note,
-                            requestId: `${mutationId}:${targetUid}`,
-                            writeClaimRequestId: claim.requestId,
-                        }),
-                    ),
-                );
+                // Execute sequentially in sorted UID order so concurrent grants never contend on
+                // the same ProblemDoc or outlive a failed write claim.
+                for (const targetUid of targetUids) {
+                    await permitsModel.grant(domainId, pdoc.docId, targetUid, role as PermitRole, this.user._id, {
+                        note,
+                        requestId: `${mutationId}:${targetUid}`,
+                        writeClaimRequestId: claim.requestId,
+                    });
+                }
                 logger.info(
                     'Problem permit changed domain=%s pid=%d actor=%d role=%s action=grant targets=%o result=success',
                     domainId,
@@ -312,24 +340,22 @@ class ProblemPermitGrantHandler extends Handler {
             await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new PermissionError(localizedErrorText`无权授予或覆盖该题目角色`);
         }
-        await Promise.all(
-            targetUids.map(async (targetUid) => {
-                const pairRequestId = `${mutationId}:${targetUid}`;
-                const msg = `[krypton] 你被 ${this.user.uname} 邀请成为题目 ${pdoc.title} 的 ${roleZh}：${link}${note ? `\n附言：${note}` : ''}`;
-                try {
-                    await MessageModel.send(this.user._id, targetUid, msg, MessageModel.FLAG_UNREAD);
-                } catch (error) {
-                    logger.error(
-                        'notification failed requestId=%s domain=%s pid=%d uid=%d error=%s',
-                        pairRequestId,
-                        domainId,
-                        pdoc.docId,
-                        targetUid,
-                        error,
-                    );
-                }
-            }),
-        );
+        await runBounded(targetUids, MAX_PERMIT_NOTIFICATION_CONCURRENCY, async (targetUid) => {
+            const pairRequestId = `${mutationId}:${targetUid}`;
+            const msg = `[krypton] 你被 ${this.user.uname} 邀请成为题目 ${pdoc.title} 的 ${roleZh}：${link}${note ? `\n附言：${note}` : ''}`;
+            try {
+                await MessageModel.send(this.user._id, targetUid, msg, MessageModel.FLAG_UNREAD);
+            } catch (error) {
+                logger.error(
+                    'notification failed requestId=%s domain=%s pid=%d uid=%d error=%s',
+                    pairRequestId,
+                    domainId,
+                    pdoc.docId,
+                    targetUid,
+                    error,
+                );
+            }
+        });
         this.response.body = { success: true, count: targetUids.length, requestId: mutationId };
     }
 }
@@ -740,10 +766,17 @@ class ProblemContributionBulkHandler extends Handler {
         await ProblemModel.refreshProblemAcl(this.user, domainId);
         ProblemModel.assertProblemAclDomain(this.user, domainId);
 
+        const fetchedPreflight = await DocumentModel.getMulti(
+            domainId,
+            DocumentModel.TYPE_PROBLEM,
+            { docId: { $in: pids } },
+            BULK_PROBLEM_ACL_PROJECTION as any,
+        ).toArray();
+        const preflightByDocId = new Map<number, any>(fetchedPreflight.map((doc: any) => [doc.docId, doc]));
         const preflight: Array<{ pdoc: any; revision: number; scopes: ProblemContributionScope[] }> = [];
         for (const pid of pids) {
             const scopes = scopesByPid ? scopesByPid.get(pid)! : [];
-            const pdoc = await ProblemModel.get(domainId, pid);
+            const pdoc = preflightByDocId.get(pid);
             if (!pdoc) throw localizeError(new NotFoundError(`题目 ${pid} 不存在`), '题目 {0} 不存在', pid);
             const revision = Number(pdoc.structureRevision ?? 0);
             if (!Number.isSafeInteger(revision) || revision < 0 || revision !== expectedRevisions.get(pid)) {
@@ -777,29 +810,77 @@ class ProblemContributionBulkHandler extends Handler {
         for (const { pdoc, revision, scopes } of preflight) {
             const completedScopes: ProblemContributionScope[] = [];
             const addedScopes: ProblemContributionScope[] = [];
-            for (const scope of scopes) {
-                const mutationId = deriveContributionMutationId(batchRequestId, 'problem-contribution-assign', domainId, pdoc.docId, uid, scope);
-                let rejected: Error | null = null;
-                try {
-                    const applied = await ProblemModel.withAuthorizedWriteClaim(
-                        domainId,
-                        pdoc.docId,
-                        this.user,
-                        'contribution-assign',
-                        async (claim) => {
-                            const current = await ProblemModel.get(domainId, pdoc.docId);
-                            if (!current) {
-                                rejected = new Error(`题目 ${pdoc.pid || pdoc.docId} 在写入前已不存在`);
-                                return;
-                            }
-                            if (Number(current.structureRevision ?? 0) !== revision) {
-                                rejected = new Error(`题目 ${current.pid || current.docId} 在预检后发生变化`);
-                                return;
-                            }
-                            if (!ProblemModel.canManageProblemContributions(this.user, current)) {
-                                rejected = new PermissionError(localizedErrorText`题目 ${current.pid || current.docId} 的管理权限已变化`);
-                                return;
-                            }
+            const claimRequestId =
+                scopes.length === 1
+                    ? deriveContributionMutationId(batchRequestId, 'problem-contribution-assign', domainId, pdoc.docId, uid, scopes[0])
+                    : deriveContributionMutationId(
+                          batchRequestId,
+                          'problem-contribution-assign-batch',
+                          domainId,
+                          pdoc.docId,
+                          uid,
+                          scopes.slice().sort().join(','),
+                      );
+            let rejected: Error | null = null;
+            let pidFailed = false;
+            let failedScope: ProblemContributionScope | null = null;
+            let failedMutationId = claimRequestId;
+            try {
+                await ProblemModel.withAuthorizedWriteClaim(
+                    domainId,
+                    pdoc.docId,
+                    this.user,
+                    'contribution-assign',
+                    async (claim) => {
+                        const current = await ProblemModel.get(domainId, pdoc.docId, BULK_PROBLEM_ACL_PROJECTION as any, true);
+                        if (!current) {
+                            failedScope = scopes[0];
+                            failedMutationId = deriveContributionMutationId(
+                                batchRequestId,
+                                'problem-contribution-assign',
+                                domainId,
+                                pdoc.docId,
+                                uid,
+                                scopes[0],
+                            );
+                            rejected = new Error(`题目 ${pdoc.pid || pdoc.docId} 在写入前已不存在`);
+                            return;
+                        }
+                        if (Number(current.structureRevision ?? 0) !== revision) {
+                            failedScope = scopes[0];
+                            failedMutationId = deriveContributionMutationId(
+                                batchRequestId,
+                                'problem-contribution-assign',
+                                domainId,
+                                current.docId,
+                                uid,
+                                scopes[0],
+                            );
+                            rejected = new Error(`题目 ${current.pid || current.docId} 在预检后发生变化`);
+                            return;
+                        }
+                        if (!ProblemModel.canManageProblemContributions(this.user, current)) {
+                            failedScope = scopes[0];
+                            failedMutationId = deriveContributionMutationId(
+                                batchRequestId,
+                                'problem-contribution-assign',
+                                domainId,
+                                current.docId,
+                                uid,
+                                scopes[0],
+                            );
+                            rejected = new PermissionError(localizedErrorText`题目 ${current.pid || current.docId} 的管理权限已变化`);
+                            return;
+                        }
+                        for (const scope of scopes) {
+                            const mutationId = deriveContributionMutationId(
+                                batchRequestId,
+                                'problem-contribution-assign',
+                                domainId,
+                                current.docId,
+                                uid,
+                                scope,
+                            );
                             try {
                                 await OplogModel.log(this as any, 'problem.contribution.assign', {
                                     problemId: current.docId,
@@ -820,51 +901,54 @@ class ProblemContributionBulkHandler extends Handler {
                                     requestId: mutationId,
                                     writeClaimRequestId: claim.requestId,
                                 });
-                                return result.applied;
+                                completedScopes.push(scope);
+                                if (result.applied) addedScopes.push(scope);
+                                logger.info(
+                                    'Problem contribution batch domain=%s pid=%d actor=%d target=%d scope=%s result=%s requestId=%s batchRequestId=%s',
+                                    domainId,
+                                    pdoc.docId,
+                                    this.user._id,
+                                    uid,
+                                    scope,
+                                    result.applied ? 'applied' : 'replay',
+                                    mutationId,
+                                    batchRequestId,
+                                );
                             } catch (error) {
+                                failedScope = scope;
+                                failedMutationId = mutationId;
                                 rejected = error instanceof Error ? error : new Error(String(error));
+                                break;
                             }
-                        },
-                        { requestId: mutationId, capability: 'contributions' },
-                    );
-                    if (rejected) throw rejected;
-                    completedScopes.push(scope);
-                    if (applied) addedScopes.push(scope);
-                    logger.info(
-                        'Problem contribution batch domain=%s pid=%d actor=%d target=%d scope=%s result=%s requestId=%s batchRequestId=%s',
-                        domainId,
-                        pdoc.docId,
-                        this.user._id,
-                        uid,
-                        scope,
-                        applied ? 'applied' : 'replay',
-                        mutationId,
-                        batchRequestId,
-                    );
-                } catch (error) {
-                    const failure = error instanceof Error ? error : new Error(String(error));
-                    logger.error(
-                        'Problem contribution batch failed domain=%s pid=%d actor=%d target=%d scope=%s requestId=%s batchRequestId=%s error=%o',
-                        domainId,
-                        pdoc.docId,
-                        this.user._id,
-                        uid,
-                        scope,
-                        mutationId,
-                        batchRequestId,
-                        failure,
-                    );
-                    failed.push({
-                        pid: pdoc.docId,
-                        publicPid: String(pdoc.pid || pdoc.docId),
-                        completedScopes: [...completedScopes],
-                        scope,
-                    });
-                    break;
-                }
+                        }
+                    },
+                    { requestId: claimRequestId, capability: 'contributions' },
+                );
+                if (rejected) throw rejected;
+            } catch (error) {
+                pidFailed = true;
+                const failure = error instanceof Error ? error : new Error(String(error));
+                const scope = failedScope ?? scopes[completedScopes.length] ?? scopes[0];
+                logger.error(
+                    'Problem contribution batch failed domain=%s pid=%d actor=%d target=%d scope=%s requestId=%s batchRequestId=%s error=%o',
+                    domainId,
+                    pdoc.docId,
+                    this.user._id,
+                    uid,
+                    scope,
+                    failedMutationId,
+                    batchRequestId,
+                    failure,
+                );
+                failed.push({
+                    pid: pdoc.docId,
+                    publicPid: String(pdoc.pid || pdoc.docId),
+                    completedScopes: [...completedScopes],
+                    scope,
+                });
             }
             if (addedScopes.length) notified.push({ pdoc, scopes: addedScopes });
-            if (completedScopes.length === scopes.length) succeededPids.push(pdoc.docId);
+            if (!pidFailed && completedScopes.length === scopes.length) succeededPids.push(pdoc.docId);
         }
 
         if (notified.length) {
@@ -931,7 +1015,7 @@ class ProblemContributionBulkHandler extends Handler {
                     this.user,
                     'permit-grant',
                     async (claim) => {
-                        const current = await ProblemModel.get(domainId, pdoc.docId);
+                        const current = await ProblemModel.get(domainId, pdoc.docId, BULK_PROBLEM_ACL_PROJECTION as any, true);
                         if (!current) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during verifier batch`);
                         if (Number(current.structureRevision ?? 0) !== revision) {
                             throw new ValidationError(
@@ -1141,12 +1225,17 @@ class ContestVerifierAddHandler extends Handler {
             if (uid === tdoc.owner) {
                 throw new ValidationError('uid', null, localizedErrorText`不能给比赛作者自己授权`);
             }
-            if (r === 'maintainer') {
-                for (const pid of tdoc.pids || []) {
-                    const pdoc = await ProblemModel.get(domainId, pid);
-                    if (pdoc?.authoringMode === 'managed') {
-                        throw new ValidationError('role', null, localizedErrorText`托管题维护者必须由系统管理员逐题直接授予`);
-                    }
+            if (r === 'maintainer' && (tdoc.pids || []).length) {
+                const managed = await DocumentModel.getMulti(
+                    domainId,
+                    DocumentModel.TYPE_PROBLEM,
+                    { docId: { $in: tdoc.pids }, authoringMode: 'managed' },
+                    ['_id'] as any,
+                )
+                    .limit(1)
+                    .toArray();
+                if (managed.length) {
+                    throw new ValidationError('role', null, localizedErrorText`托管题维护者必须由系统管理员逐题直接授予`);
                 }
             }
             const verifiers = tdoc.verifiers || [];

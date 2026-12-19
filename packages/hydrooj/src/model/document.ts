@@ -593,6 +593,7 @@ export async function apply(ctx: Context) {
         // For training
         { key: { domainId: 1, docType: 1, 'dag.pids': 1 }, name: 'training', sparse: true },
         { key: { domainId: 1, docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },
+        { key: { docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingGlobalKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },
         { key: { domainId: 1, docType: 1, 'dag.problemSetId': 1 }, name: 'trainingProblemSetRef', ...onlyFor(TYPE_TRAINING) },
         {
             key: { domainId: 1, 'courseExam.contestId': 1 },

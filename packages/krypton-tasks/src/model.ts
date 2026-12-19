@@ -26,7 +26,7 @@ import { localizeError, localizedErrorText, ForbiddenError, NotFoundError, Objec
 import type { LocalizedErrorText } from 'hydrooj';
 import { userBindModel } from '@hydrooj/krypton-userbind';
 import { assignmentsColl, auditColl, gpltScoreColl, settingsColl, stayEventsColl, tasksColl } from './db';
-import { isLivePreset, runChecker, taskPointPresets } from './presets';
+import { createTaskBatchCache, isLivePreset, runChecker, taskPointPresets, type TaskBatchCache } from './presets';
 import type {
     AuditEventType,
     AuditLogDoc,
@@ -38,6 +38,7 @@ import type {
     TaskAssignmentTransition,
     TaskAssignmentTransitionOperation,
     TaskAssignmentDoc,
+    TaskCheckerContext,
     TaskDoc,
     TaskGraph,
     TaskPointResult,
@@ -208,6 +209,33 @@ async function cloneTask(domainId: string, sourceId: ObjectId, actorUid: number,
 
 // ============ Assignment lifecycle ============
 
+const BATCH_CHECK_CONCURRENCY = 8;
+const BATCH_IN_CHUNK_SIZE = 5000;
+const BATCH_WRITE_CHUNK_SIZE = 1000;
+const STUDENT_LOOKUP_PRESETS = new Set([
+    'group_membership',
+    'enrollment_year',
+    'bound_to_userbind',
+    'pat_specific_exam',
+    'pat_any_score',
+    'gplt_specific_year',
+    'gplt_any_score',
+    'csp_specific_round',
+    'csp_any_score',
+    'cacc_specific_year',
+    'cacc_any_year',
+]);
+
+function createBatchCacheIfAvailable(): TaskBatchCache | undefined {
+    return typeof createTaskBatchCache === 'function' ? createTaskBatchCache() : undefined;
+}
+
+function taskUsesStudentLookup(task: StoredTask): boolean {
+    return (task.graph?.nodes || []).some(
+        (node) => node.type === 'task' && !!node.presetId && STUDENT_LOOKUP_PRESETS.has(node.presetId),
+    );
+}
+
 async function assignTask(
     domainId: string, taskId: ObjectId, userId: number, assignedBy: number, note = '',
     authorize?: (task: StoredTask) => void | Promise<void>,
@@ -217,6 +245,117 @@ async function assignTask(
         if (!task) throw taskNotFound();
         await authorize?.(task);
         return assignInsideTask(task, userId, assignedBy, note);
+    });
+}
+
+async function assignTasksBatch(
+    domainId: string,
+    taskId: ObjectId,
+    userIds: readonly number[],
+    assignedBy: number,
+    note = '',
+    authorize?: (task: StoredTask) => void | Promise<void>,
+): Promise<{ total: number; created: number; upgraded: number; unchanged: number; assignmentIds: ObjectId[] }> {
+    const uniqueUids: number[] = [];
+    const seen = new Set<number>();
+    for (const uid of userIds) {
+        if (!uid || seen.has(uid)) continue;
+        seen.add(uid);
+        uniqueUids.push(uid);
+    }
+    if (!uniqueUids.length && !authorize) {
+        return { total: 0, created: 0, upgraded: 0, unchanged: 0, assignmentIds: [] };
+    }
+    return withTaskWrite(domainId, taskId, async () => {
+        const task = await readTask(domainId, taskId);
+        if (!task) throw taskNotFound();
+        await authorize?.(task);
+        if (!uniqueUids.length) {
+            return { total: 0, created: 0, upgraded: 0, unchanged: 0, assignmentIds: [] };
+        }
+
+        const existingByUid = new Map<number, Pick<TaskAssignmentDoc, '_id' | 'userId' | 'canCancel' | 'note'>>();
+        for (let offset = 0; offset < uniqueUids.length; offset += BATCH_IN_CHUNK_SIZE) {
+            const slice = uniqueUids.slice(offset, offset + BATCH_IN_CHUNK_SIZE);
+            const found = await assignmentsColl
+                .find(
+                    { domainId, taskId, userId: { $in: slice }, status: { $ne: 'cancelled' } },
+                    { projection: { _id: 1, userId: 1, canCancel: 1, note: 1 } },
+                )
+                .toArray();
+            for (const doc of found) existingByUid.set(doc.userId, doc);
+        }
+
+        const toUpgrade: Array<Pick<TaskAssignmentDoc, '_id' | 'userId' | 'canCancel' | 'note'>> = [];
+        const toInsertUids: number[] = [];
+        for (const uid of uniqueUids) {
+            const existing = existingByUid.get(uid);
+            if (existing) {
+                if (assignedBy !== 0 && existing.canCancel) toUpgrade.push(existing);
+            } else {
+                toInsertUids.push(uid);
+            }
+        }
+
+        if (task.maxAssignments && toInsertUids.length > 0) {
+            const currentCount = await countAssignments(domainId, taskId);
+            if (currentCount + toInsertUids.length > task.maxAssignments) {
+                throw new ValidationError('tid', null, localizedErrorText`该任务认领数已满`);
+            }
+        }
+
+        for (let offset = 0; offset < toUpgrade.length; offset += BATCH_WRITE_CHUNK_SIZE) {
+            const slice = toUpgrade.slice(offset, offset + BATCH_WRITE_CHUNK_SIZE);
+            await assignmentsColl.bulkWrite(
+                slice.map((existing) => ({
+                    updateOne: {
+                        filter: { _id: existing._id },
+                        update: { $set: { canCancel: false, assignedBy, note: note || existing.note } },
+                    },
+                })),
+                { ordered: false },
+            );
+        }
+
+        const now = new Date();
+        const insertedByUid = new Map<number, ObjectId>();
+        const newDocs: TaskAssignmentDoc[] = toInsertUids.map((userId) => {
+            const _id = new ObjectId();
+            insertedByUid.set(userId, _id);
+            return {
+                _id,
+                domainId,
+                taskId,
+                userId,
+                assignedBy,
+                assignedAt: now,
+                canCancel: assignedBy === 0,
+                status: 'pending',
+                completedAt: null,
+                progress: {},
+                progressUpdatedAt: null,
+                note,
+                qualifiedAt: null,
+                admittedAt: null,
+                admittedBy: 0,
+                admissionNote: '',
+                confirmedAt: null,
+                confirmedBy: 0,
+            };
+        });
+        for (let offset = 0; offset < newDocs.length; offset += BATCH_WRITE_CHUNK_SIZE) {
+            const slice = newDocs.slice(offset, offset + BATCH_WRITE_CHUNK_SIZE);
+            await assignmentsColl.insertMany(slice, { ordered: true });
+        }
+
+        const assignmentIds = uniqueUids.map((uid) => existingByUid.get(uid)?._id ?? insertedByUid.get(uid)!);
+        return {
+            total: uniqueUids.length,
+            created: newDocs.length,
+            upgraded: toUpgrade.length,
+            unchanged: existingByUid.size - toUpgrade.length,
+            assignmentIds,
+        };
     });
 }
 
@@ -359,14 +498,17 @@ async function evaluatePoints(
     assignment: TaskAssignmentDoc,
     liveOnly = false,
     override?: { pointId: string; result: TaskPointResult },
+    batchCache?: TaskBatchCache,
 ) {
     const progress: Record<string, TaskPointResult> = {};
     const reuseCache = liveOnly && !!assignment.progressUpdatedAt;
-    const context = {
+    const resolvedBatchCache = batchCache ?? createBatchCacheIfAvailable();
+    const context: TaskCheckerContext = {
         userId: assignment.userId,
         domainId: assignment.domainId,
         startDate: task.startDate || undefined,
         endDate: task.endDate || undefined,
+        ...(resolvedBatchCache ? { batchCache: resolvedBatchCache } : {}),
     };
     for (const node of task.graph.nodes) {
         if (node.type !== 'task') continue;
@@ -388,11 +530,11 @@ async function saveProgress(
     assignment: TaskAssignmentDoc,
     progress: Record<string, TaskPointResult>,
     override?: { pointId: string; adminUid: number; reason: string },
-) {
+): Promise<{ conditionMet: boolean; progress: Record<string, TaskPointResult>; assignment: TaskAssignmentDoc }> {
     const { _id, domainId, taskId, status } = assignment;
     const conditionMet = evaluateGraph(task.graph, progress);
     if (!override && assignment.progressUpdatedAt && (status !== 'pending' || !conditionMet) && isDeepStrictEqual(progress, assignment.progress)) {
-        return { conditionMet, progress };
+        return { conditionMet, progress, assignment };
     }
     const now = new Date();
     const update: Partial<TaskAssignmentDoc> = { progress, progressUpdatedAt: now };
@@ -420,6 +562,7 @@ async function saveProgress(
             conditionMet: current.status === 'completed'
                 || (current.status !== 'cancelled' && !!current.progressUpdatedAt && evaluateGraph(task.graph, current.progress)),
             progress: current.progress,
+            assignment: current,
         };
     }
     if (override) {
@@ -429,34 +572,142 @@ async function saveProgress(
             after: progress[override.pointId],
         });
     }
-    if (update.pendingStayAward) await finishStayAward({ ...assignment, ...update });
-    return { conditionMet, progress };
+    const saved: TaskAssignmentDoc = {
+        ...assignment,
+        ...update,
+        progressRevision: (assignment.progressRevision ?? 0) + 1,
+    };
+    if (update.pendingStayAward) {
+        await finishStayAward(saved);
+        delete saved.pendingStayAward;
+    }
+    return { conditionMet, progress, assignment: saved };
+}
+
+async function checkLoadedAssignment(
+    a: TaskAssignmentDoc,
+    task: StoredTask | undefined,
+    opts: { force?: boolean; liveOnly?: boolean; batchCache?: TaskBatchCache } = {},
+): Promise<{ conditionMet: boolean; progress: Record<string, TaskPointResult>; assignment: TaskAssignmentDoc }> {
+    if (a.status === 'cancelled') return { conditionMet: false, progress: a.progress, assignment: a };
+    if (a.status === 'completed') {
+        if (a.pendingStayAward) {
+            await finishStayAward(a);
+            const settled: TaskAssignmentDoc = { ...a };
+            delete settled.pendingStayAward;
+            return { conditionMet: true, progress: settled.progress, assignment: settled };
+        }
+        return { conditionMet: true, progress: a.progress, assignment: a };
+    }
+    const resolvedTask = task ?? await readProgressTask(a);
+
+    // If task is inactive, freeze: return cached, no recompute (unless force).
+    if (!resolvedTask.isActive && !opts.force) {
+        return {
+            conditionMet: evaluateGraph(resolvedTask.graph, a.progress || {}),
+            progress: a.progress || {},
+            assignment: a,
+        };
+    }
+
+    const progress = await evaluatePoints(resolvedTask, a, opts.liveOnly, undefined, opts.batchCache);
+    return saveProgress(resolvedTask, a, progress);
 }
 
 async function checkTaskCompletion(
     domainId: string,
     assignmentId: ObjectId,
-    opts: { force?: boolean; liveOnly?: boolean } = {},
-): Promise<{ conditionMet: boolean; progress: Record<string, TaskPointResult> }> {
+    opts: { force?: boolean; liveOnly?: boolean; batchCache?: TaskBatchCache } = {},
+): Promise<{ conditionMet: boolean; progress: Record<string, TaskPointResult>; assignment: TaskAssignmentDoc }> {
     const a = await assignmentsColl.findOne({ _id: assignmentId, domainId });
     if (!a) throw assignmentNotFound();
-    if (a.status === 'cancelled') return { conditionMet: false, progress: a.progress };
-    if (a.status === 'completed') {
-        if (a.pendingStayAward) await finishStayAward(a);
-        return { conditionMet: true, progress: a.progress };
-    }
-    const task = await readProgressTask(a);
+    return checkLoadedAssignment(a, undefined, opts);
+}
 
-    // If task is inactive, freeze: return cached, no recompute (unless force).
-    if (!task.isActive && !opts.force) {
-        return {
-            conditionMet: evaluateGraph(task.graph, a.progress || {}),
-            progress: a.progress || {},
-        };
+export interface CheckAssignmentsBatchOptions {
+    force?: boolean;
+    liveOnly?: boolean;
+    liveOnlyByAssignment?: boolean;
+    concurrency?: number;
+    batchCache?: TaskBatchCache;
+    onSuccess?: (assignment: TaskAssignmentDoc) => void;
+    onError?: (assignment: TaskAssignmentDoc, error: unknown) => void;
+}
+
+async function checkAssignmentsBatch(
+    domainId: string,
+    assignments: readonly TaskAssignmentDoc[],
+    opts: CheckAssignmentsBatchOptions = {},
+): Promise<{ updatedById: Map<string, TaskAssignmentDoc>; tasks: Record<string, StoredTask>; succeededCount: number }> {
+    const updatedById = new Map<string, TaskAssignmentDoc>();
+    const loadedTasks: Record<string, StoredTask> = {};
+    if (!assignments.length) return { updatedById, tasks: loadedTasks, succeededCount: 0 };
+
+    // Read each referenced task once through withTaskWrite after assignment revisions were snapshotted.
+    const taskIds = new Map<string, ObjectId>();
+    for (const a of assignments) {
+        if (a.status === 'cancelled' || a.status === 'completed') continue;
+        const hex = a.taskId.toHexString();
+        if (!taskIds.has(hex)) taskIds.set(hex, a.taskId);
+    }
+    for (const [hex, taskId] of taskIds.entries()) {
+        const task = await withTaskWrite(domainId, taskId, () => readTask(domainId, taskId));
+        if (!task) throw taskNotFound();
+        loadedTasks[hex] = task;
     }
 
-    const progress = await evaluatePoints(task, a, opts.liveOnly);
-    return saveProgress(task, a, progress);
+    const batchCache = opts.batchCache ?? createBatchCacheIfAvailable();
+    if (batchCache && typeof userBindModel.findStudentsByUserIds === 'function') {
+        const studentUids = new Set<number>();
+        for (const a of assignments) {
+            if (a.status === 'cancelled' || a.status === 'completed') continue;
+            const task = loadedTasks[a.taskId.toHexString()];
+            if (!task || (!task.isActive && !opts.force)) continue;
+            if (taskUsesStudentLookup(task)) studentUids.add(a.userId);
+        }
+        const uids = [...studentUids];
+        for (let offset = 0; offset < uids.length; offset += BATCH_IN_CHUNK_SIZE) {
+            const slice = uids.slice(offset, offset + BATCH_IN_CHUNK_SIZE);
+            const studentMap = await userBindModel.findStudentsByUserIds(domainId, slice);
+            for (const uid of slice) {
+                const key = `${domainId}:${uid}`;
+                if (!batchCache.studentsByUserId.has(key)) {
+                    batchCache.studentsByUserId.set(key, Promise.resolve(studentMap[String(uid)] ?? null));
+                }
+            }
+        }
+    }
+
+    const workerCount = Math.min(Math.max(1, opts.concurrency ?? BATCH_CHECK_CONCURRENCY), assignments.length);
+    let nextIndex = 0;
+    let firstError: unknown = null;
+    let succeededCount = 0;
+
+    const worker = async () => {
+        while (firstError === null && nextIndex < assignments.length) {
+            const assignment = assignments[nextIndex++];
+            const liveOnly = opts.liveOnlyByAssignment ? assignment.progressUpdatedAt !== null : !!opts.liveOnly;
+            const task = loadedTasks[assignment.taskId.toHexString()];
+            try {
+                const result = await checkLoadedAssignment(assignment, task, {
+                    force: opts.force,
+                    liveOnly,
+                    batchCache,
+                });
+                updatedById.set(assignment._id.toHexString(), result.assignment);
+                succeededCount++;
+                opts.onSuccess?.(result.assignment);
+            } catch (error) {
+                opts.onError?.(assignment, error);
+                if (firstError === null) firstError = error;
+                break;
+            }
+        }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (firstError !== null) throw firstError;
+    return { updatedById, tasks: loadedTasks, succeededCount };
 }
 
 // Retry only awards requested at completion. A later change to task settings
@@ -913,12 +1164,14 @@ export const taskModel = {
     cloneTask,
     // assignment
     assignTask,
+    assignTasksBatch,
     cancelAssignment,
     getUserAssignments,
     getTaskAssignments,
     getAssignment,
     // check
     checkTaskCompletion,
+    checkAssignmentsBatch,
     evaluateGraph,
     // admission (quota mode)
     admitAssignment,

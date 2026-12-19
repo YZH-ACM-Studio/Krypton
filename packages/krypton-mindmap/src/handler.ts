@@ -21,7 +21,6 @@ import {
     canEditCourseSubtree,
     canSeeCourseNode,
     getMergedMap,
-    listCourseNodes,
     setCourseNodeSettings,
     type CourseNodeView,
     type MindmapActor,
@@ -40,6 +39,7 @@ import {
     searchProblemsForAdmin,
     updateKnowledgeMap,
     updateNode,
+    type NodeMutationVersionUpdate,
 } from './model';
 import type { KnowledgeMapDoc, MindmapNode } from './types';
 
@@ -174,13 +174,57 @@ async function mineCourseNodeIds(domainId: string, uid: number, courses: CourseN
     return ids;
 }
 
-async function adminSnapshot(requestedMapId?: ObjectId | string) {
-    const map = await getMergedMap();
+function courseViewOfNode(node: MindmapNode): CourseNodeView {
+    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
+        throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
+    }
+    if (!Array.isArray(node.ownerUids) || node.ownerUids.some((uid) => typeof uid !== 'number')) {
+        throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
+    }
+    return {
+        id: node._id.toHexString(),
+        title: node.topic,
+        order: node.order,
+        visibility: node.courseVisibility,
+        ownerUids: [...node.ownerUids],
+    };
+}
+
+function courseViewsFromNodes(map: KnowledgeMapDoc, nodes: MindmapNode[]): CourseNodeView[] {
+    return nodes
+        .filter((node) => node.parentId?.equals(map.rootNodeId))
+        .sort((left, right) => {
+            const order = Number(left.order || 0) - Number(right.order || 0);
+            return order || left._id.toHexString().localeCompare(right._id.toHexString());
+        })
+        .map(courseViewOfNode);
+}
+
+function compareNodesByDbOrder(left: MindmapNode, right: MindmapNode): number {
+    const leftParent = left.parentId?.toHexString() ?? '';
+    const rightParent = right.parentId?.toHexString() ?? '';
+    if (leftParent !== rightParent) return leftParent < rightParent ? -1 : 1;
+    const order = Number(left.order || 0) - Number(right.order || 0);
+    if (order !== 0) return order;
+    return left._id.toHexString().localeCompare(right._id.toHexString());
+}
+
+function isMindmapNode(value: unknown): value is MindmapNode {
+    return Boolean(value && typeof value === 'object' && (value as { _id?: unknown })._id instanceof ObjectId);
+}
+
+async function adminSnapshot(
+    domainId: string,
+    requestedMapId?: ObjectId | string,
+    loadedMap?: KnowledgeMapDoc,
+    loadedNodes?: MindmapNode[],
+) {
+    const map = loadedMap ?? (await getMergedMap());
     const requested = requestedMapId ? (typeof requestedMapId === 'string' ? requestedMapId : requestedMapId.toHexString()) : '';
     const staleMapId = requested && requested !== map._id.toHexString() ? requested : null;
     if (staleMapId) logger.error('Mindmap admin found unavailable map id map=%s', staleMapId);
-    const nodes = await listAllNodes(map._id);
-    const referenceCounts = await getNodeReferenceCounts(map._id, nodes);
+    const nodes = loadedNodes ?? (await listAllNodes(map._id, map));
+    const referenceCounts = await getNodeReferenceCounts(domainId, map._id, nodes, undefined, map);
     return {
         nodes: nodes.map(serializeNode),
         config: serializeMap(map),
@@ -189,11 +233,23 @@ async function adminSnapshot(requestedMapId?: ObjectId | string) {
     };
 }
 
-async function courseEditorSnapshot(course: CourseNodeView, canEdit: boolean) {
-    const map = await getMergedMap();
-    const nodes = await listAllNodes(map._id);
+async function courseEditorSnapshot(
+    domainId: string,
+    course: CourseNodeView,
+    canEdit: boolean,
+    loadedMap?: KnowledgeMapDoc,
+    loadedNodes?: MindmapNode[],
+) {
+    const map = loadedMap ?? (await getMergedMap());
+    const nodes = loadedNodes ?? (await listAllNodes(map._id, map));
     const subtree = nodeAndDescendants(nodes, course.id);
-    const counts = await getNodeReferenceCounts(map._id, nodes);
+    const counts = await getNodeReferenceCounts(
+        domainId,
+        map._id,
+        nodes,
+        subtree.map((node) => node._id),
+        map,
+    );
     const referenceCounts: Record<string, number> = {};
     for (const node of subtree) {
         const id = node._id.toHexString();
@@ -210,8 +266,8 @@ async function courseEditorSnapshot(course: CourseNodeView, canEdit: boolean) {
     };
 }
 
-async function courseNodeForEditor(nodeId: ObjectId): Promise<CourseNodeView> {
-    const courses = await listCourseNodes();
+function courseNodeForEditor(nodeId: ObjectId, map: KnowledgeMapDoc, nodes: MindmapNode[]): CourseNodeView {
+    const courses = courseViewsFromNodes(map, nodes);
     const course = courses.find((entry) => entry.id === nodeId.toHexString());
     if (!course) throw new NotFoundError(localizedErrorText`课程节点`, nodeId.toHexString());
     return course;
@@ -222,8 +278,14 @@ function denyCourseEditor(domainId: string, actorId: number, nodeId: string): ne
     throw new PermissionError();
 }
 
-async function requireCourseEditor(actor: MindmapActor, nodeId: ObjectId, domainId: string): Promise<CourseNodeView> {
-    const course = await courseNodeForEditor(nodeId);
+function requireCourseEditor(
+    actor: MindmapActor,
+    nodeId: ObjectId,
+    domainId: string,
+    map: KnowledgeMapDoc,
+    nodes: MindmapNode[],
+): CourseNodeView {
+    const course = courseNodeForEditor(nodeId, map, nodes);
     if (!canEditCourseSubtree(actor, course)) denyCourseEditor(domainId, actor._id, course.id);
     return course;
 }
@@ -235,8 +297,14 @@ async function canReadCourseProblems(actor: MindmapActor, course: CourseNodeView
 }
 
 /** Editors keep canEdit true. Course-binding owners and maintainers get the same snapshot read-only. */
-async function courseEditorAccess(actor: MindmapActor, nodeId: ObjectId, domainId: string): Promise<{ course: CourseNodeView; canEdit: boolean }> {
-    const course = await courseNodeForEditor(nodeId);
+async function courseEditorAccess(
+    actor: MindmapActor,
+    nodeId: ObjectId,
+    domainId: string,
+    map: KnowledgeMapDoc,
+    nodes: MindmapNode[],
+): Promise<{ course: CourseNodeView; canEdit: boolean }> {
+    const course = courseNodeForEditor(nodeId, map, nodes);
     if (canEditCourseSubtree(actor, course)) return { course, canEdit: true };
     if ((await boundCourseNodeIds(domainId, actor._id)).has(course.id)) return { course, canEdit: false };
     denyCourseEditor(domainId, actor._id, course.id);
@@ -295,11 +363,61 @@ function asMutationFailure(error: unknown): MutationFailure {
     return error as MutationFailure;
 }
 
+interface PreloadedGraph {
+    map: KnowledgeMapDoc;
+    nodes: MindmapNode[];
+}
+
+interface MutateFinishContext {
+    mapId: string;
+    nextMap?: KnowledgeMapDoc;
+    nextNodes?: MindmapNode[];
+}
+
+function applyMutationToPreloaded(
+    preloaded: PreloadedGraph | undefined,
+    operation: 'create' | 'update' | 'move' | 'delete',
+    mutatedNode: unknown,
+    deletedNodeId: string | null,
+    versions: NodeMutationVersionUpdate,
+): { nextMap?: KnowledgeMapDoc; nextNodes?: MindmapNode[] } {
+    if (!preloaded) return {};
+    const nextMap = versions.mapUpdatedAt ? { ...preloaded.map, updatedAt: versions.mapUpdatedAt } : preloaded.map;
+    const withUpdatedParent = (list: MindmapNode[]): MindmapNode[] => {
+        if (!versions.parentId || !versions.parentUpdatedAt) return list;
+        return list.map((node) => (node._id.equals(versions.parentId!) ? { ...node, updatedAt: versions.parentUpdatedAt! } : node));
+    };
+    if (operation === 'create') {
+        if (!isMindmapNode(mutatedNode)) return {};
+        return {
+            nextMap,
+            nextNodes: [...withUpdatedParent(preloaded.nodes), mutatedNode].sort(compareNodesByDbOrder),
+        };
+    }
+    if (operation === 'update' || operation === 'move') {
+        if (!isMindmapNode(mutatedNode)) return {};
+        const nextNodes = withUpdatedParent(preloaded.nodes)
+            .map((node) => (node._id.equals(mutatedNode._id) ? mutatedNode : node))
+            .sort(compareNodesByDbOrder);
+        return { nextMap, nextNodes };
+    }
+    if (operation === 'delete') {
+        if (!deletedNodeId || !(versions.mapUpdatedAt instanceof Date) || !ObjectId.isValid(deletedNodeId)) return {};
+        const normalizedDeletedId = new ObjectId(deletedNodeId).toHexString();
+        return {
+            nextMap,
+            nextNodes: preloaded.nodes.filter((node) => node._id.toHexString() !== normalizedDeletedId),
+        };
+    }
+    return {};
+}
+
 async function mutateNodes(
     handler: Handler,
     operation: 'create' | 'update' | 'move' | 'delete',
     payloadJson: string | undefined,
-    finish: (mapId: string) => Promise<Record<string, unknown>>,
+    finish: (ctx: MutateFinishContext) => Promise<Record<string, unknown>>,
+    preloaded?: PreloadedGraph,
 ): Promise<void> {
     const domainId = String(handler.domain?._id);
     const actor = actorOf(handler.user as ActorUser);
@@ -312,13 +430,25 @@ async function mutateNodes(
         payload = parsePayload(payloadJson);
         const mapId = requiredString(payload, 'mapId');
         const expectedMapUpdatedAt = requiredDate(payload, 'expectedMapUpdatedAt');
+        let versionUpdate: NodeMutationVersionUpdate = {};
+        const preloadOptions = preloaded
+            ? {
+                  loadedMap: preloaded.map,
+                  loadedNodes: preloaded.nodes,
+                  onVersions: (versions: NodeMutationVersionUpdate) => {
+                      versionUpdate = versions;
+                  },
+              }
+            : {};
+        let mutatedNode: unknown;
+        let deletedNodeId: string | null = null;
         if (operation === 'create') {
             assertOnlyKeys(
                 payload,
                 ['mapId', 'expectedMapUpdatedAt', 'parentId', 'expectedParentUpdatedAt', 'topic', 'description', 'color', 'tags', 'problemIds'],
                 '创建请求',
             );
-            await createNode({
+            mutatedNode = await createNode({
                 domainId,
                 actor,
                 mapId,
@@ -330,11 +460,12 @@ async function mutateNodes(
                 color: payload.color,
                 tags: payload.tags,
                 problemIds: payload.problemIds,
+                ...preloadOptions,
             });
         } else if (operation === 'update') {
             assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt', 'fields'], '更新请求');
             if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
-            await updateNode({
+            mutatedNode = await updateNode({
                 domainId,
                 actor,
                 mapId,
@@ -342,6 +473,7 @@ async function mutateNodes(
                 id: requiredString(payload, 'id'),
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 patch: payload.fields,
+                ...preloadOptions,
             });
         } else if (operation === 'move') {
             assertOnlyKeys(
@@ -355,7 +487,7 @@ async function mutateNodes(
             if (payload.layoutSide !== undefined && payload.layoutSide !== 'left' && payload.layoutSide !== 'right') {
                 throw new MindmapRequestError(localizedErrorText`layoutSide 无效`);
             }
-            await moveNode({
+            mutatedNode = await moveNode({
                 domainId,
                 actor,
                 mapId,
@@ -366,22 +498,26 @@ async function mutateNodes(
                 layoutSide: payload.layoutSide as 'left' | 'right' | undefined,
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 expectedParentUpdatedAt: requiredDate(payload, 'expectedParentUpdatedAt'),
+                ...preloadOptions,
             });
         } else if (operation === 'delete') {
             assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt'], '删除请求');
+            deletedNodeId = requiredString(payload, 'id');
             await deleteNode({
                 domainId,
                 actor,
                 mapId,
                 expectedMapUpdatedAt,
-                id: requiredString(payload, 'id'),
+                id: deletedNodeId,
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+                ...preloadOptions,
             });
         } else {
             throw new MindmapRequestError(localizedErrorText`未知操作：${operation}`);
         }
         committed = true;
-        handler.response.body = { ok: true, ...(await finish(mapId)) };
+        const applied = applyMutationToPreloaded(preloaded, operation, mutatedNode, deletedNodeId, versionUpdate);
+        handler.response.body = { ok: true, ...(await finish({ mapId, ...applied })) };
     } catch (error: unknown) {
         const failure = asMutationFailure(error);
         const code = typeof failure.code === 'number' ? failure.code : 500;
@@ -434,7 +570,8 @@ class MindmapPage extends Handler {
             return;
         }
         const actor = actorOf(this.user as ActorUser);
-        const visible = (await listCourseNodes()).filter((course) => canSeeCourseNode(actor, course));
+        const nodes = await listAllNodes(map._id, map);
+        const visible = courseViewsFromNodes(map, nodes).filter((course) => canSeeCourseNode(actor, course));
         const mineIds = await mineCourseNodeIds(String(this.domain?._id), actor._id, visible);
         const courses: PublicCourseView[] = visible.map((course) => ({
             ...course,
@@ -444,7 +581,6 @@ class MindmapPage extends Handler {
         const selected = courseId ? courses.find((course) => course.id === courseId.toHexString()) : defaultCourse(courses);
         if (courseId && !selected) throw new NotFoundError(localizedErrorText`课程节点`, courseId.toHexString());
         const exposeProblemMetadata = canExposeProblemMetadata(this.user, String(this.domain?._id || ''));
-        const nodes = await listAllNodes(map._id);
         const root = nodes.find((node) => node._id.equals(map.rootNodeId));
         if (!root) throw new Error(`mindmap root missing map=${map._id.toHexString()}`);
         const visibleNodes = selected ? [root, ...nodeAndDescendants(nodes, selected.id).filter((node) => !node._id.equals(root._id))] : [root];
@@ -492,7 +628,7 @@ class AdminMindmapPage extends AdminBase {
     @param('map', Types.ObjectId, true)
     async get(_args: unknown, mapId?: ObjectId) {
         this.response.template = 'admin_mindmap.html';
-        this.response.body = await adminSnapshot(mapId);
+        this.response.body = await adminSnapshot(String(this.domain?._id), mapId);
     }
 }
 
@@ -519,22 +655,26 @@ class AdminNodeProblemsApi extends AdminBase {
 class AdminMutateNodes extends AdminBase {
     @param('payload', Types.String, true)
     async postCreate(_ctx: unknown, payload?: string) {
-        await mutateNodes(this, 'create', payload, (mapId) => adminSnapshot(mapId));
+        const domainId = String(this.domain?._id);
+        await mutateNodes(this, 'create', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
     }
 
     @param('payload', Types.String, true)
     async postUpdate(_ctx: unknown, payload?: string) {
-        await mutateNodes(this, 'update', payload, (mapId) => adminSnapshot(mapId));
+        const domainId = String(this.domain?._id);
+        await mutateNodes(this, 'update', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
     }
 
     @param('payload', Types.String, true)
     async postMove(_ctx: unknown, payload?: string) {
-        await mutateNodes(this, 'move', payload, (mapId) => adminSnapshot(mapId));
+        const domainId = String(this.domain?._id);
+        await mutateNodes(this, 'move', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
     }
 
     @param('payload', Types.String, true)
     async postDelete(_ctx: unknown, payload?: string) {
-        await mutateNodes(this, 'delete', payload, (mapId) => adminSnapshot(mapId));
+        const domainId = String(this.domain?._id);
+        await mutateNodes(this, 'delete', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
     }
 }
 
@@ -557,7 +697,7 @@ class AdminMutateMaps extends AdminBase {
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 patch: payload.fields,
             });
-            this.response.body = { ok: true, ...(await adminSnapshot(updated._id.toHexString())) };
+            this.response.body = { ok: true, ...(await adminSnapshot(domainId, updated._id.toHexString(), updated)) };
         } catch (error: unknown) {
             const failure = asMutationFailure(error);
             const code = typeof failure.code === 'number' ? failure.code : 500;
@@ -592,7 +732,7 @@ class AdminCourseNodeSettings extends AdminBase {
                 visibility: payload.visibility,
                 ownerUids: payload.ownerUids as number[],
             });
-            this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot()) };
+            this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot(domainId)) };
         } catch (error: unknown) {
             const failure = asMutationFailure(error);
             const code = typeof failure.code === 'number' ? failure.code : 500;
@@ -609,9 +749,11 @@ class MindmapCourseEditPage extends Handler {
     @param('nodeId', Types.ObjectId)
     async get(_args: unknown, nodeId: ObjectId) {
         const domainId = String(this.domain?._id);
-        const { course, canEdit } = await courseEditorAccess(actorOf(this.user as ActorUser), nodeId, domainId);
+        const map = await getMergedMap();
+        const nodes = await listAllNodes(map._id, map);
+        const { course, canEdit } = await courseEditorAccess(actorOf(this.user as ActorUser), nodeId, domainId, map, nodes);
         this.response.template = 'mindmap_course_edit.html';
-        this.response.body = await courseEditorSnapshot(course, canEdit);
+        this.response.body = await courseEditorSnapshot(domainId, course, canEdit, map, nodes);
     }
 }
 
@@ -641,17 +783,28 @@ class MindmapCourseNodes extends Handler {
     }
 
     private async mutate(operation: 'create' | 'update' | 'move' | 'delete', nodeId: ObjectId, payload?: string) {
-        const course = await requireCourseEditor(actorOf(this.user as ActorUser), nodeId, String(this.domain?._id));
-        await mutateNodes(this, operation, payload, async () => {
-            const fresh = (await listCourseNodes()).find((entry) => entry.id === course.id);
-            if (fresh) return courseEditorSnapshot(fresh, true);
-            return {
-                courseNode: null,
-                nodes: [],
-                referenceCounts: {},
-                config: serializeMap(await getMergedMap()),
-            };
-        });
+        const domainId = String(this.domain?._id);
+        const map = await getMergedMap();
+        const nodes = await listAllNodes(map._id, map);
+        const course = requireCourseEditor(actorOf(this.user as ActorUser), nodeId, domainId, map, nodes);
+        await mutateNodes(
+            this,
+            operation,
+            payload,
+            async ({ nextMap, nextNodes }) => {
+                const freshMap = nextMap ?? (await getMergedMap());
+                const freshNodes = nextNodes ?? (await listAllNodes(freshMap._id, freshMap));
+                const fresh = courseViewsFromNodes(freshMap, freshNodes).find((entry) => entry.id === course.id);
+                if (fresh) return courseEditorSnapshot(domainId, fresh, true, freshMap, freshNodes);
+                return {
+                    courseNode: null,
+                    nodes: [],
+                    referenceCounts: {},
+                    config: serializeMap(freshMap),
+                };
+            },
+            { map, nodes },
+        );
     }
 }
 

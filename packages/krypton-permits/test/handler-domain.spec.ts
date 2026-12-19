@@ -14,6 +14,7 @@ class TestPermissionError extends Error {
 
 const calls = {
     contestGet: [] as any[],
+    documentGetMulti: [] as any[],
     permitFind: [] as any[],
     permitList: [] as any[],
     problemGet: [] as any[],
@@ -194,6 +195,38 @@ const hydroojStub = {
     },
     ContestNotFoundError: class ContestNotFoundError extends Error {
         name = 'ContestNotFoundError';
+    },
+    DocumentModel: {
+        TYPE_PROBLEM: 10,
+        getMulti(domainId: string, docType: number, query: any = {}, projection?: any) {
+            calls.documentGetMulti.push([domainId, docType, query, projection]);
+            const requestedIds: number[] | null = Array.isArray(query?.docId?.$in) ? query.docId.$in : null;
+            const source = requestedIds
+                ? requestedIds
+                      .map((pid) => (rawProblemResults.length ? rawProblemResults.shift() : { ...pdoc, docId: pid }))
+                      .filter(Boolean)
+                : [rawProblemResults.length ? rawProblemResults.shift() : pdoc].filter(Boolean);
+            let rows = source.filter((doc: any) => {
+                if (!doc) return false;
+                if (doc.domainId !== undefined && doc.domainId !== domainId) return false;
+                if (requestedIds && !requestedIds.includes(doc.docId)) return false;
+                if (query?.authoringMode !== undefined && doc.authoringMode !== query.authoringMode) return false;
+                return true;
+            });
+            const chain = {
+                project(_fields?: any) {
+                    return chain;
+                },
+                limit(count: number) {
+                    rows = rows.slice(0, count);
+                    return chain;
+                },
+                async toArray() {
+                    return rows.slice();
+                },
+            };
+            return chain;
+        },
     },
     Handler: framework.Handler,
     NotFoundError: Error,
@@ -379,6 +412,7 @@ function makeHandler(route: string) {
 function readCount() {
     return (
         calls.contestGet.length +
+        calls.documentGetMulti.length +
         calls.permitFind.length +
         calls.permitList.length +
         calls.contributionList.length +
@@ -644,6 +678,7 @@ describe('permit handler authoritative domain boundary', () => {
         userGetResults = [null];
         const missingError = await capture(() => missingTarget.post({ domainId: 'system' }, [42], '{"42":0}', 8, 'data', '', 'batch-missing-user'));
         expect(missingError).to.be.instanceOf(Error);
+        expect(calls.documentGetMulti).to.deep.equal([]);
         expect(calls.problemGet).to.deep.equal([]);
         expect(calls.writeClaim).to.deep.equal([]);
 
@@ -686,22 +721,23 @@ describe('permit handler authoritative domain boundary', () => {
         };
         const a = { ...pdoc, pid: 'P42', structureRevision: 2 };
         const b = { ...pdoc, docId: 43, pid: 'P43', title: 'P43', structureRevision: 4 };
-        rawProblemResults = [a, b, a, a, b];
+        rawProblemResults = [a, b, a, b];
         contributionAssignFailures = [null, new Error('tag failed'), new Error('data failed')];
         const partial = await run('data,tag');
         expect(partial.failed.map(({ pid, completedScopes, scope }) => [pid, completedScopes, scope])).to.deep.equal([
             [42, ['data'], 'tag'],
             [43, [], 'data'],
         ]);
+        expect(calls.writeClaim).to.have.length(2);
         expect(calls.message).to.have.length(1);
         expect(calls.message[0][2]).to.include('P42 P42：数据');
-        rawProblemResults = [a, b, a, b, b];
+        rawProblemResults = [a, b, a, b];
         const retry = await run(undefined, '{"42":"tag","43":"data,tag"}');
         expect(retry).to.deep.equal({ success: true, succeededPids: [42, 43], failed: [], requestId: 'same-batch' });
         expect(calls.contributionAssign.slice(3).map(({ pid, scope }) => [pid, scope])).to.deep.equal([[42, 'tag'], [43, 'data'], [43, 'tag']]);
         expect(calls.message).to.have.length(2);
         expect(calls.message[1][2]).to.include('P42 P42：标签').and.include('P43 P43：数据、标签').and.not.include('P42 P42：数据');
-        rawProblemResults = [a, b, a, a, b, b];
+        rawProblemResults = [a, b, a, b];
         expect(await run('data,tag')).to.deep.equal(retry);
         expect(calls.message).to.have.length(2);
     });
@@ -733,7 +769,7 @@ describe('permit handler authoritative domain boundary', () => {
         const handler = makeHandler('problem_contribution_bulk');
         const p42 = { ...pdoc, structureRevision: 2 };
         const p43 = { ...pdoc, docId: 43, pid: 'P43', title: 'P43', structureRevision: 4 };
-        rawProblemResults = [p42, p43, p42, p42, p43];
+        rawProblemResults = [p42, p43, p42, p43];
         contributionAssignFailures = [null, null, new Error('simulated database failure')];
 
         await handler.post({ domainId: 'system' }, [42, 43], '{"42":2,"43":4}', 8, 'data,tag', 'check both', 'batch-partial');
@@ -900,6 +936,7 @@ describe('permit handler authoritative domain boundary', () => {
         const error = await capture(() => handler.post({ domainId: 'system' }, [42], '{"42":0}', 8, 'data', '', 'batch-verifier-mixed', 'verifier'));
 
         expect(error).to.be.instanceOf(Error);
+        expect(calls.documentGetMulti).to.deep.equal([]);
         expect(calls.problemGet).to.deep.equal([]);
         expect(calls.grant).to.deep.equal([]);
         expect(calls.contributionAssign).to.deep.equal([]);

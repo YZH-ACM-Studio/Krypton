@@ -5,6 +5,21 @@ export const docsColl = db.collection<AnnouncementDoc>('announcement.docs');
 export const categoriesColl = db.collection<AnnouncementCategory>('announcement.categories');
 export const readStateColl = db.collection<AnnouncementReadState>('announcement.read');
 
+async function ensureReadStateIndex(key: Record<string, 1 | -1>): Promise<void> {
+    const existing = await readStateColl.indexes().catch((error: { code?: number }) => {
+        if (error?.code === 26) return [];
+        throw error;
+    });
+    const wanted = Object.entries(key);
+    const hasEquivalent = existing.some((idx) => {
+        if (!idx.key) return false;
+        const entries = Object.entries(idx.key);
+        return entries.length === wanted.length && entries.every(([k, dir], i) => k === wanted[i][0] && dir === wanted[i][1]);
+    });
+    if (hasEquivalent) return;
+    await readStateColl.createIndex(key);
+}
+
 export async function ensureIndexes(): Promise<void> {
     await Promise.all([
         // Listings: visible to a domain, pinned first then sortOrder asc.
@@ -17,8 +32,9 @@ export async function ensureIndexes(): Promise<void> {
         categoriesColl.createIndex({ key: 1 }, { unique: true }),
         categoriesColl.createIndex({ order: 1 }),
 
-        // Reads — upsert on detail view, query by uid for the unread popover.
-        readStateColl.createIndex({ uid: 1, readAt: -1 }),
+        // Reads — covered lookup by uid -> aid for unread popover, and cleanup by aid on delete.
+        ensureReadStateIndex({ uid: 1, aid: 1 }),
+        ensureReadStateIndex({ aid: 1 }),
     ]);
 }
 

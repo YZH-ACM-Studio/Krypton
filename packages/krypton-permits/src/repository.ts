@@ -430,6 +430,25 @@ export class MongoAclRepository implements AclServiceRepository {
         return doc.authoringMode === 'managed';
     }
 
+    async listManagedProblemFlags(domainId: string, pids: number[]): Promise<Map<number, boolean>> {
+        const uniquePids = [...new Set(pids)].sort((a, b) => a - b);
+        const flags = new Map<number, boolean>();
+        if (!uniquePids.length) return flags;
+        const docs = await documentColl
+            .find(
+                { domainId, docType: TYPE_PROBLEM, docId: { $in: uniquePids } },
+                { ...this.options(), projection: { docId: 1, authoringMode: 1 } },
+            )
+            .toArray();
+        for (const doc of docs) {
+            flags.set(doc.docId, doc.authoringMode === 'managed');
+        }
+        for (const pid of uniquePids) {
+            if (!flags.has(pid)) throw new Error(`problem ${domainId}/${pid} does not exist`);
+        }
+        return flags;
+    }
+
     async getManagedDraftBootstrapState(
         domainId: string,
         pid: number,

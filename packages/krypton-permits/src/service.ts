@@ -44,6 +44,7 @@ export interface AclServiceRepository extends AclRepository {
     listProblemWriteClaimsForDomain(domainId: string): Promise<ProblemWriteClaim[]>;
     problemExists(domainId: string, pid: number): Promise<boolean>;
     isManagedProblem(domainId: string, pid: number): Promise<boolean>;
+    listManagedProblemFlags?(domainId: string, pids: number[]): Promise<Map<number, boolean>>;
     getProblemWriteClaim(domainId: string, pid: number): Promise<ProblemWriteClaim | null>;
     reactivateErroredProblemWriteClaim(domainId: string, pid: number, requestId: string): Promise<boolean>;
     markProblemWriteClaimRepairError(domainId: string, pid: number, requestId: string, error: unknown): Promise<boolean>;
@@ -629,24 +630,37 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         grantedBy: number,
         requestId: string,
     ): Promise<{ added: number; removed: number }> {
+        const ordered = users.slice().sort((a, b) => a.uid - b.uid);
+        const uniquePids = [...new Set(newPids)].sort((a, b) => a - b);
         await resumeContestUpserts(
             domainId,
             contestId,
-            newPids,
-            users.map((user) => user.uid),
+            uniquePids,
+            ordered.map((user) => user.uid),
             requestId,
         );
         const existing = await repo.listSourcesForContest(domainId, contestId);
         const maintainers = new Set(existing.filter((source) => source.role === 'maintainer').map((source) => source.uid));
-        const ordered = users.slice().sort((a, b) => a.uid - b.uid);
         const desired = new Map<string, { pid: number; uid: number; role: ContestPermitRole }>();
-        for (const pid of [...new Set(newPids)].sort((a, b) => a - b)) {
-            const managed = await repo.isManagedProblem(domainId, pid);
-            for (const user of ordered) {
-                // Contest roles may grant verification access to managed
-                // drafts, but must never create or propagate maintainer.
-                const role = managed ? 'verifier' : (user.role ?? (maintainers.has(user.uid) ? 'maintainer' : 'verifier'));
-                desired.set(`${pid}:${user.uid}`, { pid, uid: user.uid, role });
+        if (ordered.length && uniquePids.length) {
+            let managedFlags: Map<number, boolean>;
+            if (repo.listManagedProblemFlags) {
+                managedFlags = await repo.listManagedProblemFlags(domainId, uniquePids);
+            } else {
+                managedFlags = new Map<number, boolean>();
+                for (const pid of uniquePids) {
+                    managedFlags.set(pid, await repo.isManagedProblem(domainId, pid));
+                }
+            }
+            for (const pid of uniquePids) {
+                const managed = managedFlags.get(pid);
+                if (managed === undefined) throw new Error(`problem ${domainId}/${pid} does not exist`);
+                for (const user of ordered) {
+                    // Contest roles may grant verification access to managed
+                    // drafts, but must never create or propagate maintainer.
+                    const role = managed ? 'verifier' : (user.role ?? (maintainers.has(user.uid) ? 'maintainer' : 'verifier'));
+                    desired.set(`${pid}:${user.uid}`, { pid, uid: user.uid, role });
+                }
             }
         }
         const toRemove = existing.filter((source) => !desired.has(`${source.pid}:${source.uid}`));

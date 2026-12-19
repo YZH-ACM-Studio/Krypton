@@ -336,9 +336,15 @@ async function recheckSetRecordParticipation(
     }
 }
 
-async function projectRecordProblem(tdoc: Tdoc | undefined, actor: Parameters<typeof isSetManager>[1], pdoc: ProblemDoc) {
+async function projectRecordProblem(
+    tdoc: Tdoc | undefined,
+    actor: Parameters<typeof isSetManager>[1],
+    pdoc: ProblemDoc,
+    canViewSet?: boolean,
+) {
     if (!tdoc?.setConfig || isSetManager(tdoc, actor)) return pdoc;
-    if (!await canUseSetCapability(tdoc, actor, 'view')) {
+    const canView = canViewSet ?? (await canUseSetCapability(tdoc, actor, 'view'));
+    if (!canView) {
         const config = pdoc.config && typeof pdoc.config === 'object' ? pdoc.config : { type: 'default' };
         const questions: unknown = 'questions' in config ? config.questions : undefined;
         return {
@@ -691,7 +697,11 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                         ),
               ]);
         if (this.tdoc && !postContestPracticeActive && !virtual && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
-            rdocs = await Promise.all(rdocs.map((i) => contest.applyProjection(this.tdoc, i, this.user)));
+            if (rdocs.length) {
+                rdocs = typeof contest.applyProjectionBatch === 'function'
+                    ? await contest.applyProjectionBatch(this.tdoc, rdocs, this.user)
+                    : await Promise.all(rdocs.map((i) => contest.applyProjection(this.tdoc, i, this.user)));
+            }
             if (this.tdoc.rule === 'exam') {
                 const kinds = await loadHomeworkProblemKinds(this.tdoc.domainId, rdocs.map((item) => item.pid));
                 rdocs = rdocs.map((item) => projectLiveExamRecord(this.tdoc, item, kinds.get(item.pid) ?? null));
@@ -707,6 +717,18 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 Object.entries(students).map(([uid, s]: [string, any]) => [uid, { studentId: s.studentId, realName: s.realName }]),
             );
         }
+        let projectedPdict = pdict;
+        if (tdoc?.setConfig) {
+            const entries = Object.entries(pdict);
+            if (entries.length && !isSetManager(tdoc, this.user)) {
+                const canViewSet = await canUseSetCapability(tdoc, this.user, 'view');
+                projectedPdict = Object.fromEntries(
+                    await Promise.all(
+                        entries.map(async ([problemId, pdoc]) => [problemId, await projectRecordProblem(tdoc, this.user, pdoc, canViewSet)]),
+                    ),
+                );
+            }
+        }
         this.response.body = {
             page,
             pageSize: limit,
@@ -719,8 +741,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                       this.tsdoc,
                   )
                 : tdoc,
-            pdict: tdoc?.setConfig ? Object.fromEntries(await Promise.all(Object.entries(pdict).map(async ([problemId, pdoc]) =>
-                [problemId, await projectRecordProblem(tdoc, this.user, pdoc)]))) : pdict,
+            pdict: projectedPdict,
             udict,
             studentDict,
             all,

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
+import { ObjectId } from 'mongodb';
 import {
     knowledgeNodeCompletionCounts,
     problemSetCompletionCount,
@@ -79,6 +80,98 @@ describe('user profile completion histograms', () => {
         );
     });
 
+    it('unions knowledgeNodeIds, managedAuthoring.selectedMindmapNodeIds, and node.problemIds without double-counting', () => {
+        const graphId = new ObjectId();
+        const dpId = new ObjectId();
+        const treeId = new ObjectId();
+        const mapId = new ObjectId();
+
+        expect(
+            knowledgeNodeCompletionCounts({
+                problems: [
+                    // Problem 10: linked to graph via ALL THREE sources (must count ONCE for graph)
+                    {
+                        docId: 10,
+                        authoringMode: 'managed',
+                        knowledgeMapId: mapId,
+                        knowledgeNodeIds: [graphId],
+                        managedAuthoring: { selectedMindmapNodeIds: [graphId] },
+                    },
+                    // Duplicate problem entry for docId 10 must also not double-count
+                    {
+                        docId: 10,
+                        knowledgeMapId: mapId,
+                        knowledgeNodeIds: [graphId],
+                    },
+                    // Problem 11: pre-P2.29 managed problem with only selectedMindmapNodeIds -> dp + also included in tree.problemIds
+                    {
+                        docId: 11,
+                        authoringMode: 'managed',
+                        knowledgeMapId: mapId,
+                        managedAuthoring: { selectedMindmapNodeIds: [dpId] },
+                    },
+                    // Problem 12: no knowledgeNodeIds / knowledgeMapId at all, included only via node.problemIds -> tree
+                    {
+                        docId: 12,
+                    },
+                ],
+                publicNodes: [
+                    {
+                        id: graphId.toHexString(),
+                        title: '图论',
+                        href: '/mindmap?course=algo',
+                        knowledgeMapId: mapId.toHexString(),
+                        problemIds: ['10', '10', '999'], // 999 not AC'd, 10 duplicated
+                    },
+                    {
+                        id: dpId.toHexString(),
+                        title: '动态规划',
+                        href: '/mindmap?course=algo',
+                        knowledgeMapId: mapId.toHexString(),
+                        problemIds: [],
+                    },
+                    {
+                        id: treeId.toHexString(),
+                        title: '树结构',
+                        href: '/mindmap?course=algo',
+                        knowledgeMapId: mapId.toHexString(),
+                        problemIds: ['11', '12'],
+                    },
+                ],
+            }),
+        ).to.deep.equal([
+            { id: treeId.toHexString(), title: '树结构', count: 2, href: '/mindmap?course=algo' },
+            { id: dpId.toHexString(), title: '动态规划', count: 1, href: '/mindmap?course=algo' },
+            { id: graphId.toHexString(), title: '图论', count: 1, href: '/mindmap?course=algo' },
+        ]);
+
+        // Fail fast on malformed managedAuthoring / selectedMindmapNodeIds / node.problemIds
+        expect(() =>
+            knowledgeNodeCompletionCounts({
+                problems: [{ docId: 1, managedAuthoring: null }],
+                publicNodes: [],
+            }),
+        ).to.throw(/invalid managedAuthoring/);
+        expect(() =>
+            knowledgeNodeCompletionCounts({
+                problems: [{ docId: 1, managedAuthoring: { selectedMindmapNodeIds: 'n-dp' } }],
+                publicNodes: [],
+            }),
+        ).to.throw(/invalid managedAuthoring\.selectedMindmapNodeIds/);
+        expect(() =>
+            knowledgeNodeCompletionCounts({
+                problems: [{ docId: 1 }],
+                publicNodes: [{ id: 'n-tree', title: '树', problemIds: '1' }],
+            }),
+        ).to.throw(/invalid problemIds/);
+        expect(() =>
+            knowledgeNodeCompletionCounts({
+                problems: [{ docId: 1 }],
+                publicNodes: [{ id: 'n-tree', title: '树', problemIds: ['P1001'] }],
+            }),
+        ).to.throw(/invalid problemIds\[0\]/);
+    });
+
     it('wires the user page to problem-set and knowledge-node completions', () => {
         const source = readFileSync(resolve(root, 'src/handler/user.ts'), 'utf8');
         expect(source).to.include("from '../lib/user-profile-progress'");
@@ -87,6 +180,9 @@ describe('user profile completion histograms', () => {
         expect(source).to.include('practiceIntegrityService.listLatestPublished');
         expect(source).to.include('contextualCompletionService.getCompletedByScope(');
         expect(source).to.include("'knowledgeNodeIds'");
+        expect(source).to.include("'managedAuthoring'");
+        expect(source).to.include('problemIds: node.problemIds');
+        expect(source).to.include('delete pdoc.managedAuthoring');
         expect(source).to.match(/subtitle:\s*maps\.length > 1/);
         expect(source).not.to.match(/title:\s*maps\.length > 1 && mapTitle \?/);
         expect(source).to.include('profileCourseNodeId(node, nodesById, rootId)');

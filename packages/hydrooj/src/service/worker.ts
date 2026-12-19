@@ -1,7 +1,7 @@
 import cac from 'cac';
-import moment from 'moment-timezone';
 import { sleep } from '@hydrooj/utils';
 import { Context, Service } from '../context';
+import type ScheduleModelType from '../model/schedule';
 import db from './db';
 
 declare module 'cordis' {
@@ -35,39 +35,20 @@ export default class WorkerService extends Service {
 
     async getFirst() {
         if (process.env.CI) return null;
-        const q = {
-            executeAfter: { $lt: new Date() },
-            type: 'schedule',
-            subType: { $in: Object.keys(this.handlers) },
-        };
-        // Contest auto-unhide is a persisted visibility transition. Claim it
-        // by atomically moving the same task into a short retry window instead
-        // of deleting it before the handler has read the authoritative
-        // contest. This also upgrades tasks created before retry metadata was
-        // introduced and avoids catch-up loops based on a stale executeAfter.
-        if (this.handlers.contest) {
-            const contestUnhide = await this.coll.findOneAndUpdate(
-                { ...q, subType: 'contest', operation: 'unhide' },
-                { $set: { executeAfter: new Date(Date.now() + 60_000), interval: [1, 'minute'] } },
-                { returnDocument: 'before', sort: { executeAfter: 1 } },
-            );
-            if (contestUnhide) {
-                this.ctx.logger.debug('%o', contestUnhide);
-                return contestUnhide;
-            }
-        }
-        const res = await this.coll.findOneAndDelete(q);
-        if (res) {
-            this.ctx.logger.debug('%o', res);
-            if (res.interval) {
-                const executeAfter = moment(res.executeAfter)
-                    .add(...res.interval)
-                    .toDate();
-                await this.coll.insertOne({ ...res, executeAfter });
-            }
-            return res;
-        }
-        return null;
+        const subTypes = Object.keys(this.handlers);
+        if (!subTypes.length) return null;
+        const ScheduleModel = require('../model/schedule').default as typeof ScheduleModelType;
+        return await ScheduleModel.getFirst(
+            {
+                executeAfter: { $lt: new Date() },
+                type: 'schedule',
+                subType: { $in: subTypes },
+            },
+            {
+                coll: this.coll,
+                logger: this.ctx?.logger,
+            },
+        );
     }
 
     async consume() {

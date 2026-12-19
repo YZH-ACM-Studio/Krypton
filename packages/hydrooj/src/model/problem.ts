@@ -48,7 +48,10 @@ import {
     parseStoredProblemReactionChoice,
     parseStoredProblemReactions,
     parseProblemReactionInput,
+    problemReactionDecrementFilter,
+    problemReactionStatusFilter,
     type ProblemReaction,
+    type ProblemReactionCounts,
 } from '../lib/problem-reaction';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import {
@@ -204,6 +207,68 @@ export interface ManagedProgrammingPublicationResult {
 
 const logger = new Logger('problem');
 const managedProgrammingCreateAuthority = Symbol('managed-programming-create');
+
+const problemReactionGates = new Map<string, Promise<unknown>>();
+async function withProblemReactionGate<T>(domainId: string, pid: number, uid: number, work: () => Promise<T>): Promise<T> {
+    const key = `${domainId}\0${pid}\0${uid}`;
+    const previous = problemReactionGates.get(key) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const chained = previous.then(
+        () => current,
+        () => current,
+    );
+    problemReactionGates.set(key, chained);
+    await previous.catch(() => undefined);
+    try {
+        return await work();
+    } finally {
+        release();
+        if (problemReactionGates.get(key) === chained) problemReactionGates.delete(key);
+    }
+}
+
+async function rollbackProblemReactionStatus(
+    domainId: string,
+    pid: number,
+    uid: number,
+    prev: ProblemReaction | null,
+    next: ProblemReaction | null,
+    cause: unknown,
+): Promise<void> {
+    try {
+        const restored = await document.collStatus.findOneAndUpdate(
+            { domainId, docType: document.TYPE_PROBLEM, docId: pid, uid, reaction: next },
+            { $set: { reaction: prev } },
+            { returnDocument: 'after' },
+        );
+        if (!restored) {
+            logger.error(
+                'Problem reaction status rollback missed CAS domain=%s pid=%d uid=%d prev=%s next=%s stage=rollback result=conflict cause=%o',
+                domainId,
+                pid,
+                uid,
+                prev || 'none',
+                next || 'none',
+                cause,
+            );
+        }
+    } catch (rollbackError) {
+        logger.error(
+            'Problem reaction status rollback failed domain=%s pid=%d uid=%d prev=%s next=%s stage=rollback result=error error=%o cause=%o',
+            domainId,
+            pid,
+            uid,
+            prev || 'none',
+            next || 'none',
+            rollbackError,
+            cause,
+        );
+        throw new AggregateError([cause, rollbackError], `Problem reaction rollback failed for ${domainId}/${pid}/${uid}`);
+    }
+}
 
 interface ManagedNamespaceAuditInput {
     type: string;
@@ -5969,50 +6034,126 @@ export class ProblemModel {
         } catch {
             throw new ValidationError('reaction', null, localizedErrorText`反应无效`);
         }
-        const pdoc = await ProblemModel.get(domainId, pid, [...ProblemModel.PROJECTION_PUBLIC, 'reactions']);
-        if (!pdoc) throw new ProblemNotFoundError(domainId, pid);
-        if (effectiveProblemKind(pdoc) !== 'programming') {
-            throw new ValidationError('reaction', null, localizedErrorText`只有编程题可以反应`);
-        }
-        try {
-            parseStoredProblemReactions(pdoc.reactions);
-        } catch (error) {
-            logger.error('Problem reaction store rejected domain=%s pid=%d uid=%d stage=read result=denied error=%o', domainId, pid, uid, error);
-            throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
-        }
-        const before = await document.setStatus(domainId, document.TYPE_PROBLEM, pid, uid, { reaction: next }, 'before');
-        let prev: ProblemReaction | null;
-        try {
-            prev = parseStoredProblemReactionChoice(before?.reaction);
-        } catch (error) {
-            logger.error('Problem reaction status rejected domain=%s pid=%d uid=%d stage=status result=denied error=%o', domainId, pid, uid, error);
-            throw new ValidationError('reaction', null, localizedErrorText`题目反应数据无效`);
-        }
-        const inc = nextProblemReactionInc(prev, next);
-        let reactions = parseStoredProblemReactions(pdoc.reactions);
-        if (Object.keys(inc).length) {
-            const updated = await document.coll.findOneAndUpdate(
-                { domainId, docType: document.TYPE_PROBLEM, docId: pid },
-                { $inc: inc },
-                { returnDocument: 'after' },
+        return await withProblemReactionGate(domainId, pid, uid, async () => {
+            const pdoc = await ProblemModel.get(domainId, pid, ['docId', 'problemKind', 'reactions'], true);
+            if (!pdoc) throw new ProblemNotFoundError(domainId, pid);
+            if (effectiveProblemKind(pdoc) !== 'programming') {
+                throw new ValidationError('reaction', null, localizedErrorText`只有编程题可以反应`);
+            }
+            let currentReactions: ProblemReactionCounts;
+            try {
+                currentReactions = parseStoredProblemReactions(pdoc.reactions);
+            } catch (error) {
+                logger.error('Problem reaction store rejected domain=%s pid=%d uid=%d stage=read result=denied error=%o', domainId, pid, uid, error);
+                throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
+            }
+            const currentStatus = await document.collStatus.findOne(
+                { domainId, docType: document.TYPE_PROBLEM, docId: pid, uid },
+                { projection: { reaction: 1 }, readConcern: { level: 'majority' }, readPreference: 'primary' },
             );
-            if (!updated) throw new ProblemNotFoundError(domainId, pid);
+            let prev: ProblemReaction | null;
+            try {
+                prev = parseStoredProblemReactionChoice(currentStatus?.reaction);
+            } catch (error) {
+                logger.error(
+                    'Problem reaction status rejected domain=%s pid=%d uid=%d stage=status result=denied error=%o',
+                    domainId,
+                    pid,
+                    uid,
+                    error,
+                );
+                throw new ValidationError('reaction', null, localizedErrorText`题目反应数据无效`);
+            }
+            const inc = nextProblemReactionInc(prev, next);
+            if (!Object.keys(inc).length) {
+                logger.info(
+                    'Problem reaction unchanged domain=%s pid=%d uid=%d prev=%s next=%s stage=set result=noop',
+                    domainId,
+                    pid,
+                    uid,
+                    prev || 'none',
+                    next || 'none',
+                );
+                return { reaction: next, reactions: currentReactions };
+            }
+            const statusFilter = problemReactionStatusFilter(prev);
+            const statusUpdated =
+                prev === null
+                    ? await document.setStatusIfCondition(
+                          domainId,
+                          document.TYPE_PROBLEM,
+                          pid,
+                          uid,
+                          statusFilter as any,
+                          { reaction: next },
+                          'after',
+                      )
+                    : await document.collStatus.findOneAndUpdate(
+                          { domainId, docType: document.TYPE_PROBLEM, docId: pid, uid, ...statusFilter },
+                          { $set: { reaction: next } },
+                          { returnDocument: 'after' },
+                      );
+            if (!statusUpdated) {
+                logger.warn(
+                    'Problem reaction status CAS conflict domain=%s pid=%d uid=%d prev=%s next=%s stage=status-cas result=conflict',
+                    domainId,
+                    pid,
+                    uid,
+                    prev || 'none',
+                    next || 'none',
+                );
+                throw new ValidationError('reaction', null, localizedErrorText`题目反应状态已变更，请重试`);
+            }
+            const decrementGuard = problemReactionDecrementFilter(inc);
+            let updated: ProblemDoc | null;
+            try {
+                updated = await document.coll.findOneAndUpdate(
+                    { domainId, docType: document.TYPE_PROBLEM, docId: pid, ...decrementGuard },
+                    { $inc: inc },
+                    { returnDocument: 'after', projection: { reactions: 1 } },
+                );
+            } catch (error) {
+                await rollbackProblemReactionStatus(domainId, pid, uid, prev, next, error);
+                throw error;
+            }
+            if (!updated) {
+                await rollbackProblemReactionStatus(domainId, pid, uid, prev, next, new Error('problem reaction update missed precondition'));
+                const exists = Object.keys(decrementGuard).length
+                    ? await document.coll.findOne(
+                          { domainId, docType: document.TYPE_PROBLEM, docId: pid },
+                          { projection: { _id: 1 } },
+                      )
+                    : null;
+                if (exists) {
+                    logger.error(
+                        'Problem reaction counter underflow prevented domain=%s pid=%d uid=%d prev=%s next=%s stage=write result=rolled-back',
+                        domainId,
+                        pid,
+                        uid,
+                        prev || 'none',
+                        next || 'none',
+                    );
+                    throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
+                }
+                throw new ProblemNotFoundError(domainId, pid);
+            }
+            let reactions: ProblemReactionCounts;
             try {
                 reactions = parseStoredProblemReactions(updated.reactions);
             } catch (error) {
                 logger.error('Problem reaction store rejected domain=%s pid=%d uid=%d stage=write result=denied error=%o', domainId, pid, uid, error);
                 throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
             }
-        }
-        logger.info(
-            'Problem reaction written domain=%s pid=%d uid=%d prev=%s next=%s stage=set result=ok',
-            domainId,
-            pid,
-            uid,
-            prev || 'none',
-            next || 'none',
-        );
-        return { reaction: next, reactions };
+            logger.info(
+                'Problem reaction written domain=%s pid=%d uid=%d prev=%s next=%s stage=set result=ok',
+                domainId,
+                pid,
+                uid,
+                prev || 'none',
+                next || 'none',
+            );
+            return { reaction: next, reactions };
+        });
     }
 
     static canViewBy(pdoc: ProblemDoc, udoc: User & ProblemAclUser) {

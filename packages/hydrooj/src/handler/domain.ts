@@ -444,10 +444,7 @@ class DomainJoinHandler extends Handler {
             }
         }
         if (this.joinSettings?.group) {
-            const groups = await user.listGroup(target);
-            const entry = groups.find((i) => i.name === this.joinSettings.group);
-            if (!entry) throw new ValidationError('group');
-            await user.updateGroup(target, entry.name, [...entry.uids, this.user._id]);
+            await user.addUserToGroup(target, this.joinSettings.group, this.user._id);
         }
         await Promise.all([
             domain.setUserInDomain(target, this.user._id, {

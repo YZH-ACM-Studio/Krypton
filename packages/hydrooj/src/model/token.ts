@@ -134,6 +134,11 @@ export async function apply(ctx: Context) {
     await ctx.db.ensureIndexes(
         TokenModel.coll,
         { key: { uid: 1, tokenType: 1, updateAt: -1 }, name: 'basic', sparse: true },
+        {
+            key: { sudoUid: 1, tokenType: 1, updateAt: -1 },
+            name: 'sudoSession',
+            partialFilterExpression: { sudoUid: { $exists: true } },
+        },
         { key: { expireAt: -1 }, name: 'expire', expireAfterSeconds: 0 },
     );
 }

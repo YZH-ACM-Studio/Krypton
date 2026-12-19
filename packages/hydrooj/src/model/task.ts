@@ -271,6 +271,7 @@ export async function apply(ctx: Context) {
         { name: 'task', key: { type: 1, subType: 1, priority: -1 } },
         { name: 'taskTypePriority', key: { type: 1, priority: -1 } },
         { name: 'taskDomainRid', key: { domainId: 1, rid: 1 } },
+        { name: 'taskRid', key: { rid: 1 }, partialFilterExpression: { rid: { $exists: true } } },
     );
 }
 

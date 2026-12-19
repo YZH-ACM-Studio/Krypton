@@ -53,3 +53,19 @@ export function nextProblemReactionInc(prev: ProblemReaction | null, next: Probl
     if (next) inc[`reactions.${next}`] = 1;
     return inc;
 }
+
+export function problemReactionDecrementFilter(inc: Readonly<Record<string, number>>): Record<string, { $gte: number }> {
+    const filter: Record<string, { $gte: number }> = {};
+    for (const [key, delta] of Object.entries(inc)) {
+        if (typeof delta !== 'number' || !Number.isSafeInteger(delta)) {
+            throw new TypeError(`reaction delta for ${key} must be an integer`);
+        }
+        if (delta < 0) filter[key] = { $gte: -delta };
+    }
+    return filter;
+}
+
+export function problemReactionStatusFilter(prev: ProblemReaction | null): Record<string, unknown> {
+    if (prev !== null) return { reaction: prev };
+    return { $or: [{ reaction: { $exists: false } }, { reaction: null }, { reaction: '' }] };
+}

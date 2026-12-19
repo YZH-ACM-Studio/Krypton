@@ -130,6 +130,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
     const submittedLang = raw.lang;
     const submittedPaperKey = raw.paperKey;
     const participant = `u:${uid}`;
+    let freshlyInserted = false;
     const rid = await withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
         const existing = await record.coll.findOne({ domainId, uid, 'setPractice.tid': tid, 'setPractice.operationId': operationId });
         if (existing) {
@@ -150,6 +151,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
         await handler.limitRate('add_record', 60, SystemModel.get('limit.submission'));
         const id = await record.add(domainId, pid, uid, lang, code, false, { type: 'judge',
             setPractice: { tid, paperKey: paper.key, operationId, kind: fact.kind, judged: fact.judged } });
+        freshlyInserted = true;
         logger.info('accepted domain=%s tid=%s uid=%d paper=%s pid=%d rid=%s revision=%d', domainId, tid, uid, paper.key, pid, id,
             tdoc.setConfig?.revision ?? tdoc.legacyDeadline.revision);
         return id;
@@ -170,7 +172,11 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
             if (!counted.matchedCount) throw new Error('set_practice_problem_counter_missing');
             await domain.collUser.updateOne(userKey, increment, { upsert: true });
             deleteUserCache(handler.user);
-            if (!rdoc.judgeAt && rdoc.status === STATUS.STATUS_WAITING && !await task.coll.findOne({ rid: rdoc._id }, { projection: { _id: 1 } })) {
+            if (
+                !rdoc.judgeAt
+                && rdoc.status === STATUS.STATUS_WAITING
+                && (freshlyInserted || !await task.coll.findOne({ rid: rdoc._id }, { projection: { _id: 1 } }))
+            ) {
                 await record.judge(domainId, rdoc, await record.submissionPriority(uid), {}, { type: 'judge' });
             }
             await record.coll.updateOne({ domainId, _id: rdoc._id }, { $set: { 'setPractice.queued': true } });

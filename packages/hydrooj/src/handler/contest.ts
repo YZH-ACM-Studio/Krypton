@@ -1646,12 +1646,27 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
             );
         }
         if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
-            this.response.body.rdocs = await Promise.all(this.response.body.rdocs.map((rdoc) => contest.applyProjection(this.tdoc, rdoc, this.user)));
-            for (const key in this.response.body.rdict) {
-                this.response.body.rdict[key] = await contest.applyProjection(this.tdoc, this.response.body.rdict[key], this.user);
-            }
-            for (const key in this.response.body.psdict) {
-                this.response.body.psdict[key] = await contest.applyProjection(this.tdoc, this.response.body.psdict[key], this.user);
+            const rdocs: any[] = this.response.body.rdocs || [];
+            const rdictKeys = Object.keys(this.response.body.rdict || {});
+            const psdictKeys = Object.keys(this.response.body.psdict || {});
+            const combined = [
+                ...rdocs,
+                ...rdictKeys.map((key) => this.response.body.rdict[key]),
+                ...psdictKeys.map((key) => this.response.body.psdict[key]),
+            ];
+            if (combined.length) {
+                const projected = typeof contest.applyProjectionBatch === 'function'
+                    ? await contest.applyProjectionBatch(this.tdoc, combined, this.user)
+                    : await Promise.all(combined.map((item) => contest.applyProjection(this.tdoc, item, this.user)));
+                let offset = 0;
+                this.response.body.rdocs = projected.slice(offset, offset + rdocs.length);
+                offset += rdocs.length;
+                for (const key of rdictKeys) {
+                    this.response.body.rdict[key] = projected[offset++];
+                }
+                for (const key of psdictKeys) {
+                    this.response.body.psdict[key] = projected[offset++];
+                }
             }
         }
     }

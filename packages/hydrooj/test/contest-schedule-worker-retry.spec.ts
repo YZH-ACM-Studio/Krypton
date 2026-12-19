@@ -6,7 +6,10 @@ const Module = require('module');
 describe('contest schedule worker retry claim', () => {
     it('atomically upgrades and retains a legacy unhide task before running its handler', async () => {
         const workerPath = require.resolve('../src/service/worker.ts');
+        const schedulePath = require.resolve('../src/model/schedule.ts');
         const originalLoad = Module._load;
+        const savedCi = process.env.CI;
+        delete process.env.CI;
         const legacyTask = {
             _id: 'legacy-task',
             type: 'schedule',
@@ -19,6 +22,9 @@ describe('contest schedule worker retry claim', () => {
         let claimArgs: any[] = [];
         let deleteCalls = 0;
         const collection = {
+            async findOne() {
+                return null;
+            },
             async findOneAndUpdate(...args: any[]) {
                 claimArgs = args;
                 return legacyTask;
@@ -40,11 +46,20 @@ describe('contest schedule worker retry claim', () => {
             if (parent?.filename === workerPath && request === './db') {
                 return { __esModule: true, default: { collection: () => collection } };
             }
+            if (parent?.filename === schedulePath) {
+                if (request === '../service/db') return { __esModule: true, default: { collection: () => collection } };
+                if (request === './domain') return { __esModule: true, default: { coll: {} } };
+                if (request === './record') return { __esModule: true, default: { coll: {} } };
+                if (request === '../service/worker') return {};
+            }
             return originalLoad.call(this, request, parent, isMain);
         };
 
         try {
+            (global as any).Hydro ||= { model: {}, ui: {}, module: {}, script: {}, locale: {} };
+            (global as any).Hydro.model ||= {};
             delete require.cache[workerPath];
+            delete require.cache[schedulePath];
             const WorkerService = require(workerPath).default;
             const worker = new WorkerService({ logger: { debug: () => undefined } });
             worker.handlers = { contest: async () => undefined };
@@ -62,6 +77,9 @@ describe('contest schedule worker retry claim', () => {
         } finally {
             Module._load = originalLoad;
             delete require.cache[workerPath];
+            delete require.cache[schedulePath];
+            if (savedCi === undefined) delete process.env.CI;
+            else process.env.CI = savedCi;
         }
     });
 });

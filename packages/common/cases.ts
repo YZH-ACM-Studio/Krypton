@@ -1,5 +1,28 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { findFileSync, parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { CompilableSource, ProblemConfigFile } from './types';
+
+let builtinCheckerMap: ReadonlyMap<string, string> | null = null;
+
+function getBuiltinCheckerMap(): ReadonlyMap<string, string> {
+    if (builtinCheckerMap) return builtinCheckerMap;
+    const entries = new Map<string, string>();
+    const dir = findFileSync('@hydrooj/hydrojudge/vendor/testlib/checkers', false);
+    if (dir) {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (!entry.name.endsWith('.cpp')) continue;
+            const fullPath = path.resolve(dir, entry.name);
+            if (!entry.isFile() && (!entry.isSymbolicLink() || !fs.statSync(fullPath).isFile())) continue;
+            const checkerName = entry.name.slice(0, -4);
+            if (checkerName && !checkerName.includes('.') && !checkerName.includes('/') && !checkerName.includes('\\')) {
+                entries.set(checkerName, fullPath);
+            }
+        }
+    }
+    builtinCheckerMap = entries;
+    return builtinCheckerMap;
+}
 
 export function isProblemConfigFilename(name: string): boolean {
     return /^config\.ya?ml$/i.test(name);
@@ -11,8 +34,11 @@ export function selectProblemConfigFilename(names: readonly string[], conflict: 
     return configs[0];
 }
 
-export function builtinCheckerPath(name: string) {
-    return name.includes('.') ? null : findFileSync(`@hydrooj/hydrojudge/vendor/testlib/checkers/${name}.cpp`, false);
+export function builtinCheckerPath(name: string): string | null {
+    if (typeof name !== 'string' || !name || name.includes('.') || name.includes('/') || name.includes('\\')) {
+        return null;
+    }
+    return getBuiltinCheckerMap().get(name) ?? null;
 }
 
 export function sourceLanguageIds(file: string): string[] {

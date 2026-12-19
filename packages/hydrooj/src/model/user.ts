@@ -1,7 +1,7 @@
 import { escapeRegExp, omit, pick, uniq } from 'lodash';
 import { LRUCache } from 'lru-cache';
 import { Collection, Filter, ObjectId } from 'mongodb';
-import { LoginError, UserAlreadyExistError, UserNotFoundError } from '../error';
+import { AccountStateConflictError, localizedErrorText, LoginError, UserAlreadyExistError, UserNotFoundError, ValidationError } from '../error';
 import { Authenticator, BaseUserDict, FileInfo, GDoc, OwnerInfo, Udict, Udoc, VUdoc } from '../interface';
 import avatar from '../lib/avatar';
 import pwhash from '../lib/hash.hydro';
@@ -11,7 +11,7 @@ import bus from '../service/bus';
 import db from '../service/db';
 import { Value } from '../typeutils';
 import { ArgMethod, buildProjection, randomstring, sleep } from '../utils';
-import { PERM, PRIV } from './builtin';
+import { BUILTIN_ROLES, PERM, PRIV } from './builtin';
 import domain from './domain';
 import * as setting from './setting';
 import system from './system';
@@ -220,6 +220,114 @@ function cacheInitializedUser(udoc: Udoc, dudoc, res: User) {
     return res;
 }
 
+async function loadUsersByIds(domainId: string, uids: readonly number[]): Promise<Map<number, User | null>> {
+    const resolved = new Map<number, User | null>();
+    if (!uids.length) return resolved;
+
+    let pending: number[] = [];
+    for (const uid of uniq(uids)) {
+        const cached = cache.get(`id/${uid}/${domainId}`);
+        if (cached) resolved.set(uid, cached);
+        else pending.push(uid);
+    }
+
+    for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
+        if (attempt > 0) {
+            const stillMissing: number[] = [];
+            for (const uid of pending) {
+                const cached = cache.get(`id/${uid}/${domainId}`);
+                if (cached) resolved.set(uid, cached);
+                else stillMissing.push(uid);
+            }
+            pending = stillMissing;
+            if (!pending.length) break;
+        }
+
+        const snapshots = new Map<number, string>();
+        for (const uid of pending) {
+            snapshots.set(uid, cacheGeneration.snapshot(`id/${uid}`, domainId));
+        }
+
+        const pendingSet = new Set(pending);
+        const regularUids = pending.filter((uid) => uid >= -999);
+        const virtualUids = pending.filter((uid) => uid < -999);
+
+        const [udocs, vudocs, dudocs, groupDocs] = await Promise.all([
+            regularUids.length ? coll.find({ _id: { $in: regularUids } }).toArray() : Promise.resolve([]),
+            virtualUids.length ? collV.find({ _id: { $in: virtualUids } }).toArray() : Promise.resolve([]),
+            domain.getDomainUserMulti(domainId, pending).toArray(),
+            collGroup.find({ domainId, uids: { $in: pending } }).toArray(),
+        ]);
+
+        const allUdocs: Udoc[] = [...udocs, ...vudocs];
+        const ddoc = allUdocs.length ? await domain.get(domainId) : null;
+
+        const dudocByUid = new Map<number, any>();
+        for (const dudoc of dudocs) dudocByUid.set(dudoc.uid, dudoc);
+
+        const groupNamesByUid = new Map<number, string[]>();
+        for (const group of groupDocs) {
+            if (!Array.isArray(group.uids)) continue;
+            const seenInGroup = new Set<number>();
+            for (const memberUid of group.uids) {
+                if (!pendingSet.has(memberUid) || seenInGroup.has(memberUid)) continue;
+                seenInGroup.add(memberUid);
+                let names = groupNamesByUid.get(memberUid);
+                if (!names) {
+                    names = [];
+                    groupNamesByUid.set(memberUid, names);
+                }
+                names.push(group.name);
+            }
+        }
+
+        const loadedByUid = new Map<number, { udoc: Udoc; dudoc: any; initialized: User }>();
+        await Promise.all(
+            allUdocs.map(async (udoc) => {
+                const rawDudoc = dudocByUid.get(udoc._id);
+                const dudoc: any = rawDudoc ? { ...rawDudoc, domainId: rawDudoc.domainId || domainId } : { domainId, uid: udoc._id };
+                if (!(udoc.priv & PRIV.PRIV_USER_PROFILE)) dudoc.role = 'guest';
+                if (!dudoc.join && !(udoc.priv & PRIV.PRIV_VIEW_ALL_DOMAIN)) dudoc.role = 'guest';
+                if (udoc.priv & PRIV.PRIV_MANAGE_ALL_DOMAIN) dudoc.role = 'root';
+                dudoc.role ||= 'default';
+                dudoc.perm =
+                    dudoc.role === 'root'
+                        ? BUILTIN_ROLES.root
+                        : ddoc?.roles?.[dudoc.role]
+                          ? BigInt(ddoc.roles[dudoc.role])
+                          : BUILTIN_ROLES[dudoc.role];
+                const groupNames = [...(groupNamesByUid.get(udoc._id) || [])];
+                if (udoc._id) groupNames.push(udoc._id.toString());
+                dudoc.group = groupNames;
+                const initialized = await initializeUser(udoc, dudoc, PERM.PERM_ALL);
+                loadedByUid.set(udoc._id, { udoc, dudoc, initialized });
+            }),
+        );
+
+        const nextPending: number[] = [];
+        for (const uid of pending) {
+            if (snapshots.get(uid) !== cacheGeneration.snapshot(`id/${uid}`, domainId)) {
+                nextPending.push(uid);
+                continue;
+            }
+            const entry = loadedByUid.get(uid);
+            if (entry) {
+                cacheInitializedUser(entry.udoc, entry.dudoc, entry.initialized);
+                resolved.set(uid, entry.initialized);
+            } else {
+                resolved.set(uid, null);
+            }
+        }
+        pending = nextPending;
+    }
+
+    if (pending.length) {
+        throw new AccountStateConflictError(localizedErrorText`用户资料在读取期间发生变化，请重试`);
+    }
+
+    return resolved;
+}
+
 class UserModel {
     static coll = coll;
     static collGroup = collGroup;
@@ -267,12 +375,12 @@ class UserModel {
     }
 
     static async getList(domainId: string, uids: number[]): Promise<Udict> {
+        const uniqueUids = uniq(uids);
+        const loaded = await loadUsersByIds(domainId, uniqueUids);
         const r: Udict = {};
-        await Promise.all(
-            uniq(uids).map(async (uid) => {
-                r[uid] = (await UserModel.getById(domainId, uid)) || new User(UserModel.defaultUser, {});
-            }),
-        );
+        for (const uid of uniqueUids) {
+            r[uid] = loaded.get(uid) || new User(UserModel.defaultUser, {});
+        }
         return r;
     }
 
@@ -512,10 +620,13 @@ class UserModel {
     @ArgMethod
     static async getPrefixList(domainId: string, prefix: string, limit: number = 50) {
         const $regex = `^${escapeRegExp(prefix.toLowerCase())}`;
-        const udocs = await coll.find({ unameLower: { $regex } }).limit(limit).project({ _id: 1 }).toArray();
-        const dudocs = await domain.getMultiUserInDomain(domainId, { displayName: { $regex } }).limit(limit).project({ uid: 1 }).toArray();
+        const [udocs, dudocs] = await Promise.all([
+            coll.find({ unameLower: { $regex } }).limit(limit).project({ _id: 1 }).toArray(),
+            domain.getMultiUserInDomain(domainId, { displayName: { $regex } }).limit(limit).project({ uid: 1 }).toArray(),
+        ]);
         const uids = uniq([...udocs.map(({ _id }) => _id), ...dudocs.map(({ uid }) => uid)]);
-        return await Promise.all(uids.map((_id) => UserModel.getById(domainId, _id)));
+        const loaded = await loadUsersByIds(domainId, uids);
+        return uids.map((_id) => loaded.get(_id) ?? null);
     }
 
     @ArgMethod
@@ -573,6 +684,22 @@ class UserModel {
     static async updateGroup(domainId: string, name: string, uids: number[]) {
         const res = await collGroup.updateOne({ domainId, name }, { $set: { uids } }, { upsert: true });
         deleteUserCache(domainId);
+        return res;
+    }
+
+    static async addUserToGroup(domainId: string, name: string, uid: number) {
+        const res = await collGroup.updateOne({ domainId, name }, { $addToSet: { uids: uid } });
+        if (res.matchedCount === 0) throw new ValidationError('group');
+        if (res.modifiedCount > 0) {
+            const cachedUdoc = cache.get(`id/${uid}/${domainId}`)?._udoc;
+            const udoc =
+                cachedUdoc ||
+                (await (uid < -999 ? collV : coll).findOne(
+                    { _id: uid },
+                    { projection: { _id: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1 } },
+                ));
+            deleteUserCache(udoc || domainId);
+        }
         return res;
     }
 }

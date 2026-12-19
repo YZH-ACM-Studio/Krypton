@@ -423,7 +423,8 @@ export async function setStatusIfCondition<T extends keyof DocStatusType>(
     try {
         return await collStatus.findOneAndUpdate({ domainId, docType, docId, uid, ...filter }, { $set: args }, { upsert: true, returnDocument });
     } catch (e) {
-        return false;
+        if ((e as { code?: unknown })?.code === 11000) return false;
+        throw e;
     }
 }
 

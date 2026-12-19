@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, roundPersonalEnd, type SetPurpose, type SetSettings } from '@hydrooj/common';
+import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, roundPersonalEnd, type SetProblemFact, type SetPurpose, type SetSettings } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -2480,51 +2480,188 @@ export function getMultiClarification(domainId: string, tid: ObjectId, owner?: n
         .toArray();
 }
 
-export async function applyProjection(tdoc: Tdoc, rdoc: RecordDoc, udoc: User): Promise<RecordDoc> {
+export interface ApplyProjectionPreloaded {
+    records?: ReadonlyMap<string, Partial<RecordDoc> | null>;
+    problemFacts?: ReadonlyMap<number, SetProblemFact>;
+    rounds?: ReadonlyMap<string, import('./set-round').RoundDoc | null>;
+    now?: Date;
+}
+
+export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
+    tdoc: Tdoc,
+    items: readonly T[],
+    udoc: User,
+    preloaded?: ApplyProjectionPreloaded,
+): Promise<T[]> {
     const config = storedSetConfigOrNull(tdoc);
     if (!config) {
         if (!RULES[tdoc.rule]) throw new ValidationError('rule');
-        return RULES[tdoc.rule].applyProjection(tdoc, rdoc, udoc);
+        return items.map((item) => RULES[tdoc.rule].applyProjection(tdoc, item, udoc) as T);
     }
-    if (udoc.own(tdoc) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST)) return rdoc;
-    const output = { ...rdoc };
-    delete output.scoreCancellation;
-    delete output.setCodeOperation;
-    delete output.setAutoSaveId;
-    delete output.setAutoSaveHash;
-    // Problem-status entries contain a rid, while record lists include the round binding directly.
-    const rid = (rdoc as RecordDoc & { rid?: ObjectId }).rid;
-    const canonical = rdoc.setRoundId ? rdoc : rid instanceof ObjectId ? await RecordModel.get(tdoc.domainId, rid) : rdoc;
-    let visible = { score: false, verdict: false, details: false };
-    if (canonical?.pid) {
-        if (canonical.contest && !canonical.contest.equals(tdoc.docId)) throw new ValidationError('contest');
-        const pdoc = await problem.get(tdoc.domainId, canonical.pid, ['problemKind', 'config'], true);
-        if (!pdoc) throw new ValidationError('pid');
-        const fact = setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) });
-        const round = canonical.setRoundId ? await db.collection<import('./set-round').RoundDoc>('contest.rounds').findOne({
-            _id: canonical.setRoundId, domainId: tdoc.domainId, tid: tdoc.docId,
-            participantKey: canonical.contestTeamId ? `t:${canonical.contestTeamId.toHexString()}` : `u:${canonical.uid}`,
-        }) : null;
-        if (canonical.setRoundId && !round) throw new ValidationError('round');
-        const now = new Date();
-        const deadline = round ? roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt) : null;
-        const closedAt = round?.closedAt ?? (deadline && deadline <= now ? deadline : null);
-        visible = getSetResultVisibility(config.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: closedAt });
-    }
-    if (!visible.score) delete output.score;
-    if (!visible.verdict) {
-        delete output.status;
-        if (visible.score) output.judging = [STATUS.STATUS_WAITING, STATUS.STATUS_FETCHED, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING].includes(rdoc.status);
-    }
-    if (!visible.details) {
-        for (const field of ['time', 'memory', 'progress', 'subtasks', 'judgeAt', 'judger', 'accept', 'penalty', 'real', 'penaltyScore', 'naccept', 'npending', 'manualGrade']) {
-            delete output[field];
+    if (udoc.own(tdoc) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST)) return [...items];
+    if (!items.length) return [];
+
+    const recordsById = new Map<string, Partial<RecordDoc> | null>(preloaded?.records ?? []);
+    const missingRidsByHex = new Map<string, ObjectId>();
+    for (const item of items) {
+        if (item?.setRoundId) continue;
+        const rid = (item as RecordDoc & { rid?: ObjectId })?.rid;
+        if (rid instanceof ObjectId) {
+            const hex = rid.toHexString();
+            if (!recordsById.has(hex) && !missingRidsByHex.has(hex)) {
+                missingRidsByHex.set(hex, rid);
+            }
         }
-        output.testCases = [];
-        output.judgeTexts = [];
-        output.compilerTexts = [];
     }
-    return output;
+    if (missingRidsByHex.size) {
+        const missingRids = [...missingRidsByHex.values()];
+        if (typeof RecordModel.getList === 'function') {
+            const fetched = await RecordModel.getList(
+                tdoc.domainId,
+                missingRids,
+                ['_id', 'pid', 'contest', 'setRoundId', 'contestTeamId', 'uid'],
+            );
+            for (const hex of missingRidsByHex.keys()) {
+                recordsById.set(hex, fetched[hex] ?? null);
+            }
+        } else {
+            const fetched = await Promise.all(
+                missingRids.map(async (rid) => [rid.toHexString(), await RecordModel.get(tdoc.domainId, rid)] as const),
+            );
+            for (const [hex, doc] of fetched) recordsById.set(hex, doc ?? null);
+        }
+    }
+
+    const canonicals: Array<Partial<RecordDoc> | null> = [];
+    const problemFacts = new Map<number, SetProblemFact>(preloaded?.problemFacts ?? []);
+    const roundsById = new Map<string, import('./set-round').RoundDoc | null>(preloaded?.rounds ?? []);
+    const missingPids = new Set<number>();
+    const missingRoundIdsByHex = new Map<string, ObjectId>();
+
+    for (const item of items) {
+        const rid = (item as RecordDoc & { rid?: ObjectId })?.rid;
+        const canonical: Partial<RecordDoc> | null = item?.setRoundId
+            ? item
+            : rid instanceof ObjectId
+              ? (recordsById.get(rid.toHexString()) ?? null)
+              : item;
+        canonicals.push(canonical);
+        if (!canonical?.pid) continue;
+        if (canonical.contest && !canonical.contest.equals(tdoc.docId)) {
+            throw new ValidationError('contest');
+        }
+        if (!problemFacts.has(canonical.pid)) missingPids.add(canonical.pid);
+        if (canonical.setRoundId) {
+            const roundHex = canonical.setRoundId.toHexString();
+            if (!roundsById.has(roundHex) && !missingRoundIdsByHex.has(roundHex)) {
+                missingRoundIdsByHex.set(roundHex, canonical.setRoundId);
+            }
+        }
+    }
+
+    const [loadedFacts, loadedRounds] = await Promise.all([
+        missingPids.size ? loadSetProblemFacts(problem, tdoc.domainId, [...missingPids]) : Promise.resolve(null),
+        missingRoundIdsByHex.size
+            ? db
+                  .collection<import('./set-round').RoundDoc>('contest.rounds')
+                  .find({
+                      _id: { $in: [...missingRoundIdsByHex.values()] },
+                      domainId: tdoc.domainId,
+                      tid: tdoc.docId,
+                  })
+                  .toArray()
+            : Promise.resolve([]),
+    ]);
+    if (loadedFacts) {
+        for (const [pid, fact] of loadedFacts) problemFacts.set(pid, fact);
+    }
+    if (missingRoundIdsByHex.size) {
+        for (const round of loadedRounds) {
+            roundsById.set(round._id.toHexString(), round);
+        }
+        for (const hex of missingRoundIdsByHex.keys()) {
+            if (!roundsById.has(hex)) roundsById.set(hex, null);
+        }
+    }
+
+    const now = preloaded?.now ?? new Date();
+    return items.map((rdoc, index) => {
+        const output = { ...rdoc };
+        delete output.scoreCancellation;
+        delete output.setCodeOperation;
+        delete output.setAutoSaveId;
+        delete output.setAutoSaveHash;
+        const canonical = canonicals[index];
+        let visible = { score: false, verdict: false, details: false };
+        if (canonical?.pid) {
+            const fact = problemFacts.get(canonical.pid);
+            if (!fact) throw new ValidationError('pid');
+            let round: import('./set-round').RoundDoc | null = null;
+            if (canonical.setRoundId) {
+                const expectedParticipantKey = canonical.contestTeamId
+                    ? `t:${canonical.contestTeamId.toHexString()}`
+                    : `u:${canonical.uid}`;
+                const candidate = roundsById.get(canonical.setRoundId.toHexString()) ?? null;
+                if (
+                    !candidate
+                    || candidate.domainId !== tdoc.domainId
+                    || !candidate.tid.equals(tdoc.docId)
+                    || candidate.participantKey !== expectedParticipantKey
+                ) {
+                    throw new ValidationError('round');
+                }
+                round = candidate;
+            }
+            const deadline = round ? roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt) : null;
+            const closedAt = round?.closedAt ?? (deadline && deadline <= now ? deadline : null);
+            visible = getSetResultVisibility(config.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: closedAt });
+        }
+        if (!visible.score) delete output.score;
+        if (!visible.verdict) {
+            delete output.status;
+            if (visible.score) {
+                output.judging = [
+                    STATUS.STATUS_WAITING,
+                    STATUS.STATUS_FETCHED,
+                    STATUS.STATUS_COMPILING,
+                    STATUS.STATUS_JUDGING,
+                ].includes(rdoc.status);
+            }
+        }
+        if (!visible.details) {
+            for (const field of [
+                'time',
+                'memory',
+                'progress',
+                'subtasks',
+                'judgeAt',
+                'judger',
+                'accept',
+                'penalty',
+                'real',
+                'penaltyScore',
+                'naccept',
+                'npending',
+                'manualGrade',
+            ]) {
+                delete output[field];
+            }
+            output.testCases = [];
+            output.judgeTexts = [];
+            output.compilerTexts = [];
+        }
+        return output;
+    });
+}
+
+export async function applyProjection(
+    tdoc: Tdoc,
+    rdoc: RecordDoc,
+    udoc: User,
+    preloaded?: ApplyProjectionPreloaded,
+): Promise<RecordDoc> {
+    const [projected] = await applyProjectionBatch(tdoc, [rdoc], udoc, preloaded);
+    return projected;
 }
 
 /** Database status filters must not become an oracle for a concealed verdict. */
@@ -2719,6 +2856,7 @@ global.Hydro.model.contest = {
     isInLockoutWindow,
     hasParticipantScope,
     applyProjection,
+    applyProjectionBatch,
     canFilterRecordStatus,
     statusText,
     addPrintTask,

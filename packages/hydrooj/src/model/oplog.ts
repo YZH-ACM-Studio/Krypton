@@ -1,5 +1,6 @@
 import { cloneDeep } from 'lodash';
 import { ObjectId } from 'mongodb';
+import type { Context } from '../context';
 import { OplogDoc } from '../interface';
 import { isCredentialSecretKey } from '../lib/credential-sanitizer';
 import bus from '../service/bus';
@@ -67,7 +68,44 @@ export async function get(id: ObjectId) {
     return await coll.findOne({ _id: id });
 }
 
+export async function apply(ctx?: Context) {
+    await (ctx?.db || db).ensureIndexes(
+        coll,
+        {
+            key: { type: 1, uid: 1, time: -1 },
+            name: 'typeUidTime',
+            partialFilterExpression: { uid: { $exists: true } },
+        },
+        {
+            key: { targetUid: 1, time: -1, type: 1 },
+            name: 'targetUidTime',
+            partialFilterExpression: { targetUid: { $exists: true } },
+        },
+        {
+            key: { targetUids: 1, time: -1, type: 1 },
+            name: 'targetUidsTime',
+            partialFilterExpression: { targetUids: { $exists: true } },
+        },
+        {
+            key: { domainId: 1, namespaceId: 1, time: -1, _id: -1 },
+            name: 'domainNamespaceTime',
+            partialFilterExpression: { namespaceId: { $exists: true } },
+        },
+        {
+            key: { domainId: 1, rid: 1, type: 1 },
+            name: 'domainRidType',
+            partialFilterExpression: { rid: { $exists: true } },
+        },
+        {
+            key: { domainId: 1, batchId: 1, type: 1 },
+            name: 'domainBatchType',
+            partialFilterExpression: { batchId: { $exists: true } },
+        },
+    );
+}
+
 global.Hydro.model.oplog = {
+    apply,
     coll,
     add,
     get,

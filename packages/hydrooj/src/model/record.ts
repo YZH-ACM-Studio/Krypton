@@ -195,6 +195,7 @@ export default class RecordModel {
         priority = 0,
         config: ProblemConfigFile = {},
         meta: Partial<JudgeMeta> = {},
+        options: { skipDeleteExistingTask?: boolean } = {},
     ) {
         let rdocs: RecordDoc[];
         const _rids = rids instanceof Array ? rids : rids instanceof ObjectId ? [rids] : [rids._id];
@@ -206,8 +207,11 @@ export default class RecordModel {
         const contexts = await RecordModel.preflightJudgeRecords(domainId, rdocs, meta);
         const insertedIds: Record<number, ObjectId> = {};
         let insertedIndex = 0;
+        const skipDeleteExistingTask = options.skipDeleteExistingTask === true && !meta?.rejudge;
         for (const { rdocs: group, pdoc, source, judgeConfig } of contexts) {
-            await task.deleteMany({ rid: { $in: group.map((rdoc) => rdoc._id) } });
+            if (!skipDeleteExistingTask) {
+                await task.deleteMany({ rid: { $in: group.map((rdoc) => rdoc._id) } });
+            }
             const taskMeta = { ...meta, problemOwner: pdoc.owner };
             const ddoc = await DomainModel.get(pdoc.domainId);
             const inserted = await task.addMany(
@@ -457,10 +461,17 @@ export default class RecordModel {
         if (addTask) {
             const priority = preparedPriority ?? await RecordModel.submissionPriority(uid, basePriority);
             try {
-                const queued = await RecordModel.judge(domainId, data, priority, isContest ? { detail: false } : {}, {
-                    type: args.type,
-                    rejudge: data.rejudged,
-                });
+                const queued = await RecordModel.judge(
+                    domainId,
+                    data,
+                    priority,
+                    isContest ? { detail: false } : {},
+                    {
+                        type: args.type,
+                        rejudge: data.rejudged,
+                    },
+                    { skipDeleteExistingTask: !data.rejudged },
+                );
                 if (preparedPriority !== undefined && !queued?.[0]) throw new Error('Judge task receipt missing');
             } catch (error) {
                 logger.error('Judge enqueue failed domain=%s pid=%d uid=%d rid=%s error=%o', domainId, pid, uid, data._id, error);

@@ -567,6 +567,7 @@ interface ProfileMindmapNode {
     parentId?: unknown;
     topic?: unknown;
     courseVisibility?: unknown;
+    problemIds?: unknown;
 }
 
 function profileNodeId(value: unknown): string {
@@ -625,7 +626,7 @@ class UserDetailHandler extends Handler {
                     domainId,
                     psdocs.map((i) => i.docId),
                     this.user,
-                    [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'knowledgeMapId'],
+                    [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'knowledgeMapId', 'managedAuthoring'],
                     false,
                     true,
                 ),
@@ -686,7 +687,14 @@ class UserDetailHandler extends Handler {
         const mindmap = (global as any).Hydro?.model?.mindmap;
         if (this.user.hasPerm(PERM.PERM_VIEW_PROBLEM) && mindmap?.listPublicMaps && mindmap.getPublicSnapshot) {
             const maps = await mindmap.listPublicMaps();
-            const publicNodes: Array<{ id: string; title: string; href?: string; subtitle?: string; knowledgeMapId?: string }> = [];
+            const publicNodes: Array<{
+                id: string;
+                title: string;
+                href?: string;
+                subtitle?: string;
+                knowledgeMapId?: string;
+                problemIds?: unknown;
+            }> = [];
             for (const map of maps) {
                 const snapshot = await mindmap.getPublicSnapshot(map._id);
                 if (!snapshot) continue;
@@ -718,11 +726,15 @@ class UserDetailHandler extends Handler {
                         href: `/mindmap?course=${courseId}`,
                         knowledgeMapId: mapId,
                         subtitle: maps.length > 1 && mapTitle && mapTitle !== topic ? mapTitle : undefined,
+                        ...(node.problemIds !== undefined ? { problemIds: node.problemIds } : {}),
                     });
                 }
             }
             knowledgeNodeCompletions = knowledgeNodeCompletionCounts({ problems: pdocs, publicNodes });
         }
+        // `managedAuthoring` is read only to compute canonical mindmap completions.
+        // Strip internal authoring workflow state before exposing `pdocs` on the public profile.
+        for (const pdoc of pdocs) delete pdoc.managedAuthoring;
         const tsdocs = await ContestModel.getMultiStatus(domainId, { uid, attend: { $exists: true } })
             .project({ docId: 1 })
             .toArray();

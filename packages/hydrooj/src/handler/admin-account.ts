@@ -510,8 +510,16 @@ async function listAccountRows(handler: Handler, query: ListQuery): Promise<{ ro
     return { rows, bindingAvailable: true };
 }
 
-async function getAccountDetail(handler: Handler, uid: number) {
+async function getAccountDetail(
+    handler: Handler,
+    uid: number,
+    preloadedDomains?: Array<{ _id: string; name?: string }>,
+) {
     const raw = await getTarget(uid);
+    const allDomains =
+        preloadedDomains ??
+        (await domain.getMulti({}).project<{ _id: string; name?: string }>({ _id: 1, name: 1 }).sort({ _id: 1 }).toArray());
+    const allDomainIds = allDomains.map((doc) => doc._id);
     const [
         systemUser,
         sessions,
@@ -531,10 +539,12 @@ async function getAccountDetail(handler: Handler, uid: number) {
         handler.ctx.oauth.list(uid),
         listAuthTokens({ uid }),
         domain.collUser.find({ uid, join: true }, { projection: { domainId: 1, role: 1, join: 1 } }).toArray(),
-        user.collGroup
-            .find({ uids: uid }, { projection: { domainId: 1, name: 1 } })
-            .sort({ domainId: 1, name: 1 })
-            .toArray(),
+        allDomainIds.length
+            ? user.collGroup
+                  .find({ domainId: { $in: allDomainIds }, uids: uid }, { projection: { domainId: 1, name: 1 } })
+                  .sort({ domainId: 1, name: 1 })
+                  .toArray()
+            : Promise.resolve([]),
         studentDirectory().findStudentsByUserIds('system', [uid]),
         RecordModel.coll.countDocuments({ domainId: 'system', contest: { $exists: false }, uid }),
         RecordModel.coll.countDocuments({ domainId: 'system', contest: { $exists: false }, uid, status: STATUS.STATUS_ACCEPTED }),
@@ -569,14 +579,7 @@ async function getAccountDetail(handler: Handler, uid: number) {
             .limit(50)
             .toArray(),
     ]);
-    const domainIds = memberships.map((membership) => membership.domainId);
-    const domainDocs = domainIds.length
-        ? await domain
-              .getMulti({ _id: { $in: domainIds } })
-              .project({ _id: 1, name: 1 })
-              .toArray()
-        : [];
-    const domainNames = new Map(domainDocs.map((doc) => [doc._id, doc.name]));
+    const domainNames = new Map(allDomains.map((doc) => [doc._id, doc.name]));
     const summary = safeUserSummary(raw, systemUser?.displayName || '');
     return {
         account: {
@@ -647,8 +650,14 @@ async function getAccountDetail(handler: Handler, uid: number) {
     };
 }
 
-async function listAdminMetadata(groupDomain: string, roleDomain: string) {
-    const domains = await domain.getMulti({}).project({ _id: 1, name: 1 }).sort({ _id: 1 }).toArray();
+async function listAdminMetadata(
+    groupDomain: string,
+    roleDomain: string,
+    preloadedDomains?: Array<{ _id: string; name?: string }>,
+) {
+    const domains =
+        preloadedDomains ??
+        (await domain.getMulti({}).project<{ _id: string; name?: string }>({ _id: 1, name: 1 }).sort({ _id: 1 }).toArray());
     if (!domains.some((doc) => doc._id === 'system')) throw new Error('账号管理依赖的 system 域不存在');
     if (!domains.some((doc) => doc._id === groupDomain)) validation('groupDomain', localizedErrorText`所选用户组域不存在`);
     if (!domains.some((doc) => doc._id === roleDomain)) validation('roleDomain', localizedErrorText`所选角色域不存在`);
@@ -1318,7 +1327,11 @@ class AdminAccountDetailHandler extends AdminAccountManagementHandler {
     async get(args: any, uid: number) {
         const groupDomain = stringArg(args.groupDomain || 'system', 'groupDomain', 128, false).trim();
         const roleDomain = stringArg(args.roleDomain || 'system', 'roleDomain', 128, false).trim();
-        const [metadata, detail] = await Promise.all([listAdminMetadata(groupDomain, roleDomain), getAccountDetail(this, uid)]);
+        const domains = await domain.getMulti({}).project<{ _id: string; name?: string }>({ _id: 1, name: 1 }).sort({ _id: 1 }).toArray();
+        const [metadata, detail] = await Promise.all([
+            listAdminMetadata(groupDomain, roleDomain, domains),
+            getAccountDetail(this, uid, domains),
+        ]);
         this.response.template = 'admin_account_detail.html';
         this.response.body = {
             detail,

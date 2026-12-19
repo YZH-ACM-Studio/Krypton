@@ -6,7 +6,7 @@
  * This page only presents: award lines inside the table, filters that carry the
  * counts, and the rules behind a dialog so the board stays the first thing on screen.
  */
-import { useMemo, useState, type ReactNode } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Crown, Info, Medal, Trophy } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -18,7 +18,7 @@ import { MiniTabs, type MiniTabItem } from '@/components/ui/mini-tabs';
 import { Page, PageHeader, Toolbar } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { Switch } from '@/components/ui/switch';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { formatDateTime, resolveUiLocale } from '@/lib/format';
@@ -94,6 +94,127 @@ const AWARD_ICON = { gold: Crown, silver: Trophy, bronze: Medal } as const;
 /** Same metals as the honour board: gold is warning, silver neutral, bronze orange. */
 const METAL_DOT: Record<MedalMetal, string> = { gold: 'bg-warning', silver: 'bg-fg-subtle', bronze: 'bg-orange' };
 
+const BOARD_VIRTUALIZE_THRESHOLD = 100;
+const BOARD_ZONE_HEIGHT = 32;
+const BOARD_ROW_HEIGHT_WITH_TIME = 48;
+const BOARD_ROW_HEIGHT_COMPACT = 40;
+const BOARD_OVERSCAN_PX = 480;
+const BOARD_DEFAULT_VIEWPORT_HEIGHT = 768;
+
+type CellKind = 'first-blood' | 'full' | 'partial' | 'zero';
+
+interface RowStyleSet {
+  rank: string;
+  player: string;
+  college: string;
+  award: string;
+  score: string;
+  national: string;
+  passed: string;
+  totalTime: string;
+  emptyProblem: string;
+  problem: Record<CellKind, string>;
+}
+
+const BASE_BOARD_ROW_CLASS =
+  'border-b border-line-subtle transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover data-[state=selected]:bg-brand-soft/60 group';
+const ZONE_ROW_CLASS = 'border-b border-line-subtle transition-colors duration-(--dur-1) ease-(--ease-standard)';
+const BASE_CELL_CLASS = 'px-3 align-middle text-sm text-fg';
+const ZONE_CELL_CLASS = cn(BASE_CELL_CLASS, 'h-8 bg-surface-sunken p-0');
+const PINNED_CELL_BG = 'bg-surface group-hover:bg-surface-hover';
+const RANK_PLAIN_CLASS = 'font-mono text-sm tabular text-fg-subtle';
+const RANK_MEDAL_CLASS: Record<MedalMetal, string> = {
+  gold: cn('font-mono text-sm tabular font-bold', MEDAL_TEXT_CLASS.gold),
+  silver: cn('font-mono text-sm tabular font-bold', MEDAL_TEXT_CLASS.silver),
+  bronze: cn('font-mono text-sm tabular font-bold', MEDAL_TEXT_CLASS.bronze),
+};
+
+function buildRowStyles(height: 'h-10' | 'h-12'): RowStyleSet {
+  const problemBase = cn(
+    BASE_CELL_CLASS,
+    'w-16 min-w-16 border-l border-line-subtle px-1 text-center leading-tight tabular 3xl:text-md',
+    height,
+  );
+  return {
+    rank: cn(BASE_CELL_CLASS, 'sticky left-0 z-10 w-14 min-w-14 text-center 3xl:text-md', height, PINNED_CELL_BG),
+    player: cn(
+      BASE_CELL_CLASS,
+      'sticky left-14 z-10 w-40 min-w-40 max-w-40 border-r border-line sm:w-52 sm:min-w-52 sm:max-w-52',
+      height,
+      PINNED_CELL_BG,
+    ),
+    college: cn(BASE_CELL_CLASS, 'min-w-56', height),
+    award: cn(BASE_CELL_CLASS, 'min-w-40', height),
+    score: cn(BASE_CELL_CLASS, 'min-w-16 text-right text-md font-semibold tabular 3xl:text-lg', height),
+    national: cn(BASE_CELL_CLASS, 'min-w-28 text-right tabular text-fg-muted 3xl:text-md', height),
+    passed: cn(BASE_CELL_CLASS, 'min-w-12 text-right tabular 3xl:text-md', height),
+    totalTime: cn(BASE_CELL_CLASS, 'min-w-20 text-right tabular text-fg-muted 3xl:text-md', height),
+    emptyProblem: cn(BASE_CELL_CLASS, 'w-16 min-w-16 border-l border-line-subtle px-1', height),
+    problem: {
+      'first-blood': cn(problemBase, 'bg-success text-on-success'),
+      full: cn(problemBase, 'bg-success-soft text-success-fg'),
+      partial: cn(problemBase, 'bg-warning-soft text-warning-fg'),
+      zero: cn(problemBase, 'bg-danger-soft text-danger-fg'),
+    },
+  };
+}
+
+const ROW_STYLES_WITH_TIME = buildRowStyles('h-12');
+const ROW_STYLES_COMPACT = buildRowStyles('h-10');
+
+interface IndexedBoardRow {
+  row: BoardRow;
+  zone: ZoneKey;
+  searchText: string;
+  secondLine: string;
+  totalTime: string;
+  cellTimes: Array<string | null>;
+}
+
+type BoardBodyItem =
+  | { kind: 'zone'; key: string; zone: ZoneKey }
+  | { kind: 'row'; key: string; entry: IndexedBoardRow };
+
+export function findWindowRange(
+  offsets: readonly number[],
+  scrollTop: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  const count = offsets.length - 1;
+  if (count <= 0) return { start: 0, end: 0 };
+  const totalHeight = offsets[count];
+  const safeViewportHeight = viewportHeight > 0 ? viewportHeight : BOARD_DEFAULT_VIEWPORT_HEIGHT;
+  const maxScrollTop = Math.max(0, totalHeight - safeViewportHeight);
+  const effectiveScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
+  const topBound = Math.max(0, effectiveScrollTop - BOARD_OVERSCAN_PX);
+  const bottomBound = effectiveScrollTop + safeViewportHeight + BOARD_OVERSCAN_PX;
+
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= topBound) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = Math.min(lo, count - 1);
+
+  lo = start;
+  hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < bottomBound) lo = mid + 1;
+    else hi = mid;
+  }
+  const end = Math.max(start + 1, Math.min(lo, count));
+  return { start, end };
+}
+
+function cellKindOf(cell: BoardCell): CellKind {
+  if (cell.firstBlood) return 'first-blood';
+  if (cell.full) return 'full';
+  return cell.score > 0 ? 'partial' : 'zero';
+}
+
 const two = (value: number) => String(value).padStart(2, '0');
 /** Hydro's scoreboard clock: HH:MM:SS, hours may exceed 24. */
 export function formatBoardSeconds(seconds: number): string {
@@ -112,11 +233,6 @@ function rowMatchesFilter(row: BoardRow, filter: FilterKey): boolean {
   if (filter === 'lucky') return row.lucky !== null;
   if (filter === 'ak') return row.ak;
   return row.rank === null;
-}
-
-function rowMatchesQuery(row: BoardRow, query: string): boolean {
-  if (!query) return true;
-  return [row.realName, row.studentId, row.uname].some((value) => value !== null && value.toLowerCase().includes(query));
 }
 
 function officialZone(row: BoardRow): ZoneKey {
@@ -170,12 +286,6 @@ function AwardMark({ award }: { award: AwardTier }) {
       {AWARD_NAME[award - 1]}
     </Badge>
   );
-}
-
-function cellTone(cell: BoardCell): string {
-  if (cell.firstBlood) return 'bg-success text-on-success';
-  if (cell.full) return 'bg-success-soft text-success-fg';
-  return cell.score > 0 ? 'bg-warning-soft text-warning-fg' : 'bg-danger-soft text-danger-fg';
 }
 
 function BoardMeta({ board, locale }: { board: BoardHeader; locale: string }) {
@@ -252,16 +362,58 @@ function RulesDialog({ data, open, onOpenChange }: { data: PublishedBoard; open:
   );
 }
 
-function Board({ data }: { data: PublishedBoard }) {
+function RulesAction({ data }: { data: PublishedBoard }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button type="button" variant="secondary" size="sm" onClick={() => setOpen(true)}>
+        <Info aria-hidden="true" />
+        评奖规则
+      </Button>
+      <RulesDialog data={data} open={open} onOpenChange={setOpen} />
+    </>
+  );
+}
+
+function BoardImpl({ data }: { data: PublishedBoard }) {
   const { rows, columns, awards, lucky, nationalScores } = data;
   const [filter, setFilter] = useState<FilterKey>('all');
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [showTime, setShowTime] = useState(true);
-  const normalizedQuery = query.trim().toLowerCase();
+  const normalizedQuery = deferredQuery.trim().toLowerCase();
   const zones = useMemo(() => boardZones(rows), [rows]);
 
+  const indexedRows = useMemo<IndexedBoardRow[]>(
+    () => rows.map((row, index) => {
+      const searchParts: string[] = [];
+      if (row.realName !== null) searchParts.push(row.realName);
+      if (row.studentId !== null) searchParts.push(row.studentId);
+      searchParts.push(row.uname);
+      const secondParts: string[] = [];
+      if (row.studentId) secondParts.push(row.studentId);
+      if (row.realName && row.uname) secondParts.push(row.uname);
+      return {
+        row,
+        zone: zones[index],
+        searchText: searchParts.join('\n').toLowerCase(),
+        secondLine: secondParts.join(' · '),
+        totalTime: row.passed ? formatBoardSeconds(row.seconds) : '—',
+        cellTimes: row.cells.map((cell) => (cell && cell.seconds !== null ? formatBoardSeconds(cell.seconds) : null)),
+      };
+    }),
+    [rows, zones],
+  );
+
   const tabs = useMemo(() => {
-    const count = (key: FilterKey) => rows.filter((row) => rowMatchesFilter(row, key)).length;
+    let luckyCount = 0;
+    let akCount = 0;
+    let starCount = 0;
+    for (const row of rows) {
+      if (row.lucky !== null) luckyCount += 1;
+      if (row.ak) akCount += 1;
+      if (row.rank === null) starCount += 1;
+    }
     const items: Array<MiniTabItem<FilterKey>> = [
       { value: 'all', label: '全部', count: rows.length },
       ...AWARD_METAL.map((metal, index) => ({
@@ -270,19 +422,121 @@ function Board({ data }: { data: PublishedBoard }) {
         count: awards.counts[index],
         icon: <span className={cn('size-1.5 rounded-full', METAL_DOT[metal])} />,
       })),
-      { value: 'lucky', label: '幸运柒', count: count('lucky') },
-      { value: 'ak', label: 'AK', count: count('ak') },
-      { value: 'star', label: '打星', count: count('star') },
+      { value: 'lucky', label: '幸运柒', count: luckyCount },
+      { value: 'ak', label: 'AK', count: akCount },
+      { value: 'star', label: '打星', count: starCount },
     ];
     // AK and 打星 tabs only appear when somebody has them.
     return items.filter((item) => (item.value !== 'ak' && item.value !== 'star') || (item.count ?? 0) > 0);
   }, [rows, awards.counts]);
 
-  const visible = rows
-    .map((row, index) => ({ row, zone: zones[index] }))
-    .filter(({ row }) => rowMatchesFilter(row, filter) && rowMatchesQuery(row, normalizedQuery));
+  const visible = useMemo(
+    () => indexedRows.filter(
+      (entry) => rowMatchesFilter(entry.row, filter) && (normalizedQuery === '' || entry.searchText.includes(normalizedQuery)),
+    ),
+    [indexedRows, filter, normalizedQuery],
+  );
   const zoned = filter === 'all' && !normalizedQuery;
   const columnCount = 7 + columns.length + (nationalScores ? 1 : 0);
+
+  const items = useMemo<BoardBodyItem[]>(() => {
+    const result: BoardBodyItem[] = [];
+    let currentZone: ZoneKey | null = null;
+    for (const entry of visible) {
+      if (zoned && entry.zone !== currentZone) {
+        currentZone = entry.zone;
+        result.push({ kind: 'zone', key: `zone-${entry.zone}`, zone: entry.zone });
+      }
+      result.push({ kind: 'row', key: `uid-${entry.row.uid}`, entry });
+    }
+    return result;
+  }, [visible, zoned]);
+
+  const virtualized = items.length > BOARD_VIRTUALIZE_THRESHOLD;
+  const layout = useMemo(() => {
+    const offsets: number[] = [0];
+    const rowHeight = showTime ? BOARD_ROW_HEIGHT_WITH_TIME : BOARD_ROW_HEIGHT_COMPACT;
+    for (let index = 0; index < items.length; index += 1) {
+      offsets.push(offsets[index] + (items[index].kind === 'zone' ? BOARD_ZONE_HEIGHT : rowHeight));
+    }
+    return { offsets, totalHeight: offsets[items.length] };
+  }, [items, showTime]);
+
+  const tableRef = useRef<HTMLTableElement>(null);
+  const viewportRef = useRef<HTMLElement | null>(null);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+
+  const [scrollState, setScrollState] = useState<{ scrollTop: number; viewportHeight: number }>({
+    scrollTop: 0,
+    viewportHeight: BOARD_DEFAULT_VIEWPORT_HEIGHT,
+  });
+  const scrollStateRef = useRef(scrollState);
+  scrollStateRef.current = scrollState;
+
+  const range = virtualized
+    ? findWindowRange(layout.offsets, scrollState.scrollTop, scrollState.viewportHeight)
+    : { start: 0, end: items.length };
+  const renderedRangeRef = useRef(range);
+  renderedRangeRef.current = range;
+
+  useEffect(() => {
+    if (!virtualized) {
+      viewportRef.current = null;
+      return;
+    }
+    const table = tableRef.current;
+    const found = table?.closest('[data-radix-scroll-area-viewport]') ?? table?.parentElement ?? null;
+    const viewport = found instanceof HTMLElement ? found : null;
+    viewportRef.current = viewport;
+    if (!viewport) return;
+
+    const readViewportHeight = () => (viewport.clientHeight > 0 ? viewport.clientHeight : scrollStateRef.current.viewportHeight);
+    const syncScroll = () => {
+      const nextHeight = readViewportHeight();
+      const maxScrollTop = Math.max(0, layoutRef.current.totalHeight - nextHeight);
+      const nextTop = Math.min(Math.max(0, viewport.scrollTop), maxScrollTop);
+      const nextRange = findWindowRange(layoutRef.current.offsets, nextTop, nextHeight);
+      if (
+        nextRange.start !== renderedRangeRef.current.start ||
+        nextRange.end !== renderedRangeRef.current.end ||
+        nextHeight !== scrollStateRef.current.viewportHeight
+      ) {
+        setScrollState({ scrollTop: nextTop, viewportHeight: nextHeight });
+      }
+    };
+
+    syncScroll();
+    viewport.addEventListener('scroll', syncScroll, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncScroll);
+      observer.observe(viewport);
+    }
+    return () => {
+      viewport.removeEventListener('scroll', syncScroll);
+      observer?.disconnect();
+    };
+  }, [virtualized]);
+
+  useEffect(() => {
+    if (!virtualized) return;
+    const viewport = viewportRef.current;
+    const viewportHeight =
+      viewport && viewport.clientHeight > 0 ? viewport.clientHeight : scrollStateRef.current.viewportHeight;
+    const maxScrollTop = Math.max(0, layout.totalHeight - viewportHeight);
+    if (viewport && viewport.scrollTop > maxScrollTop) {
+      viewport.scrollTop = maxScrollTop;
+    }
+    setScrollState((current) => (current.scrollTop > maxScrollTop ? { ...current, scrollTop: maxScrollTop } : current));
+  }, [virtualized, layout.totalHeight]);
+
+  useEffect(() => {
+    if (viewportRef.current) {
+      viewportRef.current.scrollTop = 0;
+    }
+    setScrollState((current) => (current.scrollTop === 0 ? current : { ...current, scrollTop: 0 }));
+  }, [filter, normalizedQuery]);
 
   const zoneLabel = (zone: ZoneKey): ReactNode => {
     if (zone === 'rest') return <span className="font-semibold text-fg">未获奖</span>;
@@ -299,21 +553,9 @@ function Board({ data }: { data: PublishedBoard }) {
     );
   };
 
-  const body: ReactNode[] = [];
-  let currentZone: ZoneKey | null = null;
-  for (const { row, zone } of visible) {
-    if (zoned && zone !== currentZone) {
-      currentZone = zone;
-      body.push(
-        <TableRow key={`zone-${zone}`} data-zone={zone} className="hover:bg-transparent">
-          <TableCell colSpan={columnCount} className="h-8 bg-surface-sunken p-0">
-            <span className="sticky left-0 inline-flex items-center gap-2 px-4 text-xs text-fg-subtle">{zoneLabel(zone)}</span>
-          </TableCell>
-        </TableRow>,
-      );
-    }
-    body.push(<BoardRowView key={row.uid} row={row} columns={columns} yuan={lucky.yuan} showTime={showTime} nationalScores={nationalScores} />);
-  }
+  const renderedItems = virtualized ? items.slice(range.start, range.end) : items;
+  const topSpacerHeight = virtualized ? layout.offsets[range.start] : 0;
+  const bottomSpacerHeight = virtualized ? layout.totalHeight - layout.offsets[range.end] : 0;
 
   return (
     <>
@@ -340,7 +582,7 @@ function Board({ data }: { data: PublishedBoard }) {
         {visible.length === 0 ? (
           <EmptyState compact title="没有符合条件的选手。" />
         ) : (
-          <Table orientation="both" density="flush" shellClassName="max-h-(--workspace-h)" className="min-w-max">
+          <Table ref={tableRef} orientation="both" density="flush" shellClassName="max-h-(--workspace-h)" className="min-w-max">
             <TableHeader className="sticky top-0 z-20">
               <TableRow className="hover:bg-transparent">
                 <TableHead className="sticky left-0 z-20 h-10 w-14 min-w-14 text-center">#</TableHead>
@@ -365,7 +607,39 @@ function Board({ data }: { data: PublishedBoard }) {
                 ))}
               </TableRow>
             </TableHeader>
-            <TableBody>{body}</TableBody>
+            <TableBody>
+              {topSpacerHeight > 0 ? (
+                <tr aria-hidden="true" data-virtual-spacer="top">
+                  <td colSpan={columnCount} className="border-0 p-0" style={{ height: topSpacerHeight }} />
+                </tr>
+              ) : null}
+              {renderedItems.map((item) => {
+                if (item.kind === 'zone') {
+                  return (
+                    <tr key={item.key} data-zone={item.zone} className={ZONE_ROW_CLASS}>
+                      <td colSpan={columnCount} className={ZONE_CELL_CLASS}>
+                        <span className="sticky left-0 inline-flex items-center gap-2 px-4 text-xs text-fg-subtle">{zoneLabel(item.zone)}</span>
+                      </td>
+                    </tr>
+                  );
+                }
+                return (
+                  <BoardRowView
+                    key={item.key}
+                    entry={item.entry}
+                    columns={columns}
+                    yuan={lucky.yuan}
+                    showTime={showTime}
+                    nationalScores={nationalScores}
+                  />
+                );
+              })}
+              {bottomSpacerHeight > 0 ? (
+                <tr aria-hidden="true" data-virtual-spacer="bottom">
+                  <td colSpan={columnCount} className="border-0 p-0" style={{ height: bottomSpacerHeight }} />
+                </tr>
+              ) : null}
+            </TableBody>
           </Table>
         )}
       </Panel>
@@ -373,29 +647,30 @@ function Board({ data }: { data: PublishedBoard }) {
   );
 }
 
-function BoardRowView({ row, columns, yuan, showTime, nationalScores }: {
-  row: BoardRow;
+const Board = memo(BoardImpl);
+
+function BoardRowViewImpl({ entry, columns, yuan, showTime, nationalScores }: {
+  entry: IndexedBoardRow;
   columns: BoardColumn[];
   yuan: Record<LuckyKind, number>;
   showTime: boolean;
   nationalScores: PublishedBoard['nationalScores'];
 }) {
+  const { row, secondLine, totalTime, cellTimes } = entry;
   const medal = row.rank === null ? null : rankMedal(row.rank);
-  const pinned = 'bg-surface group-hover:bg-surface-hover';
-  const height = showTime ? 'h-12' : 'h-10';
-  const secondLine = [row.studentId, row.realName ? row.uname : null].filter((part): part is string => !!part);
+  const styles = showTime ? ROW_STYLES_WITH_TIME : ROW_STYLES_COMPACT;
   return (
-    <TableRow className="group" data-uid={row.uid}>
-      <TableCell className={cn('sticky left-0 z-10 w-14 min-w-14 text-center 3xl:text-md', height, pinned)}>
+    <tr className={BASE_BOARD_ROW_CLASS} data-uid={row.uid}>
+      <td className={styles.rank}>
         {row.rank === null ? (
           <span className="font-mono text-sm text-fg-subtle" title="打星">
             *
           </span>
         ) : (
-          <span className={cn('font-mono text-sm tabular', medal ? cn('font-bold', MEDAL_TEXT_CLASS[medal]) : 'text-fg-subtle')}>{row.rank}</span>
+          <span className={medal ? RANK_MEDAL_CLASS[medal] : RANK_PLAIN_CLASS}>{row.rank}</span>
         )}
-      </TableCell>
-      <TableCell className={cn('sticky left-14 z-10 w-40 min-w-40 max-w-40 border-r border-line sm:w-52 sm:min-w-52 sm:max-w-52', height, pinned)}>
+      </td>
+      <td className={styles.player}>
         <div className="flex min-w-0 flex-col leading-tight">
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="truncate font-medium 3xl:text-md">{row.realName ?? row.uname}</span>
@@ -406,66 +681,64 @@ function BoardRowView({ row, columns, yuan, showTime, nationalScores }: {
               </Badge>
             ) : null}
           </div>
-          {secondLine.length ? <span className="mt-0.5 truncate font-mono text-2xs text-fg-subtle">{secondLine.join(' · ')}</span> : null}
+          {secondLine !== '' ? <span className="mt-0.5 truncate font-mono text-2xs text-fg-subtle">{secondLine}</span> : null}
         </div>
-      </TableCell>
-      <TableCell className={cn('min-w-56', height)}>
+      </td>
+      <td className={styles.college}>
         <span className="block text-sm">{row.college ?? '—'}</span>
         <span className="mt-0.5 block text-xs text-fg-subtle">{row.major ?? '—'}</span>
-      </TableCell>
-      <TableCell className={cn('min-w-40', height)}>
+      </td>
+      <td className={styles.award}>
         <span className="inline-flex items-center gap-1.5">
           <AwardMark award={row.award} />
           {row.lucky ? <LuckyMark kind={row.lucky} yuan={yuan[row.lucky]} place={row.place} /> : null}
         </span>
-      </TableCell>
-      <TableCell className={cn('min-w-16 text-right text-md font-semibold tabular 3xl:text-lg', height)}>{row.score}</TableCell>
+      </td>
+      <td className={styles.score}>{row.score}</td>
       {nationalScores ? (
-        <TableCell className={cn('min-w-28 text-right tabular text-fg-muted 3xl:text-md', height)}>
+        <td className={styles.national}>
           {row.rank !== null ? nationalScores.byUid[row.uid] ?? '—' : '—'}
-        </TableCell>
+        </td>
       ) : null}
-      <TableCell className={cn('min-w-12 text-right tabular 3xl:text-md', height)}>{row.passed}</TableCell>
-      <TableCell className={cn('min-w-20 text-right tabular text-fg-muted 3xl:text-md', height)}>{row.passed ? formatBoardSeconds(row.seconds) : '—'}</TableCell>
+      <td className={styles.passed}>{row.passed}</td>
+      <td className={styles.totalTime}>{totalTime}</td>
       {row.cells.map((cell, index) => {
         const column = columns[index];
-        if (!cell) return <TableCell key={column.pid} className={cn('w-16 min-w-16 border-l border-line-subtle px-1', height)} />;
-        const time = cell.seconds === null ? null : formatBoardSeconds(cell.seconds);
+        if (!cell) return <td key={column.pid} className={styles.emptyProblem} />;
+        const kind = cellKindOf(cell);
+        const time = cellTimes[index];
         return (
-          <TableCell
+          <td
             key={column.pid}
-            data-cell={cell.firstBlood ? 'first-blood' : cell.full ? 'full' : cell.score > 0 ? 'partial' : 'zero'}
-            className={cn('w-16 min-w-16 border-l border-line-subtle px-1 text-center leading-tight tabular 3xl:text-md', height, cellTone(cell))}
+            data-cell={kind}
+            className={styles.problem[kind]}
             title={`${column.label} ${column.title} · ${cell.score}/${column.maxScore} 分${time ? ` · ${time}` : ''}${cell.firstBlood ? ' · 一血' : ''}`}
           >
             <span className="block font-semibold">{cell.score}</span>
             {showTime && time ? <span className="block text-2xs">{time}</span> : null}
-          </TableCell>
+          </td>
         );
       })}
-    </TableRow>
+    </tr>
   );
 }
+
+const BoardRowView = memo(BoardRowViewImpl);
 
 export function PublicBoardPage() {
   const bs = useBootstrap();
   const data = bs.page.data as PublicBoardPayload;
-  const [rulesOpen, setRulesOpen] = useState(false);
+  const published = 'rows' in data;
   const header = (
     <PageHeader
       breadcrumb={<p className="text-2xs font-semibold tracking-wider text-fg-subtle uppercase">{data.board.overline}</p>}
       title={data.board.title}
       meta={<BoardMeta board={data.board} locale={bs.locale} />}
-      actions={data.board.published ? (
-        <Button type="button" variant="secondary" size="sm" onClick={() => setRulesOpen(true)}>
-          <Info aria-hidden="true" />
-          评奖规则
-        </Button>
-      ) : null}
+      actions={published && data.board.published ? <RulesAction data={data} /> : null}
     />
   );
 
-  if (!('rows' in data)) {
+  if (!published) {
     return (
       <Page width="full">
         {header}
@@ -480,7 +753,6 @@ export function PublicBoardPage() {
     <Page width="full">
       {header}
       <Board data={data} />
-      <RulesDialog data={data} open={rulesOpen} onOpenChange={setRulesOpen} />
     </Page>
   );
 }

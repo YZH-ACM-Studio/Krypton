@@ -1,6 +1,5 @@
 import type { BadgeTone } from '@/components/ui/badge';
-import { domainPath } from '@/lib/domain-path';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { apiObject, postJson } from '@/lib/exam-infra-api';
 import { createRequestId } from '@/lib/request-id';
 
 export type SeatStatus = 'conflict' | 'identity-change' | 'offline' | 'online' | 'unbound' | 'unknown';
@@ -598,23 +597,7 @@ export function parseClassroomSummary(value: unknown): ClassroomSummary {
   };
 }
 
-export async function apiObject(path: string, init?: RequestInit, fallback = '操作失败'): Promise<Record<string, unknown>> {
-  const response = await fetchHydroResponse(domainPath(path), init);
-  if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
-  return asRecord(await response.json(), fallback);
-}
-
-export function postJson(path: string, body: Record<string, unknown>, fallback: string) {
-  return apiObject(
-    path,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    },
-    fallback,
-  );
-}
+export { apiObject, postJson };
 
 export function requestId(prefix: string): string {
   return `${prefix}_${createRequestId().replaceAll('-', '')}`;

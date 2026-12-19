@@ -1,8 +1,7 @@
 import type { ReactNode } from 'react';
 import { examTeacherErrorZh, examTeacherExactZh } from '@hydrooj/common';
 import { loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
-import { domainPath } from '@/lib/domain-path';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { apiObject, postJson } from '@/lib/exam-infra-api';
 
 export type EventStatus = 'draft' | 'scheduled' | 'active' | 'ended' | 'archived';
 export type EventType = 'krypton' | 'external';
@@ -666,26 +665,7 @@ export function parseExecution(value: unknown): NetworkExecution | null {
   };
 }
 
-export async function apiObject(path: string, init?: RequestInit, fallback = '操作失败'): Promise<Record<string, unknown>> {
-  const response = await fetchHydroResponse(
-    domainPath(path),
-    {
-      ...init,
-      credentials: 'include',
-      headers: { Accept: 'application/json', ...(init?.headers || {}) },
-    },
-    fallback,
-  );
-  if (!response.ok) throw new Error(await readHydroResponseError(response, fallback));
-  const payload: unknown = await response.json().catch((error) => {
-    throw new Error(`服务器返回了无法解析的响应：${error instanceof Error ? error.message : String(error)}`);
-  });
-  return asRecord(payload, fallback);
-}
-
-export async function postJson(path: string, body: Record<string, unknown>, fallback: string): Promise<Record<string, unknown>> {
-  return apiObject(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, fallback);
-}
+export { apiObject, postJson };
 
 export function splitValues(value: string): string[] {
   return [

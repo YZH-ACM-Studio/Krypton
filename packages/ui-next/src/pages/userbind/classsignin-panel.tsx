@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, RefreshCw, Send, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { ModuleWorkspace } from '@/components/management/module-workspace';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -48,6 +48,15 @@ interface SyncErrorInfoView {
   stage: string;
   at: string | null;
   retryable: boolean;
+}
+
+interface ShadowReportCountsView {
+  willCreateStudents?: number;
+  willAutoBind?: number;
+  willUpdateProfiles?: number;
+  conflicts?: number;
+  willUpsertGroups?: number;
+  willArchiveGroups?: number;
 }
 
 interface ShadowReportView {
@@ -107,6 +116,9 @@ interface ShadowReportView {
     sourceId: string;
     name: string;
   }>;
+  counts?: ShadowReportCountsView;
+  truncated: boolean;
+  sampleLimit: number | null;
 }
 
 interface SyncSummaryView {
@@ -289,9 +301,36 @@ function parseSyncError(value: unknown): SyncErrorInfoView | null {
   };
 }
 
+function nonNegNumOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function parseShadowReportCounts(value: unknown): ShadowReportCountsView | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const c = value as Record<string, unknown>;
+  const counts: ShadowReportCountsView = {};
+  const willCreateStudents = nonNegNumOrUndefined(c.willCreateStudents);
+  if (willCreateStudents !== undefined) counts.willCreateStudents = willCreateStudents;
+  const willAutoBind = nonNegNumOrUndefined(c.willAutoBind);
+  if (willAutoBind !== undefined) counts.willAutoBind = willAutoBind;
+  const willUpdateProfiles = nonNegNumOrUndefined(c.willUpdateProfiles);
+  if (willUpdateProfiles !== undefined) counts.willUpdateProfiles = willUpdateProfiles;
+  const conflicts = nonNegNumOrUndefined(c.conflicts);
+  if (conflicts !== undefined) counts.conflicts = conflicts;
+  const willUpsertGroups = nonNegNumOrUndefined(c.willUpsertGroups);
+  if (willUpsertGroups !== undefined) counts.willUpsertGroups = willUpsertGroups;
+  const willArchiveGroups = nonNegNumOrUndefined(c.willArchiveGroups);
+  if (willArchiveGroups !== undefined) counts.willArchiveGroups = willArchiveGroups;
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
 function parseShadowReport(value: unknown): ShadowReportView | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>;
+  const counts = parseShadowReportCounts(r.counts);
+  const sampleLimit = typeof r.sampleLimit === 'number' && Number.isFinite(r.sampleLimit) && r.sampleLimit > 0
+    ? r.sampleLimit
+    : null;
   return {
     generatedAt: strOrNull(r.generatedAt),
     sourceInstanceId: strOrEmpty(r.sourceInstanceId),
@@ -367,7 +406,14 @@ function parseShadowReport(value: unknown): ShadowReportView | null {
         name: strOrEmpty(row.name),
       };
     }),
+    ...(counts ? { counts } : {}),
+    truncated: r.truncated === true,
+    sampleLimit,
   };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readAdminClassSigninPayload(raw: unknown): AdminClassSigninPayload {
@@ -392,9 +438,14 @@ function readAdminClassSigninPayload(raw: unknown): AdminClassSigninPayload {
     }
   }
 
-  const summaryShadow = parseShadowReport(rawSummary.shadowReport);
-  const stateShadow = rawSyncState ? parseShadowReport(rawSyncState.shadowReport) : null;
-  const topShadow = parseShadowReport(root.shadowReport);
+  const primaryShadowSource = isPlainObject(root.shadowReport)
+    ? root.shadowReport
+    : isPlainObject(rawSummary.shadowReport)
+      ? rawSummary.shadowReport
+      : rawSyncState && isPlainObject(rawSyncState.shadowReport)
+        ? rawSyncState.shadowReport
+        : null;
+  const parsedShadow = primaryShadowSource ? parseShadowReport(primaryShadowSource) : null;
 
   return {
     config: {
@@ -427,7 +478,7 @@ function readAdminClassSigninPayload(raw: unknown): AdminClassSigninPayload {
       syncedGroupCount: numOrZero(rawSummary.syncedGroupCount),
       pendingPushGroupCount: numOrZero(rawSummary.pendingPushGroupCount),
       failedPushGroupCount: numOrZero(rawSummary.failedPushGroupCount),
-      shadowReport: summaryShadow,
+      shadowReport: isPlainObject(rawSummary.shadowReport) ? parsedShadow : null,
     },
     syncRunning: boolOrFalse(root.syncRunning),
     schools: asArray(root.schools).map((item) => {
@@ -486,10 +537,10 @@ function readAdminClassSigninPayload(raw: unknown): AdminClassSigninPayload {
           lastPushedAt: strOrNull(rawSyncState.lastPushedAt),
           consecutiveFailures: numOrZero(rawSyncState.consecutiveFailures),
           lastError: parseSyncError(rawSyncState.lastError),
-          shadowReport: stateShadow,
+          shadowReport: isPlainObject(rawSyncState.shadowReport) ? parsedShadow : null,
         }
       : null,
-    shadowReport: topShadow ?? summaryShadow ?? stateShadow,
+    shadowReport: parsedShadow,
     tombstones: asArray(root.tombstones).map((item) => {
       const row = asRecord(item, 'tombstones');
       const status = row.status === 'synced' || row.status === 'failed' ? row.status : 'pending';
@@ -537,7 +588,14 @@ function ConflictStatusBadge({ status }: { status: ConflictStatus }) {
   return <Badge variant="outline" size="sm">已忽略</Badge>;
 }
 
-function ShadowReportCard({ report }: { report: ShadowReportView }) {
+function ShadowReportCardView({ report }: { report: ShadowReportView }) {
+  const createStudentCount = report.counts?.willCreateStudents ?? report.willCreateStudents.length;
+  const autoBindCount = report.counts?.willAutoBind ?? report.willAutoBind.length;
+  const updateProfileCount = report.counts?.willUpdateProfiles ?? report.willUpdateProfiles.length;
+  const upsertGroupCount = report.counts?.willUpsertGroups ?? report.willUpsertGroups.length;
+  const archiveGroupCount = report.counts?.willArchiveGroups ?? report.willArchiveGroups.length;
+  const conflictCount = report.counts?.conflicts ?? report.conflicts.length;
+
   return (
     <Panel
       title="Shadow 预览对账报告"
@@ -551,17 +609,29 @@ function ShadowReportCard({ report }: { report: ShadowReportView }) {
     >
       <div className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
-          <Stat label="将新建学生" value={report.willCreateStudents.length} />
-          <Stat label="将自动绑定" value={report.willAutoBind.length} />
-          <Stat label="将更新档案" value={report.willUpdateProfiles.length} />
-          <Stat label="将同步只读组" value={report.willUpsertGroups.length} />
-          <Stat label="将归档只读组" value={report.willArchiveGroups.length} />
-          <Stat label="潜在冲突" value={report.conflicts.length} />
+          <Stat label="将新建学生" value={createStudentCount} />
+          <Stat label="将自动绑定" value={autoBindCount} />
+          <Stat label="将更新档案" value={updateProfileCount} />
+          <Stat label="将同步只读组" value={upsertGroupCount} />
+          <Stat label="将归档只读组" value={archiveGroupCount} />
+          <Stat label="潜在冲突" value={conflictCount} />
         </div>
+
+        {report.truncated ? (
+          <Alert tone="warning" title="样本明细已截断">
+            {report.sampleLimit
+              ? `上方汇总指标为全量计数；下方各类明细仅展示前 ${report.sampleLimit} 条样本。`
+              : '上方汇总指标为全量计数；下方各类明细仅展示部分样本。'}
+          </Alert>
+        ) : null}
 
         {report.conflicts.length > 0 ? (
           <div className="space-y-2">
-            <h4 className="text-xs font-semibold text-danger-fg">预览冲突明细 ({report.conflicts.length})</h4>
+            <h4 className="text-xs font-semibold text-danger-fg">
+              {conflictCount > report.conflicts.length
+                ? `预览冲突明细 (仅展示前 ${report.conflicts.length} / 共 ${conflictCount} 条)`
+                : `预览冲突明细 (${conflictCount})`}
+            </h4>
             <ScrollArea viewportLayout="block" className="max-h-60 rounded-md border border-line">
               <Table aria-label="Shadow 预览冲突">
                 <TableHeader>
@@ -591,7 +661,11 @@ function ShadowReportCard({ report }: { report: ShadowReportView }) {
 
         {report.willUpdateProfiles.length > 0 ? (
           <div className="space-y-2">
-            <h4 className="text-xs font-semibold text-fg">档案变更预览 ({report.willUpdateProfiles.length})</h4>
+            <h4 className="text-xs font-semibold text-fg">
+              {updateProfileCount > report.willUpdateProfiles.length
+                ? `档案变更预览 (仅展示前 ${report.willUpdateProfiles.length} / 共 ${updateProfileCount} 条)`
+                : `档案变更预览 (${updateProfileCount})`}
+            </h4>
             <ScrollArea viewportLayout="block" className="max-h-56 rounded-md border border-line">
               <Table aria-label="Shadow 档案变更预览">
                 <TableHeader>
@@ -617,7 +691,11 @@ function ShadowReportCard({ report }: { report: ShadowReportView }) {
 
         {report.willUpsertGroups.length > 0 ? (
           <div className="space-y-2">
-            <h4 className="text-xs font-semibold text-fg">只读用户组同步预览 ({report.willUpsertGroups.length})</h4>
+            <h4 className="text-xs font-semibold text-fg">
+              {upsertGroupCount > report.willUpsertGroups.length
+                ? `只读用户组同步预览 (仅展示前 ${report.willUpsertGroups.length} / 共 ${upsertGroupCount} 条)`
+                : `只读用户组同步预览 (${upsertGroupCount})`}
+            </h4>
             <ScrollArea viewportLayout="block" className="max-h-56 rounded-md border border-line">
               <Table aria-label="Shadow 只读组预览">
                 <TableHeader>
@@ -652,13 +730,13 @@ function ShadowReportCard({ report }: { report: ShadowReportView }) {
         {report.willCreateStudents.length > 0 || report.willAutoBind.length > 0 || report.willArchiveGroups.length > 0 ? (
           <div className="flex flex-wrap gap-4 text-xs text-fg-muted">
             {report.willCreateStudents.length > 0 ? (
-              <span>新增学生示例：{report.willCreateStudents.slice(0, 5).map((s) => `${s.studentId} ${s.realName}`).join('、')}{report.willCreateStudents.length > 5 ? '…' : ''}</span>
+              <span>新增学生示例：{report.willCreateStudents.slice(0, 5).map((s) => `${s.studentId} ${s.realName}`).join('、')}{createStudentCount > 5 ? '…' : ''}</span>
             ) : null}
             {report.willAutoBind.length > 0 ? (
-              <span>自动绑定示例：{report.willAutoBind.slice(0, 5).map((s) => `${s.studentId}→UID ${s.uid}`).join('、')}{report.willAutoBind.length > 5 ? '…' : ''}</span>
+              <span>自动绑定示例：{report.willAutoBind.slice(0, 5).map((s) => `${s.studentId}→UID ${s.uid}`).join('、')}{autoBindCount > 5 ? '…' : ''}</span>
             ) : null}
             {report.willArchiveGroups.length > 0 ? (
-              <span>将归档组：{report.willArchiveGroups.map((g) => g.name).join('、')}</span>
+              <span>将归档组：{report.willArchiveGroups.map((g) => g.name).join('、')}{archiveGroupCount > report.willArchiveGroups.length ? '…' : ''}</span>
             ) : null}
           </div>
         ) : null}
@@ -667,9 +745,11 @@ function ShadowReportCard({ report }: { report: ShadowReportView }) {
   );
 }
 
+const ShadowReportCard = memo(ShadowReportCardView);
+
 export function AdminUserbindClasssigninPage() {
   const raw: unknown = useBootstrap().page.data;
-  const data = readAdminClassSigninPayload(raw);
+  const data = useMemo(() => readAdminClassSigninPayload(raw), [raw]);
   const { config, summary, syncState, shadowReport } = data;
   const [mode, setMode] = useState<ClassSigninMode>(config.mode);
   const [pushEnabled, setPushEnabled] = useState<boolean>(config.pushEnabled);

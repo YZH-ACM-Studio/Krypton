@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   Ban,
@@ -36,6 +36,7 @@ import { FormField, FormRow, FormSection } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Panel } from '@/components/ui/panel';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -740,7 +741,13 @@ function OneTimePasswordDialog({ result, onClose }: {
   );
 }
 
-const importPreviewColumns: Column<ImportPreview['rows'][number]>[] = [
+type ImportPreviewRow = ImportPreview['rows'][number];
+
+const IMPORT_PREVIEW_PAGE_SIZE = 50;
+
+const importPreviewRowKey = (row: ImportPreviewRow): string => String(row.line);
+
+const importPreviewColumns: Column<ImportPreviewRow>[] = [
   {
     key: 'line',
     header: '行',
@@ -750,30 +757,21 @@ const importPreviewColumns: Column<ImportPreview['rows'][number]>[] = [
   {
     key: 'identity',
     header: '用户名 / 邮箱',
-    stackRole: 'title',
     cell: (row) => (
       <div className="min-w-0 font-normal">
         <p className="truncate font-medium">{row.username || '—'}</p>
         <p className="truncate text-xs text-fg-subtle">{row.email || '—'}</p>
-        <p className="mt-1 truncate text-xs text-fg-subtle md:hidden">展示名 {row.displayName || '—'}</p>
-        {row.status === 'ok' ? (
-          <span className="mt-1 inline-flex md:hidden"><Badge tone="success">可创建</Badge></span>
-        ) : (
-          <p className="mt-1 whitespace-normal break-words text-xs text-danger-fg md:hidden">{row.message || row.status}</p>
-        )}
       </div>
     ),
   },
   {
     key: 'displayName',
     header: '展示名',
-    stackRole: 'hidden',
     cell: (row) => <span className="block max-w-64 truncate">{row.displayName || '—'}</span>,
   },
   {
     key: 'status',
     header: '状态',
-    stackRole: 'hidden',
     cell: (row) => (
       row.status === 'ok'
         ? <Badge tone="success">可创建</Badge>
@@ -782,19 +780,187 @@ const importPreviewColumns: Column<ImportPreview['rows'][number]>[] = [
   },
 ];
 
-function ImportAccountsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+function ImportPreviewTableView({ rows }: { rows: readonly ImportPreviewRow[] }) {
+  const [validPage, setValidPage] = useState(1);
+
+  useEffect(() => {
+    setValidPage(1);
+  }, [rows]);
+
+  const { errorRows, validRows } = useMemo(() => {
+    const errors: ImportPreviewRow[] = [];
+    const valid: ImportPreviewRow[] = [];
+    for (const row of rows) {
+      if (row.status === 'ok') valid.push(row);
+      else errors.push(row);
+    }
+    return { errorRows: errors, validRows: valid };
+  }, [rows]);
+
+  const validPageCount = Math.max(1, Math.ceil(validRows.length / IMPORT_PREVIEW_PAGE_SIZE));
+  const safePage = Math.min(validPage, validPageCount);
+
+  const visibleRows = useMemo(() => {
+    const start = (safePage - 1) * IMPORT_PREVIEW_PAGE_SIZE;
+    const pagedValid = validRows.slice(start, start + IMPORT_PREVIEW_PAGE_SIZE);
+    return errorRows.length > 0 ? [...errorRows, ...pagedValid] : pagedValid;
+  }, [errorRows, validRows, safePage]);
+
+  return (
+    <div className="space-y-2">
+      <ScrollArea
+        orientation="both"
+        viewportLayout="block"
+        className="max-h-80 rounded-lg border border-line [&_[data-slot=data-table]>div]:overflow-visible"
+      >
+        <DataTable
+          mobile="scroll"
+          stickyHeader
+          columns={importPreviewColumns}
+          rows={visibleRows}
+          rowKey={importPreviewRowKey}
+        />
+      </ScrollArea>
+      {validPageCount > 1 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
+          <span>
+            {errorRows.length > 0
+              ? `已展示全部 ${errorRows.length} 条异常行 · 可创建行第 ${safePage} / ${validPageCount} 页（每页 ${IMPORT_PREVIEW_PAGE_SIZE} 行，共 ${validRows.length} 行）`
+              : `第 ${safePage} / ${validPageCount} 页 · 当前展示 ${visibleRows.length} / ${rows.length} 行`}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={safePage <= 1}
+              onClick={() => setValidPage((page) => Math.max(1, page - 1))}
+            >
+              上一页
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={safePage >= validPageCount}
+              onClick={() => setValidPage((page) => Math.min(validPageCount, page + 1))}
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const ImportPreviewTable = memo(ImportPreviewTableView);
+
+function ImportAccountsCommitShell({
+  open,
+  text,
+  preview,
+  previewBusy,
+  previewError,
+  committing,
+  onClose,
+  onCommittingChange,
+  children,
+}: {
+  open: boolean;
+  text: string;
+  preview: ImportPreview | null;
+  previewBusy: boolean;
+  previewError: string | null;
+  committing: boolean;
+  onClose: () => void;
+  onCommittingChange: (committing: boolean) => void;
+  children: ReactNode;
+}) {
+  const [password, setPassword] = useState('');
+  const [commitError, setCommitError] = useState<string | null>(null);
+  const committingRef = useRef(committing);
+  committingRef.current = committing;
+
+  useEffect(() => {
+    if (committingRef.current) return;
+    setPassword('');
+    setCommitError(null);
+  }, [preview, open]);
+
+  const canCommit = !!preview && preview.summary.total > 0 && preview.summary.ready === preview.summary.total;
+  const busy = previewBusy || committing;
+  const displayError = commitError || previewError;
+
+  const commit = async () => {
+    if (!canCommit || !password || busy) return;
+    committingRef.current = true;
+    setCommitError(null);
+    onCommittingChange(true);
+    try {
+      await postOperation({ operation: 'import_commit', __users: text, password });
+      window.location.reload();
+    } catch (error) {
+      committingRef.current = false;
+      setCommitError(error instanceof Error ? error.message : String(error));
+      onCommittingChange(false);
+    }
+  };
+
+  return (
+    <DialogContent size="xl" onClose={onClose}>
+      <DialogHeader><DialogTitle className="flex items-center gap-2"><FileUp className="size-4" />批量导入账号</DialogTitle></DialogHeader>
+      <DialogBody className="space-y-4">
+        {children}
+        {canCommit ? (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <SummaryBox label="变更前" value={{ accounts: '保持不变' }} />
+              <SummaryBox label="变更后" value={{ createdAccounts: preview.summary.ready }} />
+            </div>
+            <FormField label="当前管理员密码" htmlFor="import-accounts-admin-password" required hint="再次校验数据后才会执行导入。">
+              <Input
+                id="import-accounts-admin-password"
+                type="password"
+                autoComplete="current-password"
+                disabled={busy}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </FormField>
+          </>
+        ) : null}
+        {displayError ? <Alert tone="danger">{displayError}</Alert> : null}
+      </DialogBody>
+      <DialogFooter className="border-t">
+        <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
+        <Button
+          type="button"
+          variant="primary"
+          disabled={busy || !canCommit || !password}
+          onClick={() => void commit()}
+        >
+          {committing ? <Spinner /> : <FileUp />}{committing ? '导入中…' : '确认导入'}
+        </Button>
+      </DialogFooter>
+    </DialogContent>
+  );
+}
+
+export function ImportAccountsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [committing, setCommitting] = useState(false);
+  const busy = previewBusy || committing;
 
   const reset = () => {
     setText('');
     setPreview(null);
-    setPassword('');
-    setBusy(false);
-    setError(null);
+    setPreviewBusy(false);
+    setPreviewError(null);
+    setCommitting(false);
   };
   const close = () => {
     if (busy) return;
@@ -803,85 +969,56 @@ function ImportAccountsDialog({ open, onClose }: { open: boolean; onClose: () =>
   };
   const runPreview = async () => {
     if (!text.trim() || busy) return;
-    setBusy(true);
-    setError(null);
+    setPreviewBusy(true);
+    setPreviewError(null);
     try {
       const result = await postOperation<ImportPreview>({ operation: 'import_preview', __users: text });
       setPreview(result);
-    } catch (previewError) {
-      setError(previewError instanceof Error ? previewError.message : String(previewError));
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
-    }
-  };
-  const commit = async () => {
-    if (!preview || preview.summary.ready !== preview.summary.total || !password || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await postOperation({ operation: 'import_commit', __users: text, password });
-      window.location.reload();
-    } catch (commitError) {
-      setError(commitError instanceof Error ? commitError.message : String(commitError));
-      setBusy(false);
+      setPreviewBusy(false);
     }
   };
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && close()}>
-      <DialogContent size="xl" onClose={close}>
-        <DialogHeader><DialogTitle className="flex items-center gap-2"><FileUp className="size-4" />批量导入账号</DialogTitle></DialogHeader>
-        <DialogBody className="space-y-4">
-            <FormField
-              label="账号数据"
-              required
-              hint={'每行：邮箱<TAB>用户名<TAB>密码<TAB>展示名<TAB>{"school":"学校","studentId":"学号","group":"组名"}；也支持逗号分隔。最多 1000 行。'}
-            >
-              <Textarea className="min-h-40 font-mono text-xs" value={text} onChange={(event) => { setText(event.target.value); setPreview(null); }} />
-            </FormField>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="secondary" disabled={!text.trim() || busy} onClick={() => void runPreview()}>
-                {busy && !preview ? <Spinner /> : <Search />}预览校验
-              </Button>
-              {preview ? (
-                <span className="text-sm text-fg-muted">共 {preview.summary.total} 行，可创建 {preview.summary.ready} 行，问题 {preview.summary.invalid} 行</span>
-              ) : null}
-            </div>
-            {preview ? (
-              <div className="overflow-hidden rounded-lg border border-line">
-                <DataTable
-                  mobile="stack"
-                  columns={importPreviewColumns}
-                  rows={preview.rows}
-                  rowKey={(row) => String(row.line)}
-                />
-              </div>
-            ) : null}
-            {preview && preview.summary.ready === preview.summary.total && preview.summary.total > 0 ? (
-              <>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <SummaryBox label="变更前" value={{ accounts: '保持不变' }} />
-                  <SummaryBox label="变更后" value={{ createdAccounts: preview.summary.ready }} />
-                </div>
-                <FormField label="当前管理员密码" required hint="再次校验数据后才会执行导入。">
-                  <Input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
-                </FormField>
-              </>
-            ) : null}
-            {error ? <Alert tone="danger">{error}</Alert> : null}
-        </DialogBody>
-        <DialogFooter className="border-t">
-          <Button type="button" variant="secondary" disabled={busy} onClick={close}>取消</Button>
-          <Button
-            type="button"
-            variant="primary"
-            disabled={busy || !preview || preview.summary.total === 0 || preview.summary.ready !== preview.summary.total || !password}
-            onClick={() => void commit()}
-          >
-            {busy && preview ? <Spinner /> : <FileUp />}{busy && preview ? '导入中…' : '确认导入'}
+      <ImportAccountsCommitShell
+        open={open}
+        text={text}
+        preview={preview}
+        previewBusy={previewBusy}
+        previewError={previewError}
+        committing={committing}
+        onClose={close}
+        onCommittingChange={setCommitting}
+      >
+        <FormField
+          label="账号数据"
+          required
+          hint={'每行：邮箱<TAB>用户名<TAB>密码<TAB>展示名<TAB>{"school":"学校","studentId":"学号","group":"组名"}；也支持逗号分隔。最多 1000 行。'}
+        >
+          <Textarea
+            className="min-h-40 font-mono text-xs"
+            disabled={busy}
+            value={text}
+            onChange={(event) => {
+              if (busy) return;
+              setText(event.target.value);
+              setPreview(null);
+            }}
+          />
+        </FormField>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="secondary" disabled={!text.trim() || busy} onClick={() => void runPreview()}>
+            {previewBusy ? <Spinner /> : <Search />}预览校验
           </Button>
-        </DialogFooter>
-      </DialogContent>
+          {preview ? (
+            <span className="text-sm text-fg-muted">共 {preview.summary.total} 行，可创建 {preview.summary.ready} 行，问题 {preview.summary.invalid} 行</span>
+          ) : null}
+        </div>
+        {preview ? <ImportPreviewTable rows={preview.rows} /> : null}
+      </ImportAccountsCommitShell>
     </Dialog>
   );
 }

@@ -235,6 +235,38 @@ export async function listPidNamespaceOptions(): Promise<PidNamespaceOption[]> {
   return page.pidNamespaces;
 }
 
+const FETCH_PROBLEMS_DEFAULT_CONCURRENCY = 5;
+const FETCH_PROBLEMS_MAX_CONCURRENCY = 6;
+
+export interface FetchProblemsByIdsOptions {
+  signal?: AbortSignal;
+  concurrency?: number;
+  knownProblems?: ReadonlyMap<string, ProblemOption> | Readonly<Record<string, ProblemOption>> | readonly ProblemOption[];
+}
+
+function indexKnownProblems(
+  known: FetchProblemsByIdsOptions['knownProblems'],
+): Map<string, ProblemOption> {
+  const map = new Map<string, ProblemOption>();
+  if (!known) return map;
+  const register = (key: string, item: ProblemOption | undefined) => {
+    if (!item || !item.title) return;
+    if (key) map.set(key, item);
+    if (item.pid !== undefined && item.pid !== '') map.set(String(item.pid), item);
+    if (item.docId) map.set(String(item.docId), item);
+  };
+  if (known instanceof Map) {
+    known.forEach((item, key) => register(key, item));
+  } else if (Array.isArray(known)) {
+    for (const item of known) register('', item);
+  } else {
+    for (const [key, item] of Object.entries(known)) {
+      register(key, item);
+    }
+  }
+  return map;
+}
+
 /**
  * Search problems via the existing Hydro /p endpoint with JSON Accept.
  * `quick=true` keeps the projection small. Limit is server-clamped.
@@ -242,15 +274,19 @@ export async function listPidNamespaceOptions(): Promise<PidNamespaceOption[]> {
 export async function searchProblems(
   query: string | number,
   limit = 20,
-  options?: { kind?: string; quick?: boolean },
+  options?: { kind?: string; quick?: boolean; signal?: AbortSignal },
 ): Promise<ProblemOption[]> {
+  if (options?.signal?.aborted) return [];
   const url = new URL('/p', window.location.origin);
   if (query) url.searchParams.set('q', String(query));
   if (options?.quick !== false) url.searchParams.set('quick', 'true');
   url.searchParams.set('limit', String(limit));
   if (options?.kind) url.searchParams.set('kind', options.kind);
   try {
-    const res = await fetchHydroResponse(url.toString(), { headers: { Accept: 'application/json' } });
+    const fetchInit: RequestInit = options?.signal
+      ? { headers: { Accept: 'application/json' }, signal: options.signal }
+      : { headers: { Accept: 'application/json' } };
+    const res = await fetchHydroResponse(url.toString(), fetchInit);
     if (!res.ok) return [];
     const data: unknown = await res.json().catch(() => null);
     const pdocs = data && typeof data === 'object' ? (data as { pdocs?: unknown }).pdocs : null;
@@ -272,20 +308,64 @@ export async function searchProblems(
 
 /**
  * Fetch problem docs for a known set of pids/docIds (used to seed the
- * MultiSelect value from a stored CSV without losing titles). Falls
- * through to a placeholder if a pid isn't found.
+ * MultiSelect value from a stored CSV without losing titles). Deduplicates
+ * queries, skips known cached problems, caps concurrency to avoid connection
+ * pool storms, and forwards optional AbortSignal cancellation.
  */
-export async function fetchProblemsByIds(ids: Array<string | number>): Promise<ProblemOption[]> {
+export async function fetchProblemsByIds(
+  ids: Array<string | number>,
+  options?: FetchProblemsByIdsOptions,
+): Promise<ProblemOption[]> {
   if (!ids.length) return [];
-  // Hydro's /p endpoint doesn't accept "ids=..." cleanly; the cheapest
-  // workaround is one search per id (each cheap, parallel).
-  const results = await Promise.all(
-    ids.map(async (id) => {
-      const list = await searchProblems(id, 5);
-      return list.find((p) => String(p.pid) === id || String(p.docId) === id) || { docId: Number(id) || 0, pid: id, title: '' };
-    }),
+  const signal = options?.signal;
+  const knownMap = indexKnownProblems(options?.knownProblems);
+  const requestedConcurrency = options?.concurrency ?? FETCH_PROBLEMS_DEFAULT_CONCURRENCY;
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      FETCH_PROBLEMS_MAX_CONCURRENCY,
+      Number.isFinite(requestedConcurrency) ? Math.floor(requestedConcurrency) : FETCH_PROBLEMS_DEFAULT_CONCURRENCY,
+    ),
   );
-  return results;
+
+  const pendingQueue: Array<{ queryKey: string; rawId: string | number }> = [];
+  const seenFetchKeys = new Set<string>();
+  for (const id of ids) {
+    const queryKey = String(id);
+    if (knownMap.has(queryKey) || seenFetchKeys.has(queryKey)) continue;
+    seenFetchKeys.add(queryKey);
+    pendingQueue.push({ queryKey, rawId: id });
+  }
+
+  const fetchedLists = new Map<string, ProblemOption[]>();
+  if (pendingQueue.length > 0 && !signal?.aborted) {
+    let cursor = 0;
+    const workerCount = Math.min(concurrency, pendingQueue.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < pendingQueue.length) {
+        if (signal?.aborted) break;
+        const idx = cursor;
+        cursor += 1;
+        const task = pendingQueue[idx];
+        if (!task) break;
+        const list = await searchProblems(task.rawId, 5, signal ? { signal } : undefined);
+        if (signal?.aborted) break;
+        fetchedLists.set(task.queryKey, list);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  return ids.map((id) => {
+    const queryKey = String(id);
+    const cached = knownMap.get(queryKey);
+    if (cached) return cached;
+    const list = fetchedLists.get(queryKey) ?? [];
+    return (
+      list.find((p) => String(p.pid) === id || String(p.docId) === id)
+      || { docId: Number(id) || 0, pid: id, title: '' }
+    );
+  });
 }
 
 /** Identify a ProblemOption by Hydro's internal numeric docId for form submits. */

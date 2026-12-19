@@ -4,7 +4,7 @@ import { ManualGradingPanel } from '@/pages/manual-grading';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import type { RapidPassEvidence, TeachTab } from '@hydrooj/common';
 import { Download, FileSpreadsheet, Trophy } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -32,6 +32,12 @@ const LOAD_FAILED = '读取成绩失败';
 const EXPORT_FAILED = '导出 Excel 失败。';
 const DASH = '\u2014';
 const DOT = '\u00B7';
+const GRADES_PAGE_SIZE = 100;
+const PINNED_STUDENT_HEADER_CLASS = 'sticky left-0 z-30 bg-surface-sunken';
+const PINNED_STUDENT_CELL_CLASS = 'sticky left-0 z-10 bg-surface group-hover:bg-surface-hover';
+const EMPTY_GRADES = <EmptyState compact title="没有符合条件的成绩" />;
+
+const gradeRowKey = (row: GradeRow): string => row.key;
 
 type GradesPhase =
   | { kind: 'loading' }
@@ -86,39 +92,21 @@ function ActionLink({ href, children }: { href: string; children: ReactNode }) {
   );
 }
 
-function PinFirstColumn({ header = false, children }: { header?: boolean; children: ReactNode }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    const cell = ref.current?.closest('th, td');
-    if (!(cell instanceof HTMLElement)) return;
-    cell.classList.add('sticky', 'left-0');
-    cell.classList.toggle('bg-surface-sunken', header);
-    cell.classList.toggle('bg-surface', !header);
-    cell.classList.toggle('z-30', header);
-    cell.classList.toggle('z-10', !header);
-    cell.classList.toggle('group-hover:bg-surface-hover', !header);
-    cell.style.zIndex = header ? '30' : '10';
-  }, [header]);
-  return <span ref={ref} className="sticky left-0">{children}</span>;
-}
-
-function renderProblemHeader(column: GradeColumn, rows: readonly GradeRow[]): ReactNode {
+function renderProblemHeader(column: GradeColumn, statText: string | null): ReactNode {
   const matrix = column.matrix;
   return (
     <span className="inline-flex min-w-24 flex-col items-center gap-0.5 whitespace-normal font-normal">
       <span className="font-semibold text-fg">{matrix?.title ?? column.header}</span>
       {matrix?.subtitle ? <span className="max-w-36 truncate text-fg-subtle">{matrix.subtitle}</span> : null}
       {column.counts && <span className="tabular text-fg-subtle" title="按题累计，每名选手或队伍每题只计一次通过">全场通过 {column.counts.nAccept} · 提交 {column.counts.nSubmit} 次</span>}
-      {matrix && <span className="text-fg-subtle">{matrixStat(rows, column.key, matrix.full)}</span>}
+      {statText !== null && <span className="text-fg-subtle">{statText}</span>}
     </span>
   );
 }
 
-function renderHeader(column: GradeColumn, rows: readonly GradeRow[]): ReactNode {
-  if (column.key === 'student') {
-    return <PinFirstColumn header>学生</PinFirstColumn>;
-  }
-  if (column.matrix || column.counts) return renderProblemHeader(column, rows);
+function renderHeader(column: GradeColumn, statText: string | null): ReactNode {
+  if (column.key === 'student') return '学生';
+  if (column.matrix || column.counts) return renderProblemHeader(column, statText);
   return column.header;
 }
 
@@ -223,14 +211,14 @@ function renderTotalWithPractice(row: GradeRow, text: string): ReactNode {
 
 function renderStudent(row: GradeRow, evidence?: RapidPassEvidence): ReactNode {
   return (
-    <PinFirstColumn>
+    <>
       <span className="flex items-center gap-1.5 font-medium text-fg">
         <span>{row.name}</span>
         {row.practiceSummary?.practiceOnly ? <Badge variant="outline" size="sm">仅补题</Badge> : null}
       </span>
       {evidence ? <RapidPassMark evidence={evidence} /> : null}
       {row.studentId !== '' ? <span className="block font-mono text-xs text-fg-muted">{row.studentId}</span> : null}
-    </PinFirstColumn>
+    </>
   );
 }
 
@@ -313,6 +301,33 @@ function PracticePassPanel({
   );
 }
 
+function GradesDataTableImpl({
+  columns,
+  rows,
+  sort,
+  onSort,
+}: {
+  columns: Column<GradeRow>[];
+  rows: readonly GradeRow[];
+  sort: SortState | undefined;
+  onSort: ((sort: SortState) => void) | undefined;
+}) {
+  return (
+    <DataTable
+      columns={columns}
+      rows={rows}
+      rowKey={gradeRowKey}
+      sort={sort}
+      onSort={onSort}
+      mobile="scroll"
+      stickyHeader
+      empty={EMPTY_GRADES}
+    />
+  );
+}
+
+const GradesDataTable = memo(GradesDataTableImpl);
+
 function GradesTable({
   payload,
   grades,
@@ -328,20 +343,30 @@ function GradesTable({
   const rapid = useRapidPassReview(reviewUrl);
   const [groupId, setGroupId] = useState('all');
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [practiceSort, setPracticeSort] = useState<SortState | null>(null);
+  const [page, setPage] = useState(1);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const exportingRef = useRef(false);
   const practiceSortable = payload.container.type === 'practice';
+  const searchableRows = useMemo(
+    () => grades.rows.map((row) => ({
+      row,
+      haystack: `${row.studentId}\n${row.name}\n${row.searchText}`.toLowerCase(),
+    })),
+    [grades.rows],
+  );
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return grades.rows.filter((row) => {
-      if (groupId !== 'all' && !row.groupIds.includes(groupId)) return false;
-      if (needle === '') return true;
-      const haystack = `${row.studentId}\n${row.name}\n${row.searchText}`.toLowerCase();
-      return haystack.includes(needle);
-    });
-  }, [grades.rows, groupId, query]);
+    const needle = deferredQuery.trim().toLowerCase();
+    const matched: GradeRow[] = [];
+    for (const entry of searchableRows) {
+      if (groupId !== 'all' && !entry.row.groupIds.includes(groupId)) continue;
+      if (needle !== '' && !entry.haystack.includes(needle)) continue;
+      matched.push(entry.row);
+    }
+    return matched;
+  }, [searchableRows, groupId, deferredQuery]);
   const shown = useMemo(() => {
     if (!practiceSortable || grades.practice === null || practiceSort === null) return filtered;
     if (practiceSort.key !== 'done' && practiceSort.key !== 'studentId') return filtered;
@@ -357,6 +382,14 @@ function GradesTable({
       })
       .map(({ row }) => row);
   }, [filtered, grades.practice, practiceSort, practiceSortable]);
+  const totalPages = Math.max(1, Math.ceil(shown.length / GRADES_PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const pagedRows = useMemo(
+    () => (shown.length <= GRADES_PAGE_SIZE
+      ? shown
+      : shown.slice((safePage - 1) * GRADES_PAGE_SIZE, safePage * GRADES_PAGE_SIZE)),
+    [shown, safePage],
+  );
   const practice = grades.practice;
   const practiceMembers = useMemo(() => {
     if (practice === null) return null;
@@ -366,22 +399,60 @@ function GradesTable({
       return member;
     });
   }, [filtered, practice]);
-  const hasExportOnlyPractice = grades.columns.some((column) => column.exportOnly);
-  const visibleColumns = grades.columns.filter((column) => !column.exportOnly);
-  const columns: Column<GradeRow>[] = visibleColumns.map((column) => ({
-    key: column.key,
-    header: renderHeader(column, shown),
-    align: column.align,
-    sortable: practiceSortable && (column.key === 'done' || column.key === 'studentId'),
-    cell: (row) => {
-      const content = renderGradeCell(column, row, rapid.review?.signals.get(row.key));
-      if (payload.container.type === 'practice' || !row.key.startsWith('user:')) return content;
-      if (column.key !== 'student' && column.key !== 'total' && !column.key.startsWith('problem:')) return content;
-      let href = participantRecordsUrl(recordsBase, payload.container.id, row.key.slice(5), payload.container.type);
-      if (column.key.startsWith('problem:')) href += `&pid=${encodeURIComponent(column.key.slice(8))}`;
-      return <a href={href} className="block hover:text-brand-fg hover:underline">{content}</a>;
-    },
-  }));
+  const hasExportOnlyPractice = useMemo(
+    () => grades.columns.some((column) => column.exportOnly),
+    [grades.columns],
+  );
+  const visibleColumns = useMemo(
+    () => grades.columns.filter((column) => !column.exportOnly),
+    [grades.columns],
+  );
+  const matrixStats = useMemo(() => {
+    const stats = new Map<string, string>();
+    for (const column of visibleColumns) {
+      if (column.matrix) {
+        stats.set(column.key, matrixStat(shown, column.key, column.matrix.full));
+      }
+    }
+    return stats;
+  }, [visibleColumns, shown]);
+  const rapidSignals = rapid.review?.signals;
+  const containerType = payload.container.type;
+  const containerId = payload.container.id;
+  const columns = useMemo<Column<GradeRow>[]>(
+    () => visibleColumns.map((column) => ({
+      key: column.key,
+      header: renderHeader(column, matrixStats.get(column.key) ?? null),
+      align: column.align,
+      headerClassName: column.key === 'student' ? PINNED_STUDENT_HEADER_CLASS : undefined,
+      cellClassName: column.key === 'student' ? PINNED_STUDENT_CELL_CLASS : undefined,
+      sortable: practiceSortable && (column.key === 'done' || column.key === 'studentId'),
+      cell: (row) => {
+        const content = renderGradeCell(column, row, rapidSignals?.get(row.key));
+        if (containerType === 'practice' || !row.key.startsWith('user:')) return content;
+        if (column.key !== 'student' && column.key !== 'total' && !column.key.startsWith('problem:')) return content;
+        let href = participantRecordsUrl(recordsBase, containerId, row.key.slice(5), containerType);
+        if (column.key.startsWith('problem:')) href += `&pid=${encodeURIComponent(column.key.slice(8))}`;
+        return <a href={href} className="block hover:text-brand-fg hover:underline">{content}</a>;
+      },
+    })),
+    [visibleColumns, matrixStats, practiceSortable, containerType, containerId, recordsBase, rapidSignals],
+  );
+  const groupOptions = useMemo(
+    () => [
+      { value: 'all', label: '全部用户组' },
+      ...grades.groups.map((group) => ({ value: group.id, label: group.name })),
+    ],
+    [grades.groups],
+  );
+  const handleGroupChange = useCallback((nextGroupId: string) => {
+    setGroupId(nextGroupId);
+    setPage(1);
+  }, []);
+  const handlePracticeSort = useCallback((nextSort: SortState) => {
+    setPracticeSort(nextSort);
+    setPage(1);
+  }, []);
   const manageHref = payload.container.links.manage;
   const boardHref = payload.container.links.scoreboard;
   const showRescore = payload.container.type === 'exam' && manageHref !== null && manageHref !== '';
@@ -449,15 +520,15 @@ function GradesTable({
           ariaLabel="用户组"
           className="w-48"
           value={groupId}
-          onValueChange={setGroupId}
-          options={[
-            { value: 'all', label: '全部用户组' },
-            ...grades.groups.map((group) => ({ value: group.id, label: group.name })),
-          ]}
+          onValueChange={handleGroupChange}
+          options={groupOptions}
         />
         <SearchInput
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setPage(1);
+          }}
           placeholder="学号或姓名"
           aria-label="学号或姓名"
           className="w-64"
@@ -465,7 +536,36 @@ function GradesTable({
       </Toolbar>
       <Panel
         flush
-        footer={(
+        footer={totalPages > 1 ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-fg-subtle">
+              {hasExportOnlyPractice
+                ? `${filtered.length} 人 ${DOT} 编程题显示赛时成绩/补题成绩（导出含补题明细）`
+                : `${filtered.length} 人`}
+            </p>
+            <div className="flex items-center gap-2 text-sm text-fg-subtle">
+              <span className="tabular">{`第 ${safePage} / ${totalPages} 页`}</span>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={safePage <= 1}
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
+              >
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
+              >
+                下一页
+              </Button>
+            </div>
+          </div>
+        ) : (
           <p className="text-sm text-fg-subtle">
             {hasExportOnlyPractice
               ? `${filtered.length} 人 ${DOT} 编程题显示赛时成绩/补题成绩（导出含补题明细）`
@@ -473,15 +573,11 @@ function GradesTable({
           </p>
         )}
       >
-        <DataTable
+        <GradesDataTable
           columns={columns}
-          rows={shown}
-          rowKey={(row) => row.key}
+          rows={pagedRows}
           sort={practiceSort ?? undefined}
-          onSort={practiceSortable ? setPracticeSort : undefined}
-          mobile="scroll"
-          stickyHeader
-          empty={<EmptyState compact title="没有符合条件的成绩" />}
+          onSort={practiceSortable ? handlePracticeSort : undefined}
         />
       </Panel>
       {practice !== null && practiceMembers !== null ? (

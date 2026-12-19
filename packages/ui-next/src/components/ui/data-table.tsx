@@ -19,6 +19,10 @@ export interface Column<T> {
   /** Hidden in the table layout below this breakpoint. */
   hideBelow?: Breakpoint;
   sortable?: boolean;
+  /** Extra classes applied to this column's desktop `<th>` cell. */
+  headerClassName?: string;
+  /** Extra classes applied to this column's desktop `<td>` cells. */
+  cellClassName?: string;
   /** In stacked cards: 'title' is the heading, 'meta' a trailing chip, 'hidden' is omitted. */
   stackRole?: 'title' | 'meta' | 'row' | 'hidden';
 }
@@ -299,6 +303,7 @@ export function DataTable<T>({
                       stickyHeader && 'sticky top-0 z-20',
                       alignClass(column.align),
                       column.hideBelow && HIDE[column.hideBelow],
+                      column.headerClassName,
                     )}
                   >
                     {column.sortable && onSort ? (
@@ -333,7 +338,14 @@ export function DataTable<T>({
                 <tr key={index}>
                   {selectable ? <td className="h-(--row-h) border-b border-line-subtle pl-4" /> : null}
                   {columns.map((column) => (
-                    <td key={column.key} className={cn('h-(--row-h) border-b border-line-subtle px-4', column.hideBelow && HIDE[column.hideBelow])}>
+                    <td
+                      key={column.key}
+                      className={cn(
+                        'h-(--row-h) border-b border-line-subtle px-4',
+                        column.hideBelow && HIDE[column.hideBelow],
+                        column.cellClassName,
+                      )}
+                    >
                       <div className="skeleton h-3 rounded-sm" style={{ width: `${40 + ((index * 17 + column.key.length * 13) % 50)}%` }} />
                     </td>
                   ))}
@@ -375,6 +387,7 @@ export function DataTable<T>({
                           'h-(--row-h) border-b border-line-subtle px-4 text-fg group-last:border-b-0',
                           alignClass(column.align),
                           column.hideBelow && HIDE[column.hideBelow],
+                          column.cellClassName,
                         )}
                       >
                         {linked ? raiseControls(column.cell(row)) : column.cell(row)}

@@ -6,9 +6,15 @@
  *   - admin_collect_edit.html  → AdminCollectEditPage  (create + edit)
  *   - admin_collect_stats.html → AdminCollectStatsPage
  */
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArrowLeft, Bell, FileDown, FolderUp, Plus, Save, Trash2 } from 'lucide-react';
-import { DomainUserSearchOption, domainUserSearchLabel, loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
+import {
+  DomainUserSearchOption,
+  domainUserSearchLabel,
+  loadDomainUsers,
+  loadDomainUsersByIds,
+  type DomainUserOption,
+} from '@/components/domain-user-search';
 import { ModuleWorkspace, type ModuleWorkspaceNavItem } from '@/components/management/module-workspace';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -22,6 +28,7 @@ import { FormField, FormRow, FormSection } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { MultiSelect } from '@/components/ui/multi-select';
+import { Pagination } from '@/components/ui/pagination';
 import { SimpleSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -66,7 +73,19 @@ const HARD_MAX_FILES = 5;
 const MIB = 1024 * 1024;
 
 type CollectRequestStatus = 'draft' | 'published' | 'closed' | 'archived';
+type CollectListStatusFilter = CollectRequestStatus | 'active' | 'all';
 type ProgressRowStatus = 'submitted' | 'missing';
+
+const COLLECT_LIST_DEFAULT_LIMIT = 50;
+
+const COLLECT_LIST_STATUS_OPTIONS: ReadonlyArray<{ value: CollectListStatusFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'active', label: '进行中' },
+  { value: 'draft', label: '草稿' },
+  { value: 'published', label: '已发布' },
+  { value: 'closed', label: '已关闭' },
+  { value: 'archived', label: '已归档' },
+];
 
 interface SchoolRef {
   _id: string;
@@ -141,6 +160,11 @@ interface CollectListPageData {
   schools: SchoolRef[];
   canCreate: boolean;
   canCreateSigning: boolean;
+  page: number;
+  limit: number;
+  total: number;
+  pageCount: number;
+  status: CollectListStatusFilter;
 }
 
 interface CollectEditPageData {
@@ -319,6 +343,14 @@ function parseStatus(value: unknown): CollectRequestStatus {
   throw new Error('收集状态格式不正确');
 }
 
+function parseListStatusFilter(value: unknown): CollectListStatusFilter {
+  if (value === undefined || value === null || value === '') return 'all';
+  if (value === 'all' || value === 'active' || value === 'draft' || value === 'published' || value === 'closed' || value === 'archived') {
+    return value;
+  }
+  throw new Error('收集状态筛选格式不正确');
+}
+
 function parseAllowedExts(value: unknown): AllowedExt[] {
   if (!Array.isArray(value)) throw new Error('允许的扩展名格式不正确');
   const out: AllowedExt[] = [];
@@ -491,11 +523,29 @@ function parseListPageData(value: unknown, currentUid: number): CollectListPageD
   const rec = asRecord(value, '文件收集列表');
   const schools = parseSchoolRefs(rec.schools);
   if (!Array.isArray(rec.requests)) throw new Error('文件收集列表格式不正确');
+  const requests = rec.requests.map((item) => parseListItem(item, schools, currentUid));
+  const limit = rec.limit === undefined || rec.limit === null
+    ? COLLECT_LIST_DEFAULT_LIMIT
+    : asBoundedInt(rec.limit, 1, Number.MAX_SAFE_INTEGER, '每页条数');
+  const total = rec.total === undefined || rec.total === null
+    ? requests.length
+    : asNonNegativeInt(rec.total, '总条数');
+  const pageCount = rec.pageCount === undefined || rec.pageCount === null
+    ? Math.max(1, Math.ceil(total / limit))
+    : asBoundedInt(rec.pageCount, 1, Number.MAX_SAFE_INTEGER, '总页数');
+  const page = rec.page === undefined || rec.page === null
+    ? 1
+    : asBoundedInt(rec.page, 1, Number.MAX_SAFE_INTEGER, '页码');
   return {
-    requests: rec.requests.map((item) => parseListItem(item, schools, currentUid)),
+    requests,
     schools,
     canCreate: optionalBoolean(rec.canCreate, true, '创建权限'),
     canCreateSigning: optionalBoolean(rec.canCreateSigning, false, '签署创建权限'),
+    page,
+    limit,
+    total,
+    pageCount,
+    status: parseListStatusFilter(rec.status),
   };
 }
 
@@ -719,23 +769,45 @@ function serializeSlots(slots: SlotDraft[]) {
   });
 }
 
-/**
- * 用户组下拉选项：常规选择器过滤已归档组；
- * 当前已选中的历史值保留并标注「已归档」，保证旧收集的引用仍可解析。
- */
-function groupSelectOptions(userGroups: GroupRef[], schools: SchoolRef[], selected?: string) {
-  return userGroups
-    .filter((g) => !g.archivedAt || g._id === selected)
-    .map((g) => {
-      const s = schools.find((s2) => s2._id === g.schoolId);
-      const base = `${s ? `${s.name} / ` : ''}${g.name}`;
-      return { value: g._id, label: g.archivedAt ? `${base}（已归档）` : base };
-    });
+const PACK_LAYOUT_SELECT_OPTIONS = [...PACK_LAYOUT_OPTIONS];
+
+function formatGroupLabel(group: GroupRef, schoolNameById: ReadonlyMap<string, string>): string {
+  const schoolName = group.schoolId ? schoolNameById.get(group.schoolId) : undefined;
+  const base = schoolName ? `${schoolName} / ${group.name}` : group.name;
+  return group.archivedAt ? `${base}（已归档）` : base;
 }
 
-function groupLabel(group: GroupRef, schools: SchoolRef[]): string {
-  return groupSelectOptions([group], schools, group._id)[0]?.label || group.name;
+function AudienceGroupListView({
+  options,
+  selectedGroupIds,
+  canEdit,
+  onToggleGroup,
+}: {
+  options: ReadonlyArray<{ value: string; label: string }>;
+  selectedGroupIds: ReadonlySet<string>;
+  canEdit: boolean;
+  onToggleGroup: (groupId: string, checked: boolean) => void;
+}) {
+  if (options.length === 0) {
+    return <p className="text-sm text-fg-muted">这所学校还没有可用用户组</p>;
+  }
+  return (
+    <>
+      {options.map((option) => (
+        <label key={option.value} className="flex min-h-10 cursor-pointer items-center gap-2 text-sm">
+          <Checkbox
+            checked={selectedGroupIds.has(option.value)}
+            disabled={!canEdit}
+            onCheckedChange={(next) => onToggleGroup(option.value, next)}
+          />
+          {option.label}
+        </label>
+      ))}
+    </>
+  );
 }
+
+const AudienceGroupList = memo(AudienceGroupListView);
 
 function statusLabel(status: CollectRequestStatus): string {
   if (status === 'draft') return '草稿';
@@ -780,10 +852,19 @@ function CollaboratorSelect({
   );
 }
 
+function collectListUrl(collectBase: string, status: CollectListStatusFilter, limit: number): string {
+  const params = new URLSearchParams();
+  if (status !== 'all') params.set('status', status);
+  if (limit !== COLLECT_LIST_DEFAULT_LIMIT) params.set('limit', String(limit));
+  const query = params.toString();
+  return query ? `${collectBase}?${query}` : collectBase;
+}
+
 export function AdminCollectListPage() {
   const bs = useBootstrap();
   const data = parseListPageData(bs.page.data, bs.user.id);
   const collectBase = domainPath('/admin/collect');
+  const paginationBaseUrl = collectListUrl(collectBase, data.status, data.limit);
 
   return (
     <ModuleWorkspace
@@ -804,6 +885,20 @@ export function AdminCollectListPage() {
         ) : null
       }
     >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <MiniTabs<CollectListStatusFilter>
+          value={data.status}
+          size="md"
+          aria-label="收集状态筛选"
+          className="max-w-full overflow-x-auto"
+          items={COLLECT_LIST_STATUS_OPTIONS.map((option) => ({
+            value: option.value,
+            label: option.label,
+            href: collectListUrl(collectBase, option.value, data.limit),
+          }))}
+        />
+        <span className="text-xs text-fg-subtle tabular">共 {data.total} 条</span>
+      </div>
       <Card>
         <CardContent className="p-0">
           <Table className="min-w-0">
@@ -821,7 +916,7 @@ export function AdminCollectListPage() {
               {data.requests.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={6} className="py-12 text-center text-sm text-fg-muted">
-                    还没有文件收集，点击右上角「新建」开始创建
+                    {data.status === 'all' ? '还没有文件收集，点击右上角「新建」开始创建' : '当前筛选状态下没有文件收集'}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -893,13 +988,23 @@ export function AdminCollectListPage() {
           </Table>
         </CardContent>
       </Card>
+      {data.pageCount > 1 ? (
+        <div className="overflow-x-auto">
+          <Pagination
+            current={data.page}
+            total={data.pageCount}
+            baseUrl={paginationBaseUrl}
+            summary={`第 ${data.page} / ${data.pageCount} 页 · 共 ${data.total} 条`}
+          />
+        </div>
+      ) : null}
     </ModuleWorkspace>
   );
 }
 
 export function AdminCollectEditPage() {
   const bs = useBootstrap();
-  const data = parseEditPageData(bs.page.data, bs.user.id);
+  const data = useMemo(() => parseEditPageData(bs.page.data, bs.user.id), [bs.page.data, bs.user.id]);
   const initial = data.request;
   const isEdit = initial !== null;
   const canEdit = data.canEdit;
@@ -920,6 +1025,7 @@ export function AdminCollectEditPage() {
   const [slotNonce, setSlotNonce] = useState(1);
   const [slots, setSlots] = useState<SlotDraft[]>(() => (initial?.slots.length ? initial.slots : [defaultSlot('new-0')]));
   const [collaborators, setCollaborators] = useState<DomainUserOption[]>(data.collaborators);
+  const [collaboratorLoadError, setCollaboratorLoadError] = useState('');
   const [courseId, setCourseId] = useState(initial?.courseRef?.courseId || data.fromCourse || '');
   const [chapterId, setChapterId] = useState(initial?.courseRef?.chapterId || data.chapter || '');
   const [requireCourseExamComplete, setRequireCourseExamComplete] = useState(initial?.requireCourseExamComplete === true);
@@ -955,47 +1061,114 @@ export function AdminCollectEditPage() {
     });
   }
 
-  const collaboratorUidsKey = data.collaborators.map((user) => user._id).join(',');
+  const missingCollaboratorUids = useMemo(() => {
+    const seen = new Set<number>();
+    const missing: number[] = [];
+    for (const user of data.collaborators) {
+      if (user.uname || user.displayName) continue;
+      if (!Number.isSafeInteger(user._id) || user._id <= 0 || seen.has(user._id)) continue;
+      seen.add(user._id);
+      missing.push(user._id);
+    }
+    return missing;
+  }, [data.collaborators]);
+
   useEffect(() => {
-    const uids = collaboratorUidsKey
-      .split(',')
-      .map((item) => Number(item))
-      .filter((uid) => Number.isSafeInteger(uid) && uid > 0);
-    if (!uids.length) return undefined;
+    if (!missingCollaboratorUids.length) {
+      setCollaboratorLoadError('');
+      return undefined;
+    }
     let cancelled = false;
-    void Promise.all(
-      uids.map(async (uid) => {
-        try {
-          const users = await loadDomainUsers(bs.domain.id, String(uid));
-          return users.find((item) => item._id === uid) || { _id: uid };
-        } catch {
-          return { _id: uid };
-        }
-      }),
-    ).then((hydrated) => {
-      if (cancelled) return;
-      setCollaborators((prev) =>
-        prev.map((user) => {
-          const next = hydrated.find((item) => item._id === user._id);
-          return next && (next.uname || next.displayName) ? next : user;
-        }),
-      );
-    });
+    setCollaboratorLoadError('');
+    void loadDomainUsersByIds(bs.domain.id, missingCollaboratorUids)
+      .then((users) => {
+        if (cancelled) return;
+        const byId = new Map<number, DomainUserOption>();
+        for (const item of users) byId.set(item._id, item);
+        setCollaborators((prev) =>
+          prev.map((user) => {
+            const next = byId.get(user._id);
+            return next && (next.uname || next.displayName) ? next : user;
+          }),
+        );
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        console.error('[admin-collect] collaborator profile backfill failed', {
+          domainId: bs.domain.id,
+          uids: missingCollaboratorUids,
+          error,
+        });
+        const detail = error instanceof Error && error.message ? error.message : '请求失败';
+        setCollaboratorLoadError(`协作者资料加载失败：${detail}（已保存的 UID 仍可正常提交）。`);
+      });
     return () => {
       cancelled = true;
     };
-  }, [bs.domain.id, collaboratorUidsKey]);
+  }, [bs.domain.id, missingCollaboratorUids]);
+
+  const schoolNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const school of data.schools) map.set(school._id, school.name);
+    return map;
+  }, [data.schools]);
+
+  const selectedGroupIds = useMemo(() => new Set(groupIds), [groupIds]);
 
   const schoolGroups = useMemo(
     () =>
       data.groups.filter(
         (group) =>
           (group.schoolId === schoolId || isDeletedCollectGroupWithoutSchool(group)) &&
-          (!group.archivedAt || groupIds.includes(group._id)),
+          (!group.archivedAt || selectedGroupIds.has(group._id)),
       ),
-    [data.groups, schoolId, groupIds],
+    [data.groups, schoolId, selectedGroupIds],
   );
-  const selectedCourse = data.courses.find((course) => course._id === courseId) || null;
+
+  const groupSelectOptions = useMemo(
+    () =>
+      schoolGroups.map((group) => ({
+        value: group._id,
+        label: formatGroupLabel(group, schoolNameById),
+      })),
+    [schoolGroups, schoolNameById],
+  );
+
+  const schoolOptions = useMemo(
+    () => [
+      { value: '', label: '— 选择学校 —' },
+      ...data.schools.map((school) => ({ value: school._id, label: school.name })),
+    ],
+    [data.schools],
+  );
+
+  const courseOptions = useMemo(
+    () => [
+      { value: '', label: '不关联课程' },
+      ...data.courses.map((course) => ({ value: course._id, label: course.title })),
+    ],
+    [data.courses],
+  );
+
+  const selectedCourse = useMemo(
+    () => data.courses.find((course) => course._id === courseId) || null,
+    [data.courses, courseId],
+  );
+
+  const chapterOptions = useMemo(
+    () => [
+      { value: '', label: courseId ? '整门课程（不挂章节）' : '先选课程' },
+      ...(selectedCourse?.chapters || []).map((chapter) => ({ value: chapter._id, label: chapter.title })),
+    ],
+    [courseId, selectedCourse],
+  );
+
+  const slotsJson = useMemo(() => JSON.stringify(serializeSlots(slots)), [slots]);
+
+  const handleToggleGroup = useCallback((groupId: string, checked: boolean) => {
+    setGroupIds((ids) => (checked ? (ids.includes(groupId) ? ids : [...ids, groupId]) : ids.filter((id) => id !== groupId)));
+  }, []);
+
   const collectBase = domainPath('/admin/collect');
   const formAction = domainPath(isEdit ? `/admin/collect/${initial._id}/edit` : '/admin/collect/create');
   const status = initial?.status || 'draft';
@@ -1070,7 +1243,7 @@ export function AdminCollectEditPage() {
         {formError ? <Alert tone="danger">{formError}</Alert> : null}
         {isEdit ? <input type="hidden" name="id" value={initial._id} /> : null}
         {isEdit ? <input type="hidden" name="revision" value={String(initial.revision)} /> : null}
-        <input type="hidden" name="slots" value={JSON.stringify(serializeSlots(slots))} />
+        <input type="hidden" name="slots" value={slotsJson} />
         <input type="hidden" name="maxFileBytes" value={String(mibToBytes(maxFileMib, HARD_MAX_FILE_BYTES))} />
         <input type="hidden" name="maxTotalBytes" value={String(mibToBytes(maxTotalMib, HARD_MAX_TOTAL_BYTES))} />
         <input type="hidden" name="maxFiles" value={String(maxFiles)} />
@@ -1170,35 +1343,18 @@ export function AdminCollectEditPage() {
                     }}
                     disabled={!canEdit}
                     className="min-h-10"
-                    options={[
-                      { value: '', label: '— 选择学校 —' },
-                      ...data.schools.map((school) => ({ value: school._id, label: school.name })),
-                    ]}
+                    options={schoolOptions}
                   />
                 </FormField>
                 <FormField label="用户组" required hint="只显示所选学校的班级 / 队伍">
                   {schoolId ? (
                     <div className="max-h-64 space-y-1 overflow-y-auto rounded-md border border-line p-3">
-                      {schoolGroups.length === 0 ? (
-                        <p className="text-sm text-fg-muted">这所学校还没有可用用户组</p>
-                      ) : (
-                        schoolGroups.map((group) => {
-                          const checked = groupIds.includes(group._id);
-                          const label = groupLabel(group, data.schools);
-                          return (
-                            <label key={group._id} className="flex min-h-10 cursor-pointer items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={checked}
-                                disabled={!canEdit}
-                                onCheckedChange={(next) => {
-                                  setGroupIds((ids) => (next ? [...ids, group._id] : ids.filter((id) => id !== group._id)));
-                                }}
-                              />
-                              {label}
-                            </label>
-                          );
-                        })
-                      )}
+                      <AudienceGroupList
+                        options={groupSelectOptions}
+                        selectedGroupIds={selectedGroupIds}
+                        canEdit={canEdit}
+                        onToggleGroup={handleToggleGroup}
+                      />
                     </div>
                   ) : (
                     <p className="text-sm text-fg-muted">请先选择学校</p>
@@ -1356,7 +1512,7 @@ export function AdminCollectEditPage() {
                   }}
                   disabled={namesLocked}
                   className="min-h-10"
-                  options={[...PACK_LAYOUT_OPTIONS]}
+                  options={PACK_LAYOUT_SELECT_OPTIONS}
                 />
               </FormField>
               <FormField label="文件名格式" htmlFor="collect-file-name-template" hint="扩展名始终使用实际上传类型；不改学生文件本身">
@@ -1406,7 +1562,8 @@ export function AdminCollectEditPage() {
           <CardHeader>
             <CardTitle className="text-sm">协作者</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-3">
+            {collaboratorLoadError ? <Alert tone="warning">{collaboratorLoadError}</Alert> : null}
             <FormField label="可看进度、催未交和打包的教师" hint="不能把学生加进去；服务端会再查创建权限">
               <CollaboratorSelect domainId={bs.domain.id} value={collaborators} onChange={setCollaborators} disabled={!canEdit} />
             </FormField>
@@ -1433,10 +1590,7 @@ export function AdminCollectEditPage() {
                     }}
                     disabled={!canEdit}
                     className="min-h-10"
-                    options={[
-                      { value: '', label: '不关联课程' },
-                      ...data.courses.map((course) => ({ value: course._id, label: course.title })),
-                    ]}
+                    options={courseOptions}
                   />
                 </FormField>
                 <FormField label="章节" hint="留空表示挂在整门课程下">
@@ -1445,10 +1599,7 @@ export function AdminCollectEditPage() {
                     onValueChange={setChapterId}
                     disabled={!canEdit || !courseId}
                     className="min-h-10"
-                    options={[
-                      { value: '', label: courseId ? '整门课程（不挂章节）' : '先选课程' },
-                      ...(selectedCourse?.chapters || []).map((chapter) => ({ value: chapter._id, label: chapter.title })),
-                    ]}
+                    options={chapterOptions}
                   />
                 </FormField>
               </FormRow>
@@ -1722,8 +1873,14 @@ export function AdminCollectStatsPage() {
 
 function duplicateOtherCount(file: ProgressFile): number | null {
   if (file.duplicateCount === undefined || file.duplicateCount <= 1) return null;
-  if (file.duplicateStudentIds && file.duplicateStudentIds.length > 0) return file.duplicateStudentIds.length;
-  return file.duplicateCount - 1;
+  return Math.max(file.duplicateCount - 1, file.duplicateStudentIds?.length ?? 0);
+}
+
+function duplicateTooltip(file: ProgressFile, others: number): string | undefined {
+  const sampleIds = file.duplicateStudentIds;
+  if (!sampleIds || sampleIds.length === 0) return undefined;
+  const joined = sampleIds.join('、');
+  return sampleIds.length < others ? `${joined} 等共 ${others} 人` : joined;
 }
 
 function ProgressFileLink({
@@ -1753,7 +1910,7 @@ function ProgressFileLink({
           <span className={muted ? 'ml-1' : 'ml-1 text-fg-subtle'}>({formatSize(file.size)})</span>
         </a>
         {others !== null && others > 0 ? (
-          <Badge tone="warning" title={file.duplicateStudentIds?.join('、') || undefined}>
+          <Badge tone="warning" title={duplicateTooltip(file, others)}>
             与 {others} 人相同
           </Badge>
         ) : null}

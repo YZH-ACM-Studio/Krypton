@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Bell, ExternalLink, FileDown, Upload, X } from 'lucide-react';
 import { ModuleWorkspace } from '@/components/management/module-workspace';
 import { Alert } from '@/components/ui/alert';
@@ -74,6 +74,10 @@ interface AdminData {
   };
 }
 
+const SIGNING_PROGRESS_PAGE_SIZE = 50;
+
+const signingProgressRowKey = (row: SigningProgressRow): string => row.studentRecordId;
+
 export function AdminCollectSigningPage() {
   const bs = useBootstrap();
   const data = bs.page.data as AdminData;
@@ -85,17 +89,35 @@ export function AdminCollectSigningPage() {
   const [error, setError] = useState('');
   const [preview, setPreview] = useState('');
   const draft = !data.request?.publishedAt && data.request?.status === 'draft';
-  const fieldsDirty = JSON.stringify(fields) !== JSON.stringify(data.document?.fields || []);
+  const savedFieldsJson = useMemo(() => JSON.stringify(data.document?.fields || []), [data.document?.fields]);
+  const fieldsDirty = useMemo(() => JSON.stringify(fields) !== savedFieldsJson, [fields, savedFieldsJson]);
   const [tab, setTab] = useState<'settings' | 'document' | 'progress'>(!data.request ? 'settings' : draft ? 'document' : 'progress');
   const sourceFile = useRef<HTMLInputElement>(null);
   const [sourceName, setSourceName] = useState('');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState<SigningStatusFilter>('all');
   const [bindingFilter, setBindingFilter] = useState<SigningBindingFilter>('all');
   const [groupFilter, setGroupFilter] = useState('all');
-  const signingGroups = data.groups.filter((group) => data.request?.groupIds.includes(group.id));
-  const summary = summarizeSigningProgress(data.progress.rows);
-  const filteredRows = filterSigningProgress(data.progress.rows, search, statusFilter, bindingFilter, groupFilter);
+  const [progressPage, setProgressPage] = useState(1);
+  const signingGroups = useMemo(() => {
+    const allowedIds = new Set(data.request?.groupIds || []);
+    return data.groups.filter((group) => allowedIds.has(group.id));
+  }, [data.groups, data.request?.groupIds]);
+  const summary = useMemo(() => summarizeSigningProgress(data.progress.rows), [data.progress.rows]);
+  const filteredRows = useMemo(
+    () => filterSigningProgress(data.progress.rows, deferredSearch, statusFilter, bindingFilter, groupFilter),
+    [data.progress.rows, deferredSearch, statusFilter, bindingFilter, groupFilter],
+  );
+  useEffect(() => {
+    setProgressPage(1);
+  }, [deferredSearch, statusFilter, bindingFilter, groupFilter, data.progress.rows]);
+  const progressPageCount = Math.max(1, Math.ceil(filteredRows.length / SIGNING_PROGRESS_PAGE_SIZE));
+  const safeProgressPage = Math.min(progressPage, progressPageCount);
+  const pagedRows = useMemo(() => {
+    const start = (safeProgressPage - 1) * SIGNING_PROGRESS_PAGE_SIZE;
+    return filteredRows.slice(start, start + SIGNING_PROGRESS_PAGE_SIZE);
+  }, [filteredRows, safeProgressPage]);
   const hasFilters = !!search.trim() || statusFilter !== 'all' || bindingFilter !== 'all' || groupFilter !== 'all';
   const url = window.location.pathname;
   useEffect(
@@ -142,7 +164,11 @@ export function AdminCollectSigningPage() {
     setBusy(true);
     setError('');
     try {
-      const rows = filtered ? filteredRows : data.progress.rows;
+      const rows = filtered
+        ? (deferredSearch === search
+          ? filteredRows
+          : filterSigningProgress(data.progress.rows, search, statusFilter, bindingFilter, groupFilter))
+        : data.progress.rows;
       const studentIds = new Set(rows.map((row) => row.studentRecordId));
       const files = data.progress.files.filter((file) => (history || file.current) && (!filtered || studentIds.has(file.studentRecordId)));
       const lists: [string, AdminData['progress']['rows']][] = [
@@ -407,20 +433,22 @@ export function AdminCollectSigningPage() {
                       返回原文标定
                     </Button>
                   )}
-                  <SigningPdfViewer
-                    url={preview || domainPath(data.sourceUrl)}
-                    fields={preview ? [] : fields}
-                    onMark={
-                      data.canEdit && draft && marking && !preview
-                        ? (field) => {
-                            if (fields.length >= 32) setError('最多标定 32 个位置');
-                            else setFields([...fields, field]);
-                          }
-                        : undefined
-                    }
-                    kind={kind}
-                    browserCompat={bs.browserCompat}
-                  />
+                  {tab === 'document' && (
+                    <SigningPdfViewer
+                      url={preview || domainPath(data.sourceUrl)}
+                      fields={preview ? [] : fields}
+                      onMark={
+                        data.canEdit && draft && marking && !preview
+                          ? (field) => {
+                              if (fields.length >= 32) setError('最多标定 32 个位置');
+                              else setFields([...fields, field]);
+                            }
+                          : undefined
+                      }
+                      kind={kind}
+                      browserCompat={bs.browserCompat}
+                    />
+                  )}
                 </>
               )}
               {data.canEdit && (
@@ -571,8 +599,8 @@ export function AdminCollectSigningPage() {
               <p className="text-xs text-fg-subtle">筛选结果包含当前显示名单及这些学生的最新签署 PDF；未签署的学生只导出名单。</p>
             </div>
             <DataTable
-              rows={filteredRows}
-              rowKey={(row) => row.studentRecordId}
+              rows={pagedRows}
+              rowKey={signingProgressRowKey}
               mobile="stack"
               empty={
                 <EmptyState
@@ -642,6 +670,33 @@ export function AdminCollectSigningPage() {
                 },
               ]}
             />
+            {progressPageCount > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle px-4 py-3 text-sm text-fg-muted">
+                <span>
+                  第 {safeProgressPage} / {progressPageCount} 页 · 当前显示 {pagedRows.length} / 共 {filteredRows.length} 人
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeProgressPage <= 1}
+                    onClick={() => setProgressPage((page) => Math.max(1, page - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeProgressPage >= progressPageCount}
+                    onClick={() => setProgressPage((page) => Math.min(progressPageCount, page + 1))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )}
           </Panel>
         </div>
       )}

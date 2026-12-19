@@ -4,7 +4,7 @@
  */
 
 import { storedSetConfigOrNull, teachComposePath, teachTypeOfContestRule } from '@hydrooj/common';
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -2222,6 +2222,25 @@ function ContestPrintChrome({ examMode, tdoc, children }: { examMode: boolean; t
   return examMode ? <>{children}</> : <ContestManagementChrome tdoc={tdoc} active="print">{children}</ContestManagementChrome>;
 }
 
+function isPrintAbortError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError';
+}
+
+function cancellablePrintSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timerId);
+      resolve();
+    };
+    const timerId = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function ContestPrintPage() {
   const management = useContestManagement();
   const bs = useBootstrap();
@@ -2237,8 +2256,36 @@ export function ContestPrintPage() {
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [kioskEnabled, setKioskEnabled] = useState(false);
   const [printTab, setPrintTab] = useState<'submit' | 'queue' | 'kiosk'>('queue');
+  const mountedRef = useRef(true);
+  const printTimersRef = useRef<Set<number>>(new Set());
+  const printWindowsRef = useRef<Map<Window, () => void>>(new Map());
 
-  const postPrintOperation = async (payload: Record<string, string>): Promise<PrintOperationResponse> => {
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = printTimersRef.current;
+    const windows = printWindowsRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+      for (const [win, cleanup] of windows) {
+        cleanup();
+        try {
+          if (!win.closed) win.close();
+        } catch {
+          // Ignore popup close failures on unmount.
+        }
+      }
+      windows.clear();
+    };
+  }, []);
+
+  const postPrintOperation = async (
+    payload: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<PrintOperationResponse> => {
     const response = await fetchHydroResponse(management?.endpoint ?? window.location.href, {
       method: 'POST',
       headers: {
@@ -2246,6 +2293,7 @@ export function ContestPrintPage() {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       },
       body: new URLSearchParams(payload),
+      ...(signal ? { signal } : {}),
     });
     if (!response.ok) throw new Error(await readHydroResponseError(response, '打印操作失败'));
     let body: unknown;
@@ -2258,18 +2306,23 @@ export function ContestPrintPage() {
     return body as PrintOperationResponse;
   };
 
-  const refreshTasks = async () => {
+  const refreshTasks = async (signal?: AbortSignal) => {
+    if (!mountedRef.current || signal?.aborted) return;
     setLoadingTasks(true);
     try {
-      const result = await postPrintOperation({ operation: 'get_print_task' });
+      const result = await postPrintOperation({ operation: 'get_print_task' }, signal);
+      if (!mountedRef.current || signal?.aborted) return;
       setTasks(result.tasks || []);
       setUdict(result.udict || {});
     } finally {
-      setLoadingTasks(false);
+      if (mountedRef.current) {
+        setLoadingTasks(false);
+      }
     }
   };
 
   const printTask = (task: PrintTaskDoc, owner: Partial<GenericUserDoc>) => {
+    if (!mountedRef.current) return;
     const printWindow = window.open('', '_blank', 'width=800,height=600,popup=1');
     if (!printWindow) return;
     const lines = String(task.content || '').split('\n');
@@ -2308,42 +2361,89 @@ export function ContestPrintPage() {
       </html>
     `);
     printWindow.document.close();
-    window.setTimeout(() => printWindow.print(), 300);
+
+    let closed = false;
+    const detachListener = () => {
+      if (typeof printWindow.removeEventListener === 'function') {
+        printWindow.removeEventListener('afterprint', closePrintWindow);
+      }
+    };
+    const closePrintWindow = () => {
+      if (closed) return;
+      closed = true;
+      detachListener();
+      printWindowsRef.current.delete(printWindow);
+      try {
+        if (!printWindow.closed) printWindow.close();
+      } catch {
+        // Ignore popup close failures.
+      }
+    };
+    printWindowsRef.current.set(printWindow, detachListener);
+    if (typeof printWindow.addEventListener === 'function') {
+      printWindow.addEventListener('afterprint', closePrintWindow, { once: true });
+    }
+    const timerId = window.setTimeout(() => {
+      printTimersRef.current.delete(timerId);
+      if (!mountedRef.current) {
+        closePrintWindow();
+        return;
+      }
+      try {
+        if (!printWindow.closed) printWindow.print();
+        else closePrintWindow();
+      } catch {
+        closePrintWindow();
+      }
+    }, 300);
+    printTimersRef.current.add(timerId);
   };
 
   useEffect(() => {
-    refreshTasks().catch((error: unknown) => {
+    const controller = new AbortController();
+    let active = true;
+    refreshTasks(controller.signal).catch((error: unknown) => {
+      if (!active || controller.signal.aborted || isPrintAbortError(error)) return;
       console.error('contest print tasks load failed', { tid, error });
       void alertDialog(error instanceof Error ? error.message : '打印任务没有加载出来。');
     });
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, []);
 
   useEffect(() => {
     if (!kioskEnabled) return undefined;
+    const controller = new AbortController();
     let active = true;
     const loop = async () => {
-      while (active) {
+      while (active && !controller.signal.aborted) {
         try {
-          const result = await postPrintOperation({ operation: 'allocate_print_task' });
+          const result = await postPrintOperation({ operation: 'allocate_print_task' }, controller.signal);
+          if (!active || controller.signal.aborted) break;
           if (result.task) {
             printTask(result.task, result.udoc || {});
-            await postPrintOperation({ operation: 'update_print_task', taskId: String(result.task._id), status: 'printed' });
-            await refreshTasks();
+            await postPrintOperation(
+              { operation: 'update_print_task', taskId: String(result.task._id), status: 'printed' },
+              controller.signal,
+            );
+            if (!active || controller.signal.aborted) break;
+            await refreshTasks(controller.signal);
+            if (!active || controller.signal.aborted) break;
           } else {
-            await new Promise((resolve) => {
-              window.setTimeout(resolve, 5000);
-            });
+            await cancellablePrintSleep(5000, controller.signal);
           }
-        } catch {
-          await new Promise((resolve) => {
-            window.setTimeout(resolve, 5000);
-          });
+        } catch (error: unknown) {
+          if (!active || controller.signal.aborted || isPrintAbortError(error)) break;
+          await cancellablePrintSleep(5000, controller.signal);
         }
       }
     };
-    loop();
+    void loop();
     return () => {
       active = false;
+      controller.abort();
     };
   }, [kioskEnabled]);
 
@@ -2487,7 +2587,7 @@ export function ContestPrintPage() {
 
                                   onClick={() =>
                                     postPrintOperation({ operation: 'update_print_task', taskId: String(task._id), status: 'pending' })
-                                      .then(refreshTasks)
+                                      .then(() => refreshTasks())
                                       .catch((error) => void alertDialog(error instanceof Error ? error.message : String(error)))
                                   }
                                 >

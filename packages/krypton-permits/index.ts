@@ -27,7 +27,12 @@ import { applyHandlers } from './src/handler';
 import { attachHooks } from './src/hooks';
 import { migrationScripts } from './src/migration';
 import { permitsModel, publicPermitsModel } from './src/model';
-import { preloadProblemAcl, resetProblemAcl, shouldSkipProblemAclPreload } from './src/preload';
+import {
+    preloadProblemAcl,
+    resetProblemAcl,
+    shouldSkipManagedContainerPreload,
+    shouldSkipProblemAclPreload,
+} from './src/preload';
 
 export * from './src/contributions';
 export { aclMutationFencesColl, contributionsColl, permitsColl, permitSourcesColl } from './src/db';
@@ -82,6 +87,7 @@ export async function apply(ctx: Context) {
                 }
                 return problem.loadManagedContainerPids(user, loadedDomainId);
             },
+            { includeManagedContainers: !shouldSkipManagedContainerPreload(h.request?.path) },
         );
     });
 }

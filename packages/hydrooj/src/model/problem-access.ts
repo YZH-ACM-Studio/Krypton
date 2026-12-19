@@ -52,6 +52,7 @@ export type ProblemAclUser = PidNamespaceAclUser & {
     _aclFencedPids?: Set<number>;
     _ownsLegacyProblems?: boolean;
     _managedContainerPids?: Set<number>;
+    _managedContainerPidsLoaded?: boolean;
     _problemAclDomainId?: string;
     _problemAclLoaded?: boolean;
 };
@@ -387,6 +388,7 @@ function denyProblemAcl(user: ProblemAclUser): void {
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
     user._managedContainerPids = new Set<number>();
+    user._managedContainerPidsLoaded = false;
     user._problemAclDomainId = undefined;
     user._problemAclLoaded = false;
     user._pidNamespaceAuthorIds = new Set<string>();
@@ -495,6 +497,149 @@ function resolveLiveRefStages(
     });
 }
 
+const MANAGED_COURSE_PROJECTION = {
+    docId: 1,
+    'dag.pids': 1,
+    'dag.sections.pids': 1,
+    'dag.problemSetId': 1,
+    'dag.stageIds': 1,
+};
+
+const MANAGED_PROBLEM_SET_PROJECTION = {
+    docId: 1,
+    kind: 1,
+    'dag._id': 1,
+    'dag.pids': 1,
+    'dag.sections.pids': 1,
+};
+
+function courseHasDirectChapterPid(course: ManagedContainerDoc, pid: number): boolean {
+    if (!Array.isArray(course.dag)) return false;
+    for (const node of course.dag) {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+        const chapter = node as CourseChapterRef;
+        if (Array.isArray(chapter.pids) && chapter.pids.includes(pid)) return true;
+    }
+    return false;
+}
+
+function courseHasSectionPid(course: ManagedContainerDoc, pid: number): boolean {
+    if (!Array.isArray(course.dag)) return false;
+    for (const node of course.dag) {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+        const chapter = node as CourseChapterRef;
+        if (!Array.isArray(chapter.sections)) continue;
+        for (const section of chapter.sections) {
+            if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+            const sectionPids = (section as Record<string, unknown>).pids;
+            if (Array.isArray(sectionPids) && sectionPids.includes(pid)) return true;
+        }
+    }
+    return false;
+}
+
+export async function hasManagedContainerPid(user: ProblemAclUser, domainId: string, pid: number): Promise<boolean> {
+    if (isProblemBankAdmin(user)) return false;
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+
+    const [contestDocs, directCourseDocs] = await Promise.all([
+        document.coll
+            .find({ ...managedContestFilter(user, domainId), pids: pid }, { projection: { pids: 1, docId: 1 } })
+            .toArray()
+            .then(readContainerDocs),
+        document.coll
+            .find({ ...managedCourseFilter(user, domainId), 'dag.pids': pid }, { projection: { docId: 1, 'dag.pids': 1 } })
+            .toArray()
+            .then(readContainerDocs),
+    ]);
+
+    for (const contest of contestDocs) {
+        if (contest.pids !== undefined && !Array.isArray(contest.pids)) {
+            logger.warn(
+                'Managed container contest pids skipped domain=%s uid=%d docId=%s reason=%s',
+                domainId,
+                user._id,
+                contest.docId ?? '-',
+                'not-array',
+            );
+            continue;
+        }
+        if (Array.isArray(contest.pids) && contest.pids.includes(pid)) return true;
+    }
+    for (const course of directCourseDocs) {
+        if (course.dag !== undefined && !Array.isArray(course.dag)) {
+            logger.warn(
+                'Managed container course dag skipped domain=%s uid=%d docId=%s reason=%s',
+                domainId,
+                user._id,
+                course.docId ?? '-',
+                'not-array',
+            );
+            continue;
+        }
+        if (courseHasDirectChapterPid(course, pid)) return true;
+    }
+
+    const [sectionCourseDocs, setDocsByChapter, setDocsBySection] = await Promise.all([
+        document.coll
+            .find({ ...managedCourseFilter(user, domainId), 'dag.sections.pids': pid }, { projection: { docId: 1, 'dag.sections.pids': 1 } })
+            .toArray()
+            .then(readContainerDocs),
+        document.coll
+            .find({ domainId, docType: document.TYPE_TRAINING, 'dag.pids': pid }, { projection: MANAGED_PROBLEM_SET_PROJECTION })
+            .toArray()
+            .then(readContainerDocs),
+        document.coll
+            .find({ domainId, docType: document.TYPE_TRAINING, 'dag.sections.pids': pid }, { projection: MANAGED_PROBLEM_SET_PROJECTION })
+            .toArray()
+            .then(readContainerDocs),
+    ]);
+
+    for (const course of sectionCourseDocs) {
+        if (courseHasSectionPid(course, pid)) return true;
+    }
+
+    const setsById = new Map<string, ManagedContainerDoc>();
+    const matchingSetIds: unknown[] = [];
+    for (const setDoc of [...setDocsByChapter, ...setDocsBySection]) {
+        if (!isProblemSetKind(setDoc.kind)) continue;
+        const key = String(setDoc.docId);
+        if (!key || setsById.has(key)) continue;
+        setsById.set(key, setDoc);
+        matchingSetIds.push(setDoc.docId);
+    }
+    if (!matchingSetIds.length) return false;
+
+    const referencingCourses = await document.coll
+        .find(
+            { ...managedCourseFilter(user, domainId), 'dag.problemSetId': { $in: matchingSetIds } },
+            { projection: { docId: 1, 'dag.problemSetId': 1, 'dag.stageIds': 1 } },
+        )
+        .toArray()
+        .then(readContainerDocs);
+
+    const liveRefs = collectLiveRefs(referencingCourses);
+    for (const ref of liveRefs) {
+        const setDoc = setsById.get(String(ref.problemSetId));
+        if (!setDoc) continue;
+        const dag = Array.isArray(setDoc.dag) ? setDoc.dag : [];
+        const stages = resolveLiveRefStages(dag, ref.stageIds, {
+            domainId,
+            uid: user._id,
+            courseDocId: ref.courseDocId,
+            problemSetId: ref.problemSetId,
+        });
+        if (!stages) continue;
+        const stagePids = new Set<number>();
+        for (const stage of stages) {
+            if (!stage || typeof stage !== 'object' || Array.isArray(stage)) continue;
+            addChapterPids(stagePids, stage as CourseChapterRef);
+        }
+        if (stagePids.has(pid)) return true;
+    }
+    return false;
+}
+
 export async function loadManagedContainerPids(user: ProblemAclUser, domainId: string): Promise<Set<number>> {
     const pids = new Set<number>();
     if (isProblemBankAdmin(user)) return pids;
@@ -505,7 +650,7 @@ export async function loadManagedContainerPids(user: ProblemAclUser, domainId: s
             .toArray()
             .then(readContainerDocs),
         document.coll
-            .find(managedCourseFilter(user, domainId), { projection: { dag: 1, docId: 1 } })
+            .find(managedCourseFilter(user, domainId), { projection: MANAGED_COURSE_PROJECTION })
             .toArray()
             .then(readContainerDocs),
     ]);
@@ -556,7 +701,7 @@ export async function loadManagedContainerPids(user: ProblemAclUser, domainId: s
 
     const setDocs = readContainerDocs(
         await document.coll
-            .find({ domainId, docType: document.TYPE_TRAINING, docId: { $in: uniqueSetIds } }, { projection: { dag: 1, kind: 1, docId: 1 } })
+            .find({ domainId, docType: document.TYPE_TRAINING, docId: { $in: uniqueSetIds } }, { projection: MANAGED_PROBLEM_SET_PROJECTION })
             .toArray(),
     );
     const setsById = new Map<string, ManagedContainerDoc>();
@@ -592,8 +737,23 @@ export async function loadManagedContainerPids(user: ProblemAclUser, domainId: s
 }
 
 /** Reload persistent canonical/fence/ProblemDoc-lock state immediately before use. */
-export async function refreshProblemAcl(user: ProblemAclUser, authoritativeDomainId: string): Promise<void> {
-    denyProblemAcl(user);
+export async function refreshProblemAcl(
+    user: ProblemAclUser,
+    authoritativeDomainId: string,
+    options: { includeManagedContainers?: boolean; preserveLoadedManagedContainers?: boolean } = {},
+): Promise<void> {
+    const includeManagedContainers = options.includeManagedContainers !== false;
+    const preserveSameDomainState =
+        !includeManagedContainers &&
+        options.preserveLoadedManagedContainers === true &&
+        user._problemAclLoaded === true &&
+        user._problemAclDomainId === authoritativeDomainId;
+    const preserveExistingManagedContainers =
+        preserveSameDomainState &&
+        user._managedContainerPidsLoaded === true &&
+        user._managedContainerPids instanceof Set;
+    const existingManagedContainerPids = preserveExistingManagedContainers ? new Set(user._managedContainerPids) : undefined;
+    if (!preserveSameDomainState) denyProblemAcl(user);
     try {
         const permits = (global.Hydro?.model as any)?.permits;
         if (typeof permits?.loadAclForUser !== 'function') {
@@ -608,7 +768,7 @@ export async function refreshProblemAcl(user: ProblemAclUser, authoritativeDomai
                 }
                 return pidNamespaces.loadAclForUser(authoritativeDomainId, user._id);
             })(),
-            loadManagedContainerPids(user, authoritativeDomainId),
+            includeManagedContainers ? loadManagedContainerPids(user, authoritativeDomainId) : Promise.resolve(new Set<number>()),
         ]);
         if (
             !(loaded?.permitPids instanceof Set) ||
@@ -635,7 +795,10 @@ export async function refreshProblemAcl(user: ProblemAclUser, authoritativeDomai
         user._tagContributionPids = loaded.tagContributionPids;
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
-        user._managedContainerPids = managedContainerPids;
+        user._managedContainerPids = includeManagedContainers
+            ? managedContainerPids
+            : (existingManagedContainerPids ?? new Set<number>());
+        user._managedContainerPidsLoaded = includeManagedContainers || preserveExistingManagedContainers;
         user._problemAclDomainId = authoritativeDomainId;
         user._problemAclLoaded = true;
         user._pidNamespaceAuthorIds = namespaceAcl.authorNamespaceIds;
@@ -899,7 +1062,10 @@ export async function acquireProblemWriteClaim(
             // Contribution and managed-author roles live outside ProblemDoc.
             // Re-read them while this global claim blocks revocation, closing
             // the refresh/acquire race without duplicating ACL state.
-            await refreshProblemAcl(user, authorizedPdoc.domainId);
+            await refreshProblemAcl(user, authorizedPdoc.domainId, {
+                includeManagedContainers: false,
+                preserveLoadedManagedContainers: true,
+            });
             const managerGrantStillPresent =
                 options.requiredPidNamespaceGrant !== 'manager' ||
                 (!!result.pidNamespaceId && user._pidNamespaceManagerIds?.has(result.pidNamespaceId) === true);
@@ -1555,8 +1721,34 @@ export function canViewStrippedSchoolBankProblem(user: ProblemAclUser, pdoc: Pro
     return true;
 }
 
-/** Canonical direct-problem view check used by ProblemModel.canViewBy. */
-export function canViewProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+const managedContainerDirectViews = new AsyncLocalStorage<Set<string>>();
+
+function managedContainerViewKey(domainId: string, uid: number, docId: number): string {
+    return `${domainId}\0${uid}\0${docId}`;
+}
+
+function openManagedContainerDirectViewScope(): Set<string> {
+    const current = managedContainerDirectViews.getStore();
+    if (current) return current;
+    const created = new Set<string>();
+    managedContainerDirectViews.enterWith(created);
+    return created;
+}
+
+function hasManagedContainerDirectView(domainId: unknown, uid: unknown, docId: unknown): boolean {
+    if (typeof domainId !== 'string' || !domainId || typeof uid !== 'number' || !Number.isSafeInteger(uid)) return false;
+    if (typeof docId !== 'number' || !Number.isSafeInteger(docId)) return false;
+    return managedContainerDirectViews.getStore()?.has(managedContainerViewKey(domainId, uid, docId)) === true;
+}
+
+function evaluateCanViewProblem(
+    user: ProblemAclUser,
+    pdoc: ProblemDoc,
+    options: {
+        allowManagedContainerGrant: boolean;
+        localManagedContainerPids?: ReadonlySet<number>;
+    },
+): boolean {
     if (!hasLoadedAclForProblem(user, pdoc)) return false;
     if (!user.hasPerm(PERM.PERM_VIEW_PROBLEM) && !isProblemBankAdmin(user)) return false;
     if (isAclFenced(user, pdoc.docId)) return false;
@@ -1583,11 +1775,86 @@ export function canViewProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolean 
         user._permitPids?.has(pdoc.docId) === true ||
         user._dataContributionPids?.has(pdoc.docId) === true ||
         user._tagContributionPids?.has(pdoc.docId) === true;
+    const hasManagedContainerGrant = options.allowManagedContainerGrant
+        ? (user._managedContainerPidsLoaded !== false && user._managedContainerPids?.has(pdoc.docId) === true) ||
+          hasManagedContainerDirectView(pdoc.domainId, user._id, pdoc.docId)
+        : options.localManagedContainerPids?.has(pdoc.docId) === true;
     if (pdoc.authoringMode === 'managed') {
-        return hasDirectHiddenGrant || user._managedContainerPids?.has(pdoc.docId) === true;
+        return hasDirectHiddenGrant || hasManagedContainerGrant;
     }
     if (pdoc.owner === user._id) return true;
-    return hasDirectHiddenGrant || user._managedContainerPids?.has(pdoc.docId) === true;
+    return hasDirectHiddenGrant || hasManagedContainerGrant;
+}
+
+function needsLocalManagedContainerCheck(
+    user: ProblemAclUser,
+    pdoc: ProblemDoc,
+    localManagedContainerPids: ReadonlySet<number>,
+): boolean {
+    return (
+        pdoc.hidden === true &&
+        !localManagedContainerPids.has(pdoc.docId) &&
+        !isProblemBankAdmin(user) &&
+        hasLoadedAclForProblem(user, pdoc) &&
+        user.hasPerm(PERM.PERM_VIEW_PROBLEM) &&
+        !isAclFenced(user, pdoc.docId) &&
+        !evaluateCanViewProblem(user, pdoc, { allowManagedContainerGrant: false, localManagedContainerPids })
+    );
+}
+
+async function authorizeProblemForStableRead(
+    authoritativeDomainId: string,
+    user: ProblemAclUser,
+    pdoc: ProblemDoc,
+    localManagedContainerPids: Set<number>,
+): Promise<boolean> {
+    if (evaluateCanViewProblem(user, pdoc, { allowManagedContainerGrant: false, localManagedContainerPids })) return true;
+    if (!needsLocalManagedContainerCheck(user, pdoc, localManagedContainerPids)) return false;
+    try {
+        const granted = await hasManagedContainerPid(user, authoritativeDomainId, pdoc.docId);
+        if (!granted) {
+            if (user._problemAclDomainId === authoritativeDomainId) {
+                user._managedContainerPids?.delete(pdoc.docId);
+            }
+            return false;
+        }
+        localManagedContainerPids.add(pdoc.docId);
+        return evaluateCanViewProblem(user, pdoc, { allowManagedContainerGrant: false, localManagedContainerPids });
+    } catch (error) {
+        denyProblemAcl(user);
+        logger.error('Problem ACL reload failed domain=%s uid=%d error=%o', authoritativeDomainId, user._id, error);
+        throw selectionDenied(error);
+    }
+}
+
+async function loadLocalManagedContainersForBatch(
+    authoritativeDomainId: string,
+    user: ProblemAclUser,
+    hiddenCandidates: ProblemDoc[],
+    localManagedContainerPids: Set<number>,
+): Promise<void> {
+    if (!hiddenCandidates.length) return;
+    if (hiddenCandidates.length === 1) {
+        await authorizeProblemForStableRead(authoritativeDomainId, user, hiddenCandidates[0], localManagedContainerPids);
+        return;
+    }
+    try {
+        const loaded = await loadManagedContainerPids(user, authoritativeDomainId);
+        for (const pid of loaded) localManagedContainerPids.add(pid);
+        if (user._problemAclDomainId === authoritativeDomainId) {
+            user._managedContainerPids = new Set(loaded);
+            user._managedContainerPidsLoaded = true;
+        }
+    } catch (error) {
+        denyProblemAcl(user);
+        logger.error('Problem ACL reload failed domain=%s uid=%d error=%o', authoritativeDomainId, user._id, error);
+        throw selectionDenied(error);
+    }
+}
+
+/** Canonical direct-problem view check used by ProblemModel.canViewBy. */
+export function canViewProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    return evaluateCanViewProblem(user, pdoc, { allowManagedContainerGrant: true });
 }
 
 /**
@@ -1609,18 +1876,26 @@ export async function readStableViewableProblem(
     if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 2) {
         throw new TypeError('stable problem reads support one or two attempts');
     }
+    const managedContainerViews = openManagedContainerDirectViewScope();
     for (let attempt = 0; attempt < attempts; attempt++) {
         const initial = await read();
         if (!initial || initial.domainId !== authoritativeDomainId) return null;
 
-        await refreshProblemAcl(user, authoritativeDomainId);
-        if (!canViewProblem(user, initial)) return null;
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
+        const localManagedContainerPids = new Set<number>();
+        if (!(await authorizeProblemForStableRead(authoritativeDomainId, user, initial, localManagedContainerPids))) return null;
 
         // This conditional read is the authorization linearization point.
 
         const stable = await read(problemAclRevisionFilter(authoritativeDomainId, user, initial));
         if (!stable) continue;
-        if (!canViewProblem(user, stable)) return null;
+        if (!(await authorizeProblemForStableRead(authoritativeDomainId, user, stable, localManagedContainerPids))) return null;
+        if (stable.hidden === true && localManagedContainerPids.has(stable.docId)) {
+            managedContainerViews.add(managedContainerViewKey(authoritativeDomainId, user._id, stable.docId));
+        }
         return stripProblemAclInternalFields(stable);
     }
     return null;
@@ -1646,6 +1921,7 @@ export async function readStableViewableProblems(
     const requested = Array.from(new Set(pids));
     if (!requested.every((pid) => Number.isSafeInteger(pid) && pid > 0)) throw new TypeError('problem ids must be positive integers');
 
+    const managedContainerViews = openManagedContainerDirectViewScope();
     const pending = new Set(requested);
     const visible = new Map<number, ProblemDoc>();
     for (let attempt = 0; attempt < attempts && pending.size; attempt++) {
@@ -1661,12 +1937,19 @@ export async function readStableViewableProblems(
         }
         if (!initialById.size) continue;
 
-        await refreshProblemAcl(user, authoritativeDomainId);
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
+        const localManagedContainerPids = new Set<number>();
+        const pendingInitialDocs = initialDocs.filter((pdoc) => pending.has(pdoc.docId));
+        const hiddenCandidates = pendingInitialDocs.filter((pdoc) => needsLocalManagedContainerCheck(user, pdoc, localManagedContainerPids));
+        await loadLocalManagedContainersForBatch(authoritativeDomainId, user, hiddenCandidates, localManagedContainerPids);
+
         const authorized: ProblemDoc[] = [];
         const idsByRevision = new Map<number, number[]>();
-        for (const pdoc of initialDocs) {
-            if (!pending.has(pdoc.docId)) continue;
-            if (!canViewProblem(user, pdoc)) {
+        for (const pdoc of pendingInitialDocs) {
+            if (!evaluateCanViewProblem(user, pdoc, { allowManagedContainerGrant: false, localManagedContainerPids })) {
                 pending.delete(pdoc.docId);
                 continue;
             }
@@ -1683,11 +1966,23 @@ export async function readStableViewableProblems(
             $or: Array.from(idsByRevision, ([revision, ids]) => guardedProblemIds(authoritativeDomainId, user, { $in: ids }, revision)),
         });
         const stableById = new Map(stableDocs.map((pdoc) => [pdoc.docId, pdoc]));
+        const hiddenStableCandidates: ProblemDoc[] = [];
+        for (const initial of authorized) {
+            const stable = stableById.get(initial.docId);
+            if (!stable) continue;
+            if (needsLocalManagedContainerCheck(user, stable, localManagedContainerPids)) hiddenStableCandidates.push(stable);
+        }
+        await loadLocalManagedContainersForBatch(authoritativeDomainId, user, hiddenStableCandidates, localManagedContainerPids);
         for (const initial of authorized) {
             const stable = stableById.get(initial.docId);
             if (!stable) continue;
             pending.delete(initial.docId);
-            if (canViewProblem(user, stable)) visible.set(stable.docId, stripProblemAclInternalFields(stable));
+            if (evaluateCanViewProblem(user, stable, { allowManagedContainerGrant: false, localManagedContainerPids })) {
+                if (stable.hidden === true && localManagedContainerPids.has(stable.docId)) {
+                    managedContainerViews.add(managedContainerViewKey(authoritativeDomainId, user._id, stable.docId));
+                }
+                visible.set(stable.docId, stripProblemAclInternalFields(stable));
+            }
         }
     }
     return requested.map((pid) => visible.get(pid)).filter((pdoc): pdoc is ProblemDoc => !!pdoc);
@@ -1859,7 +2154,10 @@ export async function readStableMaintainableProblem(
         const initial = await read();
         if (!initial || initial.domainId !== authoritativeDomainId) return null;
 
-        await refreshProblemAcl(user, authoritativeDomainId);
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         if (!canMaintainProblem(user, initial)) return null;
 
         const filter: any = problemAclRevisionFilter(authoritativeDomainId, user, initial);
@@ -1890,7 +2188,10 @@ export async function readStableProblemWithCapability(
         const initial = await read();
         if (!initial || initial.domainId !== authoritativeDomainId) return null;
 
-        await refreshProblemAcl(user, authoritativeDomainId);
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         if (!canUseProblemWriteCapability(user, initial, capability)) return null;
 
         const filter: any = problemAclRevisionFilter(authoritativeDomainId, user, initial);
@@ -1928,7 +2229,10 @@ export async function readStableSelfCheckProblem(
         const initial = await read();
         if (!initial || initial.domainId !== authoritativeDomainId) return null;
 
-        await refreshProblemAcl(user, authoritativeDomainId);
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         if (!canViewProblemSelfCheck(user, initial)) return null;
 
         const filter: any = problemAclRevisionFilter(authoritativeDomainId, user, initial);

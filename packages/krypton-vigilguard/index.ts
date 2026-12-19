@@ -19,6 +19,7 @@ import type { Context, ObjectId, Tdoc } from 'hydrooj';
 import { isUnscheduledDraft } from 'hydrooj/src/lib/set-publication';
 import * as contestModel from 'hydrooj/src/model/contest';
 import * as documentModel from 'hydrooj/src/model/document';
+import domainModel from 'hydrooj/src/model/domain';
 import { deleteExamFromVigilStrict } from '../hydrooj/src/service/vigil-bridge';
 import { syncContestMirror } from './src/contest-sync';
 import { ensureIndexes } from './src/db';
@@ -122,8 +123,8 @@ export function apply(ctx: Context) {
         }
     });
 
-    ctx.on('app/started', async () => {
-        await syncEnabledContestsToVigil();
+    ctx.on('app/ready', () => {
+        void syncEnabledContestsToVigil();
     });
 }
 
@@ -190,19 +191,131 @@ export async function pushContestToVigilFromTdoc(domainId: string, tid: ObjectId
     }
 }
 
-async function syncEnabledContestsToVigil(): Promise<void> {
+export const STARTUP_SYNC_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const STARTUP_SYNC_CONCURRENCY = 4;
+
+export interface StartupVigilSyncDependencies {
+    now(): Date;
+    workerInstanceId(): string | undefined;
+    listDomainIds(): Promise<string[]>;
+    findContestsForDomain(domainId: string, recentCutoff: Date): Promise<Tdoc[]>;
+    pushContest(domainId: string, tid: ObjectId, tdoc: Tdoc): Promise<void>;
+    concurrency?: number;
+    logger?: Pick<Console, 'log' | 'error'>;
+}
+
+export interface StartupVigilSyncSummary {
+    skipped: boolean;
+    checked: number;
+    succeeded: number;
+    failed: number;
+}
+
+function isPrimaryWorker(instanceId: string | undefined): boolean {
+    return !instanceId || instanceId === '0';
+}
+
+const defaultStartupVigilSyncDependencies: StartupVigilSyncDependencies = {
+    now: () => new Date(),
+    workerInstanceId: () => process.env.NODE_APP_INSTANCE,
+    listDomainIds: async () => {
+        const domains = await domainModel.getMulti({}).project<{ _id: string }>({ _id: 1 }).toArray();
+        return domains.map((domain) => domain._id).filter((id): id is string => typeof id === 'string' && id.length > 0);
+    },
+    findContestsForDomain: async (domainId, recentCutoff) => {
+        const [activeOrRecent, deletePending] = await Promise.all([
+            documentModel.coll
+                .find({
+                    domainId,
+                    docType: documentModel.TYPE_CONTEST,
+                    vigilEnabled: true,
+                    $or: [
+                        { endAt: { $gte: recentCutoff } },
+                        { endAt: null },
+                        { endAt: { $exists: false } },
+                    ],
+                })
+                .toArray(),
+            documentModel.coll
+                .find({
+                    domainId,
+                    docType: documentModel.TYPE_CONTEST,
+                    vigilDeletePending: true,
+                })
+                .toArray(),
+        ]);
+        return [...activeOrRecent, ...deletePending] as Tdoc[];
+    },
+    pushContest: (domainId, tid, tdoc) => pushContestToVigilFromTdoc(domainId, tid, tdoc),
+    concurrency: STARTUP_SYNC_CONCURRENCY,
+    logger: console,
+};
+
+export async function syncEnabledContestsToVigil(
+    dependencies: Partial<StartupVigilSyncDependencies> = {},
+): Promise<StartupVigilSyncSummary> {
+    const deps: StartupVigilSyncDependencies = {
+        ...defaultStartupVigilSyncDependencies,
+        ...dependencies,
+    };
+    const log = deps.logger ?? console;
+    if (!isPrimaryWorker(deps.workerInstanceId())) {
+        return { skipped: true, checked: 0, succeeded: 0, failed: 0 };
+    }
+
     try {
-        const docs = await documentModel.coll
-            .find({
-                docType: documentModel.TYPE_CONTEST,
-                vigilEnabled: true,
-            })
-            .toArray();
-        for (const tdoc of docs) {
-            await pushContestToVigilFromTdoc(tdoc.domainId || 'system', tdoc.docId, tdoc);
+        const recentCutoff = new Date(deps.now().getTime() - STARTUP_SYNC_RECENT_WINDOW_MS);
+        const domainIds = await deps.listDomainIds();
+        const uniqueDocs: Array<{ domainId: string; tdoc: Tdoc }> = [];
+        const seen = new Set<string>();
+
+        for (const domainId of domainIds) {
+            const docs = await deps.findContestsForDomain(domainId, recentCutoff);
+            for (const tdoc of docs) {
+                const effectiveDomainId = tdoc.domainId || domainId || 'system';
+                const key = `${effectiveDomainId}:${String(tdoc.docId)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                uniqueDocs.push({ domainId: effectiveDomainId, tdoc });
+            }
         }
-        if (docs.length) console.log(`[krypton-vigilguard] checked ${docs.length} enabled contest(s) for Vigil sync`);
+
+        if (!uniqueDocs.length) {
+            return { skipped: false, checked: 0, succeeded: 0, failed: 0 };
+        }
+
+        const concurrency = Math.min(Math.max(1, deps.concurrency ?? STARTUP_SYNC_CONCURRENCY), uniqueDocs.length);
+        let cursor = 0;
+        let succeeded = 0;
+        let failed = 0;
+
+        const runWorker = async () => {
+            while (true) {
+                const index = cursor;
+                cursor += 1;
+                if (index >= uniqueDocs.length) return;
+                const { domainId, tdoc } = uniqueDocs[index];
+                try {
+                    await deps.pushContest(domainId, tdoc.docId, tdoc);
+                    succeeded += 1;
+                } catch (error) {
+                    failed += 1;
+                    log.error('[krypton-vigilguard] startup Vigil contest sync failed', {
+                        domainId,
+                        tid: String(tdoc.docId),
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+            }
+        };
+
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+        log.log(
+            `[krypton-vigilguard] checked ${uniqueDocs.length} contest(s) for Vigil sync (succeeded=${succeeded}, failed=${failed})`,
+        );
+        return { skipped: false, checked: uniqueDocs.length, succeeded, failed };
     } catch (e: any) {
-        console.error('[krypton-vigilguard] startup Vigil sync failed:', e?.message || e);
+        log.error('[krypton-vigilguard] startup Vigil sync failed:', e?.message || e);
+        return { skipped: false, checked: 0, succeeded: 0, failed: 1 };
     }
 }

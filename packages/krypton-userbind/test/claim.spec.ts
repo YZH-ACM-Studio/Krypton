@@ -288,4 +288,30 @@ describe('temporary account claims', () => {
             await schools.deleteOne({ _id: secondSchoolId });
         }
     });
+
+    it('uses the tempStudentLookup partial index on user collection for claim candidate lookup', async () => {
+        await users.createIndex(
+            { tempStudentIdInput: 1, tempRealNameInput: 1 },
+            { name: 'tempStudentLookup', partialFilterExpression: { isTemporary: true } },
+        );
+        const explain = await users
+            .find({
+                isTemporary: true,
+                tempStudentIdInput: identity.studentIdInput,
+                tempRealNameInput: identity.realNameInput,
+                claimedBy: null,
+                pendingClaimUid: null,
+            })
+            .explain('queryPlanner');
+        const stages: Array<{ stage: string; indexName?: string }> = [];
+        const visit = (node: any) => {
+            if (!node || typeof node !== 'object') return;
+            if (typeof node.stage === 'string') stages.push({ stage: node.stage, indexName: node.indexName });
+            if (node.inputStage) visit(node.inputStage);
+            if (Array.isArray(node.inputStages)) node.inputStages.forEach(visit);
+        };
+        visit((explain as any)?.queryPlanner?.winningPlan);
+        expect(stages.some((s) => s.stage === 'IXSCAN' && s.indexName === 'tempStudentLookup')).to.equal(true);
+        expect(stages.some((s) => s.stage === 'COLLSCAN')).to.equal(false);
+    });
 });

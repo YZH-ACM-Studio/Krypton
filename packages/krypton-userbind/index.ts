@@ -14,7 +14,7 @@ import { applyTeacherGroupHandlers } from './src/teacher-handler';
 import { applyLegacyRedirects } from './src/legacy-redirects';
 import { ensureIndexes, userBindModel } from './src/model';
 import { migrationScripts } from './src/migration';
-import { sweepPendingBindingNotifications } from './src/binding-notification';
+import { clearAdminRecipientsCache, sweepPendingBindingNotifications } from './src/binding-notification';
 import { applyClassSigninAdminHandlers } from './src/classsignin/admin-handler';
 import { startClassSigninScheduler } from './src/classsignin/scheduler';
 import { CLASSSIGNIN_DEFAULT_CONFIG, CLASSSIGNIN_SETTING_KEYS } from './src/classsignin/store';
@@ -167,11 +167,23 @@ export function apply(ctx: Context) {
         console.error('[krypton-userbind] ensureIndexes failed:', e);
     });
 
+    ctx.on('user/delcache', () => {
+        clearAdminRecipientsCache?.();
+    });
+
     if (!process.env.HYDRO_CLI) {
-        const sweepNotifications = () =>
-            sweepPendingBindingNotifications().catch((error) => {
-                console.error('[krypton-userbind] binding notification sweep failed:', error);
-            });
+        let sweeping = false;
+        const sweepNotifications = () => {
+            if (sweeping) return;
+            sweeping = true;
+            void sweepPendingBindingNotifications()
+                .catch((error) => {
+                    console.error('[krypton-userbind] binding notification sweep failed:', error);
+                })
+                .finally(() => {
+                    sweeping = false;
+                });
+        };
         ctx.on('app/started', sweepNotifications);
         ctx.effect(() => ctx.setInterval(sweepNotifications, 60_000));
         startClassSigninScheduler(ctx);

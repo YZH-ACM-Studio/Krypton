@@ -18,9 +18,19 @@ const SKIP_PRELOAD_EXACT_PATHS = new Set([
     '/api/announce/unread',
     '/api/collect/pending',
     '/home/messages',
+    '/user/tfa',
+    '/user/webauthn',
 ]);
 
-const SKIP_PRELOAD_PREFIXES = ['/api/vigil/'];
+const SKIP_PRELOAD_PREFIXES = ['/api/vigil/', '/paper/', '/api/scores/'];
+
+const SKIP_MANAGED_CONTAINER_EXACT_PATHS = new Set([
+    '/ranking',
+    '/rankboard',
+    '/userbind',
+]);
+
+const SKIP_MANAGED_CONTAINER_PREFIXES = ['/rankboard/', '/userbind/', '/user/'];
 
 function stripDomainPrefix(path: string): string {
     const match = /^\/d\/[^/]+(\/.*)?$/.exec(path);
@@ -28,16 +38,33 @@ function stripDomainPrefix(path: string): string {
 }
 
 /**
- * Explicit allowlist of zero-problem-dependency polling / Vigil callback routes
+ * Explicit allowlist of zero-problem-dependency polling, Vigil callback,
+ * standalone paper-exam, token-gated score API, and auth-probe routes
  * that may skip synchronous request-scoped problem ACL preloading.
- * Problem-facing JSON routes (`/api/problem`, `/api/mindmap/problems`, `/p/:pid`,
- * `/teach/*`, etc.) are strictly excluded and always preload synchronously.
+ *
+ * Problem-facing routes (`/api/problem`, `/api/mindmap/problems`, `/p/:pid`,
+ * `/teach/*`, `/user/:uid`, etc.) and normal AppShell HTML pages (`/ranking`,
+ * `/rankboard`, `/userbind`) are excluded because `ui-next` SSR reads
+ * `ProblemModel.canBrowseProblemBank(user)` for the sidebar navigation link.
  */
 export function shouldSkipProblemAclPreload(rawPath: string | undefined): boolean {
     if (!rawPath) return false;
     const path = stripDomainPrefix(rawPath.split('?')[0] || '');
     if (SKIP_PRELOAD_EXACT_PATHS.has(path)) return true;
     return SKIP_PRELOAD_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+/**
+ * Explicit allowlist of AppShell routes that still preload permits and PID
+ * namespace ACLs for SSR `canBrowseProblemBank(user)` (or resolve individual
+ * problems lazily via `getListViewableAuthorized`), while skipping the
+ * full-domain managed-container scan at request entry.
+ */
+export function shouldSkipManagedContainerPreload(rawPath: string | undefined): boolean {
+    if (!rawPath) return false;
+    const path = stripDomainPrefix(rawPath.split('?')[0] || '');
+    if (SKIP_MANAGED_CONTAINER_EXACT_PATHS.has(path)) return true;
+    return SKIP_MANAGED_CONTAINER_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
 export function resetProblemAcl(user: any): void {
@@ -49,6 +76,7 @@ export function resetProblemAcl(user: any): void {
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
     user._managedContainerPids = new Set<number>();
+    user._managedContainerPidsLoaded = false;
     user._problemAclLoaded = false;
     user._problemAclDomainId = undefined;
     user._pidNamespaceAuthorIds = new Set<string>();
@@ -66,10 +94,13 @@ export async function preloadProblemAcl(
     loadPidNamespaceAcl: (domainId: string, uid: number) => Promise<LoadedPidNamespaceAcl>,
     onError: (error: unknown) => void,
     loadManagedContainerPids: (domainId: string, uid: number) => Promise<Set<number>>,
+    options: { includeManagedContainers?: boolean } = {},
 ): Promise<void> {
+    const includeManagedContainers = options.includeManagedContainers !== false;
     resetProblemAcl(user);
     const uid = user?._id;
     if (!uid || uid <= 0) {
+        user._managedContainerPidsLoaded = true;
         user._problemAclDomainId = domainId;
         user._problemAclLoaded = true;
         user._pidNamespaceAclDomainId = domainId;
@@ -84,7 +115,7 @@ export async function preloadProblemAcl(
         const [loaded, namespaceAcl, managedContainerPids] = await Promise.all([
             loadProblemAcl(domainId, uid),
             loadPidNamespaceAcl(domainId, uid),
-            loadManagedContainerPids(domainId, uid),
+            includeManagedContainers ? loadManagedContainerPids(domainId, uid) : Promise.resolve(new Set<number>()),
         ]);
         if (
             !(loaded?.permitPids instanceof Set) ||
@@ -115,6 +146,7 @@ export async function preloadProblemAcl(
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
         user._managedContainerPids = managedContainerPids;
+        user._managedContainerPidsLoaded = includeManagedContainers;
         user._problemAclDomainId = domainId;
         user._problemAclLoaded = true;
         user._pidNamespaceAuthorIds = namespaceAcl.authorNamespaceIds;

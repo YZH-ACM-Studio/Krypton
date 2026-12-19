@@ -133,21 +133,33 @@ function rankingSet(tdoc: Tdoc, now: Date) {
     return { source: 'public' as const, tdoc, settings: config?.settings, pids: new Set(tdoc.pids), savedAnswersVisible };
 }
 
-function publicPractice(doc: TrainingDoc, scopeId?: number) {
-    if (doc.hidden) return false;
-    if (isCourseKind(doc.kind)) {
-        if (!courseVisibleTo(doc, noGroups, false)) return false;
-    } else if (!isProblemSetKind(doc.kind) || !problemSetAudienceOf(doc).public) return false;
-    if (scopeId === undefined) return true;
-    const stage = doc.dag?.find((node) => node._id === scopeId);
-    return !!stage && !stage.requireNids?.length;
+interface IndexedPractice {
+    publicRoot: boolean;
+    stageOpen: Map<number, boolean>;
 }
 
-function ids(values: Iterable<ObjectId | undefined>) {
-    const result = new Map<string, ObjectId>();
-    for (const id of values) if (id) result.set(id.toHexString(), id);
-    return [...result.values()];
+function indexPractice(doc: TrainingDoc): IndexedPractice {
+    const publicRoot = !doc.hidden && (
+        isCourseKind(doc.kind)
+            ? courseVisibleTo(doc, noGroups, false)
+            : isProblemSetKind(doc.kind) && problemSetAudienceOf(doc).public
+    );
+    const stageOpen = new Map<number, boolean>();
+    if (publicRoot && doc.dag) {
+        for (const node of doc.dag) {
+            if (!stageOpen.has(node._id)) stageOpen.set(node._id, !node.requireNids?.length);
+        }
+    }
+    return { publicRoot, stageOpen };
 }
+
+function isPublicPractice(indexed: IndexedPractice | undefined, scopeId?: number): boolean {
+    if (!indexed?.publicRoot) return false;
+    if (scopeId === undefined) return true;
+    return indexed.stageOpen.get(scopeId) === true;
+}
+
+export const ROUND_QUERY_CHUNK_SIZE = 2000;
 
 const contestFields = { docId: 1, rule: 1, setConfig: 1, setPoints: 1, pids: 1, beginAt: 1, endAt: 1, hidden: 1,
     assign: 1, participantScopeMode: 1, _code: 1, participationMode: 1, lockAt: 1, unlocked: 1, examShowVerdict: 1,
@@ -155,64 +167,112 @@ const contestFields = { docId: 1, rule: 1, setConfig: 1, setPoints: 1, pids: 1, 
 
 export async function resolvePublicActivity(domainId: string, items: Candidate[], now: Date, documents: Collection, rounds: Collection) {
     if (!items.length) return new Map<number, Map<number, number>>();
-    const pids = [...new Set(items.map((item) => item.pid))];
-    const contests = ids(items.map((item) => item.contest));
-    const roundIds = ids(items.map((item) => item.round));
-    const practices = ids(items.flatMap((item) => [item.practice, ...(item.practiceScopes ?? []).map((s) => s.containerId)]));
-    const [problems, sets, training, papers] = await Promise.all([
+    const pidSet = new Set<number>();
+    const contestMap = new Map<string, ObjectId>();
+    const practiceMap = new Map<string, ObjectId>();
+    for (const item of items) {
+        pidSet.add(item.pid);
+        if (item.contest) contestMap.set(item.contest.toHexString(), item.contest);
+        if (item.practice) {
+            practiceMap.set(item.practice.toHexString(), item.practice);
+            if (item.practiceScopes) {
+                for (const scope of item.practiceScopes) {
+                    if (scope.containerId) practiceMap.set(scope.containerId.toHexString(), scope.containerId);
+                }
+            }
+        }
+    }
+    const pids = [...pidSet];
+    const contests = [...contestMap.values()];
+    const practices = [...practiceMap.values()];
+    const [problems, sets, practiceDocs, courseExamDocs] = await Promise.all([
         documents.aggregate<RankingProblem>([
             { $match: { domainId, docType: TYPE_PROBLEM, docId: { $in: pids }, 'aclMutationLocks.0': { $exists: false },
                 $or: [{ problemKind: { $in: codeKinds } }, { problemKind: { $exists: false } }] } },
             { $project: { docId: 1, hidden: 1, archivedAt: 1, problemKind: 1, config: { $cond: [{ $eq: ['$problemKind', 'program_fill'] }, '$config', '$$REMOVE'] } } },
         ]).toArray(),
         contests.length ? documents.find({ domainId, docType: TYPE_CONTEST, docId: { $in: contests } }).project<Tdoc>(contestFields).toArray() : [],
-        practices.length || contests.length ? documents.find({ domainId, docType: TYPE_TRAINING,
-            $or: [{ docId: { $in: practices } }, { 'courseExam.contestId': { $in: contests } }] }).project<TrainingDoc>({
+        practices.length ? documents.find({ domainId, docType: TYPE_TRAINING, docId: { $in: practices } }).project<TrainingDoc>({
             docId: 1, kind: 1, courseHidden: 1, courseGroupIds: 1, problemSetAudience: 1, hidden: 1,
-            'courseExam.contestId': 1, 'dag._id': 1, 'dag.requireNids': 1,
+            'dag._id': 1, 'dag.requireNids': 1,
         }).toArray() : new Array<TrainingDoc>(),
-        roundIds.length ? rounds.find({ domainId, _id: { $in: roundIds } })
-            .project<Paper>({ tid: 1, participantKey: 1, startedAt: 1, closedAt: 1 }).toArray() : new Array<Paper>(),
+        contests.length ? documents.find({
+            domainId,
+            docType: TYPE_TRAINING,
+            kind: 'course',
+            'courseExam.contestId': { $exists: true, $in: contests },
+        }).project<{ courseExam?: { contestId: ObjectId } }>({
+            'courseExam.contestId': 1,
+        }).toArray() : new Array<{ courseExam?: { contestId: ObjectId } }>(),
     ]);
     const problemById = new Map(problems.map((p) => [p.docId, p]));
-    const trainingById = new Map(training.map((t) => [String(t.docId), t]));
-    const courseExams = new Set(training.flatMap((t) => t.courseExam ? [String(t.courseExam.contestId)] : []));
-    const setById = new Map(sets.filter((t) => !courseExams.has(String(t.docId))).map((t) => [String(t.docId), rankingSet(t, now)]));
-    const paperById = new Map(papers.map((p) => [String(p._id), p]));
-    function* eligible() {
-        for (const item of items) {
-            const set = item.contest && setById.get(String(item.contest));
-            const problem = problemById.get(item.pid);
-            if (!problem || (set?.source !== 'homework' && (problem.hidden === true || problem.archivedAt != null))) continue;
-            if (!(item.at instanceof Date) || !Number.isFinite(+item.at)) throw new Error(`activity_ranking_invalid_submit_time: ${domainId}/${item.uid}/${item.pid}`);
-            if (item.at > now) continue;
-            if (item.practice) {
-                const doc = trainingById.get(String(item.practice));
-                if (!doc || !publicPractice(doc) || !item.practiceScopes?.length || !item.practiceScopes.every((s) => {
-                    const target = trainingById.get(String(s.containerId));
-                    return target && publicPractice(target, s.scopeId);
-                })) continue;
+    const practiceById = new Map<string, IndexedPractice>();
+    for (const doc of practiceDocs) practiceById.set(String(doc.docId), indexPractice(doc));
+    const courseExams = new Set<string>();
+    for (const doc of courseExamDocs) {
+        if (doc.courseExam?.contestId) courseExams.add(String(doc.courseExam.contestId));
+    }
+    const setById = new Map<string, ReturnType<typeof rankingSet>>();
+    for (const tdoc of sets) {
+        const key = String(tdoc.docId);
+        if (!courseExams.has(key)) setById.set(key, rankingSet(tdoc, now));
+    }
+    const qualified: Array<{ uid: number; pid: number; day: number }> = [];
+    const pendingRoundItems: Array<{ item: Candidate; set: NonNullable<ReturnType<typeof rankingSet>>; problem: RankingProblem }> = [];
+    const neededRoundMap = new Map<string, ObjectId>();
+    for (const item of items) {
+        const set = item.contest ? setById.get(item.contest.toHexString()) : undefined;
+        const problem = problemById.get(item.pid);
+        if (!problem || (set?.source !== 'homework' && (problem.hidden === true || problem.archivedAt != null))) continue;
+        if (!(item.at instanceof Date) || !Number.isFinite(+item.at)) throw new Error(`activity_ranking_invalid_submit_time: ${domainId}/${item.uid}/${item.pid}`);
+        if (item.at > now) continue;
+        if (item.practice) {
+            if (!isPublicPractice(practiceById.get(item.practice.toHexString()))
+                || !item.practiceScopes?.length
+                || !item.practiceScopes.every((s) => Boolean(s.containerId)
+                    && isPublicPractice(practiceById.get(s.containerId.toHexString()), s.scopeId))) continue;
+        }
+        if (item.contest) {
+            if (!set || !set.pids.has(item.pid) || set.tdoc.setPoints?.[item.pid]?.excluded) continue;
+            if (item.savedAnswer && (!item.round || problem.problemKind !== 'program_fill' || feedbackFact(problem).judged)) continue;
+            if (set.source === 'public') {
+                const { tdoc } = set;
+                if (item.savedAnswer && !set.savedAnswersVisible) continue;
+                if (tdoc.lockAt && !tdoc.unlocked && now >= tdoc.lockAt && item.at >= tdoc.lockAt) continue;
             }
-            if (item.contest) {
-                if (!set || !set.pids.has(item.pid) || set.tdoc.setPoints?.[item.pid]?.excluded) continue;
-                const paper = item.round && paperById.get(String(item.round));
-                if (item.round && (!paper || !paper.tid.equals(item.contest) || paper.participantKey !== `u:${item.uid}`)) continue;
-                if (item.savedAnswer && (!paper || problem.problemKind !== 'program_fill' || feedbackFact(problem).judged)) continue;
-                if (set.source === 'public') {
-                    const { tdoc, settings } = set;
-                    if (item.savedAnswer && !set.savedAnswersVisible) continue;
-                    if (tdoc.lockAt && !tdoc.unlocked && now >= tdoc.lockAt && item.at >= tdoc.lockAt) continue;
-                    if (settings) {
-                        const deadline = paper && !paper.closedAt ? roundPersonalEnd(settings, tdoc.endAt, paper.startedAt) : null;
-                        const closedAt = paper?.closedAt ?? (deadline && deadline <= now ? deadline : null);
-                        if (!getSetResultVisibility(settings, feedbackFact(problem), { endAt: tdoc.endAt, roundClosedAt: closedAt, now }).verdict) continue;
-                    }
-                }
-            } else if (item.round) continue;
-            yield { uid: item.uid, pid: item.pid, day: rankingDay(item.at) };
+            if (item.round) {
+                pendingRoundItems.push({ item, set, problem });
+                neededRoundMap.set(item.round.toHexString(), item.round);
+                continue;
+            }
+            if (set.source === 'public' && set.settings) {
+                if (!getSetResultVisibility(set.settings, feedbackFact(problem), { endAt: set.tdoc.endAt, roundClosedAt: null, now }).verdict) continue;
+            }
+        } else if (item.round) continue;
+        qualified.push({ uid: item.uid, pid: item.pid, day: rankingDay(item.at) });
+    }
+    if (pendingRoundItems.length) {
+        const neededRoundIds = [...neededRoundMap.values()];
+        const paperById = new Map<string, Paper>();
+        for (let offset = 0; offset < neededRoundIds.length; offset += ROUND_QUERY_CHUNK_SIZE) {
+            const chunk = neededRoundIds.slice(offset, offset + ROUND_QUERY_CHUNK_SIZE);
+            const papers = await rounds.find({ domainId, _id: { $in: chunk } })
+                .project<Paper>({ tid: 1, participantKey: 1, startedAt: 1, closedAt: 1 }).toArray();
+            for (const paper of papers) paperById.set(String(paper._id), paper);
+        }
+        for (const { item, set, problem } of pendingRoundItems) {
+            const paper = paperById.get(item.round!.toHexString());
+            if (!paper || !paper.tid.equals(item.contest!) || paper.participantKey !== `u:${item.uid}`) continue;
+            if (set.source === 'public' && set.settings) {
+                const { tdoc, settings } = set;
+                const deadline = !paper.closedAt ? roundPersonalEnd(settings, tdoc.endAt, paper.startedAt) : null;
+                const closedAt = paper.closedAt ?? (deadline && deadline <= now ? deadline : null);
+                if (!getSetResultVisibility(settings, feedbackFact(problem), { endAt: tdoc.endAt, roundClosedAt: closedAt, now }).verdict) continue;
+            }
+            qualified.push({ uid: item.uid, pid: item.pid, day: rankingDay(item.at) });
         }
     }
-    return publicFirstSolves(eligible());
+    return publicFirstSolves(qualified);
 }
 
 export async function readPublicActivity(domainId: string) {

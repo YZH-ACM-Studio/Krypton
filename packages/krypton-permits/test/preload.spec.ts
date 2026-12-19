@@ -1,6 +1,11 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { preloadProblemAcl, resetProblemAcl, shouldSkipProblemAclPreload } from '../src/preload';
+import {
+    preloadProblemAcl,
+    resetProblemAcl,
+    shouldSkipManagedContainerPreload,
+    shouldSkipProblemAclPreload,
+} from '../src/preload';
 
 const emptyPidNamespaceAcl = async () => ({
     authorNamespaceIds: new Set<string>(),
@@ -48,6 +53,7 @@ describe('problem ACL preload', () => {
         expect([...user._tagContributionPids]).to.deep.equal([4]);
         expect(user._ownsLegacyProblems).to.equal(true);
         expect([...user._managedContainerPids]).to.deep.equal([]);
+        expect(user._managedContainerPidsLoaded).to.equal(true);
         expect([...user._pidNamespaceAuthorIds]).to.deep.equal(['custom:os']);
         expect([...user._pidNamespaceManagerIds]).to.deep.equal(['custom:os']);
         expect(user._pidNamespaceAclLoaded).to.equal(true);
@@ -90,6 +96,7 @@ describe('problem ACL preload', () => {
         expect([...user._aclFencedPids]).to.deep.equal([]);
         expect(user._ownsLegacyProblems).to.equal(false);
         expect([...user._managedContainerPids]).to.deep.equal([]);
+        expect(user._managedContainerPidsLoaded).to.equal(false);
         expect(user._pidNamespaceAclLoaded).to.equal(false);
         expect(user._pidNamespaceAclDomainId).to.equal(undefined);
         expect([...user._pidNamespaceAuthorIds]).to.deep.equal([]);
@@ -234,6 +241,7 @@ describe('problem ACL preload', () => {
         expect(user._pidNamespaceAclDomainId).to.equal('system');
         expect([...user._pidNamespaceAuthorIds]).to.deep.equal([]);
         expect([...user._managedContainerPids]).to.deep.equal([]);
+        expect(user._managedContainerPidsLoaded).to.equal(true);
     });
 
     it('loads managed container pids in the same snapshot as permits', async () => {
@@ -258,6 +266,7 @@ describe('problem ACL preload', () => {
         );
 
         expect(user._problemAclLoaded).to.equal(true);
+        expect(user._managedContainerPidsLoaded).to.equal(true);
         expect([...user._managedContainerPids].sort((a, b) => a - b)).to.deep.equal([11, 22]);
     });
 
@@ -282,6 +291,7 @@ describe('problem ACL preload', () => {
         );
 
         expect(user._problemAclLoaded).to.equal(false);
+        expect(user._managedContainerPidsLoaded).to.equal(false);
         expect([...user._managedContainerPids]).to.deep.equal([]);
         expect(errors[0]).to.be.instanceOf(TypeError);
     });
@@ -296,6 +306,24 @@ describe('problem ACL preload', () => {
             '/d/schoolA/home/messages',
             '/api/vigil/lookup-student',
             '/d/schoolA/api/vigil/exam-prelogin/projection',
+            '/paper/66a72f000000000000000001',
+            '/d/schoolA/paper/66a72f000000000000000001',
+            '/paper/66a72f000000000000000001/draft/1001',
+            '/d/schoolA/paper/66a72f000000000000000001/draft/1001?t=1',
+            '/paper/66a72f000000000000000001/draft',
+            '/paper/66a72f000000000000000001/start',
+            '/paper/66a72f000000000000000001/lock-kind',
+            '/paper/66a72f000000000000000001/submit-code/1001',
+            '/paper/66a72f000000000000000001/finalize',
+            '/paper/66a72f000000000000000001/file/private/data.zip',
+            '/api/scores/gplt',
+            '/api/scores/pat',
+            '/api/scores/csp',
+            '/d/schoolA/api/scores/pat?year=2026',
+            '/user/tfa',
+            '/d/schoolA/user/tfa?q=alice',
+            '/user/webauthn',
+            '/d/schoolA/user/webauthn',
         ]) {
             expect(shouldSkipProblemAclPreload(path), path).to.equal(true);
         }
@@ -312,6 +340,23 @@ describe('problem ACL preload', () => {
             '/teach/problems',
             '/contest/1',
             '/api/announce/unread/extra',
+            '/paper',
+            '/d/schoolA/paper',
+            '/paperless/1',
+            '/api/scores',
+            '/d/schoolA/api/scores',
+            '/ranking',
+            '/d/schoolA/ranking',
+            '/rankboard',
+            '/d/schoolA/rankboard/gallery',
+            '/userbind',
+            '/d/schoolA/userbind/claim',
+            '/user/42',
+            '/d/schoolA/user/42',
+            '/user/42/solutions',
+            '/user/tfa/extra',
+            '/user/external-rating',
+            '/exam-mode/66a72f000000000000000001/problem/1001',
         ]) {
             expect(shouldSkipProblemAclPreload(path), String(path)).to.equal(false);
         }
@@ -319,12 +364,122 @@ describe('problem ACL preload', () => {
         const user: any = {
             _id: 7,
             _permitPids: new Set([1]),
+            _managedContainerPids: new Set([10]),
+            _managedContainerPidsLoaded: true,
             _problemAclLoaded: true,
             _pidNamespaceAclLoaded: true,
         };
         resetProblemAcl(user);
         expect(user._problemAclLoaded).to.equal(false);
         expect(user._pidNamespaceAclLoaded).to.equal(false);
+        expect(user._managedContainerPidsLoaded).to.equal(false);
         expect([...user._permitPids]).to.deep.equal([]);
+        expect([...user._managedContainerPids]).to.deep.equal([]);
+    });
+
+    it('skips managed-container preload only on designated AppShell routes while keeping problem routes full', () => {
+        for (const path of [
+            '/ranking',
+            '/ranking?board=rp&page=2',
+            '/d/schoolA/ranking',
+            '/d/schoolA/ranking?sort=ac',
+            '/rankboard',
+            '/rankboard?year=2026',
+            '/d/schoolA/rankboard',
+            '/rankboard/gallery',
+            '/rankboard/66a72f000000000000000001',
+            '/d/schoolA/rankboard/66a72f000000000000000001?tab=awards',
+            '/userbind',
+            '/d/schoolA/userbind',
+            '/userbind/applications',
+            '/userbind/claim',
+            '/d/schoolA/userbind/claim?step=2',
+            '/user/5',
+            '/d/schoolA/user/5',
+            '/user/5/solutions',
+            '/user/external-rating',
+            '/user/external-rating/refresh',
+            '/d/schoolA/user/5/external-rating',
+            '/user/sudo',
+            '/user/delete',
+        ]) {
+            expect(shouldSkipManagedContainerPreload(path), path).to.equal(true);
+        }
+        for (const path of [
+            undefined,
+            '',
+            '/',
+            '/d/schoolA',
+            '/d/schoolA/',
+            '/p/1001',
+            '/d/schoolA/p/1001',
+            '/api/problem',
+            '/api/mindmap/problems',
+            '/teach/problems',
+            '/contest/1',
+            '/ranking-extra',
+            '/ranking/extra',
+            '/rankboard-extra',
+            '/userbind-extra',
+            '/user',
+            '/user-groups',
+            '/user-groups/123',
+        ]) {
+            expect(shouldSkipManagedContainerPreload(path), String(path)).to.equal(false);
+        }
+    });
+
+    it('skips loadManagedContainerPids when includeManagedContainers is false while preserving permits and namespace ACL', async () => {
+        const user: any = {
+            _id: 13,
+            _managedContainerPids: new Set([999]),
+            _managedContainerPidsLoaded: true,
+        };
+        let containerLoads = 0;
+
+        await preloadProblemAcl(
+            user,
+            'system',
+            async () => ({
+                permitPids: new Set([101]),
+                authoredPids: new Set([102]),
+                maintainedPids: new Set([103]),
+                dataContributionPids: new Set([104]),
+                tagContributionPids: new Set([105]),
+                fencedPids: new Set([106]),
+                ownsLegacyProblems: true,
+            }),
+            async () => ({
+                authorNamespaceIds: new Set(['custom:algo']),
+                managerNamespaceIds: new Set(['custom:algo']),
+                editAllNamespaceIds: new Set(['custom:ds']),
+            }),
+            (error) => {
+                throw error;
+            },
+            async () => {
+                containerLoads++;
+                return new Set([777]);
+            },
+            { includeManagedContainers: false },
+        );
+
+        expect(containerLoads).to.equal(0);
+        expect(user._problemAclLoaded).to.equal(true);
+        expect(user._problemAclDomainId).to.equal('system');
+        expect(user._pidNamespaceAclLoaded).to.equal(true);
+        expect(user._pidNamespaceAclDomainId).to.equal('system');
+        expect(user._managedContainerPidsLoaded).to.equal(false);
+        expect([...user._managedContainerPids]).to.deep.equal([]);
+        expect([...user._permitPids]).to.deep.equal([101]);
+        expect([...user._authoredPids]).to.deep.equal([102]);
+        expect([...user._maintainedPids]).to.deep.equal([103]);
+        expect([...user._dataContributionPids]).to.deep.equal([104]);
+        expect([...user._tagContributionPids]).to.deep.equal([105]);
+        expect([...user._aclFencedPids]).to.deep.equal([106]);
+        expect(user._ownsLegacyProblems).to.equal(true);
+        expect([...user._pidNamespaceAuthorIds]).to.deep.equal(['custom:algo']);
+        expect([...user._pidNamespaceManagerIds]).to.deep.equal(['custom:algo']);
+        expect([...user._pidNamespaceEditAllIds]).to.deep.equal(['custom:ds']);
     });
 });

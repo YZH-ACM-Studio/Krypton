@@ -226,6 +226,12 @@ export async function ensureIndexes(force = false): Promise<void> {
             partialFilterExpression: { 'sourceBinding.sourceStudentId': { $exists: true } },
         }),
         ensureIndexSafe(studentsColl, { domainId: 1, boundUserId: 1 }),
+        ensureIndexSafe(studentsColl, { studentId: 1 }),
+        ensureIndexSafe(
+            studentsColl,
+            { boundUserId: 1 },
+            { partialFilterExpression: { boundUserId: { $gt: 0 } } },
+        ),
         ensureIndexSafe(studentsColl, { domainId: 1, groupIds: 1 }),
         ensureIndexSafe(studentsColl, { domainId: 1, studentId: 1, _id: 1 }),
         ensureIndexSafe(studentsColl, { domainId: 1, schoolId: 1, studentId: 1, _id: 1 }),
@@ -263,6 +269,11 @@ export async function ensureIndexes(force = false): Promise<void> {
 
         ensureIndexSafe(bindingRequestsColl, { domainId: 1, status: 1, createdAt: -1 }),
         ensureIndexSafe(bindingRequestsColl, { domainId: 1, userId: 1 }),
+        ensureIndexSafe(
+            bindingRequestsColl,
+            { status: 1, notifiedAt: 1, createdAt: 1 },
+            { partialFilterExpression: { status: 'pending' } },
+        ),
 
         ensureIndexSafe(
             classSigninSchoolMappingsColl,

@@ -18,6 +18,7 @@ let directoryReads = 0;
 let directoryUids: number[] = [];
 let rankReads = 0;
 let hydrated: number[] = [];
+const userMultiCalls: Array<{ filter: object; projection?: Record<string, unknown> }> = [];
 
 interface Body {
     activity?: ActivityRankingPage;
@@ -77,21 +78,45 @@ before(async () => {
                 if (request === '../logger') return { Logger: class { warn(...args: unknown[]) { assert.ok(args.length); } } };
                 if (request === '../model/builtin') return { PRIV: { PRIV_EDIT_SYSTEM: 1, PRIV_USER_PROFILE: 2 }, PERM: { PERM_VIEW_RANKING: 4 } };
                 if (request === '../model/domain') {
- return { getMultiUserInDomain(domainId: string, filter: object) {
-                    rankReads++;
-                    return database.collection('domain.user').find({ domainId, ...filter });
-                } };
-}
+                    const coll = database.collection('domain.user');
+                    return {
+                        collUser: {
+                            findOne(filter: object, options?: object) {
+                                rankReads++;
+                                return coll.findOne(filter, options);
+                            },
+                            countDocuments(filter: object) {
+                                rankReads++;
+                                return coll.countDocuments(filter);
+                            },
+                        },
+                        getMultiUserInDomain(domainId: string, filter: object) {
+                            rankReads++;
+                            return coll.find({ domainId, ...filter });
+                        },
+                    };
+                }
                 if (request === '../model/user') {
- return {
-                    getMulti: (filter: object) => database.collection('user').find(filter),
-                    getList: async (_domainId: string, uids: number[]) => {
-                        hydrated = uids;
-                        const users = await database.collection<{ _id: number }>('user').find({ _id: { $in: uids } }).toArray();
-                        return Object.fromEntries(users.map((row) => [row._id, row]));
-                    },
-                };
-}
+                    return {
+                        getMulti: (filter: object) => {
+                            const call: { filter: object; projection?: Record<string, unknown> } = { filter };
+                            userMultiCalls.push(call);
+                            const cursor = database.collection('user').find(filter);
+                            const origProject = cursor.project.bind(cursor);
+                            cursor.project = (proj: Record<string, unknown>) => {
+                                call.projection = proj;
+                                return origProject(proj);
+                            };
+                            return cursor;
+                        },
+                        getList: async (_domainId: string, uids: number[]) => {
+                            hydrated = uids;
+                            const users = await database.collection<{ _id: number; uname: string }>('user').find({ _id: { $in: uids } }).toArray();
+                            const byId = new Map(users.map((row) => [row._id, row]));
+                            return Object.fromEntries(uids.map((uid) => [uid, byId.get(uid) ?? { _id: 0, uname: 'Guest' }]));
+                        },
+                    };
+                }
                 if (request === '../service/server') return { Handler: FakeHandler, query: () => () => undefined, Types: { PositiveInt: null } };
                 if (request === '../service/student-directory') {
  return { studentDirectory: () => ({
@@ -251,4 +276,94 @@ it('keeps rebuilt RP ranks and uses the same rank for an off-page viewer', async
     assert.equal(handler.response.body?.self?.rank, 3);
     await handler.get(domainId, 2);
     assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[8, 3]]);
+});
+
+it('paginates default RP ranking directly in MongoDB without scanning user or full student collections', async () => {
+    const beforeUserMulti = userMultiCalls.length;
+    const handler = new HandlerClass();
+    handler.admin = true;
+    handler.user._id = 4; // off-page on page 1 (pageSize=2 -> [8, 3])
+    handler.args = { board: 'rp' };
+    await handler.get('system', 1);
+    assert.equal(userMultiCalls.length, beforeUserMulti);
+    assert.deepEqual(hydrated, [8, 3]);
+    assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[8, 1], [3, 2]]);
+    assert.equal(handler.response.body?.self?.rank, 3);
+    // Admin fetches student identities ONLY for visible page UIDs + off-page self (not unrelated domain users).
+    assert.deepEqual(directoryUids, [8, 3, 4]);
+
+    // Ascending RP sort also paginates via DB without pre-pagination user/student loads.
+    handler.args = { board: 'rp', sort: 'rp', order: 'asc' };
+    await handler.get('system', 1);
+    assert.equal(userMultiCalls.length, beforeUserMulti);
+    assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[4, 3], [3, 2]]);
+    assert.equal(handler.response.body?.self, null);
+    assert.deepEqual(directoryUids, [4, 3]);
+});
+
+it('computes identical fallback ranks on fast path when stored rank is absent, including ties and off-page self', async () => {
+    const domainId = 'fallback-rp';
+    await database.collection('domain.user').insertMany([
+        { domainId, uid: 3, rp: 98, rank: null, join: true },
+        { domainId, uid: 4, rp: 98, rank: 0, join: true },
+        { domainId, uid: 8, rp: 90, join: true },
+    ]);
+    const handler = new HandlerClass();
+    handler.user._id = 8;
+    handler.args = { board: 'rp' };
+    await handler.get(domainId, 1);
+    assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[3, 1], [4, 1]]);
+    assert.equal(handler.response.body?.self?.rank, 3);
+    await handler.get(domainId, 2);
+    assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[8, 3]]);
+    assert.equal(handler.response.body?.self, null);
+});
+
+it('avoids full user/externalRating/student pre-pagination loads on alternate non-user sorts and handles rank ties around oldRootRank', async () => {
+    const domainId = 'rank-tie';
+    await database.collection('domain.user').insertMany([
+        { domainId, uid: 2, rp: 98, rank: 1, join: true },
+        { domainId, uid: 8, rp: 98, rank: 1, nAccept: 5, join: true },
+        { domainId, uid: 3, rp: 97, rank: 2, nAccept: 9, join: true },
+        { domainId, uid: 4, rp: 96, rank: 4, nAccept: 1, join: true },
+    ]);
+    const beforeUserMulti = userMultiCalls.length;
+    const handler = new HandlerClass();
+    handler.admin = true;
+    // sort=rank: uid 3 shifts from rank 2 -> 1 (tying with uid 8 at rank 1) and wins tiebreaker by uid ASC.
+    handler.args = { sort: 'rank', order: 'asc' };
+    await handler.get(domainId, 1);
+    assert.equal(userMultiCalls.length, beforeUserMulti);
+    assert.deepEqual(handler.response.body?.udocs.map((r) => [r._id, r.rank]), [[3, 1], [8, 1]]);
+    assert.deepEqual(directoryUids, [3, 8]);
+
+    // sort=bio projects only _id and bio (never externalRating).
+    handler.args = { sort: 'bio', order: 'asc' };
+    await handler.get(domainId, 1);
+    assert.equal(userMultiCalls.length, beforeUserMulti + 1);
+    assert.deepEqual(userMultiCalls[userMultiCalls.length - 1].projection, { _id: 1, bio: 1 });
+    assert.deepEqual(directoryUids, [3, 4]);
+
+    // sort=codeforces projects externalRating.
+    handler.args = { sort: 'codeforces', order: 'desc' };
+    await handler.get(domainId, 1);
+    assert.equal(userMultiCalls.length, beforeUserMulti + 2);
+    assert.deepEqual(userMultiCalls[userMultiCalls.length - 1].projection, { _id: 1, externalRating: 1 });
+});
+
+it('fails fast when a domain.user row has no backing user document even though UserModel.getList returns Guest fallback', async () => {
+    const domainId = 'orphan-rp';
+    await database.collection('domain.user').insertOne({
+        domainId,
+        uid: 999,
+        rp: 500,
+        rank: 1,
+        nAccept: 10,
+        join: true,
+    });
+    const handler = new HandlerClass();
+    handler.args = { board: 'rp' };
+    await assert.rejects(handler.get(domainId, 1), /Ranking user missing: domain=orphan-rp uid=999/);
+    handler.args = { sort: 'ac', order: 'desc' };
+    await assert.rejects(handler.get(domainId, 1), /Ranking user missing: domain=orphan-rp uid=999/);
 });

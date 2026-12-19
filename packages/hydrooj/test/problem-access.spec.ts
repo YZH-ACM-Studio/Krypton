@@ -217,6 +217,31 @@ function matchesContainerFilter(doc: any, filter: any): boolean {
     if (rest.rule === 'homework' && doc.rule !== 'homework') return false;
     if (rest.rule && typeof rest.rule === 'object' && rest.rule.$ne === 'homework' && doc.rule === 'homework') return false;
     if (rest.docId?.$in && !rest.docId.$in.some((id: unknown) => String(id) === String(doc.docId))) return false;
+    if (rest.pids !== undefined) {
+        const pids = doc.pids;
+        if (Array.isArray(pids) ? !pids.includes(rest.pids) : pids !== rest.pids) return false;
+    }
+    if (rest['dag.pids'] !== undefined) {
+        const target = rest['dag.pids'];
+        const matches = Array.isArray(doc.dag) && doc.dag.some((node: any) => Array.isArray(node?.pids) && node.pids.includes(target));
+        if (!matches) return false;
+    }
+    if (rest['dag.sections.pids'] !== undefined) {
+        const target = rest['dag.sections.pids'];
+        const matches =
+            Array.isArray(doc.dag) &&
+            doc.dag.some(
+                (node: any) =>
+                    Array.isArray(node?.sections) &&
+                    node.sections.some((sec: any) => Array.isArray(sec?.pids) && sec.pids.includes(target)),
+            );
+        if (!matches) return false;
+    }
+    if (rest['dag.problemSetId']?.$in) {
+        const wanted = rest['dag.problemSetId'].$in.map(String);
+        const matches = Array.isArray(doc.dag) && doc.dag.some((node: any) => node?.problemSetId != null && wanted.includes(String(node.problemSetId)));
+        if (!matches) return false;
+    }
     if (!filter.$or) return true;
     return filter.$or.some((term: any) => matchesContainerFilter(doc, term));
 }
@@ -273,6 +298,7 @@ require.cache[documentPath] = {
                 if (filter?.docType === TYPE_PROBLEM) {
                     selectionReadCalls.push({ filter: structuredClone(filter), options: structuredClone(options) });
                 } else {
+                    assertNoProjectionPathCollision(options?.projection);
                     containerFindCalls.push({ filter: structuredClone(filter), options: structuredClone(options) });
                 }
                 const cursor = {
@@ -3135,6 +3161,283 @@ describe('P2.15 managed container hidden view and bank browse', () => {
         expect([...user._managedContainerPids].sort((a, b) => a - b)).to.deep.equal([21, 22]);
         expect(loggerWarnCalls).to.have.length(2);
         expect(loggerWarnCalls[0][0]).to.equal('Managed container live-ref skipped domain=%s uid=%d courseDocId=%s problemSetId=%s reason=%s');
+    });
+
+    it('projects only minimal DAG fields in loadManagedContainerPids without fetching full dag documents', async () => {
+        containerDocs = [
+            { domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [11] },
+            {
+                domainId: 'system',
+                docType: TYPE_TRAINING,
+                kind: 'course',
+                owner: 42,
+                docId: 'course-1',
+                dag: [{ _id: 1, title: 'Heavy', pids: [21], sections: [{ _id: 1, pids: [22] }], problemSetId: 'set-1', stageIds: [2] }],
+            },
+            {
+                domainId: 'system',
+                docType: TYPE_TRAINING,
+                kind: 'problem_set',
+                docId: 'set-1',
+                dag: [{ _id: 2, title: 'Heavy Stage', pids: [32] }],
+            },
+        ];
+        const user = makeUser('student');
+        await refreshProblemAcl(user, 'system');
+
+        expect(containerFindCalls).to.have.length(3);
+        expect(containerFindCalls[0].options?.projection).to.deep.equal({ pids: 1, docId: 1 });
+        expect(containerFindCalls[1].options?.projection).to.deep.equal({
+            docId: 1,
+            'dag.pids': 1,
+            'dag.sections.pids': 1,
+            'dag.problemSetId': 1,
+            'dag.stageIds': 1,
+        });
+        expect(containerFindCalls[2].options?.projection).to.deep.equal({
+            docId: 1,
+            kind: 1,
+            'dag._id': 1,
+            'dag.pids': 1,
+            'dag.sections.pids': 1,
+        });
+    });
+
+    it('skips managed container scans when includeManagedContainers is false and fails closed on hidden views', async () => {
+        containerDocs = [{ domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [100] }];
+        const user = makeUser('student', { _managedContainerPids: new Set([100]), _managedContainerPidsLoaded: true });
+
+        await refreshProblemAcl(user, 'system', { includeManagedContainers: false });
+
+        expect(containerFindCalls).to.deep.equal([]);
+        expect(user._managedContainerPidsLoaded).to.equal(false);
+        expect([...user._managedContainerPids]).to.deep.equal([]);
+        expect(canViewProblem(user, pdoc(100))).to.equal(false);
+        expect(canViewProblem(user, pdoc(100, 7, false))).to.equal(true);
+    });
+
+    it('skips managed container queries on public reads, direct-grant hidden reads, and write/maintain/self-check stable reads', async () => {
+        containerDocs = [{ domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [100] }];
+        const readLive = () => async (filter?: any) => (!filter || matchesGuardedFilter(liveProblem, filter) ? structuredClone(liveProblem) : null);
+
+        // 1. Public problem view
+        liveProblem = { ...pdoc(100, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        const publicRes = await readStableViewableProblem(
+            'system',
+            makeUser('student', { extraPerms: [PERM.PERM_EDIT_CONTEST, PERM.PERM_EDIT_COURSE] }),
+            readLive(),
+        );
+        expect(publicRes?.docId).to.equal(100);
+        expect(containerFindCalls).to.deep.equal([]);
+
+        // 2. Hidden problem with direct permit grant
+        liveProblem = { ...pdoc(100, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        (global as any).Hydro.model.permits.loadAclForUser = async () => aclSnapshot({ permits: [100] });
+        const permitRes = await readStableViewableProblem(
+            'system',
+            makeUser('student', { extraPerms: [PERM.PERM_EDIT_CONTEST, PERM.PERM_EDIT_COURSE] }),
+            readLive(),
+        );
+        expect(permitRes?.docId).to.equal(100);
+        expect(containerFindCalls).to.deep.equal([]);
+
+        // 3. Batch public read
+        const batchDocs = [
+            { ...pdoc(101, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 0, aclMutationLocks: [] },
+            { ...pdoc(102, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 0, aclMutationLocks: [] },
+        ];
+        const batchRes = await readStableViewableProblems(
+            'system',
+            makeUser('student', { extraPerms: [PERM.PERM_EDIT_CONTEST, PERM.PERM_EDIT_COURSE] }),
+            [101, 102],
+            async (filter: any) =>
+                filter.docId?.$in
+                    ? structuredClone(batchDocs.filter((doc) => filter.docId.$in.includes(doc.docId)))
+                    : structuredClone(batchDocs.filter((doc) => filter.$or.some((term: any) => matchesGuardedFilter(doc, term)))),
+        );
+        expect(batchRes.map((doc) => doc.docId)).to.deep.equal([101, 102]);
+        expect(containerFindCalls).to.deep.equal([]);
+
+        // 4. Maintain / capability / self-check / write-claim
+        liveProblem = { ...pdoc(100, 42, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        (global as any).Hydro.model.permits.loadAclForUser = async () => aclSnapshot({ permits: [100], maintained: [100] });
+        const maintainerUser = makeUser('creator', { extraPerms: [PERM.PERM_EDIT_CONTEST, PERM.PERM_EDIT_COURSE] });
+        expect((await readStableMaintainableProblem('system', maintainerUser, readLive()))?.docId).to.equal(100);
+        expect((await readStableEditableProblem('system', maintainerUser, readLive()))?.docId).to.equal(100);
+        expect((await access.readStableSelfCheckProblem('system', maintainerUser, readLive()))?.docId).to.equal(100);
+        const claim = await access.acquireProblemWriteClaim(maintainerUser, structuredClone(liveProblem), 'req-no-containers', 'edit');
+        expect(claim?.pid).to.equal(100);
+        expect(containerFindCalls).to.deep.equal([]);
+    });
+
+    it('uses targeted point queries for single hidden problem managed-container checks including sections, live refs, and concurrent hiding', async () => {
+        const readLive = () => async (filter?: any) => (!filter || matchesGuardedFilter(liveProblem, filter) ? structuredClone(liveProblem) : null);
+        (global as any).Hydro.model.permits.loadAclForUser = async () => aclSnapshot();
+
+        // Contest point query stops after Step 1 (contest + direct course chapter queries, both filtered by pid)
+        containerDocs = [
+            { domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [100] },
+            { domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [200] },
+        ];
+        liveProblem = { ...pdoc(100, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 2, aclMutationLocks: [] };
+        const contestTeacher = makeUser('student', { extraPerms: [PERM.PERM_EDIT_CONTEST] });
+        const fromContest = await readStableViewableProblem('system', contestTeacher, readLive());
+        expect(fromContest?.docId).to.equal(100);
+        expect(containerFindCalls).to.have.length(2);
+        expect(containerFindCalls[0].filter.pids).to.equal(100);
+        expect(containerFindCalls[1].filter['dag.pids']).to.equal(100);
+
+        // Live-ref problemSet stage filtering
+        containerFindCalls.length = 0;
+        containerDocs = [
+            {
+                domainId: 'system',
+                docType: TYPE_TRAINING,
+                kind: 'course',
+                owner: 42,
+                docId: 'course-1',
+                dag: [{ _id: 1, pids: [], sections: [{ _id: 1, pids: [105] }], problemSetId: 'set-1', stageIds: [2] }],
+            },
+            {
+                domainId: 'system',
+                docType: TYPE_TRAINING,
+                kind: 'problem_set',
+                docId: 'set-1',
+                dag: [
+                    { _id: 1, pids: [106] },
+                    { _id: 2, pids: [107] },
+                ],
+            },
+        ];
+        liveProblem = { ...pdoc(105, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        expect((await readStableViewableProblem('system', makeUser('student'), readLive()))?.docId).to.equal(105);
+
+        liveProblem = { ...pdoc(106, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        expect(await readStableViewableProblem('system', makeUser('student'), readLive())).to.equal(null);
+
+        liveProblem = { ...pdoc(107, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        expect((await readStableViewableProblem('system', makeUser('student'), readLive()))?.docId).to.equal(107);
+
+        // Public initial read flipping to hidden on stable read still enforces managed container check
+        containerFindCalls.length = 0;
+        let readCount = 0;
+        const flippingRead = async (filter?: any) => {
+            readCount++;
+            if (!filter) return { ...pdoc(107, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+            return { ...pdoc(107, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        };
+        const flippedAllowed = await readStableViewableProblem('system', makeUser('student'), flippingRead);
+        expect(readCount).to.equal(2);
+        expect(flippedAllowed?.docId).to.equal(107);
+
+        const flippingDeniedRead = async (filter?: any) => {
+            if (!filter) return { ...pdoc(106, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+            return { ...pdoc(106, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        };
+        expect(await readStableViewableProblem('system', makeUser('student'), flippingDeniedRead)).to.equal(null);
+
+        // Concurrent hidden managed-container read + public read on the same user keeps canViewProblem true on the hidden task
+        const sharedUser = makeUser('student');
+        const hidden105 = { ...pdoc(105, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        const public108 = { ...pdoc(108, 7, false), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        const [concurrentHidden, concurrentPublic] = await Promise.all([
+            (async () => {
+                const loaded = await readStableViewableProblem('system', sharedUser, async () => structuredClone(hidden105));
+                expect(loaded?.docId).to.equal(105);
+                expect(canViewProblem(sharedUser, loaded!)).to.equal(true);
+                return loaded;
+            })(),
+            readStableViewableProblem('system', sharedUser, async () => structuredClone(public108)),
+        ]);
+        expect(concurrentHidden?.docId).to.equal(105);
+        expect(concurrentPublic?.docId).to.equal(108);
+
+        // Defect 1(a): Concurrent reads for the SAME hidden managed-container PID neither wipe sibling direct views nor bypass revocation
+        const samePidUser = makeUser('student', { _managedContainerPidsLoaded: false });
+        let releaseSecondRefresh!: () => void;
+        const secondRefreshReady = new Promise<void>((done) => {
+            releaseSecondRefresh = done;
+        });
+        let samePidLoads = 0;
+        const prevLoadAcl = (global as any).Hydro.model.permits.loadAclForUser;
+        try {
+            (global as any).Hydro.model.permits.loadAclForUser = async () => {
+                samePidLoads++;
+                if (samePidLoads === 2) {
+                    // Wait until task1 has authorized and published to ALS, then revoke container before task2 checks
+                    await secondRefreshReady;
+                }
+                return aclSnapshot();
+            };
+            const [firstSamePid, secondSamePid] = await Promise.all([
+                (async () => {
+                    const loaded = await readStableViewableProblem('system', samePidUser, async () => structuredClone(hidden105));
+                    expect(loaded?.docId).to.equal(105);
+                    containerDocs = [];
+                    releaseSecondRefresh();
+                    // Allow task2 to proceed while task1 verifies canViewProblem on its already-returned doc
+                    await Promise.resolve();
+                    expect(canViewProblem(samePidUser, loaded!)).to.equal(true);
+                    return loaded;
+                })(),
+                readStableViewableProblem('system', samePidUser, async () => structuredClone(hidden105)),
+            ]);
+            expect(firstSamePid?.docId).to.equal(105);
+            expect(secondSamePid).to.equal(null);
+        } finally {
+            (global as any).Hydro.model.permits.loadAclForUser = prevLoadAcl;
+        }
+
+        // Defect 1(b): Batch retry with >=2 hidden managed-container problems keeps attempt-0 canViewProblem true and denies revoked attempt-1
+        containerDocs = [{ domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [100, 101] }];
+        const batchHiddenDocs = [
+            { ...pdoc(100, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 0, aclMutationLocks: [] },
+            { ...pdoc(101, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 0, aclMutationLocks: [] },
+        ];
+        const batchUser = makeUser('student', { _managedContainerPidsLoaded: false });
+        let batchFinalReads = 0;
+        const batchRetryResult = await readStableViewableProblems('system', batchUser, [100, 101], async (filter: any) => {
+            if (filter.docId?.$in) return structuredClone(batchHiddenDocs.filter((doc) => filter.docId.$in.includes(doc.docId)));
+            if (batchFinalReads++ === 0) {
+                batchHiddenDocs[1].aclMutationRevision = 1;
+                containerDocs = [{ domainId: 'system', docType: TYPE_CONTEST, owner: 42, rule: 'acm', pids: [100] }];
+            }
+            return structuredClone(batchHiddenDocs.filter((doc) => filter.$or.some((term: any) => matchesGuardedFilter(doc, term))));
+        });
+        expect(batchRetryResult.map((doc) => doc.docId)).to.deep.equal([100]);
+        expect(canViewProblem(batchUser, batchRetryResult[0])).to.equal(true);
+        expect(canViewProblem(batchUser, pdoc(101))).to.equal(false);
+
+        // Defect 1(c): Stable reads preserve preloaded _managedContainerPids for other hidden problems without container scans,
+        // while live hidden stable reads still reject revoked stale preloaded container entries
+        containerFindCalls.length = 0;
+        containerDocs = [];
+        liveProblem = { ...pdoc(100, 42, false), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        (global as any).Hydro.model.permits.loadAclForUser = async () => aclSnapshot({ permits: [100], maintained: [100] });
+        const preloadedTeacher = makeUser('creator', {
+            extraPerms: [PERM.PERM_EDIT_CONTEST, PERM.PERM_EDIT_COURSE],
+            _managedContainerPids: new Set([555]),
+            _managedContainerPidsLoaded: true,
+        });
+        expect((await readStableViewableProblem('system', preloadedTeacher, readLive()))?.docId).to.equal(100);
+        expect(preloadedTeacher._managedContainerPidsLoaded).to.equal(true);
+        expect(canViewProblem(preloadedTeacher, pdoc(555))).to.equal(true);
+
+        expect((await readStableMaintainableProblem('system', preloadedTeacher, readLive()))?.docId).to.equal(100);
+        expect((await readStableEditableProblem('system', preloadedTeacher, readLive()))?.docId).to.equal(100);
+        expect((await access.readStableSelfCheckProblem('system', preloadedTeacher, readLive()))?.docId).to.equal(100);
+        expect((await access.acquireProblemWriteClaim(preloadedTeacher, structuredClone(liveProblem), 'req-keep-preloaded', 'edit'))?.pid).to.equal(
+            100,
+        );
+        expect(containerFindCalls).to.deep.equal([]);
+        expect(preloadedTeacher._managedContainerPidsLoaded).to.equal(true);
+        expect(canViewProblem(preloadedTeacher, pdoc(555))).to.equal(true);
+
+        // Live stable read for hidden 555 does NOT trust stale preloaded _managedContainerPids when container was revoked
+        liveProblem = { ...pdoc(555, 7, true), docType: TYPE_PROBLEM, aclMutationRevision: 1, aclMutationLocks: [] };
+        (global as any).Hydro.model.permits.loadAclForUser = async () => aclSnapshot();
+        expect(await readStableViewableProblem('system', preloadedTeacher, readLive())).to.equal(null);
+        expect(preloadedTeacher._managedContainerPids.has(555)).to.equal(false);
     });
 });
 

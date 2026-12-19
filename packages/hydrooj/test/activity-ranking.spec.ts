@@ -226,3 +226,119 @@ it('credits the next surviving public AC at submission time after a rejudge, wit
     await records.updateOne({ _id: first }, { $set: { status: STATUS.STATUS_WRONG_ANSWER } });
     assert.deepEqual([...(await collect())], [[7, new Map([[pid, num('2026-11-24')]])]]);
 });
+
+it('uses courseExamContest partial index, skips rounds for ineligible contests, and chunks large round lookups', async () => {
+    const domainId = 'perf-130';
+    const docs = database.collection('document');
+    const rounds = database.collection('contest.rounds');
+    await docs.createIndex(
+        { domainId: 1, 'courseExam.contestId': 1 },
+        {
+            name: 'courseExamContest',
+            unique: true,
+            partialFilterExpression: { docType: 40, kind: 'course', 'courseExam.contestId': { $exists: true } },
+        },
+    );
+    const courseExamId = new ObjectId();
+    const hiddenContestId = new ObjectId();
+    const homeworkId = new ObjectId();
+    const courseId = new ObjectId();
+    await docs.insertMany([
+        { domainId, docType: 10, docId: 501, problemKind: 'programming' },
+        { domainId, docType: 30, docId: courseExamId, rule: 'acm', pids: [501], beginAt: day('2026-01-01'), endAt: day('2026-01-20') },
+        { domainId, docType: 30, docId: hiddenContestId, rule: 'acm', hidden: true, pids: [501], beginAt: day('2026-01-01'), endAt: day('2026-01-20') },
+        { domainId, docType: 30, docId: homeworkId, rule: 'homework', pids: [501], beginAt: day('2026-01-01'), endAt: day('2026-01-20') },
+        { domainId, docType: 40, docId: courseId, kind: 'course', courseExam: { contestId: courseExamId } },
+    ]);
+
+    // Verify MongoDB query planner picks the courseExamContest partial index for the exact filter shape.
+    const explain = await docs.find({
+        domainId,
+        docType: 40,
+        kind: 'course',
+        'courseExam.contestId': { $exists: true, $in: [courseExamId, hiddenContestId, homeworkId] },
+    }).explain('queryPlanner');
+    assert.match(JSON.stringify(explain.queryPlanner.winningPlan), /courseExamContest/);
+
+    // 1. Ineligible rounds (courseExam + hidden contest) must not query contest.rounds at all.
+    const roundQueries: number[] = [];
+    const trackedRounds = new Proxy(rounds, {
+        get(target, prop, receiver) {
+            if (prop === 'find') {
+                return (filter: { _id?: { $in?: ObjectId[] } }, ...rest: unknown[]) => {
+                    roundQueries.push(filter?._id?.$in?.length ?? 0);
+                    return target.find(filter as any, ...(rest as []));
+                };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+        },
+    });
+    const skipped = await model.resolvePublicActivity(
+        domainId,
+        [
+            { uid: 10, pid: 501, contest: courseExamId, round: new ObjectId(), at: day('2026-01-10') },
+            { uid: 11, pid: 501, contest: hiddenContestId, round: new ObjectId(), at: day('2026-01-10') },
+        ],
+        day('2026-01-25'),
+        docs,
+        trackedRounds,
+    );
+    assert.equal(skipped.size, 0);
+    assert.deepEqual(roundQueries, []);
+
+    // 2. Eligible rounds > ROUND_QUERY_CHUNK_SIZE are fetched in bounded chunks.
+    const total = model.ROUND_QUERY_CHUNK_SIZE + 5;
+    const roundDocs = Array.from({ length: total }, (_, index) => ({
+        _id: new ObjectId(),
+        domainId,
+        tid: homeworkId,
+        participantKey: `u:${100 + index}`,
+        startedAt: day('2026-01-10'),
+    }));
+    await rounds.insertMany(roundDocs);
+    const items = roundDocs.map((roundDoc, index) => ({
+        uid: 100 + index,
+        pid: 501,
+        contest: homeworkId,
+        round: roundDoc._id,
+        at: day('2026-01-11'),
+    }));
+    const chunked = await model.resolvePublicActivity(domainId, items, day('2026-01-25'), docs, trackedRounds);
+    assert.equal(chunked.size, total);
+    assert.deepEqual(roundQueries, [model.ROUND_QUERY_CHUNK_SIZE, 5]);
+
+    // 3. Practice scopes with missing/null containerId are rejected without throwing.
+    const publicSetId = new ObjectId();
+    await docs.insertOne({
+        domainId,
+        docType: 40,
+        docId: publicSetId,
+        kind: 'problem_set',
+        problemSetAudience: { public: true },
+        dag: [{ _id: 1, requireNids: [] }],
+    });
+    const malformedPractice = await model.resolvePublicActivity(
+        domainId,
+        [
+            {
+                uid: 77,
+                pid: 501,
+                practice: publicSetId,
+                practiceScopes: [{ containerId: null as unknown as ObjectId, scopeId: 1 }],
+                at: day('2026-01-12'),
+            },
+            {
+                uid: 78,
+                pid: 501,
+                practice: publicSetId,
+                practiceScopes: [{ containerId: undefined as unknown as ObjectId, scopeId: 1 }],
+                at: day('2026-01-12'),
+            },
+        ],
+        day('2026-01-25'),
+        docs,
+        trackedRounds,
+    );
+    assert.equal(malformedPractice.size, 0);
+});

@@ -156,6 +156,7 @@ import {
     canEditProblemReferenceSolution,
     canRunProblemSelfCheck,
     canViewProblemSelfCheck,
+    type ProblemAclUser,
 } from '../model/problem-access';
 import { listSchoolBankDocIds } from '../model/problem-school-bank';
 import {
@@ -2213,7 +2214,6 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         if (tid) {
             this.pdoc = await problem.get(domainId, pid);
         } else {
-            await problem.refreshProblemAcl(this.user, domainId);
             this.pdoc = await problem.getViewableAuthorized(domainId, pid, this.user, [
                 ...problem.PROJECTION_PUBLIC,
                 'managedAuthoring',
@@ -2221,7 +2221,18 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             ]);
             if (!this.pdoc) {
                 const workspace = await problem.get(domainId, pid, [...problem.PROJECTION_PUBLIC, 'managedAuthoring', 'reactions']);
-                if (workspace && problem.canOpenProblemWorkspace(this.user, workspace)) this.pdoc = workspace;
+                if (workspace) {
+                    const aclUser = this.user as ProblemAclUser;
+                    if (
+                        aclUser._problemAclLoaded !== true ||
+                        aclUser._problemAclDomainId !== domainId ||
+                        aclUser._pidNamespaceAclLoaded !== true ||
+                        aclUser._pidNamespaceAclDomainId !== domainId
+                    ) {
+                        await problem.refreshProblemAcl(this.user, domainId);
+                    }
+                    if (problem.canOpenProblemWorkspace(this.user, workspace)) this.pdoc = workspace;
+                }
             }
         }
         if (!this.pdoc) throw new ProblemNotFoundError(domainId, pid);

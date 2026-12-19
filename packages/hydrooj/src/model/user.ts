@@ -579,7 +579,16 @@ class UserModel {
 
 export async function apply() {
     await Promise.all([
-        db.ensureIndexes(coll, { key: { unameLower: 1 }, name: 'uname', unique: true }, { key: { mailLower: 1 }, name: 'mail', unique: true }),
+        db.ensureIndexes(
+            coll,
+            { key: { unameLower: 1 }, name: 'uname', unique: true },
+            { key: { mailLower: 1 }, name: 'mail', unique: true },
+            {
+                key: { tempStudentIdInput: 1, tempRealNameInput: 1 },
+                name: 'tempStudentLookup',
+                partialFilterExpression: { isTemporary: true },
+            },
+        ),
         db.ensureIndexes(collV, { key: { unameLower: 1 }, name: 'uname', unique: true }, { key: { mailLower: 1 }, name: 'mail', unique: true }),
         db.ensureIndexes(collGroup, { key: { domainId: 1, name: 1 }, name: 'name', unique: true }, { key: { domainId: 1, uids: 1 }, name: 'uid' }),
     ]);

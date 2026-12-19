@@ -1,7 +1,7 @@
 import { NormalizedCase, STATUS } from '@hydrooj/common';
 import { PassInfo } from '../checkers';
 import { runFlow } from '../flow';
-import { runPiped } from '../sandbox';
+import { runQueued } from '../sandbox';
 import signals from '../signals';
 import { parse } from '../testlib';
 import { Context, ContextSubTask } from './interface';
@@ -13,7 +13,7 @@ const judgeCase = (c: NormalizedCase) => async (ctx: Context, ctxSubtask: Contex
     let state: PassInfo = { input: c.input ? { src: c.input } : { content: '' }, state: {}, dispose: () => Promise.resolve() };
     try {
         while (true) {
-            const [resUser, resInteractor] = await runPiped(
+            const [resUser, resInteractor] = await runQueued(
                 [
                     {
                         execute: ctx.executeUser.execute,
@@ -46,7 +46,7 @@ const judgeCase = (c: NormalizedCase) => async (ctx: Context, ctxSubtask: Contex
                     { in: { index: 0, fd: 1 }, out: { index: 1, fd: 0 }, name: 'userToInteractor' },
                     { in: { index: 1, fd: 1 }, out: { index: 0, fd: 0 }, name: 'interactorToUser' },
                 ],
-                undefined,
+                {},
                 `judgeCase[${c.id}${pass ? `#${pass}` : ''}]<${ctx.rid}>`,
             );
             const { code, signalled, time, memory, exitOrder: userExitOrder } = resUser;

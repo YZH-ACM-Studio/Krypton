@@ -110,6 +110,75 @@ class FakeCollection {
         return this.docs.filter((doc) => matchesFilter(doc, filter)).length;
     }
 
+    aggregate(pipeline: Array<Record<string, any>>) {
+        let rows = this.docs.map((doc) => cloneDoc(doc));
+        for (const stage of pipeline) {
+            if (stage.$match) {
+                rows = rows.filter((doc) => matchesFilter(doc, stage.$match));
+                continue;
+            }
+            if (stage.$project) {
+                rows = rows.map((doc) => {
+                    const out: Document = {};
+                    for (const [field, expr] of Object.entries(stage.$project as Record<string, any>)) {
+                        if (field === '_id' && expr === 0) continue;
+                        if (expr && typeof expr === 'object' && Array.isArray(expr.$setUnion)) {
+                            const deduped: unknown[] = [];
+                            for (const operand of expr.$setUnion) {
+                                const list =
+                                    typeof operand === 'string' && operand.startsWith('$')
+                                        ? doc[operand.slice(1)]
+                                        : operand;
+                                if (!Array.isArray(list)) continue;
+                                for (const item of list) {
+                                    if (!deduped.some((existing) => valuesEqual(existing, item))) deduped.push(item);
+                                }
+                            }
+                            out[field] = deduped;
+                            continue;
+                        }
+                        if (expr === 1) out[field] = doc[field];
+                    }
+                    return out;
+                });
+                continue;
+            }
+            if (typeof stage.$unwind === 'string') {
+                const field = stage.$unwind.replace(/^\$/, '');
+                const next: Document[] = [];
+                for (const doc of rows) {
+                    const value = doc[field];
+                    if (!Array.isArray(value)) continue;
+                    for (const item of value) next.push({ ...doc, [field]: item });
+                }
+                rows = next;
+                continue;
+            }
+            if (stage.$group) {
+                const spec = stage.$group as { _id?: unknown; count?: { $sum?: unknown } };
+                if (typeof spec._id !== 'string' || !spec._id.startsWith('$') || spec.count?.$sum !== 1) {
+                    throw new Error('unsupported aggregate $group');
+                }
+                const idField = spec._id.slice(1);
+                const grouped = new Map<string, Document>();
+                for (const doc of rows) {
+                    const id = doc[idField];
+                    const key =
+                        id && typeof (id as { toHexString?: () => string }).toHexString === 'function'
+                            ? (id as { toHexString: () => string }).toHexString()
+                            : String(id);
+                    const existing = grouped.get(key);
+                    if (existing) existing.count = (existing.count as number) + 1;
+                    else grouped.set(key, { _id: id, count: 1 });
+                }
+                rows = [...grouped.values()];
+                continue;
+            }
+            throw new Error(`unsupported aggregate stage: ${Object.keys(stage).join(',')}`);
+        }
+        return { toArray: async () => rows };
+    }
+
     async createIndex() {
         return 'index';
     }

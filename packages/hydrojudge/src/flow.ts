@@ -24,7 +24,7 @@ function propagateDependencyFailure(ctx: Context, subtask: NormalizedSubtask) {
 }
 
 function cancelSubtaskCases(ctx: Context, subtask: NormalizedSubtask) {
-    if (ctx.config.detail === 'none') return;
+    if (ctx.errored || ctx.config.detail === 'none') return;
     for (const c of subtask.cases) {
         ctx.next({
             case: {
@@ -50,13 +50,14 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
             score: subtask.type === 'min' ? subtask.score : 0,
             maxAccepted: false,
         };
-        const cases = [];
+        const errorState: { hasError: boolean; firstError: unknown } = { hasError: false, firstError: undefined };
+        const cases: Promise<void>[] = [];
         for (const cid in subtask.cases) {
             const runner = judgeCase(subtask.cases[cid]);
             cases.push(
                 ctx.queue.add(async () => {
+                    if (ctx.errored) return;
                     const res =
-                        ctx.errored ||
                         (subtask.type === 'min' && ctxSubtask.score === 0) ||
                         ctxSubtask.maxAccepted ||
                         subtask.if?.some((id) => ctx.failed[id])
@@ -70,11 +71,21 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
                                   message: '',
                               }
                             : await (async () => {
-                                  using span = ctx.startChildSpan('judge.case', { id: subtask.cases[cid].id, subtaskId: subtask.id });
-                                  const r = await runner(ctx, ctxSubtask);
-                                  span.setAttributes({ status: r?.status, time: r?.time, memory: r?.memory });
-                                  return r;
+                                  try {
+                                      using span = ctx.startChildSpan('judge.case', { id: subtask.cases[cid].id, subtaskId: subtask.id });
+                                      const r = await runner(ctx, ctxSubtask);
+                                      span.setAttributes({ status: r?.status, time: r?.time, memory: r?.memory });
+                                      return r;
+                                  } catch (e) {
+                                      ctx.errored = true;
+                                      if (!errorState.hasError) {
+                                          errorState.firstError = e;
+                                          errorState.hasError = true;
+                                      }
+                                      throw e;
+                                  }
                               })();
+                    if (ctx.errored) return;
                     if (res?.status !== STATUS.STATUS_CANCELED) {
                         ctxSubtask.score = Score[ctxSubtask.subtask.type](ctxSubtask.score, res.score);
                         ctxSubtask.status = Math.max(ctxSubtask.status, res.status);
@@ -84,18 +95,23 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
                         ctx.total_time += res.time;
                         ctx.total_memory = Math.max(ctx.total_memory, res.memory);
                     }
-                    if (ctx.config.detail !== 'none') {
+                    if (!ctx.errored && ctx.config.detail !== 'none') {
                         ctx.next({ ...(res ? { case: res } : {}), addProgress: 100 / ctx.config.count });
                     }
                 }),
             );
         }
-        try {
-            await Promise.all(cases);
-        } catch (e) {
-            ctx.errored = true;
-            throw e;
+        const settledCases = await Promise.allSettled(cases);
+        for (const item of settledCases) {
+            if (item.status === 'rejected') {
+                ctx.errored = true;
+                if (!errorState.hasError) {
+                    errorState.firstError = item.reason;
+                    errorState.hasError = true;
+                }
+            }
         }
+        if (errorState.hasError) throw errorState.firstError;
         if (subtask.type === 'max') {
             // Only settle dependency failure once all in-flight cases have finished.
             // A full pass supersedes a contestant error, never a judge or checker error.
@@ -154,26 +170,53 @@ export const runFlow = async (ctx: Context, task: Task) => {
             });
             settled.set(subtask.id, { promise, resolve });
         }
-        const results = await Promise.all(
-            ctx.config.subtasks.map(async (value) => {
-                const deps = (value.if || [])
-                    .map((id) => settled.get(id)?.promise)
-                    .filter((p): p is Promise<void> => Boolean(p));
-                try {
-                    if (deps.length) await Promise.all(deps);
-                    if (ctx.errored || propagateDependencyFailure(ctx, value)) {
-                        cancelSubtaskCases(ctx, value);
-                        return {
-                            type: value.type || 'min',
-                            score: 0,
-                            status: STATUS.STATUS_CANCELED,
-                        };
+        let firstError: unknown;
+        let hasError = false;
+        let subtaskOutcomes: PromiseSettledResult<{ type: string; score: number; status: number }>[];
+        try {
+            subtaskOutcomes = await Promise.allSettled(
+                ctx.config.subtasks.map(async (value) => {
+                    const deps = (value.if || [])
+                        .map((id) => settled.get(id)?.promise)
+                        .filter((p): p is Promise<void> => Boolean(p));
+                    try {
+                        if (deps.length) await Promise.all(deps);
+                        if (ctx.errored || propagateDependencyFailure(ctx, value)) {
+                            cancelSubtaskCases(ctx, value);
+                            return {
+                                type: value.type || 'min',
+                                score: 0,
+                                status: STATUS.STATUS_CANCELED,
+                            };
+                        }
+                        return await judgeSubtask(value, task.judgeCase)(ctx);
+                    } catch (e) {
+                        ctx.errored = true;
+                        if (!hasError) {
+                            firstError = e;
+                            hasError = true;
+                        }
+                        throw e;
+                    } finally {
+                        settled.get(value.id)?.resolve();
                     }
-                    return await judgeSubtask(value, task.judgeCase)(ctx);
-                } finally {
-                    settled.get(value.id)?.resolve();
+                }),
+            );
+            for (const outcome of subtaskOutcomes) {
+                if (outcome.status === 'rejected') {
+                    ctx.errored = true;
+                    if (!hasError) {
+                        firstError = outcome.reason;
+                        hasError = true;
+                    }
                 }
-            }),
+            }
+        } finally {
+            await ctx.queue.onIdle();
+        }
+        if (hasError) throw firstError;
+        const results = subtaskOutcomes.map(
+            (outcome) => (outcome as PromiseFulfilledResult<{ type: string; score: number; status: number }>).value,
         );
         const infos = {};
         for (const [index, value] of ctx.config.subtasks.entries()) {

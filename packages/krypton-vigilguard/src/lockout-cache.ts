@@ -8,6 +8,8 @@
  */
 export const LOCKOUT_CACHE_TTL_MS = 120 * 1000;
 const CACHE_MAX = 5000;
+const KEY_INVALIDATED_MAX = 10_000;
+const DOMAIN_FLUSH_MAX = 2000;
 
 export interface LockoutCacheDecision {
     contestId: string;
@@ -31,9 +33,31 @@ export interface LockoutCacheEntry {
 
 const lockoutCache = new Map<string, LockoutCacheEntry>();
 let lockoutCacheGeneration = 0;
+let globalFlushGen = 0;
+const domainFlushGen = new Map<string, number>();
+const keyInvalidatedGen = new Map<string, number>();
 
 function cacheKey(domainId: string, uid: number): string {
     return `${domainId}:${uid}`;
+}
+
+function recordGeneration(map: Map<string, number>, mapKey: string, gen: number, maxSize: number): void {
+    // Re-insert so Map iteration order stays ascending by generation.
+    map.delete(mapKey);
+    if (map.size >= maxSize) {
+        const toEvict = Math.max(1, Math.floor(maxSize * 0.2));
+        let i = 0;
+        let maxEvictedGen = 0;
+        for (const [k, g] of map) {
+            if (g > maxEvictedGen) maxEvictedGen = g;
+            map.delete(k);
+            if (++i >= toEvict) break;
+        }
+        // Preserve monotonicity for any ancient in-flight computation whose
+        // key generation was evicted from the bounded table.
+        if (maxEvictedGen > globalFlushGen) globalFlushGen = maxEvictedGen;
+    }
+    map.set(mapKey, gen);
 }
 
 function cacheSet(key: string, computed: LockoutCacheEntry): void {
@@ -67,16 +91,25 @@ export function invalidateLockoutCache(domainId?: string, uid?: number): void {
     // repopulate a decision computed from state that predates this mutation.
     lockoutCacheGeneration += 1;
     if (domainId && uid) {
-        lockoutCache.delete(cacheKey(domainId, uid));
+        const key = cacheKey(domainId, uid);
+        recordGeneration(keyInvalidatedGen, key, lockoutCacheGeneration, KEY_INVALIDATED_MAX);
+        lockoutCache.delete(key);
         return;
     }
     if (domainId) {
+        recordGeneration(domainFlushGen, domainId, lockoutCacheGeneration, DOMAIN_FLUSH_MAX);
         const prefix = `${domainId}:`;
         for (const k of lockoutCache.keys()) {
             if (k.startsWith(prefix)) lockoutCache.delete(k);
         }
+        for (const k of keyInvalidatedGen.keys()) {
+            if (k.startsWith(prefix)) keyInvalidatedGen.delete(k);
+        }
         return;
     }
+    globalFlushGen = lockoutCacheGeneration;
+    domainFlushGen.clear();
+    keyInvalidatedGen.clear();
     lockoutCache.clear();
 }
 
@@ -97,8 +130,14 @@ export function commitLockoutCache(
     entry: LockoutCacheEntry,
     expectedGeneration: number,
 ): boolean {
-    if (expectedGeneration !== lockoutCacheGeneration) return false;
+    const key = cacheKey(domainId, uid);
+    const minRequiredGen = Math.max(
+        globalFlushGen,
+        domainFlushGen.get(domainId) ?? 0,
+        keyInvalidatedGen.get(key) ?? 0,
+    );
+    if (expectedGeneration < minRequiredGen) return false;
     if (entry.expiresAt <= Date.now()) return false;
-    cacheSet(cacheKey(domainId, uid), entry);
+    cacheSet(key, entry);
     return true;
 }

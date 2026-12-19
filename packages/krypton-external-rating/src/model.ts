@@ -15,7 +15,11 @@ import {
     ValidationError,
     localizedErrorText,
 } from 'hydrooj';
-import { fetchBoth, type FetchedHistory } from './fetch';
+import {
+    ExternalRatingRefreshRateLimitError,
+    fetchBoth,
+    type FetchedHistory,
+} from './fetch';
 import { upsertPoints } from './history';
 import {
     EXTERNAL_RATING_ACCOUNT_KEYS,
@@ -34,6 +38,7 @@ import { assertClientMayNotSetSnapshotFields, normalizeCfHandle, normalizeNowcod
 
 export type { ExternalRatingSiteId, UserExternalRatingState } from './types';
 export { USER_EXTERNAL_RATING_KEY } from './types';
+export const EXTERNAL_RATING_LAST_ATTEMPT_KEY = 'externalRatingLastAttemptAt' as const;
 
 export const ExternalRatingUnboundError = Err(
     'ExternalRatingUnboundError',
@@ -52,12 +57,18 @@ export type ExternalRatingHandleInput = Partial<Record<ExternalRatingSiteId, str
 
 export type ExternalRatingFlagInput = Partial<Record<ExternalRatingSiteId, { publicShow?: boolean }>>;
 
+export interface SelfRefreshCooldownInput {
+    now: Date;
+    minIntervalMs: number;
+}
+
 export interface SaveExternalRatingHandlesAndFlagsInput {
     actor: ExternalRatingActor;
     targetUid: number;
     domainId: string;
     handles?: ExternalRatingHandleInput;
     flags?: ExternalRatingFlagInput;
+    selfRefreshCooldown?: SelfRefreshCooldownInput;
 }
 
 interface HydroGlobal {
@@ -187,8 +198,32 @@ async function writeRating(
         { returnDocument: 'after', projection: { [USER_EXTERNAL_RATING_KEY]: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1 } },
     );
     if (!updated) return null;
-    UserModel._deleteUserCache(updated);
+    if (typeof UserModel._deleteUserCache === 'function') UserModel._deleteUserCache(updated);
     return parseUserExternalRatingState(updated[USER_EXTERNAL_RATING_KEY]);
+}
+
+function normalizeCooldown(input: SelfRefreshCooldownInput | undefined): { now: Date; cutoff: Date } | null {
+    if (!input) return null;
+    if (!(input.now instanceof Date) || Number.isNaN(input.now.getTime())) {
+        throw new TypeError('selfRefreshCooldown.now must be a valid Date');
+    }
+    if (typeof input.minIntervalMs !== 'number' || !Number.isFinite(input.minIntervalMs) || input.minIntervalMs < 0) {
+        throw new TypeError('selfRefreshCooldown.minIntervalMs must be a non-negative finite number');
+    }
+    return {
+        now: input.now,
+        cutoff: new Date(input.now.getTime() - input.minIntervalMs),
+    };
+}
+
+function isCooldownBlockedValue(rawLastAttemptAt: unknown, cutoff: Date): boolean {
+    if (rawLastAttemptAt == null) return false;
+    if (rawLastAttemptAt instanceof Date && !Number.isNaN(rawLastAttemptAt.getTime())) {
+        return rawLastAttemptAt.getTime() > cutoff.getTime();
+    }
+    // Fail closed on corrupt non-Date truthy values so they neither bypass
+    // cooldown nor get misclassified as CAS conflicts.
+    return true;
 }
 
 function applyHandleWrites(current: UserExternalRatingState, handles: unknown): UserExternalRatingState {
@@ -254,6 +289,7 @@ export async function saveHandlesAndFlags(input: SaveExternalRatingHandlesAndFla
         throw new TypeError('saveHandlesAndFlags input is required');
     }
     const targetUid = assertUid(input.targetUid, 'targetUid');
+    const cooldown = normalizeCooldown(input.selfRefreshCooldown);
     await assertCanWrite(input.actor, input.domainId, targetUid);
     assertClientMayNotSetSnapshotFields({ handles: input.handles, flags: input.flags });
     const raw = await readRating(targetUid);
@@ -283,9 +319,48 @@ export async function saveHandlesAndFlags(input: SaveExternalRatingHandlesAndFla
             fields[`${key}.lastError`] = null;
         }
     }
+    if (cooldown) {
+        match.$or = [
+            { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: { $exists: false } },
+            { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: null },
+            { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: { $lte: cooldown.cutoff } },
+        ];
+        fields[EXTERNAL_RATING_LAST_ATTEMPT_KEY] = cooldown.now;
+    }
     if (!Object.keys(fields).length) return current;
+    if (typeof UserModel.coll?.findOneAndUpdate !== 'function') {
+        const fallbackSaved = await withRatingWrite(targetUid, async () => {
+            if (cooldown) {
+                const doc = typeof UserModel.coll?.findOne === 'function'
+                    ? await UserModel.coll.findOne({ _id: targetUid }, { projection: { _id: 1, [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: 1 } })
+                    : await UserModel.getById(input.domainId, targetUid);
+                if (!doc) throw new UserNotFoundError(targetUid);
+                const rawLast = (doc as Record<string, unknown>)[EXTERNAL_RATING_LAST_ATTEMPT_KEY];
+                if (isCooldownBlockedValue(rawLast, cooldown.cutoff)) {
+                    logStage('rate_limited', `uid=${targetUid} actor=${input.actor._id}`);
+                    throw new ExternalRatingRefreshRateLimitError();
+                }
+            }
+            const res = await UserModel.setById(targetUid, fields);
+            if (!res) throw new UserNotFoundError(targetUid);
+            return next;
+        });
+        logStage('save_handles', `uid=${targetUid} actor=${input.actor._id}`);
+        return fallbackSaved;
+    }
     const saved = await withRatingWrite(targetUid, () => writeRating(targetUid, match, fields));
     if (!saved) {
+        if (cooldown) {
+            const latest = typeof UserModel.coll?.findOne === 'function'
+                ? await UserModel.coll.findOne({ _id: targetUid }, { projection: { _id: 1, [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: 1 } })
+                : await UserModel.getById(input.domainId, targetUid);
+            if (!latest) throw new UserNotFoundError(targetUid);
+            const rawLast = (latest as Record<string, unknown>)[EXTERNAL_RATING_LAST_ATTEMPT_KEY];
+            if (isCooldownBlockedValue(rawLast, cooldown.cutoff)) {
+                logStage('rate_limited', `uid=${targetUid} actor=${input.actor._id}`);
+                throw new ExternalRatingRefreshRateLimitError();
+            }
+        }
         logStage('settings_conflict', `uid=${targetUid} actor=${input.actor._id}`);
         throw new AccountStateConflictError(localizedErrorText`基本资料已被其他操作修改`);
     }

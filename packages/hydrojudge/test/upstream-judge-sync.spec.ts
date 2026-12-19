@@ -285,9 +285,10 @@ describe('Upstream Hydro 5.1.3 judge sync regressions', () => {
                 }
                 if (request === '../sandbox') {
                     return {
-                        runPiped: async (execs: any[]) => {
+                        runQueued: async (execs: any[], _pipes: any[], params: any) => {
+                            deepStrictEqual(params, {});
                             const next = pipedQueue.shift();
-                            ok(next, 'Unexpected runPiped invocation');
+                            ok(next, 'Unexpected runQueued invocation');
                             return next.handler(execs);
                         },
                     };

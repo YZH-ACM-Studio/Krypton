@@ -41,7 +41,7 @@ export function applyExternalRatingSchedule(ctx: Context, refresh: ScheduledExte
 
     async function run() {
         const users = iterateScheduledExternalRatingUsers(ctx, controller.signal);
-        await refreshExternalRatingBatch(users, new Date(), { refresh, signal: controller.signal });
+        await refreshExternalRatingBatch(users, () => new Date(), { refresh, signal: controller.signal });
     }
 
     // The shared worker awaits every daily listener before it can claim a due contest.

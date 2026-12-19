@@ -124,7 +124,40 @@ function httpsPinnedRequest(
     expectedPin: string,
 ): Promise<HttpResponsePayload> {
     return new Promise((resolve, reject) => {
-        const req = https.request(
+        let settled = false;
+        let req: ReturnType<typeof https.request> | null = null;
+        let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cleanup = (destroyReq: boolean) => {
+            if (deadlineTimer !== null) {
+                clearTimeout(deadlineTimer);
+                deadlineTimer = null;
+            }
+            if (destroyReq && req && !req.destroyed) {
+                req.destroy();
+            }
+        };
+
+        const finishResolve = (payload: HttpResponsePayload) => {
+            if (settled) return;
+            settled = true;
+            cleanup(false);
+            resolve(payload);
+        };
+
+        const finishReject = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup(true);
+            if (err instanceof ClassSigninClientError || err instanceof ClassSigninProtocolError) {
+                reject(err);
+                return;
+            }
+            const message = err instanceof Error ? err.message : String(err);
+            reject(new ClassSigninClientError('upstream_unavailable', 0, `TLS/HTTP error: ${message}`, true));
+        };
+
+        req = https.request(
             parsedUrl,
             {
                 method: input.method,
@@ -136,21 +169,42 @@ function httpsPinnedRequest(
                 const chunks: Buffer[] = [];
                 let totalBytes = 0;
                 res.on('data', (chunk: Buffer) => {
+                    if (settled) return;
                     totalBytes += chunk.length;
                     if (totalBytes > MAX_RESPONSE_BYTES) {
-                        req.destroy(new ClassSigninProtocolError('upstream_unavailable', 'response_too_large', false));
+                        finishReject(new ClassSigninProtocolError('upstream_unavailable', 'response_too_large', false));
                         return;
                     }
                     chunks.push(chunk);
                 });
                 res.on('end', () => {
-                    resolve({
+                    if (res.complete === false) {
+                        finishReject(new ClassSigninClientError('upstream_unavailable', 0, 'Response ended before completion', true));
+                        return;
+                    }
+                    finishResolve({
                         status: res.statusCode ?? 0,
                         body: Buffer.concat(chunks).toString('utf8'),
                     });
                 });
+                res.on('error', (err) => {
+                    finishReject(err);
+                });
+                res.on('aborted', () => {
+                    finishReject(new ClassSigninClientError('upstream_unavailable', 0, 'Response aborted prematurely', true));
+                });
+                res.on('close', () => {
+                    if (!res.complete) {
+                        finishReject(new ClassSigninClientError('upstream_unavailable', 0, 'Response closed before completion', true));
+                    }
+                });
             },
         );
+
+        deadlineTimer = setTimeout(() => {
+            finishReject(new ClassSigninClientError('upstream_unavailable', 0, 'Request timed out', true));
+        }, input.timeoutMs);
+
         req.on('socket', (socket) => {
             socket.on('secureConnect', () => {
                 try {
@@ -163,29 +217,29 @@ function httpsPinnedRequest(
                           ? createHash('sha256').update(peer.pubkey).digest('hex')
                           : null;
                     if (!actualPin) {
-                        req.destroy(new ClassSigninClientError('unauthorized', 0, 'TLS peer certificate missing', false));
+                        finishReject(new ClassSigninClientError('unauthorized', 0, 'TLS peer certificate missing', false));
                         return;
                     }
                     if (actualPin !== expectedPin) {
-                        req.destroy(new ClassSigninClientError('unauthorized', 0, 'TLS SPKI pin mismatch', false));
+                        finishReject(new ClassSigninClientError('unauthorized', 0, 'TLS SPKI pin mismatch', false));
                     }
                 } catch (err) {
-                    req.destroy(err instanceof Error ? err : new Error(String(err)));
+                    finishReject(err instanceof Error ? err : new Error(String(err)));
                 }
             });
         });
         req.on('timeout', () => {
-            req.destroy(new ClassSigninClientError('upstream_unavailable', 0, 'Request timed out', true));
+            finishReject(new ClassSigninClientError('upstream_unavailable', 0, 'Request timed out', true));
         });
         req.on('error', (err) => {
-            if (err instanceof ClassSigninClientError || err instanceof ClassSigninProtocolError) {
-                reject(err);
-                return;
-            }
-            reject(new ClassSigninClientError('upstream_unavailable', 0, `TLS/HTTP error: ${err.message}`, true));
+            finishReject(err);
         });
-        if (input.body !== undefined) req.write(input.body);
-        req.end();
+        try {
+            if (input.body !== undefined) req.write(input.body);
+            req.end();
+        } catch (err) {
+            finishReject(err);
+        }
     });
 }
 

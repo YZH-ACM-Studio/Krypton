@@ -141,16 +141,19 @@ async function listGroupMembers(domainId: string, groupId: ObjectId): Promise<St
 async function countMembers(domainId: string, groupIds: ObjectId[]): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
     if (groupIds.length === 0) return counts;
-    const wanted = new Set(groupIds.map((groupId) => groupId.toHexString()));
-    const docs = await studentsColl.find({ domainId, groupIds: { $in: groupIds } }).toArray();
-    for (const doc of docs) {
-        const seen = new Set<string>();
-        for (const groupId of doc.groupIds) {
-            const hex = groupId.toHexString();
-            if (seen.has(hex) || !wanted.has(hex)) continue;
-            seen.add(hex);
-            counts.set(hex, (counts.get(hex) || 0) + 1);
-        }
+    const rows = await studentsColl
+        .aggregate<{ _id: ObjectId; count: number }>([
+            { $match: { domainId, groupIds: { $in: groupIds } } },
+            { $project: { _id: 0, groupIds: { $setUnion: ['$groupIds', []] } } },
+            { $unwind: '$groupIds' },
+            { $match: { groupIds: { $in: groupIds } } },
+            { $group: { _id: '$groupIds', count: { $sum: 1 } } },
+        ])
+        .toArray();
+    for (const row of rows) {
+        if (!row._id) continue;
+        const hex = typeof row._id.toHexString === 'function' ? row._id.toHexString() : String(row._id);
+        counts.set(hex, row.count);
     }
     return counts;
 }

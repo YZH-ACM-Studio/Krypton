@@ -1,6 +1,6 @@
 import { NormalizedCase, STATUS } from '@hydrooj/common';
 import { runFlow } from '../flow';
-import { Parameter, runPiped } from '../sandbox';
+import { Parameter, runQueued } from '../sandbox';
 import signals from '../signals';
 import { Context, ContextSubTask } from './interface';
 
@@ -41,42 +41,46 @@ function judgeCase(c: NormalizedCase) {
             });
         }
         execute[0].execute += managerArgs;
-        const res = await runPiped(execute, pipeMapping, undefined, `judgeCase[${c.id}]<${ctx.rid}>`);
-        const resManager = res[0];
-        let time = 0;
-        let memory = 0;
-        let score = 0;
-        let status = STATUS.STATUS_ACCEPTED;
-        let message: any;
-        for (let i = 0; i < ctx.config.num_processes; i++) {
-            const result = res[i + 1];
-            time += result.time;
-            memory = Math.max(memory, result.memory);
-            if (result.time > c.time) status = STATUS.STATUS_TIME_LIMIT_EXCEEDED;
-            else if (result.memory > c.memory * 1024) status = STATUS.STATUS_MEMORY_LIMIT_EXCEEDED;
-            else if ((result.code && result.code !== 13) /* Broken Pipe */ || (result.code === 13 && !resManager.code)) {
-                status = STATUS.STATUS_RUNTIME_ERROR;
-                if (ctx.config.detail === 'full') {
-                    if (result.code < 32 && result.signalled) message = signals[result.code];
-                    else message = { message: 'Your program returned {0}.', params: [result.code] };
+        const res = await runQueued(execute, pipeMapping, {}, `judgeCase[${c.id}]<${ctx.rid}>`);
+        try {
+            const resManager = res[0];
+            let time = 0;
+            let memory = 0;
+            let score = 0;
+            let status = STATUS.STATUS_ACCEPTED;
+            let message: any;
+            for (let i = 0; i < ctx.config.num_processes; i++) {
+                const result = res[i + 1];
+                time += result.time;
+                memory = Math.max(memory, result.memory);
+                if (result.time > c.time) status = STATUS.STATUS_TIME_LIMIT_EXCEEDED;
+                else if (result.memory > c.memory * 1024) status = STATUS.STATUS_MEMORY_LIMIT_EXCEEDED;
+                else if ((result.code && result.code !== 13) /* Broken Pipe */ || (result.code === 13 && !resManager.code)) {
+                    status = STATUS.STATUS_RUNTIME_ERROR;
+                    if (ctx.config.detail === 'full') {
+                        if (result.code < 32 && result.signalled) message = signals[result.code];
+                        else message = { message: 'Your program returned {0}.', params: [result.code] };
+                    }
                 }
             }
+            if (status === STATUS.STATUS_ACCEPTED) {
+                score = Math.floor(c.score * (+resManager.stdout || 0));
+                status = score === c.score ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER;
+                message = resManager.stderr;
+                if (resManager.code) message += ` (Manager exited with code ${resManager.code})`;
+            }
+            return {
+                id: c.id,
+                subtaskId: ctxSubtask.subtask.id,
+                status,
+                score,
+                time,
+                memory,
+                message,
+            };
+        } finally {
+            await res?.[Symbol.asyncDispose]?.();
         }
-        if (status === STATUS.STATUS_ACCEPTED) {
-            score = Math.floor(c.score * (+resManager.stdout || 0));
-            status = score === c.score ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER;
-            message = resManager.stderr;
-            if (resManager.code) message += ` (Manager exited with code ${resManager.code})`;
-        }
-        return {
-            id: c.id,
-            subtaskId: ctxSubtask.subtask.id,
-            status,
-            score,
-            time,
-            memory,
-            message,
-        };
     };
 }
 

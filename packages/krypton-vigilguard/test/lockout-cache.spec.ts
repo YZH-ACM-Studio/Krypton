@@ -108,4 +108,48 @@ describe('lockout cache invalidate API', () => {
         expect(readLockoutCache('system', 2)).to.equal(null);
         expect(getLockoutCacheGeneration()).to.equal(generation + 1);
     });
+
+    it('uses scoped generations so unrelated user or domain invalidations do not reject commits (PERF-189)', () => {
+        const genStart = getLockoutCacheGeneration();
+
+        // Invalidate an unrelated user in the same domain and an unrelated domain.
+        invalidateLockoutCache('system', 200);
+        invalidateLockoutCache('other-domain');
+        expect(getLockoutCacheGeneration()).to.equal(genStart + 2);
+
+        // In-flight computation for ('system', 100) started at genStart must still commit.
+        expect(commitLockoutCache('system', 100, lockedEntry('contest-a'), genStart)).to.equal(true);
+        expect(readLockoutCache('system', 100)?.decision).to.include({ contestId: 'contest-a' });
+
+        // Same-key invalidation rejects a stale commit holding genStart.
+        expect(commitLockoutCache('system', 200, lockedEntry('stale-200'), genStart)).to.equal(false);
+        expect(readLockoutCache('system', 200)).to.equal(null);
+
+        // Domain flush rejects stale commits in that domain but allows other domains.
+        const beforeDomainFlush = getLockoutCacheGeneration();
+        invalidateLockoutCache('system');
+        expect(commitLockoutCache('system', 300, lockedEntry('stale-domain'), beforeDomainFlush)).to.equal(false);
+        expect(commitLockoutCache('other-domain', 300, lockedEntry('ok-other'), beforeDomainFlush)).to.equal(true);
+        expect(readLockoutCache('other-domain', 300)?.decision).to.include({ contestId: 'ok-other' });
+
+        // Global flush rejects stale commits in every domain.
+        const beforeGlobal = getLockoutCacheGeneration();
+        invalidateLockoutCache();
+        expect(commitLockoutCache('other-domain', 301, lockedEntry('stale-global'), beforeGlobal)).to.equal(false);
+    });
+
+    it('evicts old key invalidation records cleanly when bounded limit is exceeded without losing monotonicity (PERF-189)', () => {
+        const ancientGen = getLockoutCacheGeneration();
+        // Exceed KEY_INVALIDATED_MAX (10_000) to trigger bounded eviction.
+        for (let uid = 1; uid <= 10_050; uid += 1) {
+            invalidateLockoutCache('stress-domain', uid);
+        }
+        // Ancient commit for evicted key must still be rejected.
+        expect(commitLockoutCache('stress-domain', 1, lockedEntry('ancient'), ancientGen)).to.equal(false);
+        // Fresh commit on current generation still succeeds even after unrelated invalidations.
+        const recentGen = getLockoutCacheGeneration();
+        invalidateLockoutCache('stress-domain', 99_999);
+        expect(commitLockoutCache('system', 42, lockedEntry('fresh-after-evict'), recentGen)).to.equal(true);
+        expect(readLockoutCache('system', 42)?.decision).to.include({ contestId: 'fresh-after-evict' });
+    });
 });

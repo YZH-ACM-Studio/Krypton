@@ -84,6 +84,34 @@ describe('scheduled external rating refresh', () => {
         expect(result).to.deep.equal({ users: 3, saved: 1, failed: 2 });
         expect(refreshed).to.deep.equal([4]);
     });
+
+    it('evaluates a fresh timestamp per user when given a clock function (ARCH-080)', async () => {
+        let tick = Date.parse('2026-10-07T03:00:00.000Z');
+        const seenAt: Array<{ uid: number; ms: number }> = [];
+        const result = await refreshExternalRatingBatch(
+            [
+                { _id: 11, externalRating: stateWithHandle('alice') },
+                { _id: 12, externalRating: stateWithHandle('bob') },
+                { _id: 13, externalRating: stateWithHandle('carol') },
+            ],
+            () => new Date(tick),
+            {
+                gapMs: 1000,
+                sleep: async (ms) => {
+                    tick += ms;
+                },
+                async refresh(uid, state, at) {
+                    seenAt.push({ uid, ms: at.getTime() });
+                    tick += 250;
+                    return state;
+                },
+            },
+        );
+        expect(result).to.deep.equal({ users: 3, saved: 3, failed: 0 });
+        expect(seenAt.map((item) => item.uid)).to.deep.equal([11, 12, 13]);
+        expect(seenAt[1].ms).to.equal(seenAt[0].ms + 1250);
+        expect(seenAt[2].ms).to.equal(seenAt[1].ms + 1250);
+    });
 });
 
 function scheduleContext(
@@ -136,7 +164,9 @@ describe('daily rating job', () => {
             return slice;
         });
         const actions: string[] = [];
-        applyExternalRatingSchedule(schedule.ctx, async (uid, state) => {
+        const refreshTimes: number[] = [];
+        applyExternalRatingSchedule(schedule.ctx, async (uid, state, at) => {
+            refreshTimes.push(at.getTime());
             actions.push(`${Date.now()} rating ${uid} ${state.codeforces.handle}`);
             return state;
         });
@@ -153,6 +183,7 @@ describe('daily rating job', () => {
         t.mock.timers.tick(500);
         await drain();
         expect(actions).to.deep.equal(['0 rating 1 user1', '1000 rating 2 user2', '1500 unhide']);
+        expect(refreshTimes).to.deep.equal([0, 1000]);
         expect(batches).to.equal(1);
         expect(fetchedRows).to.equal(10);
         const stopping = schedule.dispose();

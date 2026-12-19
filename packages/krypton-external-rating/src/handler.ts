@@ -26,9 +26,11 @@ import {
 import {
     assertManualRefreshAllowed,
     ExternalRatingRefreshRateLimitError,
+    MANUAL_REFRESH_MIN_INTERVAL_MS,
 } from './fetch';
 import { listHistory, type ExternalRatingHistoryDoc } from './history';
 import {
+    EXTERNAL_RATING_LAST_ATTEMPT_KEY,
     ExternalRatingUnboundError,
     canEditOthersExternalRating,
     loadState,
@@ -67,13 +69,12 @@ import {
 } from './validate';
 
 export {
+    EXTERNAL_RATING_LAST_ATTEMPT_KEY,
     serializeForViewer,
     serializeOwnerOrTeacher,
     serializePublic,
     serializeRanking,
 };
-
-export const EXTERNAL_RATING_LAST_ATTEMPT_KEY = 'externalRatingLastAttemptAt' as const;
 
 const HANDLE_FIELD_ALIASES: Record<ExternalRatingSiteId, readonly string[]> = {
     codeforces: [EXTERNAL_RATING_CLIENT_HANDLE_KEY.codeforces, EXTERNAL_RATING_ACCOUNT_KEYS.codeforces.handle],
@@ -376,17 +377,47 @@ async function readPersistedLastAttemptAt(domainId: string, uid: number): Promis
     return readLastAttemptAt(user);
 }
 
-async function assertSelfRefreshCooldownAllowed(domainId: string, uid: number, now: Date): Promise<void> {
+async function claimSelfRefreshCooldown(domainId: string, uid: number, now: Date): Promise<void> {
+    const cutoff = new Date(now.getTime() - MANUAL_REFRESH_MIN_INTERVAL_MS);
+    if (typeof UserModel.coll?.findOneAndUpdate === 'function') {
+        const filter: Record<string, unknown> = {
+            _id: uid,
+            $or: [
+                { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: { $exists: false } },
+                { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: null },
+                { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: { $lte: cutoff } },
+            ],
+        };
+        const updated = await UserModel.coll.findOneAndUpdate(
+            filter,
+            { $set: { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: now } },
+            {
+                returnDocument: 'after',
+                projection: { _id: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1, [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: 1 },
+            },
+        );
+        if (updated) {
+            if (typeof UserModel._deleteUserCache === 'function') {
+                UserModel._deleteUserCache(updated);
+            }
+            return;
+        }
+        const exists = typeof UserModel.coll?.findOne === 'function'
+            ? await UserModel.coll.findOne({ _id: uid }, { projection: { _id: 1 } })
+            : await UserModel.getById(domainId, uid);
+        if (!exists) {
+            throw new ValidationError('uid', null, localizedErrorText`无效用户`);
+        }
+        logStage('rate_limited', `domainId=${domainId} uid=${uid}`);
+        wrapClientError(new ExternalRatingRefreshRateLimitError());
+    }
     const lastAttemptAt = await readPersistedLastAttemptAt(domainId, uid);
     try {
         assertManualRefreshAllowed(lastAttemptAt, now);
     } catch (error) {
         wrapClientError(error);
     }
-}
-
-async function markRefreshAttempt(uid: number, at: Date): Promise<void> {
-    const res = await UserModel.setById(uid, { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: at });
+    const res = await UserModel.setById(uid, { [EXTERNAL_RATING_LAST_ATTEMPT_KEY]: now });
     if (!res) throw new ValidationError('uid', null, localizedErrorText`无效用户`);
 }
 
@@ -411,19 +442,20 @@ async function writeHandlesThenFetch(
     const input = parseWriteInput(handler, mode);
     const activeFetchSites = input.fetchSites.filter((site) => !isHandleUnset(input.handles?.[site] ?? ''));
     const now = new Date();
-    if (mode === 'self' && activeFetchSites.length > 0) {
-        await assertBoundStudent(domainId, targetUid);
-        await assertSelfRefreshCooldownAllowed(domainId, targetUid, now);
-    }
-    const saved = await saveHandlesAndFlags({
-        actor,
-        targetUid,
-        domainId,
-        handles: input.handles,
-        flags: input.flags,
-    });
-    if (mode === 'self' && activeFetchSites.length > 0) {
-        await markRefreshAttempt(targetUid, now);
+    let saved: UserExternalRatingState;
+    try {
+        saved = await saveHandlesAndFlags({
+            actor,
+            targetUid,
+            domainId,
+            handles: input.handles,
+            flags: input.flags,
+            ...(mode === 'self' && activeFetchSites.length > 0
+                ? { selfRefreshCooldown: { now, minIntervalMs: MANUAL_REFRESH_MIN_INTERVAL_MS } }
+                : {}),
+        });
+    } catch (error) {
+        wrapClientError(error);
     }
     const fetched = activeFetchSites.length > 0
         ? await refreshRatings(targetUid, saved, now, activeFetchSites)
@@ -476,8 +508,7 @@ async function refreshSelf(handler: Handler): Promise<UserExternalRatingState> {
     await assertBoundStudent(domainId, uid);
     const state = await loadState(uid);
     const now = new Date();
-    await assertSelfRefreshCooldownAllowed(domainId, uid, now);
-    await markRefreshAttempt(uid, now);
+    await claimSelfRefreshCooldown(domainId, uid, now);
     const saved = await refreshRatings(uid, state, now);
     await OplogModel.log(handler, 'external_rating.refresh', {
         actor: actor._id,

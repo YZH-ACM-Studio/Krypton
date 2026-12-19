@@ -200,15 +200,20 @@ export function enforceBoundClientHandler(handler: any): 'cleanup' | undefined {
 
 // ── Lockout decision ──────────────────────────────────────────────────────
 
+const MAX_LOCKOUT_COMPUTE_ATTEMPTS = 3;
+
 export async function getBrowserLockoutDecision(domainId: string, uid: number): Promise<LockoutCacheEntry['decision']> {
-    for (;;) {
+    let lastDecision: LockoutCacheEntry['decision'] = null;
+    for (let attempt = 0; attempt < MAX_LOCKOUT_COMPUTE_ATTEMPTS; attempt += 1) {
         const entry = readLockoutCache(domainId, uid);
         if (entry) return entry.decision;
         const generation = getLockoutCacheGeneration();
         const computed = await computeLockoutDecision(domainId, uid);
-        if (!commitLockoutCache(domainId, uid, computed, generation)) continue;
-        return computed.decision;
+        lastDecision = computed.decision;
+        if (commitLockoutCache(domainId, uid, computed, generation)) return computed.decision;
     }
+    logger.warn('Lockout cache commit contended after %d attempts domain=%s uid=%d', MAX_LOCKOUT_COMPUTE_ATTEMPTS, domainId, uid);
+    return lastDecision;
 }
 
 async function resolveLegacyAssignMatch(
@@ -369,9 +374,15 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         return;
     }
     const { user, domain } = hctx;
+    // Anonymous requests do not carry an exam authority to confine.
+    if (!user || user._id === 0) {
+        await next();
+        return;
+    }
+
     const sid = clientSessionKeyFromSession((ctx as any).session);
     const clientSession = sid ? await currentClientSession(sid) : null;
-    if (clientSession && user && clientSession.uid === user._id) {
+    if (clientSession && clientSession.uid === user._id) {
         const authority = clientAuthority(clientSession);
         (ctx as KoaContext & { [BOUND_CLIENT_AUTHORITY]?: BoundClientAuthority })[BOUND_CLIENT_AUTHORITY] = authority;
 
@@ -405,12 +416,6 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
             response.body = {};
             response.redirect = target;
         }
-        return;
-    }
-
-    // Anonymous requests do not carry an exam authority to confine.
-    if (!user || user._id === 0) {
-        await next();
         return;
     }
 

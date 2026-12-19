@@ -23,6 +23,7 @@ export interface ScheduledExternalRatingDeps {
     gapMs?: number;
     sleep?: (ms: number) => Promise<void>;
     signal?: AbortSignal;
+    clock?: () => Date;
 }
 
 function logStage(stage: string, detail: string, failed = false): void {
@@ -46,14 +47,21 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
-export async function refreshExternalRatingBatch(
-    users: AsyncIterable<ScheduledExternalRatingUser> | Iterable<ScheduledExternalRatingUser>,
-    now: Date,
-    deps: ScheduledExternalRatingDeps,
-): Promise<ScheduledExternalRatingResult> {
-    if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
+function readTimestamp(source: Date | (() => Date)): Date {
+    const value = typeof source === 'function' ? source() : source;
+    if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
         throw new TypeError('scheduled external rating refresh requires a valid timestamp');
     }
+    return value;
+}
+
+export async function refreshExternalRatingBatch(
+    users: AsyncIterable<ScheduledExternalRatingUser> | Iterable<ScheduledExternalRatingUser>,
+    now: Date | (() => Date),
+    deps: ScheduledExternalRatingDeps,
+): Promise<ScheduledExternalRatingResult> {
+    const timeSource: Date | (() => Date) = deps.clock ?? now;
+    const startedAt = readTimestamp(timeSource);
     const gapMs = deps.gapMs ?? SCHEDULED_EXTERNAL_RATING_GAP_MS;
     if (!Number.isSafeInteger(gapMs) || gapMs < 0) {
         throw new TypeError('scheduled external rating gap must be a non-negative integer');
@@ -62,7 +70,7 @@ export async function refreshExternalRatingBatch(
     let saved = 0;
     let failed = 0;
     let started = false;
-    logStage('start', `at=${now.toISOString()}`);
+    logStage('start', `at=${startedAt.toISOString()}`);
     for await (const { _id: uid, externalRating } of users) {
         if (deps.signal?.aborted) break;
         let state: UserExternalRatingState;
@@ -79,7 +87,8 @@ export async function refreshExternalRatingBatch(
         if (deps.signal?.aborted) break;
         started = true;
         try {
-            await deps.refresh(uid, state, now);
+            const refreshAt = readTimestamp(timeSource);
+            await deps.refresh(uid, state, refreshAt);
             saved += 1;
             logStage('user_ok', `uid=${uid}`);
         } catch (error) {

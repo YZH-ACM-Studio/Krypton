@@ -66,13 +66,18 @@ export async function hitsParticipantScope(domainId: string, tdoc: Tdoc, uid: nu
  * Stable key used to connect the Hydro session document with
  * `vigil.client_sessions`.
  *
- * During `/vigil-launch`, Hydro has not necessarily persisted the cookie
- * token yet, so `session._id` may not exist until the base layer finishes the
- * request. The launcher creates `session.sessionId` before writing the client
- * session row; later requests load that same field from the Hydro token doc.
+ * Only Vigil-launched sessions carry an explicit Vigil session marker
+ * (`session.sessionId`, `session.sid`, or `session.examSessionId`). Never fall
+ * back to the ordinary Hydro cookie token `session._id`, which is never stored
+ * in `vigil.client_sessions` and would otherwise trigger a pointless DB lookup
+ * on every normal browser request.
  */
 export function clientSessionKeyFromSession(session: any): string {
-    return session?.sessionId || session?._id || session?.sid || '';
+    if (!session || typeof session !== 'object') return '';
+    if (typeof session.sessionId === 'string' && session.sessionId) return session.sessionId;
+    if (typeof session.sid === 'string' && session.sid) return session.sid;
+    if (typeof session.examSessionId === 'string' && session.examSessionId) return `vigil:${session.examSessionId}`;
+    return '';
 }
 
 /**

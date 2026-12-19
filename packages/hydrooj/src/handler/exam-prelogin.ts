@@ -485,6 +485,23 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
                     ) {
                         throw new ExamPreloginError('workflow_fingerprint_changed');
                     }
+                    if (typeof service.reserveConfirm === 'function' && typeof service.dispatchReserved === 'function') {
+                        const reserved = await service.reserveConfirm({
+                            preparation: currentWorkflow.preparation,
+                            workflow: workflowBinding(currentWorkflow),
+                            requestId,
+                            actorUid: this.user._id,
+                        });
+                        if (reserved.state === 'dispatched') {
+                            return { kind: 'replayed' as const, result: { batch: reserved.batch, projection: reserved.projection } };
+                        }
+                        return {
+                            kind: 'dispatch' as const,
+                            batch: reserved.batch,
+                            tickets: reserved.tickets,
+                            mode: reserved.created ? ('created' as const) : ('recovered' as const),
+                        };
+                    }
                     return { kind: 'confirm' as const };
                 });
 
@@ -496,6 +513,10 @@ class ExamPreloginConfirmHandler extends ExamPreloginManagerHandler {
                     result = rechecked.recovery
                         ? await service.resumeDispatching(rechecked.existing, rechecked.recovery)
                         : await service.resumeDispatching(rechecked.existing);
+                } else if (rechecked.kind === 'dispatch') {
+                    mode = rechecked.mode;
+                    if (mode === 'created') workflow = currentWorkflow;
+                    result = await service.dispatchReserved(rechecked.batch, rechecked.tickets);
                 } else {
                     mode = 'created';
                     workflow = currentWorkflow;

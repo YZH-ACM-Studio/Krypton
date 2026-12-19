@@ -149,6 +149,10 @@ export class VirtualContestService {
                         partialFilterExpression: { status: 'active' },
                     },
                 ),
+                this.attempts.createIndex(
+                    { domainId: 1, sourceContestId: 1, uid: 1, status: 1 },
+                    { name: 'virtualAttemptContestUserStatus' },
+                ),
                 this.attempts.createIndex({ domainId: 1, sourceContestId: 1, status: 1, endAt: 1 }, { name: 'virtualAttemptBoard' }),
                 this.attempts.createIndex({ domainId: 1, uid: 1, createdAt: -1 }, { name: 'virtualAttemptUser' }),
             ])
@@ -185,7 +189,9 @@ export class VirtualContestService {
     }
 
     async getOfficialAttempt(domainId: string, sourceContestId: ObjectId, uid: number): Promise<VirtualContestAttemptDoc | null> {
-        const rows = await this.attempts.find({ domainId, sourceContestId, uid } as Filter<VirtualContestAttemptDoc>).toArray();
+        const rows = await this.attempts
+            .find({ domainId, sourceContestId, uid, status: { $in: ['active', 'ended'] } } as Filter<VirtualContestAttemptDoc>)
+            .toArray();
         const official = rows.find((row) => officialAttemptBlocksNewStart(row.status));
         return official ? this.settle(official) : null;
     }

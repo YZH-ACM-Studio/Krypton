@@ -210,8 +210,13 @@ interface PreloginCollection<T extends { _id: ObjectId }> {
     find(filter: Record<string, unknown>): PreloginFindCursor<T>;
     findOne(filter: Record<string, unknown>): Promise<T | null>;
     insertOne(doc: T): PromiseLike<unknown>;
+    insertMany?: (docs: T[], options?: { ordered?: boolean }) => PromiseLike<unknown>;
     replaceOne(expected: T, target: T): PromiseLike<{ matchedCount: number }>;
 }
+
+export type ExamPreloginConfirmReservation =
+    | { state: 'dispatched'; batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }
+    | { state: 'dispatching'; batch: ExamPreloginBatchDoc; tickets: ExamPreloginTicketDoc[]; created: boolean };
 
 export class ExamPreloginError extends Error {
     constructor(public readonly reason: string) {
@@ -238,8 +243,64 @@ export function examPreloginTicketId(batchId: ObjectId, endpointId: string): Obj
     return deterministicObjectId(`exam-prelogin-ticket\0${batchId.toHexString()}\0${canonicalEndpointId}`);
 }
 
+const PRELOGIN_WRITE_CONCURRENCY = 24;
+
 function duplicateKey(error: unknown): boolean {
     return !!error && typeof error === 'object' && (error as { code?: unknown }).code === 11000;
+}
+
+function isBulkDuplicateKeyError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const candidate = error as {
+        code?: unknown;
+        err?: unknown;
+        writeConcernError?: unknown;
+        writeConcernErrors?: unknown;
+        writeErrors?: unknown;
+        result?: {
+            getWriteConcernError?: () => unknown;
+            result?: {
+                writeConcernErrors?: unknown;
+            };
+        };
+    };
+    if (candidate.writeConcernError) return false;
+    if (Array.isArray(candidate.writeConcernErrors) && candidate.writeConcernErrors.length > 0) return false;
+    if (typeof candidate.result?.getWriteConcernError === 'function' && candidate.result.getWriteConcernError()) {
+        return false;
+    }
+    if (Array.isArray(candidate.result?.result?.writeConcernErrors) && candidate.result.result.writeConcernErrors.length > 0) {
+        return false;
+    }
+    if (candidate.err) return false;
+    if (Array.isArray(candidate.writeErrors)) {
+        return candidate.writeErrors.length > 0 && candidate.writeErrors.every((entry) => duplicateKey(entry));
+    }
+    if (candidate.writeErrors && typeof candidate.writeErrors === 'object') {
+        return duplicateKey(candidate.writeErrors);
+    }
+    return candidate.code === 11000;
+}
+
+async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+    if (!items.length) return;
+    let cursor = 0;
+    let failed = false;
+    const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (!failed && cursor < items.length) {
+            const item = items[cursor++];
+            try {
+                await worker(item);
+            } catch (error) {
+                failed = true;
+                throw error;
+            }
+        }
+    });
+    const results = await Promise.allSettled(runners);
+    for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+    }
 }
 
 function exactObject(value: unknown, keys: readonly string[], reason: string): Record<string, unknown> {
@@ -955,12 +1016,53 @@ export class ExamPreloginService {
         return this.indexesPromise;
     }
 
-    async confirm(input: {
+    private assignmentReserveBoundary(
+        domainId: string,
+        eventId: ObjectId,
+        assignment: { assignmentId: ObjectId; revision: number },
+        publicationRevision: number,
+    ): string {
+        return [
+            domainId,
+            'assignment',
+            eventId.toHexString(),
+            assignment.assignmentId.toHexString(),
+            assignment.revision,
+            publicationRevision,
+        ].join('\0');
+    }
+
+    private batchDispatchBoundary(domainId: string, batchId: ObjectId): string {
+        return `${domainId}\0dispatch\0${batchId.toHexString()}`;
+    }
+
+    private assertBatchMatchesRequest(
+        batch: ExamPreloginBatchDoc,
+        preparation: ExamPreloginPreparation,
+        workflow: ExamPreloginWorkflowBinding,
+    ): void {
+        if (
+            batch.domainId !== preparation.domainId ||
+            !batch.eventId.equals(preparation.eventId) ||
+            batch.eventRevision !== preparation.eventRevision ||
+            !batch.assignment.assignmentId.equals(preparation.assignment.assignmentId) ||
+            batch.assignment.revision !== preparation.assignment.revision ||
+            batch.assignment.fingerprint !== preparation.assignment.fingerprint ||
+            batch.publicationRevision !== preparation.publicationRevision ||
+            batch.preparationFingerprint !== preparation.fingerprint ||
+            !batch.workflow ||
+            canonicalHash(workflowBindingFact(batch.workflow)) !== canonicalHash(workflowBindingFact(workflow))
+        ) {
+            throw new ExamPreloginError('request_id_conflict');
+        }
+    }
+
+    async reserveConfirm(input: {
         preparation: ExamPreloginPreparation;
         workflow: ExamPreloginWorkflowBinding;
         requestId: string;
         actorUid: number;
-    }): Promise<{ batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }> {
+    }): Promise<ExamPreloginConfirmReservation> {
         assertExamPreloginPreparationIntegrity(input.preparation);
         assertWorkflowBindingIntegrity(input.workflow);
         const requestId = canonicalRequestId(input.requestId);
@@ -968,23 +1070,73 @@ export class ExamPreloginService {
         if (input.preparation.hardErrorCount || input.preparation.items.some((item) => !item.ready)) {
             throw new ExamPreloginError('preparation_blocked');
         }
-        const boundary = [
+        const boundary = this.assignmentReserveBoundary(
             input.preparation.domainId,
-            'assignment',
-            input.preparation.eventId.toHexString(),
-            input.preparation.assignment.assignmentId.toHexString(),
-            input.preparation.assignment.revision,
+            input.preparation.eventId,
+            input.preparation.assignment,
             input.preparation.publicationRevision,
-        ].join('\0');
-        return withRequestBoundary(boundary, () => this.confirmWhileGuarded(input.preparation, input.workflow, requestId, input.actorUid));
+        );
+        return withRequestBoundary(boundary, () => this.reserveConfirmWhileGuarded(input.preparation, input.workflow, requestId, input.actorUid));
     }
 
-    private async confirmWhileGuarded(
+    async dispatchReserved(
+        batch: ExamPreloginBatchDoc,
+        tickets: ExamPreloginTicketDoc[],
+    ): Promise<{ batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }> {
+        assertBatchIntegrity(batch);
+        return withRequestBoundary(this.batchDispatchBoundary(batch.domainId, batch._id), async () => {
+            const current = await this.batches.findOne({ _id: batch._id });
+            if (!current) throw new ExamPreloginError('batch_not_found');
+            assertBatchIntegrity(current);
+            if (
+                current.requestId !== batch.requestId ||
+                current.domainId !== batch.domainId ||
+                !current.eventId.equals(batch.eventId) ||
+                current.preparationFingerprint !== batch.preparationFingerprint
+            ) {
+                throw new ExamPreloginError('batch_cas_conflict');
+            }
+            if (current.state === 'dispatched') {
+                if (!current.projection) throw new ExamPreloginError('batch_projection_invalid');
+                return { batch: current, projection: current.projection };
+            }
+            if (current.fingerprint !== batch.fingerprint) throw new ExamPreloginError('batch_cas_conflict');
+            if (tickets.length !== current.ticketIds.length) throw new ExamPreloginError('dispatch_recovery_incomplete');
+            for (let index = 0; index < tickets.length; index++) {
+                const ticket = tickets[index];
+                assertTicketIntegrity(ticket);
+                if (
+                    !ticket._id.equals(current.ticketIds[index]) ||
+                    !ticket.batchId.equals(current._id) ||
+                    ticket.domainId !== current.domainId ||
+                    !ticket.eventId.equals(current.eventId)
+                ) {
+                    throw new ExamPreloginError('batch_ticket_ids_invalid');
+                }
+            }
+            return this.dispatchAndFinalize(current, tickets);
+        });
+    }
+
+    async confirm(input: {
+        preparation: ExamPreloginPreparation;
+        workflow: ExamPreloginWorkflowBinding;
+        requestId: string;
+        actorUid: number;
+    }): Promise<{ batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }> {
+        const reserved = await this.reserveConfirm(input);
+        if (reserved.state === 'dispatched') {
+            return { batch: reserved.batch, projection: reserved.projection };
+        }
+        return this.dispatchReserved(reserved.batch, reserved.tickets);
+    }
+
+    private async reserveConfirmWhileGuarded(
         preparation: ExamPreloginPreparation,
         workflow: ExamPreloginWorkflowBinding,
         requestId: string,
         actorUid: number,
-    ): Promise<{ batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }> {
+    ): Promise<ExamPreloginConfirmReservation> {
         const batchId = deterministicObjectId(`exam-prelogin-batch\0${preparation.domainId}\0${requestId}`);
         const assignmentIdentity = {
             domainId: preparation.domainId,
@@ -999,22 +1151,10 @@ export class ExamPreloginService {
             throw new ExamPreloginError('assignment_already_confirmed');
         }
         batch ||= await this.batches.findOne({ _id: batchId });
+        let created = false;
         if (batch) {
             assertBatchIntegrity(batch);
-            if (
-                batch.domainId !== preparation.domainId ||
-                !batch.eventId.equals(preparation.eventId) ||
-                batch.eventRevision !== preparation.eventRevision ||
-                !batch.assignment.assignmentId.equals(preparation.assignment.assignmentId) ||
-                batch.assignment.revision !== preparation.assignment.revision ||
-                batch.assignment.fingerprint !== preparation.assignment.fingerprint ||
-                batch.publicationRevision !== preparation.publicationRevision ||
-                batch.preparationFingerprint !== preparation.fingerprint ||
-                !batch.workflow ||
-                canonicalHash(workflowBindingFact(batch.workflow)) !== canonicalHash(workflowBindingFact(workflow))
-            ) {
-                throw new ExamPreloginError('request_id_conflict');
-            }
+            this.assertBatchMatchesRequest(batch, preparation, workflow);
         } else {
             const createdAt = canonicalDate(this.now(), 'now');
             const ticketIds = preparation.items.map((item) => examPreloginTicketId(batchId, item.endpointId!));
@@ -1052,21 +1192,23 @@ export class ExamPreloginService {
             try {
                 await this.batches.insertOne(target);
                 batch = target;
+                created = true;
             } catch (error) {
                 if (!duplicateKey(error)) throw error;
                 batch = (await this.batches.findOne(assignmentIdentity)) || (await this.batches.findOne({ _id: batchId }));
                 if (!batch) throw new ExamPreloginError('batch_insert_ack_unknown');
                 assertBatchIntegrity(batch);
                 if (batch.requestId !== requestId) throw new ExamPreloginError('assignment_already_confirmed');
+                this.assertBatchMatchesRequest(batch, preparation, workflow);
             }
         }
 
         if (batch.state === 'dispatched') {
             if (!batch.projection) throw new ExamPreloginError('batch_projection_invalid');
-            return { batch, projection: batch.projection };
+            return { state: 'dispatched', batch, projection: batch.projection };
         }
-        const ticketDocs = await this.ensureTickets(batch, preparation);
-        return this.dispatchAndFinalize(batch, ticketDocs);
+        const tickets = await this.ensureTickets(batch, preparation);
+        return { state: 'dispatching', batch, tickets, created };
     }
 
     async resumeDispatching(
@@ -1074,31 +1216,39 @@ export class ExamPreloginService {
         recovery?: ExamPreloginDispatchRecovery,
     ): Promise<{ batch: ExamPreloginBatchDoc; projection: ExamPreloginProjection }> {
         assertBatchIntegrity(batch);
-        const boundary = [
-            batch.domainId,
-            'assignment',
-            batch.eventId.toHexString(),
-            batch.assignment.assignmentId.toHexString(),
-            batch.assignment.revision,
-            batch.publicationRevision,
-        ].join('\0');
-        return withRequestBoundary(boundary, async () => {
+        return withRequestBoundary(this.batchDispatchBoundary(batch.domainId, batch._id), async () => {
             const current = await this.batches.findOne({ _id: batch._id });
             if (!current) throw new ExamPreloginError('batch_not_found');
             assertBatchIntegrity(current);
-            if (current.requestId !== batch.requestId || current.fingerprint !== batch.fingerprint) {
+            if (
+                current.requestId !== batch.requestId ||
+                current.domainId !== batch.domainId ||
+                !current.eventId.equals(batch.eventId) ||
+                current.preparationFingerprint !== batch.preparationFingerprint
+            ) {
                 throw new ExamPreloginError('batch_cas_conflict');
             }
             if (current.state === 'dispatched') {
                 if (!current.projection) throw new ExamPreloginError('batch_projection_invalid');
                 return { batch: current, projection: current.projection };
             }
+            if (current.fingerprint !== batch.fingerprint) {
+                throw new ExamPreloginError('batch_cas_conflict');
+            }
             const existingTickets = await this.listBatchTickets(current);
             const tickets =
                 existingTickets.length === current.ticketIds.length
                     ? existingTickets
                     : recovery
-                      ? await this.ensureRecoveryTickets(current, recovery)
+                      ? await withRequestBoundary(
+                            this.assignmentReserveBoundary(
+                                current.domainId,
+                                current.eventId,
+                                current.assignment,
+                                current.publicationRevision,
+                            ),
+                            () => this.ensureRecoveryTickets(current, recovery),
+                        )
                       : existingTickets;
             if (tickets.length !== current.ticketIds.length) throw new ExamPreloginError('dispatch_recovery_incomplete');
             return this.dispatchAndFinalize(current, tickets);
@@ -1140,13 +1290,26 @@ export class ExamPreloginService {
         return this.ensureRecoveryTickets(batch, createExamPreloginDispatchRecovery(preparation, batch.ticketIds));
     }
 
+    private async loadTicketsByIds(batchId: ObjectId, ticketIds: ObjectId[]): Promise<Map<string, ExamPreloginTicketDoc>> {
+        if (!ticketIds.length) return new Map();
+        let docs = await this.tickets.find({ _id: { $in: ticketIds } }).toArray();
+        if (!docs.length) {
+            docs = await this.tickets.find({ batchId }).toArray();
+        }
+        return new Map(docs.map((doc) => [doc._id.toHexString(), doc]));
+    }
+
     private async ensureRecoveryTickets(batch: ExamPreloginBatchDoc, recovery: ExamPreloginDispatchRecovery): Promise<ExamPreloginTicketDoc[]> {
         assertDispatchRecoveryIntegrity(recovery, batch.ticketIds);
         const workspace = recovery.workspace;
-        const result: ExamPreloginTicketDoc[] = [];
-        for (const item of recovery.items) {
+        const existingDocs = await this.tickets.find({ batchId: batch._id }).toArray();
+        const existingById = new Map(existingDocs.map((doc) => [doc._id.toHexString(), doc]));
+        const result: ExamPreloginTicketDoc[] = Array.from({ length: recovery.items.length });
+        const pending: Array<{ index: number; target: ExamPreloginTicketDoc }> = [];
+        for (let index = 0; index < recovery.items.length; index++) {
+            const item = recovery.items[index];
             const ticketId = item.ticketId;
-            const existing = await this.tickets.findOne({ _id: ticketId });
+            const existing = existingById.get(ticketId.toHexString());
             const nonce = createHmac('sha256', Buffer.from(this.dependencies.ticketKey, 'hex'))
                 .update(`nonce\0${ticketId.toHexString()}\0${batch.requestId}`, 'utf8')
                 .digest('hex')
@@ -1185,19 +1348,47 @@ export class ExamPreloginService {
             if (existing) {
                 assertTicketIntegrity(existing);
                 if (!sameTicketIssueFacts(existing, target)) throw new ExamPreloginError('ticket_fact_conflict');
-                result.push(existing);
+                result[index] = existing;
                 continue;
             }
-            try {
-                await this.tickets.insertOne(target);
-                result.push(target);
-            } catch (error) {
-                if (!duplicateKey(error)) throw error;
-                const winner = await this.tickets.findOne({ _id: ticketId });
-                if (!winner) throw new ExamPreloginError('ticket_insert_ack_unknown');
-                assertTicketIntegrity(winner);
-                if (!sameTicketIssueFacts(winner, target)) throw new ExamPreloginError('ticket_fact_conflict');
-                result.push(winner);
+            pending.push({ index, target });
+        }
+        if (pending.length) {
+            if (typeof this.tickets.insertMany === 'function') {
+                try {
+                    await this.tickets.insertMany(
+                        pending.map((entry) => entry.target),
+                        { ordered: false },
+                    );
+                    for (const entry of pending) result[entry.index] = entry.target;
+                } catch (error) {
+                    if (!isBulkDuplicateKeyError(error)) throw error;
+                    const winnerById = await this.loadTicketsByIds(
+                        batch._id,
+                        pending.map((entry) => entry.target._id),
+                    );
+                    for (const entry of pending) {
+                        const winner = winnerById.get(entry.target._id.toHexString());
+                        if (!winner) throw new ExamPreloginError('ticket_insert_ack_unknown');
+                        assertTicketIntegrity(winner);
+                        if (!sameTicketIssueFacts(winner, entry.target)) throw new ExamPreloginError('ticket_fact_conflict');
+                        result[entry.index] = winner;
+                    }
+                }
+            } else {
+                await runBounded(pending, PRELOGIN_WRITE_CONCURRENCY, async (entry) => {
+                    try {
+                        await this.tickets.insertOne(entry.target);
+                        result[entry.index] = entry.target;
+                    } catch (error) {
+                        if (!duplicateKey(error)) throw error;
+                        const winner = await this.tickets.findOne({ _id: entry.target._id });
+                        if (!winner) throw new ExamPreloginError('ticket_insert_ack_unknown');
+                        assertTicketIntegrity(winner);
+                        if (!sameTicketIssueFacts(winner, entry.target)) throw new ExamPreloginError('ticket_fact_conflict');
+                        result[entry.index] = winner;
+                    }
+                });
             }
         }
         return result;
@@ -1401,9 +1592,11 @@ export class ExamPreloginService {
                 }
             }
             const now = canonicalDate(this.now(), 'now');
+            const requestedObjectIds = requestedTicketIds.map((ticketId) => new ObjectId(ticketId));
+            const loadedById = await this.loadTicketsByIds(current._id, requestedObjectIds);
             const tickets: ExamPreloginTicketDoc[] = [];
             for (const ticketId of requestedTicketIds) {
-                const ticket = await this.tickets.findOne({ _id: new ObjectId(ticketId) });
+                const ticket = loadedById.get(ticketId);
                 if (!ticket || !ticket.batchId.equals(current._id)) throw new ExamPreloginError('ticket_not_found');
                 assertTicketIntegrity(ticket);
                 tickets.push(ticket);
@@ -1416,6 +1609,7 @@ export class ExamPreloginService {
             for (const ticketId of requestedTicketIds) {
                 if (resumeSessions[ticketId] !== null) canonicalText(resumeSessions[ticketId], 'resume_session_id', 128);
             }
+            const renewals: Array<{ index: number; ticket: ExamPreloginTicketDoc }> = [];
             for (let index = 0; index < tickets.length; index++) {
                 const ticket = tickets[index];
                 const resumeSessionId = resumeSessions[ticket._id.toHexString()];
@@ -1424,9 +1618,14 @@ export class ExamPreloginService {
                 } else {
                     if (resumeSessionId) throw new ExamPreloginError('retry_session_identity_conflict');
                     if (!recoveringSavedRetry && now >= ticket.expiresAt) {
-                        tickets[index] = await this.renewExpiredTicket(ticket, now, requestId);
+                        renewals.push({ index, ticket });
                     }
                 }
+            }
+            if (renewals.length) {
+                await runBounded(renewals, PRELOGIN_WRITE_CONCURRENCY, async ({ index, ticket }) => {
+                    tickets[index] = await this.renewExpiredTicket(ticket, now, requestId);
+                });
             }
             const payload: ExamPreloginRetryPayload = {
                 schemaVersion: EXAM_PRELOGIN_SCHEMA_VERSION,
@@ -1513,12 +1712,14 @@ export class ExamPreloginService {
                 page_ready: 4,
             };
             const retryableStatuses = new Set<ExamPreloginDispatchStatus>(['expired', 'failed', 'offline', 'rejected']);
+            const batchTickets = await this.tickets.find({ batchId: current._id }).toArray();
+            const ticketsById = new Map(batchTickets.map((ticket) => [ticket._id.toHexString(), ticket]));
             for (const item of projection.items) {
                 const previous = previousByTicket.get(item.ticketId);
                 if (!previous || previous.endpointId !== item.endpointId) {
                     throw new ExamPreloginError('prelogin_projection_identity_mismatch');
                 }
-                const ticket = await this.tickets.findOne({ _id: new ObjectId(item.ticketId) });
+                const ticket = ticketsById.get(item.ticketId);
                 if (!ticket) throw new ExamPreloginError('ticket_not_found');
                 assertTicketIntegrity(ticket);
                 if (!ticket.batchId.equals(current._id) || ticket.endpointId !== item.endpointId) {

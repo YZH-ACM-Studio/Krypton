@@ -1144,6 +1144,11 @@ export async function findBoundStudentsByGroupIds(domainId: string, groupIds: Ob
         .toArray();
 }
 
+export async function countBoundStudentsByGroupIds(domainId: string, groupIds: ObjectId[]): Promise<number> {
+    if (!groupIds.length) return 0;
+    return await studentsColl.countDocuments({ domainId, groupIds: { $in: groupIds }, boundUserId: { $gt: 1 } });
+}
+
 /** Student records in the groups, bound or not. One record is one roster person. */
 export async function findStudentsByGroupIds(domainId: string, groupIds: ObjectId[]): Promise<StudentRecord[]> {
     if (!groupIds.length) return [];
@@ -1390,6 +1395,7 @@ export const userBindModel = {
     findStudentsByUserIds,
     searchBoundStudents,
     findBoundStudentsByGroupIds,
+    countBoundStudentsByGroupIds,
     findStudentsByGroupIds,
     loadExamRosterUserbindSnapshot,
     updateStudent,

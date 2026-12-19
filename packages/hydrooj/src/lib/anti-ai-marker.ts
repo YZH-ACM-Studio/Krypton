@@ -138,11 +138,17 @@ export function statementSourcesForAntiAiMarkers(problem: StatementLikeProblem):
     return sources;
 }
 
-function graphemeBoundaries(source: string): Set<number> {
-    const boundaries = new Set<number>([0, source.length]);
-    const segmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
-    for (const segment of segmenter.segment(source)) boundaries.add(segment.index);
-    return boundaries;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter('und', { granularity: 'grapheme' });
+
+function isGraphemeBoundary(source: string, offset: number, segmentsByPath: Map<string, Intl.Segments>, path: string): boolean {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > source.length) return false;
+    if (offset === 0 || offset === source.length) return true;
+    let segments = segmentsByPath.get(path);
+    if (!segments) {
+        segments = GRAPHEME_SEGMENTER.segment(source);
+        segmentsByPath.set(path, segments);
+    }
+    return segments.containing(offset)?.index === offset;
 }
 
 function canonicalInput(value: unknown): AntiAiMarkerInput {
@@ -232,17 +238,14 @@ export function canonicalAntiAiMarkers(inputValue: unknown, nextProblem: Stateme
     const previous = previousValue === undefined ? undefined : canonicalStored(previousValue);
     const previousById = new Map((previous?.markers || []).map((marker) => [marker.id, marker]));
     const sources = statementSourcesForAntiAiMarkers(nextProblem);
-    const boundaries = new Map<string, Set<number>>();
+    const segmentsByPath = new Map<string, Intl.Segments>();
     const markers = input.markers.map((marker) => {
         const source = sources.get(marker.anchor.path);
         if (source === undefined) throw new TypeError(`antiAiMarkers path is not part of the canonical statement: ${marker.anchor.path}`);
         if (marker.anchor.offset > source.length) throw new TypeError(`antiAiMarkers offset is outside ${marker.anchor.path}`);
-        let allowed = boundaries.get(marker.anchor.path);
-        if (!allowed) {
-            allowed = graphemeBoundaries(source);
-            boundaries.set(marker.anchor.path, allowed);
+        if (!isGraphemeBoundary(source, marker.anchor.offset, segmentsByPath, marker.anchor.path)) {
+            throw new TypeError(`antiAiMarkers offset is not a grapheme boundary: ${marker.anchor.path}`);
         }
-        if (!allowed.has(marker.anchor.offset)) throw new TypeError(`antiAiMarkers offset is not a grapheme boundary: ${marker.anchor.path}`);
         const prior = previousById.get(marker.id);
         if (prior) {
             if (marker.revision !== prior.revision) throw new TypeError(`antiAiMarkers marker revision is stale: ${marker.id}`);
@@ -275,18 +278,15 @@ export function canonicalAntiAiMarkers(inputValue: unknown, nextProblem: Stateme
 export function assertStoredAntiAiMarkers(value: unknown, problem: StatementLikeProblem): AntiAiMarkerDocument {
     const stored = canonicalStored(value);
     const sources = statementSourcesForAntiAiMarkers(problem);
-    const boundaries = new Map<string, Set<number>>();
+    const segmentsByPath = new Map<string, Intl.Segments>();
     for (const marker of stored.markers) {
         const source = sources.get(marker.anchor.path);
         if (source === undefined || marker.anchor.offset > source.length) {
             throw new TypeError(`stored antiAiMarkers path or offset is invalid: ${marker.id}`);
         }
-        let allowed = boundaries.get(marker.anchor.path);
-        if (!allowed) {
-            allowed = graphemeBoundaries(source);
-            boundaries.set(marker.anchor.path, allowed);
+        if (!isGraphemeBoundary(source, marker.anchor.offset, segmentsByPath, marker.anchor.path)) {
+            throw new TypeError(`stored antiAiMarkers offset is not a grapheme boundary: ${marker.id}`);
         }
-        if (!allowed.has(marker.anchor.offset)) throw new TypeError(`stored antiAiMarkers offset is not a grapheme boundary: ${marker.id}`);
         const before = source.slice(Math.max(0, marker.anchor.offset - CONTEXT_LENGTH), marker.anchor.offset);
         const after = source.slice(marker.anchor.offset, marker.anchor.offset + CONTEXT_LENGTH);
         if (before !== marker.anchor.before || after !== marker.anchor.after) {

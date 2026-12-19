@@ -5,14 +5,13 @@ import {
     PermissionError,
     ValidationError,
 } from '../error';
-import type { Udict } from '../interface';
 import { practicePurpose } from './set-publication';
 import { assertTeachManage, type TeachActor, type TeachDoc } from './teach-access';
 import { teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
 import { PERM, PRIV } from '../model/builtin';
 import * as document from '../model/document';
-import user from '../model/user';
+import user, { collV } from '../model/user';
 import {
     studentDirectory,
     type StudentDirectoryGroup,
@@ -20,6 +19,14 @@ import {
 } from '../service/student-directory';
 
 const PARTICIPANT_LIMIT = 2000;
+const STATUS_PROJECTION = {
+    uid: 1,
+    attend: 1,
+    enroll: 1,
+    startAt: 1,
+    paperFinalizedAt: 1,
+    journal: 1,
+} as const;
 
 export interface TeachProblemFact {
     submits: number;
@@ -205,10 +212,49 @@ function readStudent(student: StudentDirectoryStudent | undefined, active: Reado
     };
 }
 
-function readUname(udict: Udict, uid: number): string {
-    const uname = udict[uid]?.uname;
+function readUname(names: ReadonlyMap<number, string>, uid: number): string {
+    const uname = names.get(uid);
     if (typeof uname !== 'string') throw new ValidationError('participants', null, localizedErrorText`找不到这位用户的用户名`);
     return uname;
+}
+
+async function loadUnames(domainId: string, uids: readonly number[]): Promise<Map<number, string>> {
+    const names = new Map<number, string>();
+    if (!uids.length) return names;
+    if (typeof user.getMulti === 'function') {
+        const regularUids = uids.filter((uid) => uid > -1000);
+        const virtualUids = uids.filter((uid) => uid <= -1000);
+        const [udocs, vudocs] = await Promise.all([
+            regularUids.length ? user.getMulti({ _id: { $in: regularUids } }, ['_id', 'uname']).toArray() : Promise.resolve([]),
+            virtualUids.length && collV && typeof collV.find === 'function'
+                ? collV.find({ _id: { $in: virtualUids } }).project({ _id: 1, uname: 1 }).toArray()
+                : Promise.resolve([]),
+        ]);
+        const seen = new Set<number>();
+        for (const udoc of udocs) {
+            if (typeof udoc?._id !== 'number') continue;
+            seen.add(udoc._id);
+            if (typeof udoc.uname === 'string') names.set(udoc._id, udoc.uname);
+        }
+        for (const vdoc of vudocs) {
+            if (typeof vdoc?._id !== 'number') continue;
+            seen.add(vdoc._id);
+            if (typeof vdoc.uname === 'string') names.set(vdoc._id, vdoc.uname);
+        }
+        const fallback = typeof user.defaultUser?.uname === 'string' ? user.defaultUser.uname : undefined;
+        if (fallback !== undefined) {
+            for (const uid of uids) {
+                if (!seen.has(uid)) names.set(uid, fallback);
+            }
+        }
+        return names;
+    }
+    const udict = await user.getList(domainId, [...uids]);
+    for (const uid of uids) {
+        const uname = udict[uid]?.uname;
+        if (typeof uname === 'string') names.set(uid, uname);
+    }
+    return names;
 }
 
 function readBoundUserId(student: StudentDirectoryStudent): number {
@@ -232,8 +278,17 @@ function compareGroups(left: { id: string; name: string }, right: { id: string; 
     return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
+interface StatusCursorLike {
+    project?: (fields: Record<string, 0 | 1>) => StatusCursorLike;
+    limit?: (count: number) => StatusCursorLike;
+    toArray: () => Promise<unknown[]>;
+}
+
 async function loadStatusRows(domainId: string, docType: number, query: Record<string, unknown>): Promise<Record<string, unknown>[]> {
-    const rows: unknown = await document.getMultiStatus(domainId, docType, query).toArray();
+    let cursor = document.getMultiStatus(domainId, docType, query) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') cursor = cursor.project(STATUS_PROJECTION);
+    if (typeof cursor.limit === 'function') cursor = cursor.limit(PARTICIPANT_LIMIT + 1);
+    const rows: unknown = await cursor.toArray();
     if (!Array.isArray(rows)) invalidParticipants();
     return rows.map((row) => {
         if (!isRecord(row)) invalidParticipants();
@@ -269,14 +324,18 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
         const enrolled = practice ? row.enroll === 1 : row.attend === 1;
         if (!enrolled) continue;
         rememberFact(facts, readUid(row), readStatusFact(row, { isExam, penaltySince, countLate }));
+        if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     }
-    if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     if (!practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {
         if (practicePurpose(doc as import('../interface').Tdoc) === 'homework') {
             const { default: record } = require('../model/record') as typeof import('../model/record');
             const missed = await record.coll.distinct('uid', { domainId, 'setPractice.tid': id, 'setPractice.paperKey': 'fixed', scoreCancellation: { $exists: false } });
-            for (const uid of missed) if (uid > 1 && !facts.has(uid)) facts.set(uid, absentFact());
-            if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
+            for (const uid of missed) {
+                if (uid > 1 && !facts.has(uid)) {
+                    facts.set(uid, absentFact());
+                    if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
+                }
+            }
         }
     }
     const groupIds = audienceGroupIds(doc, parsed);
@@ -286,13 +345,13 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
             const uid = readBoundUserId(student);
             if (uid <= 1 || facts.has(uid)) continue;
             facts.set(uid, absentFact());
+            if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
         }
-        if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     }
     const uids = [...facts.keys()];
     const directory = studentDirectory();
-    const [udict, students, listedGroups] = await Promise.all([
-        uids.length ? user.getList(domainId, uids) : {},
+    const [unames, students, listedGroups] = await Promise.all([
+        uids.length ? loadUnames(domainId, uids) : Promise.resolve(new Map<number, string>()),
         uids.length ? directory.findStudentsByUserIds(domainId, uids) : {},
         uids.length ? directory.listUserGroups(domainId) : [],
     ]);
@@ -302,7 +361,7 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
         const identity = readStudent(students[String(uid)], active);
         return {
             uid,
-            uname: readUname(udict, uid),
+            uname: readUname(unames, uid),
             studentId: identity.studentId,
             realName: identity.realName,
             groupIds: identity.groupIds,

@@ -1215,6 +1215,13 @@ declare module './service/db' {
     }
 }
 
+declare module './service/student-directory' {
+    interface StudentDirectory {
+        /** Count bound roster entries (uid > 1) whose groups intersect `groupIds`. */
+        countBoundStudentsByGroupIds?(domainId: string, groupIds: ObjectId[]): Promise<number>;
+    }
+}
+
 /** @deprecated Read the student roster through `studentDirectory()` from `service/student-directory`. */
 export type UserbindModelBridge = StudentDirectory;
 

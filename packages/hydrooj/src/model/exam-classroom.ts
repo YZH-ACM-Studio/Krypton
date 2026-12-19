@@ -15,7 +15,7 @@ export async function apply(ctx: Context): Promise<void> {
     ctx.on('domain/delete', async (domainId) => {
         await settleDomainCleanupOperations(domainId, [
             () => examClassroomColl.deleteMany({ domainId }),
-            () => examClassroomMigrationBatchColl.deleteMany({ domainIds: domainId }),
+            () => examClassroomMigrationBatchColl.deleteMany({ domainIds: [domainId] }),
         ]);
     });
 }

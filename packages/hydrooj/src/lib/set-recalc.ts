@@ -54,16 +54,23 @@ export async function recalcSetScores(input: SetRecalcInput): Promise<void> {
     let roundCount = 0;
     const progress = { failed: false, lockedRounds: 0 };
     const summary = () => `lockedRounds=${progress.lockedRounds} domain=${domainId} tid=${tid.toHexString()} changedPids=${input.changedPids.length} rounds=${roundCount} durationMs=${Date.now() - started}`;
-    const currentTask = { ...contestFilter, statusRecalcToken: token,
-        ...(input.expectedRevision === undefined ? {} : { 'setConfig.revision': input.expectedRevision }) };
+    const revisionFilter = input.expectedRevision === undefined ? {} : { 'setConfig.revision': input.expectedRevision };
+    const claimFilter = { ...contestFilter, ...revisionFilter };
+    const currentTask = { ...claimFilter, statusRecalcToken: token };
     const checkCurrent = async (projection: Document = { _id: 1 }) => {
         const [current] = await c.contests.find(currentTask, { projection }).toArray();
         if (!current) throw new Error('set_recalc_superseded');
         return current;
     };
     try {
-        const marked = await c.contests.updateOne(contestFilter, { $set: { statusRecalcToken: token } });
-        if (marked.matchedCount !== 1) throw new Error('set_recalc_contest_missing');
+        const marked = await c.contests.updateOne(claimFilter, { $set: { statusRecalcToken: token } });
+        if (marked.matchedCount !== 1) {
+            if (input.expectedRevision !== undefined) {
+                const [exists] = await c.contests.find(contestFilter, { projection: { _id: 1 } }).toArray();
+                if (exists) throw new Error('set_recalc_superseded');
+            }
+            throw new Error('set_recalc_contest_missing');
+        }
         const affected = await c.rounds.find({ ...scope, paperPids: { $in: input.changedPids } },
             { projection: { participantKey: 1 } }).toArray() as Pick<Round, 'participantKey'>[];
         roundCount = affected.length;

@@ -24,6 +24,7 @@ import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { canManageTeamBatches } from '../model/contest-team-batch';
 import { coll as teamStatusColl } from '../model/contest-team-status';
+import * as document from '../model/document';
 import { listKnowledgeMindmapOptions } from '../model/managed-problem-authoring';
 import problem, { type ProblemDoc } from '../model/problem';
 import record from '../model/record';
@@ -167,17 +168,6 @@ const DELETED_USER_NAME = '已删除的用户';
 const DELETED_GROUP_NAME = '已删除的用户组';
 const DELETED_SCHOOL_NAME = '已删除的学校';
 const PAPER_PROJECTION: Array<keyof ProblemDoc> = [...problem.PROJECTION_CONTEST_LIST, 'problemKind', 'hidden', 'owner', 'difficulty'];
-const STATUS_PROJECTION = {
-    uid: 1,
-    attend: 1,
-    startAt: 1,
-    paperFinalizedAt: 1,
-    setRoundId: 1,
-    setRoundClosedAt: 1,
-    detail: 1,
-    journal: 1,
-    enroll: 1,
-};
 
 function invalid(field: string, text: LocalizedErrorText): never {
     throw new ValidationError(field, null, text);
@@ -412,17 +402,24 @@ async function groupNames(domainId: string, ids: readonly ObjectId[]): Promise<s
 }
 
 async function schoolNames(domainId: string, ids: readonly ObjectId[]): Promise<string[]> {
-    return Promise.all(ids.map(async (id) => {
-        const school = await studentDirectory().getSchool(domainId, id);
-        if (school && typeof school.name === 'string' && school.name) return school.name;
+    if (!ids.length) return [];
+    const schools = await studentDirectory().listSchools(domainId);
+    const byId = new Map(schools.map((school) => [school._id.toHexString(), school.name]));
+    return ids.map((id) => {
+        const name = byId.get(id.toHexString());
+        if (typeof name === 'string' && name) return name;
         logger.error('Teach workbench school missing domain=%s school=%s', domainId, id.toHexString());
         return DELETED_SCHOOL_NAME;
-    }));
+    });
 }
 
 async function boundCount(domainId: string, ids: readonly ObjectId[]): Promise<number> {
     if (!ids.length) return 0;
-    const students = await studentDirectory().findBoundStudentsByGroupIds(domainId, [...ids]);
+    const directory = studentDirectory();
+    if (typeof directory.countBoundStudentsByGroupIds === 'function') {
+        return directory.countBoundStudentsByGroupIds(domainId, [...ids]);
+    }
+    const students = await directory.findBoundStudentsByGroupIds(domainId, [...ids]);
     return students.length;
 }
 
@@ -582,61 +579,106 @@ function readJournal(raw: unknown): Array<{ pid: number; status: number }> | nul
     });
 }
 
-function factsFromJournal(journal: Array<{ pid: number; status: number }> | null): AttemptFacts {
+function factsFromJournal(journal: Array<{ pid: number; status: number }> | null, targetPids?: ReadonlySet<number>): AttemptFacts {
     const accepted = new Set<number>();
     const attempted = new Set<number>();
     if (!journal?.length) return { submitted: false, accepted, attempted };
     for (const entry of journal) {
-        attempted.add(entry.pid);
-        if (entry.status === STATUS.STATUS_ACCEPTED) accepted.add(entry.pid);
+        if (!targetPids || targetPids.has(entry.pid)) {
+            attempted.add(entry.pid);
+            if (entry.status === STATUS.STATUS_ACCEPTED) accepted.add(entry.pid);
+        }
     }
     return { submitted: true, accepted, attempted };
 }
 
-async function loadStatusRows(domainId: string, type: TeachType, id: ObjectId): Promise<unknown[]> {
-    const cursor = type === 'practice'
-        ? training.getMultiStatus(domainId, { docId: id })
-        : contest.getMultiStatus(domainId, { docId: id });
-    return cursor.project(STATUS_PROJECTION).toArray();
+interface StreamableCursor {
+    toArray: () => Promise<unknown[]>;
+    [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
 }
 
-function collectPeople(rows: readonly unknown[], configured = false): Map<number, PersonFacts> {
-    const people = new Map<number, PersonFacts>();
-    for (const raw of rows) {
-        if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
-        // uid 0 is Guest's legacy progress row. It is not a participant.
-        if (raw.uid === 0) continue;
-        if (!positiveInt(raw.uid)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
-        const facts = people.get(raw.uid) ?? blankPerson();
-        if (raw.attend === 1) facts.attend = true;
-        if (raw.enroll === 1) facts.enroll = true;
-        if (readOptionalDate(raw.startAt, 'startAt')) facts.started = true;
-        if (readOptionalDate(raw.paperFinalizedAt, 'paperFinalizedAt')) facts.finalized = true;
-        if (configured) {
-            if (raw.setRoundId != null) facts.started = true;
-            if (readOptionalDate(raw.setRoundClosedAt, 'setRoundClosedAt')) facts.finalized = true;
-        }
-        const attempt = factsFromJournal(readJournal(raw.journal));
-        if (configured && raw.detail != null) {
-            if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-            for (const detail of Object.values(raw.detail)) {
-                if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
-                    invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-                }
-                if (detail.acceptedAt == null && detail.rid == null) continue;
-                attempt.submitted = true;
+async function forEachCursorRow(cursor: StreamableCursor, visit: (row: unknown) => void): Promise<void> {
+    if (typeof cursor[Symbol.asyncIterator] === 'function') {
+        for await (const row of cursor as AsyncIterable<unknown>) visit(row);
+        return;
+    }
+    for (const row of await cursor.toArray()) visit(row);
+}
+
+function collectContestPersonRow(
+    people: Map<number, PersonFacts>,
+    raw: unknown,
+    options: { configured: boolean; needStarted: boolean; needFinalized: boolean; targetPids: ReadonlySet<number> },
+): void {
+    if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+    // uid 0 is Guest's legacy progress row. It is not a participant.
+    if (raw.uid === 0) return;
+    if (!positiveInt(raw.uid)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+    const facts = people.get(raw.uid) ?? blankPerson();
+    if (raw.attend === 1) facts.attend = true;
+    if (options.needStarted && readOptionalDate(raw.startAt, 'startAt')) facts.started = true;
+    if (options.needFinalized && readOptionalDate(raw.paperFinalizedAt, 'paperFinalizedAt')) facts.finalized = true;
+    if (options.configured) {
+        if (raw.setRoundId != null) facts.started = true;
+        if (readOptionalDate(raw.setRoundClosedAt, 'setRoundClosedAt')) facts.finalized = true;
+    }
+    const attempt = factsFromJournal(readJournal(raw.journal), options.targetPids);
+    if (options.configured && raw.detail != null) {
+        if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+        for (const detail of Object.values(raw.detail)) {
+            if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
+                invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+            }
+            if (detail.acceptedAt == null && detail.rid == null) continue;
+            attempt.submitted = true;
+            if (options.targetPids.has(detail.pid)) {
                 attempt.attempted.add(detail.pid);
                 if (detail.status === STATUS.STATUS_ACCEPTED) attempt.accepted.add(detail.pid);
             }
         }
-        if (attempt.submitted) {
-            facts.submitted = true;
-            for (const pid of attempt.attempted) facts.attempted.add(pid);
-            for (const pid of attempt.accepted) facts.accepted.add(pid);
-        }
-        people.set(raw.uid, facts);
     }
-    return people;
+    if (attempt.submitted) {
+        facts.submitted = true;
+        for (const pid of attempt.attempted) facts.attempted.add(pid);
+        for (const pid of attempt.accepted) facts.accepted.add(pid);
+    }
+    people.set(raw.uid, facts);
+}
+
+async function countPracticeParticipants(domainId: string, id: ObjectId): Promise<number> {
+    if (typeof document.countStatus === 'function') {
+        return document.countStatus(domainId, document.TYPE_TRAINING, { docId: id, uid: { $gt: 0 }, enroll: 1 });
+    }
+    const enrolled = new Set<number>();
+    await forEachCursorRow(training.getMultiStatus(domainId, { docId: id }).project({ uid: 1, enroll: 1 }), (raw) => {
+        if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+        if (raw.uid === 0) return;
+        if (!positiveInt(raw.uid)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+        if (raw.enroll === 1) enrolled.add(raw.uid);
+    });
+    return enrolled.size;
+}
+
+async function countStartedParticipants(domainId: string, id: ObjectId, configured: boolean): Promise<number> {
+    if (typeof contest.countStatus === 'function') {
+        const query = configured
+            ? {
+                docId: id,
+                uid: { $gt: 0 },
+                $or: [{ startAt: { $exists: true, $ne: null } }, { setRoundId: { $exists: true, $ne: null } }],
+            }
+            : { docId: id, uid: { $gt: 0 }, startAt: { $exists: true, $ne: null } };
+        return contest.countStatus(domainId, query);
+    }
+    const started = new Set<number>();
+    const projection = configured ? { uid: 1, startAt: 1, setRoundId: 1 } : { uid: 1, startAt: 1 };
+    await forEachCursorRow(contest.getMultiStatus(domainId, { docId: id }).project(projection), (raw) => {
+        if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+        if (raw.uid === 0) return;
+        if (!positiveInt(raw.uid)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
+        if (readOptionalDate(raw.startAt, 'startAt') || (configured && raw.setRoundId != null)) started.add(raw.uid);
+    });
+    return started.size;
 }
 
 function countWhere(people: Map<number, PersonFacts>, pick: (facts: PersonFacts) => boolean): number {
@@ -645,30 +687,35 @@ function countWhere(people: Map<number, PersonFacts>, pick: (facts: PersonFacts)
     return count;
 }
 
-function problemStatsFor(pids: readonly number[], units: readonly AttemptFacts[]): TeachProblemStat[] {
+function problemStatsFor(pids: readonly number[], units: Iterable<AttemptFacts>): TeachProblemStat[] {
+    const acceptedCounts = new Map<number, number>();
+    const attemptedCounts = new Map<number, number>();
+    for (const facts of units) {
+        for (const pid of facts.attempted) attemptedCounts.set(pid, (attemptedCounts.get(pid) ?? 0) + 1);
+        for (const pid of facts.accepted) acceptedCounts.set(pid, (acceptedCounts.get(pid) ?? 0) + 1);
+    }
     const seen = new Set<number>();
     const stats: TeachProblemStat[] = [];
     for (const docId of pids) {
         if (seen.has(docId)) continue;
         seen.add(docId);
-        let accepted = 0;
-        let attempted = 0;
-        for (const facts of units) {
-            if (facts.attempted.has(docId)) attempted += 1;
-            if (facts.accepted.has(docId)) accepted += 1;
-        }
-        stats.push({ docId, accepted, attempted });
+        stats.push({
+            docId,
+            accepted: acceptedCounts.get(docId) ?? 0,
+            attempted: attemptedCounts.get(docId) ?? 0,
+        });
     }
     return stats;
 }
 
 /** Team journals live on contest.teamStatuses. Each document is one counter, never a member uid. */
-async function loadTeamAttemptFacts(domainId: string, contestId: ObjectId): Promise<AttemptFacts[]> {
-    const rows: unknown[] = await teamStatusColl.find({ domainId, contestId }).project({ journal: 1 }).toArray();
-    return rows.map((raw) => {
+async function loadTeamAttemptFacts(domainId: string, contestId: ObjectId, targetPids: ReadonlySet<number>): Promise<AttemptFacts[]> {
+    const facts: AttemptFacts[] = [];
+    await forEachCursorRow(teamStatusColl.find({ domainId, contestId }).project({ journal: 1 }), (raw) => {
         if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
-        return factsFromJournal(readJournal(raw.journal));
+        facts.push(factsFromJournal(readJournal(raw.journal), targetPids));
     });
+    return facts;
 }
 
 async function statsFor(
@@ -681,20 +728,45 @@ async function statsFor(
     participationMode: 'individual' | 'team',
     configured = false,
 ): Promise<TeachStats> {
-    const people = collectPeople(await loadStatusRows(domainId, type, id), configured);
-    const practice = type === 'practice';
-    const teamFacts = !practice && participationMode === 'team' ? await loadTeamAttemptFacts(domainId, id) : [];
-    const submittedCount = practice
-        ? null
-        : countWhere(people, (facts) => facts.submitted) + teamFacts.filter((facts) => facts.submitted).length;
+    if (type === 'practice') {
+        return {
+            participantCount: await countPracticeParticipants(domainId, id),
+            startedCount: null,
+            finalizedCount: null,
+            submittedCount: null,
+            recordCount: null,
+            audienceCount,
+            problemStats: null,
+        };
+    }
+    const needStarted = configured || type === 'exam' || (type === 'homework' && personalLimit);
+    const needFinalized = configured || type === 'exam';
+    const statusProjection: Record<string, 1> = {
+        uid: 1,
+        attend: 1,
+        journal: 1,
+        ...(needStarted ? { startAt: 1 } : {}),
+        ...(needFinalized ? { paperFinalizedAt: 1 } : {}),
+        ...(configured ? { setRoundId: 1, setRoundClosedAt: 1, detail: 1 } : {}),
+    };
+    const targetPids = new Set(pids);
+    const people = new Map<number, PersonFacts>();
+    const [, teamFacts, recordCount] = await Promise.all([
+        forEachCursorRow(contest.getMultiStatus(domainId, { docId: id }).project(statusProjection), (raw) => {
+            collectContestPersonRow(people, raw, { configured, needStarted, needFinalized, targetPids });
+        }),
+        participationMode === 'team' ? loadTeamAttemptFacts(domainId, id, targetPids) : Promise.resolve([]),
+        record.coll.countDocuments({ domainId, contest: id }),
+    ]);
+    const submittedCount = countWhere(people, (facts) => facts.submitted) + teamFacts.filter((facts) => facts.submitted).length;
     return {
-        participantCount: countWhere(people, (facts) => (practice ? facts.enroll : facts.attend)),
-        startedCount: configured || type === 'exam' || (type === 'homework' && personalLimit) ? countWhere(people, (facts) => facts.started) : null,
-        finalizedCount: configured || type === 'exam' ? countWhere(people, (facts) => facts.finalized) : null,
+        participantCount: countWhere(people, (facts) => facts.attend),
+        startedCount: needStarted ? countWhere(people, (facts) => facts.started) : null,
+        finalizedCount: needFinalized ? countWhere(people, (facts) => facts.finalized) : null,
         submittedCount,
-        recordCount: practice ? null : await record.coll.countDocuments({ domainId, contest: id }),
+        recordCount,
         audienceCount,
-        problemStats: practice ? null : problemStatsFor(pids, [...people.values(), ...teamFacts]),
+        problemStats: problemStatsFor(pids, [...people.values(), ...teamFacts]),
     };
 }
 
@@ -728,7 +800,7 @@ function readCopied(raw: unknown): ReturnType<typeof readCopiedFrom> {
     }
 }
 
-export async function buildTeachWorkbenchPayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachWorkbenchPayload> {
+function parseTeachBase(type: TeachType, doc: TeachDoc) {
     const id = containerIdOf(doc);
     const idText = id.toHexString();
     const contestDoc = doc as Tdoc;
@@ -748,6 +820,40 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
     const participationMode = type === 'practice' ? 'individual' as const : contest.getParticipationMode(contestDoc);
     const shared = readShared(doc.schoolShared);
     const copied = readCopied(doc.copiedFrom);
+    const penaltySince = config ? config.settings.late.enabled ? config.settings.late.onTimeAt.toISOString() : null
+        : type === 'homework' ? readOptionalDate(contestDoc.penaltySince, 'penaltySince')?.toISOString() ?? null : null;
+    const lockAt = config || type === 'acm' || type === 'oi' ? readOptionalDate(contestDoc.lockAt, 'lockAt')?.toISOString() ?? null : null;
+    const examPaperQuotas = config ? config.settings.draw.enabled ? config.settings.draw.quotas : null : readQuotas(type, contestDoc.examPaperQuotas);
+    return {
+        id,
+        idText,
+        contestDoc,
+        rule,
+        title,
+        ownerUid,
+        maintainerUids,
+        stages,
+        pids,
+        config,
+        durationMinutes,
+        opened,
+        limits,
+        entry,
+        participationMode,
+        shared,
+        copied,
+        penaltySince,
+        lockAt,
+        examPaperQuotas,
+    };
+}
+
+async function loadTeachBase(domainId: string, actor: User, type: TeachType, doc: TeachDoc, parsed: ReturnType<typeof parseTeachBase>) {
+    const {
+        id, idText, contestDoc, rule, title, ownerUid, maintainerUids, stages, pids,
+        config, durationMinutes, opened, limits, entry, participationMode, shared, copied,
+        penaltySince, lockAt, examPaperQuotas,
+    } = parsed;
     const nameUids = [ownerUid, ...maintainerUids];
     if (shared) nameUids.push(shared.sharedBy);
     if (copied) nameUids.push(copied.ownerUid);
@@ -756,46 +862,67 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
         audienceFor(domainId, type, doc),
         paperProblems(domainId, type, config ? config.settings.codePolicy === 'acm' ? 'acm' : 'exam' : rule, idText, pids, contestDoc.score, actor._id, config && config.settings.codePolicy !== 'acm' ? contestDoc : undefined),
     ]);
-    const stats = await statsFor(domainId, type, id, pids, durationMinutes !== null, audience.boundStudentCount, participationMode, !!config);
     const links = linksFor(type, rule, idText, actor, ownerUid, participationMode, config ? { settings: config.settings, allowPrint: contestDoc.allowPrint === true } : null);
     if (config && canManageTeachContainer(actor, type, doc)) links.grading = `/manage/grading/${idText}`;
+    const container: TeachContainerSummary = {
+        type,
+        id: idText,
+        rule,
+        title,
+        status: opened.status,
+        beginAt: opened.beginAt,
+        endAt: opened.endAt,
+        durationMinutes,
+        penaltySince,
+        lockAt,
+        audience,
+        owner: { uid: ownerUid, name: nameOf(names, ownerUid) },
+        maintainers: maintainerUids.map((uid) => ({ uid, name: nameOf(names, uid) })),
+        createdAt: id.getTimestamp().toISOString(),
+        schoolShared: shared ? { sharedAt: shared.sharedAt.toISOString(), sharedByName: nameOf(names, shared.sharedBy) } : null,
+        copiedFrom: copied
+            ? { type: copied.type, id: copied.id.toHexString(), title: copied.title, ownerName: nameOf(names, copied.ownerUid) }
+            : null,
+        examPassScore: limits.examPassScore,
+        examAttemptLimit: limits.examAttemptLimit,
+        participationMode,
+        vigilEnabled: entry.vigilEnabled,
+        entryMode: entry.entryMode,
+        links,
+        setPublication: config?.publication ?? null,
+        setPurpose: config?.purpose ?? null,
+        setCodePolicy: config?.settings.codePolicy ?? null,
+        setSummary: config ? summarizeSetSettings(config.settings) : null,
+    };
+    const paper: TeachPaper = {
+        problems,
+        stages,
+        ...(config && config.settings.codePolicy !== 'acm' ? { revision: config.revision, target: contestDoc.setTargetScore ?? null } : {}),
+        examPaperQuotas,
+    };
+    return { container, paper, links };
+}
+
+export async function buildTeachWorkbenchPayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachWorkbenchPayload> {
+    const parsed = parseTeachBase(type, doc);
+    const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed);
+    const stats = await statsFor(
+        domainId,
+        type,
+        parsed.id,
+        parsed.pids,
+        parsed.durationMinutes !== null,
+        container.audience.boundStudentCount,
+        parsed.participationMode,
+        !!parsed.config,
+    );
     const payload: TeachWorkbenchPayload = {
-        container: {
-            type,
-            id: idText,
-            rule,
-            title,
-            status: opened.status,
-            beginAt: opened.beginAt,
-            endAt: opened.endAt,
-            durationMinutes,
-            penaltySince: config ? config.settings.late.enabled ? config.settings.late.onTimeAt.toISOString() : null
-                : type === 'homework' ? readOptionalDate(contestDoc.penaltySince, 'penaltySince')?.toISOString() ?? null : null,
-            lockAt: config || type === 'acm' || type === 'oi' ? readOptionalDate(contestDoc.lockAt, 'lockAt')?.toISOString() ?? null : null,
-            audience,
-            owner: { uid: ownerUid, name: nameOf(names, ownerUid) },
-            maintainers: maintainerUids.map((uid) => ({ uid, name: nameOf(names, uid) })),
-            createdAt: id.getTimestamp().toISOString(),
-            schoolShared: shared ? { sharedAt: shared.sharedAt.toISOString(), sharedByName: nameOf(names, shared.sharedBy) } : null,
-            copiedFrom: copied
-                ? { type: copied.type, id: copied.id.toHexString(), title: copied.title, ownerName: nameOf(names, copied.ownerUid) }
-                : null,
-            examPassScore: limits.examPassScore,
-            examAttemptLimit: limits.examAttemptLimit,
-            participationMode,
-            vigilEnabled: entry.vigilEnabled,
-            entryMode: entry.entryMode,
-            links,
-            setPublication: config?.publication ?? null,
-            setPurpose: config?.purpose ?? null,
-            setCodePolicy: config?.settings.codePolicy ?? null,
-            setSummary: config ? summarizeSetSettings(config.settings) : null,
-        },
-        paper: { problems, stages, ...(config && config.settings.codePolicy !== 'acm' ? { revision: config.revision, target: contestDoc.setTargetScore ?? null } : {}), examPaperQuotas: config ? config.settings.draw.enabled ? config.settings.draw.quotas : null : readQuotas(type, contestDoc.examPaperQuotas) },
+        container,
+        paper,
         stats,
         capabilities: {
             canDelete: canDeleteContainer(actor, type, doc),
-            canShare: ownerUid === actor._id || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+            canShare: parsed.ownerUid === actor._id || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
             canGrade: links.grading !== null,
             canManageTeamBatches: canManageTeamBatches(actor),
             isSystemAdmin: actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
@@ -807,22 +934,25 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
         domainId,
         actor._id,
         type,
-        idText,
-        problems.length,
+        parsed.idText,
+        paper.problems.length,
         stats.participantCount,
     );
     return payload;
 }
 
 export async function buildTeachComposePayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachComposePayload> {
-    const [workbench, options] = await Promise.all([
-        buildTeachWorkbenchPayload(domainId, actor, type, doc),
+    const parsed = parseTeachBase(type, doc);
+    const needExamStarted = parsed.config !== null || type === 'exam';
+    const [{ container, paper }, options, examStartedCount] = await Promise.all([
+        loadTeachBase(domainId, actor, type, doc, parsed),
         listKnowledgeMindmapOptions(),
+        needExamStarted ? countStartedParticipants(domainId, parsed.id, parsed.config !== null) : Promise.resolve(0),
     ]);
     return {
-        container: workbench.container,
-        paper: workbench.paper,
-        examStartedCount: workbench.container.setPublication != null || type === 'exam' ? workbench.stats.startedCount ?? 0 : 0,
+        container,
+        paper,
+        examStartedCount,
         knowledgeOptions: options.map((option) => ({ id: option.id, mapId: option.mapId, label: option.label })),
         canCreateObjective: problem.canCreateAllProblemKinds(actor),
     };

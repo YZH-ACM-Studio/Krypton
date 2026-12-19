@@ -41,6 +41,37 @@ export function hideUnavailableExamEvent(
     }
 }
 
+function canBypassEventContestCheck(actor: ExamEventActor): boolean {
+    return isExamInfrastructureAdmin(actor) || actor.hasPerm(PERM.PERM_EDIT_CONTEST);
+}
+
+async function loadContestOwnershipMap(
+    domainId: string,
+    contestIds: ObjectId[],
+): Promise<Map<string, { owner?: number; maintainer?: number[] }>> {
+    const docModel = global.Hydro?.model?.document;
+    if (typeof docModel?.getMulti === 'function') {
+        const docs = await docModel
+            .getMulti(domainId, docModel.TYPE_CONTEST, { docId: { $in: contestIds } })
+            .project<{ docId: ObjectId; owner?: number; maintainer?: number[] }>({ docId: 1, owner: 1, maintainer: 1 })
+            .toArray();
+        return new Map(docs.map((doc) => [doc.docId.toHexString(), doc]));
+    }
+    const map = new Map<string, { owner?: number; maintainer?: number[] }>();
+    await Promise.all(
+        contestIds.map(async (contestId) => {
+            try {
+                const contest = await global.Hydro.model.contest.get(domainId, contestId);
+                map.set(contestId.toHexString(), contest);
+            } catch (error) {
+                if (error instanceof ContestNotFoundError || (error instanceof Error && error.name === 'ContestNotFoundError')) return;
+                throw error;
+            }
+        }),
+    );
+    return map;
+}
+
 async function checkEventManagement(
     domainId: string, event: ExamEventDoc, actor: ExamEventActor, schoolScope?: ReadonlySet<string>,
 ): Promise<void> {
@@ -54,7 +85,7 @@ async function checkEventManagement(
             if (!schoolScope.has(event.schoolId.toHexString())) throw new PermissionError(PERM.PERM_CREATE_EXAM_EVENT);
         } else await assertExamEventSchoolAccess(domainId, event.schoolId, actor);
     }
-    if (event.contestId) {
+    if (event.contestId && !canBypassEventContestCheck(actor)) {
         try {
             await assertExamEventContestAccess(domainId, event.contestId, actor);
         } catch (error) {
@@ -71,17 +102,43 @@ export async function assertCanManageExamEvent(domainId: string, event: ExamEven
 export async function filterManageableExamEvents(
     domainId: string, events: ExamEventDoc[], actor: ExamEventActor, schoolIds?: ObjectId[],
 ): Promise<ExamEventDoc[]> {
-    const scope = schoolIds && new Set(schoolIds.map((id) => id.toHexString()));
-    const visible = await Promise.all(events.map(async (event) => {
-        try {
-            await checkEventManagement(domainId, event, actor, scope);
-            return true;
-        } catch (error) {
-            if (error instanceof PermissionError) return false;
-            throw error;
-        }
-    }));
-    return events.filter((_, index) => visible[index]);
+    if (!events.length) return [];
+    const admin = isExamInfrastructureAdmin(actor);
+    if (!admin && !actor.hasPerm(PERM.PERM_CREATE_EXAM_EVENT)) return [];
+
+    const ownCandidates = events.filter((event) => {
+        if (event.domainId !== domainId) return false;
+        if (!admin && event.ownerUid !== actor._id && !event.collaboratorUids.includes(actor._id)) return false;
+        return true;
+    });
+    if (!ownCandidates.length) return [];
+
+    let prefiltered = ownCandidates;
+    if (!admin) {
+        const resolvedSchoolIds = schoolIds ?? (await resolveExamEventSchoolScope(domainId, actor));
+        const scope = new Set(resolvedSchoolIds.map((id) => id.toHexString()));
+        prefiltered = ownCandidates.filter((event) => scope.has(event.schoolId.toHexString()));
+        if (!prefiltered.length) return [];
+    }
+
+    if (canBypassEventContestCheck(actor)) return prefiltered;
+
+    const uniqueContestMap = new Map<string, ObjectId>();
+    for (const event of prefiltered) {
+        if (event.contestId) uniqueContestMap.set(event.contestId.toHexString(), event.contestId);
+    }
+    if (!uniqueContestMap.size) return prefiltered;
+
+    const contestById = await loadContestOwnershipMap(domainId, [...uniqueContestMap.values()]);
+    return prefiltered.filter((event) => {
+        if (!event.contestId) return true;
+        const contest = contestById.get(event.contestId.toHexString());
+        if (!contest) return true;
+        return (
+            actor.hasPerm(PERM.PERM_EDIT_CONTEST_SELF) &&
+            (contest.owner === actor._id || Boolean(contest.maintainer?.includes(actor._id)))
+        );
+    });
 }
 
 export async function assertExamEventCollaborators(

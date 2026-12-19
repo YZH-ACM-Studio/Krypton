@@ -14,7 +14,7 @@ import {
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { localizeError, localizedErrorText, type LocalizedErrorText, NotFoundError, ValidationError } from '../error';
 import { readProblemSchoolBank } from './teach-fields';
-import { indexPinnedProblems, readPinnedDocIds } from './knowledge-pins';
+import { readPinnedDocIds } from './knowledge-pins';
 import { parseProblemConfigObject } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
 import { parseConfig } from './testdataConfig';
@@ -121,27 +121,47 @@ interface Source {
     nodes: SourceNode[];
 }
 
-interface BuiltNode extends SourceNode {
-    path: string[];
-    preorder: number;
-    children: BuiltNode[];
+interface ValidatedSource {
+    source: Source;
+    byId: Map<string, SourceNode>;
 }
 
-interface IndexedSource {
-    courseId: string;
+interface TreeNode {
+    id: string;
     title: string;
-    hidden: boolean;
-    mapId: string;
-    rootNodeId: string;
-    roots: BuiltNode[];
-    byId: Map<string, BuiltNode>;
-    pinnedByDoc: Map<number, Set<string>>;
+    preorder: number;
+    parent: TreeNode | null;
+    children: TreeNode[];
 }
 
-interface ProblemHit {
-    docId: number;
-    mapId: string | null;
-    nodeIds: Set<string>;
+interface TreeCourse {
+    source: Source;
+    roots: TreeNode[];
+    nodeCount: number;
+}
+
+interface GlobalNodeTarget {
+    courseIndex: number;
+    mapId: string;
+    node: TreeNode | null;
+}
+
+interface GlobalPinTarget {
+    courseIndex: number;
+    node: TreeNode | null;
+}
+
+interface GlobalTreeIndex {
+    courses: TreeCourse[];
+    nodeLookup: Map<string, GlobalNodeTarget[]>;
+    pinsByDoc: Map<number, GlobalPinTarget[]>;
+    allPinnedDocIds: number[];
+    mapOids: ObjectId[];
+}
+
+interface Placement {
+    courseId: string | null;
+    nodePath: string[];
 }
 
 interface BankQuery {
@@ -216,45 +236,116 @@ function compareNodes(left: SourceNode, right: SourceNode): number {
     return left.id < right.id ? -1 : 1;
 }
 
-function indexSource(source: Source): IndexedSource {
-    const byParent = new Map<string | null, SourceNode[]>();
-    const seenIds = new Set<string>();
-    for (const node of source.nodes) {
-        if (seenIds.has(node.id)) throw new TypeError(`teach knowledge duplicate node ${node.id}`);
-        seenIds.add(node.id);
-        const list = byParent.get(node.parentId) ?? [];
-        list.push(node);
-        byParent.set(node.parentId, list);
+function validateSource(source: Source): ValidatedSource {
+    const { nodes } = source;
+    const byId = new Map<string, SourceNode>();
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
+        if (byId.has(node.id)) throw new TypeError(`teach knowledge duplicate node ${node.id}`);
+        byId.set(node.id, node);
+        indexById.set(node.id, i);
     }
-    for (const node of source.nodes) {
-        if (node.parentId !== null && !seenIds.has(node.parentId)) {
+    for (const node of nodes) {
+        if (node.parentId !== null && !byId.has(node.parentId)) {
             throw new TypeError(`teach knowledge parent missing node=${node.id}`);
         }
     }
-    for (const list of byParent.values()) list.sort(compareNodes);
+    const state = new Uint8Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) {
+        if (state[i] === 2) continue;
+        let cur: number | undefined = i;
+        while (cur !== undefined && state[cur] === 0) {
+            state[cur] = 1;
+            const parentId = nodes[cur].parentId;
+            cur = parentId === null ? undefined : indexById.get(parentId);
+        }
+        if (cur !== undefined && state[cur] === 1) {
+            throw new TypeError(`teach knowledge unreachable nodes map=${source.mapId}`);
+        }
+        let mark: number | undefined = i;
+        while (mark !== undefined && state[mark] === 1) {
+            state[mark] = 2;
+            const parentId = nodes[mark].parentId;
+            mark = parentId === null ? undefined : indexById.get(parentId);
+        }
+    }
+    return { source, byId };
+}
 
-    const byId = new Map<string, BuiltNode>();
-    function build(node: SourceNode, prefix: string[]): BuiltNode {
-        const path = [...prefix, node.title];
-        const built: BuiltNode = { ...node, path, preorder: byId.size, children: [] };
-        byId.set(node.id, built);
-        built.children = (byParent.get(node.id) ?? []).map((child) => build(child, path));
-        return built;
+function addToBucket<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+    const bucket = map.get(key);
+    if (bucket) bucket.push(value);
+    else map.set(key, [value]);
+}
+
+function buildGlobalTreeIndex(validated: readonly ValidatedSource[]): GlobalTreeIndex {
+    const courses: TreeCourse[] = [];
+    const nodeLookup = new Map<string, GlobalNodeTarget[]>();
+    const pinsByDoc = new Map<number, GlobalPinTarget[]>();
+    const allPinned = new Set<number>();
+    const mapIdSet = new Set<string>();
+
+    for (let courseIndex = 0; courseIndex < validated.length; courseIndex += 1) {
+        const { source } = validated[courseIndex];
+        mapIdSet.add(source.mapId);
+        addToBucket(nodeLookup, source.rootNodeId, { courseIndex, mapId: source.mapId, node: null });
+        for (const docId of source.pinnedDocIds) {
+            allPinned.add(docId);
+            addToBucket(pinsByDoc, docId, { courseIndex, node: null });
+        }
+        const byParent = new Map<string | null, SourceNode[]>();
+        for (const node of source.nodes) addToBucket(byParent, node.parentId, node);
+        for (const list of byParent.values()) list.sort(compareNodes);
+
+        let preorder = 0;
+        const build = (node: SourceNode, parent: TreeNode | null): TreeNode => {
+            const built: TreeNode = { id: node.id, title: node.title, preorder, parent, children: [] };
+            preorder += 1;
+            addToBucket(nodeLookup, node.id, { courseIndex, mapId: source.mapId, node: built });
+            for (const docId of node.pinnedDocIds) {
+                allPinned.add(docId);
+                addToBucket(pinsByDoc, docId, { courseIndex, node: built });
+            }
+            const children = byParent.get(node.id);
+            if (children) built.children = children.map((child) => build(child, built));
+            return built;
+        };
+        const roots = (byParent.get(null) ?? []).map((node) => build(node, null));
+        courses.push({ source, roots, nodeCount: preorder });
     }
 
-    const roots = (byParent.get(null) ?? []).map((node) => build(node, []));
-    // With unique ids and one parent per node a cycle is unreachable from the roots.
-    if (byId.size !== source.nodes.length) throw new TypeError(`teach knowledge unreachable nodes map=${source.mapId}`);
     return {
-        courseId: source.courseId,
-        title: source.title,
-        hidden: source.hidden,
-        mapId: source.mapId,
-        rootNodeId: source.rootNodeId,
-        roots,
-        byId,
-        pinnedByDoc: indexPinnedProblems(source),
+        courses,
+        nodeLookup,
+        pinsByDoc,
+        allPinnedDocIds: [...allPinned],
+        mapOids: [...mapIdSet].map((id) => new ObjectId(id)),
     };
+}
+
+function computePreorder(entry: ValidatedSource): Map<string, number> {
+    const byParent = new Map<string | null, SourceNode[]>();
+    for (const node of entry.source.nodes) addToBucket(byParent, node.parentId, node);
+    for (const list of byParent.values()) list.sort(compareNodes);
+    const preorder = new Map<string, number>();
+    const visit = (node: SourceNode): void => {
+        preorder.set(node.id, preorder.size);
+        for (const child of byParent.get(node.id) ?? []) visit(child);
+    };
+    for (const root of byParent.get(null) ?? []) visit(root);
+    return preorder;
+}
+
+function pathOfNode(nodeId: string, byId: ReadonlyMap<string, SourceNode>): string[] {
+    const path: string[] = [];
+    let current = byId.get(nodeId);
+    while (current) {
+        path.push(current.title);
+        current = current.parentId === null ? undefined : byId.get(current.parentId);
+    }
+    path.reverse();
+    return path;
 }
 
 function hexOf(value: ObjectId | null | undefined): string | null {
@@ -262,68 +353,81 @@ function hexOf(value: ObjectId | null | undefined): string | null {
     return value.toHexString();
 }
 
-function hitOf(doc: ProblemDoc): ProblemHit {
-    const nodeIds = new Set<string>();
-    for (const id of doc.knowledgeNodeIds ?? []) nodeIds.add(id.toHexString());
-    for (const id of doc.managedAuthoring?.selectedMindmapNodeIds ?? []) nodeIds.add(id.toHexString());
-    return { docId: readDocId(doc), mapId: hexOf(doc.knowledgeMapId), nodeIds };
-}
+function resolvePlacements(docs: readonly ProblemDoc[], validated: readonly ValidatedSource[]): Map<number, Placement> {
+    const placements = new Map<number, Placement>();
+    if (!docs.length || !validated.length) return placements;
 
-function directNodeIds(hit: ProblemHit, source: IndexedSource): Set<string> {
-    // A node can include a problem without a knowledgeMapId.
-    const direct = new Set(source.pinnedByDoc.get(hit.docId));
-    if (hit.mapId === source.mapId) {
-        if (hit.nodeIds.has(source.rootNodeId)) direct.add(source.rootNodeId);
-        for (const id of hit.nodeIds) {
-            if (source.byId.has(id)) direct.add(id);
+    const hits = docs.map((doc) => {
+        const nodeIds: string[] = [];
+        for (const id of doc.knowledgeNodeIds ?? []) nodeIds.push(id.toHexString());
+        for (const id of doc.managedAuthoring?.selectedMindmapNodeIds ?? []) nodeIds.push(id.toHexString());
+        return { docId: readDocId(doc), mapId: hexOf(doc.knowledgeMapId), nodeIds };
+    });
+
+    let unresolved = hits;
+    for (const entry of validated) {
+        if (!unresolved.length) break;
+        const { source, byId } = entry;
+        const unresolvedDocIds = new Set(unresolved.map((hit) => hit.docId));
+        const pinnedNodesByDoc = new Map<number, string[]>();
+        const pinnedRootDocs = new Set<number>();
+        for (const pin of source.pinnedDocIds) {
+            if (unresolvedDocIds.has(pin)) pinnedRootDocs.add(pin);
         }
-    }
-    return direct;
-}
-
-function placement(hit: ProblemHit, sources: readonly IndexedSource[]): { courseId: string | null; nodePath: string[] } {
-    for (const source of sources) {
-        const direct = directNodeIds(hit, source);
-        if (direct.size === 0) continue;
-        let first: BuiltNode | undefined;
-        for (const id of direct) {
-            const node = source.byId.get(id);
-            if (node && (!first || node.preorder < first.preorder)) first = node;
-        }
-        return { courseId: source.courseId, nodePath: first ? [...first.path] : [] };
-    }
-    return { courseId: null, nodePath: [] };
-}
-
-function countCourse(source: IndexedSource, hits: readonly ProblemHit[]): { total: number; counts: Map<string, number> } {
-    const courseDocs = new Set<number>();
-    const perNode = new Map<string, Set<number>>();
-    for (const id of source.byId.keys()) perNode.set(id, new Set());
-    for (const hit of hits) {
-        const direct = directNodeIds(hit, source);
-        if (direct.size === 0) continue;
-        courseDocs.add(hit.docId);
-        for (const id of direct) {
-            let node = source.byId.get(id);
-            while (node) {
-                const docs = perNode.get(node.id)!;
-                if (docs.has(hit.docId)) break;
-                docs.add(hit.docId);
-                node = node.parentId === null ? undefined : source.byId.get(node.parentId);
+        for (const node of source.nodes) {
+            for (const pin of node.pinnedDocIds) {
+                if (unresolvedDocIds.has(pin)) addToBucket(pinnedNodesByDoc, pin, node.id);
             }
         }
+
+        let preorder: Map<string, number> | null = null;
+        const nextUnresolved: typeof hits = [];
+        for (const hit of unresolved) {
+            let matchedRoot = pinnedRootDocs.has(hit.docId);
+            const matchedNodes = new Set<string>(pinnedNodesByDoc.get(hit.docId));
+            if (hit.mapId === source.mapId) {
+                for (const id of hit.nodeIds) {
+                    if (id === source.rootNodeId) matchedRoot = true;
+                    else if (byId.has(id)) matchedNodes.add(id);
+                }
+            }
+            if (!matchedRoot && matchedNodes.size === 0) {
+                nextUnresolved.push(hit);
+                continue;
+            }
+            if (matchedNodes.size === 0) {
+                placements.set(hit.docId, { courseId: source.courseId, nodePath: [] });
+                continue;
+            }
+            if (matchedNodes.size === 1) {
+                const [onlyId] = matchedNodes;
+                placements.set(hit.docId, { courseId: source.courseId, nodePath: pathOfNode(onlyId, byId) });
+                continue;
+            }
+            preorder ??= computePreorder(entry);
+            let bestId: string | null = null;
+            let bestOrder = Number.POSITIVE_INFINITY;
+            for (const id of matchedNodes) {
+                const order = preorder.get(id) ?? Number.POSITIVE_INFINITY;
+                if (order < bestOrder) {
+                    bestOrder = order;
+                    bestId = id;
+                }
+            }
+            placements.set(hit.docId, { courseId: source.courseId, nodePath: bestId ? pathOfNode(bestId, byId) : [] });
+        }
+        unresolved = nextUnresolved;
     }
-    const counts = new Map<string, number>();
-    for (const [id, docs] of perNode) counts.set(id, docs.size);
-    return { total: courseDocs.size, counts };
+
+    return placements;
 }
 
-function renderNodes(nodes: readonly BuiltNode[], counts: Map<string, number>): TeachKnowledgeNode[] {
+function renderTreeNodes(nodes: readonly TreeNode[], counts: Int32Array): TeachKnowledgeNode[] {
     return nodes.map((node) => ({
         id: node.id,
         title: node.title,
-        count: counts.get(node.id) ?? 0,
-        children: renderNodes(node.children, counts),
+        count: counts[node.preorder] ?? 0,
+        children: renderTreeNodes(node.children, counts),
     }));
 }
 
@@ -443,35 +547,46 @@ function parseBankQuery(args: Record<string, unknown>): BankQuery {
     };
 }
 
-function findCourse(sources: readonly IndexedSource[], courseId: string): IndexedSource {
+function findCourse(sources: readonly ValidatedSource[], courseId: string): ValidatedSource {
     const wanted = courseId.toLowerCase();
-    const found = sources.find((source) => source.courseId === wanted);
+    const found = sources.find((entry) => entry.source.courseId === wanted);
     if (!found) invalid('course', localizedErrorText`课程不存在。`);
     return found;
 }
 
-function courseScope(source: IndexedSource, nodeId: string): { ids: string[]; pins: number[] } {
+function courseScope(entry: ValidatedSource, nodeId: string): { ids: string[]; pins: number[] } {
+    const { source, byId } = entry;
     if (nodeId === 'all' || nodeId.toLowerCase() === source.rootNodeId) {
-        return { ids: [source.rootNodeId, ...source.byId.keys()], pins: [...source.pinnedByDoc.keys()] };
+        const pins = new Set<number>(source.pinnedDocIds);
+        for (const node of source.nodes) {
+            for (const pin of node.pinnedDocIds) pins.add(pin);
+        }
+        return { ids: [source.rootNodeId, ...byId.keys()], pins: [...pins] };
     }
-    const node = source.byId.get(nodeId.toLowerCase());
-    if (!node) invalid('node', localizedErrorText`知识点不存在。`);
+    const target = byId.get(nodeId.toLowerCase());
+    if (!target) invalid('node', localizedErrorText`知识点不存在。`);
+    const childrenByParent = new Map<string, SourceNode[]>();
+    for (const node of source.nodes) {
+        if (node.parentId !== null) addToBucket(childrenByParent, node.parentId, node);
+    }
     const ids: string[] = [];
     const pins = new Set<number>();
-    function collect(current: BuiltNode): void {
+    const stack: SourceNode[] = [target];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current) break;
         ids.push(current.id);
         for (const pin of current.pinnedDocIds) pins.add(pin);
-        for (const child of current.children) collect(child);
+        for (const child of childrenByParent.get(current.id) ?? []) stack.push(child);
     }
-    collect(node);
     return { ids, pins: [...pins] };
 }
 
-function courseMembershipFilter(source: IndexedSource, nodeId: string): Filter<ProblemDoc> {
-    const scope = courseScope(source, nodeId);
+function courseMembershipFilter(entry: ValidatedSource, nodeId: string): Filter<ProblemDoc> {
+    const scope = courseScope(entry, nodeId);
     const objectIds = scope.ids.map((id) => new ObjectId(id));
     const selected: Filter<ProblemDoc> = {
-        knowledgeMapId: new ObjectId(source.mapId),
+        knowledgeMapId: new ObjectId(entry.source.mapId),
         $or: [
             { knowledgeNodeIds: { $in: objectIds } },
             { 'managedAuthoring.selectedMindmapNodeIds': { $in: objectIds } },
@@ -480,7 +595,7 @@ function courseMembershipFilter(source: IndexedSource, nodeId: string): Filter<P
     return scope.pins.length ? { $or: [selected, { docId: { $in: scope.pins } }] } : selected;
 }
 
-function listFilter(actor: ProblemAclUser, query: BankQuery, course: IndexedSource | null): Filter<ProblemDoc> {
+function listFilter(actor: ProblemAclUser, query: BankQuery, course: ValidatedSource | null): Filter<ProblemDoc> {
     let filter = baseFilter(actor, query.type, query.kind);
     if (course) filter = withAnd(filter, courseMembershipFilter(course, query.node));
     if (query.source === 'mine') filter = withAnd(filter, { owner: actor._id });
@@ -556,14 +671,15 @@ async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<numbe
 async function itemOf(
     doc: ProblemDoc,
     actor: ProblemAclUser,
-    sources: readonly IndexedSource[],
+    placements: ReadonlyMap<number, Placement>,
     names: ReadonlyMap<number, string>,
 ): Promise<TeachBankItem> {
+    const docId = readDocId(doc);
     const owner = readOwner(doc);
-    const place = placement(hitOf(doc), sources);
+    const place = placements.get(docId) ?? { courseId: null, nodePath: [] };
     const kind = effectiveProblemKind(doc);
     return {
-        docId: readDocId(doc),
+        docId,
         pid: readText(doc.pid, 'pid', String(doc.docId)),
         title: readText(doc.title, 'title', null),
         kind,
@@ -576,7 +692,7 @@ async function itemOf(
         schoolShared: readProblemSchoolBank(doc.schoolBank) !== null,
         ownerName: names.get(owner) ?? '',
         courseId: place.courseId,
-        nodePath: place.nodePath,
+        nodePath: [...place.nodePath],
         rawMax: await judgedRawMaxOf(doc, kind),
     };
 }
@@ -622,22 +738,92 @@ function missingProblem(docId: number): never {
     throw localizeError(new NotFoundError(docId), '{0} not found.', docId);
 }
 
+function treeQueryFilter(actor: ProblemAclUser, type: TeachType, index: GlobalTreeIndex): Filter<ProblemDoc> {
+    const base = baseFilter(actor, type, 'all');
+    if (index.courses.length === 0) return withAnd(base, { docId: { $in: [] } });
+    const mapMatch = index.mapOids.length === 1 ? index.mapOids[0] : { $in: index.mapOids };
+    const linkedClauses: Filter<ProblemDoc>[] = [
+        { knowledgeMapId: mapMatch, knowledgeNodeIds: { $exists: true, $ne: [] } },
+        { knowledgeMapId: mapMatch, 'managedAuthoring.selectedMindmapNodeIds': { $exists: true, $ne: [] } },
+    ];
+    if (index.allPinnedDocIds.length > 0) {
+        linkedClauses.push({ docId: { $in: index.allPinnedDocIds } });
+    }
+    return withAnd(base, { $or: linkedClauses });
+}
+
 export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachKnowledgeTree> {
     const type = teachType(args.type);
-    const sources = (await loadSources()).map((source) => indexSource(source));
-    const docs = await problem.getMulti(domainId, baseFilter(actor, type, 'all'), TREE_PROJECTION).toArray();
-    const hits = docs.map((doc) => hitOf(doc));
+    const validated = (await loadSources()).map((source) => validateSource(source));
+    const index = buildGlobalTreeIndex(validated);
+    const docs = await problem.getMulti(domainId, treeQueryFilter(actor, type, index), TREE_PROJECTION).toArray();
+    const courseCounts = new Int32Array(index.courses.length);
+    const courseSeen = new Int32Array(index.courses.length);
+    const nodeCounts = index.courses.map((course) => new Int32Array(course.nodeCount));
+    const nodeSeen = index.courses.map((course) => new Int32Array(course.nodeCount));
+    const seenDocIds = new Set<number>();
+    let stamp = 0;
+
+    const mark = (courseIndex: number, node: TreeNode | null): void => {
+        if (courseSeen[courseIndex] !== stamp) {
+            courseSeen[courseIndex] = stamp;
+            courseCounts[courseIndex] += 1;
+        }
+        const counts = nodeCounts[courseIndex];
+        const seen = nodeSeen[courseIndex];
+        let current = node;
+        while (current) {
+            if (seen[current.preorder] === stamp) break;
+            seen[current.preorder] = stamp;
+            counts[current.preorder] += 1;
+            current = current.parent;
+        }
+    };
+
+    for (const doc of docs) {
+        const docId = readDocId(doc);
+        if (seenDocIds.has(docId)) continue;
+        seenDocIds.add(docId);
+        stamp += 1;
+
+        const pins = index.pinsByDoc.get(docId);
+        if (pins) {
+            for (const target of pins) mark(target.courseIndex, target.node);
+        }
+
+        const mapId = hexOf(doc.knowledgeMapId);
+        if (mapId !== null) {
+            const attached = doc.knowledgeNodeIds;
+            if (attached) {
+                for (const oid of attached) {
+                    const targets = index.nodeLookup.get(oid.toHexString());
+                    if (!targets) continue;
+                    for (const target of targets) {
+                        if (target.mapId === mapId) mark(target.courseIndex, target.node);
+                    }
+                }
+            }
+            const selected = doc.managedAuthoring?.selectedMindmapNodeIds;
+            if (selected) {
+                for (const oid of selected) {
+                    const targets = index.nodeLookup.get(oid.toHexString());
+                    if (!targets) continue;
+                    for (const target of targets) {
+                        if (target.mapId === mapId) mark(target.courseIndex, target.node);
+                    }
+                }
+            }
+        }
+    }
+
     return {
-        courses: sources.map((source) => {
-            const counted = countCourse(source, hits);
-            return {
-                id: source.courseId,
-                title: source.title,
-                hidden: source.hidden,
-                total: counted.total,
-                nodes: renderNodes(source.roots, counted.counts),
-            };
-        }),
+        courses: index.courses.map((course, courseIndex) => ({
+            id: course.source.courseId,
+            title: course.source.title,
+            hidden: course.source.hidden,
+            total: courseCounts[courseIndex],
+            nodes: renderTreeNodes(course.roots, nodeCounts[courseIndex]),
+        })),
     };
 }
 
@@ -646,9 +832,16 @@ function readTotal(value: unknown): number {
     return value;
 }
 
-async function bankPage(query: BankQuery, total: number, pageDocs: ProblemDoc[], actor: ProblemAclUser, sources: readonly IndexedSource[], names: ReadonlyMap<number, string>): Promise<TeachBankPage> {
+async function bankPage(
+    query: BankQuery,
+    total: number,
+    pageDocs: ProblemDoc[],
+    actor: ProblemAclUser,
+    placements: ReadonlyMap<number, Placement>,
+    names: ReadonlyMap<number, string>,
+): Promise<TeachBankPage> {
     return {
-        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, sources, names))),
+        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, placements, names))),
         page: query.page,
         pageCount: Math.max(1, Math.ceil(total / PAGE_SIZE)),
         total,
@@ -657,16 +850,17 @@ async function bankPage(query: BankQuery, total: number, pageDocs: ProblemDoc[],
 
 export async function teachBankPage(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPage> {
     const query = parseBankQuery(args);
-    const sources = (await loadSources()).map((source) => indexSource(source));
-    const course = query.course === 'all' ? null : findCourse(sources, query.course);
+    const validated = (await loadSources()).map((source) => validateSource(source));
+    const course = query.course === 'all' ? null : findCourse(validated, query.course);
     const filter = listFilter(actor, query, course);
     const skip = (query.page - 1) * PAGE_SIZE;
     const [docs, total] = await Promise.all([
         problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).skip(skip).limit(PAGE_SIZE).toArray(),
         problem.count(domainId, filter),
     ]);
+    const placements = resolvePlacements(docs, validated);
     const names = await ownerNames(domainId, docs);
-    return bankPage(query, readTotal(total), docs, actor, sources, names);
+    return bankPage(query, readTotal(total), docs, actor, placements, names);
 }
 
 export async function teachBankPreview(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPreview> {
@@ -676,13 +870,16 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     if (typeof docIdText === 'string' && !/^[1-9]\d*$/.test(docIdText)) missingProblem(0);
     if (typeof docIdText === 'number' && (!Number.isSafeInteger(docIdText) || docIdText < 1)) missingProblem(docIdText);
     if (!Number.isSafeInteger(docId) || docId < 1) missingProblem(0);
-    const sources = (await loadSources()).map((source) => indexSource(source));
     const doc = await problem.getMulti(domainId, withAnd(baseFilter(actor, type, 'all'), { docId }), PREVIEW_PROJECTION).limit(1).next();
     if (!doc) missingProblem(docId);
-    const names = await ownerNames(domainId, [doc]);
+    const [validated, names] = await Promise.all([
+        loadSources().then((list) => list.map((source) => validateSource(source))),
+        ownerNames(domainId, [doc]),
+    ]);
+    const placements = resolvePlacements([doc], validated);
     const kind = effectiveProblemKind(doc);
     return {
-        item: await itemOf(doc, actor, sources, names),
+        item: await itemOf(doc, actor, placements, names),
         content: readContent(doc),
         objective: objectiveOf(kind, doc.config),
         limits: limitsOf(doc.config),

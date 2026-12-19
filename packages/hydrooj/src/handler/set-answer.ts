@@ -155,7 +155,7 @@ class SetRoundSaveHandler extends SetRoundHandler {
         const { loaded, round, saved } = result;
         await withSetParticipantBoundary(loaded.domainId, tid, participantKey(loaded.uid, loaded.contestTeamId), async () => {
             await persistProjection(loaded, round._id);
-            const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId);
+            const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, { includeJournalAndResult: false });
             // A retry acknowledges its own round, never a newer round's answers.
             const matchingDrafts = state.round?._id.equals(round._id)
                 && Object.entries(saved.versions).every(([pid, version]) => state.answers.find((answer) => answer.pid === Number(pid))?.version === version);
@@ -167,7 +167,9 @@ class SetRoundSaveHandler extends SetRoundHandler {
 class SetRoundAnswersHandler extends SetRoundHandler {
     async get() {
         return this.run(false, async (loaded) => {
-            this.response.body = setAnswerResponse(await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId));
+            this.response.body = setAnswerResponse(
+                await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, { includeJournalAndResult: false }),
+            );
         });
     }
 }

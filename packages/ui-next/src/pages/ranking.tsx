@@ -1,5 +1,5 @@
 import { isRecord } from '@hydrooj/common';
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import type { ActivityRankingPage } from '@hydrooj/common/activity-ranking';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
@@ -13,11 +13,14 @@ import { Page, PageHeader, Toolbar } from '@/components/ui/page';
 import { SimpleSelect } from '@/components/ui/select';
 import { Pagination } from '@/components/ui/pagination';
 import { Panel } from '@/components/ui/panel';
-import { MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { formatPlainTextSummary, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { ActivityRanking, RankCell, rankingStudentColumn, type RankingStudentDict, RankingTabs } from './ranking-activity';
 import { rankingShowsExternalRatingColumns } from './ranking-external-rating';
+
+const LazyMarkdownView = lazy(() =>
+  import('@/components/markdown-renderer').then((m) => ({ default: m.MarkdownView })),
+);
 
 type ExternalRatingSiteId = 'codeforces' | 'nowcoder';
 
@@ -388,7 +391,9 @@ title={filtered ? '没有匹配的用户' : '暂无排名数据'}
           </DialogHeader>
           <DialogBody>
             {bioUser?.bio ? (
-              <MarkdownView content={bioUser.bio} preferredLang={bs.locale} />
+              <Suspense fallback={<p className="text-sm text-fg-muted">加载简介中…</p>}>
+                <LazyMarkdownView content={bioUser.bio} preferredLang={bs.locale} />
+              </Suspense>
             ) : (
               <p className="text-sm text-fg-muted">该用户暂无简介</p>
             )}

@@ -90,6 +90,7 @@ interface RenderOptions {
   calendar?: ContestRow[];
   setsStatus?: number;
   recent?: Array<{ docId: string; title: string }>;
+  bulletin?: string;
 }
 
 function homework(
@@ -246,7 +247,7 @@ function makeBootstrap(options: RenderOptions): KryptonBootstrap {
     generatedAt: options.generatedAt ?? NOW_ISO,
     user: makeUser(options),
     domain: {
-      id: 'system', name: DOMAIN, bulletin: '', avatar: '',
+      id: 'system', name: DOMAIN, bulletin: options.bulletin ?? '', avatar: '',
     },
     urls: { ...URLS, training: options.setsUrl ?? URLS.training },
     udict: {},
@@ -767,17 +768,18 @@ describe('student home page', () => {
         sets: [],
         calendar: [],
       });
-      expect(screen.getByRole('heading', { level: 1, name: DOMAIN })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { level: 1, name: DOMAIN })).toBeInTheDocument();
       expect(words(document.body.textContent)).toContain(`${greeting}，${STUDENT_NAME}`);
     }
   });
 
-  it('says midday at eleven shanghai time', () => {
+  it('says midday at eleven shanghai time', async () => {
     renderHome({
       generatedAt: '2026-10-21T03:00:00.000Z',
       sets: [],
       calendar: [],
     });
+    expect(await screen.findByRole('heading', { level: 1, name: DOMAIN })).toBeInTheDocument();
     expect(words(document.body.textContent)).toContain(`中午好，${STUDENT_NAME}`);
     expect(words(document.body.textContent)).not.toMatch(/上午好|下午好|晚上好/);
   });
@@ -841,13 +843,30 @@ describe('student home page', () => {
     expect(labels[4]).not.toContain('周四开考');
   });
 
-  it('keeps only five recent problems', () => {
+  it('keeps only five recent problems', async () => {
     const recent = [1, 2, 3, 4, 5, 6].map((index) => ({ docId: `P100${index}`, title: `题目${index}` }));
     renderHome({ sets: [], calendar: [], recent });
-    for (const index of [1, 2, 3, 4, 5]) {
+    expect(await screen.findByRole('link', { name: 'P1001. 题目1' })).toBeInTheDocument();
+    for (const index of [2, 3, 4, 5]) {
       expect(screen.getByRole('link', { name: `P100${index}. 题目${index}` })).toBeInTheDocument();
     }
     expect(screen.queryByRole('link', { name: 'P1006. 题目6' })).toBeNull();
+  });
+
+  it('lazy-loads domain bulletin markdown on student and admin homepages when bulletin is non-empty', async () => {
+    renderHome({ sets: [], calendar: [], bulletin: '**学生公告**内容' });
+    expect(await screen.findByText('学生公告')).toBeInTheDocument();
+
+    cleanup();
+    vi.unstubAllGlobals();
+    renderHome({
+      role: 'root',
+      priv: PRIV.PRIV_EDIT_SYSTEM,
+      canTeach: true,
+      name: '管理员',
+      bulletin: '**域维护**通知',
+    });
+    expect(await screen.findByText('域维护')).toBeInTheDocument();
   });
 
   it('keeps the week strip when the set request fails', async () => {

@@ -1,9 +1,8 @@
 import { isRecord } from '@hydrooj/common';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowRight, Calendar, Compass, MessageSquare } from 'lucide-react';
 import { AnnouncementHomeBlock } from '@/components/announcement-home-block';
 import { CollectHomeBlock } from '@/components/collect-home-block';
-import { MarkdownView } from '@/components/markdown-renderer';
 import { Alert } from '@/components/ui/alert';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -28,6 +27,10 @@ import {
   type RowView,
 } from '@/pages/problem-sets/model';
 import { getJson } from '@/pages/teach/api';
+
+const LazyMarkdownView = lazy(() =>
+  import('@/components/markdown-renderer').then((m) => ({ default: m.MarkdownView })),
+);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -838,7 +841,9 @@ export function StudentHomePage() {
       <AnnouncementHomeBlock />
       {bs.domain.bulletin ? (
         <div className="max-w-prose text-sm text-fg-muted">
-          <MarkdownView content={bs.domain.bulletin} />
+          <Suspense fallback={null}>
+            <LazyMarkdownView content={bs.domain.bulletin} />
+          </Suspense>
         </div>
       ) : null}
     </Page>

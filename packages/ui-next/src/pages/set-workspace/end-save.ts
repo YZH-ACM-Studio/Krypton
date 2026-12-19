@@ -22,13 +22,43 @@ function key(ws: SetWorkspace, owner: DraftOwner): string {
   return `set-end-save:${codeDraftScope(ws, owner)}`;
 }
 
+const END_SAVE_DEBOUNCE_MS = 350;
+
 // Keep failed writes visible to manual retries and the deadline timer in this tab.
 const unsynced = new Map<string, { rows: EndCodeDraft[]; readError?: unknown }>();
+// Mirror last-seen serialized sessionStorage per scope so warm reads avoid JSON.parse on every edit.
+const mirror = new Map<string, { raw: string | null; rows: EndCodeDraft[] }>();
 type CacheWarning = (cause: unknown) => void;
+type FlushErrorMode = 'throw' | 'callback' | 'background';
 
-function storedDrafts(scope: string): EndCodeDraft[] {
-  const raw = sessionStorage.getItem(scope);
-  if (raw === null) return [];
+interface PendingEndCode {
+  pid: number;
+  code: string;
+  lang: string;
+  onError?: CacheWarning;
+}
+
+interface PendingScopeBatch {
+  timer: ReturnType<typeof setTimeout> | null;
+  edits: Map<number, PendingEndCode>;
+}
+
+const pendingScopes = new Map<string, PendingScopeBatch>();
+let unloadListenersInstalled = false;
+
+function ensureUnloadListeners(): void {
+  if (unloadListenersInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  unloadListenersInstalled = true;
+  const flushAll = () => {
+    for (const scopeKey of Array.from(pendingScopes.keys())) {
+      flushScope(scopeKey, undefined, 'background');
+    }
+  };
+  window.addEventListener('pagehide', flushAll);
+  window.addEventListener('beforeunload', flushAll);
+}
+
+function parseStoredDrafts(raw: string): EndCodeDraft[] {
   const value: unknown = JSON.parse(raw);
   if (!Array.isArray(value)) throw new Error('结束前代码草稿格式无效。');
   return value.map((row: unknown) => {
@@ -49,8 +79,20 @@ function storedDrafts(scope: string): EndCodeDraft[] {
   });
 }
 
-export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, warn?: CacheWarning): EndCodeDraft[] {
-  const scope = key(ws, owner);
+function storedDrafts(scope: string): EndCodeDraft[] {
+  const raw = sessionStorage.getItem(scope);
+  const cached = mirror.get(scope);
+  if (cached && cached.raw === raw) return cached.rows.slice();
+  if (raw === null) {
+    mirror.set(scope, { raw: null, rows: [] });
+    return [];
+  }
+  const rows = parseStoredDrafts(raw);
+  mirror.set(scope, { raw, rows: rows.slice() });
+  return rows;
+}
+
+function readRawEndCodeDrafts(scope: string, warn?: CacheWarning): EndCodeDraft[] {
   const local = unsynced.get(scope);
   if (local) {
     if ('readError' in local) warn?.(local.readError);
@@ -59,6 +101,7 @@ export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, warn?: Ca
   try {
     return storedDrafts(scope);
   } catch (cause) {
+    mirror.delete(scope);
     if (!warn) throw cause;
     warn(cause);
     // Leave unreadable drafts untouched. Keep new operations in this tab until reload.
@@ -68,19 +111,137 @@ export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, warn?: Ca
   }
 }
 
+function reportFlushError(edits: readonly PendingEndCode[], cause: unknown, mode: FlushErrorMode): void {
+  if (mode === 'throw') throw cause;
+  let handled = false;
+  for (const edit of edits) {
+    if (edit.onError) {
+      edit.onError(cause);
+      handled = true;
+    }
+  }
+  if (handled) return;
+  if (mode === 'background') {
+    console.error('Failed to flush end-save code drafts', { cause });
+    return;
+  }
+  throw cause;
+}
+
+function flushScope(scopeKey: string, warn: CacheWarning | undefined, mode: FlushErrorMode): EndCodeDraft[] | null {
+  const batch = pendingScopes.get(scopeKey);
+  if (!batch) return null;
+  if (batch.timer !== null) {
+    clearTimeout(batch.timer);
+    batch.timer = null;
+  }
+  const edits = Array.from(batch.edits.values());
+  pendingScopes.delete(scopeKey);
+  if (edits.length === 0) return null;
+
+  let rows: EndCodeDraft[];
+  try {
+    rows = readRawEndCodeDrafts(scopeKey, warn);
+  } catch (cause) {
+    reportFlushError(edits, cause, mode);
+    return null;
+  }
+
+  const byPid = new Map<number, EndCodeDraft>();
+  for (const row of rows) byPid.set(row.pid, row);
+  let changed = false;
+  for (const edit of edits) {
+    const prior = byPid.get(edit.pid);
+    if (prior && prior.code === edit.code && prior.lang === edit.lang) continue;
+    byPid.set(edit.pid, {
+      pid: edit.pid,
+      code: edit.code,
+      lang: edit.lang,
+      autoSaveId: createRequestId(),
+    });
+    changed = true;
+  }
+  const nextRows = Array.from(byPid.values());
+  if (!changed && !unsynced.has(scopeKey)) return nextRows;
+  try {
+    writeDrafts(scopeKey, nextRows, warn);
+  } catch (cause) {
+    reportFlushError(edits, cause, mode);
+    return null;
+  }
+  return nextRows;
+}
+
+function resolvePendingScope(scope: string): string | null {
+  if (pendingScopes.has(scope)) return scope;
+  if (!scope.startsWith('set-end-save:')) {
+    const prefixed = `set-end-save:${scope}`;
+    if (pendingScopes.has(prefixed)) return prefixed;
+  }
+  return null;
+}
+
+export function flushEndCodeDrafts(scope?: string): void {
+  if (scope !== undefined) {
+    const target = resolvePendingScope(scope);
+    if (target) flushScope(target, undefined, 'callback');
+    return;
+  }
+  for (const scopeKey of Array.from(pendingScopes.keys())) {
+    flushScope(scopeKey, undefined, 'callback');
+  }
+}
+
+export function scheduleRememberEndCode(
+  ws: SetWorkspace,
+  owner: DraftOwner,
+  pid: number,
+  code: string,
+  lang: string,
+  onError?: CacheWarning,
+): void {
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
+  ensureUnloadListeners();
+  const scope = key(ws, owner);
+  let batch = pendingScopes.get(scope);
+  if (!batch) {
+    batch = { timer: null, edits: new Map() };
+    pendingScopes.set(scope, batch);
+  }
+  batch.edits.set(pid, { pid, code, lang, onError });
+  if (batch.timer !== null) clearTimeout(batch.timer);
+  batch.timer = setTimeout(() => {
+    flushScope(scope, undefined, 'background');
+  }, END_SAVE_DEBOUNCE_MS);
+}
+
+export function readEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, warn?: CacheWarning): EndCodeDraft[] {
+  const scope = key(ws, owner);
+  const flushed = flushScope(scope, warn, 'throw');
+  if (flushed) return flushed;
+  return readRawEndCodeDrafts(scope, warn);
+}
+
 function writeDrafts(scope: string, rows: EndCodeDraft[], warn?: CacheWarning) {
   const local = unsynced.get(scope);
   if (local && 'readError' in local) {
-    local.rows = rows;
+    local.rows = rows.slice();
     if (!warn) throw local.readError;
     return;
   }
   try {
-    if (rows.length) sessionStorage.setItem(scope, JSON.stringify(rows));
-    else sessionStorage.removeItem(scope);
+    if (rows.length) {
+      const raw = JSON.stringify(rows);
+      sessionStorage.setItem(scope, raw);
+      mirror.set(scope, { raw, rows: rows.slice() });
+    } else {
+      sessionStorage.removeItem(scope);
+      mirror.set(scope, { raw: null, rows: [] });
+    }
     unsynced.delete(scope);
   } catch (cause) {
-    unsynced.set(scope, { rows });
+    unsynced.set(scope, { rows: rows.slice() });
+    mirror.delete(scope);
     if (!warn) throw cause;
     warn(cause);
   }

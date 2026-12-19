@@ -1,11 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acknowledgeCodeSubmission,
+  codeDraftScope,
   endSaveDue,
+  flushEndCodeDrafts,
   readEndCodeDrafts,
   rememberCodeSubmission,
   rememberEndCode,
   saveEndCodeDrafts,
+  scheduleRememberEndCode,
 } from '../../src/pages/set-workspace/end-save';
 import type { SetWorkspace } from '../../src/pages/set-workspace/model';
 
@@ -78,7 +81,15 @@ function workspace(): SetWorkspace {
     },
   };
 }
-beforeEach(() => sessionStorage.clear());
+beforeEach(() => {
+  flushEndCodeDrafts();
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  flushEndCodeDrafts();
+  vi.useRealTimers();
+});
 
 describe('optional end-of-round code saving', () => {
   it('uses the personal deadline, excludes the deadline itself and does nothing when disabled', () => {
@@ -202,5 +213,73 @@ describe('optional end-of-round code saving', () => {
     expect(readEndCodeDrafts(ws, otherAccount)[0].code).toBe('second');
     expect(readEndCodeDrafts(ws, otherDomain)[0].code).toBe('third');
     expect(sessionStorage.getItem(legacy)).toContain('old-id');
+  });
+
+  it('batches rapid keystrokes with a 350ms debounce and avoids redundant JSON.parse via in-memory mirror', () => {
+    vi.useFakeTimers();
+    const ws = workspace();
+    ws.officialRound!.id = 'debounced-round';
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const parseSpy = vi.spyOn(JSON, 'parse');
+
+    scheduleRememberEndCode(ws, owner, 1, 'a', 'cc');
+    scheduleRememberEndCode(ws, owner, 1, 'ab', 'cc');
+    scheduleRememberEndCode(ws, owner, 1, 'abc', 'cc');
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(349);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    parseSpy.mockClear();
+    expect(readEndCodeDrafts(ws, owner)).toHaveLength(1);
+    expect(readEndCodeDrafts(ws, owner)[0]?.code).toBe('abc');
+    expect(parseSpy).not.toHaveBeenCalled();
+  });
+
+  it('flushes pending debounced edits synchronously before manual submit, deadline save, or pagehide', async () => {
+    vi.useFakeTimers();
+    const ws = workspace();
+    ws.officialRound!.id = 'flush-consistency-round';
+
+    scheduleRememberEndCode(ws, owner, 1, 'latest-before-submit', 'cc');
+    const manualId = rememberCodeSubmission(ws, owner, 1, 'latest-before-submit', 'cc');
+    const post = vi.fn().mockResolvedValue({ rid: 'record-flush-1' });
+    await saveEndCodeDrafts(ws, owner, post);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]?.[1]).toEqual({
+      code: 'latest-before-submit',
+      lang: 'cc',
+      roundId: 'flush-consistency-round',
+      autoSaveId: manualId,
+    });
+    expect(readEndCodeDrafts(ws, owner)).toEqual([]);
+
+    scheduleRememberEndCode(ws, owner, 1, 'before-pagehide', 'cc');
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    window.dispatchEvent(new Event('pagehide'));
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(readEndCodeDrafts(ws, owner)[0]?.code).toBe('before-pagehide');
+
+    scheduleRememberEndCode(ws, owner, 1, 'scoped-flush', 'cc');
+    flushEndCodeDrafts(codeDraftScope(ws, owner));
+    expect(readEndCodeDrafts(ws, owner)[0]?.code).toBe('scoped-flush');
+  });
+
+  it('preserves corrupted sessionStorage isolation when flushing debounced edits', () => {
+    vi.useFakeTimers();
+    const ws = workspace();
+    ws.officialRound!.id = 'corrupt-debounce-round';
+    const scopeKey = `set-end-save:${codeDraftScope(ws, owner)}`;
+    sessionStorage.setItem(scopeKey, 'corrupt');
+
+    const onError = vi.fn();
+    scheduleRememberEndCode(ws, owner, 1, 'new-code', 'cc', onError);
+    vi.advanceTimersByTime(350);
+
+    expect(onError).toHaveBeenCalledWith(expect.any(SyntaxError));
+    expect(sessionStorage.getItem(scopeKey)).toBe('corrupt');
   });
 });

@@ -346,6 +346,63 @@ function fullScoreText(fullScore: number | null): string {
   return fullScore === null ? '满分不确定' : `满分 ${fullScore}`;
 }
 
+const ADVANCED_DIRTY_ERROR = '请先保存高级设置，再保存基本信息。';
+
+function cloneSettingsDraft(draft: SettingsDraft): SettingsDraft {
+  return {
+    ...draft,
+    time: { ...draft.time },
+    maintainer: draft.maintainer.slice(),
+  };
+}
+
+function draftFieldEqual<K extends keyof SettingsDraft>(left: SettingsDraft, right: SettingsDraft, key: K): boolean {
+  return JSON.stringify(comparableSettings(left)[key]) === JSON.stringify(comparableSettings(right)[key]);
+}
+
+function copyDraftField<K extends keyof SettingsDraft>(target: SettingsDraft, source: SettingsDraft, key: K): void {
+  if (key === 'time') target.time = { ...source.time };
+  else if (key === 'maintainer') target.maintainer = source.maintainer.slice();
+  else target[key] = source[key];
+}
+
+function mergeRefreshedBase(
+  current: SettingsDraft,
+  prevBase: SettingsDraft,
+  nextBase: SettingsDraft,
+  submitted: SettingsDraft | null,
+): SettingsDraft {
+  let changed = false;
+  const next = cloneSettingsDraft(current);
+  for (const key of DRAFT_KEYS) {
+    if (key === 'time') {
+      const timeFields = ['beginDate', 'beginTime', 'endDate', 'endTime', 'personalMinutes'] as const;
+      const mergedTime: TimeWindowValue = { ...current.time };
+      let timeChanged = false;
+      for (const part of timeFields) {
+        const cleanFromBase = current.time[part] === prevBase.time[part];
+        const cleanFromSubmit = submitted !== null && current.time[part] === submitted.time[part];
+        if ((cleanFromBase || cleanFromSubmit) && mergedTime[part] !== nextBase.time[part]) {
+          mergedTime[part] = nextBase.time[part];
+          timeChanged = true;
+        }
+      }
+      if (timeChanged) {
+        next.time = mergedTime;
+        changed = true;
+      }
+      continue;
+    }
+    const cleanFromBase = draftFieldEqual(current, prevBase, key);
+    const cleanFromSubmit = submitted !== null && draftFieldEqual(current, submitted, key);
+    if ((cleanFromBase || cleanFromSubmit) && JSON.stringify(current[key]) !== JSON.stringify(nextBase[key])) {
+      copyDraftField(next, nextBase, key);
+      changed = true;
+    }
+  }
+  return changed ? next : current;
+}
+
 function SettingsContestForm({
   payload,
   kind,
@@ -358,7 +415,11 @@ function SettingsContestForm({
   const configured = payload.container.setPublication != null;
   const [advancedDirty, setAdvancedDirty] = useState(false);
   const base = useMemo(() => draftFromState(snapshot.state, configured), [snapshot, configured]);
-  const [draft, setDraft] = useState(base);
+  const [draft, setDraft] = useState<SettingsDraft>(() => cloneSettingsDraft(base));
+  const baselineRef = useRef<SettingsDraft>(base);
+  const [committedSave, setCommittedSave] = useState<{ id: number; submitted: SettingsDraft } | null>(null);
+  const commitSeqRef = useRef(0);
+  const appliedCommitIdRef = useRef(0);
   const [showErrors, setShowErrors] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -381,6 +442,26 @@ function SettingsContestForm({
   const practiceOn = draft.allowPostContestPractice !== false && draft.allowPostContestSubmit !== false;
   const passEntered = textFilled(draft.passText);
   const ruleChoices = kind === 'oi' ? oiRuleChoices(snapshot.state.rule) : [];
+
+  useEffect(() => {
+    const prevBase = baselineRef.current;
+    const baseChanged = prevBase !== base;
+    const activeCommit = committedSave && committedSave.id > appliedCommitIdRef.current ? committedSave : null;
+    if (!baseChanged && !activeCommit) return;
+    if (baseChanged) baselineRef.current = base;
+    if (activeCommit) {
+      appliedCommitIdRef.current = activeCommit.id;
+      setCommittedSave((current) => (current?.id === activeCommit.id ? null : current));
+    }
+    const submitted = activeCommit ? activeCommit.submitted : null;
+    setDraft((current) => mergeRefreshedBase(current, prevBase, base, submitted));
+  }, [base, committedSave]);
+
+  useEffect(() => {
+    if (!advancedDirty) {
+      setSaveError((current) => (current === ADVANCED_DIRTY_ERROR ? null : current));
+    }
+  }, [advancedDirty]);
 
   useEffect(() => {
     setTabDirty('settings', dirtyCount > 0 || advancedDirty);
@@ -419,14 +500,15 @@ function SettingsContestForm({
   }
 
   function discard(): void {
-    setDraft(base);
+    setCommittedSave(null);
+    setDraft(cloneSettingsDraft(base));
     setShowErrors(false);
     setSaveError(null);
   }
 
   async function onSave(): Promise<void> {
     if (advancedDirty) {
-      setSaveError('请先保存高级设置，再保存基本信息。');
+      setSaveError(ADVANCED_DIRTY_ERROR);
       return;
     }
     const errors = fieldErrorsOf(draft, kind, fullScore);
@@ -440,8 +522,9 @@ function SettingsContestForm({
     setSaveError(null);
     setShowErrors(false);
     try {
-      const patch = settingsPatch(base, draft, kind, fullScore);
-      await save((latest) => {
+      const submitted = cloneSettingsDraft(draft);
+      const patch = settingsPatch(base, submitted, kind, fullScore);
+      const outcome = await save((latest) => {
         if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
         const setConfigContest = configured || latest.value.state.rule === 'contest';
         const body = contestFormBody({
@@ -454,6 +537,10 @@ function SettingsContestForm({
         }
         return body;
       });
+      if (!outcome.refreshError) {
+        commitSeqRef.current += 1;
+        setCommittedSave({ id: commitSeqRef.current, submitted });
+      }
       toast.success('已保存');
     } catch (error) {
       console.error('teach contest settings save failed', { id: payload.container.id, error });
@@ -682,12 +769,11 @@ export function SettingsContestTab({ payload }: SettingsContestTabProps): ReactE
     });
     return contestSettingsFallback(payload, '这份题目集的类型和赛制对不上，不能在这里改设置。');
   }
-  let base: SettingsDraft;
   try {
-    base = draftFromState(legacy.snapshot.value.state, payload.container.setPublication != null);
+    draftFromState(legacy.snapshot.value.state, payload.container.setPublication != null);
   } catch (error) {
     console.error('teach contest settings snapshot rejected', { id: payload.container.id, error });
     return contestSettingsFallback(payload, '这份比赛的时间或成绩设置读不出来，不能改设置。');
   }
-  return <SettingsContestForm key={JSON.stringify(base)} payload={payload} kind={kind} snapshot={legacy.snapshot.value} />;
+  return <SettingsContestForm key={payload.container.id} payload={payload} kind={kind} snapshot={legacy.snapshot.value} />;
 }

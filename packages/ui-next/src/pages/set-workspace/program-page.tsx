@@ -1,5 +1,12 @@
 import { isRecord, paperAward } from '@hydrooj/common';
-import { rememberEndCode, rememberCodeSubmission, acknowledgeCodeSubmission, codeDraftScope } from './end-save';
+import {
+  acknowledgeCodeSubmission,
+  codeDraftScope,
+  flushEndCodeDrafts,
+  rememberCodeSubmission,
+  rememberEndCode,
+  scheduleRememberEndCode,
+} from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
 import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, validateSaveItems } from './answers';
@@ -57,6 +64,9 @@ const GRADE_SHAPE = '判分返回的数据格式不对。';
 const VERIFY_STILL_JUDGING = '还在评测，稍后在详情里查看。';
 const VERIFY_ROW_LIMIT = 5;
 const COLUMN_COLLAPSED = '1';
+const LOCAL_CODE_SAVE_DEBOUNCE_MS = 300;
+const EMPTY_STRUCTURED_CONFIG: Record<string, unknown> = Object.freeze({});
+const EMPTY_REGION_IDS: string[] = [];
 
 interface LangOption {
   value: string;
@@ -107,7 +117,7 @@ function writeStorage(key: string, value: string | null): void {
 }
 
 function readConfig(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) return {};
+  if (!isRecord(value)) return EMPTY_STRUCTURED_CONFIG;
   return value;
 }
 
@@ -381,7 +391,7 @@ function StatementHistorySplit({ statement, history }: { statement: ReactNode; h
   );
 }
 
-function SubmissionHistory({
+function SubmissionHistoryImpl({
   url,
   pid,
   detailTemplate,
@@ -476,6 +486,8 @@ function SubmissionHistory({
     </div>
   );
 }
+
+const SubmissionHistory = memo(SubmissionHistoryImpl);
 
 function fillToken(template: string, token: string, value: string): string {
   if (!template.includes(token)) throw new TypeError(`地址缺少 ${token}`);
@@ -823,17 +835,25 @@ function ProgramProblemPageImpl({
   const bs = useBootstrap();
   const preferredMarkdown = bs.locale.startsWith('zh') ? 'zh' : 'en';
   const problem = problems.get(item.pid) ?? null;
-  const face = problem ? faceFromProblem(problem) : null;
-  const config = face?.config ?? {};
-  const available = languageOptions(config, langRange, Boolean(ws.practice));
-  const options = ws.practice ? available.filter(({ value }) => Object.hasOwn(langRange, value)) : available;
-  const optionKey = options.map((option) => option.value).join('\0');
+  const face = useMemo(() => (problem ? faceFromProblem(problem) : null), [problem]);
+  const config = face?.config ?? EMPTY_STRUCTURED_CONFIG;
+  const options = useMemo(() => {
+    const available = languageOptions(config, langRange, Boolean(ws.practice));
+    if (!ws.practice) return available;
+    const allowed = new Set(Object.keys(langRange));
+    return available.filter(({ value }) => allowed.has(value));
+  }, [config, langRange, ws.practice]);
+  const langIds = useMemo(() => options.map((option) => option.value), [options]);
+  const optionKey = useMemo(() => langIds.join('\0'), [langIds]);
   const located = locateItem(ws, item.pid);
   const structured = isStructuredKind(item.kind);
   const practiceKey = ws.practice && ws.urls.submit
     ? `set-practice:${JSON.stringify([bs.domain.id, bs.user.id, fillToken(ws.urls.submit, '__PID__', String(item.pid)), ws.practice.paperKey])}` : null;
-  const surface = structured ? readSurface(config) : null;
-  const regionIds = surface?.flatMap((segment) => segment.type === 'region' ? [segment.id] : []) ?? [];
+  const surface = useMemo(() => (structured ? readSurface(config) : null), [structured, config]);
+  const regionIds = useMemo(
+    () => surface?.flatMap((segment) => (segment.type === 'region' ? [segment.id] : [])) ?? EMPTY_REGION_IDS,
+    [surface],
+  );
   function readCode() {
     if (practiceKey) return structured ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, sessionStorage.getItem(`${practiceKey}/${id}`) ?? '']))) : '';
     return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(`ws-code:${draftKey}`) ?? '');
@@ -909,15 +929,62 @@ function ProgramProblemPageImpl({
   const interactionRef = useRef(interaction);
   interactionRef.current = interaction;
 
-  if (!practiceKey && item.kind === 'programming' && lang) {
+  useEffect(() => {
+    if (practiceKey || item.kind !== 'programming' || !lang) return;
     try {
       if (localStorage.getItem('krypton:ide-lang') !== lang) localStorage.setItem('krypton:ide-lang', lang);
     } catch (cause) {
       console.error('Failed to store editor language', cause);
     }
-  }
+  }, [practiceKey, item.kind, lang]);
+
+  const localSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localSaveCooldownRef = useRef(false);
+  const pendingLocalSaveRef = useRef<{ key: string; value: string; tid: string; pid: number } | null>(null);
+
+  const writeLocalCodeDraft = useCallback((entry: { key: string; value: string; tid: string; pid: number }) => {
+    try {
+      localStorage.setItem(entry.key, entry.value);
+    } catch (cause) {
+      console.error('Failed to store code draft', { tid: entry.tid, pid: entry.pid, cause });
+      if (mounted.current) setError('代码草稿无法保存在本机。');
+    }
+  }, []);
+
+  const flushLocalCodeDraft = useCallback(() => {
+    if (localSaveTimerRef.current !== null) {
+      clearTimeout(localSaveTimerRef.current);
+      localSaveTimerRef.current = null;
+    }
+    localSaveCooldownRef.current = false;
+    const pending = pendingLocalSaveRef.current;
+    if (!pending) return;
+    pendingLocalSaveRef.current = null;
+    writeLocalCodeDraft(pending);
+  }, [writeLocalCodeDraft]);
+
+  const scheduleLocalCodeDraft = useCallback((entry: { key: string; value: string; tid: string; pid: number }) => {
+    const onTimer = () => {
+      localSaveTimerRef.current = null;
+      localSaveCooldownRef.current = false;
+      const pending = pendingLocalSaveRef.current;
+      if (!pending) return;
+      pendingLocalSaveRef.current = null;
+      writeLocalCodeDraft(pending);
+    };
+    if (!localSaveCooldownRef.current) {
+      localSaveCooldownRef.current = true;
+      writeLocalCodeDraft(entry);
+      localSaveTimerRef.current = setTimeout(onTimer, LOCAL_CODE_SAVE_DEBOUNCE_MS);
+      return;
+    }
+    pendingLocalSaveRef.current = entry;
+    if (localSaveTimerRef.current !== null) clearTimeout(localSaveTimerRef.current);
+    localSaveTimerRef.current = setTimeout(onTimer, LOCAL_CODE_SAVE_DEBOUNCE_MS);
+  }, [writeLocalCodeDraft]);
 
   useLayoutEffect(() => {
+    flushLocalCodeDraft();
     countedRid.current = null;
     settledRid.current = null;
     savedTextRef.current = null;
@@ -933,17 +1000,27 @@ function ProgramProblemPageImpl({
     setDeferred(false);
     setError('');
     setCacheWarning('');
-    setVerifyAttempts([]);
-    setRegionGrades({});
+    setVerifyAttempts((current) => (current.length === 0 ? current : []));
+    setRegionGrades((current) => (Object.keys(current).length === 0 ? current : {}));
     regionStamp.current = {};
-  }, [draftKey, item.submits, optionKey, memoryGrade, practiceKey]);
+  }, [draftKey, item.submits, optionKey, memoryGrade, practiceKey, flushLocalCodeDraft]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
-    return () => {
-      mounted.current = false;
+    const onUnload = () => {
+      flushLocalCodeDraft();
     };
-  }, []);
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      mounted.current = false;
+      flushLocalCodeDraft();
+      const current = interactionRef.current;
+      if (current.ws.officialRound) flushEndCodeDrafts(codeDraftScope(current.ws, current.owner));
+    };
+  }, [draftKey, flushLocalCodeDraft]);
 
   useEffect(() => {
     if (!rid || settledRid.current === rid || (!showVerdict(ws, item) && item.feedback?.score !== true)) return undefined;
@@ -984,21 +1061,16 @@ function ProgramProblemPageImpl({
     codeRef.current = next;
     setCode(next);
     if (current.practiceKey || current.ephemeralCode) return;
-    try {
-      localStorage.setItem(`ws-code:${current.draftKey}`, next);
-    } catch (cause) {
-      console.error('Failed to store code draft', { tid: current.ws.tid, pid: current.pid, cause });
-      setError('代码草稿无法保存在本机。');
-    }
+    scheduleLocalCodeDraft({ key: `ws-code:${current.draftKey}`, value: next, tid: current.ws.tid, pid: current.pid });
     if (!current.contestPostPractice) {
-      try {
-        rememberEndCode(current.ws, current.owner, current.pid, next, current.submitLang);
-      } catch (cause) {
-        console.error('End save draft failed', { tid: current.ws.tid, pid: current.pid, cause });
-        setError('结束前代码草稿未保存到本机，请手动提交。');
-      }
+      const tid = current.ws.tid;
+      const pid = current.pid;
+      scheduleRememberEndCode(current.ws, current.owner, pid, next, current.submitLang, (cause) => {
+        console.error('End save draft failed', { tid, pid, cause });
+        if (mounted.current) setError('结束前代码草稿未保存到本机，请手动提交。');
+      });
     }
-  }, []);
+  }, [scheduleLocalCodeDraft]);
 
   function updateRegion(id: string, value: string) {
     if (!regionIds.includes(id)) throw new Error(`structured region ${id} is not part of the current problem`);
@@ -1117,6 +1189,7 @@ function ProgramProblemPageImpl({
 
   async function handleSubmit(source = answerCode, nextLang = submitLang) {
     if (!canEdit || submittingRef.current) return;
+    flushLocalCodeDraft();
     submittingRef.current = true;
     setSubmitting(true);
     setError('');
@@ -1262,9 +1335,15 @@ function ProgramProblemPageImpl({
   const judging = result?.judging ?? false;
   const reveal = showVerdict(ws, item);
   const useFullIde = !structured;
-  const samples = problemSamples(face);
+  const samples = useMemo(() => problemSamples(face), [face]);
   const pretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
   const canPretest = canEdit && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
+  const structuredPretest = useMemo(
+    () => (canPretest && pretestUrl
+      ? { url: pretestUrl, resolveRecordUrl: (recordId: string) => fillToken(recordDetailTemplate, '__RID__', recordId), samples }
+      : undefined),
+    [canPretest, pretestUrl, recordDetailTemplate, samples],
+  );
   const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const acm = !ws.practice && isAcmWorkspace(ws);
   const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
@@ -1415,8 +1494,8 @@ function ProgramProblemPageImpl({
                 result={result?.status != null && !deferred && reveal ? { status: result.status } : undefined}
                 recordsVisible={recordsVisible}
                 recordsCount={recordsCount}
-                onToggleRecords={hasHistory ? () => setRecordsVisible((visible) => !visible) : undefined}
-                pretest={canPretest && pretestUrl ? { url: pretestUrl, resolveRecordUrl: (recordId) => fillToken(recordDetailTemplate, '__RID__', recordId), samples } : undefined}
+                onToggleRecords={hasHistory ? handleToggleRecords : undefined}
+                pretest={structuredPretest}
                 pretestApiRef={pretestApiRef}
               />
             ) : null}
@@ -1427,7 +1506,8 @@ function ProgramProblemPageImpl({
                 prohibitExternalCodeInjection={!ws.practice && !contestPostPractice && ws.rules?.prohibitCodePaste === true}
                 mode={canEdit ? 'full' : 'readonly'}
                 className="h-full min-h-0 flex-1 rounded-none border-x-0 border-t-0"
-                langs={options.map((option) => option.value)}
+                langs={langIds}
+                lang={practiceKey ? undefined : lang}
                 defaultLang={practiceKey ? defaultPracticeLang(options) : lang}
                 value={practiceKey ? undefined : code}
                 cacheKey={practiceKey ?? undefined}

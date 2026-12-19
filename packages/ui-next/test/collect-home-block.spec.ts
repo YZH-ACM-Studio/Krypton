@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 describe('collect home block contracts', () => {
-  const home = source('packages/ui-next/src/pages/home.tsx');
+  const home = source('packages/ui-next/src/pages/admin-home.tsx');
   const block = source('packages/ui-next/src/components/collect-home-block.tsx');
   const examShell = source('packages/ui-next/src/components/layout/exam-shell.tsx');
   const examHome = source('packages/ui-next/src/pages/exam-mode/index.tsx');

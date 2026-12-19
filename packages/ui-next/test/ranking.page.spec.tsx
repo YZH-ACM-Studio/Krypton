@@ -54,6 +54,19 @@ describe('ranking page external rating columns', () => {
     expect(screen.queryByRole('columnheader', { name: 'CF' })).to.equal(null);
     expect(screen.queryByRole('columnheader', { name: '牛客' })).to.equal(null);
   });
+
+  it('lazy-loads and renders full markdown bio only when the bio dialog is opened', async () => {
+    const user = userEvent.setup();
+    renderRanking({
+      page: 1,
+      upcount: 1,
+      udocs: [{ _id: 2, uname: 'alice', rp: 20, nAccept: 3, bio: '**Hello** ranking bio' }],
+    });
+
+    await user.click(screen.getByRole('button', { name: /Hello ranking bio/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('Hello')).toBeInTheDocument();
+  });
 });
 
 const SCHOOL_A = '111111111111111111111111';

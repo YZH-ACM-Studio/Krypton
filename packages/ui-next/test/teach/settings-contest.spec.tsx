@@ -958,4 +958,226 @@ describe('contest and exam settings', () => {
       expect(inputByLabel('结束时间')).toHaveValue(nextEnd.time);
     });
   });
+
+  it('preserves unsaved title, description, and pass score when LegacyExamDeadline saves and refreshes endAt', async () => {
+    const title = '期末考试';
+    const editedTitle = '期末考试（未保存修订）';
+    const editedPass = '70';
+    const raw = examDocument(title);
+    const updatedEnd = new Date(END.getTime() + 60 * 60 * 1000);
+    let currentEndIso = END.toISOString();
+    let currentDuration = WINDOW_HOURS;
+    let currentTitle = title;
+    let currentPass: number | null = null;
+    let deadlineState: Record<string, unknown> = {
+      late: { enabled: false },
+      revision: 1,
+      beginAt: BEGIN.toISOString(),
+      endAt: currentEndIso,
+    };
+    let setSettingsGets = 0;
+    let shareGets = 0;
+    const postedEdits: URLSearchParams[] = [];
+
+    const { SettingsContestTab } = await loadSettingsContest();
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
+      const url = requestUrl(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = await readRequestBody(init?.body);
+      if (method === 'GET' && url.pathname.endsWith('/set-settings')) {
+        setSettingsGets += 1;
+        return jsonResponse(deadlineState);
+      }
+      if (method === 'POST' && url.pathname.endsWith('/set-settings')) {
+        currentEndIso = updatedEnd.toISOString();
+        currentDuration = WINDOW_HOURS + 1;
+        const parsedBody = JSON.parse(body) as { expectedRevision: number; late: Record<string, unknown> };
+        deadlineState = {
+          late: parsedBody.late,
+          revision: parsedBody.expectedRevision + 1,
+          beginAt: BEGIN.toISOString(),
+          endAt: currentEndIso,
+        };
+        return jsonResponse(deadlineState);
+      }
+      if (method === 'GET' && url.pathname === EDIT_PATH) {
+        const snapshotTdoc = {
+          ...(raw.tdoc as Record<string, unknown>),
+          title: currentTitle,
+          endAt: currentEndIso,
+          examPassScore: currentPass,
+        };
+        return jsonResponse({ ...raw, duration: currentDuration, tdoc: snapshotTdoc });
+      }
+      if (method === 'POST' && url.pathname === EDIT_PATH) {
+        const params = new URLSearchParams(body);
+        postedEdits.push(params);
+        currentTitle = params.get('title') ?? currentTitle;
+        const rawPass = params.get('examPassScore');
+        currentPass = rawPass ? Number(rawPass) : null;
+        return jsonResponse({ ok: true });
+      }
+      if (method === 'GET' && url.pathname === `/teach/exam/${CONTEST_ID}/share`) {
+        shareGets += 1;
+        return jsonResponse(shareState());
+      }
+      if (method === 'POST' && url.pathname === '/d/system/api/users') {
+        return jsonResponse(userIds(body).map((id) => ({ _id: id, uname: 'teacher', displayName: '协作者' })));
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payload = workbench('exam', 'exam', title, true);
+    render(
+      <BootstrapProvider bootstrap={pageBootstrap()}>
+        <WorkbenchDirtyProvider>
+          <LegacySnapshotProvider type="exam" id={CONTEST_ID}>
+            <DirtyProbe />
+            <SettingsContestTab payload={payload} onNavigateTab={() => undefined} />
+          </LegacySnapshotProvider>
+        </WorkbenchDirtyProvider>
+      </BootstrapProvider>,
+    );
+
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    expect(inputByLabel('标题')).toHaveValue(title);
+
+    // Teacher edits basic info AND toggles LegacyExamDeadline.
+    setInputValue(inputByLabel('标题'), editedTitle);
+    setInputValue(inputByLabel(PASS_LABEL), editedPass);
+    await user.click(toggle);
+
+    // Trying to save basic info first shows the guard message without posting.
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('请先保存高级设置，再保存基本信息。')).toBeInTheDocument();
+    expect(postedEdits).toHaveLength(0);
+
+    // Teacher follows the prompt and saves LegacyExamDeadline.
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    const nextEnd = localStamp(updatedEnd);
+    await waitFor(() => {
+      expect(inputByLabel('结束日期')).toHaveValue(nextEnd.date);
+      expect(inputByLabel('结束时间')).toHaveValue(nextEnd.time);
+    });
+
+    // Unsaved basic edits MUST survive intact, stale guard clears, and sub-panels MUST NOT remount.
+    expect(inputByLabel('标题')).toHaveValue(editedTitle);
+    expect(inputByLabel(PASS_LABEL)).toHaveValue(editedPass);
+    expect(screen.queryByText('请先保存高级设置，再保存基本信息。')).toBeNull();
+    expect(screen.getByTestId('settings-dirty').textContent).toBe('settings');
+    expect(setSettingsGets).toBe(1);
+    expect(shareGets).toBe(1);
+
+    // Now saving basic info succeeds and persists the preserved edits cleanly.
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(postedEdits).toHaveLength(1));
+    expect(postedEdits[0]?.get('title')).toBe(editedTitle);
+    expect(postedEdits[0]?.get('examPassScore')).toBe(editedPass);
+    await waitFor(() => expect(screen.getByTestId('settings-dirty').textContent).toBe(''));
+  });
+
+  it('keeps unsaved basic edits when an in-flight LegacyExamDeadline reload resolves during a failing basic save', async () => {
+    const title = '期末考试';
+    const editedTitle = '竞态下未保存标题';
+    const editedPass = '75';
+    const raw = examDocument(title);
+    const updatedEnd = new Date(END.getTime() + 60 * 60 * 1000);
+    let currentEndIso = END.toISOString();
+    let currentDuration = WINDOW_HOURS;
+    let deadlineState: Record<string, unknown> = {
+      late: { enabled: false },
+      revision: 1,
+      beginAt: BEGIN.toISOString(),
+      endAt: currentEndIso,
+    };
+    let editGetCount = 0;
+    const reloadEditDeferred = Promise.withResolvers<Response>();
+    const savePostDeferred = Promise.withResolvers<Response>();
+
+    const { SettingsContestTab } = await loadSettingsContest();
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
+      const url = requestUrl(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = await readRequestBody(init?.body);
+      if (method === 'GET' && url.pathname.endsWith('/set-settings')) return jsonResponse(deadlineState);
+      if (method === 'POST' && url.pathname.endsWith('/set-settings')) {
+        currentEndIso = updatedEnd.toISOString();
+        currentDuration = WINDOW_HOURS + 1;
+        const parsedBody = JSON.parse(body) as { expectedRevision: number; late: Record<string, unknown> };
+        deadlineState = {
+          late: parsedBody.late,
+          revision: parsedBody.expectedRevision + 1,
+          beginAt: BEGIN.toISOString(),
+          endAt: currentEndIso,
+        };
+        return jsonResponse(deadlineState);
+      }
+      if (method === 'GET' && url.pathname === EDIT_PATH) {
+        editGetCount += 1;
+        // 1st GET: initial mount; 2nd GET: LegacyExamDeadline onSaved -> reload() (held in flight);
+        // 3rd GET: LegacySnapshotProvider.save() pre-POST snapshot fetch.
+        if (editGetCount === 2) return reloadEditDeferred.promise;
+        const snapshotTdoc = { ...(raw.tdoc as Record<string, unknown>), endAt: currentEndIso };
+        return jsonResponse({ ...raw, duration: currentDuration, tdoc: snapshotTdoc });
+      }
+      if (method === 'POST' && url.pathname === EDIT_PATH) {
+        return savePostDeferred.promise;
+      }
+      if (method === 'GET' && url.pathname === `/teach/exam/${CONTEST_ID}/share`) return jsonResponse(shareState());
+      if (method === 'POST' && url.pathname === '/d/system/api/users') {
+        return jsonResponse(userIds(body).map((id) => ({ _id: id, uname: 'teacher', displayName: '协作者' })));
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payload = workbench('exam', 'exam', title, true);
+    render(
+      <BootstrapProvider bootstrap={pageBootstrap()}>
+        <WorkbenchDirtyProvider>
+          <LegacySnapshotProvider type="exam" id={CONTEST_ID}>
+            <DirtyProbe />
+            <SettingsContestTab payload={payload} onNavigateTab={() => undefined} />
+          </LegacySnapshotProvider>
+        </WorkbenchDirtyProvider>
+      </BootstrapProvider>,
+    );
+
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    expect(inputByLabel('标题')).toHaveValue(title);
+
+    // Edit basic fields AND toggle LegacyExamDeadline.
+    setInputValue(inputByLabel('标题'), editedTitle);
+    setInputValue(inputByLabel(PASS_LABEL), editedPass);
+    await user.click(toggle);
+
+    // Save LegacyExamDeadline; its reload() GET #2 stays in flight while advancedDirty clears.
+    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await waitFor(() => expect(editGetCount).toBe(2));
+
+    // Teacher clicks basic 保存 while reload() GET #2 is still in flight.
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(editGetCount).toBe(3));
+
+    // Stale reload() GET #2 resolves FIRST with pre-save title/passScore and updated endAt.
+    const reloadSnapshotTdoc = { ...(raw.tdoc as Record<string, unknown>), endAt: currentEndIso };
+    reloadEditDeferred.resolve(jsonResponse({ ...raw, duration: currentDuration, tdoc: reloadSnapshotTdoc }));
+
+    const nextEnd = localStamp(updatedEnd);
+    await waitFor(() => {
+      expect(inputByLabel('结束日期')).toHaveValue(nextEnd.date);
+      expect(inputByLabel('结束时间')).toHaveValue(nextEnd.time);
+    });
+
+    // Basic POST fails.
+    savePostDeferred.reject(new Error('network error'));
+
+    expect(await screen.findByText(/保存失败/)).toBeInTheDocument();
+    expect(inputByLabel('标题')).toHaveValue(editedTitle);
+    expect(inputByLabel(PASS_LABEL)).toHaveValue(editedPass);
+    expect(screen.getByTestId('settings-dirty').textContent).toBe('settings');
+  });
 });

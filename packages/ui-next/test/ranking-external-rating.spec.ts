@@ -31,4 +31,9 @@ describe('ranking external rating columns', () => {
     expect(rankingPage).not.to.include('hasCfRatingColumn');
     expect(rankingPage).not.to.include('hasNowcoderRatingColumn');
   });
+
+  it('lazy-loads MarkdownView instead of statically importing markdown-renderer', () => {
+    expect(rankingPage).not.to.match(/^import [^\n]+markdown-renderer/m);
+    expect(rankingPage).to.include("import('@/components/markdown-renderer')");
+  });
 });

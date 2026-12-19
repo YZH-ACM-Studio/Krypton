@@ -298,7 +298,15 @@ function resolveBrowserCompat(context: Record<string, any>): BrowserCompatConfig
   };
 }
 
-function buildBootstrap(
+function omitPageDataUdict(args: unknown): unknown {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  if (Object.getOwnPropertyDescriptor(args, 'udict') === undefined) return args;
+  const pageData: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+  delete pageData.udict;
+  return pageData;
+}
+
+export function buildBootstrap(
   templateName: string,
   args: Record<string, any>,
   context: Record<string, any>,
@@ -477,7 +485,7 @@ function buildBootstrap(
       userDetail: safeUrl(context, 'user_detail', { uid: '__UID__' }),
       recordDetail: safeUrl(context, 'record_detail', { rid: '__RID__' }),
     },
-    udict: args.udict || {},
+    udict: args?.udict || {},
     footer: {
       systemHtml: systemFooterHtml,
       domainHtml: domainFooterHtml,
@@ -485,7 +493,7 @@ function buildBootstrap(
     browserCompat,
     page: {
       templateName,
-      data: args,
+      data: omitPageDataUdict(args),
     },
   };
 }

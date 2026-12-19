@@ -67,4 +67,48 @@ describe('krypton bootstrap access', () => {
     }
     expect(() => renderToStaticMarkup(createElement(Orphan))).to.throw('Krypton bootstrap data is missing.');
   });
+
+  it('reattaches shared udict reference onto page.data without cloning', () => {
+    const udict = { 7: { _id: 7, uname: 'alice' } };
+    const bootstrap = makeBootstrap({
+      udict,
+      page: { templateName: 'contest_scoreboard.html', data: { tid: 'c1' } },
+    });
+    window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+    const result = getBootstrapFromWindow();
+    const pageData = result.page.data as { tid?: string; udict?: unknown };
+    expect(pageData.tid).to.equal('c1');
+    expect(pageData.udict).to.equal(udict);
+    expect(pageData.udict).to.equal(result.udict);
+  });
+
+  it('keeps explicit page.data.udict untouched and handles non-object page.data safely', () => {
+    const topUdict = { 7: { _id: 7, uname: 'alice' } };
+    const customUdict = { 9: { _id: 9, uname: 'bob' } };
+    const withCustom = makeBootstrap({
+      udict: topUdict,
+      page: { templateName: 'contest_user.html', data: { udict: customUdict } },
+    });
+    window.__KRYPTON_BOOTSTRAP__ = withCustom;
+    expect((getBootstrapFromWindow().page.data as { udict?: unknown }).udict).to.equal(customUdict);
+
+    const withArray = makeBootstrap({
+      udict: topUdict,
+      page: { templateName: 'custom.html', data: [1, 2, 3] },
+    });
+    window.__KRYPTON_BOOTSTRAP__ = withArray;
+    expect(getBootstrapFromWindow().page.data).to.deep.equal([1, 2, 3]);
+  });
+
+  it('exposes empty udict on page.data without polluting enumerable keys', () => {
+    const bootstrap = makeBootstrap({
+      udict: {},
+      page: { templateName: 'admin_tasks_assign.html', data: { assignments: [] } },
+    });
+    window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+    const result = getBootstrapFromWindow();
+    const pageData = result.page.data as { assignments?: unknown[]; udict?: unknown };
+    expect(pageData.udict).to.equal(bootstrap.udict);
+    expect(Object.keys(pageData)).to.deep.equal(['assignments']);
+  });
 });

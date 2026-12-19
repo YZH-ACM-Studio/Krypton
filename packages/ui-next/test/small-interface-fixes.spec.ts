@@ -321,7 +321,7 @@ describe('small interface fixes', () => {
   it('opens workspace and admin leftover writes on the same trusted path the page already promised', () => {
     const problem = source('packages/hydrooj/src/handler/problem.ts');
     expect(problem).to.include('problem.canOpenProblemWorkspace(this.user, workspace)');
-    const home = source('packages/ui-next/src/pages/home.tsx');
+    const home = source('packages/ui-next/src/pages/admin-home.tsx');
     expect(home).to.include('bs.user.canBrowseProblemBank === true');
     const domain = source('packages/hydrooj/src/handler/domain.ts');
     expect(domain).to.include("canDeleteDomain: this.domain.owner === this.user._id && this.domain._id !== 'system'");

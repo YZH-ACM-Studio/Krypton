@@ -6,7 +6,7 @@ import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view';
 import { highlightCore as hljs } from '@/lib/hljs-languages';
 import { ChevronDown, ChevronRight, History, Play } from 'lucide-react';
-import { useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { IdePretestPanel, useIdePretest, type IdePretestHandle } from '@/components/ide-pretest-panel';
 import { getLangEntry, kryptonEditorTheme } from '@/components/krypton-ide';
 import { Alert } from '@/components/ui/alert';
@@ -24,7 +24,7 @@ import { useColorMode } from '@/lib/use-color-mode';
 const INJECTION_ERROR = '当前真实性训练禁止粘贴或拖入外部代码，请直接填写作答区。';
 
 /** Only the visible segment is numbered; no original source coordinates exist here. */
-function PublicCode({ code, lang }: { code: string; lang: string }) {
+function PublicCodeImpl({ code, lang }: { code: string; lang: string }) {
   const html = useMemo(() => {
     const base = lang.split('.')[0];
     const language = ({ cc: 'cpp', py: 'python', js: 'javascript', ts: 'typescript', rs: 'rust' } as Record<string, string>)[base] ?? base;
@@ -47,6 +47,8 @@ function PublicCode({ code, lang }: { code: string; lang: string }) {
     </div>
   );
 }
+
+const PublicCode = memo(PublicCodeImpl);
 
 function FunctionRegionEditor({
   value,
@@ -210,9 +212,21 @@ export function WorkspaceStructuredBench({
   const [integrityError, setIntegrityError] = useState('');
   const inputs = useRef(new Map<string, HTMLInputElement>());
   const editors = useRef(new Map<string, () => void>());
+  const focusRefHandlers = useRef(new Map<string, (focus: (() => void) | null) => void>());
   const sections = useRef(new Map<string, HTMLElement>());
   const pendingFocus = useRef<string | null>(null);
   const reject = useCallback(() => setIntegrityError(INJECTION_ERROR), []);
+  const getFocusRef = useCallback((id: string) => {
+    let handler = focusRefHandlers.current.get(id);
+    if (!handler) {
+      handler = (focus: (() => void) | null) => {
+        if (focus) editors.current.set(id, focus);
+        else editors.current.delete(id);
+      };
+      focusRefHandlers.current.set(id, handler);
+    }
+    return handler;
+  }, []);
   const pretest = useIdePretest({
     getCode: () => JSON.stringify(Object.fromEntries(regions.map((region) => [region.id, values[region.id] ?? '']))),
     getLang: () => lang,
@@ -509,10 +523,7 @@ export function WorkspaceStructuredBench({
                         prohibitExternalCodeInjection={prohibitExternalCodeInjection}
                         onReject={reject}
                         onFocus={() => setSelectedId(segment.id)}
-                        focusRef={(focus) => {
-                          if (focus) editors.current.set(segment.id, focus);
-                          else editors.current.delete(segment.id);
-                        }}
+                        focusRef={getFocusRef(segment.id)}
                       />
                     </>
                   )}

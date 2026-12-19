@@ -163,6 +163,27 @@ export function useBootstrap() {
   return value;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function attachSharedUdict(bs: WindowKryptonBootstrap): void {
+  if (!bs.page || !isPlainObject(bs.page.data)) return;
+  if (Object.getOwnPropertyDescriptor(bs.page.data, 'udict') !== undefined) return;
+  if (!Object.isExtensible(bs.page.data)) return;
+  if (!isPlainObject(bs.udict)) return;
+  if (Object.keys(bs.udict).length > 0) {
+    bs.page.data.udict = bs.udict;
+  } else {
+    Object.defineProperty(bs.page.data, 'udict', {
+      value: bs.udict,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+}
+
 export function getBootstrapFromWindow(): KryptonBootstrap {
   if (!window.__KRYPTON_BOOTSTRAP__) {
     throw new Error('window.__KRYPTON_BOOTSTRAP__ is not available.');
@@ -172,5 +193,6 @@ export function getBootstrapFromWindow(): KryptonBootstrap {
   if (!bs.page) {
     bs.page = { templateName: 'main.html', data: {} };
   }
+  attachSharedUdict(bs);
   return bs as KryptonBootstrap;
 }

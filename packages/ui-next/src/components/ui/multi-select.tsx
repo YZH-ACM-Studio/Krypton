@@ -78,6 +78,18 @@ function popoverStyle(box: AnchoredPopoverBox): CSSProperties {
   };
 }
 
+function samePopoverBox(a: AnchoredPopoverBox | null, b: AnchoredPopoverBox): boolean {
+  return (
+    a !== null
+    && a.left === b.left
+    && a.width === b.width
+    && a.maxHeight === b.maxHeight
+    && a.side === b.side
+    && a.top === b.top
+    && a.bottom === b.bottom
+  );
+}
+
 const menuSurface =
   'z-50 rounded-lg border border-line bg-surface-raised text-fg shadow-pop ' +
   'data-[state=open]:animate-[kr-pop-in_var(--dur-3)_var(--ease-out)] ' +
@@ -232,21 +244,24 @@ export function MultiSelect<T>({
     const dialogRoot = trigger.closest('[data-krypton-dialog-root="true"]');
     setPortalEl(dialogRoot instanceof HTMLElement ? dialogRoot : document.body);
     const update = () => {
-      setPopoverBox(
-        calculateAnchoredPopoverBox(trigger.getBoundingClientRect(), {
-          width: window.innerWidth,
-          height: window.innerHeight,
-        }),
-      );
+      const next = calculateAnchoredPopoverBox(trigger.getBoundingClientRect(), {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+      setPopoverBox((prev) => (samePopoverBox(prev, next) ? prev : next));
+    };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return;
+      update();
     };
     update();
     window.addEventListener('resize', update);
-    document.addEventListener('scroll', update, true);
+    document.addEventListener('scroll', onScroll, true);
     const observer = new ResizeObserver(update);
     observer.observe(trigger);
     return () => {
       window.removeEventListener('resize', update);
-      document.removeEventListener('scroll', update, true);
+      document.removeEventListener('scroll', onScroll, true);
       observer.disconnect();
     };
   }, [open]);

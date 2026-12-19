@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, Play, Plus, XCircle } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -292,72 +292,112 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
     updateTabField, addCustomTab, removeTab, copySampleToCustom, handleRunActive } = pretest;
   const panelRef = useRef<HTMLDivElement>(null);
   const pretestPanelRef = useRef<HTMLDivElement>(null);
-  const pretestDragging = useRef(false);
-  const pretestHDragging = useRef(false);
-  const pretestVDragging = useRef(false);
+  const dragModeRef = useRef<{ top: boolean; horizontal: boolean; vertical: boolean } | null>(null);
+  const dragListenersRef = useRef<{ onMove: (e: MouseEvent) => void; onEnd: () => void } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const latestPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const [pretestHeight, setPretestHeight] = useState(200);
   const [pretestLeftPct, setPretestLeftPct] = useState(50);
   const [pretestInputPct, setPretestInputPct] = useState(65);
   /* ── Pretest panel resize via drag (top edge, horizontal split, vertical split) ── */
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!pretestDragging.current && !pretestHDragging.current && !pretestVDragging.current) return;
-      e.preventDefault();
+  const stopDrag = useCallback(() => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    latestPointerRef.current = null;
+    const listeners = dragListenersRef.current;
+    if (listeners) {
+      document.removeEventListener('mousemove', listeners.onMove);
+      document.removeEventListener('mouseup', listeners.onEnd);
+      window.removeEventListener('blur', listeners.onEnd);
+      dragListenersRef.current = null;
+    }
+    if (dragModeRef.current) {
+      dragModeRef.current = null;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    }
+  }, []);
 
-      // Top-edge drag (panel height)
-      if (pretestDragging.current) {
-        const parent = panelRef.current?.parentElement;
-        if (!parent) return;
+  const applyDragFrame = useCallback(() => {
+    dragRafRef.current = null;
+    const mode = dragModeRef.current;
+    const pointer = latestPointerRef.current;
+    if (!mode || !pointer) return;
+
+    // Top-edge drag (panel height)
+    if (mode.top) {
+      const parent = panelRef.current?.parentElement;
+      if (parent) {
         const rect = parent.getBoundingClientRect();
-        const newH = rect.bottom - e.clientY;
+        const newH = rect.bottom - pointer.clientY;
         setPretestHeight(Math.max(120, Math.min(rect.height * 0.6, newH)));
       }
+    }
 
-      // Horizontal drag (left/right split); stacked accordion uses vertical motion.
-      if (pretestHDragging.current && pretestPanelRef.current) {
-        const rect = pretestPanelRef.current.getBoundingClientRect();
-        const stacked =
-          typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
-        const pct = stacked ? ((e.clientY - rect.top) / rect.height) * 100 : ((e.clientX - rect.left) / rect.width) * 100;
-        setPretestLeftPct(Math.max(20, Math.min(80, pct)));
-      }
+    // Horizontal drag (left/right split); stacked accordion uses vertical motion.
+    if (mode.horizontal && pretestPanelRef.current) {
+      const rect = pretestPanelRef.current.getBoundingClientRect();
+      const stacked =
+        typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
+      const pct = stacked ? ((pointer.clientY - rect.top) / rect.height) * 100 : ((pointer.clientX - rect.left) / rect.width) * 100;
+      setPretestLeftPct(Math.max(20, Math.min(80, pct)));
+    }
 
-      // Vertical drag (input / expected output split within left column)
-      if (pretestVDragging.current && pretestPanelRef.current) {
-        const rect = pretestPanelRef.current.getBoundingClientRect();
-        const pct = ((e.clientY - rect.top) / rect.height) * 100;
-        setPretestInputPct(Math.max(20, Math.min(80, pct)));
-      }
-    };
-    const onUp = () => {
-      const wasDragging = pretestDragging.current || pretestHDragging.current || pretestVDragging.current;
-      pretestDragging.current = false;
-      pretestHDragging.current = false;
-      pretestVDragging.current = false;
-      if (wasDragging) {
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-      }
-    };
-    document.addEventListener('mousemove', onMove);
-    document.addEventListener('mouseup', onUp);
-    return () => {
-      document.removeEventListener('mousemove', onMove);
-      document.removeEventListener('mouseup', onUp);
-      onUp();
-    };
+    // Vertical drag (input / expected output split within left column)
+    if (mode.vertical && pretestPanelRef.current) {
+      const rect = pretestPanelRef.current.getBoundingClientRect();
+      const pct = ((pointer.clientY - rect.top) / rect.height) * 100;
+      setPretestInputPct(Math.max(20, Math.min(80, pct)));
+    }
   }, []);
+
+  const startDrag = useCallback(
+    (mode: { top?: boolean; horizontal?: boolean; vertical?: boolean }, cursor: string) => {
+      stopDrag();
+      dragModeRef.current = {
+        top: Boolean(mode.top),
+        horizontal: Boolean(mode.horizontal),
+        vertical: Boolean(mode.vertical),
+      };
+      document.body.style.cursor = cursor;
+      document.body.style.userSelect = 'none';
+
+      const onMove = (e: MouseEvent) => {
+        if (!dragModeRef.current) return;
+        e.preventDefault();
+        latestPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(applyDragFrame);
+        }
+      };
+      const onEnd = () => {
+        stopDrag();
+      };
+      dragListenersRef.current = { onMove, onEnd };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onEnd);
+      window.addEventListener('blur', onEnd);
+    },
+    [applyDragFrame, stopDrag],
+  );
+
+  useEffect(() => {
+    if (!showPretest) stopDrag();
+  }, [showPretest, stopDrag]);
+
+  useEffect(() => stopDrag, [stopDrag]);
 
   if (!showPretest) return null;
   return (
         <div ref={panelRef} className="flex min-h-0 flex-col border-t border-line" style={{ height: pretestHeight, minHeight: 120 }}>
           {/* Drag handle — top edge for panel height */}
           <div
+            data-resize-handle="top"
             className="h-1.5 shrink-0 cursor-row-resize bg-line transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-brand"
             onMouseDown={() => {
-              pretestDragging.current = true;
-              document.body.style.cursor = 'row-resize';
-              document.body.style.userSelect = 'none';
+              startDrag({ top: true }, 'row-resize');
             }}
           />
 
@@ -431,6 +471,7 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
           >
             {/* Crosshair at intersection of horizontal and vertical drag handles */}
             <div
+              data-resize-handle="crosshair"
               className="absolute z-10 cursor-move bg-line transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-brand max-md:hidden [@media(max-height:500px)]:hidden"
               style={{
                 left: `calc(${pretestLeftPct}% - 3px)`,
@@ -440,10 +481,7 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
               }}
               onMouseDown={(e) => {
                 e.stopPropagation();
-                pretestHDragging.current = true;
-                pretestVDragging.current = true;
-                document.body.style.cursor = 'move';
-                document.body.style.userSelect = 'none';
+                startDrag({ horizontal: true, vertical: true }, 'move');
               }}
             />
             {/* Left: input + expected output (vertically resizable) */}
@@ -474,11 +512,10 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
 
               {/* Vertical drag handle (between input and expected output) */}
               <div
+                data-resize-handle="vertical"
                 className="h-1 shrink-0 cursor-row-resize bg-line transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-brand"
                 onMouseDown={() => {
-                  pretestVDragging.current = true;
-                  document.body.style.cursor = 'row-resize';
-                  document.body.style.userSelect = 'none';
+                  startDrag({ vertical: true }, 'row-resize');
                 }}
               />
 
@@ -504,13 +541,12 @@ export function IdePretestPanel({ pretest }: { pretest: IdePretestController }) 
 
             {/* Horizontal drag handle (between left and right) — has special cursor at intersection with vertical handle */}
             <div
+              data-resize-handle="horizontal"
               className="krypton-pretest-split-handle w-1 shrink-0 cursor-col-resize bg-line transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-brand max-md:h-1.5 max-md:!w-full max-md:cursor-row-resize [@media(max-height:500px)]:h-1.5 [@media(max-height:500px)]:!w-full [@media(max-height:500px)]:cursor-row-resize"
               onMouseDown={() => {
-                pretestHDragging.current = true;
                 const stacked =
                   typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
-                document.body.style.cursor = stacked ? 'row-resize' : 'col-resize';
-                document.body.style.userSelect = 'none';
+                startDrag({ horizontal: true }, stacked ? 'row-resize' : 'col-resize');
               }}
             />
 
@@ -589,22 +625,42 @@ export function getStatus(s: number): StatusDisplay {
   return STATUS_MAP[s] || { label: `Status ${s}`, className: 'text-fg-subtle' };
 }
 
-function diffLines(actual: string, expected: string): { type: 'same' | 'add' | 'del'; text: string }[] {
+export const MAX_DIFF_ROWS = 500;
+
+interface DiffRow {
+  type: 'same' | 'add' | 'del';
+  text: string;
+}
+
+interface DiffComputation {
+  rows: DiffRow[];
+  totalRows: number;
+}
+
+function diffLines(actual: string, expected: string, maxRows = MAX_DIFF_ROWS): DiffComputation {
   const a = normalizePretestLineEndings(actual).split('\n');
   const b = normalizePretestLineEndings(expected).split('\n');
   const maxLen = Math.max(a.length, b.length);
-  const result: { type: 'same' | 'add' | 'del'; text: string }[] = [];
+  const rows: DiffRow[] = [];
+  let totalRows = 0;
   for (let i = 0; i < maxLen; i++) {
     const aLine = a[i] ?? '';
     const bLine = b[i] ?? '';
     if (aLine === bLine) {
-      result.push({ type: 'same', text: aLine });
+      if (totalRows < maxRows) rows.push({ type: 'same', text: aLine });
+      totalRows += 1;
     } else {
-      if (i < b.length) result.push({ type: 'del', text: bLine });
-      if (i < a.length) result.push({ type: 'add', text: aLine });
+      if (i < b.length) {
+        if (totalRows < maxRows) rows.push({ type: 'del', text: bLine });
+        totalRows += 1;
+      }
+      if (i < a.length) {
+        if (totalRows < maxRows) rows.push({ type: 'add', text: aLine });
+        totalRows += 1;
+      }
     }
   }
-  return result;
+  return { rows, totalRows };
 }
 
 /**
@@ -623,7 +679,7 @@ function diffLines(actual: string, expected: string): { type: 'same' | 'add' | '
  *   - 'pending' still judging / queued (>=20 or 0)
  *   - 'none'    no result yet
  */
-export function PretestResultInline({
+function PretestResultInlineImpl({
   result,
   expectedOutput,
   hasExpected = expectedOutput.trim().length > 0,
@@ -655,6 +711,20 @@ export function PretestResultInline({
   const compilerOutput = result.compilerTexts?.join('\n') || '';
   const stderr = result.stderr || '';
   const outputMatch = hasExpected && pretestOutputsMatch(actualOutput, expectedOutput);
+  const [diffExpansion, setDiffExpansion] = useState<{ actual: string; expected: string; limit: number }>(() => ({
+    actual: actualOutput,
+    expected: expectedOutput,
+    limit: MAX_DIFF_ROWS,
+  }));
+  const visibleDiffLimit =
+    diffExpansion.actual === actualOutput && diffExpansion.expected === expectedOutput
+      ? diffExpansion.limit
+      : MAX_DIFF_ROWS;
+  const diff = useMemo(
+    () => (activeResultTab === 'diff' && hasExpected ? diffLines(actualOutput, expectedOutput, visibleDiffLimit) : null),
+    [activeResultTab, hasExpected, actualOutput, expectedOutput, visibleDiffLimit],
+  );
+  const omittedDiffRows = diff ? Math.max(0, diff.totalRows - diff.rows.length) : 0;
 
   const tabs: { id: 'output' | 'diff' | 'compiler'; label: string; show: boolean }[] = [
     { id: 'output', label: '输出', show: true },
@@ -706,9 +776,9 @@ export function PretestResultInline({
       <ScrollArea orientation="both" className="flex-1 min-h-0">
         {activeResultTab === 'output' && <pre className="p-2 font-mono text-xs whitespace-pre-wrap break-all">{actualOutput || '(无输出)'}</pre>}
 
-        {activeResultTab === 'diff' && hasExpected && (
+        {activeResultTab === 'diff' && hasExpected && diff && (
           <div className="p-2 font-mono text-xs">
-            {diffLines(actualOutput, expectedOutput).map((line, i) => (
+            {diff.rows.map((line, i) => (
               <div
                 key={i}
                 className={cn(
@@ -723,6 +793,43 @@ export function PretestResultInline({
                 {line.text || ' '}
               </div>
             ))}
+            {omittedDiffRows > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface-sunken px-2.5 py-1.5 font-sans text-xs text-fg-muted">
+                <span>
+                  已省略 {omittedDiffRows} 行差异（当前显示前 {diff.rows.length} / {diff.totalRows} 行）
+                </span>
+                {omittedDiffRows > MAX_DIFF_ROWS && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setDiffExpansion({
+                        actual: actualOutput,
+                        expected: expectedOutput,
+                        limit: visibleDiffLimit + MAX_DIFF_ROWS,
+                      })
+                    }
+                  >
+                    再显示 {MAX_DIFF_ROWS} 行
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() =>
+                    setDiffExpansion({
+                      actual: actualOutput,
+                      expected: expectedOutput,
+                      limit: diff.totalRows,
+                    })
+                  }
+                >
+                  显示全部 {diff.totalRows} 行
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
@@ -738,3 +845,5 @@ export function PretestResultInline({
     </div>
   );
 }
+
+export const PretestResultInline = memo(PretestResultInlineImpl);

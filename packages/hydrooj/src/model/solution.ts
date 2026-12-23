@@ -9,9 +9,9 @@ class SolutionModel {
         return document.add(domainId, content, owner, document.TYPE_PROBLEM_SOLUTION, null, document.TYPE_PROBLEM, pid, { reply: [], vote: 0 });
     }
 
-    static async get(domainId: string, psid: ObjectId) {
+    static async get(domainId: string, psid: ObjectId, parentId?: number) {
         const psdoc = await document.get(domainId, document.TYPE_PROBLEM_SOLUTION, psid);
-        if (!psdoc) throw new SolutionNotFoundError(domainId, psid);
+        if (!psdoc || (parentId !== undefined && psdoc.parentId !== parentId)) throw new SolutionNotFoundError(domainId, psid);
         return psdoc;
     }
 
@@ -24,11 +24,39 @@ class SolutionModel {
             .toArray();
     }
 
-    static edit(domainId: string, psid: ObjectId, content: string) {
+    static async edit(domainId: string, psid: ObjectId, content: string, parentId?: number) {
+        if (parentId !== undefined) {
+            await bus.parallel('document/set', domainId, document.TYPE_PROBLEM_SOLUTION, psid, { content }, undefined);
+            const updated = await document.coll.findOneAndUpdate(
+                {
+                    domainId,
+                    docType: document.TYPE_PROBLEM_SOLUTION,
+                    docId: psid,
+                    parentType: document.TYPE_PROBLEM,
+                    parentId,
+                },
+                { $set: { content } },
+                { returnDocument: 'after' },
+            );
+            if (!updated) throw new SolutionNotFoundError(domainId, psid);
+            return updated;
+        }
         return document.set(domainId, document.TYPE_PROBLEM_SOLUTION, psid, { content });
     }
 
-    static async del(domainId: string, psid: ObjectId) {
+    static async del(domainId: string, psid: ObjectId, parentId?: number) {
+        if (parentId !== undefined) {
+            const deleted = await document.coll.deleteOne({
+                domainId,
+                docType: document.TYPE_PROBLEM_SOLUTION,
+                docId: psid,
+                parentType: document.TYPE_PROBLEM,
+                parentId,
+            });
+            if (deleted.deletedCount === 0) throw new SolutionNotFoundError(domainId, psid);
+            const statusDeleted = await document.deleteMultiStatus(domainId, document.TYPE_PROBLEM_SOLUTION, { docId: psid });
+            return [deleted, statusDeleted];
+        }
         return await Promise.all([
             document.deleteOne(domainId, document.TYPE_PROBLEM_SOLUTION, psid),
             document.deleteMultiStatus(domainId, document.TYPE_PROBLEM_SOLUTION, { docId: psid }),
@@ -58,7 +86,23 @@ class SolutionModel {
         return docs.map((doc) => doc.parentId);
     }
 
-    static reply(domainId: string, psid: ObjectId, owner: number, content: string) {
+    static async reply(domainId: string, psid: ObjectId, owner: number, content: string, parentId?: number) {
+        if (parentId !== undefined) {
+            const _id = new ObjectId();
+            const doc = await document.coll.findOneAndUpdate(
+                {
+                    domainId,
+                    docType: document.TYPE_PROBLEM_SOLUTION,
+                    docId: psid,
+                    parentType: document.TYPE_PROBLEM,
+                    parentId,
+                },
+                { $push: { reply: { _id, content, owner } } } as any,
+                { returnDocument: 'after' },
+            );
+            if (!doc) throw new SolutionNotFoundError(domainId, psid);
+            return [doc, _id];
+        }
         return document.push(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'reply', content, owner);
     }
 
@@ -66,23 +110,70 @@ class SolutionModel {
         return document.getSub(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'reply', psrid);
     }
 
-    static editReply(domainId: string, psid: ObjectId, psrid: ObjectId, content: string) {
+    static async editReply(domainId: string, psid: ObjectId, psrid: ObjectId, content: string, parentId?: number) {
+        if (parentId !== undefined) {
+            const doc = await document.coll.findOneAndUpdate(
+                {
+                    domainId,
+                    docType: document.TYPE_PROBLEM_SOLUTION,
+                    docId: psid,
+                    parentType: document.TYPE_PROBLEM,
+                    parentId,
+                    'reply._id': psrid,
+                },
+                { $set: { 'reply.$.content': content } },
+                { returnDocument: 'after' },
+            );
+            if (!doc) throw new SolutionNotFoundError(domainId, psid);
+            return doc;
+        }
         return document.setSub(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'reply', psrid, { content });
     }
 
-    static delReply(domainId: string, psid: ObjectId, psrid: ObjectId) {
+    static async delReply(domainId: string, psid: ObjectId, psrid: ObjectId, parentId?: number) {
+        if (parentId !== undefined) {
+            const doc = await document.coll.findOneAndUpdate(
+                {
+                    domainId,
+                    docType: document.TYPE_PROBLEM_SOLUTION,
+                    docId: psid,
+                    parentType: document.TYPE_PROBLEM,
+                    parentId,
+                    'reply._id': psrid,
+                },
+                { $pull: { reply: { _id: psrid } } } as any,
+                { returnDocument: 'after' },
+            );
+            if (!doc) throw new SolutionNotFoundError(domainId, psid);
+            return doc;
+        }
         return document.deleteSub(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'reply', psrid);
     }
 
-    static async vote(domainId: string, psid: ObjectId, uid: number, value: 1 | -1) {
+    static async vote(domainId: string, psid: ObjectId, uid: number, value: 1 | -1, parentId?: number) {
         const doc = await document.get(domainId, document.TYPE_PROBLEM_SOLUTION, psid);
-        if (!doc) throw new SolutionNotFoundError(domainId, psid);
+        if (!doc || (parentId !== undefined && doc.parentId !== parentId)) throw new SolutionNotFoundError(domainId, psid);
         const status = await document.getStatus(domainId, document.TYPE_PROBLEM_SOLUTION, psid, uid);
         const next = nextSolutionVote(status?.vote, value);
         const before = await document.setStatus(domainId, document.TYPE_PROBLEM_SOLUTION, psid, uid, { vote: next }, 'before');
         let inc = next;
         if (before?.vote) inc -= before.vote;
-        const psdoc = inc ? await document.inc(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'vote', inc) : doc;
+        const psdoc = inc
+            ? parentId !== undefined
+                ? await document.coll.findOneAndUpdate(
+                      {
+                          domainId,
+                          docType: document.TYPE_PROBLEM_SOLUTION,
+                          docId: psid,
+                          parentType: document.TYPE_PROBLEM,
+                          parentId,
+                      },
+                      { $inc: { vote: inc } },
+                      { returnDocument: 'after' },
+                  )
+                : await document.inc(domainId, document.TYPE_PROBLEM_SOLUTION, psid, 'vote', inc)
+            : doc;
+        if (!psdoc) throw new SolutionNotFoundError(domainId, psid);
         return { ...psdoc, userVote: next };
     }
 

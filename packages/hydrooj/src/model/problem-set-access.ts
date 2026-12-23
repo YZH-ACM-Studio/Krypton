@@ -205,11 +205,8 @@ export class ProblemSetAccessService {
     ): Promise<Map<string, ProblemSetAccessDecision>> {
         const result = new Map<string, ProblemSetAccessDecision>();
         if (!tdocs.length) return result;
-        if (
-            !user.hasPerm(PERM.PERM_VIEW_TRAINING) &&
-            !user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) &&
-            !tdocs.some((tdoc) => canManageProblemSet(user, tdoc))
-        ) {
+        const hasViewTraining = user.hasPerm(PERM.PERM_VIEW_TRAINING) || user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        if (!hasViewTraining && !tdocs.some((tdoc) => canManageProblemSet(user, tdoc))) {
             for (const tdoc of tdocs) {
                 result.set(String(tdoc.docId), { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
             }
@@ -219,6 +216,7 @@ export class ProblemSetAccessService {
         const seenSetIds = new Set<string>();
         for (const tdoc of tdocs) {
             if (!isProblemSetKind(tdoc.kind)) continue;
+            if (!hasViewTraining && !canManageProblemSet(user, tdoc)) continue;
             const key = String(tdoc.docId);
             if (!seenSetIds.has(key)) {
                 seenSetIds.add(key);
@@ -293,12 +291,13 @@ export class ProblemSetAccessService {
         }
         for (const tdoc of tdocs) {
             const key = String(tdoc.docId);
-            if (!isProblemSetKind(tdoc.kind)) {
+            const canManage = canManageProblemSet(user, tdoc);
+            if (!isProblemSetKind(tdoc.kind) || (!hasViewTraining && !canManage)) {
                 result.set(key, { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
                 continue;
             }
             const sources: ProblemSetAccessSource[] = [];
-            if (canManageProblemSet(user, tdoc)) sources.push({ kind: 'manage' });
+            if (canManage) sources.push({ kind: 'manage' });
             const audience = problemSetAudienceOf(tdoc);
             if (audience.public) sources.push({ kind: 'public' });
             for (const groupId of audience.groupIds) {

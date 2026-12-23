@@ -39,6 +39,26 @@ function attachStreamAbortCleanup(handler: Handler, stream: unknown): boolean {
     return true;
 }
 
+const ACTIVE_SCRIPT_MIME_TYPES = new Set([
+    'image/svg+xml',
+    'text/html',
+    'application/xhtml+xml',
+    'application/xml',
+    'text/xml',
+    'text/javascript',
+    'application/javascript',
+    'application/x-javascript',
+    'application/ecmascript',
+    'text/ecmascript',
+]);
+const ACTIVE_SCRIPT_EXTENSION_RE = /\.(?:svg|svgz|html|htm|xhtml|xml|js|mjs|cjs)$/i;
+
+export function isActiveScriptAttachment(filename: string, contentType: string): boolean {
+    const normalizedType = contentType.split(';')[0].trim().toLowerCase();
+    if (ACTIVE_SCRIPT_MIME_TYPES.has(normalizedType) || normalizedType.includes('javascript')) return true;
+    return ACTIVE_SCRIPT_EXTENSION_RE.test(filename.trim());
+}
+
 export async function sendProblemAttachment(handler: Handler, target: string, filename: string, noDisposition: boolean) {
     let meta: { size?: number } | null;
     let body: unknown;
@@ -60,17 +80,23 @@ export async function sendProblemAttachment(handler: Handler, target: string, fi
         const lookedUp = lookup(filename);
         const contentType = typeof lookedUp === 'string' ? lookedUp : 'application/octet-stream';
         if (!attachStreamAbortCleanup(handler, body)) return;
-        handler.response.type = contentType;
-        // SVG is an image type that can carry script. Keep it as a download.
-        const inline =
-            contentType === 'image/png' ||
-            contentType === 'image/jpeg' ||
-            contentType === 'image/gif' ||
-            contentType === 'image/webp' ||
-            contentType === 'image/bmp' ||
-            contentType === 'application/pdf';
-        if (!noDisposition && !inline) {
+        const activeScript = isActiveScriptAttachment(filename, contentType);
+        if (activeScript) {
+            handler.response.type = 'application/octet-stream';
             handler.response.disposition = `attachment; filename="${encodeRFC5987ValueChars(filename)}"`;
+            handler.response.addHeader('Content-Security-Policy', 'sandbox');
+        } else {
+            handler.response.type = contentType;
+            const inline =
+                contentType === 'image/png' ||
+                contentType === 'image/jpeg' ||
+                contentType === 'image/gif' ||
+                contentType === 'image/webp' ||
+                contentType === 'image/bmp' ||
+                contentType === 'application/pdf';
+            if (!noDisposition && !inline) {
+                handler.response.disposition = `attachment; filename="${encodeRFC5987ValueChars(filename)}"`;
+            }
         }
         handler.response.addHeader('X-Content-Type-Options', 'nosniff');
         handler.response.addHeader('Cache-Control', 'private, max-age=300');

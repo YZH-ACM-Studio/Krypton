@@ -47,7 +47,7 @@ import user from '../model/user';
 import { Handler, param, post, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
 import { assertCourseAccessible, canManageCourse, courseAssignsUserGroups, courseUserGroupIds, isCourseHidden } from '../lib/course-access';
-import { canCreateTeachType } from '../lib/teach-access';
+import { canCreateTeachType, canManageTeachContainer, type TeachActor } from '../lib/teach-access';
 import { assertGroupsAttachable, describeGroupRefs, listAttachableGroups, parseGroupIdList } from '../lib/user-group-attach';
 import { isCourseExamCompleteFromStatus } from '../lib/course-exam-complete';
 import { courseExamRosterFact, courseExamRosterFactsByUid, courseExamRosterMeta } from '../lib/course-exam-roster';
@@ -853,7 +853,14 @@ function assertChapterProblemSetStagesValid(
     }
 }
 
-async function parseChaptersJson(domainId: string, raw: string, previous: TrainingNode[] = []): Promise<TrainingNode[]> {
+function chapterProblemSetStageKey(stageIds?: readonly number[]): string {
+    if (!stageIds?.length) return '*';
+    return Array.from(new Set(stageIds.map((id) => Number(id))))
+        .sort((left, right) => left - right)
+        .join(',');
+}
+
+async function parseChaptersJson(domainId: string, raw: string, previous: TrainingNode[] = [], actor?: TeachActor): Promise<TrainingNode[]> {
     const chapters = parseChapterStructure(raw, previous);
     const setIds = new Map<string, ObjectId>();
     const contestIds = new Map<string, ObjectId>();
@@ -863,18 +870,37 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
     }
     if (!setIds.size && !contestIds.size) return chapters;
 
-    type ReferencedSet = Pick<TrainingDoc, 'docId' | 'kind' | 'dag'>;
+    const previousSetStages = new Map<string, Set<string>>();
+    const previousTids = new Set<string>();
+    for (const node of previous || []) {
+        if (node.problemSetId) {
+            const key = String(node.problemSetId);
+            const stages = previousSetStages.get(key) || new Set<string>();
+            stages.add(chapterProblemSetStageKey(node.stageIds));
+            previousSetStages.set(key, stages);
+        }
+        for (const tid of node.tids || []) previousTids.add(String(tid));
+    }
+
+    type ReferencedSet = Pick<TrainingDoc, 'docId' | 'kind' | 'dag' | 'owner' | 'maintainer'>;
+    interface ReferencedContest {
+        docId: ObjectId;
+        owner: number;
+        maintainer?: number[];
+        rule?: string;
+        setConfig?: { purpose?: unknown };
+    }
     let sets: ReferencedSet[];
-    let contests: { docId: ObjectId }[];
+    let contests: ReferencedContest[];
     try {
         [sets, contests] = await Promise.all([
             setIds.size
                 ? training.getMulti(domainId, { docId: { $in: [...setIds.values()] } })
-                      .project<ReferencedSet>({ docId: 1, kind: 1, dag: 1 }).toArray()
+                      .project<ReferencedSet>({ docId: 1, kind: 1, dag: 1, owner: 1, maintainer: 1 }).toArray()
                 : [],
             contestIds.size
                 ? contest.getMulti(domainId, { docId: { $in: [...contestIds.values()] } })
-                      .project<{ docId: ObjectId }>({ docId: 1 }).toArray()
+                      .project<ReferencedContest>({ docId: 1, owner: 1, maintainer: 1, rule: 1, setConfig: 1 }).toArray()
                 : [],
         ]);
     } catch (error) {
@@ -884,16 +910,43 @@ async function parseChaptersJson(domainId: string, raw: string, previous: Traini
     }
 
     const byId = new Map(sets.map((doc) => [doc.docId.toHexString(), doc]));
-    const existingContests = new Set(contests.map((doc) => doc.docId.toHexString()));
+    const contestsById = new Map(contests.map((doc) => [doc.docId.toHexString(), doc]));
     for (const { _id, problemSetId, stageIds, tids } of chapters) {
         if (problemSetId) {
-            const set = byId.get(problemSetId.toHexString());
+            const setKey = problemSetId.toHexString();
+            const set = byId.get(setKey);
             if (!set) throw new TrainingNotFoundError(domainId, problemSetId);
             if (!isProblemSetKind(set.kind)) throw new ValidationError('problemSetId', null, localizedErrorText`引用的不是题集`);
             assertChapterProblemSetStagesValid(domainId, _id, problemSetId, set.dag || [], stageIds || []);
+            const unchangedBinding = previousSetStages.get(setKey)?.has(chapterProblemSetStageKey(stageIds)) === true;
+            if (actor && !unchangedBinding && !canManageTeachContainer(actor, 'practice', set)) {
+                logger.warn(
+                    'Course chapter problem set binding rejected domain=%s chapter=%d problemSet=%s actor=%d reason=permission-denied',
+                    domainId,
+                    _id,
+                    setKey,
+                    actor._id,
+                );
+                throw new PermissionError(PERM.PERM_EDIT_TRAINING);
+            }
         }
         for (const tid of tids || []) {
-            if (!existingContests.has(tid.toHexString())) throw new ValidationError('tids', null, localizedErrorText`比赛不存在: ${tid}`);
+            const tidKey = tid.toHexString();
+            const cdoc = contestsById.get(tidKey);
+            if (!cdoc) throw new ValidationError('tids', null, localizedErrorText`比赛不存在: ${tid}`);
+            if (actor && !previousTids.has(tidKey)) {
+                const contestType = cdoc.setConfig?.purpose === 'homework' || cdoc.rule === 'homework' ? 'homework' : 'exam';
+                if (!canManageTeachContainer(actor, contestType, cdoc)) {
+                    logger.warn(
+                        'Course chapter contest binding rejected domain=%s chapter=%d tid=%s actor=%d reason=permission-denied',
+                        domainId,
+                        _id,
+                        tidKey,
+                        actor._id,
+                    );
+                    throw new PermissionError(contestType === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
+                }
+            }
         }
     }
     return chapters;
@@ -1490,7 +1543,7 @@ class CourseEditHandler extends Handler {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const previousDag = this.tdoc?.dag || [];
-        const dag = await parseChaptersJson(authoritativeDomainId, chaptersJson, previousDag);
+        const dag = await parseChaptersJson(authoritativeDomainId, chaptersJson, previousDag, this.user);
         const courseVideoDueAt = parseCourseVideoDueAt(courseVideoDueAtRaw);
         const selectedCourseNodeId = await resolveKnowledgeCourseNodeId(
             authoritativeDomainId,
@@ -1523,6 +1576,8 @@ class CourseEditHandler extends Handler {
                   dag,
                   binding: parsedExam,
                   courseGroupIds: groupIds,
+                  actor: this.user,
+                  previousContestId: this.tdoc?.courseExam?.contestId ?? null,
               })
             : null;
         if (tid && !parsedExam && this.tdoc?.courseExam) {

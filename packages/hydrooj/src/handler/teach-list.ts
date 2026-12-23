@@ -336,7 +336,19 @@ class TeachListHandler extends Handler {
                     invalid('status', localizedErrorText`首页题目集视图仅支持进行中或即将开始状态。`);
                 }
                 const homeLimit = readHomeLimit(args.limit);
-                const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
+                const baseFilter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
+                const filter: Filter<Tdoc> | null =
+                    baseFilter && status === 'upcoming'
+                        ? ({
+                              $and: [
+                                  baseFilter,
+                                  {
+                                      beginAt: { $exists: true, $ne: null },
+                                      endAt: { $exists: true, $ne: null },
+                                  },
+                              ],
+                          } as Filter<Tdoc>)
+                        : baseFilter;
                 const [total, docs] = filter
                     ? await Promise.all([
                         countContests(domainId, filter),

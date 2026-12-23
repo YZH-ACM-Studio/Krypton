@@ -514,6 +514,41 @@ function isExamPaperAdminPreview(user: { own(doc: any): boolean; hasPerm(...perm
     return user.own(tdoc) || user.hasPerm(PERM.PERM_EDIT_CONTEST) || user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
 }
 
+function parseStrictRouteTid(raw: unknown): ObjectId {
+    if (raw instanceof ObjectId) return raw;
+    if (typeof raw === 'string' && ObjectId.isValid(raw)) {
+        const oid = new ObjectId(raw);
+        if (oid.toHexString() === raw.toLowerCase()) return oid;
+    }
+    throw new ValidationError('tid');
+}
+
+export function resolveAuthoritativeRouteTid(
+    handler: Pick<Handler, 'request' | 'args'>,
+    fallbackTid?: ObjectId,
+): ObjectId {
+    const params = handler.request?.params;
+    const hasRouteTid = Boolean(params && typeof params === 'object' && Object.hasOwn(params, 'tid') && params.tid !== undefined);
+    const routeTid = hasRouteTid ? parseStrictRouteTid(params!.tid) : undefined;
+    const authoritative = routeTid ?? fallbackTid;
+    if (!authoritative) throw new ValidationError('tid');
+    if (routeTid && fallbackTid && !fallbackTid.equals(routeTid)) {
+        throw new ValidationError('tid');
+    }
+    const query = handler.request?.query;
+    if (query && typeof query === 'object' && Object.hasOwn(query, 'tid') && query.tid !== undefined) {
+        if (!parseStrictRouteTid(query.tid).equals(authoritative)) throw new ValidationError('tid');
+    }
+    const body = handler.request?.body;
+    if (body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'tid') && (body as Record<string, unknown>).tid !== undefined) {
+        if (!parseStrictRouteTid((body as Record<string, unknown>).tid).equals(authoritative)) throw new ValidationError('tid');
+    }
+    if (handler.args && typeof handler.args === 'object') {
+        handler.args.tid = authoritative;
+    }
+    return authoritative;
+}
+
 function assertPaperProblemsReadable(handler: PaperBaseHandler) {
     if (handler.examPaperAdminPreview) return;
     if (contest.isNotStarted(handler.tdoc)) throw new ContestNotLiveError(handler.tid);
@@ -550,6 +585,7 @@ class PaperBaseHandler extends Handler {
 
     @param('tid', Types.ObjectId)
     async _prepare(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         this.clientOnlyView = false;
         const authoritativeDomainId = String(this.domain?._id);
         this.tid = tid;
@@ -1591,7 +1627,13 @@ class ExamModeHomeHandler extends Handler {
                 lockdownMode: !!t.lockdownMode,
                 networkLockdownMode: !!t.networkLockdownMode,
                 pids: t.pids || [],
-                inWindow: t.beginAt.getTime() <= now && now <= t.endAt.getTime(),
+                inWindow:
+                    t.beginAt instanceof Date &&
+                    t.endAt instanceof Date &&
+                    !Number.isNaN(t.beginAt.getTime()) &&
+                    !Number.isNaN(t.endAt.getTime()) &&
+                    t.beginAt.getTime() <= now &&
+                    now <= t.endAt.getTime(),
             }));
         }
 
@@ -1758,6 +1800,7 @@ class ExamModeEntryHandler extends Handler {
      */
     @param('tid', Types.ObjectId)
     async get(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         const tdoc = await contest.get(authoritativeDomainId, tid);
         if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`);
@@ -1952,6 +1995,7 @@ class ExamModeProblemListHandler extends ContestProblemListHandler {
 
     @param('tid', Types.ObjectId)
     async get(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         if (this.tdoc.setConfig) {
             this.response.redirect = this.url('paper_layout', { tid });
             return;
@@ -1977,6 +2021,7 @@ class ExamModeAnnouncementsHandler extends ContestProblemListHandler {
 
     @param('tid', Types.ObjectId)
     async get(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         if (this.tdoc.setConfig) {
             this.response.redirect = this.url('paper_layout', { tid });
             return;
@@ -1998,6 +2043,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
     @route('pid', Types.ProblemId, true)
     @param('tid', Types.ObjectId)
     async _prepare(_domainId: string, pid: number | string, tid?: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         if (!tid) throw new NotFoundError(localizedErrorText`Contest`);
         if (this.tdoc?.setConfig || this.tdoc?.rule === 'exam') {
             this.response.redirect = `${this.url('paper_layout', { tid })}?section=problems&q=${encodeURIComponent(String(pid))}`;
@@ -2024,6 +2070,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
 
     @param('tid', Types.ObjectId)
     async get(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = this.authoritativeDomainId();
         if (this.response.redirect) return; // _prepare already bounced.
         await super.get(authoritativeDomainId, tid, false);
@@ -2046,6 +2093,7 @@ class ExamModeScoreboardHandler extends ContestScoreboardHandler {
     @param('tid', Types.ObjectId)
     @param('view', Types.String, true)
     async get(_domainId: string, tid: ObjectId, viewId = 'default') {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = this.authoritativeDomainId();
         if (
             !this.user.own(this.tdoc) &&
@@ -2064,6 +2112,7 @@ class ExamModeScoreboardHandler extends ContestScoreboardHandler {
 class ExamModePrintHandler extends ContestPrintHandler {
     @param('tid', Types.ObjectId)
     async prepare(_args: { domainId?: string }, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = this.authoritativeDomainId();
         const { tsdoc } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
         this.tsdoc = tsdoc;
@@ -2087,6 +2136,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
     @route('pid', Types.ProblemId, true)
     @param('tid', Types.ObjectId)
     async _prepare(_domainId: string, pid: number | string, tid?: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         if (!tid) throw new NotFoundError(localizedErrorText`Contest`);
         const authoritativeDomainId = this.authoritativeDomainId();
         if (await redirectEndedProgrammingWorkspaceBeforeClientAccess(this, authoritativeDomainId, this.tdoc, tid)) return;
@@ -2138,8 +2188,7 @@ class ExamModeRecordListHandler extends RecordListHandler {
         _allDomain = false,
         _stat = false,
     ) {
-        const contestId = tid || this.tdoc?.docId;
-        if (!contestId) throw new NotFoundError(localizedErrorText`Contest`);
+        const contestId = resolveAuthoritativeRouteTid(this, tid || this.tdoc?.docId);
         const authoritativeDomainId = this.authoritativeDomainId();
         const boundClient = await boundClientSessionForDoc(this, contestId);
         const { previewMode, tsdoc, isAdminBypass, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, contestId, this.tdoc);
@@ -2172,17 +2221,24 @@ class ExamModeRecordListHandler extends RecordListHandler {
 }
 
 class ExamModeRecordDetailHandler extends RecordDetailHandler {
+    @param('tid', Types.ObjectId, true)
+    async __prepare(_domainId: string, tid?: ObjectId) {
+        const routeTid = resolveAuthoritativeRouteTid(this, tid);
+        await super.__prepare(this.authoritativeDomainId(), routeTid);
+    }
+
     @param('rid', Types.ObjectId)
     @param('download', Types.Boolean)
     @param('rev', Types.ObjectId, true)
     async get(_domainId: string, rid: ObjectId, download = false, rev?: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
         const routeTidArg = this.args?.tid;
-        const routeTid = routeTidArg instanceof ObjectId
+        const fallbackTid = routeTidArg instanceof ObjectId
             ? routeTidArg
             : typeof routeTidArg === 'string' && ObjectId.isValid(routeTidArg)
                 ? new ObjectId(routeTidArg)
-                : null;
+                : undefined;
+        const routeTid = resolveAuthoritativeRouteTid(this, fallbackTid);
         // Self-test records use the pretest sentinel, not this contest id.
         // The shell polls this same route, and the result needs compiler text
         // and per-case output, which the formal exam payload strips.
@@ -2225,6 +2281,7 @@ class ExamModeDiscussionListHandler extends Handler {
 
     @param('tid', Types.ObjectId)
     async prepare(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         this.tdoc = await contest.get(authoritativeDomainId, tid);
@@ -2245,6 +2302,7 @@ class ExamModeDiscussionListHandler extends Handler {
     @param('page', Types.PositiveInt, true)
     @param('all', Types.Boolean)
     async get(_domainId: string, tid: ObjectId, page = 1, all = false) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         const { previewMode, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
         const vnode = await discussion.getVnode(authoritativeDomainId, document.TYPE_CONTEST, tid.toHexString(), this.user);
@@ -2285,6 +2343,7 @@ class ExamModeDiscussionCreateHandler extends Handler {
 
     @param('tid', Types.ObjectId)
     async prepare(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         this.checkPerm(PERM.PERM_CREATE_DISCUSSION);
@@ -2314,6 +2373,7 @@ class ExamModeDiscussionCreateHandler extends Handler {
     @param('highlight', Types.Boolean)
     @param('pin', Types.Boolean)
     async post(_domainId: string, tid: ObjectId, title: string, content: string, highlight = false, pin = false) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         await this.limitRate('add_discussion', 3600, 60);
         if (highlight) this.checkPerm(PERM.PERM_HIGHLIGHT_DISCUSSION);
@@ -2340,6 +2400,7 @@ class ExamModeDiscussionDetailHandler extends DiscussionDetailHandler {
 
     @param('tid', Types.ObjectId)
     async prepare(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = String(this.domain?._id);
         this.tdoc = await contest.get(authoritativeDomainId, tid);
         if (!this.tdoc) throw new NotFoundError(localizedErrorText`Contest`);

@@ -447,6 +447,42 @@ async function publicTestHints(raw: unknown): Promise<TestHints> {
     return hints;
 }
 
+async function canViewRecordCode(params: {
+    handler: Pick<ContestDetailBaseHandler, 'user' | 'domain'>;
+    rdoc: RecordDoc;
+    tdoc?: Tdoc;
+    tsdoc?: { attend?: number } | null;
+    selfStatus?: number;
+    contextualProblemAccess: boolean;
+    teamRecordAccess: boolean;
+    canShowRecordForUser?: boolean;
+    hasRealContestRecord?: boolean;
+}): Promise<boolean> {
+    const { handler, rdoc, tdoc, tsdoc, selfStatus, contextualProblemAccess, teamRecordAccess } = params;
+    const actor = handler.user;
+    let canView = isVerifyRecord(rdoc.contest)
+        ? rdoc.uid === actor._id || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+        : !contextualProblemAccess && tdoc && contest.getParticipationMode(tdoc) === 'team'
+          ? teamRecordAccess
+          : rdoc.uid === actor._id;
+    canView ||= actor.hasPriv(PRIV.PRIV_READ_RECORD_CODE);
+    canView ||= actor.hasPerm(PERM.PERM_READ_RECORD_CODE);
+    canView ||= actor.hasPerm(PERM.PERM_READ_RECORD_CODE_ACCEPT) && selfStatus === STATUS.STATUS_ACCEPTED;
+    const includeContestGrants = params.hasRealContestRecord !== undefined ? params.hasRealContestRecord : Boolean(tdoc);
+    if (includeContestGrants && tdoc) {
+        canView ||= actor.own(tdoc);
+        if (tdoc.setConfig && readStoredSetConfig(tdoc).settings.authorization) {
+            const showRecord = params.canShowRecordForUser ?? (await contest.canShowRecordForUser.call(handler, tdoc));
+            canView ||= showRecord;
+        }
+        if (contest.getParticipationMode(tdoc) !== 'team' && tdoc.allowViewCode && contest.isDone(tdoc)) {
+            const status = tsdoc !== undefined ? tsdoc : await contest.getStatus(rdoc.domainId, tdoc.docId, actor._id);
+            canView ||= !!status?.attend;
+        }
+    }
+    return canView;
+}
+
 async function getCurrentTeamForRecord(domainId: string, rdoc: RecordDoc, uid: number): Promise<contestTeam.ContestTeamDoc | null> {
     if (!(rdoc.contest instanceof ObjectId) || !(rdoc.contestTeamId instanceof ObjectId)) return null;
     if (isNonContestSentinel(rdoc.contest)) return null;
@@ -1037,23 +1073,15 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             user.getById(domainId, rdoc.uid),
         ]);
 
-        let canViewCode = isVerifyRecord(rdoc.contest)
-            ? rdoc.uid === this.user._id || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-            : !contextualProblemAccess && this.tdoc && contest.getParticipationMode(this.tdoc) === 'team'
-              ? this.teamRecordAccess
-              : rdoc.uid === this.user._id;
-        canViewCode ||= this.user.hasPriv(PRIV.PRIV_READ_RECORD_CODE);
-        canViewCode ||= this.user.hasPerm(PERM.PERM_READ_RECORD_CODE);
-        canViewCode ||= this.user.hasPerm(PERM.PERM_READ_RECORD_CODE_ACCEPT) && self?.status === STATUS.STATUS_ACCEPTED;
-        if (this.tdoc) {
-            canViewCode ||= this.user.own(this.tdoc);
-            if (this.tdoc.setConfig && readStoredSetConfig(this.tdoc).settings.authorization) {
-                canViewCode ||= await contest.canShowRecordForUser.call(this, this.tdoc);
-            }
-            if (contest.getParticipationMode(this.tdoc) !== 'team' && this.tdoc.allowViewCode && contest.isDone(this.tdoc)) {
-                canViewCode ||= this.tsdoc?.attend;
-            }
-        }
+        const canViewCode = await canViewRecordCode({
+            handler: this,
+            rdoc,
+            tdoc: this.tdoc,
+            tsdoc: this.tsdoc,
+            selfStatus: self?.status,
+            contextualProblemAccess,
+            teamRecordAccess: this.teamRecordAccess,
+        });
         if (
             download &&
             !this.postContestPracticeRecordAccess &&
@@ -1663,6 +1691,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     applyProjection = false;
     noTemplate = false;
     canViewCode = false;
+    selfProblemStatus?: number;
     authorizedSetRecord = false;
     teamRecordAccess = false;
     liveClientRecordCodeOnly = false;
@@ -1692,7 +1721,6 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             await assertVirtualContestRecordAccess(domainId, rdoc, this.user);
             this.tdoc = await contest.get(domainId, rdoc.sourceContestId);
             await hideLoadedContest(domainId, this.tdoc, this.user);
-            this.canViewCode = rdoc.uid === this.user._id || this.user.hasPriv(PRIV.PRIV_READ_RECORD_CODE);
         } else if (practice) {
             if (!tid || realContestRecord) throw new PermissionError(PERM.PERM_VIEW_RECORD);
             this.tdoc = await contest.get(domainId, tid);
@@ -1719,21 +1747,23 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             this.practiceRecordPid = rdoc.pid;
         } else if (tid && rdoc.contest instanceof ObjectId && record.RECORD_PRETEST.equals(rdoc.contest)) {
             this.tdoc = await contest.get(domainId, tid);
+            if (!this.tdoc) throw new PermissionError(PERM.PERM_VIEW_RECORD);
             await hideLoadedContest(domainId, this.tdoc, this.user);
-            const tsdoc = await contest.getStatus(domainId, tid, this.user._id);
-            if (
-                !this.tdoc ||
-                rdoc.uid !== this.user._id ||
-                tsdoc?.attend !== 1 ||
-                !studentContestProblemPids(
-                    this.tdoc,
-                    tsdoc,
-                    this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
-                ).includes(rdoc.pid)
-            ) {
-                throw new PermissionError(PERM.PERM_VIEW_RECORD);
+            if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+                const tsdoc = await contest.getStatus(domainId, tid, this.user._id);
+                const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+                const allowedPids =
+                    (await currentSetProblemPids(this.tdoc, this.user._id, canManageContest)) ??
+                    studentContestProblemPids(this.tdoc, tsdoc, canManageContest);
+                if (rdoc.uid !== this.user._id || tsdoc?.attend !== 1 || !allowedPids.includes(rdoc.pid)) {
+                    throw new PermissionError(PERM.PERM_VIEW_RECORD);
+                }
             }
             this.contestPretestRecordAccess = true;
+        } else if (isNonContestSentinel(rdoc.contest) || rdoc.contest?.toString().startsWith('0'.repeat(23))) {
+            if (rdoc.uid !== this.user._id && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+                throw new PermissionError(PERM.PERM_VIEW_RECORD);
+            }
         } else if (realContestRecord) {
             this.tdoc = await contest.get(domainId, rdoc.contest);
             if (this.tdoc.setConfig) {
@@ -1755,13 +1785,21 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                 this.recordTeamId = rdoc.contestTeamId;
                 this.recordContestId = rdoc.contest;
             }
+            const canShowOthers = await contest.canShowRecordForUser.call(this, this.tdoc);
+            if (teamContestRecord) {
+                if (!this.teamRecordAccess && (!this.tdoc.setConfig || !canShowOthers)) this.checkPerm(PERM.PERM_VIEW_RECORD);
+            } else if (rdoc.uid !== this.user._id && (!this.tdoc.setConfig || !canShowOthers)) {
+                this.checkPerm(PERM.PERM_VIEW_RECORD);
+            }
             let canView = this.user.own(this.tdoc);
-            canView ||= (await contest.canShowRecordForUser.call(this, this.tdoc));
+            canView ||= canShowOthers;
             canView ||= (teamContestRecord ? this.teamRecordAccess : this.user._id === rdoc.uid) && (await contest.canShowSelfRecordForUser.call(this, this.tdoc));
             if (!canView) throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
             if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
                 this.applyProjection = true;
             }
+        } else if (rdoc.uid !== this.user._id) {
+            this.checkPerm(PERM.PERM_VIEW_RECORD);
         }
         const contextualProblemAccess = this.postContestPracticeRecordAccess || this.contestPretestRecordAccess;
         const problemViewContext = {
@@ -1777,28 +1815,16 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             readRecordContextProblem(rdoc.domainId, this.user, problemViewContext, rdoc.pid, problem.PROJECTION_PUBLIC),
             problem.getStatus(domainId, rdoc.pid, this.user._id),
         ]);
-
-        this.canViewCode = isVerifyRecord(rdoc.contest)
-            ? rdoc.uid === this.user._id || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-            : !contextualProblemAccess && this.tdoc && contest.getParticipationMode(this.tdoc) === 'team'
-              ? this.teamRecordAccess
-              : rdoc.uid === this.user._id;
-        this.canViewCode ||= this.user.hasPriv(PRIV.PRIV_READ_RECORD_CODE);
-        this.canViewCode ||= this.user.hasPerm(PERM.PERM_READ_RECORD_CODE);
-        this.canViewCode ||= this.user.hasPerm(PERM.PERM_READ_RECORD_CODE_ACCEPT) && self?.status === STATUS.STATUS_ACCEPTED;
-        // Same grant as RecordDetailHandler.get. The page bootstrap includes
-        // source for a contest owner or maintainer, then this socket's first
-        // push used to replace it with an empty string.
-        if (realContestRecord && this.tdoc) {
-            this.canViewCode ||= this.user.own(this.tdoc);
-            if (this.tdoc.setConfig && readStoredSetConfig(this.tdoc).settings.authorization) {
-                this.canViewCode ||= await contest.canShowRecordForUser.call(this, this.tdoc);
-            }
-            if (contest.getParticipationMode(this.tdoc) !== 'team' && this.tdoc.allowViewCode && contest.isDone(this.tdoc)) {
-                const tsdoc = await contest.getStatus(domainId, this.tdoc.docId, this.user._id);
-                this.canViewCode ||= !!tsdoc?.attend;
-            }
-        }
+        this.selfProblemStatus = self?.status;
+        this.canViewCode = await canViewRecordCode({
+            handler: this,
+            rdoc,
+            tdoc: this.tdoc,
+            selfStatus: this.selfProblemStatus,
+            contextualProblemAccess,
+            teamRecordAccess: this.teamRecordAccess,
+            hasRealContestRecord: realContestRecord,
+        });
 
         if (!pdoc) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_HIDDEN);
 
@@ -1858,14 +1884,24 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             if (this.disposed) return;
             if (!await recheckSetRecordParticipation(this, this.tdoc, rdoc._id)) return;
             if (this.disposed) return;
-            const own = rdoc.uid === this.user._id || (this.teamRecordAccess && await canAccessCurrentTeamRecord(this.args.domainId, rdoc, this.user._id));
+            const teamAccess = this.teamRecordAccess && (await canAccessCurrentTeamRecord(this.args.domainId, rdoc, this.user._id));
+            const own = rdoc.uid === this.user._id || teamAccess;
             const details = await contest.canShowRecordForUser.call(this, this.tdoc);
             if (this.disposed) return;
             if (!details && (!own || !await contest.canShowSelfRecordForUser.call(this, this.tdoc))) {
                 if (!this.disposed) this.close(4003, 'Problem set record access revoked');
                 return;
             }
-            this.canViewCode = own || details;
+            this.canViewCode = await canViewRecordCode({
+                handler: this,
+                rdoc,
+                tdoc: this.tdoc,
+                selfStatus: this.selfProblemStatus,
+                contextualProblemAccess: false,
+                teamRecordAccess: teamAccess,
+                canShowRecordForUser: details,
+                hasRealContestRecord: true,
+            });
             rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
             if (this.disposed) return;
         }
@@ -1878,16 +1914,16 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         }
         rdoc = omit(rdoc, INTERNAL_RECORD_FIELDS) as RecordDoc;
         rdoc = formatRecordJudgeMessages(rdoc, this.translate.bind(this));
+        if (!this.canViewCode) {
+            rdoc = {
+                ...rdoc,
+                code: '',
+                files: {},
+                compilerTexts: [],
+            };
+        }
         if (this.liveClientRecordCodeOnly) {
-            const codeVisibleRecord = this.canViewCode
-                ? rdoc
-                : {
-                      ...rdoc,
-                      code: '',
-                      files: {},
-                      compilerTexts: [],
-                  };
-            const payload = buildExamModeRecordCodePayload({ rdoc: codeVisibleRecord, tdoc: this.tdoc, pdoc: this.pdoc, langs });
+            const payload = buildExamModeRecordCodePayload({ rdoc, tdoc: this.tdoc, pdoc: this.pdoc, langs });
             if (!this.disposed) this.send({ rdoc: payload.rdoc });
             return;
         }
@@ -1963,6 +1999,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             rdoc = {
                 ...rdoc,
                 code: '',
+                files: {},
                 compilerTexts: [],
             };
         }

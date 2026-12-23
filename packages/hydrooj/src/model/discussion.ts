@@ -492,7 +492,7 @@ async function resolveVnode(
             ...tdoc,
             type,
             id: _id,
-            hidden: false,
+            hidden: Boolean(tdoc.hidden),
         };
     }
     const ndoc = prefetched?.nodes ? prefetched.nodes.get(id) : await getNode(domainId, id);

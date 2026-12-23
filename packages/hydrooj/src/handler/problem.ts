@@ -3939,6 +3939,10 @@ export class ProblemEditHandler extends ProblemManageHandler {
         let wantsConfirmedUnhide = false;
         if (managed && Object.hasOwn(body, 'hidden') && hidden === false && this.pdoc.hidden === true) {
             if (this.pdoc.managedAuthoring?.metadataStatus === 'confirmed') {
+                if ($update.title !== undefined) {
+                    await auditManagedWriteDenied(this, this.pdoc, 'edit', 'fields', ['formalTitle', 'hidden']);
+                    throw new ValidationError('formalTitle', null, localizedErrorText`修改正式标题时不能同时公开题目`);
+                }
                 wantsConfirmedUnhide = true;
                 delete ($update as { hidden?: boolean }).hidden;
             } else {
@@ -4939,20 +4943,37 @@ function requireProblemSolutionView(handler: { user: any; checkPerm(perm: bigint
 }
 
 export class ProblemSolutionHandler extends ProblemDetailHandler {
+    private assertSolutionPostAllowed(tid?: ObjectId) {
+        const bodyTid =
+            this.request?.body && typeof this.request.body === 'object' && !Array.isArray(this.request.body)
+                ? (this.request.body as Record<string, unknown>).tid
+                : undefined;
+        if (tid || this.tdoc || this.args?.tid || this.request?.query?.tid || bodyTid) {
+            throw new PermissionError(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        }
+        const accepted = this.psdoc?.status === STATUS.STATUS_ACCEPTED;
+        requireProblemSolutionView(this, accepted);
+    }
+
+    async post() {
+        this.assertSolutionPostAllowed();
+    }
+
     @param('page', Types.PositiveInt, true)
     @param('tid', Types.ObjectId, true)
     @param('sid', Types.ObjectId, true)
     async get(_domainId: string, page = 1, tid?: ObjectId, sid?: ObjectId) {
         const domainId = this.pdoc.domainId;
-        if (tid) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        if (tid || this.tdoc) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_SOLUTION);
         this.response.template = 'problem_solution.html';
         const accepted = this.psdoc?.status === STATUS.STATUS_ACCEPTED;
         requireProblemSolutionView(this, accepted);
 
         let [psdocs, pcount, pscount] = await this.paginate(solution.getMulti(domainId, this.pdoc.docId), page, 'solution');
         if (sid) {
-            psdocs = [await solution.get(domainId, sid)];
-            if (!psdocs[0]) throw new SolutionNotFoundError(domainId, sid);
+            const target = await solution.get(domainId, sid);
+            if (!target || target.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, sid);
+            psdocs = [target];
         }
         const uids = [this.pdoc.owner];
         const docids = [];
@@ -4993,6 +5014,7 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
 
     @param('content', Types.Content)
     async postSubmit(_domainId: string, content: string) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         this.checkPerm(PERM.PERM_CREATE_PROBLEM_SOLUTION);
         const psid = await solution.add(domainId, this.pdoc.docId, this.user._id, content);
@@ -5002,31 +5024,37 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
     @param('content', Types.Content)
     @param('psid', Types.ObjectId)
     async postEditSolution(_domainId: string, content: string, psid: ObjectId) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         let psdoc = await solution.get(domainId, psid);
+        if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
         if (!this.user.own(psdoc)) this.checkPerm(PERM.PERM_EDIT_PROBLEM_SOLUTION);
         else this.checkPerm(PERM.PERM_EDIT_PROBLEM_SOLUTION_SELF);
-        psdoc = await solution.edit(domainId, psdoc.docId, content);
+        psdoc = await solution.edit(domainId, psdoc.docId, content, this.pdoc.docId);
         this.back({ psdoc });
     }
 
     @param('psid', Types.ObjectId)
     async postDeleteSolution(_domainId: string, psid: ObjectId) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         const psdoc = await solution.get(domainId, psid);
+        if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
         if (!this.user.own(psdoc)) this.checkPerm(PERM.PERM_DELETE_PROBLEM_SOLUTION);
         else this.checkPerm(PERM.PERM_DELETE_PROBLEM_SOLUTION_SELF);
-        await solution.del(domainId, psdoc.docId);
+        await solution.del(domainId, psdoc.docId, this.pdoc.docId);
         this.back();
     }
 
     @param('psid', Types.ObjectId)
     @param('content', Types.Content)
     async postReply(_domainId: string, psid: ObjectId, content: string) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         this.checkPerm(PERM.PERM_REPLY_PROBLEM_SOLUTION);
         const psdoc = await solution.get(domainId, psid);
-        await solution.reply(domainId, psdoc.docId, this.user._id, content);
+        if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
+        await solution.reply(domainId, psdoc.docId, this.user._id, content, this.pdoc.docId);
         this.back();
     }
 
@@ -5034,42 +5062,50 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
     @param('psrid', Types.ObjectId)
     @param('content', Types.Content)
     async postEditReply(_domainId: string, psid: ObjectId, psrid: ObjectId, content: string) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         const [psdoc, psrdoc] = await solution.getReply(domainId, psid, psrid);
-        if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
+        if (!psdoc || !psrdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
         if (!this.user.own(psrdoc) || !this.user.hasPerm(PERM.PERM_EDIT_PROBLEM_SOLUTION_REPLY_SELF)) {
             throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SOLUTION_REPLY_SELF);
         }
-        await solution.editReply(domainId, psid, psrid, content);
+        await solution.editReply(domainId, psid, psrid, content, this.pdoc.docId);
         this.back();
     }
 
     @param('psid', Types.ObjectId)
     @param('psrid', Types.ObjectId)
     async postDeleteReply(_domainId: string, psid: ObjectId, psrid: ObjectId) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         const [psdoc, psrdoc] = await solution.getReply(domainId, psid, psrid);
-        if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
+        if (!psdoc || !psrdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
         if (!this.user.own(psrdoc) || !this.user.hasPerm(PERM.PERM_DELETE_PROBLEM_SOLUTION_REPLY_SELF)) {
             this.checkPerm(PERM.PERM_DELETE_PROBLEM_SOLUTION_REPLY);
         }
-        await solution.delReply(domainId, psid, psrid);
+        await solution.delReply(domainId, psid, psrid, this.pdoc.docId);
         this.back();
     }
 
     @param('psid', Types.ObjectId)
     async postUpvote(_domainId: string, psid: ObjectId) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         this.checkPerm(PERM.PERM_VOTE_PROBLEM_SOLUTION);
-        const psdoc = await solution.vote(domainId, psid, this.user._id, 1);
+        const existing = await solution.get(domainId, psid);
+        if (!existing || existing.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
+        const psdoc = await solution.vote(domainId, psid, this.user._id, 1, this.pdoc.docId);
         this.back({ vote: psdoc.vote, user_vote: psdoc.userVote });
     }
 
     @param('psid', Types.ObjectId)
     async postDownvote(_domainId: string, psid: ObjectId) {
+        this.assertSolutionPostAllowed();
         const domainId = this.pdoc.domainId;
         this.checkPerm(PERM.PERM_VOTE_PROBLEM_SOLUTION);
-        const psdoc = await solution.vote(domainId, psid, this.user._id, -1);
+        const existing = await solution.get(domainId, psid);
+        if (!existing || existing.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
+        const psdoc = await solution.vote(domainId, psid, this.user._id, -1, this.pdoc.docId);
         this.back({ vote: psdoc.vote, user_vote: psdoc.userVote });
     }
 }
@@ -5080,15 +5116,16 @@ export class ProblemSolutionRawHandler extends ProblemDetailHandler {
     @param('tid', Types.ObjectId, true)
     async get(_domainId: string, psid: ObjectId, psrid?: ObjectId, tid?: ObjectId) {
         const domainId = this.pdoc.domainId;
-        if (tid) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_SOLUTION);
+        if (tid || this.tdoc) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_SOLUTION);
         const accepted = this.psdoc?.status === STATUS.STATUS_ACCEPTED;
         requireProblemSolutionView(this, accepted);
         if (psrid) {
             const [psdoc, psrdoc] = await solution.getReply(domainId, psid, psrid);
-            if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(psid, psrid);
+            if (!psdoc || !psrdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(psid, psrid);
             this.response.body = psrdoc.content;
         } else {
             const psdoc = await solution.get(domainId, psid);
+            if (!psdoc || psdoc.parentId !== this.pdoc.docId) throw new SolutionNotFoundError(domainId, psid);
             this.response.body = psdoc.content;
         }
         this.response.type = 'text/markdown';

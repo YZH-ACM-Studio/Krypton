@@ -2,7 +2,7 @@ import { Logger } from '@hydrooj/utils';
 import { PERM, PRIV, readStoredSetConfig } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { escapeRegExp } from 'lodash';
-import { ContestNotFoundError, localizedErrorText, ValidationError } from '../error';
+import { ContestNotFoundError, localizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc, TrainingNode } from '../interface';
 import * as contest from '../model/contest';
 import * as document from '../model/document';
@@ -264,6 +264,8 @@ export async function resolveCourseExamForSave(params: {
     dag: TrainingNode[];
     binding: CourseExamBinding;
     courseGroupIds: ObjectId[];
+    actor?: TeachActor;
+    previousContestId?: ObjectId | null;
 }): Promise<CourseExamBinding> {
     const binding = readStoredCourseExam(params.binding);
     let tdoc: Tdoc;
@@ -279,6 +281,27 @@ export async function resolveCourseExamForSave(params: {
     if (!supportsCourseExam(tdoc)) {
         logger.warn('Course exam binding rejected domain=%s contest=%s rule=%s reason=not-exam', params.domainId, binding.contestId, tdoc.rule);
         throw new ValidationError('courseExamContestId', null, localizedErrorText`该考试不是选择题考试`);
+    }
+    const storedConfig = tdoc.setConfig === undefined ? null : readStoredSetConfig(tdoc);
+    const isDraftContest = storedConfig
+        ? storedConfig.publication !== 'published'
+        : (tdoc as { publication?: unknown }).publication === 'draft';
+    if (isDraftContest) {
+        logger.warn('Course exam binding rejected domain=%s contest=%s reason=not-published', params.domainId, binding.contestId);
+        throw new ValidationError('courseExamContestId', null, localizedErrorText`结业考试必须先发布`);
+    }
+    const contestBindingChanged = !params.previousContestId || !params.previousContestId.equals(binding.contestId);
+    if (params.actor && contestBindingChanged) {
+        const contestType = storedConfig?.purpose === 'homework' || tdoc.rule === 'homework' ? 'homework' : 'exam';
+        if (!canManageTeachContainer(params.actor, contestType, tdoc)) {
+            logger.warn(
+                'Course exam binding rejected domain=%s contest=%s actor=%d reason=permission-denied',
+                params.domainId,
+                binding.contestId,
+                params.actor._id,
+            );
+            throw new PermissionError(contestType === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
+        }
     }
     if (binding.gate === 'chapter') {
         const chapterId = binding.chapterId;

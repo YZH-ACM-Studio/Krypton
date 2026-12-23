@@ -10,6 +10,7 @@ import {
     deadlineMode,
     effectiveProblemKind,
     groupByPta,
+    homeworkKindRevealsVerdict,
     legacyRuleCreateKind,
     letterLabel,
     ptaLabel,
@@ -963,6 +964,36 @@ export class ContestListHandler extends Handler {
     }
 }
 
+function parseStrictTidParam(raw: unknown): ObjectId {
+    if (raw instanceof ObjectId) return raw;
+    if (typeof raw === 'string' && ObjectId.isValid(raw)) {
+        const oid = new ObjectId(raw);
+        if (oid.toHexString() === raw.toLowerCase()) return oid;
+    }
+    throw new ValidationError('tid');
+}
+
+function resolveRouteTidIfPresent(handler: Pick<Handler, 'request' | 'args'>, tid?: ObjectId): ObjectId | undefined {
+    const params = handler.request?.params;
+    if (!params || typeof params !== 'object' || !Object.hasOwn(params, 'tid') || params.tid === undefined) {
+        return tid;
+    }
+    const routeTid = parseStrictTidParam(params.tid);
+    if (tid && !tid.equals(routeTid)) throw new ValidationError('tid');
+    const query = handler.request?.query;
+    if (query && typeof query === 'object' && Object.hasOwn(query, 'tid') && query.tid !== undefined) {
+        if (!parseStrictTidParam(query.tid).equals(routeTid)) throw new ValidationError('tid');
+    }
+    const body = handler.request?.body;
+    if (body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'tid') && (body as Record<string, unknown>).tid !== undefined) {
+        if (!parseStrictTidParam((body as Record<string, unknown>).tid).equals(routeTid)) throw new ValidationError('tid');
+    }
+    if (handler.args && typeof handler.args === 'object') {
+        handler.args.tid = routeTid;
+    }
+    return routeTid;
+}
+
 export class ContestDetailBaseHandler extends Handler {
     tdoc?: Tdoc;
     tsdoc?: any;
@@ -983,6 +1014,7 @@ export class ContestDetailBaseHandler extends Handler {
     async __prepare(_domainId: string, tid: ObjectId) {
         this.staffSchoolContestView = false;
         this.clientOnlyView = false;
+        tid = resolveRouteTidIfPresent(this, tid) as ObjectId;
         if (!tid) return; // ProblemDetailHandler also extends from ContestDetailBaseHandler
         const authoritativeDomainId = String(this.domain?._id);
         [this.tdoc, this.tsdoc] = await Promise.all([
@@ -2993,6 +3025,9 @@ class ContestClarificationHandler extends ContestManagementBaseHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         if (did) {
             const tcdoc = await contest.getClarification(authoritativeDomainId, did);
+            if (!tcdoc || typeof tcdoc.parentId?.equals !== 'function' || !tcdoc.parentId.equals(tid)) {
+                throw localizeError(new NotFoundError(did.toHexString()), 'Resource {0} not found.', did.toHexString());
+            }
             await Promise.all([
                 contest.addClarificationReply(authoritativeDomainId, did, 0, content, this.request.ip),
                 message.send(
@@ -3649,6 +3684,11 @@ export async function apply(ctx: Context) {
                     if (tdoc.rule === 'exam' && readExamPaperQuotas(tdoc.examPaperQuotas) !== null) {
                         throw localizeError(new NotFoundError('View ghost not found'), 'View {0} not found', 'ghost');
                     }
+                    const concealHomeworkObjective = concealHomeworkObjectiveFromStudent(
+                        tdoc,
+                        canManageTeachContainer(this.user, 'homework', tdoc),
+                    );
+                    const homeworkKinds = concealHomeworkObjective ? await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids) : null;
                     if (contest.getParticipationMode(tdoc) === 'team') {
                         const [pdict, entries] = await Promise.all([
                             problem.getList(tdoc.domainId, tdoc.pids, true, false, problem.PROJECTION_LIST, true),
@@ -3669,7 +3709,7 @@ export async function apply(ctx: Context) {
                         const submissions = entries.flatMap(({ status }, index) => {
                             const counts = Counter();
                             return (status.journal || [])
-                                .filter((item) => tdoc.pids.includes(item.pid))
+                                .filter((item) => tdoc.pids.includes(item.pid) && (!homeworkKinds || homeworkKindRevealsVerdict(homeworkKinds.get(item.pid) ?? 'blank')))
                                 .map((item) => {
                                     const label = problemLabel(tdoc.pids.indexOf(item.pid));
                                     counts[label]++;
@@ -3717,7 +3757,9 @@ export async function apply(ctx: Context) {
                     };
                     const submissions = teams.flatMap((i, idx) => {
                         if (!i.journal) return [];
-                        const journal = i.journal.filter((s) => tdoc.pids.includes(s.pid));
+                        const journal = i.journal.filter(
+                            (s) => tdoc.pids.includes(s.pid) && (!homeworkKinds || homeworkKindRevealsVerdict(homeworkKinds.get(s.pid) ?? 'blank')),
+                        );
                         const c = Counter();
                         return journal.map((s) => {
                             const id = pid(tdoc.pids.indexOf(s.pid));
@@ -3755,11 +3797,14 @@ export async function apply(ctx: Context) {
             {
                 async display({ tdoc }) {
                     await this.limitRate('scoreboard_download', 60, 3);
-                    const [, rows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
+                    const [, loadedRows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
                         isExport: true,
                         ...(this.tdoc.lockAt && !this.tdoc.unlocked ? { lockAt: this.tdoc.lockAt } : {}),
                         showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
                     });
+                    const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
+                        ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
+                        : loadedRows;
                     const html = renderScoreboardDownloadHtml({
                         rows,
                         tdoc,
@@ -3779,11 +3824,14 @@ export async function apply(ctx: Context) {
             {
                 async display({ tdoc }) {
                     await this.limitRate('scoreboard_download', 60, 3);
-                    const [, rows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
+                    const [, loadedRows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
                         isExport: true,
                         ...(this.tdoc.lockAt && !this.tdoc.unlocked ? { lockAt: this.tdoc.lockAt } : {}),
                         showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
                     });
+                    const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
+                        ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
+                        : loadedRows;
                     this.binary(
                         toCSV(
                             rows.map((r) => r.map((c) => c.value.toString())),

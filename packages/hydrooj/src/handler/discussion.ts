@@ -48,7 +48,10 @@ class DiscussionHandler extends Handler {
             name = this.ddoc.parentId.toString();
             if (drrid) {
                 [this.drdoc, this.drrdoc] = await discussion.getTailReply(domainId, drid, drrid);
-                if (!this.drrdoc) throw new DiscussionNotFoundError(domainId, drrid);
+                if (!this.drdoc || !this.drrdoc) throw new DiscussionNotFoundError(domainId, drrid);
+                if (!this.drdoc.parentId.equals(this.ddoc._id)) {
+                    throw localizeError(new DocumentNotFoundError(domainId, drid), 'Document {0} not found.', drid);
+                }
             } else if (drid) {
                 this.drdoc = await discussion.getReply(domainId, drid);
                 if (!this.drdoc) throw new DiscussionNotFoundError(domainId, drid);
@@ -295,11 +298,24 @@ export class DiscussionDetailHandler extends DiscussionHandler {
     @param('id', Types.ObjectId)
     @param('emoji', Types.Emoji)
     @param('reverse', Types.Boolean)
-    async postReaction(domainId: string, type: string, did: ObjectId, id: string, reverse = false) {
+    async postReaction(domainId: string, type: string, targetId: ObjectId, id: string, reverse = false) {
         this.checkPerm(PERM.PERM_ADD_REACTION);
-        const docType = type === 'did' ? document.TYPE_DISCUSSION : document.TYPE_DISCUSSION_REPLY;
-        const [doc, sdoc] = await discussion.react(domainId, docType, did, id, this.user._id, reverse);
-        this.response.body = { doc, sdoc };
+        if (!this.ddoc) throw new DiscussionNotFoundError(domainId, targetId);
+        let docType: typeof document.TYPE_DISCUSSION | typeof document.TYPE_DISCUSSION_REPLY;
+        if (type === 'did') {
+            if (!targetId.equals(this.ddoc.docId) && !targetId.equals(this.ddoc._id)) {
+                throw new DiscussionNotFoundError(domainId, targetId);
+            }
+            docType = document.TYPE_DISCUSSION;
+        } else {
+            const drdoc = await discussion.getReply(domainId, targetId);
+            if (!drdoc || !drdoc.parentId?.equals?.(this.ddoc._id)) {
+                throw localizeError(new DocumentNotFoundError(domainId, targetId), 'Document {0} not found.', targetId);
+            }
+            docType = document.TYPE_DISCUSSION_REPLY;
+        }
+        const [updated] = await discussion.react(domainId, docType, targetId, id, this.user._id, reverse);
+        this.response.body = { react: updated?.react || {} };
         this.back();
     }
 

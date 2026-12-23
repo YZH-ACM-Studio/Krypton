@@ -8,7 +8,7 @@ import { PROBLEM_ACL_INTERNAL_FIELDS, readContextViewableProblems } from '../mod
 
 const logger = new Logger('problem-reference');
 
-const STABLE_VIEW_AUTHORIZATION_FIELDS = ['domainId', 'docId', 'owner', 'hidden', 'archivedAt', 'authoringMode', 'pidNamespaceId', 'managedAuthoring'] as const;
+const STABLE_VIEW_AUTHORIZATION_FIELDS = ['domainId', 'docId', 'owner', 'hidden', 'archivedAt', 'authoringMode', 'pidNamespaceId', 'managedAuthoring', 'schoolBank'] as const;
 
 /** Normalize container JSON problem references without probing the problem table. */
 export function normalizeProblemDocIds(values: unknown): number[] {

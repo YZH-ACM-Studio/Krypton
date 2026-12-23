@@ -567,7 +567,7 @@ class HomeSecurityHandler extends Handler {
 function set(s: Setting, key: string, value: any) {
     if (!s) return undefined;
     if (s.family === 'setting_storage') return undefined;
-    if (s.flag & setting.FLAG_DISABLED) return undefined;
+    if (s.flag & (setting.FLAG_DISABLED | setting.FLAG_HIDDEN)) return undefined;
     if (s.flag & setting.FLAG_SECRET && !value) return undefined;
     if (s.validation && !s.validation(value)) throw new ValidationError(key);
     if (s.type === 'boolean') {
@@ -609,7 +609,20 @@ function set(s: Setting, key: string, value: any) {
     return value;
 }
 
-class HomeSettingsHandler extends Handler {
+function settingsByKeyForCategory(category: unknown): Record<string, Setting> | null {
+    if (category === 'preference') {
+        return Object.fromEntries(setting.PREFERENCE_SETTINGS.map((item) => [item.key, item]));
+    }
+    if (category === 'account') {
+        return Object.fromEntries(setting.ACCOUNT_SETTINGS.map((item) => [item.key, item]));
+    }
+    if (category === 'domain') {
+        return setting.DOMAIN_USER_SETTINGS_BY_KEY;
+    }
+    return null;
+}
+
+export class HomeSettingsHandler extends Handler {
     @param('category', Types.Range(['preference', 'account', 'domain']))
     async get({}, category: string) {
         this.response.template = 'home_settings.html';
@@ -628,19 +641,35 @@ class HomeSettingsHandler extends Handler {
     }
 
     async post(args: any) {
-        const $set = {};
-        const booleanKeys = args.booleanKeys || {};
+        const category = args?.category;
+        const settings = settingsByKeyForCategory(category);
+        if (!settings) {
+            throw localizeError(new NotFoundError(String(category ?? '')), 'Resource {0} not found.', String(category ?? ''));
+        }
+        const $set: Record<string, any> = {};
+        const booleanKeys = args.booleanKeys && typeof args.booleanKeys === 'object' ? args.booleanKeys : {};
         delete args.booleanKeys;
+        const targetDomainId = String(this.domain?._id || args.domainId || '');
         const setter =
-            args.category === 'domain' ? (s) => domain.setUserInDomain(args.domainId, this.user._id, s) : (s) => user.setById(this.user._id, s);
-        const settings = args.category === 'domain' ? setting.DOMAIN_USER_SETTINGS_BY_KEY : setting.SETTINGS_BY_KEY;
-        for (const key in args) {
+            category === 'domain'
+                ? (s: Record<string, any>) => domain.setUserInDomain(targetDomainId, this.user._id, s)
+                : (s: Record<string, any>) => user.setById(this.user._id, s);
+        for (const key of Object.keys(args)) {
+            if (!Object.hasOwn(settings, key)) continue;
             const val = set(settings[key], key, args[key]);
             if (val !== undefined) $set[key] = val;
         }
-        for (const key in booleanKeys) if (!args[key]) $set[key] = false;
+        const forbiddenBooleanFlags = setting.FLAG_DISABLED | setting.FLAG_SECRET | setting.FLAG_HIDDEN;
+        for (const key of Object.keys(booleanKeys)) {
+            if (args[key]) continue;
+            if (!Object.hasOwn(settings, key)) continue;
+            const s = settings[key];
+            if (!s || s.family === 'setting_storage' || s.type !== 'boolean') continue;
+            if (s.flag & forbiddenBooleanFlags) continue;
+            $set[key] = false;
+        }
         if (Object.keys($set).length) await setter($set);
-        if (args.viewLang && args.viewLang !== this.session.viewLang) this.session.viewLang = '';
+        if (category === 'preference' && args.viewLang && args.viewLang !== this.session.viewLang) this.session.viewLang = '';
         this.back();
     }
 }

@@ -318,6 +318,17 @@ export async function validateTagAcCountGraph(domainId: string, graph: TaskGraph
 
 // ============ base 8 presets ============
 
+const NON_FORMAL_RECORD_CONTESTS = [
+    RecordModel?.RECORD_PRETEST || new ObjectId('000000000000000000000000'),
+    RecordModel?.RECORD_GENERATE || new ObjectId('000000000000000000000001'),
+    RecordModel?.RECORD_VERIFY || new ObjectId('000000000000000000000002'),
+];
+
+export const FORMAL_RECORD_FILTER = {
+    contest: { $nin: NON_FORMAL_RECORD_CONTESTS },
+    status: { $ne: STATUS.STATUS_CANCELED },
+};
+
 const acCountPreset: TaskPointPreset = {
     id: 'ac_count',
     name: 'AC 题目数量',
@@ -325,7 +336,7 @@ const acCountPreset: TaskPointPreset = {
     description: '统计用户在 OJ 上独立 AC 的题目数量是否达到指定值',
     params: [{ name: 'count', type: 'number', label: '需要 AC 的题目数', default: 10, required: true }, ...dateRangeParams()],
     async checker(ctx, params) {
-        const query: any = { domainId: ctx.domainId, uid: ctx.userId, status: STATUS.STATUS_ACCEPTED };
+        const query: any = { domainId: ctx.domainId, uid: ctx.userId, ...FORMAL_RECORD_FILTER, status: STATUS.STATUS_ACCEPTED };
         const idRange = dateRangeQuery(params.startDate, params.endDate);
         if (Object.keys(idRange).length) query._id = idRange;
         const pids = await RecordModel.coll.distinct('pid', query);
@@ -365,6 +376,7 @@ const tagAcCountPreset: TaskPointPreset = {
         const query: any = {
             domainId: ctx.domainId,
             uid: ctx.userId,
+            ...FORMAL_RECORD_FILTER,
             status: STATUS.STATUS_ACCEPTED,
             pid: { $in: problemIds },
         };
@@ -383,7 +395,7 @@ const submitCountPreset: TaskPointPreset = {
     description: '用户提交代码的总次数达到指定值',
     params: [{ name: 'count', type: 'number', label: '需要提交次数', default: 50, required: true }, ...dateRangeParams()],
     async checker(ctx, params) {
-        const query: any = { domainId: ctx.domainId, uid: ctx.userId };
+        const query: any = { domainId: ctx.domainId, uid: ctx.userId, ...FORMAL_RECORD_FILTER };
         const idRange = dateRangeQuery(params.startDate, params.endDate);
         if (Object.keys(idRange).length) query._id = idRange;
         const current = await RecordModel.coll.countDocuments(query);
@@ -438,6 +450,9 @@ const specificContestPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.contestId) return pct(0, 1, false, '未配置比赛');
         const id = typeof params.contestId === 'string' ? new ObjectId(params.contestId) : params.contestId;
+        if (NON_FORMAL_RECORD_CONTESTS.some((sentinel) => sentinel.equals(id))) {
+            return pct(0, 1, false, '非正式比赛');
+        }
         const tsdoc = await DocumentModel.collStatus.findOne({
             domainId: ctx.domainId,
             uid: ctx.userId,
@@ -450,8 +465,8 @@ const specificContestPreset: TaskPointPreset = {
             {
                 domainId: ctx.domainId,
                 uid: ctx.userId,
+                ...FORMAL_RECORD_FILTER,
                 contest: id,
-                status: { $ne: STATUS.STATUS_CANCELED },
             },
             { projection: { _id: 1 } },
         );
@@ -642,7 +657,7 @@ const continuousCheckinPreset: TaskPointPreset = {
     params: [{ name: 'days', type: 'number', label: '需要连续活跃天数', default: 7, required: true }],
     async checker(ctx, params) {
         const records = await RecordModel.coll
-            .find({ domainId: ctx.domainId, uid: ctx.userId })
+            .find({ domainId: ctx.domainId, uid: ctx.userId, ...FORMAL_RECORD_FILTER })
             .sort({ _id: -1 })
             .limit(2000)
             .project({ _id: 1 })
@@ -674,7 +689,7 @@ const totalScorePreset: TaskPointPreset = {
     description: '用户在 OJ 上累计获得的分数总和达到指定值',
     params: [{ name: 'score', type: 'number', label: '需要达到的总分', default: 500, required: true }, ...dateRangeParams()],
     async checker(ctx, params) {
-        const query: any = { domainId: ctx.domainId, uid: ctx.userId, score: { $gt: 0 } };
+        const query: any = { domainId: ctx.domainId, uid: ctx.userId, ...FORMAL_RECORD_FILTER, score: { $gt: 0 } };
         const idRange = dateRangeQuery(params.startDate, params.endDate);
         if (Object.keys(idRange).length) query._id = idRange;
         const recs = await RecordModel.coll.find(query).project({ score: 1 }).toArray();

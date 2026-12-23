@@ -772,10 +772,11 @@ class TaskAssignmentActionHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const a = await taskModel.getAssignment(domainId, aid);
         if (!a) throw assignmentNotFound();
-        if (a.userId !== this.user._id && !canManageAllTasks(this.user as any)) {
+        const isManager = canManageAllTasks(this.user as any);
+        if (a.userId !== this.user._id && !isManager) {
             throw new ValidationError('aid', null, localizedErrorText`无权重算他人进度`);
         }
-        await taskModel.checkTaskCompletion(domainId, aid, { force: true });
+        await taskModel.checkTaskCompletion(domainId, aid, { force: isManager });
         this.response.redirect = this.url('tasks_my');
     }
 }
@@ -1993,14 +1994,27 @@ class AdminSettingsHandler extends Handler {
 abstract class ScoresApiBase extends Handler {
     noCheckPermView = true;
     scopeYears: number[] | null = null;
+    authoritativeDomainId = '';
 
     async prepare() {
         const { doc, scopeFilters } = await requireAuthToken(this, 'scores');
         // Scores carry createdBy/updatedBy; a pure service token (no bound user)
         // must not author them.
         if (doc.uid == null) throw new ForbiddenError(localizedErrorText`录入分数需要绑定用户的令牌`);
+        const currentDomainId = String(this.domain?._id || '');
+        if (!currentDomainId || String(doc.domainId || '') !== currentDomainId) {
+            throw new ForbiddenError(localizedErrorText`令牌所属域与当前请求域不一致`);
+        }
+        this.authoritativeDomainId = currentDomainId;
         const ys = scopeFilters.years;
         this.scopeYears = Array.isArray(ys) ? ys.filter((y): y is number => Number.isInteger(y)) : null; // null = unscoped (no year constraint)
+    }
+
+    protected resolveDomainId(fallbackDomainId?: string): string {
+        const domainId = this.authoritativeDomainId || String(this.domain?._id || '');
+        if (domainId) return domainId;
+        if (fallbackDomainId) return fallbackDomainId;
+        throw new ForbiddenError(localizedErrorText`请求域无效`);
     }
 
     /** Whether this token may read/write `year`. */
@@ -2024,7 +2038,8 @@ abstract class ScoresApiBase extends Handler {
 class ScoresApiHandler extends ScoresApiBase {
     @param('year', Types.Int, true)
     @param('level', Types.String, true)
-    async get({ domainId }: { domainId: string }, year = 0, level = '') {
+    async get({ domainId: argDomainId }: { domainId: string }, year = 0, level = '') {
+        const domainId = this.resolveDomainId(argDomainId);
         const filter: any = { domainId };
         if (level && GPLT_LEVELS_OK.includes(level as GpltLevel)) filter.level = level;
         if (year) {
@@ -2060,7 +2075,8 @@ class ScoresApiHandler extends ScoresApiBase {
     @param('year', Types.Int)
     @param('score', Types.Float)
     @param('rank', Types.Int, true)
-    async postUpsert({ domainId }: { domainId: string }, studentId: string, level: string, year: number, score: number, rank: number) {
+    async postUpsert({ domainId: argDomainId }: { domainId: string }, studentId: string, level: string, year: number, score: number, rank: number) {
+        const domainId = this.resolveDomainId(argDomainId);
         if (!GPLT_LEVELS_OK.includes(level as GpltLevel)) throw new ValidationError('level');
         if (!this.yearAllowed(year)) throw new ForbiddenError(localizedErrorText`令牌无权录入 ${year} 年的分数`);
         const student = await findStudentDoc(domainId, studentId);
@@ -2087,7 +2103,8 @@ class PatScoresApiHandler extends ScoresApiBase {
     @param('year', Types.Int, true)
     @param('level', Types.String, true)
     @param('season', Types.String, true)
-    async get({ domainId }: { domainId: string }, year = 0, level = '', season = '') {
+    async get({ domainId: argDomainId }: { domainId: string }, year = 0, level = '', season = '') {
+        const domainId = this.resolveDomainId(argDomainId);
         const filter: any = { domainId };
         if (level && PAT_LEVELS_OK.includes(level as PatLevel)) filter.level = level;
         if (season && PAT_SEASONS_OK.includes(season as PatSeason)) filter.season = season;
@@ -2122,7 +2139,8 @@ class PatScoresApiHandler extends ScoresApiBase {
     @param('year', Types.Int)
     @param('season', Types.String)
     @param('score', Types.Float)
-    async postUpsert({ domainId }: { domainId: string }, studentId: string, level: string, year: number, season: string, score: number) {
+    async postUpsert({ domainId: argDomainId }: { domainId: string }, studentId: string, level: string, year: number, season: string, score: number) {
+        const domainId = this.resolveDomainId(argDomainId);
         if (!PAT_LEVELS_OK.includes(level as PatLevel)) throw new ValidationError('level');
         if (!PAT_SEASONS_OK.includes(season as PatSeason)) throw new ValidationError('season');
         if (!this.yearAllowed(year)) throw new ForbiddenError(localizedErrorText`令牌无权录入 ${year} 年的分数`);
@@ -2151,7 +2169,8 @@ class PatScoresApiHandler extends ScoresApiBase {
 // for client display.
 class CspScoresApiHandler extends ScoresApiBase {
     @param('round', Types.Int, true)
-    async get({ domainId }: { domainId: string }, round = 0) {
+    async get({ domainId: argDomainId }: { domainId: string }, round = 0) {
+        const domainId = this.resolveDomainId(argDomainId);
         const filter: any = { domainId };
         if (round) filter.round = round;
         const docs: any[] = await cspScoreColl.find(filter).sort({ round: -1, studentDocId: 1 }).limit(500).toArray();
@@ -2172,7 +2191,8 @@ class CspScoresApiHandler extends ScoresApiBase {
     @param('studentId', Types.String)
     @param('round', Types.Int)
     @param('score', Types.Float)
-    async postUpsert({ domainId }: { domainId: string }, studentId: string, round: number, score: number) {
+    async postUpsert({ domainId: argDomainId }: { domainId: string }, studentId: string, round: number, score: number) {
+        const domainId = this.resolveDomainId(argDomainId);
         if (!round || round < 1) throw new ValidationError('round', null, localizedErrorText`认证次数无效`);
         const student = await findStudentDoc(domainId, studentId);
         if (!student) {

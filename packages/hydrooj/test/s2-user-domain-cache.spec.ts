@@ -148,6 +148,27 @@ class TrackingCollection {
         return { deletedCount: countBefore - this.docs.length };
     }
 
+    async bulkWrite(ops: Array<{ updateOne?: { filter: Record<string, any>; update: Record<string, any>; upsert?: boolean } }>) {
+        this.maybeFail('bulkWrite');
+        events.push(`db:${this.name}.bulkWrite`);
+        let modifiedCount = 0;
+        let upsertedCount = 0;
+        for (const op of ops) {
+            if (!op.updateOne) continue;
+            const { filter, update, upsert } = op.updateOne;
+            let found = this.docs.find((d) => matchesFilter(d, filter));
+            if (!found && upsert) {
+                found = { ...filter };
+                this.docs.push(found);
+                upsertedCount++;
+            } else if (found) {
+                modifiedCount++;
+            }
+            if (found && update.$set) Object.assign(found, structuredClone(update.$set));
+        }
+        return { acknowledged: true, modifiedCount, upsertedCount };
+    }
+
     async countDocuments(filter: Record<string, any>) {
         return this.docs.filter((d) => matchesFilter(d, filter)).length;
     }
@@ -404,7 +425,7 @@ describe('S2 UserModel and DomainModel cache integrity', () => {
         await checkOrder(
             'DomainModel.setUserRole(array)',
             () => DomainModel.setUserRole('d1', [42, 43], 'default', true),
-            'domain.user.updateMany',
+            'domain.user.bulkWrite',
             'user/delcache',
         );
         await checkOrder(

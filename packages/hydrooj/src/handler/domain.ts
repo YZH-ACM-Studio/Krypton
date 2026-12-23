@@ -1,4 +1,5 @@
 import { load } from 'js-yaml';
+import { omit } from 'lodash';
 import moment from 'moment-timezone';
 import Schema from 'schemastery';
 import type { Context } from '../context';
@@ -31,7 +32,7 @@ import * as discussion from '../model/discussion';
 import domain from '../model/domain';
 import MessageModel from '../model/message';
 import * as oplog from '../model/oplog';
-import { DOMAIN_SETTINGS, DOMAIN_SETTINGS_BY_KEY } from '../model/setting';
+import * as setting from '../model/setting';
 import system from '../model/system';
 import user from '../model/user';
 import { Handler, Mutation, param, post, Query, requireSudo, Types } from '../service/server';
@@ -46,22 +47,43 @@ class ManageHandler extends Handler {
     }
 }
 
-class DomainEditHandler extends ManageHandler {
+function canEditDomainSetting(item: { flag?: number } | undefined, actor: Handler['user']): boolean {
+    if (!item) return false;
+    const flag = Number(item.flag || 0);
+    const flagDisabled = setting.FLAG_DISABLED ?? 2;
+    const flagSecret = setting.FLAG_SECRET ?? 4;
+    const flagHidden = setting.FLAG_HIDDEN ?? 1;
+    if (flag & (flagDisabled | flagSecret)) return false;
+    if (flag & flagHidden) return Boolean(actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM));
+    return true;
+}
+
+export class DomainEditHandler extends ManageHandler {
     async get() {
         this.response.template = 'domain_edit.html';
-        this.response.body = { current: this.domain, settings: DOMAIN_SETTINGS };
+        this.response.body = { current: this.domain, settings: setting.DOMAIN_SETTINGS };
     }
 
     async post(args) {
         if (args.operation) return;
-        const $set = {};
-        const booleanKeys = args.booleanKeys || {};
+        const domainSettingsByKey = setting.DOMAIN_SETTINGS_BY_KEY || {};
+        const $set: Record<string, any> = {};
+        const booleanKeys = args.booleanKeys && typeof args.booleanKeys === 'object' ? args.booleanKeys : {};
         delete args.booleanKeys;
-        for (const key in booleanKeys) if (!args[key]) $set[key] = false;
-        for (const key in args) {
-            if (DOMAIN_SETTINGS_BY_KEY[key]) $set[key] = args[key];
+        for (const key of Object.keys(booleanKeys)) {
+            if (args[key]) continue;
+            if (!Object.hasOwn(domainSettingsByKey, key)) continue;
+            const item = domainSettingsByKey[key];
+            if (!item || item.type !== 'boolean' || !canEditDomainSetting(item, this.user)) continue;
+            $set[key] = false;
         }
-        await domain.edit(args.domainId, $set);
+        for (const key of Object.keys(args)) {
+            if (!Object.hasOwn(domainSettingsByKey, key)) continue;
+            const item = domainSettingsByKey[key];
+            if (!canEditDomainSetting(item, this.user)) continue;
+            $set[key] = args[key];
+        }
+        if (Object.keys($set).length) await domain.edit(this.domain._id, $set);
         this.response.redirect = this.url('domain_dashboard');
     }
 }
@@ -395,7 +417,7 @@ class DomainUserGroupHandler extends ManageHandler {
     }
 }
 
-class DomainJoinHandler extends Handler {
+export class DomainJoinHandler extends Handler {
     joinSettings: any;
     noCheckPermView = true;
 
@@ -426,7 +448,7 @@ class DomainJoinHandler extends Handler {
             bulletin: ddoc.showBulletin ? ddoc.bulletin : '',
         };
         this.response.body = {
-            joinSettings: this.joinSettings,
+            joinSettings: this.joinSettings ? omit(this.joinSettings, ['code']) : this.joinSettings,
             code,
             redirect,
             target,

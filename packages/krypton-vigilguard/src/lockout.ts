@@ -51,11 +51,30 @@ export { getLockoutCacheGeneration, invalidateLockoutCache };
 
 const logger = new Logger('vigilguard.lockout');
 const BOUND_CLIENT_AUTHORITY = Symbol('krypton.vigilguard.bound-client-authority');
+const BROWSER_LOCKOUT_REDIRECT = Symbol('krypton.vigilguard.browser-lockout-redirect');
 
 interface BoundClientAuthority {
     contestId: string;
     domainId: string;
     uid: number;
+}
+
+interface PendingBrowserLockout {
+    notice: string;
+    applied: boolean;
+}
+
+function applyBrowserLockoutResponse(session: any, response: any, notice: string): void {
+    if (session) {
+        session.uid = 0;
+        session.scope = PERM.PERM_ALL.toString();
+    }
+    if (response) {
+        response.status = 302;
+        response.template = null;
+        response.body = {};
+        response.redirect = notice;
+    }
 }
 
 // ── Whitelist ─────────────────────────────────────────────────────────────
@@ -177,25 +196,39 @@ function clientAuthority(session: ClientSessionDoc): BoundClientAuthority {
  * without a handler and turn the intended redirect into a 500 response.
  */
 export function enforceBoundClientHandler(handler: any): 'cleanup' | undefined {
-    const context = handler?.context as (KoaContext & { [BOUND_CLIENT_AUTHORITY]?: BoundClientAuthority }) | undefined;
+    const context = handler?.context as (KoaContext & {
+        [BOUND_CLIENT_AUTHORITY]?: BoundClientAuthority;
+        [BROWSER_LOCKOUT_REDIRECT]?: PendingBrowserLockout;
+    }) | undefined;
     const authority = context?.[BOUND_CLIENT_AUTHORITY];
-    if (!context || !authority || isBoundClientRequestAllowed(context, authority.domainId, authority.contestId)) return undefined;
+    if (context && authority) {
+        if (isBoundClientRequestAllowed(context, authority.domainId, authority.contestId)) return undefined;
 
-    const target = boundExamEntry(authority.domainId, authority.contestId);
-    logger.warn(
-        'Client route confinement denied domain=%s contest=%s actor=%d method=%s path=%s result=redirected target=%s',
-        authority.domainId,
-        authority.contestId,
-        authority.uid,
-        context.request?.method || '-',
-        context.request?.path || '-',
-        target,
-    );
-    handler.response.status = 302;
-    handler.response.template = null;
-    handler.response.body = {};
-    handler.response.redirect = target;
-    return 'cleanup';
+        const target = boundExamEntry(authority.domainId, authority.contestId);
+        logger.warn(
+            'Client route confinement denied domain=%s contest=%s actor=%d method=%s path=%s result=redirected target=%s',
+            authority.domainId,
+            authority.contestId,
+            authority.uid,
+            context.request?.method || '-',
+            context.request?.path || '-',
+            target,
+        );
+        handler.response.status = 302;
+        handler.response.template = null;
+        handler.response.body = {};
+        handler.response.redirect = target;
+        return 'cleanup';
+    }
+
+    const pendingLockout = context?.[BROWSER_LOCKOUT_REDIRECT];
+    if (context && pendingLockout) {
+        applyBrowserLockoutResponse(handler.session || context.session, handler.response, pendingLockout.notice);
+        pendingLockout.applied = true;
+        return 'cleanup';
+    }
+
+    return undefined;
 }
 
 // ── Lockout decision ──────────────────────────────────────────────────────
@@ -446,18 +479,19 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         return;
     }
 
-    // Locked out: drop the session and redirect. Koa's `ctx.redirect()`
-    // takes a URL string; we also set status 302 explicitly so the chain
-    // doesn't continue calling `next()`.
-    if (ctx.session) {
-        ctx.session.uid = 0;
-        ctx.session.scope = PERM.PERM_ALL.toString();
-    }
+    // Locked out: defer the short-circuit to handler/before-prepare so
+    // Hydro instantiates ctx.handler and framework/base.ts emits a true
+    // 302 redirect instead of falling into the !ctx.handler 200 {} path.
     const rawPath = (ctx as any).originalPath || hctx.request?.originalPath || path;
     const noticePath = hasDomainPrefix(rawPath, domainId)
         ? domainPath(domainId, '/client-required-notice')
         : '/client-required-notice';
     const notice = `${noticePath}?tid=${encodeURIComponent(decision.contestId)}`;
-    (ctx as any).status = 302;
-    (ctx as any).redirect(notice);
+    const pendingLockout: PendingBrowserLockout = { notice, applied: false };
+    (ctx as KoaContext & { [BROWSER_LOCKOUT_REDIRECT]?: PendingBrowserLockout })[BROWSER_LOCKOUT_REDIRECT] = pendingLockout;
+    await next();
+    if (!pendingLockout.applied) {
+        applyBrowserLockoutResponse(ctx.session, (ctx as any).HydroContext?.response, pendingLockout.notice);
+        pendingLockout.applied = true;
+    }
 };

@@ -265,6 +265,7 @@ function ordinaryBrowserRequestContext(
     const redirects: string[] = [];
     const method = options.method || 'GET';
     const uid = options.uid ?? 70;
+    const response = { status: null as number | null, template: null as string | null, body: {}, redirect: null as string | null };
     const context = {
         request: { path, method, query: options.query || {} },
         originalPath: options.originalPath,
@@ -278,20 +279,35 @@ function ordinaryBrowserRequestContext(
                 json: options.json === true,
                 originalPath: options.hydroOriginalPath,
             },
+            response,
             user: { _id: uid, hasPriv: () => options.hasPriv === true, hasPerm: () => options.hasPerm === true },
             domain: { _id: options.domainId || 'system' },
         },
         redirect: (target: string) => redirects.push(target),
     } as any;
-    return { context, redirects };
+    const handler = {
+        context,
+        request: context.HydroContext.request,
+        response,
+        session: context.session,
+        user: context.HydroContext.user,
+        domain: context.HydroContext.domain,
+    } as any;
+    return { context, handler, redirects, response };
 }
 
 async function runOrdinaryBrowserRequest(request: ReturnType<typeof ordinaryBrowserRequestContext>) {
-    let continued = false;
+    let handlerReached = false;
+    let businessLogicRan = false;
+    let control: string | undefined;
     await lockout.vigilGuardLockoutLayer(request.context, async () => {
-        continued = true;
+        handlerReached = true;
+        control = lockout.enforceBoundClientHandler(request.handler);
+        if (!control) {
+            businessLogicRan = true;
+        }
     });
-    return { continued };
+    return { handlerReached, businessLogicRan, control };
 }
 
 const collectRequestId = '64a000000000000000000aaa';
@@ -760,18 +776,30 @@ describe('P2.9 file-collect lockout isolation', () => {
                 json: spec.json,
                 uid: 70,
             });
-            expect(await runOrdinaryBrowserRequest(request)).to.deep.equal({ continued: false });
-            expect(request.context.status).to.equal(302);
-            expect(request.redirects).to.deep.equal([spec.expectedNotice]);
+            expect(await runOrdinaryBrowserRequest(request)).to.deep.equal({
+                handlerReached: true,
+                businessLogicRan: false,
+                control: 'cleanup',
+            });
+            expect(request.response).to.deep.equal({
+                status: 302,
+                template: null,
+                body: {},
+                redirect: spec.expectedNotice,
+            });
             expect(request.context.session.uid).to.equal(0);
             expect(request.context.session.scope).to.equal(PERM.PERM_ALL.toString());
         }
 
         const recovery = ordinaryBrowserRequestContext('/login', { uid: 70 });
-        expect(await runOrdinaryBrowserRequest(recovery)).to.deep.equal({ continued: true });
-        expect(recovery.redirects).to.deep.equal([]);
+        expect(await runOrdinaryBrowserRequest(recovery)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: true,
+            control: undefined,
+        });
+        expect(recovery.response.redirect).to.equal(null);
         expect(recovery.context.session.uid).to.equal(70);
-        expect(recovery.context.status).to.equal(null);
+        expect(recovery.response.status).to.equal(null);
     });
 
     it('bypasses /d/:domainId recovery routes and preserves domain prefix on lockout redirect (ARCH-185)', async () => {
@@ -796,15 +824,27 @@ describe('P2.9 file-collect lockout isolation', () => {
         ]) {
             const domainId = path.startsWith('/d/schoolA/') ? 'schoolA' : 'system';
             const recovery = ordinaryBrowserRequestContext(path, { uid: 71, domainId });
-            expect(await runOrdinaryBrowserRequest(recovery)).to.deep.equal({ continued: true });
-            expect(recovery.redirects).to.deep.equal([]);
+            expect(await runOrdinaryBrowserRequest(recovery)).to.deep.equal({
+                handlerReached: true,
+                businessLogicRan: true,
+                control: undefined,
+            });
+            expect(recovery.response.redirect).to.equal(null);
             expect(recovery.context.session.uid).to.equal(71);
         }
 
         const domainBlocked = ordinaryBrowserRequestContext('/d/schoolA/record', { uid: 71, domainId: 'schoolA' });
-        expect(await runOrdinaryBrowserRequest(domainBlocked)).to.deep.equal({ continued: false });
-        expect(domainBlocked.context.status).to.equal(302);
-        expect(domainBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+        expect(await runOrdinaryBrowserRequest(domainBlocked)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: false,
+            control: 'cleanup',
+        });
+        expect(domainBlocked.response).to.deep.equal({
+            status: 302,
+            template: null,
+            body: {},
+            redirect: `/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`,
+        });
 
         // Production domainLayer strips /d/:domainId from ctx.request.path and keeps ctx.originalPath.
         const strippedDomainBlocked = ordinaryBrowserRequestContext('/record', {
@@ -812,18 +852,34 @@ describe('P2.9 file-collect lockout isolation', () => {
             domainId: 'schoolA',
             originalPath: '/d/schoolA/record',
         });
-        expect(await runOrdinaryBrowserRequest(strippedDomainBlocked)).to.deep.equal({ continued: false });
-        expect(strippedDomainBlocked.context.status).to.equal(302);
-        expect(strippedDomainBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+        expect(await runOrdinaryBrowserRequest(strippedDomainBlocked)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: false,
+            control: 'cleanup',
+        });
+        expect(strippedDomainBlocked.response).to.deep.equal({
+            status: 302,
+            template: null,
+            body: {},
+            redirect: `/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`,
+        });
 
         const hydroOriginalBlocked = ordinaryBrowserRequestContext('/record', {
             uid: 71,
             domainId: 'schoolA',
             hydroOriginalPath: '/d/schoolA/record',
         });
-        expect(await runOrdinaryBrowserRequest(hydroOriginalBlocked)).to.deep.equal({ continued: false });
-        expect(hydroOriginalBlocked.context.status).to.equal(302);
-        expect(hydroOriginalBlocked.redirects).to.deep.equal([`/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`]);
+        expect(await runOrdinaryBrowserRequest(hydroOriginalBlocked)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: false,
+            control: 'cleanup',
+        });
+        expect(hydroOriginalBlocked.response).to.deep.equal({
+            status: 302,
+            template: null,
+            body: {},
+            redirect: `/d/schoolA/client-required-notice?tid=${contestId.toHexString()}`,
+        });
 
         // Stripped notice path under /d/schoolA/client-required-notice passes through without redirect loop.
         const strippedNoticeRecovery = ordinaryBrowserRequestContext('/client-required-notice', {
@@ -831,8 +887,12 @@ describe('P2.9 file-collect lockout isolation', () => {
             domainId: 'schoolA',
             originalPath: '/d/schoolA/client-required-notice',
         });
-        expect(await runOrdinaryBrowserRequest(strippedNoticeRecovery)).to.deep.equal({ continued: true });
-        expect(strippedNoticeRecovery.redirects).to.deep.equal([]);
+        expect(await runOrdinaryBrowserRequest(strippedNoticeRecovery)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: true,
+            control: undefined,
+        });
+        expect(strippedNoticeRecovery.response.redirect).to.equal(null);
         expect(strippedNoticeRecovery.context.session.uid).to.equal(71);
 
         // Standalone custom domain has no /d/:domainId prefix in originalPath and stays on root path.
@@ -841,9 +901,17 @@ describe('P2.9 file-collect lockout isolation', () => {
             domainId: 'schoolA',
             originalPath: '/record',
         });
-        expect(await runOrdinaryBrowserRequest(rootBlocked)).to.deep.equal({ continued: false });
-        expect(rootBlocked.context.status).to.equal(302);
-        expect(rootBlocked.redirects).to.deep.equal([`/client-required-notice?tid=${contestId.toHexString()}`]);
+        expect(await runOrdinaryBrowserRequest(rootBlocked)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: false,
+            control: 'cleanup',
+        });
+        expect(rootBlocked.response).to.deep.equal({
+            status: 302,
+            template: null,
+            body: {},
+            redirect: `/client-required-notice?tid=${contestId.toHexString()}`,
+        });
     });
 
     it('prunes out-of-window contests before DB queries and memoizes student record and legacy groups (PERF-358)', async () => {

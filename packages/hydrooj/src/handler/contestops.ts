@@ -19,18 +19,12 @@
 import { stringify as toCSV } from 'csv-stringify/sync';
 import { ObjectId } from 'mongodb';
 import { Context, Handler, OplogModel, param, Types } from 'hydrooj';
-import type { ScoreboardConfig } from '../interface';
+import type { ScoreboardConfig, Tdoc } from '../interface';
 import { requireAuthToken } from '../lib/auth-token';
 import * as contest from '../model/contest';
 import { PERM, PRIV } from '../model/builtin';
-import system from '../model/system';
 
 const CHANNEL = 'contest';
-
-function contestDomain(): string {
-    const d = system.get(`serviceToken.${CHANNEL}.domain`);
-    return typeof d === 'string' && d ? d : 'system';
-}
 
 class ContestApiHandler extends Handler {
     noCheckPermView = true;
@@ -40,14 +34,18 @@ class ContestApiHandler extends Handler {
         await requireAuthToken(this, CHANNEL);
         this.workerLabel = this.user.uname || `uid:${this.user._id}`;
     }
+
+    protected authoritativeDomainId(): string {
+        return String(this.domain?._id || 'system');
+    }
 }
 
 // ─── GET /api/contest/list ───────────────────────────────────────────────────
 
-class ContestListHandler extends ContestApiHandler {
+export class ContestListHandler extends ContestApiHandler {
     async get() {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
-        const domainId = contestDomain();
+        const domainId = this.authoritativeDomainId();
         const tdocs = await contest.getMulti(domainId).limit(500).toArray();
         this.response.body = {
             domainId,
@@ -68,14 +66,14 @@ class ContestListHandler extends ContestApiHandler {
 
 // ─── POST /api/contest/clone ─────────────────────────────────────────────────
 
-class ContestCloneHandler extends ContestApiHandler {
+export class ContestCloneHandler extends ContestApiHandler {
     @param('tid', Types.ObjectId)
     @param('title', Types.Title)
     @param('beginAt', Types.Int)
     @param('endAt', Types.Int)
     async post(_args: any, tid: ObjectId, title: string, beginAt: number, endAt: number) {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
-        const domainId = contestDomain();
+        const domainId = this.authoritativeDomainId();
         const src = await contest.get(domainId, tid); // throws ContestNotFoundError if absent
         const begin = new Date(beginAt);
         const end = new Date(endAt);
@@ -85,6 +83,11 @@ class ContestCloneHandler extends ContestApiHandler {
             return;
         }
         // New contest: same rule + problem set + statement, fresh window/owner.
+        const cloneExtra: Partial<Tdoc> = {
+            ...(src.participationMode ? { participationMode: contest.getParticipationMode(src) } : {}),
+            ...(src.vigilEnabled !== undefined ? { vigilEnabled: src.vigilEnabled } : {}),
+            ...(src.entryMode !== undefined ? { entryMode: src.entryMode } : {}),
+        };
         const newTid = await contest.add(
             domainId,
             title,
@@ -95,13 +98,7 @@ class ContestCloneHandler extends ContestApiHandler {
             end,
             Array.isArray(src.pids) ? src.pids : [],
             false,
-            src.participationMode
-                ? {
-                    participationMode: contest.getParticipationMode(src),
-                    vigilEnabled: src.vigilEnabled,
-                    entryMode: src.entryMode,
-                }
-                : {},
+            cloneExtra,
         );
         await OplogModel.log(this as any, 'contest.clone', {
             worker: this.workerLabel,
@@ -116,16 +113,22 @@ class ContestCloneHandler extends ContestApiHandler {
 
 // ─── POST /api/contest/lock ──────────────────────────────────────────────────
 
-class ContestLockHandler extends ContestApiHandler {
+export class ContestLockHandler extends ContestApiHandler {
     @param('tid', Types.ObjectId)
     @param('lockMinutes', Types.Int, true)
     async post(_args: any, tid: ObjectId, lockMinutes: number) {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
-        const domainId = contestDomain();
+        const domainId = this.authoritativeDomainId();
         const tdoc = await contest.get(domainId, tid);
         // lockAt = endAt - lockMinutes (封榜起点); 0/absent clears the freeze.
         const m = Number.isSafeInteger(lockMinutes) ? lockMinutes : 0;
-        const lockAt = m > 0 ? new Date(tdoc.endAt.getTime() - m * 60_000) : null;
+        const endAtMs = tdoc.endAt?.getTime();
+        if (m > 0 && (typeof endAtMs !== 'number' || Number.isNaN(endAtMs))) {
+            this.response.status = 400;
+            this.response.body = { error: 'missing_end_at' };
+            return;
+        }
+        const lockAt = m > 0 ? new Date(endAtMs! - m * 60_000) : null;
         await contest.edit(domainId, tid, { lockAt, unlocked: false } as any);
         await contest.recalcStatus(domainId, tid);
         await OplogModel.log(this as any, 'contest.lock', {
@@ -140,11 +143,11 @@ class ContestLockHandler extends ContestApiHandler {
 
 // ─── POST /api/contest/unlock ────────────────────────────────────────────────
 
-class ContestUnlockHandler extends ContestApiHandler {
+export class ContestUnlockHandler extends ContestApiHandler {
     @param('tid', Types.ObjectId)
     async post(_args: any, tid: ObjectId) {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
-        const domainId = contestDomain();
+        const domainId = this.authoritativeDomainId();
         await contest.unlockScoreboard(domainId, tid);
         await OplogModel.log(this as any, 'contest.unlock', {
             worker: this.workerLabel,
@@ -157,13 +160,13 @@ class ContestUnlockHandler extends ContestApiHandler {
 
 // ─── GET /api/contest/scoreboard ─────────────────────────────────────────────
 
-class ContestScoreboardHandler extends ContestApiHandler {
+export class ContestScoreboardHandler extends ContestApiHandler {
     @param('tid', Types.ObjectId)
     async get(_args: any, tid: ObjectId) {
         if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             this.checkPerm(PERM.PERM_VIEW_CONTEST_SCOREBOARD);
         }
-        const domainId = contestDomain();
+        const domainId = this.authoritativeDomainId();
         const tdoc = await contest.get(domainId, tid);
         const config: ScoreboardConfig = {
             isExport: true,

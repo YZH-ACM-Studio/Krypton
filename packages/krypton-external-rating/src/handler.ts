@@ -290,13 +290,16 @@ function stripRatingFieldsFrom(record: unknown): void {
     if (!isPlainObject(record)) return;
     for (const site of EXTERNAL_RATING_SITES) delete record[site];
     for (const key of CLIENT_LEAK_KEYS) delete record[key];
+    for (const key of Object.keys(record)) {
+        if (key.startsWith(`${USER_EXTERNAL_RATING_KEY}.`)) delete record[key];
+    }
 }
 
 function stripRatingFieldsFromRequest(handler: Handler): void {
     stripRatingFieldsFrom(handler.args);
-    stripRatingFieldsFrom(handler.request.body);
+    stripRatingFieldsFrom(handler.request?.body);
     if (isPlainObject(handler.args)) stripRatingFieldsFrom(handler.args.booleanKeys);
-    if (isPlainObject(handler.request.body)) stripRatingFieldsFrom(handler.request.body.booleanKeys);
+    if (isPlainObject(handler.request?.body)) stripRatingFieldsFrom(handler.request.body.booleanKeys);
 }
 
 function isTeacherOrAdmin(user: Handler['user']): boolean {
@@ -677,11 +680,15 @@ export function applyHandlers(ctx: Context) {
     });
     ctx.on('handler/before/HomeSettings#post', async (h) => {
         const handler = h as Handler;
-        if (String((handler.args as { category?: unknown })?.category || '') !== 'account') return;
-        if (!containsRatingFields(handler)) return;
-        // Account "保存设置" posts handles here; persist+fetch instead of dropping them.
-        // Errors fail closed. Strip afterwards so HomeSettings cannot write snapshot fields.
-        await writeHandlesThenFetch(handler, handler.user._id, 'self');
-        stripRatingFieldsFromRequest(handler);
+        const category = String((handler.args as { category?: unknown })?.category || '');
+        try {
+            if (category === 'account' && containsRatingFields(handler)) {
+                // Account "保存设置" posts handles here; persist+fetch instead of dropping them.
+                // Errors fail closed. Strip afterwards so HomeSettings cannot write snapshot fields.
+                await writeHandlesThenFetch(handler, handler.user._id, 'self');
+            }
+        } finally {
+            stripRatingFieldsFromRequest(handler);
+        }
     });
 }

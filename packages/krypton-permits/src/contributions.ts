@@ -48,10 +48,14 @@ async function assertContributionStatusClaim(
     actor: number,
     uid: number,
     scope: ProblemContributionScope,
+    status: ProblemContributionStatus,
     writeClaimRequestId: string,
 ): Promise<void> {
+    if (status === 'completed' && actor !== uid) {
+        throw new Error(`problem contribution completion requires actor === uid for ${domainId}/${pid}`);
+    }
     const claim = await mongoAclRepository.getProblemWriteClaim(domainId, pid);
-    const expectedCapability = actor === uid ? scope : 'contributions';
+    const expectedCapability = status === 'pending' ? 'contributions' : scope;
     if (
         !claim ||
         claim.requestId !== writeClaimRequestId ||
@@ -204,7 +208,7 @@ export async function setContributionStatus(input: {
     const actor = requireActor(input.actor, 'actor');
     const uid = requireActor(input.uid, 'uid');
     const requestId = requireRequestId(input.requestId);
-    await assertContributionStatusClaim(input.domainId, input.pid, actor, uid, scope, input.writeClaimRequestId);
+    await assertContributionStatusClaim(input.domainId, input.pid, actor, uid, scope, input.status, input.writeClaimRequestId);
     const current = await readIdentity(input.domainId, input.pid, uid, scope);
     if (!current || !current.active) throw new ProblemContributionConflictError(input.pid);
     const now = input.now || new Date();

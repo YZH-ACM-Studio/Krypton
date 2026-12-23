@@ -714,17 +714,29 @@ class UserModel {
         const regularUids = uniqueUids.filter((uid) => uid > -1000);
         const virtualUids = uniqueUids.filter((uid) => uid <= -1000);
         const _extraFields = Array.isArray(arg) ? arg : Array.isArray(extraFields) ? extraFields : [];
-        const showPrivateInfo = arg === true || _extraFields.includes('displayName');
-        const fields = regularUids.length
-            ? Array.from(new Set([...(await UserModel.getById('system', 0)).getFields(showPrivateInfo ? 'private' : 'public'), ..._extraFields]))
+        const showPrivateInfo = arg === true;
+        const includeDisplayName = showPrivateInfo || _extraFields.includes('displayName');
+        const privateOnlyFields = new Set(['phone', 'mail', 'studentId', 'school']);
+        const baseFields = regularUids.length
+            ? (await UserModel.getById('system', 0)).getFields(showPrivateInfo ? 'private' : 'public')
             : [];
+        const fields = regularUids.length
+            ? Array.from(
+                  new Set(
+                      showPrivateInfo
+                          ? [...baseFields, ..._extraFields]
+                          : [...baseFields, ..._extraFields].filter((f) => !privateOnlyFields.has(f)),
+                  ),
+              )
+            : [];
+        const domainUserFields = showPrivateInfo ? fields.concat('uid') : includeDisplayName ? ['uid', 'displayName'] : [];
         const [udocs, vudocs, dudocs] = await Promise.all([
             regularUids.length ? UserModel.getMulti({ _id: { $in: regularUids } }, fields).toArray() : Promise.resolve([]),
             virtualUids.length ? collV.find({ _id: { $in: virtualUids } }).toArray() : Promise.resolve([]),
-            showPrivateInfo && regularUids.length
+            domainUserFields.length && regularUids.length
                 ? domain
                       .getDomainUserMulti(domainId, regularUids)
-                      .project(buildProjection(fields.concat('uid')))
+                      .project(buildProjection(domainUserFields))
                       .toArray()
                 : Promise.resolve([]),
         ]);
@@ -735,13 +747,25 @@ class UserModel {
             for (const dudoc of dudocs) {
                 if (udict[dudoc.uid]) Object.assign(udict[dudoc.uid], omit(dudoc, ['_id', 'uid']));
             }
+        } else if (includeDisplayName) {
+            for (const dudoc of dudocs) {
+                if (udict[dudoc.uid] && dudoc.displayName !== undefined) udict[dudoc.uid].displayName = dudoc.displayName;
+            }
         }
         for (const uid of uniqueUids) udict[uid] ||= { ...UserModel.defaultUser };
         for (const key in udict) {
-            udict[key].school ||= '';
-            udict[key].studentId ||= '';
+            if (showPrivateInfo) {
+                udict[key].school ||= '';
+                udict[key].studentId ||= '';
+                udict[key].avatar ||= `gravatar:${udict[key].mail}`;
+            } else {
+                delete udict[key].phone;
+                delete udict[key].mail;
+                delete udict[key].studentId;
+                delete udict[key].school;
+                udict[key].avatar ||= '';
+            }
             udict[key].displayName ||= udict[key].uname;
-            udict[key].avatar ||= `gravatar:${udict[key].mail}`;
         }
         return udict as BaseUserDict;
     }

@@ -272,7 +272,7 @@ describe('P2.24 problem contribution lifecycle', () => {
                 writeClaimRequestId: 'claim-1',
             }),
         );
-        expect(deniedStatus?.message).to.match(/active contributions claim/);
+        expect(deniedStatus?.message).to.match(/actor === uid/);
         expect(rows[0].status).to.equal('pending');
 
         activeClaim = { requestId: 'self-claim', actor: 42, operation: 'contribution-status', capability: 'data', state: 'active' };
@@ -287,6 +287,33 @@ describe('P2.24 problem contribution lifecycle', () => {
             writeClaimRequestId: 'self-claim',
         });
         expect(rows[0].status).to.equal('completed');
+
+        const deniedSelfReopenWithScopeClaim = await captureFailure(() =>
+            contributions.setContributionStatus({
+                domainId: 'system',
+                pid: 7,
+                uid: 42,
+                scope: 'data',
+                status: 'pending',
+                actor: 42,
+                requestId: 'self-reopen-wrong-cap',
+                writeClaimRequestId: 'self-claim',
+            }),
+        );
+        expect(deniedSelfReopenWithScopeClaim?.message).to.match(/active contributions claim/);
+
+        activeClaim = { requestId: 'self-reopen-claim', actor: 42, operation: 'contribution-status', capability: 'contributions', state: 'active' };
+        await contributions.setContributionStatus({
+            domainId: 'system',
+            pid: 7,
+            uid: 42,
+            scope: 'data',
+            status: 'pending',
+            actor: 42,
+            requestId: 'self-reopen',
+            writeClaimRequestId: 'self-reopen-claim',
+        });
+        expect(rows[0].status).to.equal('pending');
     });
 
     it('rejects a request id replayed for a different contribution action', async () => {
@@ -317,6 +344,13 @@ describe('P2.24 problem contribution lifecycle', () => {
             requestId: 'shared-status',
             writeClaimRequestId: 'self-claim',
         });
+        activeClaim = {
+            requestId: 'self-reopen-claim',
+            actor: 42,
+            operation: 'contribution-status',
+            capability: 'contributions',
+            state: 'active',
+        };
         const reopenConflict = await captureFailure(() =>
             contributions.setContributionStatus({
                 domainId: 'system',
@@ -326,7 +360,7 @@ describe('P2.24 problem contribution lifecycle', () => {
                 status: 'pending',
                 actor: 42,
                 requestId: 'shared-status',
-                writeClaimRequestId: 'self-claim',
+                writeClaimRequestId: 'self-reopen-claim',
             }),
         );
         expect(reopenConflict).to.be.instanceOf(ProblemContributionConflictError);

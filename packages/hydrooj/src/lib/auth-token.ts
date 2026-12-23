@@ -178,6 +178,11 @@ export async function resolveAuthToken(handler: Handler): Promise<ResolvedAuthTo
         logger.warn('rejected (prefix=%s)', token ? token.slice(0, 8) : '<none>');
         throw new AuthTokenRejectedError();
     }
+    const requestDomainId = String(handler.domain?._id || 'system');
+    if (doc.domainId !== requestDomainId) {
+        logger.warn('domain mismatch token=%s tokenDomain=%s requestDomain=%s', doc.display, doc.domainId, requestDomainId);
+        throw new AuthTokenRejectedError();
+    }
     if (doc.uid != null) {
         // getById's LRU cache key omits `scope`, so passing a scope there is
         // unsafe: a cache hit returns the cached (PERM_ALL) user — silently
@@ -206,6 +211,20 @@ export async function resolveAuthToken(handler: Handler): Promise<ResolvedAuthTo
             bound = await new User(base._udoc, base._dudoc, mask).init();
         }
         (handler as any).user = bound;
+    } else {
+        // Pure service token: replace any ambient sid-cookie identity with a zero-permission service principal.
+        const servicePrincipal = await new User(
+            {
+                ...UserModel.defaultUser,
+                _id: 0,
+                uname: `service:${doc.display}`,
+                unameLower: `service:${doc.display}`.toLowerCase(),
+                priv: 0,
+            },
+            { domainId: doc.domainId, uid: 0, role: 'guest', perm: 0n },
+            0n,
+        ).init();
+        (handler as any).user = servicePrincipal;
     }
     (handler as any).tokenDoc = doc;
     touchLastUsed(doc._id);

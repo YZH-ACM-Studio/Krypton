@@ -28,7 +28,7 @@ const CHANNEL = 'judge';
  * 队列，更不能进 stuck 清单（否则管理员按"卡死"批量重判会冲掉人工分）。
  * 真排队记录的 judgeAt 为 null/缺失（record.add 不设、record.reset 置 null）。
  */
-const QUEUED_WAITING = { status: STATUS.STATUS_WAITING, judgeAt: null };
+const QUEUED_WAITING = { status: STATUS.STATUS_WAITING, judgeAt: null, manualPending: { $ne: true } };
 const PENDING_STATUSES = [
     STATUS.STATUS_WAITING,
     STATUS.STATUS_JUDGING,
@@ -37,6 +37,7 @@ const PENDING_STATUSES = [
 ];
 const PENDING_QUERY = {
     status: { $in: PENDING_STATUSES },
+    manualPending: { $ne: true },
     $or: [{ status: { $in: [STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED] } }, QUEUED_WAITING],
 };
 /** A pending record older than this (minutes) is considered stuck. */

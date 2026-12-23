@@ -108,7 +108,7 @@ export default class MigrationService extends Service {
                         .catch(logger.error);
                 } else {
                     const result = await func(this.ctx);
-                    if (!result) break;
+                    if (result === false) break;
                 }
                 dbVer++;
                 await system.set(name, dbVer);

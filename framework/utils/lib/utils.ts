@@ -452,16 +452,30 @@ export function sanitizePath(pathname: string) {
     return parts.join(path.sep);
 }
 
+export const DEFAULT_EXTRACT_ZIP_MAX_ENTRIES = 10000;
+export const DEFAULT_EXTRACT_ZIP_MAX_FILE_SIZE = 512 * 1024 * 1024;
+export const DEFAULT_EXTRACT_ZIP_MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024;
+
 export interface ExtractZipConfig {
     overwrite?: boolean;
     duplicateError?: (name: string) => Error;
     strip?: boolean;
     signal?: AbortSignal;
     parseError?: (err: Error) => Error;
+    maxEntries?: number;
+    maxFileSize?: number;
+    maxTotalSize?: number;
 }
 
 export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: string, config: ExtractZipConfig = {}) {
-    const { overwrite = false, strip = false, signal } = config;
+    const {
+        overwrite = false,
+        strip = false,
+        signal,
+        maxEntries = DEFAULT_EXTRACT_ZIP_MAX_ENTRIES,
+        maxFileSize = DEFAULT_EXTRACT_ZIP_MAX_FILE_SIZE,
+        maxTotalSize = DEFAULT_EXTRACT_ZIP_MAX_TOTAL_SIZE,
+    } = config;
     let entries: Entry[];
     if (Array.isArray(zipOrEntries)) entries = zipOrEntries;
     else {
@@ -472,9 +486,20 @@ export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: 
             throw e;
         }
     }
-    const shouldStrip = strip ? entries.every((i) => i.filename.startsWith(entries[0].filename)) : false;
+    if (entries.length > maxEntries) {
+        throw new Error(`Zip archive has too many entries: ${entries.length} exceeds limit ${maxEntries}`);
+    }
+    const first = entries[0];
+    const shouldStrip = Boolean(
+        strip &&
+            first &&
+            first.directory === true &&
+            first.filename.endsWith('/') &&
+            entries.every((i) => i.filename.startsWith(first.filename)),
+    );
+    const extractionState = { totalSize: 0 };
     for (const entry of entries) {
-        const name = shouldStrip ? entry.filename.substring(entries[0].filename.length) : entry.filename;
+        const name = shouldStrip ? entry.filename.substring(first.filename.length) : entry.filename;
         const d = sanitize(dest, canonical(name));
         if (entry.directory === true) {
             await fs.mkdir(d, { recursive: true });
@@ -484,10 +509,81 @@ export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: 
             if (config.duplicateError) throw config.duplicateError(name);
             continue;
         }
+        if (typeof entry.uncompressedSize === 'number') {
+            if (entry.uncompressedSize > maxFileSize) {
+                throw new Error(`Zip entry too large: ${name} exceeds ${maxFileSize} bytes`);
+            }
+            if (extractionState.totalSize + entry.uncompressedSize > maxTotalSize) {
+                throw new Error(`Zip archive too large: exceeds ${maxTotalSize} bytes`);
+            }
+        }
         const dir = path.dirname(d);
         if (!fs.existsSync(dir)) await fs.mkdir(dir, { recursive: true });
-        const content = await entry.getData(Writable.toWeb(fs.createWriteStream(d)), { signal });
-        if (!content) throw new Error('CANT_EXTRACT_FILE');
+        const writeStream = fs.createWriteStream(d);
+        let streamError: Error | null = null;
+        writeStream.on('error', (err) => {
+            streamError = err;
+        });
+        let entryBytes = 0;
+        const countingWritable = new WritableStream<Uint8Array>({
+            write(chunk) {
+                if (streamError) return Promise.reject(streamError);
+                entryBytes += chunk.byteLength;
+                extractionState.totalSize += chunk.byteLength;
+                if (entryBytes > maxFileSize) {
+                    return Promise.reject(new Error(`Zip entry too large: ${name} exceeds ${maxFileSize} bytes`));
+                }
+                if (extractionState.totalSize > maxTotalSize) {
+                    return Promise.reject(new Error(`Zip archive too large: exceeds ${maxTotalSize} bytes`));
+                }
+                return new Promise<void>((resolve, reject) => {
+                    const onError = (err: Error) => {
+                        writeStream.removeListener('drain', onDrain);
+                        reject(err);
+                    };
+                    const onDrain = () => {
+                        writeStream.removeListener('error', onError);
+                        resolve();
+                    };
+                    writeStream.once('error', onError);
+                    if (writeStream.write(chunk)) {
+                        writeStream.removeListener('error', onError);
+                        resolve();
+                    } else {
+                        writeStream.once('drain', onDrain);
+                    }
+                });
+            },
+            close() {
+                if (streamError) return Promise.reject(streamError);
+                return new Promise<void>((resolve, reject) => {
+                    writeStream.once('error', reject);
+                    writeStream.once('finish', () => {
+                        writeStream.removeListener('error', reject);
+                        resolve();
+                    });
+                    writeStream.end();
+                });
+            },
+            abort() {
+                if (!writeStream.destroyed) writeStream.destroy();
+            },
+        });
+        try {
+            const content = await entry.getData(countingWritable, { signal });
+            if (!content) throw new Error('CANT_EXTRACT_FILE');
+        } catch (err) {
+            if (!writeStream.destroyed) writeStream.destroy();
+            if (!writeStream.closed) {
+                await new Promise<void>((resolve) => {
+                    const done = () => resolve();
+                    writeStream.once('close', done);
+                    setTimeout(done, 100).unref?.();
+                });
+            }
+            await fs.remove(d).catch(() => {});
+            throw err;
+        }
         await fs.utimes(d, entry.lastModDate, entry.lastModDate);
     }
     return {
@@ -496,33 +592,95 @@ export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: 
 }
 
 export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, timeout?: number, name?: string) {
+    const effectiveTimeout = typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? timeout : 60000;
+    let activeResp: (NodeJS.ReadableStream & { destroy?: (err?: Error) => void; unpipe?: (dest?: Writable) => void }) | null = null;
+    let settled = false;
+
+    const cleanupStreams = (err?: Error) => {
+        if (activeResp) {
+            try {
+                activeResp.unpipe?.(w);
+            } catch {}
+            try {
+                activeResp.destroy?.(err);
+            } catch {}
+            activeResp = null;
+        }
+        try {
+            (req as any).abort?.();
+        } catch {}
+        try {
+            if (!w.destroyed) w.destroy();
+        } catch {}
+    };
+
+    const removePartialFile = async () => {
+        const targetPath = typeof w.path === 'string' ? w.path : Buffer.isBuffer(w.path) ? w.path.toString() : '';
+        if (!targetPath) return;
+        try {
+            await fs.remove(targetPath);
+        } catch {}
+    };
+
     try {
-        await new Promise((resolve, reject) => {
-            w.on('finish', () => {
-                resolve(null);
-            });
+        await new Promise<void>((resolve, reject) => {
+            const fail = (err: unknown) => {
+                if (settled) return;
+                settled = true;
+                cleanupStreams(err instanceof Error ? err : undefined);
+                reject(err);
+            };
+            const succeed = () => {
+                if (settled) return;
+                settled = true;
+                resolve();
+            };
+
+            w.once('finish', succeed);
+            w.on('error', fail);
+
             req.buffer(false)
                 .timeout({
-                    response: Math.min(10000, timeout),
-                    deadline: timeout,
+                    response: Math.min(10000, effectiveTimeout),
+                    deadline: effectiveTimeout,
                 })
                 .parse((resp, cb) => {
-                    if (resp.statusCode !== 200) throw new Error(`${resp.statusCode}`);
-                    else {
-                        resp.pipe(w);
-                        resp.on('end', () => {
-                            cb(null, undefined);
-                        });
-                        resp.on('error', (err) => {
-                            cb(err, undefined);
-                            reject(err);
-                        });
+                    activeResp = resp as any;
+                    if (resp.statusCode !== 200) {
+                        const statusErr = new Error(`${resp.statusCode}`);
+                        resp.resume?.();
+                        cb(statusErr, undefined);
+                        fail(statusErr);
+                        return;
                     }
+                    resp.pipe(w);
+                    resp.once('end', () => {
+                        cb(null, undefined);
+                    });
+                    resp.on('error', (err) => {
+                        cb(err, undefined);
+                        fail(err);
+                    });
+                    resp.once('aborted', () => {
+                        const err = new Error('aborted');
+                        cb(err, undefined);
+                        fail(err);
+                    });
                 })
-                .catch(reject);
+                .catch(fail);
         });
     } catch (e: any) {
-        throw new Error(`Download${e.errno === 'ETIMEDOUT' ? 'Timedout' : 'Error'}(${name ? `${name}, ` : ''}${e.message})`);
+        cleanupStreams();
+        if (!w.closed) {
+            await new Promise<void>((resolve) => {
+                const done = () => resolve();
+                w.once('close', done);
+                setTimeout(done, 100).unref?.();
+            });
+        }
+        await removePartialFile();
+        const isTimedOut = e?.errno === 'ETIMEDOUT' || e?.timeout !== undefined;
+        throw new Error(`Download${isTimedOut ? 'Timedout' : 'Error'}(${name ? `${name}, ` : ''}${e?.message ?? e})`);
     }
 }
 

@@ -100,6 +100,7 @@ async function cli() {
 }
 
 export async function initializeCliRuntime(ctx: Context) {
+    process.env.HYDRO_CLI = 'true';
     fs.ensureDirSync(tmpdir);
     require('../utils');
     require('../error');

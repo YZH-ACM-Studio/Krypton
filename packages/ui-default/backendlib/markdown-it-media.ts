@@ -81,14 +81,16 @@ function resourceUrl(service: string, src: string, url: string) {
     const parameters = extractVideoParameters(url);
     const timeParameter = parameters.get('t');
     if (timeParameter !== undefined) {
-      let startTime = 0;
       const timeParts = timeParameter.match(/[0-9]+/g);
-      let j = 0;
-      while (timeParts.length > 0) {
-        startTime += Number(timeParts.pop()) * 60 ** j;
-        j += 1;
+      if (timeParts?.length) {
+        let startTime = 0;
+        let j = 0;
+        while (timeParts.length > 0) {
+          startTime += Number(timeParts.pop()) * 60 ** j;
+          j += 1;
+        }
+        parameters.set('start', startTime);
       }
-      parameters.set('start', startTime);
       parameters.delete('t');
     }
     parameters.delete('v');
@@ -142,9 +144,13 @@ export function Media(md: MarkdownIt, { pdfToolbar = false }: { pdfToolbar?: boo
   md.renderer.rules.video = function tokenizeReturn(tokens, idx) {
     const src = (tokens[idx].attrGet('src') ?? '').toString();
     const service = (tokens[idx].attrGet('service') || '').replace(/[^A-Z0-9]/gi, '').toLowerCase();
-    if (Hydro?.module?.richmedia?.[service]) {
-      const result = Hydro?.module?.richmedia[service].get(service, src, md);
-      if (result) return result;
+    const richmedia = Hydro?.module?.richmedia;
+    if (richmedia && Object.hasOwn(richmedia, service)) {
+      const plugin = richmedia[service];
+      if (typeof plugin?.get === 'function') {
+        const result = plugin.get(service, src, md);
+        if (result) return result;
+      }
     }
     if (service === 'pdf') {
       const kind = pdfUrlKind(src);

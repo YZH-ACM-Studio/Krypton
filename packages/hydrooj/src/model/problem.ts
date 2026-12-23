@@ -5990,18 +5990,29 @@ export class ProblemModel {
     }
 
     static async updateManualStatusLatest(domainId: string, pid: number, uid: number, rid: ObjectId, status: number, score: number) {
-        const res = await document.collStatus.findOneAndUpdate(
-            {
-                domainId,
-                docType: document.TYPE_PROBLEM,
-                docId: pid,
-                uid,
-                $or: [{ rid: { $exists: false } }, { rid: { $lt: rid } }, { rid }],
-            },
-            { $set: { rid, status, score } },
-            { upsert: true, returnDocument: 'after' },
-        );
-        return !!res;
+        const filter = {
+            domainId,
+            docType: document.TYPE_PROBLEM,
+            docId: pid,
+            uid,
+            $or: [{ rid: { $exists: false } }, { rid: { $lt: rid } }, { rid }],
+        };
+        try {
+            const res = await document.collStatus.findOneAndUpdate(
+                filter,
+                { $set: { rid, status, score } },
+                { upsert: true, returnDocument: 'after' },
+            );
+            return !!res;
+        } catch (e) {
+            if ((e as { code?: unknown })?.code !== 11000) throw e;
+            const res = await document.collStatus.findOneAndUpdate(
+                filter,
+                { $set: { rid, status, score } },
+                { returnDocument: 'after' },
+            );
+            return !!res;
+        }
     }
 
     static async updateManualGradeStatus(domainId: string, pid: number, uid: number, latestRid: ObjectId, score: number) {
@@ -6177,17 +6188,23 @@ export class ProblemModel {
         try {
             if (filepath.endsWith('.zip')) {
                 tmpdir = path.join(os.tmpdir(), 'hydro', `${Math.random()}.import`);
-                const zip = new ZipReader(Readable.toWeb(fs.createReadStream(filepath)));
-                let entries: Entry[];
-                try {
-                    entries = await zip.getEntries();
-                } catch (e) {
-                    throw localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message);
-                }
                 delSource = true;
-                await extractZip(entries, tmpdir, {
-                    duplicateError: (name) => new ValidationError('zip', null, localizedErrorText`目标文件名已存在：${name}`),
-                });
+                const readStream = fs.createReadStream(filepath);
+                const zip = new ZipReader(Readable.toWeb(readStream));
+                try {
+                    let entries: Entry[];
+                    try {
+                        entries = await zip.getEntries();
+                    } catch (e) {
+                        throw localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message);
+                    }
+                    await extractZip(entries, tmpdir, {
+                        duplicateError: (name) => new ValidationError('zip', null, localizedErrorText`目标文件名已存在：${name}`),
+                    });
+                } finally {
+                    await zip.close().catch(() => {});
+                    if (!readStream.destroyed) readStream.destroy();
+                }
             } else if (fs.statSync(filepath).isDirectory()) {
                 tmpdir = filepath;
             } else {
@@ -6252,22 +6269,31 @@ export class ProblemModel {
                     if (pdoc.difficulty && !Number.isSafeInteger(pdoc.difficulty)) delete pdoc.difficulty;
                     const title = pdoc.title || (pdoc as any).name;
                     if (typeof title !== 'string') throw new ValidationError('title', null, localizedErrorText`Invalid title`);
-                    const allFiles = await getFiles(
-                        'testdata',
-                        'additional_file',
-                        // The following is from https://icpc.io/problem-package-format/spec/2023-07-draft.html
-                        'attachments',
-                        'generators',
-                        'include',
-                        'data',
-                        'statement',
-                        'problem_statement',
-                    );
-                    const totalSize = allFiles.map((f) => fs.statSync(f[1]).size).reduce((a, b) => a + b, 0);
-                    if (allFiles.length > SystemModel.get('limit.problem_files')) {
+                    const countProblemDirStats = async (dir: string): Promise<{ fileCount: number; totalSize: number }> => {
+                        let fileCount = 0;
+                        let totalSize = 0;
+                        const entries = await fs.readdir(dir, { withFileTypes: true });
+                        for (const entry of entries) {
+                            const fullPath = path.join(dir, entry.name);
+                            if (entry.isSymbolicLink()) continue;
+                            if (entry.isDirectory()) {
+                                const sub = await countProblemDirStats(fullPath);
+                                fileCount += sub.fileCount;
+                                totalSize += sub.totalSize;
+                            } else if (entry.isFile()) {
+                                fileCount += 1;
+                                totalSize += (await fs.lstat(fullPath)).size;
+                            }
+                        }
+                        return { fileCount, totalSize };
+                    };
+                    const { fileCount, totalSize } = await countProblemDirStats(path.join(tmpdir, i));
+                    const maxProblemFiles = SystemModel.get('limit.problem_files') ?? SystemModel.get('limit.problem_files_max');
+                    const maxProblemFilesSize = SystemModel.get('limit.problem_files_size') ?? SystemModel.get('limit.problem_files_max_size');
+                    if (typeof maxProblemFiles === 'number' && Number.isFinite(maxProblemFiles) && fileCount > maxProblemFiles) {
                         throw new ValidationError('files', null, localizedErrorText`Too many files`);
                     }
-                    if (totalSize > SystemModel.get('limit.problem_files_size')) {
+                    if (typeof maxProblemFilesSize === 'number' && Number.isFinite(maxProblemFilesSize) && totalSize > maxProblemFilesSize) {
                         throw new ValidationError('files', null, localizedErrorText`Files too large`);
                     }
                     const testdataUploads: Array<{ name: string; source: string }> = [];

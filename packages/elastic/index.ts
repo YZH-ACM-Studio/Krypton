@@ -29,7 +29,7 @@ export default class ElasticSearchService extends Service {
 
     async problemSearch(domainId: string, q: string, opts: Parameters<ProblemSearch>[2] = {}): ReturnType<ProblemSearch> {
         const size = opts?.limit || SystemModel.get('pagination.problem');
-        const from = Math.min(this.config.indexSize - size, opts?.skip || 0);
+        const from = Math.max(0, Math.min(this.config.indexSize - size, opts?.skip || 0));
         const res = await this.client.search({
             index: 'problem',
             size,
@@ -43,7 +43,7 @@ export default class ElasticSearchService extends Service {
             post_filter: {
                 bool: {
                     minimum_should_match: 1,
-                    should: [{ match: { domainId } }],
+                    should: [{ term: { domainId } }],
                 },
             },
         });
@@ -66,13 +66,34 @@ export default class ElasticSearchService extends Service {
         };
     }
 
+    async ensureProblemIndex() {
+        try {
+            const exists = await this.client.indices.exists({ index: 'problem' });
+            if (exists) return;
+            await this.client.indices.create({
+                index: 'problem',
+                mappings: {
+                    properties: {
+                        domainId: { type: 'keyword' },
+                    },
+                },
+            });
+        } catch (e: any) {
+            const errorType = e?.meta?.body?.error?.type;
+            const message = String(e?.message || '');
+            if (errorType === 'resource_already_exists_exception' || message.includes('resource_already_exists_exception')) return;
+            throw e;
+        }
+    }
+
     async run({ domainId }, report) {
         try {
-            if (domainId) await this.client.deleteByQuery({ index: 'problem', query: { match: { domainId } } });
+            if (domainId) await this.client.deleteByQuery({ index: 'problem', query: { term: { domainId } } });
             else await this.client.deleteByQuery({ index: 'problem', query: { match_all: {} } });
         } catch (e) {
             if (!e.message.includes('index_not_found_exception')) throw e;
         }
+        await this.ensureProblemIndex();
         let i = 0;
         const cb = async (pdoc) => {
             i++;
@@ -91,6 +112,7 @@ export default class ElasticSearchService extends Service {
 
     async [Service.init]() {
         await this.client.nodes.stats();
+        await this.ensureProblemIndex();
         this.ctx.on('problem/add', async (doc, docId) => {
             await this.client.index({
                 index: 'problem',
@@ -106,10 +128,19 @@ export default class ElasticSearchService extends Service {
             });
         });
         this.ctx.on('problem/delete', async (domainId, docId) => {
-            await this.client.delete({
-                index: 'problem',
-                id: `${domainId}/${docId}`,
-            });
+            try {
+                await this.client.delete({
+                    index: 'problem',
+                    id: `${domainId}/${docId}`,
+                });
+            } catch (e: any) {
+                const statusCode = e?.meta?.statusCode ?? e?.statusCode;
+                const errorType = e?.meta?.body?.error?.type;
+                if (statusCode === 404 || errorType === 'index_not_found_exception' || e?.meta?.body?.result === 'not_found') {
+                    return;
+                }
+                throw e;
+            }
         });
         this.ctx.addScript(
             'ensureElasticSearch',

@@ -106,7 +106,7 @@ async function migrateV1(_ctx: Context): Promise<void> {
  *
  * See CLIENT_PROCTOR_MONITORING_DESIGN.md §3.
  */
-async function migrateV2(_ctx: Context): Promise<void> {
+async function migrateV2(_ctx: Context): Promise<boolean> {
     const V2_FLAG = 'vigilguard.migration_v2_media_defaults';
     await oncePerSetting(V2_FLAG, async () => {
         const cursor = document.coll.find({
@@ -132,6 +132,7 @@ async function migrateV2(_ctx: Context): Promise<void> {
         }
         logger.info('v2 media defaults backfilled on %d contests', upgraded);
     });
+    return true;
 }
 
 /**

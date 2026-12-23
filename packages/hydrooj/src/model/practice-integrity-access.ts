@@ -397,6 +397,7 @@ export async function resolveInheritedPracticeEnforcement(input: {
             );
             continue;
         }
+        if (revision.containerKind === 'course' && isCourseHidden(tdoc)) continue;
         if (canManagePracticeContainer(input.user, tdoc, revision.containerKind)) continue;
         nonManaged.push({ ...candidate, tdoc });
     }

@@ -441,6 +441,7 @@ export async function recoverCanceledRecord(input: { domainId: string; rid: Obje
     let stage = 'load';
     let canceled: RecordDoc | null = null;
     let waiting: RecordDoc | null = null;
+    let finalized = false;
     let queued = false;
     try {
         let rdoc = await record.get(input.domainId, input.rid);
@@ -463,12 +464,13 @@ export async function recoverCanceledRecord(input: { domainId: string; rid: Obje
         const priority = await record.submissionPriority(input.actor, -20);
         stage = 'reset';
         waiting = await record.resetCanceledScore(input.domainId, input.rid, rdoc.scoreCancellation.at);
-        stage = 'queue';
-        const queueResult = await record.judge(input.domainId, input.rid, priority, waiting.contest ? { detail: false } : {});
-        if (!queueResult || !Object.keys(queueResult).length) throw new Error(`Rejudge queue returned no task for rid=${input.rid.toHexString()}`);
-        queued = true;
         stage = 'finalize';
         rdoc = await record.finalizeCanceledScoreRecovery(input.domainId, input.rid, input.expectedCancellationAt, auditId, canceled);
+        finalized = true;
+        stage = 'queue';
+        const queueResult = await record.judge(input.domainId, input.rid, priority, rdoc.contest ? { detail: false } : {});
+        if (!queueResult || !Object.keys(queueResult).length) throw new Error(`Rejudge queue returned no task for rid=${input.rid.toHexString()}`);
+        queued = true;
         await updateAudit(auditId, {
             outcome: 'queued',
             stage: 'queue',
@@ -480,6 +482,24 @@ export async function recoverCanceledRecord(input: { domainId: string; rid: Obje
         if (waiting && canceled && !queued) {
             const failedStage = stage;
             try {
+                if (finalized) {
+                    const reattached = await record.withSetScoreMutation(waiting, () => record.coll.findOneAndUpdate(
+                        {
+                            _id: waiting._id,
+                            domainId: input.domainId,
+                            status: STATUS.STATUS_WAITING,
+                            judgeAt: null,
+                            scoreCancellation: { $exists: false },
+                        },
+                        { $set: { scoreCancellation: canceled.scoreCancellation } },
+                        { returnDocument: 'after' },
+                    ));
+                    if (!reattached) {
+                        throw new Error(
+                            `Canceled score recovery rollback pre-CAS failed domain=${input.domainId} rid=${waiting._id.toHexString()}`,
+                        );
+                    }
+                }
                 await record.rollbackCanceledScoreRecovery(input.domainId, waiting, canceled);
             } catch (rollbackError) {
                 const wrapped = new Error(

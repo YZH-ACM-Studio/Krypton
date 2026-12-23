@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
 import MarkdownIt from 'markdown-it';
+import katexPlugin from '../backendlib/markdown-it-katex';
 import { Media } from '../backendlib/markdown-it-media';
 import { xss } from '../backendlib/markdown-it-xss';
 
@@ -315,5 +316,51 @@ describe('CVE-2026-126800 markdown-it-xss class filtering & media service saniti
     assert.ok(first.includes('<span'));
     const second = ansiToHtml('plain second call');
     assert.equal(second, 'plain second call');
+  });
+});
+
+describe('Wave 0 markdown-it-media prototype guard, youtube t= guard, and katex lastIndexOf', () => {
+  it('does not crash on prototype keys in richmedia or non-numeric youtube t parameter', () => {
+    const prevRichmedia = (globalThis as any).Hydro.module.richmedia;
+    (globalThis as any).Hydro.module.richmedia = {
+      broken: { get: 'not-a-function' },
+      custom: { get: (_s: string, src: string) => `<custom-embed>${src}</custom-embed>` },
+    };
+    try {
+      const md = createMarkdown();
+      assert.ok(md.render('@[constructor](foo)').includes('<div data-constructor>foo</div>'));
+      assert.ok(md.render('@[toString](bar)').includes('<div data-tostring>bar</div>'));
+      assert.ok(md.render('@[valueOf](baz)').includes('<div data-valueof>baz</div>'));
+      assert.ok(md.render('@[broken](qux)').includes('<div data-broken>qux</div>'));
+      assert.ok(md.render('@[custom](ok)').includes('<custom-embed>ok</custom-embed>'));
+
+      const ytNonNumericTime = md.render('@[youtube](https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=abc)');
+      assert.ok(ytNonNumericTime.includes('src="https://www.youtube.com/embed/dQw4w9WgXcQ"'));
+      assert.ok(!ytNonNumericTime.includes('start='));
+    } finally {
+      (globalThis as any).Hydro.module.richmedia = prevRichmedia;
+    }
+  });
+
+  it('renders multi-line katex math blocks accurately without slicing entire prefix', () => {
+    const md = new MarkdownIt({ linkify: true, html: true });
+    md.use(katexPlugin);
+
+    const rendered = md.render('intro\n\n$$\nx^2 + y^2 = z^2\n$$\n\noutro');
+    assert.ok(rendered.includes('katex'));
+    assert.ok(rendered.includes('intro'));
+    assert.ok(rendered.includes('outro'));
+
+    const trailingSpaces = md.render('$$\na + b   \n  c + d  $$   \n');
+    assert.ok(trailingSpaces.includes('katex'));
+
+    // Verify lastIndexOf boundary semantics match slice(0, max).lastIndexOf('$$') for max in [0, 1, 2, ...]
+    for (const src of ['$$', '$$a', 'a$$b', '$$x$$']) {
+      for (let max = 0; max <= src.length; max += 1) {
+        const expected = src.slice(0, max).lastIndexOf('$$');
+        const actual = max >= 2 ? src.lastIndexOf('$$', max - 2) : -1;
+        assert.equal(actual, expected, `mismatch for src=${JSON.stringify(src)} max=${max}`);
+      }
+    }
   });
 });

@@ -134,8 +134,7 @@
         }
         handle {
             reverse_proxy http://127.0.0.1:8888 {
-                header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-                header_up X-Real-IP {http.request.header.X-Forwarded-For}
+                header_up X-Real-IP {remote_host}
             }
         }
     }
@@ -152,8 +151,7 @@
     # ── Everything else → hydrooj ───────────────────────────────────────
     handle {
         reverse_proxy http://127.0.0.1:8888 {
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Real-IP {http.request.header.X-Forwarded-For}
+            header_up X-Real-IP {remote_host}
         }
     }
 

@@ -81,13 +81,42 @@ export class Stream extends EventEmitter {
     }
 }
 
-function _call(method: 'post' | 'get' | 'delete', endpoint: string, trace?: string) {
-    return superagent[method](`${url}/${endpoint}`).set('User-Agent', trace ? `${UA} (${trace})` : UA);
+const DEFAULT_SANDBOX_RESPONSE_TIMEOUT_MS = 30000;
+const DEFAULT_SANDBOX_DEADLINE_TIMEOUT_MS = 60000;
+const SANDBOX_RUN_BUFFER_MS = 30000;
+const SANDBOX_RUN_MIN_RESPONSE_MS = 60000;
+const SANDBOX_RUN_MAX_DEADLINE_MS = 10 * 60 * 1000;
+
+function computeRunTimeout(req: SandboxRequest): { response: number; deadline: number } {
+    const totalClockMs = (req?.cmd || []).reduce((sum, c) => {
+        const limitNs = c.clockLimit || (c.cpuLimit ? c.cpuLimit * 3 : 0);
+        return sum + (Number.isFinite(limitNs) && limitNs > 0 ? Math.ceil(limitNs / 1e6) : 0);
+    }, 0);
+    const response = Math.min(
+        SANDBOX_RUN_MAX_DEADLINE_MS - SANDBOX_RUN_BUFFER_MS,
+        Math.max(SANDBOX_RUN_MIN_RESPONSE_MS, totalClockMs + SANDBOX_RUN_BUFFER_MS),
+    );
+    const deadline = Math.min(SANDBOX_RUN_MAX_DEADLINE_MS, response + SANDBOX_RUN_BUFFER_MS);
+    return { response, deadline };
+}
+
+function _call(
+    method: 'post' | 'get' | 'delete',
+    endpoint: string,
+    trace?: string,
+    timeout: { response: number; deadline: number } = {
+        response: DEFAULT_SANDBOX_RESPONSE_TIMEOUT_MS,
+        deadline: DEFAULT_SANDBOX_DEADLINE_TIMEOUT_MS,
+    },
+) {
+    return superagent[method](`${url}/${endpoint}`)
+        .set('User-Agent', trace ? `${UA} (${trace})` : UA)
+        .timeout(timeout);
 }
 const client = new Proxy(
     {
         async run(req: SandboxRequest, trace?: string): Promise<SandboxResult[]> {
-            const res = await _call('post', 'run', trace).send(req);
+            const res = await _call('post', 'run', trace, computeRunTimeout(req)).send(req);
             return res.body;
         },
         async getFile(fileId: string, dest?: string): Promise<Buffer> {

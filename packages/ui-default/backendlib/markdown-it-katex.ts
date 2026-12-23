@@ -87,7 +87,7 @@ function block(state, start, end, silent) {
     max = state.eMarks[next];
     if (pos < max && state.tShift[next] < state.blkIndent) break;
     if (state.src.slice(pos, max).trim().slice(-2) === '$$') {
-      lastPos = state.src.slice(0, max).lastIndexOf('$$');
+      lastPos = max >= 2 ? state.src.lastIndexOf('$$', max - 2) : -1;
       lastLine = state.src.slice(pos, lastPos);
       found = true;
     }

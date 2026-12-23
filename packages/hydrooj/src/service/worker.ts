@@ -25,7 +25,10 @@ export default class WorkerService extends Service {
     }
 
     *[Service.init]() {
-        if (argv.options.disableWorker) return;
+        if (argv.options.disableWorker || process.env.HYDRO_CLI) {
+            this.consuming = false;
+            return;
+        }
         this.consume();
         yield () => {
             this.consuming = false;
@@ -52,6 +55,10 @@ export default class WorkerService extends Service {
     }
 
     async consume() {
+        if (process.env.HYDRO_CLI) {
+            this.consuming = false;
+            return;
+        }
         let errorBackoffMs = 1000;
         while (this.consuming) {
             try {

@@ -147,7 +147,9 @@ export class StorageModel {
         if (!pendingDelete.length) return;
         // all files not going to be deleted but affected (referencing to the files to be deleted)
         const pendingIds = pendingDelete.map((i) => i._id);
-        const linked = await StorageModel.coll.find({ link: { $in: pendingIds }, path: { $nin: path } }).toArray();
+        const linked = await StorageModel.coll
+            .find({ link: { $in: pendingIds }, path: { $nin: path }, autoDelete: null })
+            .toArray();
         const linkedByTarget = new Map<string, FileNode[]>();
         for (const row of linked) {
             if (!row.link) continue;

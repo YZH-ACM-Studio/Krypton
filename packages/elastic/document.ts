@@ -5,7 +5,7 @@ const indexOmit = new Set(['_id', 'docType', 'data', 'additional_file', 'config'
 export const processDocument = (doc: Partial<ProblemDoc>) => {
     const indexedDoc = {
         ...doc,
-        tag: doc.tag ? [...doc.tag] : doc.tag,
+        tag: Array.isArray(doc.tag) ? [...doc.tag] : [],
     };
     indexedDoc.content &&= indexedDoc.content.replace(/[[\]【】()（）]/g, ' ');
     indexedDoc.title &&= indexedDoc.title.replace(/[[\]【】()（）]/g, ' ').replace(/([a-zA-Z]{2,})(\d+)/, '$1$2 $1 $2');

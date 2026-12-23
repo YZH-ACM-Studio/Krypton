@@ -28,6 +28,7 @@ export default class Hydro implements Session {
     private cookieInterval: NodeJS.Timeout | null = null;
     private statusInterval: NodeJS.Timeout | null = null;
     private disposed = false;
+    private taskConnections = new WeakMap<JudgeTask, WebSocket>();
 
     constructor(public config) {
         this.config.detail ??= true;
@@ -38,14 +39,21 @@ export default class Hydro implements Session {
         this.getLang = this.getLang.bind(this);
     }
 
+    private isSameOrigin(targetUrl: URL): boolean {
+        return targetUrl.origin === new URL(this.config.server_url).origin;
+    }
+
     get(url: string) {
-        url = new URL(url, this.config.server_url).toString();
-        return superagent.get(url).set('Cookie', this.config.cookie);
+        const resolved = new URL(url, this.config.server_url);
+        const req = superagent.get(resolved.toString());
+        if (this.config.cookie && this.isSameOrigin(resolved)) req.set('Cookie', this.config.cookie);
+        return req;
     }
 
     post(url: string, data?: any) {
-        url = new URL(url, this.config.server_url).toString();
-        const t = superagent.post(url).set('Cookie', this.config.cookie).set('Accept', 'application/json');
+        const resolved = new URL(url, this.config.server_url);
+        const t = superagent.post(resolved.toString()).set('Accept', 'application/json');
+        if (this.config.cookie && this.isSameOrigin(resolved)) t.set('Cookie', this.config.cookie);
         return data ? t.send(data) : t;
     }
 
@@ -135,14 +143,22 @@ export default class Hydro implements Session {
         return null;
     }
 
-    send(rid: string, key: 'next' | 'end', data: Partial<JudgeResultBody>) {
+    send(rid: string, key: 'next' | 'end', data: Partial<JudgeResultBody>, targetWs?: WebSocket | null) {
         if (data.case && typeof data.case.message === 'string') data.case.message = removeNixPath(data.case.message);
         if (typeof data.message === 'string') data.message = removeNixPath(data.message);
         if (typeof data.compilerText === 'string') data.compilerText = removeNixPath(data.compilerText);
-        this.ws.send(JSON.stringify({ ...data, rid, key }));
+        const ws = targetWs !== undefined ? targetWs : this.ws;
+        if (this.disposed || !ws || ws !== this.ws || ws.readyState !== WebSocket.OPEN) {
+            log.warn('[%s] Skipping %s for rid=%s: WebSocket is not open or connection changed', this.config.host, key, rid);
+            return false;
+        }
+        ws.send(JSON.stringify({ ...data, rid, key }));
+        return true;
     }
 
     getReporter(t: JudgeTask) {
+        const boundWs = this.taskConnections.get(t);
+        const targetWs = boundWs !== undefined ? boundWs : this.ws;
         const next = (data: Partial<JudgeResultBody>) => {
             log.debug('Next: %o', data);
             const performanceMode = getConfig('performance') || t.meta.rejudge || t.meta.hackRejudge;
@@ -152,13 +168,13 @@ export default class Hydro implements Session {
                 // TODO use rate-limited send
                 // FIXME handle fields like score, time, memory, etc
             } else {
-                this.send(t.request.rid, 'next', data);
+                this.send(t.request.rid, 'next', data, targetWs);
             }
         };
         const end = (data: Partial<JudgeResultBody>) => {
             log.info('End: %o', data);
             if (t.callbackCache) data.cases = t.callbackCache;
-            this.send(t.request.rid, 'end', data);
+            this.send(t.request.rid, 'end', data, targetWs);
         };
         return { next, end };
     }
@@ -193,7 +209,7 @@ export default class Hydro implements Session {
         ws.on('message', (data) => {
             if (this.disposed || this.ws !== ws) return;
             if (data.toString() === 'ping') {
-                ws.send('pong');
+                if (ws.readyState === WebSocket.OPEN) ws.send('pong');
                 return;
             }
             const request = JSON.parse(data.toString());
@@ -205,7 +221,14 @@ export default class Hydro implements Session {
                     sendStatus();
                 });
             }
-            if (request.task) queue.add(() => new JudgeTask(this, request.task).handle().catch((e) => log.error(e)));
+            if (request.task) {
+                queue.add(() => {
+                    if (this.disposed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+                    const task = new JudgeTask(this, request.task);
+                    this.taskConnections.set(task, ws);
+                    return task.handle().catch((e) => log.error(e));
+                });
+            }
         });
         await new Promise<void>((resolve, reject) => {
             let opened = false;

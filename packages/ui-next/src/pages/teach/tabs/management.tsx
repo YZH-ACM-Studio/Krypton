@@ -9,6 +9,7 @@ import { Panel } from '@/components/ui/panel';
 import { Spinner } from '@/components/ui/display';
 import { toast } from '@/components/ui/toast';
 import type { GenericUserDoc } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { downloadBlob } from '@/lib/download-zip';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { ContestBalloonPage, ContestClarificationPage, ContestManagePage, ContestPrintPage, ContestUserPage } from '@/pages/contest-manage';
@@ -22,15 +23,15 @@ interface ToolItem { value: ContestTool; label: string; icon: typeof Users; endp
 function toolsFor(payload: TeachWorkbenchPayload): ToolItem[] {
   const links = payload.container.links;
   const items: Array<ToolItem | null> = [
-    links.users ? { value: 'users', label: '参赛选手', icon: Users, endpoint: links.users } : null,
-    links.clarification ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: links.clarification } : null,
+    links.users ? { value: 'users', label: '参赛选手', icon: Users, endpoint: domainPath(links.users) } : null,
+    links.clarification ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: domainPath(links.clarification) } : null,
     links.users && payload.container.participationMode !== 'team' && ['acm', 'ioi'].includes(payload.container.rule)
-      ? { value: 'unrank', label: '指定打星名单', icon: Star, endpoint: links.users } : null,
-    { value: 'files', label: '附件文件', icon: Folder, endpoint: links.files },
-    links.code ? { value: 'code', label: '导出代码', icon: Code, endpoint: links.code } : null,
-    links.teams ? { value: 'teams', label: '队伍', icon: Users, endpoint: links.teams } : null,
-    links.balloon ? { value: 'balloon', label: '气球分发', icon: Trophy, endpoint: links.balloon } : null,
-    links.print ? { value: 'print', label: '打印服务', icon: Printer, endpoint: links.print } : null,
+      ? { value: 'unrank', label: '指定打星名单', icon: Star, endpoint: domainPath(links.users) } : null,
+    { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) },
+    links.code ? { value: 'code', label: '导出代码', icon: Code, endpoint: domainPath(links.code) } : null,
+    links.teams ? { value: 'teams', label: '队伍', icon: Users, endpoint: domainPath(links.teams) } : null,
+    links.balloon ? { value: 'balloon', label: '气球分发', icon: Trophy, endpoint: domainPath(links.balloon) } : null,
+    links.print ? { value: 'print', label: '打印服务', icon: Printer, endpoint: domainPath(links.print) } : null,
   ];
   return items.filter((item): item is ToolItem => item !== null);
 }
@@ -56,7 +57,7 @@ function readManagementData(value: unknown, id: string, tool: ContestTool) {
 }
 
 async function getManagement(endpoint: string, id: string, tool: ContestTool) {
-  const response = await fetchHydroResponse(endpoint, { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+  const response = await fetchHydroResponse(domainPath(endpoint), { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
   if (!response.ok) throw new Error(await readHydroResponseError(response, '管理页面没有加载出来。'));
   const raw = await readJson(response);
   return readManagementData(raw, id, tool);
@@ -107,7 +108,7 @@ function CodeExport({ endpoint, title }: { endpoint: string; title: string }) {
     exporting.current = true;
     setBusy(true); setError('');
     try {
-      const url = new URL(endpoint, window.location.href);
+      const url = new URL(domainPath(endpoint), window.location.href);
       url.searchParams.set('all', range === 'all' ? 'true' : 'false');
       const response = await fetchHydroResponse(url.pathname + url.search, { credentials: 'same-origin' });
       if (!response.ok) throw new Error(await readHydroResponseError(response, '导出代码失败。'));
@@ -184,7 +185,8 @@ function LoadedTool({ payload, item, items, dirty, onSelect, onDirty }: {
     let uncertain = false;
     try {
       const data = new FormData(form, submitter ?? undefined);
-      const formEndpoint = new URL(form.getAttribute('action') || item.endpoint, window.location.href);
+      const rawAction = form.getAttribute('action');
+      const formEndpoint = new URL(rawAction ? domainPath(rawAction) : item.endpoint, window.location.href);
       const allowed = new URL(item.endpoint, window.location.href);
       if (formEndpoint.origin !== allowed.origin || formEndpoint.pathname !== allowed.pathname) throw new Error('操作地址与当前管理页面不一致。');
       if (form.method.toLowerCase() === 'get') {
@@ -214,7 +216,7 @@ function LoadedTool({ payload, item, items, dirty, onSelect, onDirty }: {
       let refreshUrl = endpoint.current;
       if (result.url !== undefined) {
         if (typeof result.url !== 'string' || !result.url) throw new Error('服务器返回的操作地址无效。');
-        const target = new URL(result.url, window.location.href);
+        const target = new URL(domainPath(result.url), window.location.href);
         if (target.origin !== allowed.origin || target.pathname !== allowed.pathname) throw new Error('服务器返回了其它页面，请重新读取后核对操作结果。');
         refreshUrl = target.pathname + target.search;
       }
@@ -252,7 +254,8 @@ function LoadedTool({ payload, item, items, dirty, onSelect, onDirty }: {
     if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const anchor = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href]') : null;
     if (!anchor || anchor.download || anchor.target === '_blank') return;
-    const url = new URL(anchor.href, window.location.href);
+    const rawHref = anchor.getAttribute('href');
+    const url = new URL(rawHref ? domainPath(rawHref) : anchor.href, window.location.href);
     const destination = items.find((candidate) => {
       const target = new URL(candidate.endpoint, window.location.href);
       return target.origin === url.origin && target.pathname === url.pathname;

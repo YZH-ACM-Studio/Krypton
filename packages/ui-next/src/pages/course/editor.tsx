@@ -11,6 +11,7 @@ import { PageTabs, type PageTabItem } from '@/components/ui/page-tabs';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import type { DomainUserOption } from '@/components/domain-user-search';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { postForm } from '@/pages/teach/api';
 import { SaveBar } from '@/pages/teach/settings-kit';
 import { useChapterQuery } from './chapter-query';
@@ -315,7 +316,7 @@ function errorText(error: unknown): string {
 
 function CourseCreateRedirect() {
   useEffect(() => {
-    window.location.replace(CREATE_TARGET);
+    window.location.replace(domainPath(CREATE_TARGET));
   }, []);
   return <p className="text-sm text-fg-muted">正在打开…</p>;
 }
@@ -425,7 +426,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
     setSaveError('');
     setSaving(true);
     try {
-      const body = await postForm(form.action, formParams(form), '课程保存失败');
+      const body = await postForm(domainPath(`/course/${courseId}/edit`), formParams(form), '课程保存失败');
       readSavedCourseId(body);
       if (revisionRef.current !== submittedRevision) {
         savingRef.current = false;
@@ -461,7 +462,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   );
 
   const tabs: PageTabItem<CourseTab>[] = COURSE_TABS.map((item) => (
-    item.value === 'videos' ? { ...item, href: courseTabHref(courseId, item.value) } : { ...item }
+    item.value === 'videos' ? { ...item, href: domainPath(courseTabHref(courseId, item.value)) } : { ...item }
   ));
 
   const mindmapLayout = tab === 'mindmap';
@@ -476,7 +477,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
       <PageHeader
         breadcrumb={(
           <Breadcrumb items={[
-            { label: '课程', href: '/teach/courses' },
+            { label: '课程', href: domainPath('/teach/courses') },
             { label: title },
           ]}
           />
@@ -492,7 +493,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
         )}
         actions={(
           <Button asChild variant="secondary">
-            <a href={`/course/${courseId}`} target="_blank" rel="noreferrer">
+            <a href={domainPath(`/course/${courseId}`)} target="_blank" rel="noreferrer">
               <Eye />
               学生视角
             </a>
@@ -512,7 +513,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
       <form
         ref={formRef}
         id="course-editor-form"
-        action={`/course/${courseId}/edit`}
+        action={domainPath(`/course/${courseId}/edit`)}
         method="post"
         className={mindmapLayout ? 'shrink-0' : undefined}
         onSubmit={(event) => { void save(event); }}
@@ -563,7 +564,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
         {data.canManageOwnGroups ? (
           <div hidden={tab !== 'students'} className="max-w-3xl">
             <Button asChild variant="link" size="sm">
-              <a href="/user-groups">管理我的用户组</a>
+              <a href={domainPath('/user-groups')}>管理我的用户组</a>
             </Button>
           </div>
         ) : null}

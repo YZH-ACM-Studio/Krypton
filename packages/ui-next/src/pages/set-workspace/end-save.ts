@@ -279,25 +279,35 @@ export function endSaveDue(ws: SetWorkspace, now: number): boolean {
 export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, post: (url: string, body: Record<string, unknown>, message: string) => Promise<unknown>) {
   if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.urls.submitCode) return;
   const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
+  const failures: Error[] = [];
   for (const row of readEndCodeDrafts(ws, owner)) {
-    const item = visible.get(row.pid);
-    if (!item) throw new Error('代码草稿不属于当前试卷，请刷新核对。');
-    let filled = row.code.trim().length > 0;
-    if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
-      const regions: unknown = JSON.parse(row.code);
-      if (!regions || typeof regions !== 'object' || Array.isArray(regions) || Object.values(regions).some((value) => typeof value !== 'string')) { throw new Error('代码作答区格式无效。'); }
-      filled = Object.values(regions).some((value: string) => value.trim().length > 0);
-    }
-    if (!filled) {
+    try {
+      const item = visible.get(row.pid);
+      if (!item) throw new Error('代码草稿不属于当前试卷，请刷新核对。');
+      if (item.excluded) continue;
+      let filled = row.code.trim().length > 0;
+      if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
+        const regions: unknown = JSON.parse(row.code);
+        if (!regions || typeof regions !== 'object' || Array.isArray(regions) || Object.values(regions).some((value) => typeof value !== 'string')) { throw new Error('代码作答区格式无效。'); }
+        filled = Object.values(regions).some((value: string) => value.trim().length > 0);
+      }
+      if (!filled) {
+        acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
+        continue;
+      }
+      const result = await post(
+        ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
+        { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
+        '结束前保存代码失败。',
+      );
+      if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
       acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
-      continue;
+    } catch (cause) {
+      failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
     }
-    const result = await post(
-      ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
-      { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
-      '结束前保存代码失败。',
-    );
-    if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
-    acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new Error(failures.map((error) => error.message || '结束前保存代码失败。').join('；'), { cause: failures });
   }
 }

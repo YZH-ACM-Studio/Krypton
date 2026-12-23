@@ -32,6 +32,7 @@ import { getJson, postForm } from '@/pages/teach/api';
 import { CoursewareList } from '../course-file-row';
 import type { ChapterDraft, CourseAuthorVideo, CourseFile, SectionDraft } from '../types';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { CourseVideoEditor } from '../video-editor';
 
@@ -174,7 +175,7 @@ function currentDomainKey(): string {
 }
 
 async function loadProblemFace(storedId: string, signal: AbortSignal): Promise<ProblemFace | null> {
-  const url = new URL('/p', window.location.origin);
+  const url = new URL(domainPath('/p'), window.location.origin);
   if (storedId) url.searchParams.set('q', storedId);
   url.searchParams.set('quick', 'true');
   url.searchParams.set('limit', '5');
@@ -199,7 +200,7 @@ async function loadProblemFace(storedId: string, signal: AbortSignal): Promise<P
 /** Homework and contest documents share ids; try homework first, same as the old chapter picker. */
 async function loadDocument(path: string, fallback: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
   const response = await fetchHydroResponse(
-    path,
+    domainPath(path),
     { credentials: 'same-origin', headers: { Accept: 'application/json' }, ...(signal ? { signal } : {}) },
     fallback,
   );
@@ -424,7 +425,7 @@ function ActivityRow({
         <GripVertical />
       </Button>
       <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{label}</span>
-      {type ? <WorkbenchLink href={teachPath(type, id)} /> : null}
+      {type ? <WorkbenchLink href={domainPath(teachPath(type, id))} /> : null}
       <RemoveButton label={`移出 ${title}`} onRemove={onRemove} />
     </div>
   );
@@ -459,7 +460,7 @@ function ReferenceGroup({
             <p className="truncate text-sm font-medium text-fg">{`练习 · ${setTitle || setId}`}</p>
             {stageNote ? <p className="truncate text-xs text-fg-subtle">{stageNote}</p> : null}
           </div>
-          <WorkbenchLink href={teachPath('practice', setId)} />
+          <WorkbenchLink href={domainPath(teachPath('practice', setId))} />
           <RemoveButton label={`移出 ${setTitle || setId}`} onRemove={onClearSet} />
         </div>
       ) : null}
@@ -513,7 +514,7 @@ function ChapterFilePanel({
   error: string;
   onError: (message: string) => void;
 }) {
-  const endpoint = saved && courseId ? `/course/${courseId}/chapter/${chapterId}/file` : '';
+  const endpoint = saved && courseId ? domainPath(`/course/${courseId}/chapter/${chapterId}/file`) : '';
   const ready = Boolean(endpoint) && !dirty;
   const chapterIdRef = useRef(chapterId);
   chapterIdRef.current = chapterId;

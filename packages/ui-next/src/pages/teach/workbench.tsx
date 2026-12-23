@@ -16,7 +16,7 @@ import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { useBootstrap } from '@/lib/bootstrap';
-import { examServerClock, useExamNow } from '@/lib/exam-server-clock';
+import { useClockNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { AdvancedTab } from './tabs/advanced';
 import { ManagementTab } from './tabs/management';
 import { GradesTab } from './tabs/grades';
@@ -64,8 +64,8 @@ function draftNotice(beginAt: string | null, now: number): string {
   return '已保存为草稿，尚未发布。学生还不能进入。';
 }
 
-function DraftPublishAlert({ payload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
-  const now = useExamNow(generatedAt);
+function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload; clock: ExamServerClock }) {
+  const now = useClockNow(clock);
   const container = payload.container;
   const [confirmAudience, setConfirmAudience] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -178,15 +178,15 @@ function WorkbenchWindowLabel({
   beginAt,
   endAt,
   durationMinutes,
-  generatedAt,
+  clock,
 }: {
   type: TeachType;
   beginAt: string | null;
   endAt: string | null;
   durationMinutes: number | null;
-  generatedAt: string;
+  clock: ExamServerClock;
 }) {
-  const now = useExamNow(generatedAt);
+  const now = useClockNow(clock);
   const windowLabel = formatTeachWindow({
     type,
     beginAt,
@@ -197,6 +197,7 @@ function WorkbenchWindowLabel({
 }
 
 function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
+  const clock = useExamClock(generatedAt);
   const [saved, setPayload] = useState(initialPayload);
   const legacy = useLegacySnapshot();
   const latest = legacy.snapshot?.kind === 'contest' ? legacy.snapshot.value : null;
@@ -206,7 +207,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       participationMode: latest.state.participationMode,
       links: {
         ...saved.container.links,
-        teams: latest.state.participationMode === 'team' && usesAcmScoring(latest.state) ? `/contest/${latest.tid}/teams` : null,
+        teams: latest.state.participationMode === 'team' && usesAcmScoring(latest.state) ? domainPath(`/contest/${latest.tid}/teams`) : null,
       },
     } }
     : saved;
@@ -214,10 +215,10 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   const [navigationError, setNavigationError] = useState('');
   const onSettingsSaved = (result: SettingsResponse) => {
     legacyStale.current = true;
-    const now = examServerClock(generatedAt).now();
+    const now = clock.now();
     setPayload((current) => ({ ...current, container: { ...current.container,
       ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
-      durationMinutes: result.settings.personalLimit.hours === null ? null : result.settings.personalLimit.hours * 60,
+      durationMinutes: result.settings.personalLimit.hours === null ? null : Math.round(result.settings.personalLimit.hours * 60),
       setCodePolicy: result.settings.codePolicy, setSummary: summarizeSetSettings(result.settings), lockAt: result.lockAt,
     } }));
   };
@@ -294,7 +295,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
               beginAt={container.beginAt}
               endAt={container.endAt}
               durationMinutes={container.durationMinutes}
-              generatedAt={generatedAt}
+              clock={clock}
             />
             <span className="max-w-full min-w-0">{`· ${audienceSummary(container.audience)}`}</span>
           </>
@@ -338,7 +339,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
           />
         )}
       />
-      {container.setPublication === 'draft' ? <DraftPublishAlert payload={payload} generatedAt={generatedAt} /> : null}
+      {container.setPublication === 'draft' ? <DraftPublishAlert payload={payload} clock={clock} /> : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
       <WorkbenchTab tab={tab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} />
     </Page>

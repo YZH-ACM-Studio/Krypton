@@ -1,5 +1,6 @@
 import { STATUS, STATUS_TEXTS } from '@hydrooj/common';
 import { scoreTone, STATUS_DISPLAY, type StatusDisplay } from '@/components/ui/verdict';
+import { domainPath } from '@/lib/domain-path';
 import { readTokens } from '@/lib/read-token';
 
 export interface ScoreboardDisplayCell {
@@ -146,11 +147,12 @@ export function postContestProblemEntryUrl(input: {
   detailUrl: string;
   contestId: string;
 }): string {
-  if (isExamRule(input.rule)) return `/exam-mode/${encodeURIComponent(input.contestId)}`;
+  const pathnameHint = input.detailUrl.startsWith('/d/') ? input.detailUrl : undefined;
+  if (isExamRule(input.rule)) return domainPath(`/exam-mode/${encodeURIComponent(input.contestId)}`, pathnameHint);
   if (input.clientRequired && (!input.practiceSupported || !input.ended || !input.practiceOpen)) {
-    return `/exam-mode/${encodeURIComponent(input.contestId)}`;
+    return domainPath(`/exam-mode/${encodeURIComponent(input.contestId)}`, pathnameHint);
   }
-  return `${input.detailUrl}/problems`;
+  return domainPath(`${input.detailUrl}/problems`, pathnameHint);
 }
 
 export function canSubmitProblemMode(mode: unknown): boolean {

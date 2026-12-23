@@ -22,6 +22,7 @@ import {
   TeamDialogFooter,
 } from '@/components/team-dialog';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { useExamDayNow } from '@/lib/exam-server-clock';
 
 const PAGE_TITLE = '组队批次';
@@ -205,10 +206,10 @@ function batchColumns(uid: number, now: number): Column<TeamBatchRow>[] {
       header: '操作',
       cell: (row) => (
         <TableActions>
-          <TableAction href={`/teams/${row.batchId}/manage`}>查看</TableAction>
+          <TableAction href={domainPath(`/teams/${row.batchId}/manage`)}>查看</TableAction>
           {row.status === 'open' ? (
             <TableAction
-              formAction={`/teams/${row.batchId}`}
+              formAction={domainPath(`/teams/${row.batchId}`)}
               confirm={`关闭「${row.name}」后，学生不能再组队或调整队伍。`}
               hidden={{ operation: 'close', expectedRevision: row.revision }}
             >
@@ -237,7 +238,7 @@ function CreateBatchDialog({ open, onOpenChange }: { open: boolean; onOpenChange
         icon={<Users className="size-5" />}
         onClose={() => onOpenChange(false)}
       >
-        <form method="post" action="/teams" className="flex min-h-0 flex-1 flex-col">
+        <form method="post" action={domainPath('/teams')} className="flex min-h-0 flex-1 flex-col">
           <input type="hidden" name="operation" value="create" />
           <TeamDialogBody>
             <TeamDialogField htmlFor={nameId} label="名称" hint="1–64 个字符">
@@ -306,7 +307,7 @@ export function TeamBatchesPage() {
       <Panel
         flush
         footer={data.pageCount > 1 ? (
-          <Pagination current={data.page} total={data.pageCount} baseUrl="/teams" />
+          <Pagination current={data.page} total={data.pageCount} baseUrl={domainPath('/teams')} />
         ) : undefined}
       >
         {data.batches.length === 0 ? (

@@ -3,6 +3,7 @@ import { PROBLEM_KIND_TO_SLUG, PROBLEM_KINDS, type ProblemKind } from '@hydrooj/
 import { Button } from '@/components/ui/button';
 import { Page, PageHeader } from '@/components/ui/page';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 
 const KIND_META: Record<
   ProblemKind,
@@ -83,7 +84,7 @@ export function ProblemCreateHubView({ problemKinds }: { problemKinds: Array<{ k
           description="每种题型有独立字段和编辑界面。题型创建后固定；需要更换类型时请创建新题。"
           actions={(
             <Button asChild variant="ghost" size="sm">
-              <a href="/p">
+              <a href={domainPath('/p')}>
                 <ArrowLeft />
                 返回题库
               </a>
@@ -107,7 +108,7 @@ export function ProblemCreateHubView({ problemKinds }: { problemKinds: Array<{ k
                     return (
                       <li key={kind} className="min-w-0">
                         <a
-                          href={`/problem/create/${PROBLEM_KIND_TO_SLUG[kind]}`}
+                          href={domainPath(`/problem/create/${PROBLEM_KIND_TO_SLUG[kind]}`)}
                           className="flex min-h-20 items-center gap-4 rounded-lg border border-line bg-surface px-4 py-3 shadow-xs outline-none transition-[border-color,box-shadow] duration-(--dur-1) ease-(--ease-standard) hover:border-line-strong hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                         >
                           <span className="grid size-10 shrink-0 place-items-center rounded-md bg-surface-active text-fg" aria-hidden="true">

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import type { PracticeIntegrityPolicyView } from '@/lib/practice-integrity';
 
@@ -64,7 +65,7 @@ function writeFailureMessage(operation: PolicyWriteOperation): string {
 }
 
 export function PracticeIntegrityPolicyPanel({ containerKind, containerId }: { containerKind: 'course' | 'problemSet'; containerId: string }) {
-  const endpoint = `/practice-integrity/${containerKind}/${containerId}`;
+  const endpoint = domainPath(`/practice-integrity/${containerKind}/${containerId}`);
   const [published, setPublished] = useState<PolicyRevisionView | null>(null);
   const [draft, setDraft] = useState<PolicyRevisionView | null>(null);
   const [policy, setPolicy] = useState<PracticeIntegrityPolicyView>(EMPTY_POLICY);
@@ -75,34 +76,35 @@ export function PracticeIntegrityPolicyPanel({ containerKind, containerId }: { c
   const [notice, setNotice] = useState('');
   const writesDisabled = loading || !ready || busy !== null;
 
-  const load = async () => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setReady(false);
     setError('');
-    const response = await fetchHydroResponse(
-      endpoint,
-      { credentials: 'same-origin', headers: { Accept: 'application/json' } },
-      '无法读取真实性策略',
-    );
-    if (!response.ok) throw new Error(await readHydroResponseError(response, '无法读取真实性策略'));
-    const body = (await response.json()) as { published?: unknown; draft?: unknown };
-    const nextPublished = asRevision(body.published);
-    const nextDraft = asRevision(body.draft);
-    setPublished(nextPublished);
-    setDraft(nextDraft);
-    setPolicy(nextDraft?.policy || nextPublished?.policy || EMPTY_POLICY);
-    setReady(true);
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    load()
-      .catch((cause) => {
+    setNotice('');
+    void (async () => {
+      try {
+        const response = await fetchHydroResponse(
+          endpoint,
+          { credentials: 'same-origin', headers: { Accept: 'application/json' } },
+          '无法读取真实性策略',
+        );
+        if (cancelled) return;
+        if (!response.ok) throw new Error(await readHydroResponseError(response, '无法读取真实性策略'));
+        const body = (await response.json()) as { published?: unknown; draft?: unknown };
+        if (cancelled) return;
+        const nextPublished = asRevision(body.published);
+        const nextDraft = asRevision(body.draft);
+        setPublished(nextPublished);
+        setDraft(nextDraft);
+        setPolicy(nextDraft?.policy || nextPublished?.policy || EMPTY_POLICY);
+        setReady(true);
+      } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : '无法读取真实性策略');
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };

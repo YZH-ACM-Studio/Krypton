@@ -388,15 +388,28 @@ export function LegacyExamDeadline({
   );
 }
 
+function personalLimitMinutesOf(hours: number | null): number | null {
+  if (hours === null) return null;
+  const minutes = hours * 60;
+  const rounded = Math.round(minutes);
+  return Math.abs(minutes - rounded) < 1e-6 ? rounded : minutes;
+}
+
+function isPositiveSafeIntMinutes(minutes: number | null): minutes is number {
+  return minutes !== null && Number.isSafeInteger(minutes) && minutes >= 1;
+}
+
 function NumberField({
   label,
   value,
   min = 0,
+  step,
   onChange,
 }: {
   label: string;
   value: number | null;
   min?: number;
+  step?: number;
   onChange: (value: number | null) => void;
 }) {
   return (
@@ -405,6 +418,7 @@ function NumberField({
         type="number"
         aria-label={label}
         min={min}
+        step={step}
         value={value === null || Number.isNaN(value) ? '' : value}
         onChange={(event) => onChange(event.currentTarget.value === '' ? null : Number(event.currentTarget.value))}
       />
@@ -463,6 +477,15 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
         message: '结束时间须晚于开放时间，修正后将自动保存。',
       };
     }
+  }
+  const limitHours = draft.settings.personalLimit.hours;
+  if (limitHours !== null && !isPositiveSafeIntMinutes(personalLimitMinutesOf(limitHours))) {
+    return {
+      area: 'time',
+      category: 'answer',
+      severity: 'invalid',
+      message: '个人限时须为正整数分钟，修正后将自动保存。',
+    };
   }
   const draw = draft.settings.draw;
   if (draw.enabled) {
@@ -580,6 +603,13 @@ export function SetAdvancedSettings({
     const snapshot = draftRef.current;
     const deadline = deadlineRef.current;
     if (!initial || !snapshot || activeRequest.current) return;
+    if (
+      snapshot.settings.personalLimit.hours !== null &&
+      !isPositiveSafeIntMinutes(personalLimitMinutesOf(snapshot.settings.personalLimit.hours))
+    ) {
+      setError('个人限时须为正整数分钟。');
+      return;
+    }
     if (commitDeadline && deadline) {
       const cutoffError = validateDeadlineCutoff(
         deadline.late,
@@ -848,8 +878,9 @@ export function SetAdvancedSettings({
               ) : null}
               <NumberField
                 label="个人限时（分钟，留空不限时）"
-                value={current.personalLimit.hours === null ? null : current.personalLimit.hours * 60}
+                value={personalLimitMinutesOf(current.personalLimit.hours)}
                 min={1}
+                step={1}
                 onChange={(minutes) =>
                   patch({
                     ...current,

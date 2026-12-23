@@ -1,8 +1,8 @@
 import { readPracticeScore } from '@/lib/scoreboard-practice';
 import { isRecord, groupByPta, isOnePerPageKind, parseTeachType, ptaKindName } from '@hydrooj/common';
-import type { TeachType } from '@hydrooj/common';
+import type { SetCodePolicy, TeachType } from '@hydrooj/common';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
-import type { TeachParticipant, TeachParticipantsPayload } from './model';
+import { usesAcmScoring, type TeachParticipant, type TeachParticipantsPayload } from './model';
 import { paperFullScore, paperNumbering } from './paper';
 import type { PaperItem, PaperState } from './paper';
 
@@ -111,7 +111,7 @@ export interface PracticePassCount extends PracticePassProblem {
 }
 
 interface HeaderCell {
-  kind: 'rank' | 'user' | 'total' | 'solved' | 'problem' | 'ignore';
+  kind: 'rank' | 'user' | 'total' | 'solved' | 'time' | 'problem' | 'ignore';
   docId: number | null;
 }
 
@@ -194,7 +194,7 @@ function readTeam(cell: Record<string, unknown>): { name: string; memberUids: nu
 }
 
 function headerKind(type: string): HeaderCell['kind'] | null {
-  if (type === 'rank' || type === 'user' || type === 'solved') return type;
+  if (type === 'rank' || type === 'user' || type === 'solved' || type === 'time') return type;
   if (type === 'total_score') return 'total';
   if (type === 'problem') return 'problem';
   return null;
@@ -268,7 +268,11 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
       const text = cellText(cell, '排行榜罚时无效');
       const split = text.indexOf('\n');
       solved = split === -1 ? text : text.slice(0, split);
-      penalty = split === -1 ? '' : text.slice(split + 1);
+      if (split !== -1) penalty = text.slice(split + 1);
+      else if (penalty === null) penalty = '';
+    }
+    if (column.kind === 'time') {
+      penalty = cellText(cell, '排行榜罚时无效');
     }
     if (column.kind === 'problem' && column.docId !== null) {
       const parsed = problemScoreCell(cell);
@@ -538,7 +542,8 @@ interface MatrixColumn {
   full: number | null;
 }
 
-function usesGradeMatrix(type: TeachType, paper: PaperState): boolean {
+function usesGradeMatrix(type: TeachType, paper: PaperState, acm: boolean): boolean {
+  if (acm) return false;
   if (type === 'homework') return true;
   return type === 'exam' && !paper.draw;
 }
@@ -724,6 +729,7 @@ function contestColumns(
   paper: PaperState,
   board: ScoreboardTable | null,
   matrixCols: readonly MatrixColumn[] | null,
+  acm: boolean,
 ): GradeColumn[] {
   const counts = new Map(board?.columns.flatMap((column) => column.counts ? [[column.docId, column.counts] as const] : []));
   if (matrixCols !== null) return matrixGradeColumns(type, matrixCols, counts);
@@ -734,12 +740,12 @@ function contestColumns(
     if (header === undefined) invalid(`试卷题号缺失：${item.docId}`);
     return { key: `problem:${item.docId}`, header, align: 'center', ...columnCounts([item.docId], counts) };
   });
-  if (type === 'exam' && paper.draw) {
-    columns.push({ key: 'total', header: '总分', align: 'center' }, { key: 'status', header: '状态', align: 'left' });
+  if (acm) {
+    columns.push({ key: 'rank', header: '#', align: 'center' }, ...problemColumns, { key: 'penalty', header: `通过 ${DOT} 罚时`, align: 'center' });
     return columns;
   }
-  if (type === 'acm') {
-    columns.push({ key: 'rank', header: '#', align: 'center' }, ...problemColumns, { key: 'penalty', header: `通过 ${DOT} 罚时`, align: 'center' });
+  if (type === 'exam' && paper.draw) {
+    columns.push({ key: 'total', header: '总分', align: 'center' }, { key: 'status', header: '状态', align: 'left' });
     return columns;
   }
   columns.push({ key: 'rank', header: '#', align: 'center' }, ...problemColumns, { key: 'total', header: '总分', align: 'center' });
@@ -781,14 +787,10 @@ function contestEntries(
   paper: PaperState,
   draft: GradeDraft,
   fullScore: number | null,
+  acm: boolean,
 ): Array<{ key: string; text: string; tone: Tone }> {
   const entries = identityEntries(draft);
-  if (type === 'exam' && paper.draw) {
-    const total = totalPresentation(draft.board, fullScore);
-    entries.push({ key: 'total', text: total.text, tone: total.tone }, { key: 'status', text: attemptStatus(draft.participant), tone: null });
-    return entries;
-  }
-  if (type === 'acm') {
+  if (acm) {
     entries.push({ key: 'rank', text: draft.board ? draft.rank || DASH : DASH, tone: null });
     for (const item of paper.items) {
       const cell = draft.board?.cells.get(item.docId);
@@ -804,6 +806,11 @@ function contestEntries(
       entries.push({ key: `problem:${item.docId}`, text: marker, tone });
     }
     entries.push({ key: 'penalty', text: penaltyText(draft.board), tone: null });
+    return entries;
+  }
+  if (type === 'exam' && paper.draw) {
+    const total = totalPresentation(draft.board, fullScore);
+    entries.push({ key: 'total', text: total.text, tone: total.tone }, { key: 'status', text: attemptStatus(draft.participant), tone: null });
     return entries;
   }
   entries.push({ key: 'rank', text: draft.board ? draft.rank || DASH : DASH, tone: null });
@@ -822,6 +829,7 @@ function assertPaper(paper: PaperState): void {
 
 function buildContest(input: {
   type: TeachType;
+  acm: boolean;
   paper: PaperState;
   participants: TeachParticipantsPayload | null;
   board: ScoreboardTable | null;
@@ -893,7 +901,7 @@ function buildContest(input: {
       participant: null,
     });
   }
-  const matrixCols = usesGradeMatrix(input.type, input.paper) ? matrixColumns(input.paper) : null;
+  const matrixCols = usesGradeMatrix(input.type, input.paper, input.acm) ? matrixColumns(input.paper) : null;
   const fullScore = paperFullScore(input.paper);
   const paperItemsByDocId = new Map<number, PaperItem>();
   for (const item of input.paper.items) {
@@ -904,7 +912,7 @@ function buildContest(input: {
     .sort((left, right) => compareDrafts(left.draft, right.draft) || left.index - right.index)
     .map(({ draft }) => {
       const matrix = matrixCols !== null ? matrixRecord(input.type, input.paper, draft, matrixCols, fullScore) : null;
-      const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft, fullScore), matrix?.attempts);
+      const row = finishRow(draft, matrix?.entries ?? contestEntries(input.type, input.paper, draft, fullScore, input.acm), matrix?.attempts);
       if (practiceColumns.length) {
         const submitted = draft.board?.formalSubmitted ?? false;
         row.cells.formalStatus = submitted ? '已交' : '未交';
@@ -945,7 +953,7 @@ function buildContest(input: {
       }
       return row;
     });
-  const columns = contestColumns(input.type, input.paper, input.board, matrixCols);
+  const columns = contestColumns(input.type, input.paper, input.board, matrixCols, input.acm);
   if (practiceColumns.length) {
     columns.push(
       { key: 'formalStatus', header: '正式交卷状态', align: 'center', exportOnly: true },
@@ -1021,6 +1029,7 @@ export function buildPracticeGrades(input: {
 export function buildGrades(input: {
   type: TeachType;
   rule: string;
+  setCodePolicy?: SetCodePolicy | null;
   paper: PaperState;
   participants: TeachParticipantsPayload | null;
   board: ScoreboardTable | null;
@@ -1035,9 +1044,14 @@ export function buildGrades(input: {
     return buildPracticeGrades({ paper: input.paper, roster: parsePracticeRoster(input.roster), groupsById: input.groupsById });
   }
   assertPaper(input.paper);
+  const acm = usesAcmScoring({
+    setCodePolicy: input.setCodePolicy ?? input.paper.setCodePolicy ?? null,
+    rule: type === 'acm' ? 'acm' : input.rule,
+  });
   return {
     ...buildContest({
       type,
+      acm,
       paper: input.paper,
       participants: input.participants,
       board: input.board,

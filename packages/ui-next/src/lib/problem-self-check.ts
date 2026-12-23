@@ -549,6 +549,43 @@ export function parseSelfCheckPageData(raw: unknown): ProblemSelfCheckPageBootst
   };
 }
 
+const AUTH_REDIRECT_PATH = /^(?:\/d\/[^/]+)?\/(?:login|domain\/join)(?:\/|$)/;
+
+function isAuthRedirectUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl, 'http://localhost').pathname;
+    return AUTH_REDIRECT_PATH.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function readSelfCheckOkBody(response: Response, fallback: string): Promise<Record<string, unknown>> {
+  if (!response.ok) {
+    throw new Error(await readHydroResponseError(response, fallback));
+  }
+  if (response.redirected || (response.url && isAuthRedirectUrl(response.url))) {
+    throw new Error('登录状态已失效，请重新登录后重试');
+  }
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new Error(fallback);
+  }
+  const body = unwrapEnvelope(raw);
+  if (!body) {
+    throw new Error(fallback);
+  }
+  if (typeof body.url === 'string' && isAuthRedirectUrl(body.url)) {
+    throw new Error('登录状态已失效，请重新登录后重试');
+  }
+  if (body.ok !== true) {
+    throw new Error(fallback);
+  }
+  return body;
+}
+
 export async function fetchSelfCheckStatus(
   selfCheckUrl: string,
   signal?: AbortSignal,
@@ -563,13 +600,9 @@ export async function fetchSelfCheckStatus(
     },
     '自测记录加载失败',
   );
-  if (!response.ok) {
-    throw new Error(await readHydroResponseError(response, '自测记录加载失败'));
-  }
-  const raw: unknown = await response.json();
-  const body = unwrapEnvelope(raw);
-  const summary = body ? parseSelfCheckSummary(body.summary) : null;
-  if (!body || !summary) {
+  const body = await readSelfCheckOkBody(response, '自测记录加载失败');
+  const summary = parseSelfCheckSummary(body.summary);
+  if (!summary) {
     throw new Error('自测记录加载失败');
   }
   return {
@@ -605,14 +638,7 @@ export async function saveReferenceSolution(
     },
     '保存失败',
   );
-  if (!response.ok) {
-    throw new Error(await readHydroResponseError(response, '保存失败'));
-  }
-  const raw: unknown = await response.json();
-  const body = unwrapEnvelope(raw);
-  if (!body || body.ok === false) {
-    throw new Error('保存失败');
-  }
+  const body = await readSelfCheckOkBody(response, '保存失败');
   const summary = parseSelfCheckSummary(body.summary) ?? undefined;
   const detail = isRecord(body.detail) ? parseSelfCheckDetail(body.detail) : undefined;
   const referenceSolution =
@@ -648,13 +674,9 @@ export async function loadReferenceSolutionFromTestdata(
     },
     '测试数据文件加载失败',
   );
-  if (!response.ok) {
-    throw new Error(await readHydroResponseError(response, '测试数据文件加载失败'));
-  }
-  const raw: unknown = await response.json();
-  const body = unwrapEnvelope(raw);
-  if (!body || body.ok === false || typeof body.code !== 'string') {
-    throw new Error('测试数据文件加载失败');
+  const body = await readSelfCheckOkBody(response, '测试数据文件加载失败');
+  if (typeof body.code !== 'string') {
+    throw new TypeError('测试数据文件加载失败');
   }
   const suggestedLang = asNonEmptyString(body.suggestedLang) ?? asNonEmptyString(body.lang);
   return {
@@ -688,13 +710,9 @@ export async function runSelfCheck(
     },
     '自测提交失败',
   );
-  if (!response.ok) {
-    throw new Error(await readHydroResponseError(response, '自测提交失败'));
-  }
-  const raw: unknown = await response.json();
-  const body = unwrapEnvelope(raw);
-  const summary = body ? parseSelfCheckSummary(body.summary) : null;
-  if (!body || body.ok === false || !summary) {
+  const body = await readSelfCheckOkBody(response, '自测提交失败');
+  const summary = parseSelfCheckSummary(body.summary);
+  if (!summary) {
     throw new Error('自测提交失败');
   }
   const hasRefKey = 'referenceSolution' in body;

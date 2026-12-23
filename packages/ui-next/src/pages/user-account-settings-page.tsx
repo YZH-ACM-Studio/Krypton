@@ -10,6 +10,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime, toDate } from '@/lib/format';
 import {
   settingFamilyDescription,
@@ -169,7 +170,7 @@ function StudentIdentityCard({ binding }: { binding?: StudentBindingView | null 
             {bound ? '绑定后无法在此修改。如需变更，请联系管理员。' : '去绑定页填写学校、学号和姓名，与花名册核对。'}
           </p>
           <Button asChild variant="secondary" size="sm" className="shrink-0">
-            <a href="/userbind">{bound ? '查看绑定' : '去绑定'}</a>
+            <a href={domainPath('/userbind')}>{bound ? '查看绑定' : '去绑定'}</a>
           </Button>
         </div>
       }
@@ -446,7 +447,7 @@ function SettingsPanel() {
           </div>
         </Panel>
       ) : null}
-      {showExternalRating ? <form id={EXTERNAL_RATING_REFRESH_FORM_ID} method="post" action={EXTERNAL_RATING_REFRESH_ACTION} hidden /> : null}
+      {showExternalRating ? <form id={EXTERNAL_RATING_REFRESH_FORM_ID} method="post" action={domainPath(EXTERNAL_RATING_REFRESH_ACTION)} hidden /> : null}
       <form method="post" className="flex flex-col gap-4">
         {Array.from(families.entries()).map(([fam, items]) => (
           <Panel key={fam} title={settingFamilyLabel(fam)} description={settingFamilyDescription(fam)}>
@@ -471,7 +472,7 @@ function SettingsPanel() {
           }
           description="填写 Codeforces 用户名与牛客用户名后点保存即可抓取。公开开关默认关闭，只影响公开资料和排行榜。分数由系统抓取，不可编辑。"
         >
-          <form method="post" action={EXTERNAL_RATING_SAVE_ACTION}>
+          <form method="post" action={domainPath(EXTERNAL_RATING_SAVE_ACTION)}>
             <ExternalRatingSettingsFields settings={settings} current={current} payload={externalRating} locale={bs.locale} />
           </form>
         </Panel>

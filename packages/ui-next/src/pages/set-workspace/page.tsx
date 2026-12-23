@@ -500,9 +500,32 @@ function EndSaveBanner({
     setEndSaveError('');
     setRetryClosed(false);
     try {
+      const errors: string[] = [];
+      const causes: unknown[] = [];
       const actions = objectiveAnswers.current;
-      if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
-      await saveEndCodeDrafts(ws, owner, postJson);
+      if (actions?.hasUnsaved()) {
+        try {
+          if (!await actions.save()) {
+            const err = new Error(SAVE_HAS_NEW_EDITS);
+            causes.push(err);
+            errors.push(err.message);
+          }
+        } catch (cause) {
+          causes.push(cause);
+          errors.push(cause instanceof Error && cause.message !== '' ? cause.message : '结束前保存客观题失败。');
+        }
+      }
+      try {
+        await saveEndCodeDrafts(ws, owner, postJson);
+      } catch (cause) {
+        causes.push(cause);
+        errors.push(cause instanceof Error && cause.message !== '' ? cause.message : '结束前保存代码失败。');
+      }
+      if (errors.length > 0) {
+        throw causes.length === 1 && causes[0] instanceof Error && causes[0].message !== ''
+          ? causes[0]
+          : new Error(errors.join('；'), { cause: causes });
+      }
       setEndSaveState('saved');
     } catch (cause) {
       console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });

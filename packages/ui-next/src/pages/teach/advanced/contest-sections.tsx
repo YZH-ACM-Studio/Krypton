@@ -31,6 +31,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { TEAM_DIALOG_BUTTON_CLASS, TeamDialogBody, TeamDialogContent, TeamDialogFooter } from '@/components/team-dialog';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 import { COMMON_LANG_OPTIONS, resolveLangs, type LangOption } from '@/lib/multi-select-presets';
 import { isSystemAdmin } from '@/lib/perms';
@@ -1122,7 +1123,7 @@ function PlannedTeamBatchForm({ payload, snapshot }: { payload: TeachWorkbenchPa
           onClose={() => setFinalizeOpen(false)}
           className="sm:max-w-lg"
         >
-          <form method="post" action={legacyEditPath(payload.container.type, snapshot.tid)} className="flex min-h-0 flex-1 flex-col">
+          <form method="post" action={domainPath(legacyEditPath(payload.container.type, snapshot.tid))} className="flex min-h-0 flex-1 flex-col">
             <input type="hidden" name="operation" value="finalize_team_batch" />
             <input type="hidden" name="plannedTeamBatchId" value={persisted} />
             <TeamDialogBody>
@@ -1198,7 +1199,7 @@ export function VerifierSection({ payload }: { payload: TeachWorkbenchPayload })
               <span className="min-w-0">UID {uid}</span>
               <form
                 method="post"
-                action={`/contest/${tid}/verifiers/remove`}
+                action={domainPath(`/contest/${tid}/verifiers/remove`)}
                 onSubmit={(event) => {
                   void confirmFormSubmit(event, `确定移除 UID ${uid}？该用户对所有比赛题目的查看权将被撤销。`, { destructive: true });
                 }}
@@ -1215,7 +1216,7 @@ export function VerifierSection({ payload }: { payload: TeachWorkbenchPayload })
           <DialogHeader>
             <DialogTitle>邀请验比赛人</DialogTitle>
           </DialogHeader>
-          <form method="post" action={`/contest/${tid}/verifiers`}>
+          <form method="post" action={domainPath(`/contest/${tid}/verifiers`)}>
             <DialogBody className="space-y-3">
               <div className="space-y-1.5">
                 <label className="text-xs text-fg-subtle" htmlFor="contest-verifier-uid">用户 UID</label>

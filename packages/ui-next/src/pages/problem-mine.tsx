@@ -18,6 +18,7 @@ import { Panel } from '@/components/ui/panel';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 const MD_UP_QUERY = '(min-width: 768px)';
@@ -87,7 +88,7 @@ function problemLabel(problem: OwnedProblem, docId: number): string {
 }
 
 function problemHref(problem: OwnedProblem, docId: number) {
-  return `/p/${problem.pid || docId}`;
+  return domainPath(`/p/${problem.pid || docId}`);
 }
 
 function shareResult(payload: unknown): void {
@@ -104,7 +105,7 @@ function shareResult(payload: unknown): void {
 }
 
 async function postJson(path: string, body: Record<string, unknown>, fallback: string): Promise<Record<string, unknown>> {
-  const response = await fetchHydroResponse(path, {
+  const response = await fetchHydroResponse(domainPath(path), {
     method: 'POST',
     credentials: 'same-origin',
     headers: {
@@ -416,7 +417,7 @@ export function ProblemMinePage() {
         )}
       </Panel>
 
-      <Pagination current={page} total={pageCount} baseUrl="/problem/mine" />
+      <Pagination current={page} total={pageCount} baseUrl={domainPath('/problem/mine')} />
     </Page>
   );
 }

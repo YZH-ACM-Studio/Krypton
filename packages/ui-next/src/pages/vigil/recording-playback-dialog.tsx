@@ -84,12 +84,24 @@ export function RecordingPlaybackDialog({ open, onOpenChange, contestId, student
 
   // Filter by student identity + selected stream type, sorted by startTs asc so
   // the dropdown reads naturally as "earliest → latest".
+  const studentUid = student.uid;
+  const studentExamSessionId = student.examSessionId;
   const candidates = useMemo(
     () =>
       (items || [])
-        .filter((recording) => recordingBelongsToStudent(recording, student) && recording.streamType === streamType)
+        .filter(
+          (recording) =>
+            recordingBelongsToStudent(recording, {
+              uid: studentUid,
+              examSessionId: studentExamSessionId,
+              machineId: '',
+              name: '',
+              status: 'online',
+              eventCount: 0,
+            }) && recording.streamType === streamType,
+        )
         .sort((a, b) => new Date(a.startTs).getTime() - new Date(b.startTs).getTime()),
-    [items, student, streamType],
+    [items, studentUid, studentExamSessionId, streamType],
   );
 
   const totalBytes = useMemo(() => candidates.reduce((s, c) => s + (c.size || 0), 0), [candidates]);
@@ -227,15 +239,23 @@ function UnifiedTimelinePlayer({
   const [durationLoading, setDurationLoading] = useState(true);
   const [probeVersion, setProbeVersion] = useState(0);
 
+  const chunksRef = useRef(chunks);
+  chunksRef.current = chunks;
+  const chunksSignature = useMemo(
+    () => JSON.stringify(chunks.map((c) => [c.recordingId, c.url, c.filename, c.durationMs, c.startTs, c.endTs, c.streamType])),
+    [chunks],
+  );
+
   // Probe chunk durations (metadata only; cheap). Prefer the API value.
   useEffect(() => {
+    const snapshot = chunksRef.current;
     let cancelled = false;
     setDurationLoading(true);
     setDurationError(null);
     (async () => {
       try {
         const next: Record<string, number> = {};
-        for (const c of chunks) {
+        for (const c of snapshot) {
           if (cancelled) return;
           next[c.recordingId] = hasRecordingTiming(c) ? c.durationMs / 1000 : await probeRecordingDuration(recordingPlaybackUrl(c));
         }
@@ -249,7 +269,7 @@ function UnifiedTimelinePlayer({
     return () => {
       cancelled = true;
     };
-  }, [chunks, probeVersion]);
+  }, [chunksSignature, probeVersion]);
 
   const layout = useMemo(() => {
     let acc = 0;
@@ -267,7 +287,7 @@ function UnifiedTimelinePlayer({
     setActiveIdx(0);
     setGlobalTime(0);
     setPlaying(false);
-  }, [chunks]);
+  }, [chunksSignature]);
 
   const seekToGlobal = useCallback(
     (t: number) => {

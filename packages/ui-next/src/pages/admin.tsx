@@ -9,6 +9,7 @@ import { Panel } from '@/components/ui/panel';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime } from '@/lib/format';
 
 const FOCUS_RING = 'outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring';
@@ -61,13 +62,13 @@ export function DomainDashboardPage() {
   const ownerId = owner._id ?? domain.owner;
   const canDeleteDomain = data.canDeleteDomain === true;
   const domainLinks: Array<{ label: string; href: string; hint?: string }> = [
-    { label: '编辑域信息', href: '/domain/edit' },
-    { label: '入域申请', href: '/domain/join_applications' },
-    { label: '域用户管理', href: '/domain/user' },
-    { label: '角色与权限', href: bs.urls.domainPermission },
-    { label: '域权限用户组', href: '/domain/group', hint: 'Hydro 自带，按 UID 分组授权' },
-    { label: '反作弊后台', href: '/admin/vigil' },
-    { label: '任务系统', href: '/admin/tasks' },
+    { label: '编辑域信息', href: domainPath('/domain/edit') },
+    { label: '入域申请', href: domainPath('/domain/join_applications') },
+    { label: '域用户管理', href: domainPath('/domain/user') },
+    { label: '角色与权限', href: domainPath(bs.urls.domainPermission) },
+    { label: '域权限用户组', href: domainPath('/domain/group'), hint: 'Hydro 自带，按 UID 分组授权' },
+    { label: '反作弊后台', href: domainPath('/admin/vigil') },
+    { label: '任务系统', href: domainPath('/admin/tasks') },
   ];
 
   return (
@@ -79,10 +80,10 @@ export function DomainDashboardPage() {
       <Panel>
         <div className="grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-4">
           {[
-            { label: '题目数', value: data.pcount || 0, href: bs.urls.problems },
-            { label: '用户数', value: data.ucount || 0, href: '/domain/user' },
-            { label: '提交数', value: data.rcount || 0, href: bs.urls.records },
-            { label: '讨论数', value: data.dcount || 0, href: bs.urls.discussions },
+            { label: '题目数', value: data.pcount || 0, href: domainPath(bs.urls.problems) },
+            { label: '用户数', value: data.ucount || 0, href: domainPath('/domain/user') },
+            { label: '提交数', value: data.rcount || 0, href: domainPath(bs.urls.records) },
+            { label: '讨论数', value: data.dcount || 0, href: domainPath(bs.urls.discussions) },
           ].map((item) => (
             <a key={item.label} href={item.href} className={cn('min-w-0 rounded-md hover:bg-surface-hover', FOCUS_RING)}>
               <Stat label={item.label} value={item.value} />
@@ -174,14 +175,14 @@ export function ManageDashboardPage() {
     >
       <div className="grid w-full min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {[
-          { label: '系统设置', desc: '全局配置与参数', href: '/manage/setting', icon: Wrench },
-          { label: '系统配置', desc: '配置文件编辑', href: '/manage/config', icon: HardDrive },
-          { label: '运行脚本', desc: '执行管理脚本', href: '/manage/script', icon: Activity },
-          { label: '导入用户', desc: '批量导入用户', href: '/admin/accounts?view=import', icon: Users },
-          { label: '用户权限', desc: '管理用户权限', href: '/admin/accounts?view=permissions', icon: Users },
-          { label: '赛时通过率', desc: '录入/迁移原赛通过数据', href: '/manage/realpass', icon: Activity },
-          { label: '兑换码', desc: '创建批次、一次性导出明文并停用或撤销', href: '/manage/redemption-codes', icon: Activity },
-          { label: '系统状态', desc: '查看系统运行状态', href: bs.urls.status, icon: Server },
+          { label: '系统设置', desc: '全局配置与参数', href: domainPath('/manage/setting'), icon: Wrench },
+          { label: '系统配置', desc: '配置文件编辑', href: domainPath('/manage/config'), icon: HardDrive },
+          { label: '运行脚本', desc: '执行管理脚本', href: domainPath('/manage/script'), icon: Activity },
+          { label: '导入用户', desc: '批量导入用户', href: domainPath('/admin/accounts?view=import'), icon: Users },
+          { label: '用户权限', desc: '管理用户权限', href: domainPath('/admin/accounts?view=permissions'), icon: Users },
+          { label: '赛时通过率', desc: '录入/迁移原赛通过数据', href: domainPath('/manage/realpass'), icon: Activity },
+          { label: '兑换码', desc: '创建批次、一次性导出明文并停用或撤销', href: domainPath('/manage/redemption-codes'), icon: Activity },
+          { label: '系统状态', desc: '查看系统运行状态', href: domainPath(bs.urls.status), icon: Server },
         ].map((item) => (
           <a
             key={item.href}

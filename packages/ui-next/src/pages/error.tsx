@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Page } from '@/components/ui/page';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { presentHydroErrorPayload } from '@/lib/error-presenter';
 
@@ -18,7 +19,7 @@ function errorActions(home: string) {
   if (examTid) {
     return (
       <Button variant="primary" asChild>
-        <a href={`/exam-mode/${examTid}`}>
+        <a href={domainPath(`/exam-mode/${examTid}`)}>
           <ArrowLeft />
           返回考试
         </a>

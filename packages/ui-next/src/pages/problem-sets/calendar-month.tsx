@@ -35,8 +35,8 @@ export function CalendarMonth({ cells, onPickWeek }: { cells: readonly MonthCell
 }
 
 function weeksOf(cells: readonly MonthCell[]): MonthCell[][] {
-  if (cells.length !== 35 && cells.length !== 42) {
-    throw new TypeError(`month grid must have 35 or 42 cells, received ${cells.length}`);
+  if (cells.length !== 28 && cells.length !== 35 && cells.length !== 42) {
+    throw new TypeError(`month grid must have 28, 35, or 42 cells, received ${cells.length}`);
   }
   const weeks: MonthCell[][] = [];
   for (let index = 0; index < cells.length; index += 7) weeks.push(cells.slice(index, index + 7));

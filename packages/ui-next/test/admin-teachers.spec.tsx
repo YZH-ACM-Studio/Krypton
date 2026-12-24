@@ -1,15 +1,12 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
-import { Profiler, type ComponentType } from 'react';
+import { Profiler } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls } from '../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls } from '@/lib/bootstrap';
+import { AdminTeachersPage } from '@/pages/admin-teachers';
 
-// A static import fails collection while admin-teachers.tsx is absent.
-const pageLoaders = import.meta.glob('../src/pages/admin-teachers.tsx');
-
-const PAGE_SOURCE = 'src/pages/admin-teachers.tsx';
 const TEACHERS_PATH = '/admin/teachers';
 const DESCRIPTION = '域角色为「老师」的账号。设为老师后，侧栏出现「教学」分组；老师不需要绑定学生档案。';
 const WANG = 'wang_t';
@@ -124,33 +121,6 @@ type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: Reque
 
 function fail(message: string): never {
   throw new TypeError(message);
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadAdminTeachersPage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') fail(`${PAGE_SOURCE} must exist`);
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-  if (typeof imported !== 'object' || imported === null || !('AdminTeachersPage' in imported)) {
-    fail('AdminTeachersPage must be exported');
-  }
-  const component: unknown = imported.AdminTeachersPage;
-  expect(typeof component, 'AdminTeachersPage').toBe('function');
-  if (typeof component !== 'function') fail('AdminTeachersPage must be a function');
-  return component as ComponentType;
 }
 
 function capabilityItems(): CapabilityFixture[] {
@@ -326,10 +296,9 @@ async function renderTeachers(
   reloadResponse?: Response,
 ): Promise<FetchSession> {
   const { session } = installFetch(payload, postResponse, reloadResponse);
-  const Page = await loadAdminTeachersPage();
   render(
     <BootstrapProvider bootstrap={makeBootstrap(payload)}>
-      <Page />
+      <AdminTeachersPage />
     </BootstrapProvider>,
   );
   await screen.findByText(WANG);
@@ -774,13 +743,12 @@ describe('teacher administration page', () => {
     expect(body.has('enabled')).toBe(false);
   });
 
-  it('does not re-render AdminTeachersPage over 5 seconds of idle time', async () => {
+  it('does not re-render AdminTeachersPage over 5 seconds of idle time', () => {
     vi.useFakeTimers();
     const anchor = Date.parse('2026-07-01T08:00:00.000Z');
     vi.setSystemTime(anchor);
     const payload = teachersPayload();
     installFetch(payload);
-    const Page = await loadAdminTeachersPage();
     const bootstrap = makeBootstrap(payload);
     bootstrap.generatedAt = new Date(anchor).toISOString();
     let renders = 0;
@@ -788,7 +756,7 @@ describe('teacher administration page', () => {
     render(
       <BootstrapProvider bootstrap={bootstrap}>
         <Profiler id="admin-teachers" onRender={() => { renders += 1; }}>
-          <Page />
+          <AdminTeachersPage />
         </Profiler>
       </BootstrapProvider>,
     );

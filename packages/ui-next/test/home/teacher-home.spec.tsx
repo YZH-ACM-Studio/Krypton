@@ -1,17 +1,13 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { teachPath, type TeachType } from '@hydrooj/common';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
-import { teachSetTypeLabel } from '../../src/pages/teach/shared-preview-dialog.tsx';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '@/lib/bootstrap';
+import { TeacherHomePage } from '@/pages/home/teacher-home';
+import { teachSetTypeLabel } from '@/pages/teach/shared-preview-dialog';
 
-// A static import fails collection while teacher-home.tsx is absent.
-const pageLoaders = import.meta.glob('../../src/pages/home/teacher-home.tsx');
-
-const PAGE_SOURCE = 'src/pages/home/teacher-home.tsx';
 const NOW_ISO = '2026-10-21T06:32:00.000Z';
 const CREATED_AT = '2026-10-11T12:00:00.000Z';
 const DOMAIN = '航院程序设计';
@@ -175,36 +171,6 @@ const COMPILER = courseFixture(6, '编译原理', ['三班'], 9, 11, false);
 const FOUR_COURSES = [INTRO, DATA_STRUCT, ALGO, PYTHON];
 const SIX_COURSES = [...FOUR_COURSES, OS_COURSE, COMPILER];
 
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importPageModule(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadTeacherHomePage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} must exist`);
-  const imported = await importPageModule(load);
-  if (typeof imported !== 'object' || imported === null || !('TeacherHomePage' in imported)) {
-    throw new TypeError('TeacherHomePage must be exported');
-  }
-  const component: unknown = imported.TeacherHomePage;
-  expect(typeof component, 'TeacherHomePage').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('TeacherHomePage must be a function');
-  return component as ComponentType;
-}
-
 function makeUser(canBrowseProblemBank: boolean): KryptonUser {
   return {
     id: 7,
@@ -353,9 +319,8 @@ function installFetch(fixture: HomeFixture): string[] {
   return urls;
 }
 
-async function renderTeacherHome(fixture: HomeFixture): Promise<string[]> {
+function renderTeacherHome(fixture: HomeFixture): string[] {
   const urls = installFetch(fixture);
-  const TeacherHomePage = await loadTeacherHomePage();
   render(
     <BootstrapProvider bootstrap={makeBootstrap(fixture.canBrowseProblemBank !== false)}>
       <TeacherHomePage />
@@ -516,7 +481,7 @@ afterEach(() => {
 
 describe('teacher home page', () => {
   it('shows running totals ahead of upcoming rows and lists the courses', async () => {
-    const urls = await renderTeacherHome({
+    const urls = renderTeacherHome({
       running: [RETAKE, LOOP],
       upcoming: [FUNCTIONS, MIDTERM, WARMUP],
       courses: FOUR_COURSES,
@@ -573,7 +538,7 @@ describe('teacher home page', () => {
   });
 
   it('keeps the list totals while showing only five set rows and five courses', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [RETAKE, LOOP],
       upcoming: [STRUCTS, WARMUP, POINTERS, MIDTERM, ARRAYS, FUNCTIONS],
       courses: SIX_COURSES,
@@ -607,7 +572,7 @@ describe('teacher home page', () => {
   });
 
   it('links a homework row to the teach workbench and a course row to the editor', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [LOOP],
       upcoming: [],
       courses: [INTRO],
@@ -623,7 +588,7 @@ describe('teacher home page', () => {
   });
 
   it('uses one primary action for creating a set', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [LOOP],
       upcoming: [MIDTERM],
       courses: [INTRO],
@@ -635,7 +600,7 @@ describe('teacher home page', () => {
   });
 
   it('hides problem search without bank permission', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [LOOP],
       upcoming: [MIDTERM],
       courses: [INTRO],
@@ -650,7 +615,7 @@ describe('teacher home page', () => {
   });
 
   it('shows the course error beside the sets', async () => {
-    const urls = await renderTeacherHome({
+    const urls = renderTeacherHome({
       running: [RETAKE, LOOP],
       upcoming: [MIDTERM],
       courses: FOUR_COURSES,
@@ -675,7 +640,7 @@ describe('teacher home page', () => {
   });
 
   it('shows the two empty states', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [],
       upcoming: [],
       courses: [],
@@ -702,7 +667,7 @@ describe('teacher home page', () => {
   });
 
   it('counts upcoming days on the Shanghai calendar', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [],
       upcoming: [FOUR_DAYS, NEXT_MORNING],
       courses: [],
@@ -718,7 +683,7 @@ describe('teacher home page', () => {
   });
 
   it('keeps the upcoming total and fetches only one home page when there are many upcoming sets', async () => {
-    const urls = await renderTeacherHome({
+    const urls = renderTeacherHome({
       running: [RETAKE, LOOP],
       upcoming: PAGED_UPCOMING,
       courses: [],
@@ -742,7 +707,7 @@ describe('teacher home page', () => {
       const beginMs = Date.parse('2026-10-18T00:00:00.000Z') + index * 3600_000;
       return setFixture(70 + index, 'homework', `进行中场次${index + 1}`, 'running', new Date(beginMs).toISOString(), '2026-10-22T04:00:00.000Z', index + 1);
     });
-    const urls = await renderTeacherHome({
+    const urls = renderTeacherHome({
       running: runningSix,
       upcoming: PAGED_UPCOMING,
       courses: [],
@@ -775,7 +740,6 @@ describe('teacher home page', () => {
       }),
     );
 
-    const TeacherHomePage = await loadTeacherHomePage();
     const view = render(
       <BootstrapProvider bootstrap={makeBootstrap(true)}>
         <TeacherHomePage />
@@ -791,7 +755,7 @@ describe('teacher home page', () => {
   });
 
   it('submits problem search to the problem list', async () => {
-    await renderTeacherHome({
+    renderTeacherHome({
       running: [LOOP],
       upcoming: [],
       courses: [],

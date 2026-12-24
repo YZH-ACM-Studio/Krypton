@@ -45,28 +45,28 @@ beforeEach(() => {
 describe('structured submission record code', () => {
   it('displays and copies the submitted function with real line breaks', async () => {
     showRecord(rawCode);
-    expect(screen.getByTestId('submitted-code').textContent).toBe(source);
+    expect((await screen.findByTestId('submitted-code')).textContent).toBe(source);
     expect(screen.queryByText(/r-submitted-region/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '复制提交代码' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(source));
     expect(await screen.findByRole('button', { name: '提交代码已复制' })).toBeVisible();
   });
 
-  it('keeps a submitted empty region visible without offering to copy absent code', () => {
+  it('keeps a submitted empty region visible without offering to copy absent code', async () => {
     showRecord('{"r-empty":""}');
-    expect(screen.getByTestId('submitted-code').textContent).toBe('');
+    expect((await screen.findByTestId('submitted-code')).textContent).toBe('');
     expect(screen.queryByRole('button', { name: '复制提交代码' })).not.toBeInTheDocument();
   });
 
-  it('keeps the original malformed submission visible with an error', () => {
+  it('keeps the original malformed submission visible with an error', async () => {
     showRecord('{"body":42}');
     expect(screen.getByRole('alert')).toHaveTextContent('作答区数据格式无效');
-    expect(screen.getByTestId('submitted-code').textContent).toBe('{"body":42}');
+    expect((await screen.findByTestId('submitted-code')).textContent).toBe('{"body":42}');
   });
 
   it('preserves ordinary programming submissions that contain JSON', async () => {
     showRecord(rawCode, 'programming');
-    expect(screen.getByTestId('submitted-code').textContent).toBe(rawCode);
+    expect((await screen.findByTestId('submitted-code')).textContent).toBe(rawCode);
     fireEvent.click(screen.getByRole('button', { name: '复制提交代码' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(rawCode));
   });

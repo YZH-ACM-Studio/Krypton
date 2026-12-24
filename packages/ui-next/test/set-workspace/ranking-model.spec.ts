@@ -1,47 +1,11 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/set-workspace/ranking-model.ts is absent.
 import { describe, expect, it } from 'vitest';
-
-const modelLoaders = import.meta.glob('../../src/pages/set-workspace/ranking-model.ts');
-const MODEL_SOURCE = 'src/pages/set-workspace/ranking-model.ts';
+import { filterRankingRows, parseBoard, rankingSummary } from '@/pages/set-workspace/ranking-model';
 
 const UID = 7;
 
-interface RankingApi {
-  parseBoard: (raw: unknown) => unknown;
-  rankingSummary: (board: unknown, viewerId: number, teamMode: boolean) => unknown;
-  filterRankingRows: (board: unknown, query: string) => unknown;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-async function loadRanking(): Promise<RankingApi> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(modelLoaders)) {
-    if (key.endsWith(MODEL_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${MODEL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${MODEL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${MODEL_SOURCE} must be a module`);
-  return {
-    parseBoard: asFunction<RankingApi['parseBoard']>(readField(imported, 'parseBoard'), 'parseBoard'),
-    rankingSummary: asFunction<RankingApi['rankingSummary']>(readField(imported, 'rankingSummary'), 'rankingSummary'),
-    filterRankingRows: asFunction<RankingApi['filterRankingRows']>(readField(imported, 'filterRankingRows'), 'filterRankingRows'),
-  };
 }
 
 function cell(
@@ -291,7 +255,6 @@ function expectEmptyMap(value: unknown, label: string): void {
 
 describe('ranking model', () => {
   it('summarizes the second acm row for the viewer', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard(acmBoard());
     expect(rankingSummary(board, UID, false)).toEqual({
       rowIndex: 1,
@@ -304,7 +267,6 @@ describe('ranking model', () => {
   });
 
   it('splits a production acm solved cell into count and penalty', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard(productionAcmBoard());
     expect(rankingSummary(board, UID, false)).toEqual({
       rowIndex: 0,
@@ -317,7 +279,6 @@ describe('ranking model', () => {
   });
 
   it('returns null summary fields when the viewer is not on the board', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard(absentViewerBoard());
     expect(rankingSummary(board, 99, false)).toEqual({
       rowIndex: null,
@@ -330,7 +291,6 @@ describe('ranking model', () => {
   });
 
   it('finds a team member on the third row only in team mode', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard(teamBoard());
     expect(rankingSummary(board, UID, true)).toEqual({
       rowIndex: 2,
@@ -351,7 +311,6 @@ describe('ranking model', () => {
   });
 
   it('reads the total score cell on a non-acm board', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard(scoreBoard());
     expect(rankingSummary(board, UID, false)).toEqual({
       rowIndex: 1,
@@ -364,7 +323,6 @@ describe('ranking model', () => {
   });
 
   it('filters rows by student id, name, and username', async () => {
-    const { parseBoard, filterRankingRows } = await loadRanking();
     const board = parseBoard(directoryBoard());
     expect(filterRankingRows(board, ' 2503 ')).toEqual([0, 1, 3]);
     expect(filterRankingRows(board, '陈')).toEqual([0]);
@@ -377,7 +335,6 @@ describe('ranking model', () => {
   });
 
   it('parses the sections acm board fixture', async () => {
-    const { parseBoard } = await loadRanking();
     const board = parseBoard(acmBoard());
     expect(isRecord(board)).toBe(true);
     if (!isRecord(board)) throw new TypeError('board is missing');
@@ -417,7 +374,6 @@ describe('ranking model', () => {
   });
 
   it('shows a star for an unofficial rank', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     for (const rank of [0, '0', '*'] as const) {
       const summary = rankingSummary(parseBoard(rankOnlyBoard(rank)), UID, false);
       expect(summary, `rank ${String(rank)}`).toEqual({
@@ -432,7 +388,6 @@ describe('ranking model', () => {
   });
 
   it('leaves summary fields null when their columns are missing', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard({
       rows: [
         [cell('user', '选手'), cell('solved', '通过'), cell('time', '罚时')],
@@ -451,7 +406,6 @@ describe('ranking model', () => {
   });
 
   it('rejects a ranking payload that is not a board', async () => {
-    const { parseBoard } = await loadRanking();
     expect(() => parseBoard(null)).toThrow(TypeError);
     expect(() => parseBoard({})).toThrow(TypeError);
     expect(() => parseBoard({ rows: [{ type: 'rank', value: 1 }] })).toThrow(TypeError);
@@ -467,7 +421,6 @@ describe('ranking model', () => {
   });
 
   it('matches a student id without caring about case', async () => {
-    const { parseBoard, filterRankingRows } = await loadRanking();
     const board = parseBoard({
       rows: [
         [cell('rank', '名次'), cell('user', '选手')],
@@ -488,7 +441,6 @@ describe('ranking model', () => {
   });
 
   it('keeps a zero solve, penalty, or score instead of starring it', async () => {
-    const { parseBoard, rankingSummary } = await loadRanking();
     const board = parseBoard({
       rows: [
         [
@@ -519,7 +471,6 @@ describe('ranking model', () => {
   });
 
   it('treats a missing lock flag as unlocked', async () => {
-    const { parseBoard } = await loadRanking();
     const board = parseBoard({
       rows: [[cell('rank', '名次')], [cell('rank', 1)]],
     });
@@ -529,13 +480,11 @@ describe('ranking model', () => {
   });
 
   it('does not filter by penalty text', async () => {
-    const { parseBoard, filterRankingRows } = await loadRanking();
     const board = parseBoard(directoryBoard());
     expect(filterRankingRows(board, '30')).toEqual([]);
   });
 
   it('keeps a complete problem stat and rejects a half one', async () => {
-    const { parseBoard } = await loadRanking();
     expect(() => parseBoard({
       rows: [[cell('rank', 1)]],
       pdict: { 1001: { nAccept: 3 } },
@@ -557,7 +506,6 @@ describe('ranking model', () => {
   });
 
   it('filters a team row by a member student id, name, or username', async () => {
-    const { parseBoard, filterRankingRows } = await loadRanking();
     const raw = teamBoard();
     raw.udict = {
       4: { _id: 4, uname: 'ZhouNing' },
@@ -578,9 +526,8 @@ describe('ranking model', () => {
   });
 });
 
-it('renders explicitly published student names and tolerates a ranking with no total or rank columns', async () => {
-  const api = await loadRanking();
-  const board = api.parseBoard({ rows: [[{ type: 'user', value: '考生' }], [{ type: 'user', value: '张同学', raw: 7 }]], udict: { 7: { uname: 'student7', displayName: '张同学' } } });
-  expect(api.filterRankingRows(board, '张同学')).toEqual([0]);
-  expect(api.rankingSummary(board, 7, false)).toMatchObject({ rank: null, score: null, solved: null });
+it('renders explicitly published student names and tolerates a ranking with no total or rank columns', () => {
+  const board = parseBoard({ rows: [[{ type: 'user', value: '考生' }], [{ type: 'user', value: '张同学', raw: 7 }]], udict: { 7: { uname: 'student7', displayName: '张同学' } } });
+  expect(filterRankingRows(board, '张同学')).toEqual([0]);
+  expect(rankingSummary(board, 7, false)).toMatchObject({ rank: null, score: null, solved: null });
 });

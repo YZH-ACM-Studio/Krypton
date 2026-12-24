@@ -1,16 +1,12 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { formatDateTime } from '../../src/lib/format.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { formatDateTime } from '@/lib/format';
+import { TeamBatchStudentPage } from '@/pages/team-batch/student';
 
-// A static import fails collection while student.tsx is absent.
-const pageLoaders = import.meta.glob('../../src/pages/team-batch/student.tsx');
-
-const PAGE_SOURCE = 'src/pages/team-batch/student.tsx';
 const BATCH_ID = '64b7c3a2e4b0f96d1a2c3d40';
 const TEAM_ID = '64b7c3a2e4b0f96d1a2c3d41';
 const INVITE_OK = '64b7c3a2e4b0f96d1a2c3d42';
@@ -159,42 +155,12 @@ const USERS: Record<string, Person> = {
   [String(CHEN_ID)]: person(CHEN_ID, '陈思远', '2024010205'),
 };
 
-let pageComponent: ComponentType | null = null;
 let posts: Posted[] = [];
 let fetchMock: FetchMock | null = null;
 let restoreRect: (() => void) | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadPage(): Promise<ComponentType> {
-  if (pageComponent) return pageComponent;
-  const load = pageLoader();
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${PAGE_SOURCE} must exist`);
-  }
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-  const component: unknown = isRecord(imported) ? imported.TeamBatchStudentPage : undefined;
-  if (typeof component !== 'function') {
-    throw new TypeError('TeamBatchStudentPage must be exported');
-  }
-  pageComponent = component as ComponentType;
-  return pageComponent;
 }
 
 function makeOwnTeam(
@@ -301,11 +267,10 @@ function bootstrap(data: StudentPageData, userId = SELF_ID): KryptonBootstrap {
   };
 }
 
-async function renderStudent(data: StudentPageData, userId = SELF_ID) {
-  const Page = await loadPage();
+function renderStudent(data: StudentPageData, userId = SELF_ID) {
   return render(
     <BootstrapProvider bootstrap={bootstrap(data, userId)}>
-      <Page />
+      <TeamBatchStudentPage />
     </BootstrapProvider>,
   );
 }
@@ -519,7 +484,7 @@ afterEach(() => {
 
 describe('team batch student page', () => {
   it('renders the open batch, directory, and a single primary create action', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       capabilities: { canCreate: true, canManage: true },
       manageUrl: MANAGE_URL,
     }));
@@ -584,7 +549,7 @@ describe('team batch student page', () => {
 
   it('posts create_self with the team name and description', async () => {
     const user = userEvent.setup();
-    await renderStudent(body({ capabilities: { canCreate: true } }));
+    renderStudent(body({ capabilities: { canCreate: true } }));
     const start = posts.length;
     await user.click(screen.getByRole('button', { name: '创建队伍' }));
     const dialog = await screen.findByRole('dialog');
@@ -604,7 +569,7 @@ describe('team batch student page', () => {
 
   it('posts create_solo only after confirmation', async () => {
     const user = userEvent.setup();
-    await renderStudent(body({ capabilities: { canCreate: true } }));
+    renderStudent(body({ capabilities: { canCreate: true } }));
     const start = posts.length;
     await user.click(screen.getByRole('button', { name: '一个人成队' }));
     const posted = await confirmRequired(user, start, 'create_solo');
@@ -612,7 +577,7 @@ describe('team batch student page', () => {
   });
 
   it('explains when the student cannot create a team', async () => {
-    await renderStudent(body({ capabilities: { canCreate: false } }));
+    renderStudent(body({ capabilities: { canCreate: false } }));
     const mine = panel('我的队伍');
     expect(within(mine).getByText(OUT_OF_SCOPE)).toBeInTheDocument();
     expect(within(mine).queryByRole('button', { name: '创建队伍' })).toBeNull();
@@ -621,7 +586,7 @@ describe('team batch student page', () => {
   });
 
   it('hides the scope reason and write actions after the batch closes', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       status: 'closed',
       capabilities: { canCreate: false },
       pendingInvites: [
@@ -643,7 +608,7 @@ describe('team batch student page', () => {
   });
 
   it('renders the captain roster and member actions', async () => {
-    await renderStudent(captainData());
+    renderStudent(captainData());
     const mine = panel('我的队伍');
     expect(within(mine).getByText(TEAM_NAME)).toBeInTheDocument();
     expect(within(mine).getByText('2 / 3 人')).toBeInTheDocument();
@@ -671,7 +636,7 @@ describe('team batch student page', () => {
 
   it('posts transfer_captain for the other member', async () => {
     const user = userEvent.setup();
-    await renderStudent(captainData());
+    renderStudent(captainData());
     const start = posts.length;
     await user.click(within(memberRow('王五')).getByRole('button', { name: '转让队长' }));
     const posted = await confirmRequired(user, start, 'transfer_captain');
@@ -685,7 +650,7 @@ describe('team batch student page', () => {
 
   it('posts remove_member for the other member', async () => {
     const user = userEvent.setup();
-    await renderStudent(captainData());
+    renderStudent(captainData());
     const start = posts.length;
     await user.click(within(memberRow('王五')).getByRole('button', { name: '移出' }));
     const posted = await confirmRequired(user, start, 'remove_member');
@@ -699,7 +664,7 @@ describe('team batch student page', () => {
 
   it('posts leave with the team revision', async () => {
     const user = userEvent.setup();
-    await renderStudent(body({
+    renderStudent(body({
       ownTeam: makeOwnTeam([SELF_ID]),
       capabilities: { canLeave: true },
     }));
@@ -715,7 +680,7 @@ describe('team batch student page', () => {
 
   it('posts update_info from the rename dialog', async () => {
     const user = userEvent.setup();
-    await renderStudent(captainData());
+    renderStudent(captainData());
     const start = posts.length;
     await user.click(screen.getByRole('button', { name: '修改队名' }));
     const dialog = await screen.findByRole('dialog');
@@ -741,7 +706,7 @@ describe('team batch student page', () => {
 
   it('searches teammates on the batch and posts invite', async () => {
     const user = userEvent.setup();
-    await renderStudent(captainData());
+    renderStudent(captainData());
     const mine = panel('我的队伍');
     await user.type(within(mine).getByRole('textbox'), '赵六');
     await waitFor(() => {
@@ -764,7 +729,7 @@ describe('team batch student page', () => {
   });
 
   it('hides roster edits on an admin managed team', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       ownTeam: makeOwnTeam([SELF_ID, MATE_ID], SELF_ID, 'admin'),
       capabilities: { canEditOwn: true },
     }));
@@ -775,7 +740,7 @@ describe('team batch student page', () => {
   });
 
   it('hides invite controls when the captain cannot invite', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       ownTeam: makeOwnTeam(),
       capabilities: { canInvite: false, canEditOwn: true, canLeave: true },
     }));
@@ -786,7 +751,7 @@ describe('team batch student page', () => {
   });
 
   it('limits a member who is not captain to leaving', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       ownTeam: makeOwnTeam(),
       capabilities: { canLeave: true },
     }), MATE_ID);
@@ -803,7 +768,7 @@ describe('team batch student page', () => {
 
   it('renders pending invites and posts accept or decline', async () => {
     const user = userEvent.setup();
-    await renderStudent(body({
+    renderStudent(body({
       capabilities: { canCreate: true },
       pendingInvites: [
         makeInvite({
@@ -840,7 +805,7 @@ describe('team batch student page', () => {
 
   it('posts decline_invite for a pending invite', async () => {
     const user = userEvent.setup();
-    await renderStudent(body({
+    renderStudent(body({
       pendingInvites: [
         makeInvite({
           inviteId: INVITE_OK,
@@ -857,7 +822,7 @@ describe('team batch student page', () => {
   });
 
   it('removes every write action when a captain views a closed batch', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       status: 'closed',
       ownTeam: makeOwnTeam(),
       capabilities: {
@@ -887,7 +852,7 @@ describe('team batch student page', () => {
   });
 
   it('omits manage batch when manageUrl is null', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       capabilities: { canCreate: true, canManage: false },
       manageUrl: null,
     }));
@@ -896,7 +861,7 @@ describe('team batch student page', () => {
   });
 
   it('omits the description row when the batch description is empty', async () => {
-    await renderStudent(body({
+    renderStudent(body({
       description: '',
       capabilities: { canCreate: true },
     }));

@@ -1,21 +1,19 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { BasicsStep } from '@/pages/exam-event/basics-step';
 import {
   formatDate,
   type ConfirmPlan,
   type ExamEventView,
   type SchoolView,
-} from '../../src/pages/exam-event/model.ts';
-
-// A static import fails collection while basics-step.tsx is absent.
-const basicsStepLoaders = import.meta.glob('../../src/pages/exam-event/basics-step.tsx');
+} from '@/pages/exam-event/model';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const BASICS_STEP_SOURCE = 'src/pages/exam-event/basics-step.tsx';
@@ -50,13 +48,7 @@ const EVENT: ExamEventView = {
 
 const SCHOOLS: SchoolView[] = [{ schoolId: SCHOOL_ID, name: '计算机学院' }];
 
-interface BasicsStepProps {
-  event: ExamEventView;
-  schools: SchoolView[];
-  displayName: (uid: number | null | undefined) => string;
-  reload: () => Promise<void>;
-  requestConfirm: (plan: ConfirmPlan) => void;
-}
+type BasicsStepProps = ComponentProps<typeof BasicsStep>;
 
 interface Posted {
   url: string;
@@ -72,11 +64,6 @@ interface FetchSink {
 const displayName = (uid: number | null | undefined): string => (
   uid == null ? '—' : ({ 2: '王老师', 3: '协助教师' } as Record<number, string>)[uid] ?? `UID ${uid}`
 );
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
 
 function eventFixture(overrides: Partial<ExamEventView> = {}): ExamEventView {
   return { ...EVENT, ...overrides };
@@ -171,27 +158,7 @@ function installFetch(options: {
   return { posted, calls: () => fetchMock.mock.calls.length };
 }
 
-function basicsStepLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(basicsStepLoaders)) {
-    if (key.endsWith(BASICS_STEP_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadBasicsStep(): Promise<ComponentType<BasicsStepProps>> {
-  const load = basicsStepLoader();
-  expect(typeof load, BASICS_STEP_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${BASICS_STEP_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('basics step module must be an object');
-  const value = readField(imported, 'BasicsStep');
-  expect(typeof value, 'BasicsStep').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('BasicsStep must be a function');
-  return value as ComponentType<BasicsStepProps>;
-}
-
 async function renderBasics(overrides: Partial<BasicsStepProps> = {}): Promise<{ props: BasicsStepProps; unmount: () => void }> {
-  const BasicsStep = await loadBasicsStep();
   const props: BasicsStepProps = {
     event: EVENT,
     schools: SCHOOLS,
@@ -789,7 +756,6 @@ describe('exam event basics step', () => {
       return jsonResponse({});
     });
     vi.stubGlobal('fetch', fetchMock);
-    const BasicsStep = await loadBasicsStep();
     let contestId = contestA;
     const requestConfirm = vi.fn<(plan: ConfirmPlan) => void>();
     const viewFor = () => (

@@ -1,19 +1,15 @@
-// A static import fails collection while the month and agenda modules are absent.
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
 import { describe, expect, it, vi } from 'vitest';
+import { CalendarAgenda } from '@/pages/problem-sets/calendar-agenda';
+import type { AgendaGroup, AgendaItem, MonthCell, MonthEvent } from '@/pages/problem-sets/calendar-layout';
+import { CalendarMonth } from '@/pages/problem-sets/calendar-month';
 import {
   schoolWeekStart,
   studentSetRowView,
   type ContestRow,
   type RowView,
-} from '../../src/pages/problem-sets/model.ts';
-
-const monthLoaders = import.meta.glob('../../src/pages/problem-sets/calendar-month.tsx');
-const agendaLoaders = import.meta.glob('../../src/pages/problem-sets/calendar-agenda.tsx');
-const MONTH_SOURCE = 'src/pages/problem-sets/calendar-month.tsx';
-const AGENDA_SOURCE = 'src/pages/problem-sets/calendar-agenda.tsx';
+} from '@/pages/problem-sets/model';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse('2026-10-21T14:32:00+08:00');
@@ -23,73 +19,8 @@ const WEEK_OCT_26 = Date.parse('2026-10-26T00:00:00+08:00');
 const DUE_LABEL = '截止 第三章 循环结构';
 const MORE_LABEL = '还有 2 项';
 
-type MonthKind = 'start' | 'due' | 'point';
-type AgendaWhat = '截止' | '开始' | '考试';
-
-interface MonthEvent {
-  row: ContestRow;
-  kind: MonthKind;
-  label: string;
-  done: boolean;
-  soon: boolean;
-}
-
-interface MonthCell {
-  dayMs: number;
-  inMonth: boolean;
-  today: boolean;
-  events: MonthEvent[];
-}
-
-interface AgendaItem {
-  row: ContestRow;
-  what: AgendaWhat;
-  timeLabel: string;
-}
-
-interface AgendaGroup {
-  key: string;
-  title: string;
-  subtitle: string;
-  items: AgendaItem[];
-}
-
-interface MonthProps {
-  cells: readonly MonthCell[];
-  onPickWeek: (weekStartMs: number) => void;
-}
-
-interface AgendaProps {
-  groups: readonly AgendaGroup[];
-  nowMs: number;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): (props: Props) => ReactElement {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as (props: Props) => ReactElement;
-}
-
-async function loadNamed<Props>(
-  loaders: Record<string, unknown>,
-  source: string,
-  name: string,
-): Promise<(props: Props) => ReactElement> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(loaders)) {
-    if (key.endsWith(source)) load = candidate;
-  }
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return asComponent<Props>(readField(imported, name), name);
-}
+type MonthKind = MonthEvent['kind'];
+type AgendaWhat = AgendaItem['what'];
 
 function beijingMidnight(day: string): number {
   return Date.parse(`${day}T00:00:00+08:00`);
@@ -389,7 +320,6 @@ describe('calendar month', () => {
     expect(cells.filter((cell) => cell.inMonth)).toHaveLength(31);
     expect(cells.find((cell) => cell.today)?.dayMs).toBe(beijingMidnight('2026-10-21'));
 
-    const CalendarMonth = await loadNamed<MonthProps>(monthLoaders, MONTH_SOURCE, 'CalendarMonth');
     const { container } = render(<CalendarMonth cells={cells} onPickWeek={vi.fn()} />);
     const rendered = dayCells();
     expect(rendered).toHaveLength(35);
@@ -407,7 +337,6 @@ describe('calendar month', () => {
 
   it('shows three events and a remaining count when a day has five', async () => {
     const cells = buildOctober();
-    const CalendarMonth = await loadNamed<MonthProps>(monthLoaders, MONTH_SOURCE, 'CalendarMonth');
     render(<CalendarMonth cells={cells} onPickWeek={vi.fn()} />);
     const rendered = dayCells();
     const crowded = within(cellAt(cells, rendered, '2026-10-28'));
@@ -432,7 +361,6 @@ describe('calendar month', () => {
 
     const cells = buildOctober();
     const onPickWeek = vi.fn<(weekStartMs: number) => void>();
-    const CalendarMonth = await loadNamed<MonthProps>(monthLoaders, MONTH_SOURCE, 'CalendarMonth');
     render(<CalendarMonth cells={cells} onPickWeek={onPickWeek} />);
     await userEvent.setup().click(screen.getByRole('button', { name: DUE_LABEL }));
     expect(onPickWeek).toHaveBeenCalledTimes(1);
@@ -445,7 +373,6 @@ describe('calendar month', () => {
 
     const cells = buildOctober();
     const onPickWeek = vi.fn<(weekStartMs: number) => void>();
-    const CalendarMonth = await loadNamed<MonthProps>(monthLoaders, MONTH_SOURCE, 'CalendarMonth');
     render(<CalendarMonth cells={cells} onPickWeek={onPickWeek} />);
     const user = userEvent.setup();
     const crowded = within(cellAt(cells, dayCells(), '2026-10-28'));
@@ -471,7 +398,6 @@ describe('calendar agenda', () => {
     expect(midtermAction.label).toBe('查看');
     expect(warmupAction.label).toBe('报名');
 
-    const CalendarAgenda = await loadNamed<AgendaProps>(agendaLoaders, AGENDA_SOURCE, 'CalendarAgenda');
     const { container } = render(<CalendarAgenda groups={agendaGroups()} nowMs={NOW} />);
     expect(isBefore(earliest('进行中'), earliest('今天'))).toBe(true);
     expect(isBefore(earliest('今天'), earliest('周四'))).toBe(true);

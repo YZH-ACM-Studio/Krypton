@@ -1,12 +1,9 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { UserLabel, userDisplayName, useUserNames, type UserNames } from '@/components/admin/user-label';
 import { expectGateClean } from '../design/helpers.ts';
-
-// A static import fails collection while user-label.tsx is absent.
-const userLabelLoaders = import.meta.glob('../../src/components/admin/user-label.tsx');
 
 const SOURCE = 'src/components/admin/user-label.tsx';
 const DOMAIN_ID = 'system';
@@ -17,21 +14,6 @@ const NAMED_USERS = [
   { _id: 7, uname: 'seven' },
 ];
 
-type UserNames = ReadonlyMap<number, string>;
-type UseUserNames = (domainId: string, uids: ReadonlyArray<number | null | undefined>) => UserNames;
-type UserDisplayName = (uid: number | null | undefined, names: UserNames) => string;
-
-interface UserLabelProps {
-  uid: number | null | undefined;
-  names: UserNames;
-}
-
-interface UserLabelApi {
-  useUserNames: UseUserNames;
-  userDisplayName: UserDisplayName;
-  UserLabel: ComponentType<UserLabelProps>;
-}
-
 interface NamesProps {
   domainId: string;
   uids: ReadonlyArray<number | null | undefined>;
@@ -41,51 +23,6 @@ interface FailureWatch {
   rejections: unknown[];
   errors: unknown[];
   stop: () => void;
-}
-
-function userLabelLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(userLabelLoaders)) {
-    if (key.endsWith(SOURCE)) return load;
-  }
-  return undefined;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as Fn;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as ComponentType<Props>;
-}
-
-async function loadApi(): Promise<UserLabelApi> {
-  const load = userLabelLoader();
-  expect(typeof load, SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('user-label module must be an object');
-  }
-  return {
-    useUserNames: asFunction<UseUserNames>(readField(imported, 'useUserNames'), 'useUserNames'),
-    userDisplayName: asFunction<UserDisplayName>(readField(imported, 'userDisplayName'), 'userDisplayName'),
-    UserLabel: asComponent<UserLabelProps>(readField(imported, 'UserLabel'), 'UserLabel'),
-  };
 }
 
 function json(body: unknown, status = 200): Response {
@@ -137,7 +74,7 @@ function requestAt(fetchMock: { mock: { calls: unknown[][] } }, index: number): 
   return readUsersRequest(call[0], call[1]);
 }
 
-function mountNames(useUserNames: UseUserNames, props: NamesProps) {
+function mountNames(props: NamesProps) {
   return renderHook(
     (current: NamesProps) => useUserNames(current.domainId, current.uids),
     { initialProps: props },
@@ -195,10 +132,9 @@ describe('useUserNames', () => {
   it('uids=[3, 3, 0, -1, null, 2.5, 7] 只请求一次，args.ids 为 [3, 7]', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
     const uids: ReadonlyArray<number | null | undefined> = [3, 3, 0, -1, null, 2.5, 7];
 
-    mountNames(useUserNames, { domainId: DOMAIN_ID, uids });
+    mountNames({ domainId: DOMAIN_ID, uids });
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -211,9 +147,8 @@ describe('useUserNames', () => {
   it('按升序去重提交，与传入顺序无关', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
 
-    mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [7, 3, 7] });
+    mountNames({ domainId: DOMAIN_ID, uids: [7, 3, 7] });
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -223,9 +158,8 @@ describe('useUserNames', () => {
   it('两位数按数值升序提交，不按字符串顺序', async () => {
     const fetchMock = vi.fn(async () => json([]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
 
-    mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [10, 2, 10] });
+    mountNames({ domainId: DOMAIN_ID, uids: [10, 2, 10] });
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -235,16 +169,15 @@ describe('useUserNames', () => {
   it('只请求正的安全整数', async () => {
     const fetchMock = vi.fn(async () => json([]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
     const unsafe = Number.MAX_SAFE_INTEGER + 1;
 
-    mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [unsafe, 0, -1, null, 2.5] });
+    mountNames({ domainId: DOMAIN_ID, uids: [unsafe, 0, -1, null, 2.5] });
     await act(async () => {
       await flushMicrotasks();
     });
     expect(fetchMock).not.toHaveBeenCalled();
 
-    mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [Number.MAX_SAFE_INTEGER] });
+    mountNames({ domainId: DOMAIN_ID, uids: [Number.MAX_SAFE_INTEGER] });
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -257,8 +190,7 @@ describe('useUserNames', () => {
       { _id: 3, uname: 'helper', displayName: '协助教师' },
     ]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 1, 1] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 1, 1] });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -273,9 +205,8 @@ describe('useUserNames', () => {
   it('混入非安全整数不会改变已有 key，因此不会再次请求', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
     const unsafe = Number.MAX_SAFE_INTEGER + 1;
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [7, 3] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [7, 3] });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -296,8 +227,7 @@ describe('useUserNames', () => {
   it('混入 0 或负数不会改变已有 key，因此不会再次请求', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [7, 3] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [7, 3] });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -315,8 +245,7 @@ describe('useUserNames', () => {
   it('mock 用户名：3 用 displayName，7 用 uname', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 7] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 7] });
 
     await waitFor(() => {
       expect(view.result.current.get(3)).toBe('协助教师');
@@ -332,8 +261,7 @@ describe('useUserNames', () => {
       { _id: 7, uname: 'seven' },
     ]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 8, 7] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 8, 7] });
 
     await waitFor(() => {
       expect(view.result.current.get(3)).toBe('协助教师');
@@ -349,8 +277,7 @@ describe('useUserNames', () => {
       { _id: 8, realName: '张三' },
     ]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 8] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 8] });
 
     await waitFor(() => {
       expect(view.result.current.get(3)).toBe('协助教师');
@@ -366,8 +293,7 @@ describe('useUserNames', () => {
       { _id: 4, uname: 'seven', displayName: '   ' },
     ]));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 4] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 4] });
 
     await waitFor(() => {
       expect(view.result.current.get(3)).toBe(' 协助教师 ');
@@ -379,9 +305,8 @@ describe('useUserNames', () => {
   it('uids 为空或全部无效时不请求，返回空 Map', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
 
-    const empty = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [] });
+    const empty = mountNames({ domainId: DOMAIN_ID, uids: [] });
     await act(async () => {
       await flushMicrotasks();
     });
@@ -389,7 +314,7 @@ describe('useUserNames', () => {
     expect(empty.result.current).toBeInstanceOf(Map);
     expect(empty.result.current.size).toBe(0);
 
-    const invalid = mountNames(useUserNames, {
+    const invalid = mountNames({
       domainId: DOMAIN_ID,
       uids: [0, -1, null, undefined, 2.5],
     });
@@ -407,11 +332,10 @@ describe('useUserNames', () => {
     const restoreConsole = silenceConsoleError();
     const watched = watchFailures();
     try {
-      const { useUserNames } = await loadApi();
-      let thrown: unknown;
+        let thrown: unknown;
       let view: ReturnType<typeof mountNames> | undefined;
       try {
-        view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 7] });
+        view = mountNames({ domainId: DOMAIN_ID, uids: [3, 7] });
       } catch (error) {
         thrown = error;
       }
@@ -438,8 +362,7 @@ describe('useUserNames', () => {
     const restoreConsole = silenceConsoleError();
     const watched = watchFailures();
     try {
-      const { useUserNames } = await loadApi();
-      const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+        const view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
       await expectSettledEmpty(fetchMock, () => {
         expect(view.result.current).toBeInstanceOf(Map);
         expect(view.result.current.size).toBe(0);
@@ -460,11 +383,10 @@ describe('useUserNames', () => {
     const restoreConsole = silenceConsoleError();
     const watched = watchFailures();
     try {
-      const { useUserNames } = await loadApi();
-      let thrown: unknown;
+        let thrown: unknown;
       let view: ReturnType<typeof mountNames> | undefined;
       try {
-        view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+        view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
       } catch (error) {
         thrown = error;
       }
@@ -488,8 +410,7 @@ describe('useUserNames', () => {
   it('重新渲染但 uids 内容相同（新数组引用）时 fetch 仍只调用 1 次', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 7] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 7] });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -508,8 +429,7 @@ describe('useUserNames', () => {
       pending.push(settle);
     }));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
 
     await waitFor(() => {
       expect(pending).toHaveLength(1);
@@ -559,8 +479,7 @@ describe('useUserNames', () => {
       pending.push(settle);
     }));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 7] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 7] });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -594,8 +513,7 @@ describe('useUserNames', () => {
       pending.push(settle);
     }));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
 
     await waitFor(() => {
       expect(pending).toHaveLength(1);
@@ -632,8 +550,7 @@ describe('useUserNames', () => {
       pending.push(settle);
     }));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
-    const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3, 7] });
+    const view = mountNames({ domainId: DOMAIN_ID, uids: [3, 7] });
 
     await waitFor(() => {
       expect(pending).toHaveLength(1);
@@ -676,8 +593,7 @@ describe('useUserNames', () => {
     const restoreConsole = silenceConsoleError();
     const watched = watchFailures();
     try {
-      const { useUserNames } = await loadApi();
-      const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+        const view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
       await waitFor(() => {
         expect(pending).toHaveLength(1);
       });
@@ -720,8 +636,7 @@ describe('useUserNames', () => {
     vi.stubGlobal('fetch', fetchMock);
     const watched = watchFailures();
     try {
-      const { useUserNames } = await loadApi();
-      const view = mountNames(useUserNames, { domainId: DOMAIN_ID, uids: [3] });
+        const view = mountNames({ domainId: DOMAIN_ID, uids: [3] });
       await waitFor(() => {
         expect(pending).toHaveLength(1);
       });
@@ -744,7 +659,6 @@ describe('useUserNames', () => {
   it('不同组件实例不共享缓存', async () => {
     const fetchMock = vi.fn(async () => json(NAMED_USERS));
     vi.stubGlobal('fetch', fetchMock);
-    const { useUserNames } = await loadApi();
 
     renderHook(() => useUserNames(DOMAIN_ID, [3]));
     renderHook(() => useUserNames(DOMAIN_ID, [3]));
@@ -755,8 +669,7 @@ describe('useUserNames', () => {
 });
 
 describe('userDisplayName', () => {
-  it('null 或 undefined 为破折号，命中返回名字，未命中为 UID n', async () => {
-    const { userDisplayName } = await loadApi();
+  it('null 或 undefined 为破折号，命中返回名字，未命中为 UID n', () => {
     const names: UserNames = new Map<number, string>([[3, '协助教师'], [4, '']]);
 
     expect(userDisplayName(null, names)).toBe(EM_DASH);
@@ -769,8 +682,7 @@ describe('userDisplayName', () => {
 });
 
 describe('userLabel', () => {
-  it('uid 3 的 span title 为 UID 3，文本为解析名', async () => {
-    const { UserLabel } = await loadApi();
+  it('uid 3 的 span title 为 UID 3，文本为解析名', () => {
     const names: UserNames = new Map([[3, '协助教师']]);
     const view = render(<UserLabel uid={3} names={names} />);
     const label = screen.getByTitle('UID 3');
@@ -780,8 +692,7 @@ describe('userLabel', () => {
     expect(label).toBe(view.container.firstElementChild);
   });
 
-  it('uid 为空时不设置 title，文本为破折号；未命中时标题和文本都是 UID n', async () => {
-    const { UserLabel } = await loadApi();
+  it('uid 为空时不设置 title，文本为破折号；未命中时标题和文本都是 UID n', () => {
     const names: UserNames = new Map();
 
     const missing = render(<UserLabel uid={null} names={names} />);
@@ -808,8 +719,7 @@ describe('userLabel', () => {
     expect(unknownLabel).toBe(unknown.container.firstElementChild);
   });
 
-  it('uid 为 0 时标题和文本都是 UID 0', async () => {
-    const { UserLabel, userDisplayName } = await loadApi();
+  it('uid 为 0 时标题和文本都是 UID 0', () => {
     const names: UserNames = new Map();
 
     expect(userDisplayName(0, names)).toBe('UID 0');
@@ -820,8 +730,7 @@ describe('userLabel', () => {
     expect(label).toBe(view.container.firstElementChild);
   });
 
-  it('uid 为负数时标题和文本都是 UID n', async () => {
-    const { UserLabel, userDisplayName } = await loadApi();
+  it('uid 为负数时标题和文本都是 UID n', () => {
     const names: UserNames = new Map();
 
     expect(userDisplayName(-3, names)).toBe('UID -3');

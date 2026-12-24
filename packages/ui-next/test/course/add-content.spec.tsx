@@ -1,20 +1,17 @@
-import { useState, type ComponentType } from 'react';
+import { useState } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { DialogHost } from '../../src/components/ui/dialog.tsx';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { CourseEditPage } from '../../src/pages/course/editor.tsx';
-import type { ChapterDraft, SectionDraft } from '../../src/pages/course/types.ts';
-import type { TeachListPayload, TeachListRow } from '../../src/pages/teach/model.ts';
+import { DialogHost } from '@/components/ui/dialog';
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { CourseEditPage } from '@/pages/course/editor';
+import type { ChapterDraft, SectionDraft } from '@/pages/course/types';
+import { AddContentMenu } from '@/pages/course/workbench/add-content';
+import type { TeachListPayload, TeachListRow } from '@/pages/teach/model';
 
-// A static import fails collection while src/pages/course/workbench/add-content.tsx is absent.
-const menuLoaders = import.meta.glob('../../src/pages/course/workbench/add-content.tsx');
-
-const MENU_SOURCE = 'src/pages/course/workbench/add-content.tsx';
 const ORIGIN = 'http://krypton.local';
 const COURSE_ID = '64b8000000000000000000c1';
 const CHAPTER_ID = 2;
@@ -35,16 +32,6 @@ const STAGE_B = '阶段乙';
 const REPLACE_MESSAGE = `这一章只能引用一个练习，原来的「${OLD_TITLE}」会被换掉。`;
 const PRACTICE_HREF = `/teach/new?type=practice&fromCourse=${COURSE_ID}&chapter=${CHAPTER_ID}`;
 const HOMEWORK_HREF = `/teach/new?type=homework&fromCourse=${COURSE_ID}&chapter=${CHAPTER_ID}`;
-
-interface AddContentMenuProps {
-  courseId: string;
-  saved: boolean;
-  dirty: boolean;
-  chapter: ChapterDraft;
-  section: SectionDraft | null;
-  onChange: (next: ChapterDraft) => void;
-  canCreatePractice: boolean;
-}
 
 type ChangeFn = ReturnType<typeof vi.fn<(next: ChapterDraft) => void>>;
 type User = ReturnType<typeof userEvent.setup>;
@@ -74,29 +61,6 @@ const BLANK_STAGES: StageFixture[] = [
 let captured: string[] = [];
 let listFixture: 'paged' | 'blank' = 'paged';
 let oldPracticeMissing = false;
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent(value: unknown): ComponentType<AddContentMenuProps> {
-  expect(typeof value, 'AddContentMenu').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('AddContentMenu must be a function');
-  return value as ComponentType<AddContentMenuProps>;
-}
-
-async function loadAddContentMenu(): Promise<ComponentType<AddContentMenuProps>> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(menuLoaders)) {
-    if (key.endsWith(MENU_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${MENU_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${MENU_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${MENU_SOURCE} must be a module`);
-  return asComponent(readField(imported, 'AddContentMenu'));
-}
 
 function chapterDraft(overrides: Partial<ChapterDraft> = {}): ChapterDraft {
   return {
@@ -410,7 +374,6 @@ function installFetch() {
 }
 
 function Host({
-  Menu,
   saved,
   dirty,
   initial,
@@ -418,7 +381,6 @@ function Host({
   onChange,
   canCreatePractice,
 }: {
-  Menu: ComponentType<AddContentMenuProps>;
   saved: boolean;
   dirty: boolean;
   initial: ChapterDraft;
@@ -430,7 +392,7 @@ function Host({
   return (
     <ToastProvider>
       <DialogHost />
-      <Menu
+      <AddContentMenu
         courseId={COURSE_ID}
         saved={saved}
         dirty={dirty}
@@ -446,19 +408,17 @@ function Host({
   );
 }
 
-async function renderMenu(options: {
+function renderMenu(options: {
   saved: boolean;
   dirty: boolean;
   chapter: ChapterDraft;
   section: SectionDraft | null;
   canCreatePractice?: boolean;
-}): Promise<RenderedMenu> {
-  const Menu = await loadAddContentMenu();
+}): RenderedMenu {
   const user = userEvent.setup();
   const onChange = vi.fn<(next: ChapterDraft) => void>();
   render(
     <Host
-      Menu={Menu}
       saved={options.saved}
       dirty={options.dirty}
       initial={options.chapter}
@@ -539,7 +499,7 @@ afterEach(() => {
 describe('course add content menu', () => {
   it('omits chapter-only entries from a section menu', async () => {
     const section = sectionDraft();
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft({
@@ -560,7 +520,7 @@ describe('course add content menu', () => {
   });
 
   it('disables new problem set choices while the editor is dirty', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: true,
       chapter: chapterDraft(),
@@ -577,7 +537,7 @@ describe('course add content menu', () => {
   });
 
   it('links saved course chapters to the new problem set page', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -594,7 +554,7 @@ describe('course add content menu', () => {
   });
 
   it('appends two problems picked in the problem sheet', async () => {
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft({ pids: ['101', '102'] }),
@@ -616,7 +576,7 @@ describe('course add content menu', () => {
 
   it('appends problems onto the section and leaves chapter pids unchanged', async () => {
     const section = sectionDraft({ pids: ['7'] });
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft({ pids: ['101', '102'], sections: [section] }),
@@ -634,7 +594,7 @@ describe('course add content menu', () => {
   });
 
   it('appends a homework once and refuses the same row', async () => {
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -657,7 +617,7 @@ describe('course add content menu', () => {
   });
 
   it('opens file collection for this chapter in a new tab', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -671,7 +631,7 @@ describe('course add content menu', () => {
   });
 
   it('lists a practice that is not on the first page', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -684,7 +644,7 @@ describe('course add content menu', () => {
   });
 
   it('confirms before replacing a chapter practice', async () => {
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft({ problemSetId: OLD_SET_ID, stageIds: '1' }),
@@ -714,7 +674,7 @@ describe('course add content menu', () => {
 
   it('confirms replacement when the old practice cannot be loaded', async () => {
     oldPracticeMissing = true;
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft({ problemSetId: OLD_SET_ID, stageIds: '1' }),
@@ -732,7 +692,7 @@ describe('course add content menu', () => {
 
   it('references the whole practice when a stage title is empty', async () => {
     listFixture = 'blank';
-    const { user, onChange } = await renderMenu({
+    const { user, onChange } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -746,7 +706,7 @@ describe('course add content menu', () => {
   });
 
   it('hides practice creation when canCreatePractice is false and keeps homework and existing references', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),
@@ -762,7 +722,7 @@ describe('course add content menu', () => {
   });
 
   it('shows practice creation when canCreatePractice is true', async () => {
-    const { user } = await renderMenu({
+    const { user } = renderMenu({
       saved: true,
       dirty: false,
       chapter: chapterDraft(),

@@ -11,15 +11,12 @@ import {
   parseExecution,
   parseTemplate,
   type EventPanel,
-  type ExamEventView,
-  type NetworkConfig,
-  type NetworkExecution,
-  type PolicyTemplate,
-  type TargetAssignment,
-} from '../../src/pages/exam-event/model.ts';
-
-// A static import fails collection while step-status.ts is absent.
-const stepStatusLoaders = import.meta.glob('../../src/pages/exam-event/step-status.ts');
+} from '@/pages/exam-event/model';
+import {
+  defaultEventPanel,
+  eventStepItems,
+  type EventStepFacts,
+} from '@/pages/exam-event/step-status';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const STEP_STATUS_SOURCE = 'src/pages/exam-event/step-status.ts';
@@ -27,27 +24,8 @@ const TEMPLATE_ID = '66b800000000000000000611';
 const ASSIGNMENT_ID = '66b800000000000000000612';
 const OTHER_TEMPLATE_ID = '66b800000000000000000699';
 
-type StepState = 'done' | 'attention' | 'active' | 'todo';
-
-interface EventStepFacts {
-  event: ExamEventView;
-  config: NetworkConfig | null;
-  templates: PolicyTemplate[];
-  assignment: TargetAssignment | null;
-  execution: NetworkExecution | null;
-}
-
-interface StepItem {
-  id: string;
-  label: string;
-  summary: unknown;
-  state: string;
-}
-
-interface StepStatusApi {
-  eventStepItems: (facts: EventStepFacts) => StepItem[];
-  defaultEventPanel: (facts: EventStepFacts, requested: EventPanel | null) => unknown;
-}
+type StepItem = ReturnType<typeof eventStepItems>[number];
+type StepState = StepItem['state'];
 
 interface FactsInput {
   event?: Record<string, unknown>;
@@ -222,67 +200,14 @@ function facts(input: FactsInput = {}): EventStepFacts {
   };
 }
 
-function moduleField(moduleObject: object, key: string): unknown {
-  if (!(key in moduleObject)) return undefined;
-  return Reflect.get(moduleObject, key) as unknown;
-}
-
-function asUnknownFunction(value: unknown, key: string): (...args: unknown[]) => unknown {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as (...args: unknown[]) => unknown;
-}
-
-function isStepItem(value: unknown): value is StepItem {
-  if (typeof value !== 'object' || value === null) return false;
-  const id = moduleField(value, 'id');
-  const label = moduleField(value, 'label');
-  const state = moduleField(value, 'state');
-  return typeof id === 'string' && typeof label === 'string' && typeof state === 'string' && 'summary' in value;
-}
-
-function asStepItems(value: unknown): StepItem[] {
-  expect(Array.isArray(value), 'eventStepItems').toBe(true);
-  if (!Array.isArray(value)) throw new TypeError('eventStepItems must return an array');
-  const items: StepItem[] = [];
-  for (const item of value) {
-    expect(isStepItem(item), 'step item').toBe(true);
-    if (!isStepItem(item)) throw new TypeError('eventStepItems returned a non-step');
-    items.push(item);
-  }
-  return items;
-}
-
-function stepStatusLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(stepStatusLoaders)) {
-    if (key.endsWith(STEP_STATUS_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadStepStatus(): Promise<StepStatusApi> {
-  const load = stepStatusLoader();
-  expect(typeof load, STEP_STATUS_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${STEP_STATUS_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('step status module must be an object');
-  const eventStepItems = asUnknownFunction(moduleField(imported, 'eventStepItems'), 'eventStepItems');
-  const defaultEventPanel = asUnknownFunction(moduleField(imported, 'defaultEventPanel'), 'defaultEventPanel');
-  return {
-    eventStepItems: (value) => asStepItems(eventStepItems(value)),
-    defaultEventPanel: (value, requested) => defaultEventPanel(value, requested),
-  };
-}
-
 async function inspect(input: FactsInput = {}) {
-  const api = await loadStepStatus();
   const value = facts(input);
-  const items = api.eventStepItems(value);
+  const items = eventStepItems(value);
   expect(items.map((item) => item.id)).toEqual(EVENT_PANELS.map((panel) => panel.id));
   return {
     items,
-    panel(requested: EventPanel | null = null): unknown {
-      return api.defaultEventPanel(value, requested);
+    panel(requested: EventPanel | null = null): EventPanel {
+      return defaultEventPanel(value, requested);
     },
   };
 }

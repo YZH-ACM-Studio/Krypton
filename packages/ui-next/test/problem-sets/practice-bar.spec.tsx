@@ -1,12 +1,8 @@
-// A static import fails collection while src/components/practice-bar.tsx is absent.
-import type { ReactElement } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
-import { ProblemDetailPage } from '../../src/pages/problem-detail.tsx';
-
-const barLoaders = import.meta.glob('../../src/components/practice-bar.tsx');
-const BAR_SOURCE = 'src/components/practice-bar.tsx';
+import { parsePracticeBar, PracticeBarStrip, type PracticeBar } from '@/components/practice-bar';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '@/lib/bootstrap';
+import { ProblemDetailPage } from '@/pages/problem-detail';
 
 const PRACTICE_TITLE = '指针专项练习';
 const PRACTICE_HREF = '/problem-sets/64b8000000000000000000b1?chapter=2';
@@ -17,23 +13,6 @@ const NEXT_HREF = '/p/1003?practiceContainerKind=problemSet&practiceContainerId=
 const DONE_LABEL = '已完成';
 const DONE_COUNT = '4 / 12';
 const PROBLEM_PATH = '/p/P1002';
-
-interface PracticeBar {
-  title: string;
-  href: string;
-  stageTitle: string;
-  index: number;
-  total: number;
-  prevHref: string | null;
-  nextHref: string | null;
-  doneCount: number;
-  totalCount: number;
-}
-
-interface PracticeBarModule {
-  parsePracticeBar: (raw: unknown) => PracticeBar | null;
-  PracticeBarStrip: (props: { bar: PracticeBar }) => ReactElement;
-}
 
 const URLS: KryptonUrls = {
   home: '/',
@@ -65,35 +44,6 @@ const URLS: KryptonUrls = {
   userDetail: '/user/__UID__',
   recordDetail: '/record/__RID__',
 };
-
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function isParser(value: unknown): value is PracticeBarModule['parsePracticeBar'] {
-  return typeof value === 'function';
-}
-
-function isStrip(value: unknown): value is PracticeBarModule['PracticeBarStrip'] {
-  return typeof value === 'function';
-}
-
-async function loadPracticeBar(): Promise<PracticeBarModule> {
-  const load = Object.values(barLoaders).find((item) => typeof item === 'function');
-  expect(typeof load, `${BAR_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${BAR_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${BAR_SOURCE} must be a module`);
-  const parsePracticeBar = readField(imported, 'parsePracticeBar');
-  const PracticeBarStrip = readField(imported, 'PracticeBarStrip');
-  expect(typeof parsePracticeBar, 'parsePracticeBar').toBe('function');
-  expect(typeof PracticeBarStrip, 'PracticeBarStrip').toBe('function');
-  if (!isParser(parsePracticeBar) || !isStrip(PracticeBarStrip)) {
-    throw new TypeError('practice bar exports are missing');
-  }
-  return { parsePracticeBar, PracticeBarStrip };
-}
 
 function openBar(overrides: Partial<PracticeBar> = {}): PracticeBar {
   return {
@@ -188,14 +138,12 @@ function renderProblemPage(practiceBar?: PracticeBar) {
 
 describe('practice bar on the problem page', () => {
   it('renders the return link, stage name, position, and both navigation links', async () => {
-    const { PracticeBarStrip } = await loadPracticeBar();
     render(<PracticeBarStrip bar={openBar()} />);
 
     expectOpenBar();
   });
 
   it('disables the previous control when there is no previous problem', async () => {
-    const { PracticeBarStrip } = await loadPracticeBar();
     render(<PracticeBarStrip bar={openBar({ prevHref: null })} />);
 
     expect(screen.getByRole('link', { name: PRACTICE_TITLE })).toHaveAttribute('href', PRACTICE_HREF);
@@ -206,7 +154,6 @@ describe('practice bar on the problem page', () => {
   });
 
   it('disables the next control when there is no next problem', async () => {
-    const { PracticeBarStrip } = await loadPracticeBar();
     render(<PracticeBarStrip bar={openBar({ nextHref: null })} />);
 
     expect(screen.getByRole('link', { name: '上一题' })).toHaveAttribute('href', PREV_HREF);
@@ -215,7 +162,6 @@ describe('practice bar on the problem page', () => {
   });
 
   it('returns null when the payload is missing and throws on a bad shape', async () => {
-    const { parsePracticeBar } = await loadPracticeBar();
     const sample = openBar();
 
     expect(parsePracticeBar(undefined)).toBeNull();
@@ -235,7 +181,6 @@ describe('practice bar on the problem page', () => {
   });
 
   it('renders the problem page when the stage title is empty', async () => {
-    const { parsePracticeBar } = await loadPracticeBar();
     const blank = openBar({ stageTitle: '' });
 
     expect(parsePracticeBar(blank)).toEqual(blank);

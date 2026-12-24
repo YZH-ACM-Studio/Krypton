@@ -1,24 +1,21 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
-import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { PolicyStep } from '@/pages/exam-event/policy-step';
 import {
   formatDate,
   parseConfig,
   parseTemplate,
   type ConfirmPlan,
   type NetworkConfig,
-  type NetworkPolicy,
   type PolicyTemplate,
-} from '../../src/pages/exam-event/model.ts';
-
-// A static import fails collection while policy-step.tsx is absent.
-const policyStepLoaders = import.meta.glob('../../src/pages/exam-event/policy-step.tsx');
+} from '@/pages/exam-event/model';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const POLICY_STEP_SOURCE = 'src/pages/exam-event/policy-step.tsx';
@@ -28,25 +25,11 @@ const OTHER_TEMPLATE_ID = '66b800000000000000000699';
 const USE_LABEL = '用于本次考试';
 const ARCHIVE_LABEL = '归档模板…';
 
-interface PolicyStepProps {
-  eventId: string;
-  templates: PolicyTemplate[];
-  suggestedPolicy: NetworkPolicy | null;
-  config: NetworkConfig | null;
-  readOnly: boolean;
-  displayName: (uid: number | null | undefined) => string;
-  reload: () => Promise<void>;
-  requestConfirm: (plan: ConfirmPlan) => void;
-}
+type PolicyStepProps = ComponentProps<typeof PolicyStep>;
 
 interface Posted {
   url: string;
   body: Record<string, unknown>;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
 }
 
 function postedBody(value: unknown): Record<string, unknown> {
@@ -139,25 +122,6 @@ function bootstrap(): KryptonBootstrap {
   };
 }
 
-function policyStepLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(policyStepLoaders)) {
-    if (key.endsWith(POLICY_STEP_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadPolicyStep(): Promise<ComponentType<PolicyStepProps>> {
-  const load = policyStepLoader();
-  expect(typeof load, `${POLICY_STEP_SOURCE} 尚不存在`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${POLICY_STEP_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('policy step module must be an object');
-  const value = readField(imported, 'PolicyStep');
-  expect(typeof value, 'PolicyStep').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('PolicyStep must be a function');
-  return value as ComponentType<PolicyStepProps>;
-}
-
 function installFetch(): Posted[] {
   const posted: Posted[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -194,7 +158,6 @@ function actionStatus(): HTMLElement {
 
 async function renderPolicy(overrides: Partial<PolicyStepProps> = {}): Promise<{ posted: Posted[]; props: PolicyStepProps }> {
   const posted = installFetch();
-  const PolicyStep = await loadPolicyStep();
   const props: PolicyStepProps = {
     eventId: EVENT_ID,
     templates: [parseTemplate(policyTemplateFixture())],

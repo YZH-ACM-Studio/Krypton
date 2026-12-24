@@ -1,10 +1,7 @@
-import { type ComponentType, type ReactNode } from 'react';
 import { render, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { FactGrid, TechDetails, type FactItem } from '@/components/admin/fact-grid';
 import { expectGateClean } from '../design/helpers.ts';
-
-// A static import fails collection while fact-grid.tsx is absent.
-const factGridLoaders = import.meta.glob('../../src/components/admin/fact-grid.tsx');
 
 const FACT_GRID_SOURCE = 'src/components/admin/fact-grid.tsx';
 
@@ -38,26 +35,6 @@ const TECH_LIST = [
 ] as const;
 const TECH_DETAIL = ['min-w-0', 'break-all', 'font-mono', 'text-fg'] as const;
 
-interface FactItem {
-  label: string;
-  value: ReactNode;
-}
-
-interface FactGridProps {
-  facts: FactItem[];
-  columns?: 2 | 3 | 4;
-}
-
-interface TechDetailsProps {
-  items: FactItem[];
-  summary?: string;
-}
-
-interface FactGridApi {
-  FactGrid: ComponentType<FactGridProps>;
-  TechDetails: ComponentType<TechDetailsProps>;
-}
-
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
 }
@@ -67,46 +44,6 @@ function expectTokens(element: Element, expected: readonly string[]): void {
   for (const token of expected) {
     expect(tokens).toContain(token);
   }
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) {
-    return undefined;
-  }
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as ComponentType<Props>;
-}
-
-function factGridLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(factGridLoaders)) {
-    if (key.endsWith(FACT_GRID_SOURCE)) {
-      return load;
-    }
-  }
-  return undefined;
-}
-
-async function loadApi(): Promise<FactGridApi> {
-  const load = factGridLoader();
-  expect(typeof load, FACT_GRID_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${FACT_GRID_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('fact-grid module must be an object');
-  }
-  return {
-    FactGrid: asComponent<FactGridProps>(readField(imported, 'FactGrid'), 'FactGrid'),
-    TechDetails: asComponent<TechDetailsProps>(readField(imported, 'TechDetails'), 'TechDetails'),
-  };
 }
 
 function textFacts(labels: readonly string[]): FactItem[] {
@@ -233,8 +170,7 @@ function expectTechItems(details: HTMLElement, items: readonly FactItem[], summa
 }
 
 describe('fact grid', () => {
-  it('默认 3 列，5 项补 1 个空格子', async () => {
-    const { FactGrid } = await loadApi();
+  it('默认 3 列，5 项补 1 个空格子', () => {
     const facts = textFacts(['学校', '类型', '状态', '开始', '硬截止']);
     const view = render(<FactGrid facts={facts} />);
     const grid = renderedGrid(view.container);
@@ -246,8 +182,7 @@ describe('fact grid', () => {
     expectPads(grid, 1);
   });
 
-  it('columns 为 4 且正好 4 项时不补格子', async () => {
-    const { FactGrid } = await loadApi();
+  it('columns 为 4 且正好 4 项时不补格子', () => {
     const facts = textFacts(['派发', '策略', '硬截止', '请求']);
     const view = render(<FactGrid columns={4} facts={facts} />);
     const grid = renderedGrid(view.container);
@@ -259,8 +194,7 @@ describe('fact grid', () => {
     expect(grid.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0);
   });
 
-  it('columns 为 2 时按两列补格子', async () => {
-    const { FactGrid } = await loadApi();
+  it('columns 为 2 时按两列补格子', () => {
     const facts = textFacts(['改前', '改后', '差异']);
     const view = render(<FactGrid columns={2} facts={facts} />);
     const grid = renderedGrid(view.container);
@@ -271,8 +205,7 @@ describe('fact grid', () => {
     expectPads(grid, 1);
   });
 
-  it('facts 为空时返回没有子节点的 dl', async () => {
-    const { FactGrid } = await loadApi();
+  it('facts 为空时返回没有子节点的 dl', () => {
     const view = render(<FactGrid facts={[]} />);
     const grid = renderedGrid(view.container);
 
@@ -282,8 +215,7 @@ describe('fact grid', () => {
     expect(grid.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0);
   });
 
-  it('原样渲染 ReactNode 值', async () => {
-    const { FactGrid } = await loadApi();
+  it('原样渲染 ReactNode 值', () => {
     const facts: FactItem[] = [{ label: '关联比赛', value: <a href="/x">链接</a> }];
     const view = render(<FactGrid facts={facts} />);
     const link = within(view.container).getByRole('link', { name: '链接' });
@@ -295,15 +227,13 @@ describe('fact grid', () => {
 });
 
 describe('tech details', () => {
-  it('items 为空时不渲染', async () => {
-    const { TechDetails } = await loadApi();
+  it('items 为空时不渲染', () => {
     const { container } = render(<TechDetails items={[]} />);
 
     expect(container.firstChild).toBeNull();
   });
 
-  it('默认收起，摘要为技术细节，值为等宽', async () => {
-    const { TechDetails } = await loadApi();
+  it('默认收起，摘要为技术细节，值为等宽', () => {
     const items: FactItem[] = [
       { label: '活动 ID', value: 'evt-1' },
       { label: '活动版本', value: '3' },
@@ -318,8 +248,7 @@ describe('tech details', () => {
     }
   });
 
-  it('使用传入的 summary', async () => {
-    const { TechDetails } = await loadApi();
+  it('使用传入的 summary', () => {
     const items: FactItem[] = [{ label: '名单', value: 'r1' }];
     const view = render(<TechDetails items={items} summary="修订" />);
     const details = renderedDetails(view.container);

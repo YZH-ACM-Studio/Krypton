@@ -1,15 +1,12 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-
-// A static import fails collection while event-detail.tsx is absent.
-const eventDetailLoaders = import.meta.glob('../../src/pages/exam-event/event-detail.tsx');
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { EventDetailPage } from '@/pages/exam-event/event-detail';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const EVENT_DETAIL_SOURCE = 'src/pages/exam-event/event-detail.tsx';
@@ -191,25 +188,6 @@ function batchRecord(state: string, ticketCount: number, workflow: Record<string
   };
 }
 
-function eventDetailLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(eventDetailLoaders)) {
-    if (key.endsWith(EVENT_DETAIL_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadEventDetail(): Promise<ComponentType<{ eventId: string }>> {
-  const load = eventDetailLoader();
-  expect(typeof load, EVENT_DETAIL_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${EVENT_DETAIL_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('event detail module must be an object');
-  const value = readField(imported, 'EventDetailPage');
-  expect(typeof value, 'EventDetailPage').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('EventDetailPage must be a function');
-  return value as ComponentType<{ eventId: string }>;
-}
-
 function installDetailFetch(options: DetailOptions = {}): { calls: string[]; posts: Posted[] } {
   const calls: string[] = [];
   const posts: Posted[] = [];
@@ -263,7 +241,6 @@ function installDetailFetch(options: DetailOptions = {}): { calls: string[]; pos
 
 async function renderDetail(options: DetailOptions = {}): Promise<DetailTraffic> {
   const traffic = installDetailFetch(options);
-  const EventDetailPage = await loadEventDetail();
   const view = render(
     <BootstrapProvider bootstrap={bootstrap()}>
       <EventDetailPage eventId={EVENT_ID} />
@@ -660,7 +637,6 @@ describe('exam event detail shell', () => {
       if (url.endsWith('/network-execution')) return json({ execution: null, updatePreview: null, updatePreviewWarning: null });
       throw new Error(`unexpected request: ${url}`);
     }));
-    const EventDetailPage = await loadEventDetail();
     render(
       <BootstrapProvider bootstrap={bootstrap()}>
         <EventDetailPage eventId={EVENT_ID} />

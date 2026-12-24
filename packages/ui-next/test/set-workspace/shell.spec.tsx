@@ -1,9 +1,8 @@
-// A static import fails collection while src/pages/set-workspace/shell.tsx is absent.
-import type { ComponentType, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import {
   railItems,
   sectionHref,
@@ -11,10 +10,8 @@ import {
   type SectionName,
   type SetWorkspace,
   type WsUrls,
-} from '../../src/pages/set-workspace/model.ts';
-
-const shellLoaders = import.meta.glob('../../src/pages/set-workspace/shell.tsx');
-const SHELL_SOURCE = 'src/pages/set-workspace/shell.tsx';
+} from '@/pages/set-workspace/model';
+import { SetWorkspaceShell } from '@/pages/set-workspace/shell';
 
 const TID = '64b8000000000000000000a1';
 const SERVER_ISO = '2026-10-18T06:00:00.000Z';
@@ -43,17 +40,6 @@ const ICON_CLASS: Record<string, string> = {
   MessageSquare: 'lucide-message-square',
   Printer: 'lucide-printer',
 };
-
-interface ShellProps {
-  ws: SetWorkspace;
-  section: SectionName;
-  practicePid?: number;
-  column: ReactNode;
-  onFinalize: () => void;
-  children: ReactNode;
-}
-
-type ShellComponent = ComponentType<ShellProps>;
 
 interface WorkspacePatch {
   practice?: SetWorkspace['practice'];
@@ -185,34 +171,6 @@ function readNoticeStamp(tid: string): number {
   expect(Number.isFinite(parsed), raw).toBe(true);
   if (!Number.isFinite(parsed)) throw new TypeError(`ws-notice:${tid} is not a time`);
   return parsed;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function isShellComponent(value: unknown): value is ShellComponent {
-  return typeof value === 'function';
-}
-
-async function loadShell(): Promise<ShellComponent> {
-  const load = Object.values(shellLoaders).find((candidate) => typeof candidate === 'function');
-  expect(typeof load, `${SHELL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SHELL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${SHELL_SOURCE} must be a module`);
-  const exported = readField(imported, 'SetWorkspaceShell');
-  expect(typeof exported, 'SetWorkspaceShell').toBe('function');
-  if (!isShellComponent(exported)) throw new TypeError('SetWorkspaceShell must be a function');
-  return exported;
-}
-
-let loading: Promise<ShellComponent> | undefined;
-
-function getShell(): Promise<ShellComponent> {
-  loading ??= loadShell();
-  return loading;
 }
 
 function bootstrap(generatedAt: string): KryptonBootstrap {
@@ -349,11 +307,11 @@ function workspace(patch: WorkspacePatch = {}): SetWorkspace {
   };
 }
 
-function mount(Shell: ShellComponent, ws: SetWorkspace, options: MountOptions = {}) {
+function mount(ws: SetWorkspace, options: MountOptions = {}) {
   const onFinalize = options.onFinalize ?? vi.fn();
   const view = render(
     <BootstrapProvider bootstrap={bootstrap(options.generatedAt ?? SERVER_ISO)}>
-      <Shell
+      <SetWorkspaceShell
         ws={ws}
         section={options.section ?? 'overview'}
         practicePid={options.practicePid}
@@ -361,7 +319,7 @@ function mount(Shell: ShellComponent, ws: SetWorkspace, options: MountOptions = 
         onFinalize={onFinalize}
       >
         {options.children ?? <div>主区内容</div>}
-      </Shell>
+      </SetWorkspaceShell>
     </BootstrapProvider>,
   );
   return { ...view, onFinalize };
@@ -392,13 +350,12 @@ afterEach(() => {
 
 describe('set workspace shell', () => {
   it('replaces the back link with a lock in client mode', async () => {
-    const Shell = await getShell();
     const ws = workspace({
       mode: 'client',
       action: { canFinalize: true },
       urls: { back: BACK_HREF, manage: null },
     });
-    mount(Shell, ws);
+    mount(ws);
 
     expect(document.querySelector(`a[href="${BACK_HREF}"]`)).toBeNull();
     const chip = examModeChip();
@@ -414,18 +371,16 @@ describe('set workspace shell', () => {
   });
 
   it('links back to the list outside client mode', async () => {
-    const Shell = await getShell();
-    mount(Shell, workspace({ mode: 'browser', urls: { back: BACK_HREF } }));
+    mount(workspace({ mode: 'browser', urls: { back: BACK_HREF } }));
     const back = document.querySelector(`a[href="${BACK_HREF}"]`);
     expect(back).toBeInstanceOf(HTMLAnchorElement);
     expect(back?.querySelector('svg.lucide-lock')).toBeNull();
   });
 
   it('shows the exact preview banner and an exit link', async () => {
-    const Shell = await getShell();
     const manageHref = `/teach/exam/${TID}`;
     const ws = workspace({ mode: 'preview', urls: { back: BACK_HREF, manage: manageHref } });
-    mount(Shell, ws);
+    mount(ws);
     const bannerText = screen.getByText('验题模式：你的作答只有你自己看得到，不计成绩。');
     expect(ancestorWith(bannerText, BANNER_CLASS)).not.toBeNull();
     expect(screen.queryByText('以学生视角预览：作答不会被记录。')).toBeNull();
@@ -435,15 +390,14 @@ describe('set workspace shell', () => {
   });
 
   it('omits the preview banner in browser and client mode', async () => {
-    const Shell = await getShell();
-    const browser = mount(Shell, workspace({ mode: 'browser' }));
+    const browser = mount(workspace({ mode: 'browser' }));
     expect(screen.queryByText('以学生视角预览：作答不会被记录。')).toBeNull();
     expect(screen.queryByText('验题模式：你的作答只有你自己看得到，不计成绩。')).toBeNull();
     expect(screen.queryByRole('link', { name: '退出预览' })).toBeNull();
     expect(screen.queryByRole('link', { name: '退出验题' })).toBeNull();
     browser.unmount();
 
-    mount(Shell, workspace({ mode: 'client' }));
+    mount(workspace({ mode: 'client' }));
     expect(screen.queryByText('以学生视角预览：作答不会被记录。')).toBeNull();
     expect(screen.queryByText('验题模式：你的作答只有你自己看得到，不计成绩。')).toBeNull();
     expect(screen.queryByRole('link', { name: '退出预览' })).toBeNull();
@@ -451,7 +405,6 @@ describe('set workspace shell', () => {
   });
 
   it('paints the timer text-danger-fg when less than a minute remains', async () => {
-    const Shell = await getShell();
     vi.useFakeTimers();
     vi.setSystemTime(SERVER);
     const ws = workspace({
@@ -459,14 +412,13 @@ describe('set workspace shell', () => {
       window: { personalEndAt: new Date(SERVER + 59_000).toISOString() },
     });
     expect(timerView(ws, SERVER)).toMatchObject({ label: '个人剩余', tone: 'danger' });
-    mount(Shell, ws, { generatedAt: SERVER_ISO });
+    mount(ws, { generatedAt: SERVER_ISO });
     const value = timerValue('个人剩余');
     expect(hasToken(value, 'text-danger-fg')).toBe(true);
     expect(hasToken(value, 'text-warning-fg')).toBe(false);
   });
 
   it('paints the timer text-warning-fg between one and five minutes', async () => {
-    const Shell = await getShell();
     vi.useFakeTimers();
     vi.setSystemTime(SERVER);
     const ws = workspace({
@@ -474,14 +426,13 @@ describe('set workspace shell', () => {
       window: { personalEndAt: new Date(SERVER + 2 * 60_000).toISOString() },
     });
     expect(timerView(ws, SERVER)).toMatchObject({ label: '个人剩余', tone: 'warning' });
-    mount(Shell, ws, { generatedAt: SERVER_ISO });
+    mount(ws, { generatedAt: SERVER_ISO });
     const value = timerValue('个人剩余');
     expect(hasToken(value, 'text-warning-fg')).toBe(true);
     expect(hasToken(value, 'text-danger-fg')).toBe(false);
   });
 
   it('keeps the server clock when the classroom clock is already in the last minute', async () => {
-    const Shell = await getShell();
     vi.useFakeTimers();
     const classroom = SERVER + (5 * 60_000) + 30_000;
     vi.setSystemTime(classroom);
@@ -491,7 +442,7 @@ describe('set workspace shell', () => {
     });
     expect(timerView(ws, SERVER)).toMatchObject({ tone: 'fg' });
     expect(timerView(ws, classroom)).toMatchObject({ tone: 'danger' });
-    mount(Shell, ws, { generatedAt: SERVER_ISO });
+    mount(ws, { generatedAt: SERVER_ISO });
     const value = timerValue('个人剩余');
     expect(hasToken(value, 'text-fg')).toBe(true);
     expect(hasToken(value, 'text-danger-fg')).toBe(false);
@@ -499,7 +450,6 @@ describe('set workspace shell', () => {
   });
 
   it('shows the untimed homework deadline in text-danger-fg', async () => {
-    const Shell = await getShell();
     vi.useFakeTimers();
     vi.setSystemTime(SERVER);
     const dueAt = new Date(SERVER + 59_000).toISOString();
@@ -515,7 +465,7 @@ describe('set workspace shell', () => {
     const view = timerView(homework, SERVER);
     expect(view).toMatchObject({ label: '截止', tone: 'danger' });
     if (!view?.text) throw new TypeError('deadline text is missing');
-    mount(Shell, homework, { generatedAt: SERVER_ISO });
+    mount(homework, { generatedAt: SERVER_ISO });
     const value = timerValue('截止');
     expect(value).toHaveTextContent(view.text);
     expect(hasToken(value, 'text-danger-fg')).toBe(true);
@@ -523,7 +473,6 @@ describe('set workspace shell', () => {
   });
 
   it('labels an upcoming paper as time until the exam and omits the timer once it has ended', async () => {
-    const Shell = await getShell();
     vi.useFakeTimers();
     vi.setSystemTime(SERVER);
     const upcoming = workspace({
@@ -531,13 +480,13 @@ describe('set workspace shell', () => {
       window: { beginAt: new Date(SERVER + 2 * 60 * 60_000).toISOString() },
     });
     expect(timerView(upcoming, SERVER)).toMatchObject({ label: '距开考' });
-    const open = mount(Shell, upcoming, { generatedAt: SERVER_ISO });
+    const open = mount(upcoming, { generatedAt: SERVER_ISO });
     expect(timerValue('距开考')).toBeInstanceOf(HTMLElement);
     open.unmount();
 
     const ended = workspace({ phase: 'ended' });
     expect(timerView(ended, SERVER)).toBeNull();
-    mount(Shell, ended, { generatedAt: SERVER_ISO });
+    mount(ended, { generatedAt: SERVER_ISO });
     expect(screen.queryByText('距开考')).toBeNull();
     expect(screen.queryByText('个人剩余')).toBeNull();
     expect(screen.queryByText('剩余')).toBeNull();
@@ -548,7 +497,6 @@ describe('set workspace shell', () => {
   });
 
   it('keeps exactly one primary hand-in control when a paper can be finalized', async () => {
-    const Shell = await getShell();
     const user = userEvent.setup();
     const onFinalize = vi.fn();
     const ws = workspace({
@@ -557,7 +505,7 @@ describe('set workspace shell', () => {
       action: { canFinalize: true },
       urls: { manage: `/teach/exam/${TID}`, back: BACK_HREF },
     });
-    mount(Shell, ws, { onFinalize });
+    mount(ws, { onFinalize });
     const manage = screen.getByRole('link', { name: '管理' });
     expect(manage).toHaveAttribute('href', `/teach/exam/${TID}`);
     expect(manage).toHaveAttribute('data-variant', 'secondary');
@@ -573,13 +521,12 @@ describe('set workspace shell', () => {
   });
 
   it('omits the hand-in button when the paper cannot be finalized', async () => {
-    const Shell = await getShell();
     const ws = workspace({
       phase: 'answering',
       action: { canFinalize: false },
       urls: { manage: `/teach/exam/${TID}` },
     });
-    mount(Shell, ws);
+    mount(ws);
     expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
     expect(screen.queryByText('交卷')).toBeNull();
     expect(primaryButtons()).toHaveLength(0);
@@ -587,8 +534,7 @@ describe('set workspace shell', () => {
   });
 
   it('hides exam mode on a browser contest and shows it for a client contest', async () => {
-    const Shell = await getShell();
-    const browser = mount(Shell, workspace({
+    const browser = mount(workspace({
       kind: 'contest',
       flavor: 'acm',
       title: '秋季校赛',
@@ -600,7 +546,7 @@ describe('set workspace shell', () => {
     expect(screen.queryByText('考试模式')).toBeNull();
     browser.unmount();
 
-    mount(Shell, workspace({
+    mount(workspace({
       kind: 'contest',
       flavor: 'acm',
       title: '秋季校赛',
@@ -615,17 +561,15 @@ describe('set workspace shell', () => {
   });
 
   it('omits a null student id without rendering the word null', async () => {
-    const Shell = await getShell();
-    mount(Shell, workspace({ student: { studentId: null } }));
+    mount(workspace({ student: { studentId: null } }));
     expect(screen.getByText('张三')).toBeInTheDocument();
     expect(screen.queryByText('2024010203')).toBeNull();
     expect(screen.queryByText('null')).toBeNull();
   });
 
   it('lays out the rail, the column from lg, and the main area', async () => {
-    const Shell = await getShell();
     const ws = workspace();
-    mount(Shell, ws);
+    mount(ws);
     const mainText = screen.getByText('主区内容');
     const columnText = screen.getByText('题目总览栏');
     const root = ancestorWith(mainText, ROOT_CLASS);
@@ -643,7 +587,6 @@ describe('set workspace shell', () => {
   });
 
   it('shows the first five rail items in the bottom bar and shortens the long labels', async () => {
-    const Shell = await getShell();
     const ws = workspace({
       kind: 'contest',
       flavor: 'acm',
@@ -667,7 +610,7 @@ describe('set workspace shell', () => {
     });
     const items = railItems(ws);
     expect(items.map((item) => item.label)).toEqual(['概览', '题目列表', '提交列表', '排名', '公告', '答疑', '打印']);
-    mount(Shell, ws, { section: 'records' });
+    mount(ws, { section: 'records' });
 
     const rail = railElement();
     const bottom = bottomElement();
@@ -702,7 +645,6 @@ describe('set workspace shell', () => {
   });
 
   it('keeps a short homework bottom bar without notice or clarifications', async () => {
-    const Shell = await getShell();
     const ws = workspace({
       kind: 'homework',
       flavor: 'homework',
@@ -717,7 +659,7 @@ describe('set workspace shell', () => {
       },
     });
     expect(railItems(ws).map((item) => item.label)).toEqual(['概览', '题目列表', '提交列表']);
-    mount(Shell, ws);
+    mount(ws);
     const rail = railElement();
     const bottom = bottomElement();
     expect([...rail.querySelectorAll('a')].map((anchor) => (anchor.textContent ?? '').replace(/\s+/g, ''))).toEqual([
@@ -733,7 +675,6 @@ describe('set workspace shell', () => {
   });
 
   it('marks a notice unread until the notice section records the latest announcement', async () => {
-    const Shell = await getShell();
     const announcement = {
       id: 'a1',
       subject: '更正',
@@ -772,34 +713,33 @@ describe('set workspace shell', () => {
     const latest = Date.parse(LATEST_NOTICE);
 
     localStorage.clear();
-    const unread = mount(Shell, ws, { section: 'overview' });
+    const unread = mount(ws, { section: 'overview' });
     expect(hasDangerDot(linkByExactText(railElement(), '公告'))).toBe(true);
     unread.unmount();
 
     localStorage.setItem(`ws-notice:${TID}`, LATEST_NOTICE);
-    const read = mount(Shell, ws, { section: 'overview' });
+    const read = mount(ws, { section: 'overview' });
     expect(hasDangerDot(linkByExactText(railElement(), '公告'))).toBe(false);
     read.unmount();
 
     localStorage.setItem(`ws-notice:${TID}`, OLDER_NOTICE);
-    const stale = mount(Shell, ws, { section: 'overview' });
+    const stale = mount(ws, { section: 'overview' });
     expect(hasDangerDot(linkByExactText(railElement(), '公告'))).toBe(true);
     stale.unmount();
 
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(latest + 3 * 24 * 60 * 60 * 1000);
-    const visiting = mount(Shell, ws, { section: 'notice' });
+    const visiting = mount(ws, { section: 'notice' });
     await waitFor(() => {
       expect(readNoticeStamp(TID)).toBe(latest);
     });
     visiting.unmount();
 
-    mount(Shell, ws, { section: 'overview' });
+    mount(ws, { section: 'overview' });
     expect(hasDangerDot(linkByExactText(railElement(), '公告'))).toBe(false);
   });
 
   it('shows a secondary header link to post-deadline practice outside practice and contest modes', async () => {
-    const Shell = await getShell();
     const practiceHref = `/sets/${TID}/practice`;
     const base = {
       kind: 'homework' as const,
@@ -809,26 +749,26 @@ describe('set workspace shell', () => {
       urls: { overview: `/homework/${TID}`, practice: practiceHref, manage: null },
     };
 
-    const overviewView = mount(Shell, workspace(base), { section: 'overview' });
+    const overviewView = mount(workspace(base), { section: 'overview' });
     const link = screen.getByRole('link', { name: '去补题' });
     expect(link).toHaveAttribute('href', practiceHref);
     expect(link).toHaveAttribute('data-variant', 'secondary');
     expect(primaryButtons()).toHaveLength(0);
     overviewView.unmount();
 
-    const problemView = mount(Shell, workspace(base), { section: 'problems', practicePid: 4073 });
+    const problemView = mount(workspace(base), { section: 'problems', practicePid: 4073 });
     expect(screen.getByRole('link', { name: '去补题' })).toHaveAttribute('href', `${practiceHref}?section=problems&q=4073`);
     problemView.unmount();
 
-    const inPractice = mount(Shell, workspace({ ...base, practice: { paperKey: 'fixed', submitPids: [4073] } }));
+    const inPractice = mount(workspace({ ...base, practice: { paperKey: 'fixed', submitPids: [4073] } }));
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     inPractice.unmount();
 
-    const contestView = mount(Shell, workspace({ ...base, kind: 'contest', flavor: 'acm' }));
+    const contestView = mount(workspace({ ...base, kind: 'contest', flavor: 'acm' }));
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     contestView.unmount();
 
-    const clientView = mount(Shell, workspace({ ...base, mode: 'client' }));
+    const clientView = mount(workspace({ ...base, mode: 'client' }));
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     clientView.unmount();
   });

@@ -1,14 +1,12 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import {
   compactEndpoint,
   formatDate,
-  type EndpointPreflight,
   type EndpointPreflightItem,
   type LayoutSeat,
   type PairingEntry,
@@ -18,10 +16,9 @@ import {
   type SeatOperationalEntry,
   type SeatReference,
   type SeatView,
-} from '../../src/pages/exam-classroom/model.ts';
-
-// A static import fails collection while seat-detail.tsx is absent.
-const seatDetailLoaders = import.meta.glob('../../src/pages/exam-classroom/seat-detail.tsx');
+} from '@/pages/exam-classroom/model';
+import { SeatDetail } from '@/pages/exam-classroom/seat-detail';
+import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const SEAT_DETAIL_SOURCE = 'src/pages/exam-classroom/seat-detail.tsx';
@@ -52,29 +49,11 @@ const REPLACEMENT_WARNING = '新终端已完成身份认领，等待教师确认
 const UNCHECKED_STATUS = '已绑定 · 未检测在线状态';
 const LOST_CODE = '页面刷新后不会恢复明文码；请关闭当前窗口并重新生成。';
 
-interface SeatDetailProps {
-  view: SeatView | null;
-  code: string | null;
-  window: PairingWindow | null;
-  busy: boolean;
-  history: SeatHistoryEntry[];
-  displayName: (uid: number | null | undefined) => string;
-  preflightState: EndpointPreflight['state'];
-  onOpenSingle: () => void;
-  onOpenReplacement: () => void;
-  onConfirmReplacement: () => void;
-  onCancelPairing: () => void;
-  onUnbind: () => void;
-}
+type SeatDetailProps = ComponentProps<typeof SeatDetail>;
 
 const displayName = (uid: number | null | undefined): string => (
   uid == null ? '\u2014' : ({ 2: '王老师' } as Record<number, string>)[uid] ?? `UID ${uid}`
 );
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
 
 function seat(overrides: Partial<LayoutSeat> = {}): LayoutSeat {
   return {
@@ -234,27 +213,7 @@ function detailProps(overrides: Partial<SeatDetailProps> = {}): SeatDetailProps 
   };
 }
 
-function seatDetailLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(seatDetailLoaders)) {
-    if (key.endsWith(SEAT_DETAIL_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadSeatDetail(): Promise<ComponentType<SeatDetailProps>> {
-  const load = seatDetailLoader();
-  expect(typeof load, SEAT_DETAIL_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SEAT_DETAIL_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('seat detail module must be an object');
-  const value = readField(imported, 'SeatDetail');
-  expect(typeof value, 'SeatDetail').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('SeatDetail must be a function');
-  return value as ComponentType<SeatDetailProps>;
-}
-
-async function renderDetail(overrides: Partial<SeatDetailProps> = {}): Promise<{ props: SeatDetailProps; unmount: () => void }> {
-  const SeatDetail = await loadSeatDetail();
+function renderDetail(overrides: Partial<SeatDetailProps> = {}): { props: SeatDetailProps; unmount: () => void } {
   const props = detailProps(overrides);
   const view = render(<SeatDetail {...props} />);
   return { props, unmount: () => view.unmount() };
@@ -293,7 +252,7 @@ function expectExplicitVariants(): void {
 
 describe('exam classroom seat detail', () => {
   it('未选择座位时显示选择实体座位的空状态', async () => {
-    await renderDetail();
+    renderDetail();
 
     expect(screen.getByText(EMPTY_PROMPT)).toBeInTheDocument();
     expect(screen.getByText(EMPTY_DESCRIPTION)).toBeInTheDocument();
@@ -303,7 +262,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('未检测在线状态的已绑定座位隐藏服务信息并给出换机和解除绑定', async () => {
-    await renderDetail({
+    renderDetail({
       view: boundView(),
       code: PAIRING_CODE,
       preflightState: 'unavailable',
@@ -336,7 +295,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('预检可用时显示服务、协议和凭据', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: boundView(),
       preflightState: 'available',
     });
@@ -345,7 +304,7 @@ describe('exam classroom seat detail', () => {
     expect(descriptionDetail('版本').textContent).toBe(SERVICE_LINE);
     rendered.unmount();
 
-    await renderDetail({
+    renderDetail({
       view: boundView({ preflight: null }),
       preflightState: 'available',
     });
@@ -354,7 +313,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('没有配对窗口的未绑定座位只提供生成配对码', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: unboundView(),
       window: null,
       preflightState: 'unavailable',
@@ -379,7 +338,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('已有配对窗口时不能再为座位开窗', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: boundView({ entry: null }),
       window: pairingWindow(),
     });
@@ -389,7 +348,7 @@ describe('exam classroom seat detail', () => {
     expect(screen.queryByRole('button', { name: '为此座位生成配对码' })).toBeNull();
     rendered.unmount();
 
-    await renderDetail({
+    renderDetail({
       view: unboundView(),
       window: pairingWindow(),
     });
@@ -397,7 +356,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('换机已认领时要求确认且不提供解除长期绑定', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: boundView({
         status: 'identity-change',
         entry: pairingEntry({
@@ -425,7 +384,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('时间线先显示确认换机和操作人，空历史给出没有绑定记录', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: boundView(),
       history: [
         historyEntry('replace', REPLACE_AT, `${BINDING_ID}:2`, NEXT_ENDPOINT, PREVIOUS_ENDPOINT),
@@ -449,7 +408,7 @@ describe('exam classroom seat detail', () => {
     expect(second.textContent).not.toContain('→');
     rendered.unmount();
 
-    await renderDetail({
+    renderDetail({
       view: boundView(),
       history: [],
     });
@@ -459,7 +418,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('活动引用链接包含标题、未来时段和目标版本', async () => {
-    await renderDetail({
+    renderDetail({
       view: boundView({ references: [futureReference()] }),
     });
 
@@ -470,7 +429,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('禁用座位显示原因、备注和朝向', async () => {
-    await renderDetail({
+    renderDetail({
       view: unboundView({
         operational: operational({
           enabled: false,
@@ -491,7 +450,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('开放认领时把八位配对码显示成四位一组', async () => {
-    const rendered = await renderDetail({
+    const rendered = renderDetail({
       view: unboundView({ entry: pairingEntry({ status: 'open', mode: 'bind' }) }),
       code: PAIRING_CODE,
       window: pairingWindow(),
@@ -502,7 +461,7 @@ describe('exam classroom seat detail', () => {
     expect(screen.getByText(`尾号 ${CODE_HINT}`)).toBeInTheDocument();
     rendered.unmount();
 
-    await renderDetail({
+    renderDetail({
       view: unboundView({ entry: pairingEntry({ status: 'open', mode: 'bind' }) }),
       code: null,
       window: pairingWindow(),
@@ -512,7 +471,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('换机已认领时仍把八位配对码显示成四位一组', async () => {
-    await renderDetail({
+    renderDetail({
       view: boundView({
         status: 'identity-change',
         entry: pairingEntry({
@@ -532,7 +491,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('协议版本为 0 时版本行保留 0，空服务版本显示未知', async () => {
-    const zeroProtocol = await renderDetail({
+    const zeroProtocol = renderDetail({
       view: boundView({
         preflight: preflightItem({ protocolVersion: 0 }),
       }),
@@ -541,7 +500,7 @@ describe('exam classroom seat detail', () => {
     expect(descriptionDetail('版本').textContent).toBe('Service 0.4.1 · 协议 0 · 凭据 active');
     zeroProtocol.unmount();
 
-    await renderDetail({
+    renderDetail({
       view: boundView({
         preflight: preflightItem({ serviceVersion: '' }),
       }),
@@ -553,7 +512,7 @@ describe('exam classroom seat detail', () => {
   it('进行中的活动引用显示进行中和起止时间', async () => {
     const reference = futureReference();
     reference.eventState = 'active';
-    await renderDetail({
+    renderDetail({
       view: boundView({ references: [reference] }),
     });
 
@@ -563,7 +522,7 @@ describe('exam classroom seat detail', () => {
   });
 
   it('解除绑定的历史只显示换下的原终端', async () => {
-    await renderDetail({
+    renderDetail({
       view: boundView(),
       history: [
         historyEntry('unbind', REPLACE_AT, `${BINDING_ID}:3`, NEXT_ENDPOINT, PREVIOUS_ENDPOINT),

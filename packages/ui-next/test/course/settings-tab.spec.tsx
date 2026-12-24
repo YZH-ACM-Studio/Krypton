@@ -1,14 +1,10 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { CourseEditorPageData } from '../../src/pages/course/workbench/model.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import type { CourseEditorPageData } from '@/pages/course/workbench/model';
+import { CourseSettingsTab } from '@/pages/course/workbench/settings-tab';
 
-// A static import fails collection while settings-tab.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/course/workbench/settings-tab.tsx');
-
-const TAB_SOURCE = 'src/pages/course/workbench/settings-tab.tsx';
 const COURSE_ID = '64b7c3a2e4b0f96d1a2c3d4e';
 const COURSE_TITLE = '线性代数';
 const COURSE_TERM = '2026 春';
@@ -23,13 +19,6 @@ const COPIED_COURSE_ID = '64b7c3a2e4b0f96d1a2c3d99';
 const SAVE_FIRST = '请先保存课程修改';
 const PANEL_TITLES = ['基本信息', '协作者', '真实性训练策略', '课件', '复制课程', '危险操作'] as const;
 
-interface CourseTabProps {
-  data: CourseEditorPageData;
-  dirty?: boolean;
-  onDirty(): void;
-  active: boolean;
-}
-
 interface RecordedCall {
   method: string;
   pathname: string;
@@ -42,39 +31,6 @@ function dueAtInputValue(raw: string): string {
   const date = new Date(raw);
   const pad = (value: number) => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function isReactComponent(value: unknown): boolean {
-  if (typeof value === 'function') return true;
-  if (typeof value !== 'object' || value === null) return false;
-  return Reflect.get(value, '$$typeof') === Symbol.for('react.memo');
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(isReactComponent(value), key).toBe(true);
-  if (!isReactComponent(value)) throw new TypeError(`${key} must be a React component`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (key.endsWith(TAB_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadCourseSettingsTab(): Promise<ComponentType<CourseTabProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('settings tab module must be an object');
-  return asComponent<CourseTabProps>(readField(imported, 'CourseSettingsTab'), 'CourseSettingsTab');
 }
 
 function requestUrl(input: RequestInfo | URL): URL {
@@ -248,8 +204,7 @@ function isDisabled(element: HTMLElement): boolean {
   return element.hasAttribute('disabled') || (element instanceof HTMLButtonElement && element.disabled);
 }
 
-async function renderSettings(data: CourseEditorPageData, options?: { dirty?: boolean; active?: boolean }) {
-  const Tab = await loadCourseSettingsTab();
+function renderSettings(data: CourseEditorPageData, options?: { dirty?: boolean; active?: boolean }) {
   const calls = installFetch();
   const user = userEvent.setup();
   const view = render(
@@ -260,11 +215,11 @@ async function renderSettings(data: CourseEditorPageData, options?: { dirty?: bo
         action={courseId(data) ? `/course/${courseId(data)}/edit` : '/course/create'}
         onSubmit={(event) => event.preventDefault()}
       >
-        <Tab data={data} dirty={options?.dirty} onDirty={() => undefined} active={options?.active ?? true} />
+        <CourseSettingsTab data={data} dirty={options?.dirty} onDirty={() => undefined} active={options?.active ?? true} />
       </form>
     </BootstrapProvider>,
   );
-  return { user, calls, view, Tab };
+  return { user, calls, view };
 }
 
 async function flushEffects(): Promise<void> {
@@ -286,8 +241,8 @@ afterEach(() => {
 });
 
 describe('course settings tab', () => {
-  it('puts title, term, courseVideoDueAt and content in the main form', async () => {
-    await renderSettings(savedCourse());
+  it('puts title, term, courseVideoDueAt and content in the main form', () => {
+    renderSettings(savedCourse());
     const form = mainForm();
     const body = new FormData(form);
     const dueInput = form.querySelector('input[name="courseVideoDueAt"]');
@@ -317,7 +272,7 @@ describe('course settings tab', () => {
   });
 
   it('posts operation=copy when 复制为新课程 is clicked', async () => {
-    const { user, calls } = await renderSettings(savedCourse());
+    const { user, calls } = renderSettings(savedCourse());
 
     expect(screen.getByText(COPY_NOTE)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '复制为新课程' }));
@@ -335,7 +290,7 @@ describe('course settings tab', () => {
   });
 
   it('does not copy after the title changes and shows 请先保存课程修改', async () => {
-    const { user, calls } = await renderSettings(savedCourse());
+    const { user, calls } = renderSettings(savedCourse());
     const titleInput = mainForm().querySelector('input[name="title"]');
     if (!(titleInput instanceof HTMLInputElement)) throw new TypeError('missing title');
 
@@ -355,7 +310,7 @@ describe('course settings tab', () => {
 
   it('keeps deletion outside the main form and submits it after confirmation', async () => {
     const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => undefined);
-    const { user } = await renderSettings(savedCourse());
+    const { user } = renderSettings(savedCourse());
     const form = mainForm();
     const deleteForms = formsWithOperation('delete');
     const deleteForm = deleteForms[0];
@@ -388,14 +343,14 @@ describe('course settings tab', () => {
   });
 
   it('shows the integrity policy only for a saved course', async () => {
-    const saved = await renderSettings(savedCourse());
+    const saved = renderSettings(savedCourse());
     expect(screen.getByRole('heading', { name: '真实性训练策略' })).toBeInTheDocument();
     await waitFor(() => {
       expect(saved.calls.some((call) => call.method === 'GET' && call.pathname === `/practice-integrity/course/${COURSE_ID}`)).toBe(true);
     });
 
     cleanup();
-    const unsaved = await renderSettings(unsavedCourse());
+    const unsaved = renderSettings(unsavedCourse());
     await flushEffects();
     expect(screen.queryByRole('heading', { name: '真实性训练策略' })).toBeNull();
     expect(screen.queryByText('禁止粘贴或拖入外部代码')).toBeNull();
@@ -403,11 +358,10 @@ describe('course settings tab', () => {
   });
 
   it('uses parent-provided dirty state without FormData scans and memoizes the tab', async () => {
-    const Tab = await loadCourseSettingsTab();
-    expect(Reflect.get(Tab, '$$typeof')).toBe(Symbol.for('react.memo'));
+    expect(Reflect.get(CourseSettingsTab, '$$typeof')).toBe(Symbol.for('react.memo'));
 
     const FormDataSpy = vi.spyOn(globalThis, 'FormData');
-    const { user, calls } = await renderSettings(savedCourse(), { dirty: true, active: true });
+    const { user, calls } = renderSettings(savedCourse(), { dirty: true, active: true });
     expect(FormDataSpy).not.toHaveBeenCalled();
     expect(showsSaveFirst()).toBe(true);
 

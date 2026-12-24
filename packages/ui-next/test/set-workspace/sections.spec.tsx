@@ -1,19 +1,22 @@
-// A static import fails collection while src/pages/set-workspace/sections.tsx is absent.
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Profiler, type ReactElement } from 'react';
+import { Profiler, type ComponentType } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import {
+  ClarifySection,
+  NoticeSection,
+  PrintSection,
+  RankingSection,
+  RecordsSection,
+} from '@/pages/set-workspace/sections';
 import type {
   SetWorkspace, WsAnnouncement, WsClarification, WsGroup, WsUrls,
-} from '../../src/pages/set-workspace/model.ts';
+} from '@/pages/set-workspace/model';
 
 process.env.TZ = 'Asia/Shanghai';
-
-const sectionLoaders = import.meta.glob('../../src/pages/set-workspace/sections.tsx');
-const SECTION_SOURCE = 'src/pages/set-workspace/sections.tsx';
 
 const TID = '64b8000000000000000000a1';
 const UID = 7;
@@ -49,16 +52,7 @@ const DETAIL_URL = `/record/__RID__?tid=${TID}`;
 if (RECORD_ID.length !== 24) throw new Error(`record id length ${RECORD_ID.length}`);
 
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-interface SectionProps { ws: SetWorkspace }
-type SectionComponent = (props: SectionProps) => ReactElement;
-
-interface WorkspaceSections {
-  RecordsSection: SectionComponent;
-  RankingSection: SectionComponent;
-  NoticeSection: SectionComponent;
-  ClarifySection: SectionComponent;
-  PrintSection: SectionComponent;
-}
+type SectionComponent = ComponentType<{ ws: SetWorkspace }>;
 
 interface ScoreboardPart {
   value: string | number;
@@ -83,47 +77,6 @@ interface ScoreboardCell {
   score?: number;
   /** 0–100 from annotateScoreboardPercentages. 100 is full marks even when the shown value is 15. */
   scorePercentage?: number;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-function readComponent(imported: object, name: keyof WorkspaceSections): SectionComponent {
-  const component = readField(imported, name);
-  expect(typeof component, name).toBe('function');
-  if (typeof component !== 'function') throw new TypeError(`${name} must be a function`);
-  return component as SectionComponent;
-}
-
-async function loadSections(): Promise<WorkspaceSections> {
-  const imported = await loadModule(sectionLoaders, SECTION_SOURCE);
-  return {
-    RecordsSection: readComponent(imported, 'RecordsSection'),
-    RankingSection: readComponent(imported, 'RankingSection'),
-    NoticeSection: readComponent(imported, 'NoticeSection'),
-    ClarifySection: readComponent(imported, 'ClarifySection'),
-    PrintSection: readComponent(imported, 'PrintSection'),
-  };
 }
 
 function requestUrl(input: unknown): URL {
@@ -826,8 +779,7 @@ describe('set workspace sections', () => {
   });
 
   it('renders safe configured record fields without inventing a missing verdict or reapplying the current round policy', async () => {
-    const { RecordsSection } = await loadSections();
-    const record = recordDocument();
+      const record = recordDocument();
     delete record.status;
     installFetch(() => jsonResponse(recordsPayload([record])));
     const fillGroup = programmingGroup();
@@ -845,8 +797,7 @@ describe('set workspace sections', () => {
 
   it('restores a participant and date filters from the workspace URL and keeps them on page links', async () => {
     window.history.replaceState(null, '', `/contest/${TID}?section=records&uidOrName=8&pid=${RECORD_PID}&status=1&lang=cc.cc17&from=2026-10-01&to=2026-10-31`);
-    const { RecordsSection } = await loadSections();
-    const fetchMock = installFetch(() => jsonResponse({ ...recordsPayload([recordDocument()]), udict: { [UID]: { uname: '张三' } }, langs: { 'cc.cc17': { display: 'C++17' } } }));
+      const fetchMock = installFetch(() => jsonResponse({ ...recordsPayload([recordDocument()]), udict: { [UID]: { uname: '张三' } }, langs: { 'cc.cc17': { display: 'C++17' } } }));
     renderSection(RecordsSection, workspace({ groups: [programmingGroup()] }));
     await screen.findByRole('row', { name: new RegExp(RECORD_TITLE) });
     const request = new URL(requestKey(fetchMock.mock.calls[0][0]), window.location.origin);
@@ -864,16 +815,14 @@ describe('set workspace sections', () => {
   });
 
   it('links a browser ranking participant to filtered workspace submissions', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch(() => jsonResponse(acmBoard()));
+      installFetch(() => jsonResponse(acmBoard()));
     renderSection(RankingSection, rankingContest());
     const participant = await screen.findByRole('link', { name: '陈思远' });
     expect(participant).toHaveAttribute('href', `/contest/${TID}?section=records&uidOrName=8`);
   });
 
   it('renders a browser record with its problem label and a detail link', async () => {
-    const { RecordsSection } = await loadSections();
-    const fetchMock = installFetch((url) => {
+      const fetchMock = installFetch((url) => {
       if (`${url.pathname}${url.search}` === RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -894,8 +843,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows an empty records message when the student has no submissions', async () => {
-    const { RecordsSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RECORDS_URL) return jsonResponse(recordsPayload([]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -908,8 +856,7 @@ describe('set workspace sections', () => {
   it('links record rows to exam-mode detail in client mode', async () => {
     const EXAM_RECORDS_URL = `/exam-mode/${TID}/record`;
     const EXAM_DETAIL_URL = `/exam-mode/${TID}/record/__RID__`;
-    const { RecordsSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === EXAM_RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -930,8 +877,7 @@ describe('set workspace sections', () => {
   });
 
   it('hides the verdict and the record link when a paper keeps results private', async () => {
-    const { RecordsSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -965,8 +911,7 @@ describe('set workspace sections', () => {
   });
 
   it('links a programming record when a paper hides objective verdicts', async () => {
-    const { RecordsSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RECORDS_URL) return jsonResponse(recordsPayload([recordDocument()]));
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -984,8 +929,7 @@ describe('set workspace sections', () => {
   });
 
   it('renders a projected record that omits status and score', async () => {
-    const { RecordsSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RECORDS_URL) {
         return jsonResponse(recordsPayload([{ _id: RECORD_ID, pid: RECORD_PID }]));
       }
@@ -1008,8 +952,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows the ranking empty state without requesting a board', async () => {
-    const { RankingSection } = await loadSections();
-    const fetchMock = installFetch(() => hydroError('不应该请求排名。', 404));
+      const fetchMock = installFetch(() => hydroError('不应该请求排名。', 404));
     const view = renderSection(RankingSection, workspace({
       kind: 'paper',
       flavor: 'paper',
@@ -1022,8 +965,7 @@ describe('set workspace sections', () => {
   });
 
   it('keeps ranking order, highlights the current user, and shows a locked board', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse({ ...acmBoard(), pdict: { 1001: { nAccept: 1, nSubmit: 3 } } });
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1055,8 +997,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows student id and name on a teacher ranking', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) {
         return jsonResponse({
           ...acmBoard(),
@@ -1081,8 +1022,7 @@ describe('set workspace sections', () => {
   });
 
   it('renders a non-acm board with a total score column', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(ioiBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1103,8 +1043,7 @@ describe('set workspace sections', () => {
   });
 
   it('renders frozen pending cells as question marks and keeps a check mark', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(frozenBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1148,8 +1087,7 @@ describe('set workspace sections', () => {
   });
 
   it('colors a 15 point full score as success and a half score as warning', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(percentageBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1171,8 +1109,7 @@ describe('set workspace sections', () => {
   });
 
   it('highlights a team row when the signed-in student is a member', async () => {
-    const { RankingSection } = await loadSections();
-    const payload = teamBoard();
+      const payload = teamBoard();
     expect(Object.hasOwn(payload, 'currentUserId')).toBe(false);
     installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(payload);
@@ -1200,8 +1137,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows both scores separated by a slash in an oi records cell', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(oiRecordsBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1221,8 +1157,7 @@ describe('set workspace sections', () => {
   });
 
   it.each(['homework', 'paper'] as const)('shows ACM ranking for a configured %s', async (kind) => {
-    const { RankingSection } = await loadSections();
-    installFetch(() => jsonResponse(acmBoard()));
+      installFetch(() => jsonResponse(acmBoard()));
     const view = renderSection(RankingSection, rankingContest({ kind, flavor: kind, codePolicy: 'acm' }));
     await screen.findByRole('columnheader', { name: '名次' });
     const text = rankingText(view.container);
@@ -1232,8 +1167,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows X/Y in the workspace and excludes practice-only rows from the formal participant count', async () => {
-    const { RankingSection } = await loadSections();
-    const header = [{ type: 'rank', value: '名次' }, { type: 'user', value: '选手' }, { type: 'total_score', value: '总分' }, { type: 'problem', raw: 1001, value: 'A' }];
+      const header = [{ type: 'rank', value: '名次' }, { type: 'user', value: '选手' }, { type: 'total_score', value: '总分' }, { type: 'problem', raw: 1001, value: 'A' }];
     const student = [{ type: 'rank', value: 1 }, { type: 'user', raw: UID, value: '张三' }, { type: 'total_score', value: 60 },
       { type: 'record', value: '60', practice: { formal: 60, best: 80, pending: false } }];
     const missed = [{ type: 'rank', value: '' }, { type: 'user', raw: 8, value: '陈思远', practiceOnly: true }, { type: 'total_score', value: '' },
@@ -1248,8 +1182,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows the signed-in acm rank, solved count, penalty, and frozen badge', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1273,8 +1206,7 @@ describe('set workspace sections', () => {
   });
 
   it('hides personal rank when the viewer is absent and still offers search and refresh', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(ioiBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1293,8 +1225,7 @@ describe('set workspace sections', () => {
   });
 
   it('filters ranking rows by name without changing the rank text', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1320,8 +1251,7 @@ describe('set workspace sections', () => {
   });
 
   it('requests the ranking url again and marks refresh as loading', async () => {
-    const { RankingSection } = await loadSections();
-    const pending = deferredResponse();
+      const pending = deferredResponse();
     let calls = 0;
     installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) {
@@ -1345,8 +1275,7 @@ describe('set workspace sections', () => {
   });
 
   it('places unpublished ranking inside a padded sunken panel', async () => {
-    const { RankingSection } = await loadSections();
-    const fetchMock = installFetch(() => hydroError('不应该请求排名。', 404));
+      const fetchMock = installFetch(() => hydroError('不应该请求排名。', 404));
     const view = renderSection(RankingSection, workspace({
       kind: 'paper',
       flavor: 'paper',
@@ -1362,8 +1291,7 @@ describe('set workspace sections', () => {
   });
 
   it('wraps a ranking load failure in a bordered panel', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return hydroError('排名暂时不可用。', 500);
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1377,8 +1305,7 @@ describe('set workspace sections', () => {
   });
 
   it('wraps an empty ranking board in a bordered panel', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse({ rows: [], currentUserId: UID });
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1390,8 +1317,7 @@ describe('set workspace sections', () => {
   });
 
   it('shows a score without a full mark when the full mark is unknown', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(scoreSelfBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1410,8 +1336,7 @@ describe('set workspace sections', () => {
   });
 
   it('scrolls the signed-in row to the center', async () => {
-    const { RankingSection } = await loadSections();
-    installFetch((url) => {
+      installFetch((url) => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1433,8 +1358,7 @@ describe('set workspace sections', () => {
   it('pins an aria-hidden copy while the signed-in row is outside the viewport', async () => {
     const restore = installVisibilityObserver();
     try {
-      const { RankingSection } = await loadSections();
-      installFetch((url) => {
+          installFetch((url) => {
         if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
         return hydroError(`未知请求 ${url.pathname}`, 404);
       });
@@ -1472,8 +1396,7 @@ describe('set workspace sections', () => {
       value: undefined,
     });
     try {
-      const { RankingSection } = await loadSections();
-      installFetch((url) => {
+          installFetch((url) => {
         if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
         return hydroError(`未知请求 ${url.pathname}`, 404);
       });
@@ -1490,8 +1413,7 @@ describe('set workspace sections', () => {
   });
 
   it('renders announcements and stores the latest notice time', async () => {
-    const { NoticeSection } = await loadSections();
-    const view = renderSection(NoticeSection, workspace({
+      const view = renderSection(NoticeSection, workspace({
       kind: 'paper',
       flavor: 'paper',
       announcements: announcements(),
@@ -1511,15 +1433,13 @@ describe('set workspace sections', () => {
   });
 
   it('shows an empty notice message when there are no announcements', async () => {
-    const { NoticeSection } = await loadSections();
-    const view = renderSection(NoticeSection, workspace({ announcements: [] }));
+      const view = renderSection(NoticeSection, workspace({ announcements: [] }));
     expect(screen.getByText('还没有公告')).toBeInTheDocument();
     expectFrame(view.container);
   });
 
   it('lists a clarification and posts the existing clarification fields', async () => {
-    const { ClarifySection } = await loadSections();
-    const fetchMock = installFetch((url, init) => {
+      const fetchMock = installFetch((url, init) => {
       if (init?.method === 'POST' && `${url.pathname}${url.search}` === CLARIFY_URL) return jsonResponse({ ok: true });
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
@@ -1565,8 +1485,7 @@ describe('set workspace sections', () => {
   });
 
   it('hides the ask button when clarification is closed', async () => {
-    const { ClarifySection } = await loadSections();
-    renderSection(ClarifySection, workspace({
+      renderSection(ClarifySection, workspace({
       clarifications: clarifications(),
       urls: urls({ clarify: null }),
     }));
@@ -1576,8 +1495,7 @@ describe('set workspace sections', () => {
   });
 
   it('links print to the existing print page', async () => {
-    const { PrintSection } = await loadSections();
-    const view = renderSection(PrintSection, workspace({
+      const view = renderSection(PrintSection, workspace({
       mode: 'client',
       urls: urls({ print: PRINT_URL, overview: `/exam-mode/${TID}`, back: null }),
     }));
@@ -1589,8 +1507,7 @@ describe('set workspace sections', () => {
   });
 
   it('hides the own-only user filter input in RecordsSection when practice mode is active', async () => {
-    const { RecordsSection } = await loadSections();
-    installFetch(() => jsonResponse(recordsPayload([recordDocument()])));
+      installFetch(() => jsonResponse(recordsPayload([recordDocument()])));
 
     const formalView = renderSection(RecordsSection, workspace({ groups: [programmingGroup()] }));
     expect(screen.getByLabelText('用户')).toBeInTheDocument();
@@ -1610,8 +1527,7 @@ describe('set workspace sections', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       vi.setSystemTime(Date.parse(GENERATED_AT));
-      const { RankingSection } = await loadSections();
-      installFetch((url) => {
+          installFetch((url) => {
         if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(acmBoard());
         return hydroError(`未知请求 ${url.pathname}`, 404);
       });

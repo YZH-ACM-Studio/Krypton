@@ -1,20 +1,18 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import {
   formatDate,
   type SeatDisabledReason,
   type SeatFacing,
   type SeatOperationalEntry,
   type SeatOperationalProfile,
-} from '../../src/pages/exam-classroom/model.ts';
-
-// A static import fails collection while operational-panel.tsx is absent.
-const panelLoaders = import.meta.glob('../../src/pages/exam-classroom/operational-panel.tsx');
+} from '@/pages/exam-classroom/model';
+import { OperationalPanel } from '@/pages/exam-classroom/operational-panel';
+import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const SOURCE = 'src/pages/exam-classroom/operational-panel.tsx';
@@ -27,27 +25,7 @@ const NOTE_LABEL = '禁用备注（可选）';
 const FACING_NAMES = ['未设置', '上', '右', '下', '左'] as const;
 const REASON_NAMES = ['电脑故障', '客户端不兼容', '实体座位不可用', '人工保留'] as const;
 
-interface OperationalPanelProps {
-  profile: SeatOperationalProfile;
-  selectedSeatIds: Set<string>;
-  visibleSeatIds: string[];
-  busy: boolean;
-  disabledReason: SeatDisabledReason;
-  note: string;
-  displayName: (uid: number | null | undefined) => string;
-  onDisabledReasonChange: (reason: SeatDisabledReason) => void;
-  onNoteChange: (note: string) => void;
-  onSelectVisible: () => void;
-  onClear: () => void;
-  onFacing: (facing: SeatFacing) => void;
-  onDisable: () => void;
-  onRestore: () => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
+type OperationalPanelProps = ComponentProps<typeof OperationalPanel>;
 
 function entry(sourceSeatId: string, enabled = true): SeatOperationalEntry {
   return {
@@ -104,30 +82,10 @@ function createProps(overrides: Partial<OperationalPanelProps> = {}): Operationa
   };
 }
 
-function panelLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(panelLoaders)) {
-    if (key.endsWith(SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadOperationalPanel(): Promise<ComponentType<OperationalPanelProps>> {
-  const load = panelLoader();
-  expect(typeof load, SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('operational panel module must be an object');
-  const value = readField(imported, 'OperationalPanel');
-  expect(typeof value, 'OperationalPanel').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('OperationalPanel must be a function');
-  return value as ComponentType<OperationalPanelProps>;
-}
-
-async function renderPanel(overrides: Partial<OperationalPanelProps> = {}) {
-  const OperationalPanel = await loadOperationalPanel();
+function renderPanel(overrides: Partial<OperationalPanelProps> = {}) {
   const props = createProps(overrides);
   const view = render(<OperationalPanel {...props} />);
-  return { OperationalPanel, props, ...view };
+  return { props, ...view };
 }
 
 function facingField(): HTMLElement {
@@ -155,7 +113,7 @@ function expectExplicitVariants(): void {
 describe('exam classroom operational panel', () => {
   it('已选两个座位时显示已选文案，并且禁用所选可用', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel();
+    const { props } = renderPanel();
     const count = screen.getByText('2', { selector: 'span' });
     const selected = screen.getByText('已选 2 个座位');
 
@@ -172,7 +130,7 @@ describe('exam classroom operational panel', () => {
 
   it('没有选中座位时朝向分组和清空选择不可用', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel({
+    const { props } = renderPanel({
       selectedSeatIds: new Set<string>(),
       visibleSeatIds: ['seat-1', 'seat-2'],
     });
@@ -196,7 +154,7 @@ describe('exam classroom operational panel', () => {
 
   it('点击左只调用一次 onFacing', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel();
+    const { props } = renderPanel();
     const fieldset = facingField();
     const names = within(fieldset).getAllByRole('button').map((button) => button.textContent?.trim() ?? '');
 
@@ -219,7 +177,7 @@ describe('exam classroom operational panel', () => {
 
   it('每个朝向按钮把自身方向交给 onFacing', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel();
+    const { props } = renderPanel();
     const expected: Array<readonly [string, SeatFacing]> = [
       ['未设置', 'unset'],
       ['上', 'up'],
@@ -237,7 +195,7 @@ describe('exam classroom operational panel', () => {
 
   it('选择客户端不兼容并把备注交给 onNoteChange', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel({ note: '已有备注' });
+    const { props } = renderPanel({ note: '已有备注' });
     const note = screen.getByRole('textbox', { name: NOTE_LABEL });
     const reason = screen.getByRole('combobox', { name: '禁用原因' });
 
@@ -259,7 +217,7 @@ describe('exam classroom operational panel', () => {
 
   it('四个禁用原因都按原值交给 onDisabledReasonChange', async () => {
     const user = userEvent.setup();
-    const { OperationalPanel, props, rerender } = await renderPanel({ disabledReason: 'manual_reserve' });
+    const { props, rerender } = renderPanel({ disabledReason: 'manual_reserve' });
     const cases: Array<readonly [string, SeatDisabledReason]> = [
       ['电脑故障', 'computer_failure'],
       ['客户端不兼容', 'client_incompatible'],
@@ -277,7 +235,7 @@ describe('exam classroom operational panel', () => {
   });
 
   it('备注把输入原文交给 onNoteChange', async () => {
-    const { props } = await renderPanel();
+    const { props } = renderPanel();
     fireEvent.change(screen.getByRole('textbox', { name: NOTE_LABEL }), { target: { value: '  无法开机  ' } });
     expect(props.onNoteChange).toHaveBeenCalledTimes(1);
     expect(props.onNoteChange).toHaveBeenCalledWith('  无法开机  ');
@@ -288,7 +246,7 @@ describe('exam classroom operational panel', () => {
     const enabledOnly = profile({
       entries: [entry('seat-1'), entry('seat-2'), entry('seat-3', false)],
     });
-    const { OperationalPanel, props, rerender } = await renderPanel({
+    const { props, rerender } = renderPanel({
       profile: enabledOnly,
       selectedSeatIds: new Set(['seat-1', 'seat-2']),
     });
@@ -310,7 +268,7 @@ describe('exam classroom operational panel', () => {
 
   it('版本行在未持久化和已保存时使用规定的片段', async () => {
     const displayName = vi.fn<(uid: number | null | undefined) => string>(teacherName);
-    const { OperationalPanel, props, rerender } = await renderPanel({ displayName });
+    const { props, rerender } = renderPanel({ displayName });
     const line = versionLine();
 
     expect(line).toHaveClass('font-mono', 'text-2xs', 'text-fg-subtle');
@@ -383,7 +341,7 @@ describe('exam classroom operational panel', () => {
 
   it('未持久化配置即使有创建时间也显示默认值', async () => {
     const displayName = vi.fn<(uid: number | null | undefined) => string>(teacherName);
-    await renderPanel({
+    renderPanel({
       displayName,
       profile: profile({
         revision: 1,
@@ -402,7 +360,7 @@ describe('exam classroom operational panel', () => {
 
   it('面板标题、提示和按钮变体按运行配置规格渲染，且没有完成按钮', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel();
+    const { props } = renderPanel();
     const title = screen.getByRole('heading', { level: 3, name: PANEL_TITLE });
     const description = screen.getByText(PANEL_DESCRIPTION);
     const hint = screen.getByText(SELECT_HINT);
@@ -440,7 +398,7 @@ describe('exam classroom operational panel', () => {
     const disabledSeat = profile({
       entries: [entry('seat-1', false), entry('seat-2')],
     });
-    const { OperationalPanel, props, rerender } = await renderPanel({
+    const { props, rerender } = renderPanel({
       profile: disabledSeat,
       selectedSeatIds: new Set(['seat-1', 'seat-2']),
       visibleSeatIds: [],
@@ -469,7 +427,7 @@ describe('exam classroom operational panel', () => {
 
   it('当前结果只有一个座位时仍可选择', async () => {
     const user = userEvent.setup();
-    const { props } = await renderPanel({ visibleSeatIds: ['seat-1'], busy: false });
+    const { props } = renderPanel({ visibleSeatIds: ['seat-1'], busy: false });
     const button = screen.getByRole('button', { name: '选择当前结果' });
 
     expect(button).toBeEnabled();
@@ -482,7 +440,7 @@ describe('exam classroom operational panel', () => {
     expect(existsSync(sourcePath), sourcePath).toBe(true);
     expect(readFileSync(sourcePath, 'utf8')).not.toContain('violet');
 
-    const { container } = await renderPanel();
+    const { container } = renderPanel();
     const classes = [container.getAttribute('class') ?? ''];
     for (const node of container.querySelectorAll('*')) classes.push(node.getAttribute('class') ?? '');
     expect(classes.join('\n')).not.toContain('violet');

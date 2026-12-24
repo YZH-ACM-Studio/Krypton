@@ -1,52 +1,20 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import {
   formatDate,
   parsePairingWindow,
   type PairingWindow,
-} from '../../src/pages/exam-classroom/model.ts';
-
-// A static import fails collection while pairing-card.tsx is absent.
-const pairingCardLoaders = import.meta.glob('../../src/pages/exam-classroom/pairing-card.tsx');
+} from '@/pages/exam-classroom/model';
+import { PairingCard, RecentActionNotice } from '@/pages/exam-classroom/pairing-card';
+import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const PAIRING_CARD_SOURCE = 'src/pages/exam-classroom/pairing-card.tsx';
 const CREATED_AT = '2026-08-11T00:00:00.000Z';
 const NOW = Date.parse(CREATED_AT);
-
-interface PairingCardProps {
-  window: PairingWindow;
-  completed: boolean;
-  now: number;
-  busy: boolean;
-  recentSeatId: string | null;
-  displayName: (uid: number | null | undefined) => string;
-  onClose: () => void;
-  onLocateRecent: () => void;
-}
-
-interface RevokeTarget {
-  endpointId: string;
-  seatLabel: string;
-}
-
-interface RecentActionNoticeProps {
-  undoSeatLabel: string | null;
-  revoke: RevokeTarget | null;
-  busy: boolean;
-  onUndo: () => void;
-  onRevoke: () => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
 
 function displayName(uid: number | null | undefined): string {
   if (uid == null) return '—';
@@ -96,35 +64,6 @@ function roundedValueNow(node: HTMLElement): number {
   return Math.round(Number(raw));
 }
 
-function pairingLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pairingCardLoaders)) {
-    if (key.endsWith(PAIRING_CARD_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadPairingModule(): Promise<{
-  PairingCard: ComponentType<PairingCardProps>;
-  RecentActionNotice: ComponentType<RecentActionNoticeProps>;
-}> {
-  const load = pairingLoader();
-  expect(typeof load, PAIRING_CARD_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAIRING_CARD_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('pairing card module must be an object');
-  const pairingCard = readField(imported, 'PairingCard');
-  const recentActionNotice = readField(imported, 'RecentActionNotice');
-  expect(typeof pairingCard, 'PairingCard').toBe('function');
-  expect(typeof recentActionNotice, 'RecentActionNotice').toBe('function');
-  if (typeof pairingCard !== 'function' || typeof recentActionNotice !== 'function') {
-    throw new TypeError('pairing card exports must be functions');
-  }
-  return {
-    PairingCard: pairingCard as ComponentType<PairingCardProps>,
-    RecentActionNotice: recentActionNotice as ComponentType<RecentActionNoticeProps>,
-  };
-}
-
 function expectDesignGateClean(): void {
   expectGateClean([PAIRING_CARD_SOURCE]);
 }
@@ -135,7 +74,6 @@ function expectExplicitVariants(): void {
 
 describe('classroom pairing card', () => {
   it('进行中的窗口显示剩余时间、进度和开启人，关闭窗口会通知', async () => {
-    const { PairingCard } = await loadPairingModule();
     const onClose = vi.fn<() => void>();
     const onLocateRecent = vi.fn<() => void>();
     const expiresAt = new Date(NOW + 252_000).toISOString();
@@ -180,7 +118,6 @@ describe('classroom pairing card', () => {
   });
 
   it('完成后改成关闭并继续下一台，且不显示剩余', async () => {
-    const { PairingCard } = await loadPairingModule();
     const onClose = vi.fn<() => void>();
     const expiresAt = new Date(NOW + 252_000).toISOString();
     render(
@@ -214,7 +151,6 @@ describe('classroom pairing card', () => {
   });
 
   it('有最近响应座位时才提供定位，点击后通知', async () => {
-    const { PairingCard } = await loadPairingModule();
     const onClose = vi.fn<() => void>();
     const onLocateRecent = vi.fn<() => void>();
     render(
@@ -243,7 +179,6 @@ describe('classroom pairing card', () => {
   });
 
   it('已取消计入进度，已认领仍算未完成', async () => {
-    const { PairingCard } = await loadPairingModule();
     const expiresAt = new Date(NOW + 252_000).toISOString();
     const { unmount } = render(
       <PairingCard
@@ -279,7 +214,6 @@ describe('classroom pairing card', () => {
   });
 
   it('到期显示已到期，没有座位时进度为零', async () => {
-    const { PairingCard } = await loadPairingModule();
     const { unmount } = render(
       <PairingCard
         window={pairingWindow(['open'], new Date(NOW - 1000).toISOString())}
@@ -313,7 +247,6 @@ describe('classroom pairing card', () => {
   });
 
   it('没有撤销和吊销时不渲染提示', async () => {
-    const { RecentActionNotice } = await loadPairingModule();
     const { container } = render(
       <RecentActionNotice
         undoSeatLabel={null}
@@ -327,7 +260,6 @@ describe('classroom pairing card', () => {
   });
 
   it('只有换机完成时只提供吊销旧终端', async () => {
-    const { RecentActionNotice } = await loadPairingModule();
     const onUndo = vi.fn<() => void>();
     const onRevoke = vi.fn<() => void>();
     render(
@@ -357,7 +289,6 @@ describe('classroom pairing card', () => {
   });
 
   it('只有刚完成绑定时只提供撤销', async () => {
-    const { RecentActionNotice } = await loadPairingModule();
     const onUndo = vi.fn<() => void>();
     const onRevoke = vi.fn<() => void>();
     render(
@@ -385,7 +316,6 @@ describe('classroom pairing card', () => {
   });
 
   it('绑定和换机同时完成时两句各占一行', async () => {
-    const { RecentActionNotice } = await loadPairingModule();
     const onUndo = vi.fn<() => void>();
     const onRevoke = vi.fn<() => void>();
     render(
@@ -413,7 +343,6 @@ describe('classroom pairing card', () => {
   });
 
   it('标题版本号跟随窗口 revision，不写死某一版', async () => {
-    const { PairingCard } = await loadPairingModule();
     render(
       <PairingCard
         window={pairingWindow(['bound', 'open'], new Date(NOW + 252_000).toISOString(), { revision: 8 })}
@@ -431,7 +360,6 @@ describe('classroom pairing card', () => {
   });
 
   it('只有一个已绑定座位时进度是百分之百', async () => {
-    const { PairingCard } = await loadPairingModule();
     render(
       <PairingCard
         window={pairingWindow(['bound'], new Date(NOW + 252_000).toISOString())}
@@ -449,7 +377,6 @@ describe('classroom pairing card', () => {
   });
 
   it('进度值是已绑定加已取消占总数的百分比，不预先取整', async () => {
-    const { PairingCard } = await loadPairingModule();
     render(
       <PairingCard
         window={pairingWindow(['bound', 'cancelled', 'open'], new Date(NOW + 252_000).toISOString())}
@@ -468,7 +395,6 @@ describe('classroom pairing card', () => {
   });
 
   it('配对进度条使用小尺寸', async () => {
-    const { PairingCard } = await loadPairingModule();
     render(
       <PairingCard
         window={pairingWindow(['bound', 'open', 'open'], new Date(NOW + 252_000).toISOString())}
@@ -487,7 +413,6 @@ describe('classroom pairing card', () => {
   });
 
   it('开启人使用调用方按 createdBy 给出的显示名', async () => {
-    const { PairingCard } = await loadPairingModule();
     const opened = formatDate(CREATED_AT).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     render(
       <PairingCard
@@ -506,7 +431,6 @@ describe('classroom pairing card', () => {
   });
 
   it('忙碌时配对和刚完成操作的按钮不可用', async () => {
-    const { PairingCard, RecentActionNotice } = await loadPairingModule();
     const { unmount } = render(
       <PairingCard
         window={pairingWindow(['bound', 'open'], new Date(NOW + 252_000).toISOString())}

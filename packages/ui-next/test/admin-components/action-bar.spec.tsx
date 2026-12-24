@@ -1,37 +1,18 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType, type ReactNode } from 'react';
+import { type ComponentProps } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { ActionBar } from '@/components/admin/action-bar';
 import { expectGateClean } from '../design/helpers.ts';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
-
-// A static import fails collection while action-bar.tsx is absent.
-const actionBarLoaders = import.meta.glob('../../src/components/admin/action-bar.tsx');
 
 const ACTION_BAR_SOURCE = 'src/components/admin/action-bar.tsx';
 const ROOT_CLASS = ['flex', 'flex-wrap', 'items-center', 'gap-2'] as const;
 const STATUS_CLASS = ['inline-flex', 'min-w-0', 'items-center', 'gap-1.5', 'text-xs'] as const;
 const START_CLASS = ['flex', 'flex-wrap', 'items-center', 'gap-2'] as const;
 const END_CLASS = ['flex', 'flex-wrap', 'items-center', 'justify-end', 'gap-2'] as const;
-
-type ActionBarTone = 'neutral' | 'warning' | 'success';
-
-interface ActionBarProps {
-  status?: ReactNode;
-  statusTone?: ActionBarTone;
-  start?: ReactNode;
-  end?: ReactNode;
-  className?: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) {
-    return undefined;
-  }
-  return Reflect.get(record, key) as unknown;
-}
 
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
@@ -133,41 +114,13 @@ function expectDotBeforeText(status: HTMLElement, text: string, toneClass: strin
   expect(position & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 }
 
-function actionBarLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(actionBarLoaders)) {
-    if (key.endsWith(ACTION_BAR_SOURCE)) {
-      return load;
-    }
-  }
-  return undefined;
-}
-
-async function loadActionBar(): Promise<ComponentType<ActionBarProps>> {
-  const load = actionBarLoader();
-  expect(typeof load, ACTION_BAR_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${ACTION_BAR_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('action bar module must be an object');
-  }
-  const value = readField(imported, 'ActionBar');
-  expect(typeof value, 'ActionBar').toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError('ActionBar must be a function');
-  }
-  return value as ComponentType<ActionBarProps>;
-}
-
-async function renderBar(props: ActionBarProps) {
-  const ActionBar = await loadActionBar();
+function renderBar(props: ComponentProps<typeof ActionBar>) {
   return render(<ActionBar {...props} />);
 }
 
 describe('action bar', () => {
-  it('shows warning status text, warning color, and a status dot', async () => {
-    const view = await renderBar({ status: '有未保存修改', statusTone: 'warning' });
+  it('shows warning status text, warning color, and a status dot', () => {
+    const view = renderBar({ status: '有未保存修改', statusTone: 'warning' });
     const root = barRoot(view.container);
 
     expect(root).toHaveAttribute('data-tone', 'warning');
@@ -175,8 +128,8 @@ describe('action bar', () => {
     expectDotBeforeText(status, '有未保存修改', 'bg-warning');
   });
 
-  it('places the spacer before the end container when only end is set', async () => {
-    const view = await renderBar({ end: <button>保存</button> });
+  it('places the spacer before the end container when only end is set', () => {
+    const view = renderBar({ end: <button>保存</button> });
     const root = barRoot(view.container);
     const children = elementChildren(root);
 
@@ -189,8 +142,8 @@ describe('action bar', () => {
     expect(end.contains(screen.getByRole('button', { name: '保存' }))).toBe(true);
   });
 
-  it('renders the start button before the end button', async () => {
-    const view = await renderBar({
+  it('renders the start button before the end button', () => {
+    const view = renderBar({
       start: <button>启动</button>,
       end: <button>停止</button>,
     });
@@ -213,8 +166,8 @@ describe('action bar', () => {
     expect(end.contains(endButton)).toBe(true);
   });
 
-  it('defaults an omitted tone to neutral subtle text without a dot', async () => {
-    const view = await renderBar({ status: '尚未发布' });
+  it('defaults an omitted tone to neutral subtle text without a dot', () => {
+    const view = renderBar({ status: '尚未发布' });
     const root = barRoot(view.container);
 
     expect(root).toHaveAttribute('data-tone', 'neutral');
@@ -233,8 +186,8 @@ describe('action bar', () => {
     expectGateClean([ACTION_BAR_SOURCE]);
   });
 
-  it('still renders the root and spacer when every prop is empty', async () => {
-    const view = await renderBar({});
+  it('still renders the root and spacer when every prop is empty', () => {
+    const view = renderBar({});
     const root = barRoot(view.container);
     const children = elementChildren(root);
 
@@ -245,8 +198,8 @@ describe('action bar', () => {
     expectSpacer(childAt(children, 0));
   });
 
-  it('uses success color and a success dot ahead of the status text', async () => {
-    const view = await renderBar({ status: '已保存', statusTone: 'success' });
+  it('uses success color and a success dot ahead of the status text', () => {
+    const view = renderBar({ status: '已保存', statusTone: 'success' });
     const root = barRoot(view.container);
 
     expect(root).toHaveAttribute('data-tone', 'success');
@@ -254,8 +207,8 @@ describe('action bar', () => {
     expectDotBeforeText(status, '已保存', 'bg-success');
   });
 
-  it('omits the end container when end is empty', async () => {
-    const view = await renderBar({ start: <button>启动</button> });
+  it('omits the end container when end is empty', () => {
+    const view = renderBar({ start: <button>启动</button> });
     const root = barRoot(view.container);
     const children = elementChildren(root);
     const start = childAt(children, 0);
@@ -269,8 +222,8 @@ describe('action bar', () => {
     expect(classTokens(start)).not.toContain('justify-end');
   });
 
-  it('orders status, then start, then the spacer, then end', async () => {
-    const view = await renderBar({
+  it('orders status, then start, then the spacer, then end', () => {
+    const view = renderBar({
       status: '有未保存修改',
       statusTone: 'warning',
       start: <button>预检</button>,
@@ -288,8 +241,8 @@ describe('action bar', () => {
     expectDotBeforeText(status, '有未保存修改', 'bg-warning');
   });
 
-  it('keeps the root layout classes when a layout className is passed', async () => {
-    const view = await renderBar({ className: 'w-full' });
+  it('keeps the root layout classes when a layout className is passed', () => {
+    const view = renderBar({ className: 'w-full' });
     const root = barRoot(view.container);
 
     expect(classTokens(root)).toContain('w-full');

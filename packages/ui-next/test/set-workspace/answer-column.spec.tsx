@@ -1,9 +1,9 @@
-// A static import fails collection while src/pages/set-workspace/answer-column.tsx is absent.
 import type { ProblemKind } from '@hydrooj/common';
 import { act, cleanup, render } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AnswerChips, AnswerColumn, type AnswerColumnProps } from '@/pages/set-workspace/answer-column';
 import {
   cellClass,
   sectionHref,
@@ -13,75 +13,14 @@ import {
   type WsDraft,
   type WsGroup,
   type WsItem,
-} from '../../src/pages/set-workspace/model.ts';
+} from '@/pages/set-workspace/model';
 
-const columnLoaders = import.meta.glob('../../src/pages/set-workspace/answer-column.tsx');
-
-const COLUMN_SOURCE = 'src/pages/set-workspace/answer-column.tsx';
 const TID = '64b8000000000000000000a1';
 const CELL_SHAPE = ['h-8', 'rounded-sm', 'font-mono', 'text-xs'] as const;
 const GRID_CLASS = ['grid', 'grid-cols-5', 'gap-2'] as const;
 const CHIP_ROW_CLASS = ['overflow-x-auto', 'scrollbar-none'] as const;
 const HOMEWORK_LEGEND = ['未作答', '已作答未提交', '已提交', '正确', '错误', '部分正确', '已标记'] as const;
 const PAPER_LEGEND = ['未作答', '已保存', '正确', '错误', '部分正确', '已标记'] as const;
-
-interface AnswerColumnProps {
-  ws: SetWorkspace;
-  currentKind: ProblemKind;
-  currentPid: number | null;
-  drafts: DraftMap;
-}
-
-interface AnswerColumnModule {
-  AnswerColumn: ComponentType<AnswerColumnProps>;
-  AnswerChips: ComponentType<AnswerColumnProps>;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  const isReactComponent = typeof value === 'function'
-    || (typeof value === 'object' && value !== null && '$$typeof' in value);
-  expect(isReactComponent, key).toBe(true);
-  if (!isReactComponent) throw new TypeError(`${key} must be a React component`);
-  return value as ComponentType<Props>;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadColumns(): Promise<AnswerColumnModule> {
-  const imported = await loadModule(columnLoaders, COLUMN_SOURCE);
-  return {
-    AnswerColumn: asComponent<AnswerColumnProps>(readField(imported, 'AnswerColumn'), 'AnswerColumn'),
-    AnswerChips: asComponent<AnswerColumnProps>(readField(imported, 'AnswerChips'), 'AnswerChips'),
-  };
-}
-
-let loading: Promise<AnswerColumnModule> | undefined;
-
-function columns(): Promise<AnswerColumnModule> {
-  loading ??= loadColumns();
-  return loading;
-}
 
 function emptyDrafts(): DraftMap {
   return new Map<number, WsDraft>();
@@ -408,7 +347,6 @@ afterEach(() => {
 describe('answer column', () => {
   it('renders five homework single-choice anchors with cell classes and a stored flag', async () => {
     flag(202);
-    const { AnswerColumn } = await columns();
     const ws = homeworkSingle();
     const container = renderColumn(AnswerColumn, ws, 'single', 204);
 
@@ -454,7 +392,6 @@ describe('answer column', () => {
   });
 
   it('lists homework and paper legend words after toggling 图例', async () => {
-    const { AnswerColumn } = await columns();
     const user = userEvent.setup();
     const homeworkView = renderColumn(AnswerColumn, homeworkSingle(), 'single', 204);
     expectNoNativeButton(homeworkView);
@@ -480,7 +417,6 @@ describe('answer column', () => {
   });
 
   it('renders locked cells as empty spans and never a native button', async () => {
-    const { AnswerColumn } = await columns();
     const locked = homeworkSingle({ reason: 'not_started' });
     const objective = renderColumn(AnswerColumn, locked, 'single', 204);
     expectNoNativeButton(objective);
@@ -517,7 +453,6 @@ describe('answer column', () => {
   });
 
   it('links one-per-page cells to the problem query', async () => {
-    const { AnswerColumn } = await columns();
     const cases = [
       { kind: 'program_fill' as const, no: 5, name: '程序填空题', pid: 501, label: '5-1' },
       { kind: 'function' as const, no: 6, name: '函数题', pid: 601, label: '6-1' },
@@ -544,7 +479,6 @@ describe('answer column', () => {
   });
 
   it('counts contest passes or full marks and letters the cells', async () => {
-    const { AnswerColumn } = await columns();
     const user = userEvent.setup();
     const items = [
       item(1, 'A', 'correct', 'programming', 100),
@@ -592,7 +526,6 @@ describe('answer column', () => {
   });
 
   it('links a letter-group single cell by q and keeps a pta single on the hash', async () => {
-    const { AnswerColumn } = await columns();
     const pta = renderColumn(AnswerColumn, homeworkSingle(), 'single', 201);
     const ptaCell = labeled(pta, '2-1');
     expect(ptaCell.tagName).toBe('A');
@@ -618,7 +551,6 @@ describe('answer column', () => {
   });
 
   it('links a single group by kind and programming or contest rows by q', async () => {
-    const { AnswerColumn } = await columns();
     const programs = [item(701, '7-1', 'submitted', 'programming'), item(702, '7-2', 'draft', 'programming')];
     const ws = homework([
       group('single', 2, '单选题', [item(201, '2-1', 'empty', 'single'), item(202, '2-2', 'draft', 'single')]),
@@ -651,7 +583,6 @@ describe('answer column', () => {
   });
 
   it('paints a correct item as draft when its draft differs and keeps locked cells empty', async () => {
-    const { AnswerColumn } = await columns();
     const blank = item(301, '2-1', 'empty', 'single');
     const changed = item(302, '2-2', 'correct', 'single');
     const groups = [group('single', 2, '单选题', [blank, changed])];
@@ -672,7 +603,6 @@ describe('answer column', () => {
   });
 
   it('restores a matching full-score draft to correct and clears an empty answer', async () => {
-    const { AnswerColumn } = await columns();
     const scored = withFacts(item(401, '2-1', 'draft', 'single', 5), 2, 5);
     const cleared = withFacts(item(402, '2-2', 'draft', 'single', 5), 0, null);
     const drafts = new Map<number, WsDraft>([
@@ -722,18 +652,15 @@ describe('answer column', () => {
   }
 
   it('shows and clears a column flag dot after ws-storage', async () => {
-    const { AnswerColumn } = await columns();
     await expectLiveFlag(AnswerColumn);
   });
 
   it('shows and clears a chip flag dot after ws-storage', async () => {
-    const { AnswerChips } = await columns();
     await expectLiveFlag(AnswerChips);
   });
 
   it('scrolls the current group as chips with the same cell classes', async () => {
     flag(202);
-    const { AnswerChips } = await columns();
     const ws = homeworkSingle();
     const container = renderColumn(AnswerChips, ws, 'single', 204);
     const cells = hashCells(container);
@@ -759,7 +686,6 @@ describe('answer column', () => {
   });
 
   it('renders locked chips as empty spans without anchors', async () => {
-    const { AnswerChips } = await columns();
     const container = renderColumn(AnswerChips, homeworkSingle({ reason: 'client_only' }), 'single', 201);
     expect(container.querySelector('a')).toBeNull();
     expectNoNativeButton(container);
@@ -775,7 +701,6 @@ describe('answer column', () => {
 
   it('does not poll localStorage.getItem in ProblemCell on re-renders', async () => {
     flag(202);
-    const { AnswerColumn } = await columns();
     const ws = homeworkSingle();
     const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
     try {

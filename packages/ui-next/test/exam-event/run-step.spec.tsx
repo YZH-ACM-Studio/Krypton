@@ -1,24 +1,20 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { render, screen, waitFor, within, type RenderResult } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
+import { RunStep } from '@/pages/exam-event/run-step';
 import type {
-  BoundEndpointOption,
   ConfirmPlan,
   ExamEventView,
   NetworkConfig,
   NetworkExecution,
   NetworkUpdatePreview,
-  PolicyTemplate,
   ProjectionItem,
-} from '../../src/pages/exam-event/model.ts';
-
-// A static import fails collection while run-step.tsx is absent.
-const runStepLoaders = import.meta.glob('../../src/pages/exam-event/run-step.tsx');
+} from '@/pages/exam-event/model';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const RUN_STEP_SOURCE = 'src/pages/exam-event/run-step.tsx';
@@ -60,23 +56,7 @@ interface Posted {
   body: Record<string, unknown>;
 }
 
-interface RunStepProps {
-  event: ExamEventView;
-  templates: PolicyTemplate[];
-  config: NetworkConfig | null;
-  assignment: null;
-  execution: NetworkExecution | null;
-  updatePreview: NetworkUpdatePreview | null;
-  updatePreviewWarning: string | null;
-  boundEndpoints: BoundEndpointOption[];
-  reload: () => Promise<void>;
-  requestConfirm: (plan: ConfirmPlan) => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
+type RunStepProps = ComponentProps<typeof RunStep>;
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -190,25 +170,6 @@ function bodyRows(): HTMLElement[] {
   return rows;
 }
 
-function runStepLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(runStepLoaders)) {
-    if (key.endsWith(RUN_STEP_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadRunStep(): Promise<ComponentType<RunStepProps>> {
-  const load = runStepLoader();
-  expect(typeof load, RUN_STEP_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${RUN_STEP_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('run step module must be an object');
-  const value = readField(imported, 'RunStep');
-  expect(typeof value, 'RunStep').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('RunStep must be a function');
-  return value as ComponentType<RunStepProps>;
-}
-
 function installFetch(payload: unknown): Posted[] {
   const posted: Posted[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -222,7 +183,6 @@ function installFetch(payload: unknown): Posted[] {
 }
 
 async function renderRun(overrides: Partial<RunStepProps> = {}): Promise<{ view: RenderResult; props: RunStepProps }> {
-  const RunStep = await loadRunStep();
   const props: RunStepProps = {
     event: EVENT,
     templates: [],

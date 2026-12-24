@@ -1,14 +1,13 @@
-// A static import fails collection while src/pages/set-workspace/objective-page.tsx is absent.
 import type { ProblemKind } from '@hydrooj/common';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ObjectiveClientQuestion } from '../../src/components/objective-answer-panel.tsx';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { formatMoment } from '../../src/pages/problem-sets/model.ts';
-import type { ObjectiveAnswerActions } from '../../src/pages/set-workspace/objective-page';
+import type { ObjectiveClientQuestion } from '@/components/objective-answer-panel';
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { formatMoment } from '@/pages/problem-sets/model';
+import { ObjectiveKindPage, type ObjectiveAnswerActions } from '@/pages/set-workspace/objective-page';
 import type {
   CellState,
   DraftMap,
@@ -18,7 +17,7 @@ import type {
   WsGroup,
   WsItem,
   WsPaper,
-} from '../../src/pages/set-workspace/model.ts';
+} from '@/pages/set-workspace/model';
 
 const transport = vi.hoisted(() => ({
   postForm: vi.fn<(path: string, body: URLSearchParams, fallback: string) => Promise<Record<string, unknown>>>(),
@@ -33,9 +32,6 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
     postJson: transport.postJson,
   };
 });
-
-const pageLoaders = import.meta.glob('../../src/pages/set-workspace/objective-page.tsx');
-const PAGE_SOURCE = 'src/pages/set-workspace/objective-page.tsx';
 
 const TID = '64b8000000000000000000a1';
 const NOW_ISO = '2026-10-18T14:00:00+08:00';
@@ -62,14 +58,7 @@ interface WorkspacePatch {
   urls?: Partial<SetWorkspace['urls']>;
 }
 
-interface ObjectivePageProps {
-  ws: SetWorkspace;
-  group: WsGroup;
-  problems: Map<number, WorkspaceProblem>;
-  drafts: DraftMap;
-  onDraftsChange: (drafts: DraftMap) => void;
-  registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
-}
+type ObjectivePageProps = ComponentProps<typeof ObjectiveKindPage>;
 
 interface FormCall {
   path: string;
@@ -89,29 +78,6 @@ interface LockCase {
   lock: string;
   extra: boolean;
   questions: ObjectiveClientQuestion[];
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadPage(): Promise<(props: ObjectivePageProps) => ReactElement> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${PAGE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PAGE_SOURCE} must be a module`);
-  return asFunction<(props: ObjectivePageProps) => ReactElement>(readField(imported, 'ObjectiveKindPage'), 'ObjectiveKindPage');
 }
 
 function question(kind: ObjectiveClientQuestion['kind'], choices?: string[], presentation?: string): ObjectiveClientQuestion {
@@ -320,12 +286,11 @@ type FlushFn = () => Promise<boolean>;
 type RegisterFlush = (flush: FlushFn) => () => void;
 
 async function renderPage(props: ObjectivePageProps, registerFlush?: RegisterFlush) {
-  const Page = await loadPage();
-  const pageProps = registerFlush ? { ...props, registerFlush } as ObjectivePageProps : props;
+  const pageProps: ObjectivePageProps = registerFlush ? { ...props, registerFlush } : props;
   return render(
     <ToastProvider>
       <BootstrapProvider bootstrap={makeBootstrap()}>
-        <Page {...pageProps} />
+        <ObjectiveKindPage {...pageProps} />
       </BootstrapProvider>
     </ToastProvider>,
   );

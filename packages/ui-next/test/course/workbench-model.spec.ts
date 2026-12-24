@@ -1,10 +1,21 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/course/workbench/model.ts is absent.
 import { describe, expect, it } from 'vitest';
-import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, SectionDraft } from '../../src/pages/course/types.ts';
-
-const modelLoaders = import.meta.glob('../../src/pages/course/workbench/model.ts');
-const MODEL_SOURCE = 'src/pages/course/workbench/model.ts';
+import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, SectionDraft } from '@/pages/course/types';
+import {
+  addChapter,
+  addSection,
+  chapterCounts,
+  chapterRemovalBlocker,
+  chaptersJson,
+  courseSummary,
+  initialChapterDrafts,
+  moveChapter,
+  moveSection,
+  parseCourseTab,
+  removeChapter,
+  removeSection,
+  type CourseTab,
+} from '@/pages/course/workbench/model';
 
 const EXAM_GATE_BLOCK = '这一章是结业考试的解锁条件，先在「结业考试」里改掉';
 
@@ -81,71 +92,6 @@ const RAW_CHAPTERS: Record<string, unknown>[] = [
   },
 ];
 
-type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'portrait' | 'settings';
-
-interface ChapterCounts {
-  videos: number;
-  problems: number;
-  refs: number;
-}
-
-interface CourseSummary {
-  chapters: number;
-  videos: number;
-  problemSets: number;
-}
-
-interface WorkbenchModel {
-  parseCourseTab: (value: unknown) => CourseTab;
-  initialChapterDrafts: (raw: unknown) => ChapterDraft[];
-  chaptersJson: (chapters: ChapterDraft[]) => string;
-  addChapter: (chapters: ChapterDraft[]) => ChapterDraft[];
-  addSection: (chapters: ChapterDraft[], chapterId: number) => ChapterDraft[];
-  moveChapter: (chapters: ChapterDraft[], chapterId: number, toIndex: number) => ChapterDraft[];
-  moveSection: (chapters: ChapterDraft[], chapterId: number, sectionId: number, toIndex: number) => ChapterDraft[];
-  removeChapter: (chapters: ChapterDraft[], chapterId: number) => ChapterDraft[];
-  removeSection: (chapters: ChapterDraft[], chapterId: number, sectionId: number) => ChapterDraft[];
-  chapterRemovalBlocker: (chapter: ChapterDraft, exam: CourseExamBinding | null) => string | null;
-  chapterCounts: (chapter: ChapterDraft, sectionId: number | null) => ChapterCounts;
-  courseSummary: (chapters: ChapterDraft[]) => CourseSummary;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadModel(): Promise<WorkbenchModel> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(modelLoaders)) {
-    if (key.endsWith(MODEL_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${MODEL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${MODEL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${MODEL_SOURCE} must be a module`);
-  return {
-    parseCourseTab: asFunction<WorkbenchModel['parseCourseTab']>(readField(imported, 'parseCourseTab'), 'parseCourseTab'),
-    initialChapterDrafts: asFunction<WorkbenchModel['initialChapterDrafts']>(readField(imported, 'initialChapterDrafts'), 'initialChapterDrafts'),
-    chaptersJson: asFunction<WorkbenchModel['chaptersJson']>(readField(imported, 'chaptersJson'), 'chaptersJson'),
-    addChapter: asFunction<WorkbenchModel['addChapter']>(readField(imported, 'addChapter'), 'addChapter'),
-    addSection: asFunction<WorkbenchModel['addSection']>(readField(imported, 'addSection'), 'addSection'),
-    moveChapter: asFunction<WorkbenchModel['moveChapter']>(readField(imported, 'moveChapter'), 'moveChapter'),
-    moveSection: asFunction<WorkbenchModel['moveSection']>(readField(imported, 'moveSection'), 'moveSection'),
-    removeChapter: asFunction<WorkbenchModel['removeChapter']>(readField(imported, 'removeChapter'), 'removeChapter'),
-    removeSection: asFunction<WorkbenchModel['removeSection']>(readField(imported, 'removeSection'), 'removeSection'),
-    chapterRemovalBlocker: asFunction<WorkbenchModel['chapterRemovalBlocker']>(readField(imported, 'chapterRemovalBlocker'), 'chapterRemovalBlocker'),
-    chapterCounts: asFunction<WorkbenchModel['chapterCounts']>(readField(imported, 'chapterCounts'), 'chapterCounts'),
-    courseSummary: asFunction<WorkbenchModel['courseSummary']>(readField(imported, 'courseSummary'), 'courseSummary'),
-  };
-}
-
 function authorVideo(id: string, ext: 'mp4' | 'webm', confirmed: boolean): CourseAuthorVideo {
   return {
     id,
@@ -198,12 +144,11 @@ function thrownRangeError(run: () => void): RangeError {
 }
 
 describe('course workbench model', () => {
-  it('serializes a chapter fixture to the old chaptersJson bytes', async () => {
-    const model = await loadModel();
-    expect(model.chaptersJson(model.initialChapterDrafts(''))).toBe('[]');
-    expect(model.chaptersJson(model.initialChapterDrafts(undefined))).toBe('[]');
+  it('serializes a chapter fixture to the old chaptersJson bytes', () => {
+    expect(chaptersJson(initialChapterDrafts(''))).toBe('[]');
+    expect(chaptersJson(initialChapterDrafts(undefined))).toBe('[]');
 
-    const drafts = model.initialChapterDrafts(JSON.stringify(RAW_CHAPTERS));
+    const drafts = initialChapterDrafts(JSON.stringify(RAW_CHAPTERS));
     expect(drafts[0]?.videos.map((video) => video.id)).toEqual(['video-intro']);
     expect(drafts[0]?.videos[0]?.confirmed).toBe(true);
     expect(drafts[0]?.videos[0]?.ext).toBe('mp4');
@@ -211,58 +156,54 @@ describe('course workbench model', () => {
     expect(drafts[0]?.sections[0]?.videos[0]?.confirmed).toBe(false);
     expect(drafts[0]?.sections[0]?.videos[0]?.ext).toBe('webm');
     expect(drafts[1]?.videos.map((video) => video.id)).toEqual(['video-empty']);
-    expect(model.chaptersJson(drafts)).toBe(OLD_CHAPTERS_JSON);
+    expect(chaptersJson(drafts)).toBe(OLD_CHAPTERS_JSON);
   });
 
-  it('moves the third chapter to the first position without changing ids', async () => {
-    const model = await loadModel();
+  it('moves the third chapter to the first position without changing ids', () => {
     const chapters = [
       chapterDraft({ _id: 1, title: '第 1 章' }),
       chapterDraft({ _id: 2, title: '第 2 章' }),
       chapterDraft({ _id: 3, title: '第 3 章' }),
     ];
-    const moved = model.moveChapter(chapters, 3, 0);
+    const moved = moveChapter(chapters, 3, 0);
     expect(chapterIds(moved)).toEqual([3, 1, 2]);
     expect(moved.map((chapter) => chapter.title)).toEqual(['第 3 章', '第 1 章', '第 2 章']);
     expect(chapterIds(chapters)).toEqual([1, 2, 3]);
   });
 
-  it('refuses to remove the last chapter', async () => {
-    const model = await loadModel();
+  it('refuses to remove the last chapter', () => {
     const only = chapterDraft({
       _id: 2,
       title: '第 2 章',
       sections: [sectionDraft(1, '仅有的小节')],
     });
     const error = thrownRangeError(() => {
-      model.removeChapter([only], only._id);
+      removeChapter([only], only._id);
     });
     expect(error.message).toBe('course_last_chapter');
 
     const chapters = [chapterDraft({ _id: 1, title: '甲' }), chapterDraft({ _id: 2, title: '乙' })];
-    expect(chapterIds(model.removeChapter(chapters, 1))).toEqual([2]);
+    expect(chapterIds(removeChapter(chapters, 1))).toEqual([2]);
     expect(chapterIds(chapters)).toEqual([1, 2]);
   });
 
-  it('blocks removal of the exam gate chapter', async () => {
-    const model = await loadModel();
+  it('blocks removal of the exam gate chapter', () => {
     const gate: CourseExamBinding = {
       contestId: '64b8000000000000000000c1',
       gate: 'chapter',
       chapterId: 2,
     };
     const second = chapterDraft({ _id: 2, title: '第 2 章' });
-    expect(model.chapterRemovalBlocker(second, gate)).toBe(EXAM_GATE_BLOCK);
-    expect(model.chapterRemovalBlocker(chapterDraft({ _id: 1, title: '第 1 章' }), gate)).toBeNull();
-    expect(model.chapterRemovalBlocker(chapterDraft({ _id: 8, title: '第 2 章' }), gate)).toBeNull();
-    expect(model.chapterRemovalBlocker(second, null)).toBeNull();
-    expect(model.chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'all' })).toBeNull();
-    expect(model.chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'percent', percent: 80 })).toBeNull();
-    expect(model.chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'chapter', chapterId: 9 })).toBeNull();
+    expect(chapterRemovalBlocker(second, gate)).toBe(EXAM_GATE_BLOCK);
+    expect(chapterRemovalBlocker(chapterDraft({ _id: 1, title: '第 1 章' }), gate)).toBeNull();
+    expect(chapterRemovalBlocker(chapterDraft({ _id: 8, title: '第 2 章' }), gate)).toBeNull();
+    expect(chapterRemovalBlocker(second, null)).toBeNull();
+    expect(chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'all' })).toBeNull();
+    expect(chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'percent', percent: 80 })).toBeNull();
+    expect(chapterRemovalBlocker(second, { contestId: gate.contestId, gate: 'chapter', chapterId: 9 })).toBeNull();
   });
 
-  it('counts only that section videos and problems', async () => {
-    const model = await loadModel();
+  it('counts only that section videos and problems', () => {
     const chapter = chapterDraft({
       _id: 2,
       title: '第 2 章',
@@ -273,13 +214,12 @@ describe('course workbench model', () => {
       problemSetId: 'ps-1',
       stageIds: '1,2',
     });
-    const counts = model.chapterCounts(chapter, 7);
+    const counts = chapterCounts(chapter, 7);
     expect(counts.videos).toBe(1);
     expect(counts.problems).toBe(2);
   });
 
-  it('names a new chapter and section by outline position', async () => {
-    const model = await loadModel();
+  it('names a new chapter and section by outline position', () => {
     const chapters = [
       chapterDraft({ _id: 4, title: '甲' }),
       chapterDraft({
@@ -288,13 +228,13 @@ describe('course workbench model', () => {
         sections: [sectionDraft(5, '已有')],
       }),
     ];
-    const withChapter = model.addChapter(chapters);
+    const withChapter = addChapter(chapters);
     expect(withChapter).toHaveLength(3);
     expect(withChapter[2]?.title).toBe('第 3 章');
     expect(chapterIds(withChapter).slice(0, 2)).toEqual([4, 9]);
     expect(chapters).toHaveLength(2);
 
-    const withSection = model.addSection(chapters, 9);
+    const withSection = addSection(chapters, 9);
     const target = withSection.find((chapter) => chapter._id === 9);
     expect(target?.sections).toHaveLength(2);
     expect(target?.sections[1]?.title).toBe('2.2 新小节');
@@ -303,16 +243,14 @@ describe('course workbench model', () => {
     expect(chapters[1]?.sections).toHaveLength(1);
   });
 
-  it('keeps known course tabs and falls back to chapters', async () => {
-    const model = await loadModel();
+  it('keeps known course tabs and falls back to chapters', () => {
     const tabs: CourseTab[] = ['chapters', 'students', 'exam', 'mindmap', 'videos', 'portrait', 'settings'];
-    for (const tab of tabs) expect(model.parseCourseTab(tab)).toBe(tab);
+    for (const tab of tabs) expect(parseCourseTab(tab)).toBe(tab);
     const illegal: unknown[] = [null, undefined, '', 'chapter', 'VIDEOS', 1, { tab: 'exam' }];
-    for (const value of illegal) expect(model.parseCourseTab(value)).toBe('chapters');
+    for (const value of illegal) expect(parseCourseTab(value)).toBe('chapters');
   });
 
-  it('moves and removes a section within its chapter', async () => {
-    const model = await loadModel();
+  it('moves and removes a section within its chapter', () => {
     const chapters = [
       chapterDraft({
         _id: 2,
@@ -321,21 +259,20 @@ describe('course workbench model', () => {
       }),
       chapterDraft({ _id: 4, title: '第 4 章', sections: [sectionDraft(1, '别章')] }),
     ];
-    const moved = model.moveSection(chapters, 2, 3, 0);
+    const moved = moveSection(chapters, 2, 3, 0);
     expect(moved[0]?.sections.map((section) => section._id)).toEqual([3, 1, 2]);
     expect(moved[0]?.sections.map((section) => section.title)).toEqual(['三', '一', '二']);
     expect(moved[1]?.sections.map((section) => section._id)).toEqual([1]);
     expect(chapters[0]?.sections.map((section) => section._id)).toEqual([1, 2, 3]);
 
-    const removed = model.removeSection(chapters, 2, 2);
+    const removed = removeSection(chapters, 2, 2);
     expect(removed[0]?.sections.map((section) => section._id)).toEqual([1, 3]);
     expect(removed[1]?.sections.map((section) => section.title)).toEqual(['别章']);
     expect(chapters[0]?.sections).toHaveLength(3);
   });
 
-  it('reports the number of chapters', async () => {
-    const model = await loadModel();
+  it('reports the number of chapters', () => {
     const chapters = [chapterDraft({ _id: 1, title: '甲' }), chapterDraft({ _id: 2, title: '乙' })];
-    expect(model.courseSummary(chapters).chapters).toBe(2);
+    expect(courseSummary(chapters).chapters).toBe(2);
   });
 });

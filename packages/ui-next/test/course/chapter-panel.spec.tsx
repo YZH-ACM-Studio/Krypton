@@ -1,13 +1,10 @@
-// A static import fails collection while src/pages/course/workbench/chapter-panel.tsx is absent.
-import { useState, type ComponentType, type ReactNode } from 'react';
+import { useState } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChapterDraft, CourseAuthorVideo, SectionDraft } from '../../src/pages/course/types.ts';
+import type { ChapterDraft, CourseAuthorVideo, SectionDraft } from '@/pages/course/types';
+import { ChapterPanel } from '@/pages/course/workbench/chapter-panel';
 
-const panelLoaders = import.meta.glob('../../src/pages/course/workbench/chapter-panel.tsx');
-
-const PANEL_SOURCE = 'src/pages/course/workbench/chapter-panel.tsx';
 const COURSE_ID = '64b8000000000000000000c1';
 const SET_ID = '64b8000000000000000000b1';
 const HOMEWORK_ID = '64b8000000000000000000a1';
@@ -58,16 +55,6 @@ const STAGE_SPAN = '阶段 1\u20133';
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
 type User = ReturnType<typeof userEvent.setup>;
 
-interface ChapterPanelProps {
-  courseId: string;
-  saved: boolean;
-  dirty: boolean;
-  chapter: ChapterDraft;
-  section: SectionDraft | null;
-  onChange: (next: ChapterDraft) => void;
-  addContent: ReactNode;
-}
-
 interface RenderedPanel {
   user: User;
   drafts: ChapterDraft[];
@@ -86,28 +73,6 @@ let restoreRects: (() => void) | null = null;
 let failProblemTitles = false;
 let problemLookups = 0;
 let trainingStages: TrainingStage[] = DEFAULT_STAGES;
-
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent(value: unknown): ComponentType<ChapterPanelProps> {
-  if (typeof value !== 'function') throw new TypeError('ChapterPanel must be a function');
-  return value as ComponentType<ChapterPanelProps>;
-}
-
-async function loadPanel(): Promise<ComponentType<ChapterPanelProps>> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(panelLoaders)) {
-    if (key.endsWith(PANEL_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${PANEL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PANEL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PANEL_SOURCE} must be a module`);
-  return asComponent(readField(imported, 'ChapterPanel'));
-}
 
 function authorVideo(fields: {
   id: string;
@@ -286,13 +251,11 @@ function kindLine(kind: string, title: string): string {
 }
 
 function ChapterHarness({
-  Panel,
   initial,
   sectionId,
   saved,
   drafts,
 }: {
-  Panel: ComponentType<ChapterPanelProps>;
   initial: ChapterDraft;
   sectionId: number | null;
   saved: boolean;
@@ -301,7 +264,7 @@ function ChapterHarness({
   const [chapter, setChapter] = useState(initial);
   const section = sectionId == null ? null : chapter.sections.find((item) => item._id === sectionId) ?? null;
   return (
-    <Panel
+    <ChapterPanel
       courseId={COURSE_ID}
       saved={saved}
       dirty={false}
@@ -316,13 +279,11 @@ function ChapterHarness({
   );
 }
 
-async function renderPanel(options: RenderOptions): Promise<RenderedPanel> {
-  const Panel = await loadPanel();
+function renderPanel(options: RenderOptions): RenderedPanel {
   const drafts: ChapterDraft[] = [];
   const user = userEvent.setup({ delay: null });
   const view = render(
     <ChapterHarness
-      Panel={Panel}
       initial={options.chapter}
       sectionId={options.sectionId ?? null}
       saved={options.saved ?? true}
@@ -505,7 +466,7 @@ afterEach(async () => {
 describe('chapter panel', () => {
   it('reports a new chapter title and lecture', async () => {
     const chapter = makeChapter();
-    const { user, drafts, root } = await renderPanel({ chapter });
+    const { user, drafts, root } = renderPanel({ chapter });
 
     expect(hasAll(root, ROOT_CLASS)).toBe(true);
     expect(screen.getByText('可选')).toBeInTheDocument();
@@ -528,7 +489,7 @@ describe('chapter panel', () => {
   });
 
   it('groups videos, problems, and the referenced set in that order', async () => {
-    await renderPanel({ chapter: makeChapter() });
+    renderPanel({ chapter: makeChapter() });
 
     expect(screen.getByText(CONTENT_DESCRIPTION)).toBeInTheDocument();
     expect(within(contentHeader('本章内容')).getByRole('button', { name: '添加内容' })).toBeInTheDocument();
@@ -578,7 +539,7 @@ describe('chapter panel', () => {
 
   it('reorders problems when a row is dragged', async () => {
     const pids = ['P1001', 'P1002'];
-    const { drafts } = await renderPanel({
+    const { drafts } = renderPanel({
       chapter: makeChapter({
         videos: [],
         sections: [],
@@ -604,7 +565,7 @@ describe('chapter panel', () => {
   });
 
   it('reorders homework when a row is dragged', async () => {
-    const { drafts } = await renderPanel({
+    const { drafts } = renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -633,7 +594,7 @@ describe('chapter panel', () => {
   });
 
   it('shows the catalog pid for a stored docId and keeps that docId on remove', async () => {
-    const { user, drafts } = await renderPanel({
+    const { user, drafts } = renderPanel({
       chapter: makeChapter({
         videos: [],
         sections: [],
@@ -656,7 +617,7 @@ describe('chapter panel', () => {
 
   it('shows only the stored docId when that problem lookup fails', async () => {
     failProblemTitles = true;
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         sections: [],
@@ -680,7 +641,7 @@ describe('chapter panel', () => {
 
   it('removes a problem from the chapter', async () => {
     const pids = ['P1001', 'P1002'];
-    const { user, drafts } = await renderPanel({
+    const { user, drafts } = renderPanel({
       chapter: makeChapter({
         videos: [],
         sections: [],
@@ -699,7 +660,7 @@ describe('chapter panel', () => {
   });
 
   it('clears the problem set and its stages', async () => {
-    const { user, drafts } = await renderPanel({
+    const { user, drafts } = renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -724,7 +685,7 @@ describe('chapter panel', () => {
 
   it('numbers selected stages by their order in the set', async () => {
     trainingStages = ORDINAL_STAGES.map((stage) => ({ _id: stage._id, title: stage.title }));
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -743,7 +704,7 @@ describe('chapter panel', () => {
 
   it('lists non-adjacent stages instead of filling the gap', async () => {
     trainingStages = GAP_STAGES.map((stage) => ({ _id: stage._id, title: stage.title }));
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -762,7 +723,7 @@ describe('chapter panel', () => {
 
   it('numbers one selected stage by its order in the set', async () => {
     trainingStages = ORDINAL_STAGES.map((stage) => ({ _id: stage._id, title: stage.title }));
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -780,7 +741,7 @@ describe('chapter panel', () => {
 
   it('keeps an empty stage list as the whole problem set', async () => {
     trainingStages = ORDINAL_STAGES.map((stage) => ({ _id: stage._id, title: stage.title }));
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -798,7 +759,7 @@ describe('chapter panel', () => {
   });
 
   it('names an unstaged reference as the whole problem set', async () => {
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         pids: [],
@@ -818,7 +779,7 @@ describe('chapter panel', () => {
 
   it('hides problem sets and homework on a section', async () => {
     const section = makeSection();
-    const { user, drafts } = await renderPanel({
+    const { user, drafts } = renderPanel({
       chapter: makeChapter({ sections: [section] }),
       sectionId: section._id,
     });
@@ -858,7 +819,7 @@ describe('chapter panel', () => {
       pids: [],
       videos: [],
     });
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({ sections: [section] }),
       sectionId: section._id,
     });
@@ -871,7 +832,7 @@ describe('chapter panel', () => {
   });
 
   it('shows the empty state and keeps add content in the header', async () => {
-    const { root } = await renderPanel({
+    const { root } = renderPanel({
       chapter: makeChapter({
         title: '空章',
         content: '',
@@ -898,7 +859,7 @@ describe('chapter panel', () => {
   });
 
   it('opens the chapter video sheet with the existing editor', async () => {
-    const { user } = await renderPanel({
+    const { user } = renderPanel({
       chapter: makeChapter({
         pids: [],
         sections: [],
@@ -925,7 +886,7 @@ describe('chapter panel', () => {
       confirmed: false,
       durationMs: 8000,
     });
-    const { user, drafts } = await renderPanel({ chapter });
+    const { user, drafts } = renderPanel({ chapter });
     await user.click(screen.getByText('顺序表的插入与删除'));
     const sheet = await screen.findByRole('dialog', { name: '本章视频' });
     expect(within(sheet).getByText('list.mp4')).toBeInTheDocument();
@@ -957,7 +918,7 @@ describe('chapter panel', () => {
 
   it('opens the section video sheet for that section only', async () => {
     const section = makeSection();
-    const { user } = await renderPanel({
+    const { user } = renderPanel({
       chapter: makeChapter({ sections: [section] }),
       sectionId: section._id,
     });
@@ -970,7 +931,7 @@ describe('chapter panel', () => {
   });
 
   it('locks the video editor until the course is saved', async () => {
-    const { user } = await renderPanel({
+    const { user } = renderPanel({
       saved: false,
       chapter: makeChapter({
         pids: [],
@@ -990,7 +951,7 @@ describe('chapter panel', () => {
 
   it('shows only the problem number when title lookup fails', async () => {
     failProblemTitles = true;
-    await renderPanel({
+    renderPanel({
       chapter: makeChapter({
         videos: [],
         sections: [],

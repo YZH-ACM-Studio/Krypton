@@ -1,12 +1,19 @@
 // @vitest-environment node
-// A named import fails collection until calendar-layout.ts exists.
 import { describe, expect, it } from 'vitest';
-import type { ContestRow } from '../../src/pages/problem-sets/model.ts';
+import {
+  calendarHeadline,
+  calendarState,
+  isPointEvent,
+  monthGrid,
+  weekAgenda,
+  weekBars,
+  type MonthCell,
+  type MonthEvent,
+  type WeekBar,
+} from '@/pages/problem-sets/calendar-layout';
+import type { ContestRow } from '@/pages/problem-sets/model';
 
 process.env.TZ = 'Asia/Shanghai';
-
-const layoutLoaders = import.meta.glob('../../src/pages/problem-sets/calendar-layout.ts');
-const LAYOUT_SOURCE = 'src/pages/problem-sets/calendar-layout.ts';
 
 const NOW = Date.parse('2026-10-21T14:32:00+08:00');
 const WEEK_START = Date.parse('2026-10-19T00:00:00+08:00');
@@ -14,108 +21,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 const DOT = '\u00B7';
 const EN = '\u2013';
-
-type CalendarState = 'run' | 'soon' | 'up' | 'end';
-
-interface WeekBar {
-  row: ContestRow;
-  state: CalendarState;
-  kind: 'bar' | 'point';
-  left: number;
-  width: number;
-  clippedStart: boolean;
-  clippedEnd: boolean;
-  label: string;
-}
-
-interface MonthEvent {
-  row: ContestRow;
-  kind: 'start' | 'due' | 'point';
-  label: string;
-  done: boolean;
-  soon: boolean;
-}
-
-interface MonthCell {
-  dayMs: number;
-  inMonth: boolean;
-  today: boolean;
-  events: MonthEvent[];
-}
-
-interface MonthGrid {
-  cells: MonthCell[];
-  fromMs: number;
-  toMs: number;
-  title: string;
-}
-
-interface AgendaItem {
-  row: ContestRow;
-  what: '截止' | '开始' | '考试';
-  timeLabel: string;
-}
-
-interface AgendaGroup {
-  key: string;
-  title: string;
-  subtitle: string;
-  items: AgendaItem[];
-}
-
-interface CalendarHeadline {
-  count: number;
-  remaining: number | null;
-  caption: string;
-  relative: string;
-  range: string | null;
-}
-
-interface CalendarLayout {
-  calendarState: (row: ContestRow, nowMs: number) => CalendarState;
-  isPointEvent: (row: ContestRow) => boolean;
-  weekBars: (rows: readonly ContestRow[], weekStartMs: number, nowMs: number) => WeekBar[];
-  monthGrid: (rows: readonly ContestRow[], monthOffset: number, nowMs: number) => MonthGrid;
-  weekAgenda: (rows: readonly ContestRow[], weekStartMs: number, nowMs: number) => AgendaGroup[];
-  calendarHeadline: (
-    rows: readonly ContestRow[],
-    mode: 'week' | 'month',
-    offset: number,
-    fromMs: number,
-    toMs: number,
-    nowMs: number,
-  ) => CalendarHeadline;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadLayout(): Promise<CalendarLayout> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(layoutLoaders)) {
-    if (key.endsWith(LAYOUT_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${LAYOUT_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${LAYOUT_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${LAYOUT_SOURCE} must be a module`);
-  return {
-    calendarState: asFunction<CalendarLayout['calendarState']>(readField(imported, 'calendarState'), 'calendarState'),
-    isPointEvent: asFunction<CalendarLayout['isPointEvent']>(readField(imported, 'isPointEvent'), 'isPointEvent'),
-    weekBars: asFunction<CalendarLayout['weekBars']>(readField(imported, 'weekBars'), 'weekBars'),
-    monthGrid: asFunction<CalendarLayout['monthGrid']>(readField(imported, 'monthGrid'), 'monthGrid'),
-    weekAgenda: asFunction<CalendarLayout['weekAgenda']>(readField(imported, 'weekAgenda'), 'weekAgenda'),
-    calendarHeadline: asFunction<CalendarLayout['calendarHeadline']>(readField(imported, 'calendarHeadline'), 'calendarHeadline'),
-  };
-}
 
 function row(fields: Partial<ContestRow> & Pick<ContestRow, 'id' | 'kind' | 'title' | 'beginAt' | 'endAt'>): ContestRow {
   return {
@@ -317,16 +222,14 @@ function eventsNamed(cell: MonthCell, title: string): MonthEvent[] {
 
 describe('calendar state', () => {
   it('classifies the sample rows from endAt, not the personal deadline', async () => {
-    const layout = await loadLayout();
-    expect(layout.calendarState(chapter3, NOW)).toBe('soon');
-    expect(layout.calendarState(chapter4, NOW)).toBe('run');
-    expect(layout.calendarState(midterm, NOW)).toBe('up');
-    expect(layout.calendarState(chapter2, NOW)).toBe('end');
-    expect(layout.calendarState(doneOpen, NOW)).toBe('run');
+    expect(calendarState(chapter3, NOW)).toBe('soon');
+    expect(calendarState(chapter4, NOW)).toBe('run');
+    expect(calendarState(midterm, NOW)).toBe('up');
+    expect(calendarState(chapter2, NOW)).toBe('end');
+    expect(calendarState(doneOpen, NOW)).toBe('run');
   });
 
   it('treats an exact deadline as ended and an exact 24 hour gap as soon', async () => {
-    const layout = await loadLayout();
     const open = row({
       id: 'boundary',
       kind: 'homework',
@@ -334,16 +237,16 @@ describe('calendar state', () => {
       beginAt: new Date(NOW - DAY_MS).toISOString(),
       endAt: new Date(NOW).toISOString(),
     });
-    expect(layout.calendarState(open, NOW)).toBe('end');
-    expect(layout.calendarState({ ...open, endAt: new Date(NOW + 1).toISOString() }, NOW)).toBe('soon');
-    expect(layout.calendarState({ ...open, endAt: new Date(NOW + DAY_MS).toISOString() }, NOW)).toBe('soon');
-    expect(layout.calendarState({ ...open, endAt: new Date(NOW + DAY_MS + 1).toISOString() }, NOW)).toBe('run');
-    expect(layout.calendarState({
+    expect(calendarState(open, NOW)).toBe('end');
+    expect(calendarState({ ...open, endAt: new Date(NOW + 1).toISOString() }, NOW)).toBe('soon');
+    expect(calendarState({ ...open, endAt: new Date(NOW + DAY_MS).toISOString() }, NOW)).toBe('soon');
+    expect(calendarState({ ...open, endAt: new Date(NOW + DAY_MS + 1).toISOString() }, NOW)).toBe('run');
+    expect(calendarState({
       ...open,
       beginAt: new Date(NOW).toISOString(),
       endAt: new Date(NOW + 2 * DAY_MS).toISOString(),
     }, NOW)).toBe('run');
-    expect(layout.calendarState({
+    expect(calendarState({
       ...open,
       beginAt: new Date(NOW + 1).toISOString(),
       endAt: new Date(NOW + 2 * DAY_MS).toISOString(),
@@ -353,25 +256,24 @@ describe('calendar state', () => {
 
 describe('point events', () => {
   it('counts a same beijing day of at most six hours, including the exact limit', async () => {
-    const layout = await loadLayout();
-    expect(layout.isPointEvent(midterm)).toBe(true);
-    expect(layout.isPointEvent(warmup)).toBe(true);
-    expect(layout.isPointEvent(chapter3)).toBe(false);
-    expect(layout.isPointEvent(row({
+    expect(isPointEvent(midterm)).toBe(true);
+    expect(isPointEvent(warmup)).toBe(true);
+    expect(isPointEvent(chapter3)).toBe(false);
+    expect(isPointEvent(row({
       id: 'six',
       kind: 'exam',
       title: '正好六小时',
       beginAt: '2026-10-23T13:00:00+08:00',
       endAt: '2026-10-23T19:00:00+08:00',
     }))).toBe(true);
-    expect(layout.isPointEvent(row({
+    expect(isPointEvent(row({
       id: 'six-plus',
       kind: 'exam',
       title: '超过六小时',
       beginAt: '2026-10-23T13:00:00+08:00',
       endAt: '2026-10-23T19:00:00.001+08:00',
     }))).toBe(false);
-    expect(layout.isPointEvent(row({
+    expect(isPointEvent(row({
       id: 'long-day',
       kind: 'homework',
       title: '同一天十小时',
@@ -381,15 +283,14 @@ describe('point events', () => {
   });
 
   it('uses the beijing calendar day when utc midnight falls inside it', async () => {
-    const layout = await loadLayout();
-    expect(layout.isPointEvent(row({
+    expect(isPointEvent(row({
       id: 'utc-split',
       kind: 'exam',
       title: '北京同一天',
       beginAt: '2026-10-23T07:30:00+08:00',
       endAt: '2026-10-23T09:30:00+08:00',
     }))).toBe(true);
-    expect(layout.isPointEvent(row({
+    expect(isPointEvent(row({
       id: 'bj-split',
       kind: 'exam',
       title: '跨过北京零点',
@@ -401,8 +302,7 @@ describe('point events', () => {
 
 describe('week bars', () => {
   it('places chapter three as a soon bar clipped at the week start', async () => {
-    const layout = await loadLayout();
-    const bars = layout.weekBars(sampleRows(), WEEK_START, NOW);
+    const bars = weekBars(sampleRows(), WEEK_START, NOW);
     const bar = barNamed(bars, chapter3.title);
     expect(bar.state).toBe('soon');
     expect(bar.kind).toBe('bar');
@@ -415,8 +315,7 @@ describe('week bars', () => {
   });
 
   it('places chapter four as a running bar clipped at the week end', async () => {
-    const layout = await loadLayout();
-    const bar = barNamed(layout.weekBars(sampleRows(), WEEK_START, NOW), chapter4.title);
+    const bar = barNamed(weekBars(sampleRows(), WEEK_START, NOW), chapter4.title);
     expect(bar.state).toBe('run');
     expect(bar.kind).toBe('bar');
     expect(bar.clippedStart).toBe(false);
@@ -427,9 +326,8 @@ describe('week bars', () => {
   });
 
   it('draws the friday paper exam as an upcoming point', async () => {
-    const layout = await loadLayout();
-    const bars = layout.weekBars(sampleRows(), WEEK_START, NOW);
-    expect(layout.isPointEvent(midterm)).toBe(true);
+    const bars = weekBars(sampleRows(), WEEK_START, NOW);
+    expect(isPointEvent(midterm)).toBe(true);
     const bar = barNamed(bars, midterm.title);
     expect(bar.kind).toBe('point');
     expect(bar.state).toBe('up');
@@ -441,8 +339,7 @@ describe('week bars', () => {
   });
 
   it('marks the ended homework and drops rows that start after sunday', async () => {
-    const layout = await loadLayout();
-    const bars = layout.weekBars(sampleRows(), WEEK_START, NOW);
+    const bars = weekBars(sampleRows(), WEEK_START, NOW);
     expect(bars.map((bar) => bar.row.title)).toEqual([
       '第二章 分支结构',
       '第三章 循环结构',
@@ -480,7 +377,6 @@ describe('week bars', () => {
   });
 
   it('keeps a bar that ends on the next monday midnight and drops a zero-width touch', async () => {
-    const layout = await loadLayout();
     const endsAtOpen = row({
       id: 'touch-open',
       kind: 'homework',
@@ -502,18 +398,17 @@ describe('week bars', () => {
       beginAt: '2026-10-26T00:00:00+08:00',
       endAt: '2026-10-26T02:00:00+08:00',
     });
-    const bars = layout.weekBars([endsAtOpen, startsAtClose, endsAtClose], WEEK_START, NOW);
+    const bars = weekBars([endsAtOpen, startsAtClose, endsAtClose], WEEK_START, NOW);
     expect(bars.map((bar) => bar.row.title)).toEqual(['刚好在本周结束时截止']);
     expect(bars[0]?.kind).toBe('bar');
     expect(bars[0]?.state).toBe('up');
     expect(bars[0]?.clippedStart).toBe(false);
     expect(bars[0]?.clippedEnd).toBe(false);
     expect(bars[0]?.label).toBe('周日 22:00 开始');
-    expect(layout.weekBars([], WEEK_START, NOW)).toEqual([]);
+    expect(weekBars([], WEEK_START, NOW)).toEqual([]);
   });
 
   it('does not clip a bar that opens at monday midnight', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'open-monday',
       kind: 'homework',
@@ -522,14 +417,13 @@ describe('week bars', () => {
       endAt: '2026-10-22T12:00:00+08:00',
       done: false,
     });
-    const bar = barNamed(layout.weekBars([edge], WEEK_START, NOW), edge.title);
+    const bar = barNamed(weekBars([edge], WEEK_START, NOW), edge.title);
     expect(bar.clippedStart).toBe(false);
     expect(bar.clippedEnd).toBe(false);
     expect(bar.left).toBe(0);
   });
 
   it('uses the date when a running bar ends on the next monday midnight', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'label-week-end',
       kind: 'homework',
@@ -538,7 +432,7 @@ describe('week bars', () => {
       endAt: '2026-10-26T00:00:00+08:00',
       done: false,
     });
-    const bar = barNamed(layout.weekBars([edge], WEEK_START, NOW), edge.title);
+    const bar = barNamed(weekBars([edge], WEEK_START, NOW), edge.title);
     expect(bar.state).toBe('run');
     expect(bar.kind).toBe('bar');
     expect(bar.clippedEnd).toBe(false);
@@ -548,8 +442,7 @@ describe('week bars', () => {
 
 describe('calendar headline', () => {
   it('counts five deadlines this week and three still unfinished', async () => {
-    const layout = await loadLayout();
-    const headline = layout.calendarHeadline(
+    const headline = calendarHeadline(
       sampleRows(),
       'week',
       0,
@@ -567,30 +460,29 @@ describe('calendar headline', () => {
   });
 
   it('names the next week, the previous week, and a three week gap', async () => {
-    const layout = await loadLayout();
     const rows = sampleRows();
-    expect(layout.calendarHeadline(rows, 'week', 1, WEEK_START + WEEK_MS, WEEK_START + 2 * WEEK_MS, NOW)).toEqual({
+    expect(calendarHeadline(rows, 'week', 1, WEEK_START + WEEK_MS, WEEK_START + 2 * WEEK_MS, NOW)).toEqual({
       count: 4,
       remaining: null,
       caption: '项在这周截止',
       relative: '下周',
       range: `10月26日 ${EN} 11月1日`,
     });
-    expect(layout.calendarHeadline(rows, 'week', -1, WEEK_START - WEEK_MS, WEEK_START, NOW)).toEqual({
+    expect(calendarHeadline(rows, 'week', -1, WEEK_START - WEEK_MS, WEEK_START, NOW)).toEqual({
       count: 2,
       remaining: null,
       caption: '项在这周截止',
       relative: '上周',
       range: `10月12日 ${EN} 10月18日`,
     });
-    expect(layout.calendarHeadline(rows, 'week', -3, WEEK_START - 3 * WEEK_MS, WEEK_START - 2 * WEEK_MS, NOW)).toEqual({
+    expect(calendarHeadline(rows, 'week', -3, WEEK_START - 3 * WEEK_MS, WEEK_START - 2 * WEEK_MS, NOW)).toEqual({
       count: 0,
       remaining: null,
       caption: '项在这周截止',
       relative: '3 周前',
       range: `9月28日 ${EN} 10月4日`,
     });
-    expect(layout.calendarHeadline(rows, 'week', 2, WEEK_START + 2 * WEEK_MS, WEEK_START + 3 * WEEK_MS, NOW)).toEqual({
+    expect(calendarHeadline(rows, 'week', 2, WEEK_START + 2 * WEEK_MS, WEEK_START + 3 * WEEK_MS, NOW)).toEqual({
       count: 2,
       remaining: null,
       caption: '项在这周截止',
@@ -600,8 +492,7 @@ describe('calendar headline', () => {
   });
 
   it('counts a calendar month separately from a week and hides the range', async () => {
-    const layout = await loadLayout();
-    const october = layout.calendarHeadline(
+    const october = calendarHeadline(
       sampleRows(),
       'month',
       0,
@@ -616,7 +507,7 @@ describe('calendar headline', () => {
       relative: '本月',
       range: null,
     });
-    const november = layout.calendarHeadline(
+    const november = calendarHeadline(
       sampleRows(),
       'month',
       1,
@@ -631,7 +522,7 @@ describe('calendar headline', () => {
       relative: '2026 年 11 月',
       range: null,
     });
-    const september = layout.calendarHeadline(
+    const september = calendarHeadline(
       [],
       'month',
       -1,
@@ -646,7 +537,6 @@ describe('calendar headline', () => {
   });
 
   it('counts an end on the opening instant and ignores an end on the closing instant', async () => {
-    const layout = await loadLayout();
     const endsAtOpen = row({
       id: 'edge-open',
       kind: 'homework',
@@ -663,7 +553,7 @@ describe('calendar headline', () => {
       endAt: '2026-10-26T00:00:00+08:00',
       done: false,
     });
-    const headline = layout.calendarHeadline(
+    const headline = calendarHeadline(
       [endsAtClose, endsAtOpen],
       'week',
       0,
@@ -673,14 +563,13 @@ describe('calendar headline', () => {
     );
     expect(headline.count).toBe(1);
     expect(headline.remaining).toBe(0);
-    const empty = layout.calendarHeadline([], 'week', 0, WEEK_START, WEEK_START + WEEK_MS, NOW);
+    const empty = calendarHeadline([], 'week', 0, WEEK_START, WEEK_START + WEEK_MS, NOW);
     expect(empty.count).toBe(0);
     expect(empty.remaining).toBe(0);
     expect(empty.caption).toBe('项在本周截止');
   });
 
   it('leaves a deadline at the current instant out of the remaining count', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'ends-now',
       kind: 'homework',
@@ -689,7 +578,7 @@ describe('calendar headline', () => {
       endAt: new Date(NOW).toISOString(),
       done: false,
     });
-    const headline = layout.calendarHeadline(
+    const headline = calendarHeadline(
       [edge],
       'week',
       0,
@@ -699,14 +588,13 @@ describe('calendar headline', () => {
     );
     expect(headline.count).toBe(1);
     expect(headline.remaining).toBe(0);
-    expect(layout.calendarState(edge, NOW)).toBe('end');
+    expect(calendarState(edge, NOW)).toBe('end');
   });
 });
 
 describe('month grid', () => {
   it('builds 35 monday-first cells for october 2026 and marks the 21st today', async () => {
-    const layout = await loadLayout();
-    const grid = layout.monthGrid(sampleRows(), 0, NOW);
+    const grid = monthGrid(sampleRows(), 0, NOW);
     expect(grid.cells).toHaveLength(35);
     expect(grid.title).toBe('本月');
     expect(grid.fromMs).toBe(beijingMidnight('2026-09-28'));
@@ -726,8 +614,7 @@ describe('month grid', () => {
   });
 
   it('lists a homework on its start and due days and a point exam only once', async () => {
-    const layout = await loadLayout();
-    const grid = layout.monthGrid(sampleRows(), 0, NOW);
+    const grid = monthGrid(sampleRows(), 0, NOW);
     const start = eventsNamed(cellOn(grid.cells, '2026-10-14'), chapter3.title);
     expect(start).toHaveLength(1);
     expect(start[0]).toMatchObject({
@@ -767,8 +654,7 @@ describe('month grid', () => {
   });
 
   it('names november with 42 cells and keeps today on the beijing date before utc midnight', async () => {
-    const layout = await loadLayout();
-    const november = layout.monthGrid(sampleRows(), 1, NOW);
+    const november = monthGrid(sampleRows(), 1, NOW);
     expect(november.title).toBe('2026 年 11 月');
     expect(november.cells).toHaveLength(42);
     expect(november.fromMs).toBe(beijingMidnight('2026-10-26'));
@@ -781,14 +667,14 @@ describe('month grid', () => {
     expect(eventsNamed(nov1, finalMock.title)).toEqual([
       expect.objectContaining({ kind: 'point', label: '09:00 期末模拟', done: false, soon: false }),
     ]);
-    const september = layout.monthGrid([], -1, NOW);
+    const september = monthGrid([], -1, NOW);
     expect(september.title).toBe('2026 年 9 月');
     expect(september.cells).toHaveLength(35);
     expect(september.cells[0]?.dayMs).toBe(beijingMidnight('2026-08-31'));
     expect(september.cells[0]?.inMonth).toBe(false);
     expect(september.cells.every((cell) => cell.events.length === 0)).toBe(true);
 
-    const early = layout.monthGrid([], 0, at('2026-10-21T02:00:00+08:00'));
+    const early = monthGrid([], 0, at('2026-10-21T02:00:00+08:00'));
     expect(early.cells.filter((cell) => cell.today).map((cell) => cell.dayMs)).toEqual([
       beijingMidnight('2026-10-21'),
     ]);
@@ -797,8 +683,7 @@ describe('month grid', () => {
 
 describe('week agenda', () => {
   it('puts two unfinished running rows first, then names the 21st today', async () => {
-    const layout = await loadLayout();
-    const groups = layout.weekAgenda([...sampleRows(), wednesdayExam], WEEK_START, NOW);
+    const groups = weekAgenda([...sampleRows(), wednesdayExam], WEEK_START, NOW);
     expect(groups.map((group) => [group.title, group.subtitle])).toEqual([
       ['进行中', '2 项'],
       ['周一', '10月19日'],
@@ -838,8 +723,7 @@ describe('week agenda', () => {
   });
 
   it('omits the running group when the week is not the current one', async () => {
-    const layout = await loadLayout();
-    const groups = layout.weekAgenda([...sampleRows(), wednesdayExam], WEEK_START + WEEK_MS, NOW);
+    const groups = weekAgenda([...sampleRows(), wednesdayExam], WEEK_START + WEEK_MS, NOW);
     expect(groups.some((group) => group.key === 'running' || group.title === '进行中' || group.title === '今天')).toBe(false);
     const due = groups.find((group) => group.subtitle === '10月29日');
     expect(due?.title).toBe('周四');
@@ -847,14 +731,12 @@ describe('week agenda', () => {
   });
 
   it('skips an empty running header when nothing is in progress', async () => {
-    const layout = await loadLayout();
-    const groups = layout.weekAgenda([wednesdayExam], WEEK_START, NOW);
+    const groups = weekAgenda([wednesdayExam], WEEK_START, NOW);
     expect(groups.map((group) => group.title)).toEqual(['今天']);
-    expect(layout.weekAgenda([], WEEK_START, NOW)).toEqual([]);
+    expect(weekAgenda([], WEEK_START, NOW)).toEqual([]);
   });
 
   it('shows a deadline on the next monday midnight as a date', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'agenda-week-end',
       kind: 'homework',
@@ -863,7 +745,7 @@ describe('week agenda', () => {
       endAt: '2026-10-26T00:00:00+08:00',
       done: false,
     });
-    const groups = layout.weekAgenda([edge], WEEK_START, NOW);
+    const groups = weekAgenda([edge], WEEK_START, NOW);
     const running = groups.find((group) => group.key === 'running');
     expect(running?.items.map((item) => [item.what, item.timeLabel, item.row.title])).toEqual([
       ['截止', '10/26', '下周一零点仍开放'],
@@ -871,7 +753,6 @@ describe('week agenda', () => {
   });
 
   it('omits the running group at the next monday midnight', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'cross-week',
       kind: 'homework',
@@ -880,12 +761,11 @@ describe('week agenda', () => {
       endAt: '2026-10-28T18:00:00+08:00',
       done: false,
     });
-    const groups = layout.weekAgenda([edge], WEEK_START, WEEK_START + WEEK_MS);
+    const groups = weekAgenda([edge], WEEK_START, WEEK_START + WEEK_MS);
     expect(groups.some((group) => group.key === 'running' || group.title === '进行中')).toBe(false);
   });
 
   it('does not list a start that falls on the current instant', async () => {
-    const layout = await loadLayout();
     const edge = row({
       id: 'starts-now',
       kind: 'homework',
@@ -894,7 +774,7 @@ describe('week agenda', () => {
       endAt: '2026-10-25T18:00:00+08:00',
       done: false,
     });
-    const groups = layout.weekAgenda([edge], WEEK_START, NOW);
+    const groups = weekAgenda([edge], WEEK_START, NOW);
     const starts = groups.flatMap((group) => group.items).filter((item) => item.what === '开始');
     expect(starts).toEqual([]);
     const running = groups.find((group) => group.key === 'running');

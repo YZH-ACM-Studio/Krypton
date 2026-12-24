@@ -131,8 +131,8 @@ describe('competitive companion payload', () => {
     expect(problemDetail).to.match(/const showCompanion = !examMode\?\.enabled/);
     expect(problemDetail).to.match(/tdoc\?\.participationMode !== 'team'/);
     expect(problemDetail).to.include('canSubmitBack={canSubmitBack}');
-    expect(problemDetail).to.include('toolbarAfterRecords=');
-    expect(problemDetail).to.match(/toolbarAfterRecords[\s\S]*compact/);
+    expect(problemDetail).to.include('toolbarAfterRecords={ideToolbarAfterRecords}');
+    expect(problemDetail).to.match(/const ideToolbarAfterRecords = useMemo\([\s\S]*?<CompetitiveCompanionBridge[\s\S]+?\bcompact\b/);
   });
 
   it('posts text/plain JSON to CPH and companion ports without a CORS preflight', async () => {

@@ -1,12 +1,9 @@
-// A static import fails collection while src/pages/problem-sets/calendar-week.tsx is absent.
 import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
+import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { studentSetRowView, type ContestRow } from '../../src/pages/problem-sets/model.ts';
-
-const weekLoaders = import.meta.glob('../../src/pages/problem-sets/calendar-week.tsx');
-const WEEK_SOURCE = 'src/pages/problem-sets/calendar-week.tsx';
+import { CalendarWeek } from '@/pages/problem-sets/calendar-week';
+import { studentSetRowView, type ContestRow } from '@/pages/problem-sets/model';
 
 const NOW = Date.parse('2026-10-21T14:32:00+08:00');
 const WEEK_START = Date.parse('2026-10-19T00:00:00+08:00');
@@ -33,37 +30,7 @@ const TRIGGER_HEIGHT = 28;
 const CARD_WIDTH = 320;
 const CARD_HEIGHT = 220;
 
-interface CalendarWeekProps {
-  rows: readonly ContestRow[];
-  weekStartMs: number;
-  nowMs: number;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function weekLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(weekLoaders)) {
-    if (!key.endsWith(WEEK_SOURCE)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadCalendarWeek(): Promise<(props: CalendarWeekProps) => ReactElement> {
-  const load = weekLoader();
-  expect(typeof load, `${WEEK_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${WEEK_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${WEEK_SOURCE} must be a module`);
-  const component = readField(imported, 'CalendarWeek');
-  expect(typeof component, 'CalendarWeek').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('CalendarWeek must be a function');
-  return component as (props: CalendarWeekProps) => ReactElement;
-}
+type CalendarWeekProps = ComponentProps<typeof CalendarWeek>;
 
 function contest(
   fields: Partial<ContestRow> & Pick<ContestRow, 'id' | 'kind' | 'title' | 'beginAt' | 'endAt'>,
@@ -238,7 +205,6 @@ function expectDocumentOrder(titles: readonly string[]): void {
 }
 
 async function renderWeek(props: CalendarWeekProps, options: { pageScroll?: boolean } = {}) {
-  const CalendarWeek = await loadCalendarWeek();
   const week = <CalendarWeek rows={props.rows} weekStartMs={props.weekStartMs} nowMs={props.nowMs} />;
   // 40px is shorter than one week row, so this node is the page scroller.
   const body = options.pageScroll
@@ -252,7 +218,7 @@ async function renderWeek(props: CalendarWeekProps, options: { pageScroll?: bool
   );
   const scrollerNode = view.container.querySelector('[data-page-scroll]');
   const pageScroll = scrollerNode instanceof HTMLElement ? scrollerNode : null;
-  return { CalendarWeek, pageScroll, ...view };
+  return { pageScroll, ...view };
 }
 
 function openDialog(): HTMLElement {
@@ -301,7 +267,6 @@ describe('calendar week view', () => {
     const view = await renderWeek({ rows: WEEK_ROWS, weekStartMs: WEEK_START, nowMs: NOW });
     expect(screen.getByText(NOW_LABEL)).toBeTruthy();
 
-    const { CalendarWeek } = view;
     view.rerender(
       <>
         <button type="button">{OUTSIDE}</button>
@@ -422,7 +387,7 @@ describe('calendar week view', () => {
         view.rerender(
           <>
             <button type="button">{OUTSIDE}</button>
-            <view.CalendarWeek rows={WEEK_ROWS} weekStartMs={WEEK_START} nowMs={NOW + second * 1000} />
+            <CalendarWeek rows={WEEK_ROWS} weekStartMs={WEEK_START} nowMs={NOW + second * 1000} />
           </>,
         );
       }

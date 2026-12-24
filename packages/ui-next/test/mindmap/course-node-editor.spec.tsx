@@ -1,13 +1,15 @@
-// A static import fails collection while src/pages/course/node-editor/editor.tsx is absent.
-import { Profiler, type ComponentType, type ReactNode } from 'react';
+import { Profiler, type ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ReactFlowProvider, type Node as FlowNode, type ReactFlowProps } from '@xyflow/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { ChapterDraft, SectionDraft } from '../../src/pages/course/types.ts';
-import { PageResolver } from '../../src/pages/resolver.tsx';
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { CourseNodeMindmapEditPage } from '@/pages/course/mindmap-editor';
+import { CourseNodeEditor, type CourseNodeEditorProps } from '@/pages/course/node-editor/editor';
+import { parseCourseNodeEditorSnapshot } from '@/pages/course/node-editor/state';
+import type { ChapterDraft, SectionDraft } from '@/pages/course/types';
+import { PageResolver } from '@/pages/resolver';
 
 const captured = vi.hoisted(() => ({
   onNodeDragStop: null as ReactFlowProps['onNodeDragStop'] | null,
@@ -33,9 +35,6 @@ vi.mock('@xyflow/react', async () => {
     },
   };
 });
-
-const editorLoaders = import.meta.glob('../../src/pages/course/node-editor/editor.tsx');
-const EDITOR_SOURCE = 'src/pages/course/node-editor/editor.tsx';
 
 const VERSION = '2026-10-16T00:00:00.000Z';
 const MAP_UPDATED = '2026-10-16T00:00:05.000Z';
@@ -66,15 +65,6 @@ const SAVED = /已保存 · \d{2}:\d{2}/;
 
 type User = ReturnType<typeof userEvent.setup>;
 
-interface CourseNodeEditorProps {
-  nodeId: string;
-  initial?: unknown;
-  search?: string;
-  chapters?: readonly ChapterDraft[];
-  onOpenChapter?: (chapterId: number, sectionId: number | null) => void;
-  className?: string;
-}
-
 interface RecordedCall {
   url: string;
   init: RequestInit | undefined;
@@ -87,15 +77,8 @@ interface FetchSession {
   held: Array<(response: Response) => void>;
 }
 
-let CourseNodeEditor: ComponentType<CourseNodeEditorProps> | null = null;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
 }
 
 function makeBootstrap(templateName: string, data: unknown): KryptonBootstrap {
@@ -502,38 +485,6 @@ function installPageFetch(saved: Record<string, unknown>): RecordedCall[] {
   return calls;
 }
 
-function isComponent(value: unknown): value is ComponentType {
-  return typeof value === 'function';
-}
-
-function isEditor(value: unknown): value is ComponentType<CourseNodeEditorProps> {
-  return typeof value === 'function';
-}
-
-async function loadEditor(): Promise<ComponentType<CourseNodeEditorProps>> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(editorLoaders)) {
-    if (key.endsWith(EDITOR_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${EDITOR_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${EDITOR_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${EDITOR_SOURCE} must be a module`);
-  const editor = readField(imported, 'CourseNodeEditor');
-  expect(typeof editor, 'CourseNodeEditor is not exported').toBe('function');
-  if (!isEditor(editor)) throw new TypeError('CourseNodeEditor must be a function');
-  return editor;
-}
-
-async function loadPage(): Promise<ComponentType> {
-  const imported: unknown = await import('../../src/pages/course/mindmap-editor.tsx');
-  if (!isRecord(imported)) throw new TypeError('mindmap editor module is missing');
-  const page = readField(imported, 'CourseNodeMindmapEditPage');
-  expect(typeof page, 'CourseNodeMindmapEditPage is not exported').toBe('function');
-  if (!isComponent(page)) throw new TypeError('CourseNodeMindmapEditPage must be a function');
-  return page;
-}
-
 function renderShell(templateName: string, data: unknown, page: ReactNode) {
   return render(
     <BootstrapProvider bootstrap={makeBootstrap(templateName, data)}>
@@ -545,13 +496,11 @@ function renderShell(templateName: string, data: unknown, page: ReactNode) {
 }
 
 function renderCourseEditor(props: CourseNodeEditorProps, snapshot: Record<string, unknown>, rejectMessage: string | null = null): FetchSession {
-  if (!CourseNodeEditor) throw new Error('CourseNodeEditor was not loaded');
   const session = installFetch(snapshot, rejectMessage);
-  const Editor = CourseNodeEditor;
   renderShell(props.initial ? 'mindmap_course_edit.html' : 'course_editor.html', props.initial ? snapshot : {}, (
     <ReactFlowProvider>
       <div style={{ width: 1200, height: 720 }}>
-        <Editor {...props} />
+        <CourseNodeEditor {...props} />
       </div>
     </ReactFlowProvider>
   ));
@@ -561,7 +510,7 @@ function renderCourseEditor(props: CourseNodeEditorProps, snapshot: Record<strin
 function editorProps(snapshot: Record<string, unknown>, extra: Partial<CourseNodeEditorProps> = {}): CourseNodeEditorProps {
   return {
     nodeId: COURSE_ID,
-    initial: snapshot,
+    initial: parseCourseNodeEditorSnapshot(snapshot),
     chapters: sampleChapters(),
     className: 'h-full',
     ...extra,
@@ -737,9 +686,8 @@ describe('course node editor', () => {
   const flowVisibility = document.createElement('style');
   flowVisibility.textContent = '.react-flow__node{visibility:visible !important}';
 
-  beforeAll(async () => {
+  beforeAll(() => {
     document.head.append(flowVisibility);
-    CourseNodeEditor = await loadEditor();
   });
 
   afterAll(() => {
@@ -1245,15 +1193,13 @@ describe('course node editor', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       const snapshot = courseSnapshot();
-      if (!CourseNodeEditor) throw new Error('CourseNodeEditor was not loaded');
       installFetch(snapshot, null);
-      const Editor = CourseNodeEditor;
       let renders = 0;
       renderShell('mindmap_course_edit.html', snapshot, (
         <ReactFlowProvider>
           <div style={{ width: 1200, height: 720 }}>
             <Profiler id="course-node-editor" onRender={() => { renders += 1; }}>
-              <Editor {...editorProps(snapshot)} />
+              <CourseNodeEditor {...editorProps(snapshot)} />
             </Profiler>
           </div>
         </ReactFlowProvider>
@@ -1275,11 +1221,10 @@ describe('course node editor', () => {
 });
 
 describe('course node editor page', () => {
-  it('shows the course node title and breadcrumb', async () => {
+  it('shows the course node title and breadcrumb', () => {
     const data = pagePayload();
-    const Page = await loadPage();
     installPageFetch(data);
-    renderShell('mindmap_course_edit.html', data, <Page />);
+    renderShell('mindmap_course_edit.html', data, <CourseNodeMindmapEditPage />);
 
     expect(screen.getByRole('heading', { name: PAGE_TITLE })).toBeTruthy();
     const crumbText = screen.getByRole('navigation', { name: 'breadcrumb' }).textContent ?? '';
@@ -1303,9 +1248,8 @@ describe('course node editor page', () => {
     const savedNodes = saved.nodes;
     if (!Array.isArray(savedNodes)) throw new TypeError('saved nodes');
     for (const node of savedNodes) if (isRecord(node) && node._id === COURSE_ID) node.topic = renamed;
-    const Page = await loadPage();
     installPageFetch(saved);
-    renderShell('mindmap_course_edit.html', data, <Page />);
+    renderShell('mindmap_course_edit.html', data, <CourseNodeMindmapEditPage />);
     await waitFor(() => {
       expect(nodeById(COURSE_ID).textContent).toContain(COURSE_TITLE);
     });

@@ -1,14 +1,15 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
-import { PRIV } from '../../src/lib/perms.ts';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '@/lib/bootstrap';
+import { PRIV } from '@/lib/perms';
+import { KryptonHomePage } from '@/pages/home';
+import { StudentHomePage } from '@/pages/home/student-home';
 import {
   schoolWeekStart,
   studentCalendarUrl,
   studentSetRowView,
   type ContestRow,
-} from '../../src/pages/problem-sets/model.ts';
-import { KryptonHomePage } from '../../src/pages/home.tsx';
+} from '@/pages/problem-sets/model';
 
 vi.mock('@/pages/home/teacher-home', async () => {
   const react = await import('react');
@@ -18,8 +19,6 @@ vi.mock('@/pages/home/teacher-home', async () => {
     },
   };
 });
-
-const studentLoaders = import.meta.glob('../../src/pages/home/student-home.tsx');
 
 const NOW_ISO = '2026-10-21T06:32:00.000Z';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -500,14 +499,8 @@ describe('student home page', () => {
     expect(screen.queryByText(LOOP_TITLE)).toBeNull();
   });
 
-  it('exports student home page', async () => {
-    const load = Object.values(studentLoaders).at(0);
-    expect(typeof load, 'src/pages/home/student-home.tsx').toBe('function');
-    if (typeof load !== 'function') return;
-    const imported: unknown = await load();
-    if (typeof imported !== 'object' || imported === null) throw new TypeError('StudentHomePage must be exported');
-    const record = imported as Record<string, unknown>;
-    expect(typeof record.StudentHomePage).toBe('function');
+  it('exports student home page', () => {
+    expect(typeof StudentHomePage).toBe('function');
   });
 
   it('focuses the soonest unfinished homework and keeps one primary action', async () => {

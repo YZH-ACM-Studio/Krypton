@@ -131,7 +131,7 @@ describe('p1.17 pre-contest team batch workspace contracts', () => {
     expect(teamModel).to.include('export async function paginateTeams');
     expect(teamModel).to.include('export async function listTeams');
     expect(contestModel).to.include('withContestTeamBoundary(domainId, tid');
-    expect(contestModel).to.include('withContestTeamBoundary(tdoc.domainId, tdoc.docId');
+    expect(contestModel).to.include('withContestTeamReadBoundary(tdoc.domainId, tdoc.docId');
   });
 
   it('does not make contest scoring, submission or Vigil runtime paths depend on batch collections', () => {

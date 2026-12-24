@@ -1,33 +1,15 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { type SeatFilter } from '@/pages/exam-classroom/model';
+import { SeatStatusFilter } from '@/pages/exam-classroom/seat-status-filter';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
-import {
-  type EndpointPreflight,
-  type SeatFilter,
-} from '../../src/pages/exam-classroom/model.ts';
-
-// A static import fails collection while seat-status-filter.tsx is absent.
-const filterLoaders = import.meta.glob('../../src/pages/exam-classroom/seat-status-filter.tsx');
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const FILTER_SOURCE = 'src/pages/exam-classroom/seat-status-filter.tsx';
 const HINT = '未检测实时在线状态';
-
-interface SeatStatusFilterProps {
-  counts: Record<SeatFilter, number>;
-  value: SeatFilter;
-  preflightState: EndpointPreflight['state'];
-  onValueChange: (filter: SeatFilter) => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
 
 function counts(partial: Partial<Record<SeatFilter, number>> = {}): Record<SeatFilter, number> {
   return {
@@ -52,25 +34,6 @@ function expectTabCount(label: string, count: number): void {
   expect(screen.getByRole('tab', { name: new RegExp(`^${label}`) })).toHaveTextContent(String(count));
 }
 
-function filterLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(filterLoaders)) {
-    if (key.endsWith(FILTER_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadSeatStatusFilter(): Promise<ComponentType<SeatStatusFilterProps>> {
-  const load = filterLoader();
-  expect(typeof load, FILTER_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${FILTER_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('seat status filter module must be an object');
-  const value = readField(imported, 'SeatStatusFilter');
-  expect(typeof value, 'SeatStatusFilter').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('SeatStatusFilter must be a function');
-  return value as ComponentType<SeatStatusFilterProps>;
-}
-
 function expectDesignGateClean(): void {
   expectGateClean([FILTER_SOURCE]);
 }
@@ -81,7 +44,6 @@ function expectExplicitVariants(): void {
 
 describe('classroom seat status filter', () => {
   it('未检测在线时只显示全部、已绑定和未绑定，并提示未检测', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({ all: 3, bound: 2, unbound: 1 })}
@@ -113,7 +75,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('能检测在线时显示在线和离线，不显示已绑定，也不提示未检测', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         // bound stays positive so hiding a zero count cannot explain the missing 已绑定 tab.
@@ -134,7 +95,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('当前冲突计数为零时仍显示，点击未绑定会切换', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     const onValueChange = vi.fn<(filter: SeatFilter) => void>();
     render(
       <SeatStatusFilter
@@ -159,7 +119,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('不需要预检时用已绑定，且不提示未检测', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({ all: 3, bound: 2, online: 1, offline: 1, unbound: 1 })}
@@ -176,7 +135,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('计数全为零时仍显示全部，未检测提示只在 unavailable', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     const hidden = render(
       <SeatStatusFilter
         counts={counts()}
@@ -204,7 +162,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('未检测时忽略在线和离线计数，并按固定顺序排列', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({
@@ -230,7 +187,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('能检测在线时忽略已绑定计数，并按固定顺序排列', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({
@@ -256,7 +212,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('当前筛选计数为零时仍显示该项，不限于冲突', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({ all: 2, bound: 1, unbound: 1, pairing: 0 })}
@@ -276,7 +231,6 @@ describe('classroom seat status filter', () => {
   });
 
   it('能检测在线且当前选中离线时，计数为零仍显示离线', async () => {
-    const SeatStatusFilter = await loadSeatStatusFilter();
     render(
       <SeatStatusFilter
         counts={counts({ all: 2, online: 2, offline: 0 })}

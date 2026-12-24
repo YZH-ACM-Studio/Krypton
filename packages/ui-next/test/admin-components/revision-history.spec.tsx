@@ -1,61 +1,11 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType, type ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { RevisionHistory, type RevisionHistoryRow } from '@/components/admin/revision-history';
 import { expectGateClean } from '../design/helpers.ts';
 
-// A static import fails collection while revision-history.tsx is absent.
-const revisionHistoryLoaders = import.meta.glob('../../src/components/admin/revision-history.tsx');
-
 const SOURCE = 'src/components/admin/revision-history.tsx';
-
-interface RevisionHistoryRow {
-  key: string;
-  title: ReactNode;
-  meta?: ReactNode;
-  current?: boolean;
-  action?: ReactNode;
-  detail?: { summary: string; content: ReactNode };
-}
-
-interface RevisionHistoryProps {
-  title: string;
-  summary?: ReactNode;
-  rows: RevisionHistoryRow[];
-  currentLabel?: string;
-  defaultOpen?: boolean;
-}
-
-function revisionHistoryLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(revisionHistoryLoaders)) {
-    if (key.endsWith(SOURCE)) return load;
-  }
-  return undefined;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-async function loadRevisionHistory(): Promise<ComponentType<RevisionHistoryProps>> {
-  const load = revisionHistoryLoader();
-  expect(typeof load, SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('revision-history module must be an object');
-  }
-  const value = readField(imported, 'RevisionHistory');
-  expect(typeof value, 'RevisionHistory').toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError('RevisionHistory must be a function');
-  }
-  return value as ComponentType<RevisionHistoryProps>;
-}
 
 function publishedRows(): RevisionHistoryRow[] {
   return [
@@ -113,14 +63,12 @@ function requireSummary(root: ParentNode): HTMLElement {
 }
 
 describe('revision history', () => {
-  it('rows 为空时 container.firstChild 为 null', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('rows 为空时 container.firstChild 为 null', () => {
     const { container } = render(<RevisionHistory title="版本历史" summary="没有版本" rows={[]} defaultOpen />);
     expect(container.firstChild).toBeNull();
   });
 
-  it('只有当前行带 data-current，徽标默认为使用中', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('只有当前行带 data-current，徽标默认为使用中', () => {
     const { container } = render(<RevisionHistory title="版本历史" rows={publishedRows()} />);
     const [current, previous, oldest] = requireRows(rootDetails(container));
 
@@ -141,15 +89,13 @@ describe('revision history', () => {
     expect(oldest.querySelector('[data-slot="badge"]')).toBeNull();
   });
 
-  it('currentLabel 替换当前行徽标文本', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('currentLabel 替换当前行徽标文本', () => {
     const { container } = render(<RevisionHistory title="版本历史" rows={publishedRows()} currentLabel="本活动使用中" />);
     const [current] = requireRows(rootDetails(container));
     expect(requireBadge(current).textContent?.trim()).toBe('本活动使用中');
   });
 
-  it('打开后能找到行内操作按钮', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('打开后能找到行内操作按钮', () => {
     const { container } = render(
       <RevisionHistory
         title="版本历史"
@@ -164,8 +110,7 @@ describe('revision history', () => {
     expect(item).toBeInstanceOf(HTMLElement);
   });
 
-  it('详情行的内层 summary 与 content 渲染在内层 details 中', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('详情行的内层 summary 与 content 渲染在内层 details 中', () => {
     const { container } = render(
       <RevisionHistory
         title="版本历史"
@@ -191,8 +136,7 @@ describe('revision history', () => {
     expect(content?.textContent).toContain('端口：443');
   });
 
-  it('defaultOpen 省略时根 details 无 open，为 true 时有', async () => {
-    const RevisionHistory = await loadRevisionHistory();
+  it('defaultOpen 省略时根 details 无 open，为 true 时有', () => {
     const rows = [{ key: 'v1', title: 'v1' }];
     const closed = render(<RevisionHistory title="版本历史" summary="1 个已发布版本" rows={rows} />);
     const closedRoot = rootDetails(closed.container);

@@ -1,13 +1,12 @@
-// A static import fails collection while src/pages/set-workspace/program-page.tsx is absent.
 import type { ProblemKind } from '@hydrooj/common';
 import { EditorView } from '@codemirror/view';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { sectionHref } from '../../src/pages/set-workspace/model.ts';
-import { codeDraftScope, saveEndCodeDrafts } from '../../src/pages/set-workspace/end-save';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { codeDraftScope, saveEndCodeDrafts } from '@/pages/set-workspace/end-save';
+import { sectionHref } from '@/pages/set-workspace/model';
+import { ProgramProblemPage } from '@/pages/set-workspace/program-page';
 import type {
   DraftMap,
   SetWorkspace,
@@ -19,7 +18,7 @@ import type {
   WsTotals,
   WsUrls,
   WsWindow,
-} from '../../src/pages/set-workspace/model.ts';
+} from '@/pages/set-workspace/model';
 
 const transport = vi.hoisted(() => ({
   getJson: vi.fn<(path: string, fallback: string) => Promise<unknown>>(),
@@ -37,9 +36,6 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
   };
 });
 
-const pageLoaders = import.meta.glob('../../src/pages/set-workspace/program-page.tsx');
-const PAGE_SOURCE = 'src/pages/set-workspace/program-page.tsx';
-
 const TID = '64b8000000000000000000a1';
 const CODE = 'int main(){return 0;}';
 const RID = 'r-program-1';
@@ -52,15 +48,6 @@ const LANG_LABEL = '编程语言';
 const BOTH_LANGS: Record<string, string> = { 'cc.cc17': 'C++17', 'py.py3': 'Python 3' };
 
 type User = ReturnType<typeof userEvent.setup>;
-
-interface ProgramPageProps {
-  ws: SetWorkspace;
-  item: WsItem;
-  problems: Map<number, WorkspaceProblem>;
-  langRange: Record<string, string>;
-  drafts?: DraftMap;
-  onDraftsChange?: (drafts: DraftMap) => void;
-}
 
 interface WorkspaceOverrides extends Omit<Partial<SetWorkspace>, 'action' | 'urls' | 'totals' | 'window'> {
   action?: Partial<WsAction>;
@@ -79,29 +66,6 @@ interface FormCall {
   path: string;
   body: URLSearchParams;
   fallback: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadProgramPage(): Promise<(props: ProgramPageProps) => ReactElement> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${PAGE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PAGE_SOURCE} must be a module`);
-  return asFunction<(props: ProgramPageProps) => ReactElement>(readField(imported, 'ProgramProblemPage'), 'ProgramProblemPage');
 }
 
 function bootstrap(): KryptonBootstrap {
@@ -295,7 +259,6 @@ function langKey(pid: number): string {
 }
 
 function mount(
-  Page: (props: ProgramPageProps) => ReactElement,
   ws: SetWorkspace,
   current: WsItem,
   problems: Map<number, WorkspaceProblem>,
@@ -305,7 +268,7 @@ function mount(
   window.__KRYPTON_BOOTSTRAP__ = data;
   return render(
     <BootstrapProvider bootstrap={data}>
-      <Page ws={ws} item={current} problems={problems} langRange={langRange} />
+      <ProgramProblemPage ws={ws} item={current} problems={problems} langRange={langRange} />
     </BootstrapProvider>,
   );
 }
@@ -404,12 +367,11 @@ function fetchTarget(input: RequestInfo | URL): string {
 
 describe('program problem page', () => {
   it('shows score-only feedback without requiring or displaying a verdict', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
+      const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     transport.getJson.mockResolvedValue({ rdoc: { score: 80, judging: false } });
     seedCode(ws, 1001);
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
     expect(await screen.findByText('得分 20 / 25')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -417,15 +379,14 @@ describe('program problem page', () => {
   });
 
   it('shows allowed score-only compiled-fill feedback in an ACM set without inventing an error verdict', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1', feedback: { score: true, verdict: false, details: false } });
+      const current = item(1001, { kind: 'program_fill', label: '5-1', feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({
       kind: 'contest', flavor: 'acm', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
       groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
     });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'compile', template: { lang: 'py.py3', surface: [{ type: 'code', code: 'print(' }, { type: 'region', id: 'expr', title: '表达式' }, { type: 'code', code: ')' }] } });
     transport.getJson.mockResolvedValue({ rdoc: { score: 80, judging: false } });
-    mount(Page, ws, current, new Map([[1001, problem]]));
+    mount(ws, current, new Map([[1001, problem]]));
     fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: '2' } });
     clickSubmit();
     expect(await screen.findByText('得分 20 / 25')).toBeInTheDocument();
@@ -434,11 +395,10 @@ describe('program problem page', () => {
   });
 
   it('submits configured paper code directly with the current round and never posts a legacy draft', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({ kind: 'paper', officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('programming', '编程题', [current], 7)], urls: { submitCode: `/paper/${TID}/submit-code/__PID__`, draftUpsert: null } });
     seedCode(ws, 1001);
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
     await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
     expect(transport.postJson.mock.calls[0]?.slice(0, 2)).toEqual([`/paper/${TID}/submit-code/1001`, { code: CODE, lang: 'cc.cc17', roundId: 'round-2', operationId: expect.any(String) }]);
@@ -446,15 +406,14 @@ describe('program problem page', () => {
   });
 
   it('reuses manual code requests after a lost receipt and creates a new operation only after acknowledgement', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({
       kind: 'paper',
       officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
       groups: [groupOf('programming', '编程题', [current], 7)],
       urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
     });
-    const open = () => mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    const open = () => mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     seedCode(ws, 1001);
     transport.postJson.mockRejectedValueOnce(new Error('连接中断')).mockResolvedValueOnce({ url: '/login' });
     const view = open();
@@ -477,8 +436,7 @@ describe('program problem page', () => {
   });
 
   it('submits and retries in this tab even if the browser cannot store or clear its operation ID', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({
       kind: 'paper',
       officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
@@ -486,7 +444,7 @@ describe('program problem page', () => {
       urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
     });
     seedCode(ws, 1001);
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     const fail = () => { throw new DOMException('full', 'QuotaExceededError'); };
     const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(fail);
     const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(fail);
@@ -511,8 +469,7 @@ describe('program problem page', () => {
   });
 
   it('shares the operation ID with a concurrent deadline save while preserving manual submission semantics', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({
       kind: 'paper',
       rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
@@ -520,7 +477,7 @@ describe('program problem page', () => {
       groups: [groupOf('programming', '编程题', [current], 7)],
       urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
     });
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     act(() => replaceEditor(CODE));
     const delayed = Promise.withResolvers<{ rid: string }>();
     const post = vi.fn(() => delayed.promise);
@@ -541,8 +498,7 @@ describe('program problem page', () => {
   });
 
   it('restores code only in its own domain, account, set, round and problem', async () => {
-    const Page = await loadProgramPage();
-    const user = userEvent.setup();
+      const user = userEvent.setup();
     const editor = () => document.querySelector('.cm-content');
     const viewFor = (uid = 7, domain = 'system', tid = TID, round = 1, pid = 1001) => {
       const bs = bootstrap();
@@ -559,7 +515,7 @@ describe('program problem page', () => {
       ws.tid = tid;
       const page = (
         <BootstrapProvider bootstrap={bs}>
-          <Page ws={ws} item={current} problems={new Map([[pid, problemOf(pid, STATEMENT)]])} langRange={BOTH_LANGS} />
+          <ProgramProblemPage ws={ws} item={current} problems={new Map([[pid, problemOf(pid, STATEMENT)]])} langRange={BOTH_LANGS} />
         </BootstrapProvider>
       );
       return { ws, bs, page };
@@ -594,14 +550,13 @@ describe('program problem page', () => {
   });
 
   it('restores and explicitly saves text program-fill answers with their version', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1' });
+      const current = item(1001, { kind: 'program_fill', label: '5-1' });
     const ws = workspace({ kind: 'homework', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { saveAnswers: `/homework/${TID}/round/save` } });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'text', template: { surface: [{ type: 'code', code: 'print(' }, { type: 'region', id: 'expr', title: '表达式' }, { type: 'code', code: ')' }] } });
     const onDraftsChange = vi.fn<(drafts: DraftMap) => void>();
     const draft = { answers: { expr: '1' }, submittedAnswers: { expr: '1' }, version: 4 };
     transport.postJson.mockResolvedValue({ changed: [1001], unchanged: [], versions: { 1001: 5 }, drafts: [{ pid: 1001, answers: { expr: '2' }, submittedAnswers: { expr: '2' }, version: 5 }] });
-    render(<BootstrapProvider bootstrap={bootstrap()}><Page ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map([[1001, draft]])} onDraftsChange={onDraftsChange} /></BootstrapProvider>);
+    render(<BootstrapProvider bootstrap={bootstrap()}><ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map([[1001, draft]])} onDraftsChange={onDraftsChange} /></BootstrapProvider>);
     expect(screen.getByRole('textbox', { name: '表达式' })).toHaveValue('1');
     expect(screen.queryByRole('button', { name: '自测' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^提交记录/ })).not.toBeInTheDocument();
@@ -616,14 +571,13 @@ describe('program problem page', () => {
 
   it('keeps text-fill input made during saving dirty until the next explicit save over HTTP', async () => {
     vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1' });
+      const current = item(1001, { kind: 'program_fill', label: '5-1' });
     const ws = workspace({ kind: 'homework', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { saveAnswers: `/homework/${TID}/round/save` } });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'text', template: { surface: [{ type: 'region', id: 'expr', title: '表达式' }] } });
     const onDraftsChange = vi.fn<(drafts: DraftMap) => void>();
     const pending = Promise.withResolvers<Record<string, unknown>>();
     transport.postJson.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ versions: { 1001: 2 } });
-    render(<BootstrapProvider bootstrap={bootstrap()}><Page ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={onDraftsChange} /></BootstrapProvider>);
+    render(<BootstrapProvider bootstrap={bootstrap()}><ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={onDraftsChange} /></BootstrapProvider>);
     const input = screen.getByRole('textbox', { name: '表达式' });
     fireEvent.change(input, { target: { value: 'A' } });
     fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
@@ -647,15 +601,14 @@ describe('program problem page', () => {
   });
 
   it('retries an unknown text-fill save without submitting newer input in the same click', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1' });
+      const current = item(1001, { kind: 'program_fill', label: '5-1' });
     const ws = workspace({ kind: 'homework', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { saveAnswers: `/homework/${TID}/round/save` } });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'text', template: { surface: [{ type: 'region', id: 'expr', title: '表达式' }] } });
     const pending = Promise.withResolvers<Record<string, unknown>>();
     transport.postJson.mockReturnValueOnce(pending.promise)
       .mockResolvedValueOnce({ versions: { 1001: 1 } })
       .mockResolvedValueOnce({ versions: { 1001: 2 } });
-    render(<BootstrapProvider bootstrap={bootstrap()}><Page ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={vi.fn()} /></BootstrapProvider>);
+    render(<BootstrapProvider bootstrap={bootstrap()}><ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={vi.fn()} /></BootstrapProvider>);
     fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: 'A' } });
     fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
     fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: 'B' } });
@@ -674,12 +627,11 @@ describe('program problem page', () => {
   });
 
   it('can correct a confirmed rejected text-fill save with a new operation', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1' });
+      const current = item(1001, { kind: 'program_fill', label: '5-1' });
     const ws = workspace({ kind: 'homework', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null }, groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { saveAnswers: `/homework/${TID}/round/save` } });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'text', template: { surface: [{ type: 'region', id: 'expr', title: '表达式' }] } });
     transport.postJson.mockResolvedValueOnce({ accepted: false, error: { message: '答案内容无效。' } }).mockResolvedValueOnce({ versions: { 1001: 1 } });
-    render(<BootstrapProvider bootstrap={bootstrap()}><Page ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={vi.fn()} /></BootstrapProvider>);
+    render(<BootstrapProvider bootstrap={bootstrap()}><ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} drafts={new Map()} onDraftsChange={vi.fn()} /></BootstrapProvider>);
     fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: 'bad' } });
     fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('答案内容无效。');
@@ -709,8 +661,7 @@ describe('program problem page', () => {
     ['program_fill', 'browser'], ['function', 'browser'], ['program_fill', 'client'], ['function', 'client'],
     ['program_fill', 'practice'], ['function', 'practice'],
   ] as const)('connects %s workbench pretests, samples and records in %s mode', async (kind, mode) => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind });
+      const current = item(1001, { kind });
     const practice = mode === 'practice';
     const practiceUrl = `/sets/${TID}/practice/__PID__`;
     const ws = workspace({ mode: practice ? 'browser' : mode, groups: [groupOf(kind, '代码题', [current], 5)],
@@ -729,7 +680,7 @@ describe('program problem page', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => new Response(JSON.stringify(
       init?.method === 'POST' ? { rid: 'selftest' } : { rdoc: { status: 1, testCases: [{ id: 1, status: 1, time: 2, memory: 128, message: '4' }] } },
     ), { headers: { 'Content-Type': 'application/json' } }));
-    const view = mount(Page, ws, current, new Map([[1001, problem]]), { c: 'C', ...BOTH_LANGS });
+    const view = mount(ws, current, new Map([[1001, problem]]), { c: 'C', ...BOTH_LANGS });
     if (kind === 'function') act(() => replaceEditor('return 2;'));
     else fireEvent.change(screen.getByRole('textbox', { name: '函数体' }), { target: { value: 'return 2;' } });
     await waitFor(() => expect(screen.getByRole('button', { name: /^提交记录/ })).toHaveTextContent('1'));
@@ -759,12 +710,11 @@ describe('program problem page', () => {
   });
 
   it('keeps practice drafts scoped to the paper and retries the scored submission with its original operation', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({ phase: 'ended', practice: { paperKey: 'first', submitPids: [1001] },
       groups: [groupOf('programming', '编程题', [current], 7)], urls: { submit: '/practice/__PID__' } });
     const problems = new Map([[1001, problemOf(1001, '整数翻倍', { type: 'default', langs: ['disabled', 'cc'] })]]);
-    const open = (state: SetWorkspace) => mount(Page, state, current, problems, { cc: 'C++' });
+    const open = (state: SetWorkspace) => mount(state, current, problems, { cc: 'C++' });
     const first = open(ws);
     act(() => replaceEditor('int main() {}'));
     transport.postJson.mockRejectedValueOnce(new Error('连接中断')).mockResolvedValueOnce({ rid: RID });
@@ -785,10 +735,9 @@ describe('program problem page', () => {
   });
 
   it('keeps record reopening available on a read-only programming workspace', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = workspace({ action: { canSubmit: false }, groups: [groupOf('programming', '编程题', [current], 7)] });
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     const split = screen.getByRole('separator', { name: '调整题面和编辑器的宽度' }).parentElement;
     expect(split?.firstElementChild).toHaveStyle({ width: '44%' });
     fireEvent.click(screen.getByRole('button', { name: '收起提交记录' }));
@@ -803,8 +752,7 @@ describe('program problem page', () => {
   });
 
   it('disables previous on the first problem and next on the last problem', async () => {
-    const Page = await loadProgramPage();
-    const only = item(2001, { kind: 'function', label: '6-1', title: '删除结点' });
+      const only = item(2001, { kind: 'function', label: '6-1', title: '删除结点' });
     const first = item(1001, { label: '7-1', title: '括号匹配' });
     const last = item(1002, { label: '7-2', title: '链表反转' });
     const ws = workspace({
@@ -819,7 +767,7 @@ describe('program problem page', () => {
       [1002, problemOf(1002, '链表反转的题面正文')],
     ]);
 
-    const firstView = mount(Page, ws, first, problems);
+    const firstView = mount(ws, first, problems);
     expect(screen.getByText(HOMEWORK_STATEMENT)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '上一题' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '上一题' })).toHaveAttribute('data-variant', 'secondary');
@@ -830,19 +778,18 @@ describe('program problem page', () => {
     expect(transport.getJson.mock.calls.every((call) => /\/record\?/.test(call[0]))).toBe(true);
     firstView.unmount();
 
-    const lastView = mount(Page, ws, last, problems);
+    const lastView = mount(ws, last, problems);
     expect(screen.getByRole('button', { name: '下一题' })).toBeDisabled();
     expect(screen.getByRole('link', { name: '上一题' })).toHaveAttribute('href', sectionHref(ws, 'problems', { q: 1001 }));
     lastView.unmount();
 
-    mount(Page, ws, only, problems);
+    mount(ws, only, problems);
     expect(screen.getByRole('button', { name: '上一题' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '下一题' })).toBeDisabled();
   });
 
   it('renders a client contest statement from the problem map and submits with examShell', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: 'A', title: '最短路计数', score: 100 });
+      const current = item(1001, { label: 'A', title: '最短路计数', score: 100 });
     const ws = workspace({
       kind: 'contest',
       flavor: 'acm',
@@ -870,7 +817,7 @@ describe('program problem page', () => {
       if (/\/record\?/.test(path)) return Promise.resolve({ rdocs: [] });
       return Promise.resolve(recordBody(1, 0));
     });
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     expect(screen.getByText(STATEMENT)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole('link', { name: '详情' })).toHaveAttribute('href', `/exam-mode/${TID}/record/656f10000000000000000001`));
     expect(transport.getJson.mock.calls.some((call) => call[0].includes(`/exam-mode/${TID}/record`))).toBe(true);
@@ -890,14 +837,13 @@ describe('program problem page', () => {
   });
 
   it('stops a legacy submit on draft failure and retries once without replacing fetch', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = paperProgram(current);
     ws.urls.submitCode = `/paper/${TID}/submit-code/__PID__`;
     const fetchBefore = window.fetch;
     const saved = Promise.withResolvers<Record<string, unknown>>();
     transport.postForm.mockRejectedValueOnce(new Error('保存草稿失败。')).mockReturnValueOnce(saved.promise).mockResolvedValueOnce({ rid: RID });
-    mount(Page, ws, current, new Map([[current.pid, problemOf(current.pid, STATEMENT)]]));
+    mount(ws, current, new Map([[current.pid, problemOf(current.pid, STATEMENT)]]));
     act(() => replaceEditor(CODE));
     clickSubmit();
     expect(await screen.findByRole('alert')).toHaveTextContent('保存草稿失败。');
@@ -914,8 +860,7 @@ describe('program problem page', () => {
   });
 
   it('saves the paper draft before submit-code', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配', state: 'draft' });
+      const current = item(1001, { label: '7-1', title: '括号匹配', state: 'draft' });
     const ws = workspace({
       kind: 'paper',
       flavor: 'paper',
@@ -945,7 +890,7 @@ describe('program problem page', () => {
       return Promise.resolve(recordBody(1, 0));
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     expect(screen.getByText(HOMEWORK_STATEMENT)).toBeInTheDocument();
     const before = transport.postForm.mock.calls.length;
     clickSubmit();
@@ -974,8 +919,7 @@ describe('program problem page', () => {
   });
 
   it('polls the record and shows the verdict', async () => {
-    const Page = await loadProgramPage();
-    vi.useFakeTimers();
+      vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
@@ -987,7 +931,7 @@ describe('program problem page', () => {
       return Promise.resolve(recordBody(1, 100));
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     clickSubmit();
     await settle(() => shows('Accepted'));
 
@@ -1001,8 +945,7 @@ describe('program problem page', () => {
   });
 
   it('hides the submit button in preview when verify submit is empty', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     for (const verifySubmit of [null, ''] as const) {
       const ws = workspace({
         mode: 'preview',
@@ -1010,7 +953,7 @@ describe('program problem page', () => {
         groups: [groupOf('programming', '编程题', [current], 7)],
         urls: { verifySubmit },
       });
-      const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+      const view = mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
       expect(screen.getByText(HOMEWORK_STATEMENT)).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /^提交验题/ })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
@@ -1023,8 +966,7 @@ describe('program problem page', () => {
   });
 
   it('shows the verify submit button in preview when verify submit is set', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({
       mode: 'preview',
       action: { canSubmit: false },
@@ -1032,7 +974,7 @@ describe('program problem page', () => {
       urls: { verifySubmit: `/teach/homework/${TID}/verify/submit` },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     expect(screen.getByText(HOMEWORK_STATEMENT)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^提交验题/ })).toBeEnabled();
     expect(screen.queryByRole('button', { name: /^提交(?:\s*F10)?$/ })).not.toBeInTheDocument();
@@ -1040,15 +982,14 @@ describe('program problem page', () => {
   });
 
   it('renders a statement background that has no state', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '删除链表结点' });
+      const current = item(1001, { label: '7-1', title: '删除链表结点' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     const view = statementView({
       background: { content: '背景' },
       hints: { content: '这是提示' },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, '普通 markdown 题面', { type: 'programming' }, { programmingStatementView: view })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, '普通 markdown 题面', { type: 'programming' }, { programmingStatementView: view })]]));
     expect(screen.getByRole('heading', { name: '题目背景' })).toBeInTheDocument();
     expect(screen.getByText('背景', { exact: true })).toBeInTheDocument();
     expect(screen.getByText('这是提示')).toBeInTheDocument();
@@ -1058,10 +999,9 @@ describe('program problem page', () => {
   });
 
   it('drags the statement width and the submission history height', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     const widthHandle = screen.getByRole('separator', { name: '调整题面和编辑器的宽度' });
     const heightHandle = screen.getByRole('separator', { name: '调整题面和提交记录的高度' });
     const split = widthHandle.parentElement;
@@ -1093,13 +1033,12 @@ describe('program problem page', () => {
   });
 
   it('offers only config.langs and submits that language', async () => {
-    const Page = await loadProgramPage();
-    const user = userEvent.setup();
+      const user = userEvent.setup();
     const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['py.py3'] })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['py.py3'] })]]));
     expect(languageTrigger()).toHaveTextContent('Python (py3)');
     expect(languageTrigger()).not.toHaveTextContent('C++17');
     await openLanguages(user);
@@ -1114,24 +1053,22 @@ describe('program problem page', () => {
   });
 
   it('offers every langRange language when config.langs is absent', async () => {
-    const Page = await loadProgramPage();
-    const user = userEvent.setup();
+      const user = userEvent.setup();
     const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]));
     await openLanguages(user);
     expect(optionNames()).toEqual(['C++17', 'Python (py3)']);
   });
 
   it('restores a saved language and ignores a language outside the options', async () => {
-    const Page = await loadProgramPage();
-    const user = userEvent.setup();
+      const user = userEvent.setup();
     const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     const problems = new Map<number, WorkspaceProblem>([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]);
 
-    const first = mount(Page, ws, current, problems);
+    const first = mount(ws, current, problems);
     expect(languageTrigger()).toHaveTextContent('C++17');
     await openLanguages(user);
     await user.click(screen.getByRole('button', { name: /Python \(py3\)/ }));
@@ -1139,7 +1076,7 @@ describe('program problem page', () => {
     expect(languageTrigger()).toHaveTextContent('Python (py3)');
     first.unmount();
 
-    const restored = mount(Page, ws, current, problems);
+    const restored = mount(ws, current, problems);
     expect(languageTrigger()).toHaveTextContent('Python (py3)');
     expect(languageTrigger()).not.toHaveTextContent('C++17');
     restored.unmount();
@@ -1148,19 +1085,18 @@ describe('program problem page', () => {
     const restricted = new Map<number, WorkspaceProblem>([
       [1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: ['py.py3'] })],
     ]);
-    mount(Page, ws, current, restricted);
+    mount(ws, current, restricted);
     expect(languageTrigger()).toHaveTextContent('Python (py3)');
     expect(languageTrigger()).not.toHaveTextContent('C++17');
   });
 
   it('shows the deferred result when the submit response has no rid', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
+      const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
     transport.postJson.mockResolvedValue({ tid: TID, url: `/homework/${TID}` });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     clickSubmit();
     await waitFor(() => expect(transport.postJson).toHaveBeenCalled());
     expect(document.body).toHaveTextContent(DEFERRED);
@@ -1169,15 +1105,14 @@ describe('program problem page', () => {
   });
 
   it('shows statement time and memory in the header when config has neither', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     const view = statementView({
       description: { state: 'present', content: '有时空限制的题面' },
       limits: { complete: true, time: '1s', memory: '256m' },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, '题面正文', { type: 'programming' }, { programmingStatementView: view })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, '题面正文', { type: 'programming' }, { programmingStatementView: view })]]));
     const head = problemHead();
     expect(head.textContent).toContain('1s');
     expect(head.textContent).toContain('256m');
@@ -1190,28 +1125,26 @@ describe('program problem page', () => {
   });
 
   it('omits the empty-limit dash when neither source has limits', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     const view = statementView({
       description: { state: 'present', content: '没有时空限制的题面' },
       limits: { complete: true },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, '没有限制的题面', { type: 'programming' }, { programmingStatementView: view })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, '没有限制的题面', { type: 'programming' }, { programmingStatementView: view })]]));
     expect(screen.getByText('没有时空限制的题面')).toBeInTheDocument();
     expect(document.body.textContent ?? '').not.toContain(EMPTY_MARK);
   });
 
   it('scales a perfect record onto a 25-point problem', async () => {
-    const Page = await loadProgramPage();
-    vi.useFakeTimers();
+      vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 25 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 100));
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     clickSubmit();
     await settle(() => shows('得分 25 / 25'));
     expect(document.body).toHaveTextContent('得分 25 / 25');
@@ -1219,22 +1152,20 @@ describe('program problem page', () => {
   });
 
   it('scales an 80-point record onto a 100-point problem', async () => {
-    const Page = await loadProgramPage();
-    vi.useFakeTimers();
+      vi.useFakeTimers();
     const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 80));
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     clickSubmit();
     await settle(() => shows('得分 80 / 100'));
     expect(document.body).toHaveTextContent('得分 80 / 100');
   });
 
   it('dispatches ws-storage when the overview column toggles', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     const details: unknown[] = [];
     const onStorage: EventListener = (event) => {
@@ -1247,7 +1178,7 @@ describe('program problem page', () => {
     window.addEventListener('ws-storage', onStorage);
 
     try {
-      mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+      mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
       const toggle = screen.getByRole('button', { name: COLUMN_LABEL });
       fireEvent.click(toggle);
       expect(details).toEqual([{ key: `ws-col:${TID}`, value: '1' }]);
@@ -1264,8 +1195,7 @@ describe('program problem page', () => {
   });
 
   it('counts consecutive wrong answers from zero on this page', async () => {
-    const Page = await loadProgramPage();
-    vi.useFakeTimers();
+      vi.useFakeTimers();
     const current = item(1001, { label: 'A', title: '最短路计数', score: 0, submits: 0 });
     const ws = workspace({
       kind: 'contest',
@@ -1284,7 +1214,7 @@ describe('program problem page', () => {
     });
     transport.getJson.mockResolvedValue(recordBody(2, 0));
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     expect(screen.getByText(STATEMENT)).toBeInTheDocument();
     clickSubmit();
     await settle(() => shows('错误 1 次'));
@@ -1298,25 +1228,23 @@ describe('program problem page', () => {
   });
 
   it('shows the failure alert when the problem is missing', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
 
-    mount(Page, ws, current, new Map());
+    mount(ws, current, new Map());
     expect(screen.getByRole('alert')).toHaveTextContent('题面加载失败，请刷新页面。');
     expect(transport.getJson).not.toHaveBeenCalled();
   });
 
   it.each(['paper', 'homework'] as const)('keeps %s edits local while idle and on unmount', async (kind) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = kind === 'paper' ? paperProgram(current) : workspace({
       kind,
       groups: [groupOf('programming', '编程题', [current], 7)],
       urls: { draftUpsert: `/homework/${TID}/draft/__PID__` },
     });
-    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    const view = mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     act(() => replaceEditor('int answer = 1;'));
     await advance(800);
     view.unmount();
@@ -1326,13 +1254,12 @@ describe('program problem page', () => {
   });
 
   it('does not continue a legacy submit after leaving during the draft save', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001);
+      const current = item(1001);
     const ws = paperProgram(current);
     ws.urls.submitCode = `/paper/${TID}/submit-code/__PID__`;
     const saved = Promise.withResolvers<Record<string, unknown>>();
     transport.postForm.mockReturnValueOnce(saved.promise);
-    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    const view = mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     act(() => replaceEditor(CODE));
     clickSubmit();
     view.unmount();
@@ -1345,10 +1272,8 @@ describe('program problem page', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
     try {
-      const Page = await loadProgramPage();
-      const current = item(1001, { label: '7-1', title: '括号匹配' });
+          const current = item(1001, { label: '7-1', title: '括号匹配' });
       const view = mount(
-        Page,
         paperProgram(current),
         current,
         new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]),
@@ -1380,8 +1305,7 @@ describe('program problem page', () => {
   });
 
   it('allows paste when rules.prohibitCodePaste is set under practice mode', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '括号匹配' });
+      const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({
       phase: 'ended',
       practice: { paperKey: 'fixed', submitPids: [1001] },
@@ -1391,7 +1315,6 @@ describe('program problem page', () => {
     });
 
     const formalView = mount(
-      Page,
       workspace({
         phase: 'answering',
         rules: { showDifficulty: false, discussion: true, prohibitCodePaste: true, autoSaveBeforeEnd: false },
@@ -1415,7 +1338,7 @@ describe('program problem page', () => {
     expect(blockedEditor.textContent).not.toContain('int blocked = 1;');
     formalView.unmount();
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
     const editor = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('.cm-content');
       expect(node).not.toBeNull();
@@ -1433,8 +1356,7 @@ describe('program problem page', () => {
   });
 
   it('ignores stored formal language picks in practice mode', async () => {
-    const Page = await loadProgramPage();
-    localStorage.setItem(langKey(1001), 'py.py3');
+      localStorage.setItem(langKey(1001), 'py.py3');
     const current = item(1001, { label: '7-1', title: '括号匹配' });
     const ws = workspace({
       phase: 'ended',
@@ -1443,14 +1365,13 @@ describe('program problem page', () => {
       urls: { submit: `/sets/${TID}/practice/__PID__` },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming' })]]));
     expect(languageTrigger()).toHaveTextContent('C++17');
     expect(languageTrigger()).not.toHaveTextContent('Python (py3)');
   });
 
   it('renders inline per-blank verdicts and text-match history labels for text program_fill in practice mode', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { kind: 'program_fill', label: '5-1', title: '字符串填空', score: 20 });
+      const current = item(1001, { kind: 'program_fill', label: '5-1', title: '字符串填空', score: 20 });
     const ws = workspace({
       phase: 'ended',
       practice: { paperKey: 'fixed', submitPids: [1001] },
@@ -1495,7 +1416,7 @@ describe('program problem page', () => {
       },
     });
 
-    mount(Page, ws, current, new Map([[1001, problem]]));
+    mount(ws, current, new Map([[1001, problem]]));
     fireEvent.change(screen.getByRole('textbox', { name: '第一空' }), { target: { value: 'ans1' } });
     fireEvent.change(screen.getByRole('textbox', { name: '第二空' }), { target: { value: 'ans2' } });
     fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
@@ -1513,8 +1434,7 @@ describe('program problem page', () => {
   });
 
   it('suppresses ACM header and attempt formatting when codePolicy is acm in practice mode', async () => {
-    const Page = await loadProgramPage();
-    vi.useFakeTimers();
+      vi.useFakeTimers();
     const current = item(1001, { label: 'A', title: '最短路计数', score: 100, submits: 2 });
     const ws = workspace({
       kind: 'contest',
@@ -1528,7 +1448,7 @@ describe('program problem page', () => {
     });
     transport.getJson.mockResolvedValue(recordBody(2, 0));
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     act(() => replaceEditor(CODE));
     expect(screen.getByText('分数 100')).toBeInTheDocument();
     expect(screen.queryByText(/我的结果/)).toBeNull();
@@ -1539,8 +1459,7 @@ describe('program problem page', () => {
   });
 
   it('disables practice submission when config.langs is empty instead of falling back to langRange', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '语言交集为空' });
+      const current = item(1001, { label: '7-1', title: '语言交集为空' });
     const ws = workspace({
       phase: 'ended',
       practice: { paperKey: 'fixed', submitPids: [1001] },
@@ -1548,15 +1467,14 @@ describe('program problem page', () => {
       urls: { submit: `/sets/${TID}/practice/__PID__` },
     });
 
-    mount(Page, ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: [] })]]), BOTH_LANGS);
+    mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT, { type: 'programming', langs: [] })]]), BOTH_LANGS);
     expect(screen.getByText('本题没有可用的评测语言。')).toBeInTheDocument();
     expect(screen.getByText('只读')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /提交补题/ })).toBeNull();
   });
 
   it('isolates sibling langRange entries and allows compiled structured problems with problem-explicit hidden langs', async () => {
-    const Page = await loadProgramPage();
-    const user = userEvent.setup();
+      const user = userEvent.setup();
     const p1 = item(1001, { label: '7-1', title: '普通编程' });
     const p2 = item(1002, { kind: 'function', label: '6-1', title: '隐藏语言函数题' });
     const p3 = item(1003, { kind: 'function', label: '6-2', title: '无可用语言函数题' });
@@ -1584,7 +1502,7 @@ describe('program problem page', () => {
       })],
     ]);
 
-    const first = mount(Page, ws, p1, problems, combinedLangs);
+    const first = mount(ws, p1, problems, combinedLangs);
     await openLanguages(user);
     expect(optionNames()).toEqual(['C++17', 'Python (py3)']);
     expect(optionNames()).not.toContain('VJ');
@@ -1592,7 +1510,7 @@ describe('program problem page', () => {
     first.unmount();
 
     transport.postJson.mockResolvedValue({ rid: '507f1f77bcf86cd799439012' });
-    const second = mount(Page, ws, p2, problems, combinedLangs);
+    const second = mount(ws, p2, problems, combinedLangs);
     expect(screen.queryByText('本题没有可用的评测语言。')).toBeNull();
     act(() => replaceEditor('int f(){return 1;}'));
     fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
@@ -1600,14 +1518,13 @@ describe('program problem page', () => {
     expect(jsonCalls()[0]?.body.lang).toBe('secret');
     second.unmount();
 
-    mount(Page, ws, p3, problems, combinedLangs);
+    mount(ws, p3, problems, combinedLangs);
     expect(screen.getByText('本题没有可用的评测语言。')).toBeInTheDocument();
     expect(screen.getByText('只读')).toBeInTheDocument();
   });
 
   it('shows a read-only practice notice with a direct problem link on ended coding views', async () => {
-    const Page = await loadProgramPage();
-    const prog = item(1001, { label: '7-1', title: '二维数组' });
+      const prog = item(1001, { label: '7-1', title: '二维数组' });
     const fn = item(1002, { kind: 'function', label: '6-1', title: '矩阵求和' });
     const excluded = item(1003, { label: '7-2', title: '已剔除题', excluded: true });
     const problems = new Map<number, WorkspaceProblem>([
@@ -1630,34 +1547,34 @@ describe('program problem page', () => {
       urls: { practice: `/sets/${TID}/practice` },
     };
 
-    const progView = mount(Page, workspace(base), prog, problems);
+    const progView = mount(workspace(base), prog, problems);
     expect(screen.getByText('当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。')).toBeInTheDocument();
     const progLink = screen.getByRole('link', { name: '去补题' });
     expect(progLink).toHaveAttribute('href', `/sets/${TID}/practice?section=problems&q=1001`);
     expect(progLink).toHaveAttribute('data-variant', 'primary');
     progView.unmount();
 
-    const fnView = mount(Page, workspace(base), fn, problems);
+    const fnView = mount(workspace(base), fn, problems);
     expect(screen.getByText('当前为正式答卷只读视图，本题集已开放自由补题（不计入正式成绩）。')).toBeInTheDocument();
     const fnLink = screen.getByRole('link', { name: '去补题' });
     expect(fnLink).toHaveAttribute('href', `/sets/${TID}/practice?section=problems&q=1002`);
     expect(fnLink).toHaveAttribute('data-variant', 'primary');
     fnView.unmount();
 
-    const excludedView = mount(Page, workspace(base), excluded, problems);
+    const excludedView = mount(workspace(base), excluded, problems);
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     excludedView.unmount();
 
-    const closedView = mount(Page, workspace({ ...base, urls: { practice: null } }), prog, problems);
+    const closedView = mount(workspace({ ...base, urls: { practice: null } }), prog, problems);
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     closedView.unmount();
 
-    const contestView = mount(Page, workspace({ ...base, kind: 'contest', flavor: 'acm' }), prog, problems);
+    const contestView = mount(workspace({ ...base, kind: 'contest', flavor: 'acm' }), prog, problems);
     expect(screen.queryByRole('link', { name: '去补题' })).toBeNull();
     expect(screen.getByText('比赛已结束：这里是赛后补题，提交不计入比赛成绩。')).toBeInTheDocument();
     contestView.unmount();
 
-    const inPracticeView = mount(Page, workspace({
+    const inPracticeView = mount(workspace({
       ...base,
       practice: { paperKey: 'fixed', submitPids: [1001] },
       action: { canSubmit: true },
@@ -1669,8 +1586,7 @@ describe('program problem page', () => {
   });
 
   it('submits configured ended contest practice via problem_submit and uses practice=1 for records and pretest', async () => {
-    const Page = await loadProgramPage();
-    const current = item(1001, { label: '7-1', title: '画地为牢', score: 20, rawMax: 100 });
+      const current = item(1001, { label: '7-1', title: '画地为牢', score: 20, rawMax: 100 });
     const ws = workspace({
       kind: 'contest',
       flavor: 'oi',
@@ -1697,7 +1613,7 @@ describe('program problem page', () => {
         : recordBody(1, 100),
     ));
 
-    const view = mount(Page, ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]), BOTH_LANGS);
+    const view = mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]), BOTH_LANGS);
     expect(screen.getByText('比赛已结束：这里是赛后补题，提交不计入比赛成绩。')).toBeInTheDocument();
 
     // History queries use practice=1 so hidden contest problems stay accessible.

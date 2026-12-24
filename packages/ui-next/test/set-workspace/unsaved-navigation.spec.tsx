@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { sectionHref, type SetWorkspace, type WsGroup, type WsItem } from '../../src/pages/set-workspace/model.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { sectionHref, type SetWorkspace, type WsGroup, type WsItem } from '@/pages/set-workspace/model';
+import { SetWorkspacePage } from '@/pages/set-workspace/page';
 
 const transport = vi.hoisted(() => ({
   getJson: vi.fn<(path: string, fallback: string) => Promise<unknown>>(),
@@ -20,9 +20,6 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
   };
 });
 
-const pageLoaders = import.meta.glob('../../src/pages/set-workspace/page.tsx');
-const PAGE_SOURCE = 'src/pages/set-workspace/page.tsx';
-
 const TID = '64b8000000000000000000a1';
 const NOW_ISO = '2026-10-18T06:00:00.000Z';
 const STARTED_AT = '2026-10-18T05:00:00.000Z';
@@ -31,31 +28,7 @@ const SINGLE_PID = 1002;
 const PAPER_FINALIZE = `/paper/${TID}/finalize`;
 const HOMEWORK_HAND_IN = `/homework/${TID}/round/hand-in`;
 
-type WorkspacePage = () => ReactElement;
 type WorkspaceKind = 'homework' | 'paper';
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asPage(value: unknown): WorkspacePage {
-  expect(typeof value, 'SetWorkspacePage').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('SetWorkspacePage must be a function');
-  return value as WorkspacePage;
-}
-
-async function loadPage(): Promise<WorkspacePage> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${PAGE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PAGE_SOURCE} must be a module`);
-  return asPage(readField(imported, 'SetWorkspacePage'));
-}
 
 function objectiveItem(pid: number, label: string, kind: WsItem['kind'], title: string): WsItem {
   return {
@@ -249,7 +222,6 @@ function locationAssign(): ReturnType<typeof vi.fn> {
 }
 
 async function openAt(kind: WorkspaceKind, finalize: string): Promise<SetWorkspace> {
-  const Page = await loadPage();
   const ws = workspace(kind, finalize);
   restoreLocation();
   restoreLocation = installLocation('?section=problems&kind=single');
@@ -257,7 +229,7 @@ async function openAt(kind: WorkspaceKind, finalize: string): Promise<SetWorkspa
   window.__KRYPTON_BOOTSTRAP__ = bootstrap;
   render(
     <BootstrapProvider bootstrap={bootstrap}>
-      <Page />
+      <SetWorkspacePage />
     </BootstrapProvider>,
   );
   return ws;

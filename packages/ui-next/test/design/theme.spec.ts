@@ -3,90 +3,17 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  applyTheme,
+  readThemePreference,
+  resolveTheme,
+  THEME_BOOT_SCRIPT,
+  THEME_STORAGE_KEY,
+  useThemePreference,
+  writeThemePreference,
+} from '@/lib/theme';
 
 const COLOR_SCHEME_QUERY = '(prefers-color-scheme: dark)';
-
-// Resolved when the test runs. A static import fails collection while src/lib/theme.ts is absent.
-const themeLoaders = import.meta.glob('../../src/lib/theme.ts');
-
-type ThemePreference = 'light' | 'dark' | 'system';
-type ResolvedTheme = 'light' | 'dark';
-
-interface ThemeApi {
-  THEME_BOOT_SCRIPT: string;
-  THEME_STORAGE_KEY: string;
-  applyTheme: (resolved: ResolvedTheme) => void;
-  readThemePreference: (serverTheme?: string) => ThemePreference;
-  resolveTheme: (pref: ThemePreference, systemDark: boolean) => ResolvedTheme;
-  useThemePreference: (serverTheme?: string) => {
-    preference: ThemePreference;
-    resolved: ResolvedTheme;
-    setPreference: (pref: ThemePreference) => void;
-  };
-  writeThemePreference: (pref: ThemePreference) => void;
-}
-
-function themeLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(themeLoaders)) {
-    if (key.endsWith('src/lib/theme.ts')) {
-      return load;
-    }
-  }
-  return undefined;
-}
-
-function moduleField(moduleObject: object, key: string): unknown {
-  if (!(key in moduleObject)) {
-    return undefined;
-  }
-  return Reflect.get(moduleObject, key) as unknown;
-}
-
-function asThemeString(value: unknown, key: string): string {
-  expect(typeof value, key).toBe('string');
-  if (typeof value !== 'string') {
-    throw new TypeError(`${key} must be a string`);
-  }
-  return value;
-}
-
-function asThemeFunction<T extends (...args: never[]) => unknown>(value: unknown, key: string): T {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as T;
-}
-
-async function loadTheme(): Promise<ThemeApi> {
-  const load = themeLoader();
-  expect(typeof load, 'src/lib/theme.ts').toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError('src/lib/theme.ts must exist');
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('theme module must be an object');
-  }
-  return {
-    THEME_BOOT_SCRIPT: asThemeString(moduleField(imported, 'THEME_BOOT_SCRIPT'), 'THEME_BOOT_SCRIPT'),
-    THEME_STORAGE_KEY: asThemeString(moduleField(imported, 'THEME_STORAGE_KEY'), 'THEME_STORAGE_KEY'),
-    applyTheme: asThemeFunction<ThemeApi['applyTheme']>(moduleField(imported, 'applyTheme'), 'applyTheme'),
-    readThemePreference: asThemeFunction<ThemeApi['readThemePreference']>(
-      moduleField(imported, 'readThemePreference'),
-      'readThemePreference',
-    ),
-    resolveTheme: asThemeFunction<ThemeApi['resolveTheme']>(moduleField(imported, 'resolveTheme'), 'resolveTheme'),
-    useThemePreference: asThemeFunction<ThemeApi['useThemePreference']>(
-      moduleField(imported, 'useThemePreference'),
-      'useThemePreference',
-    ),
-    writeThemePreference: asThemeFunction<ThemeApi['writeThemePreference']>(
-      moduleField(imported, 'writeThemePreference'),
-      'writeThemePreference',
-    ),
-  };
-}
 
 type ChangeListener = (event: { matches: boolean }) => void;
 
@@ -277,13 +204,11 @@ afterEach(() => {
 });
 
 describe('readThemePreference', () => {
-  it('stores the preference under krypton:theme', async () => {
-    const { THEME_STORAGE_KEY } = await loadTheme();
+  it('stores the preference under krypton:theme', () => {
     expect(THEME_STORAGE_KEY).toBe('krypton:theme');
   });
 
-  it('returns a stored light, dark, or system value unchanged', async () => {
-    const { readThemePreference } = await loadTheme();
+  it('returns a stored light, dark, or system value unchanged', () => {
     localStorage.setItem('krypton:theme', 'dark');
     expect(readThemePreference()).toBe('dark');
     expect(readThemePreference('light')).toBe('dark');
@@ -297,8 +222,7 @@ describe('readThemePreference', () => {
     expect(readThemePreference('dark')).toBe('light');
   });
 
-  it('falls back when the stored value is missing or not one of the three states', async () => {
-    const { readThemePreference } = await loadTheme();
+  it('falls back when the stored value is missing or not one of the three states', () => {
     expect(readThemePreference()).toBe('system');
     expect(readThemePreference('light')).toBe('system');
     expect(readThemePreference('')).toBe('system');
@@ -321,8 +245,7 @@ describe('readThemePreference', () => {
     expect(readThemePreference('dark')).toBe('dark');
   });
 
-  it('uses the same fallback when localStorage.getItem throws', async () => {
-    const { readThemePreference } = await loadTheme();
+  it('uses the same fallback when localStorage.getItem throws', () => {
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new TypeError('denied');
     });
@@ -337,8 +260,7 @@ describe('readThemePreference', () => {
 });
 
 describe('resolveTheme', () => {
-  it('follows the system only while the preference is system', async () => {
-    const { resolveTheme } = await loadTheme();
+  it('follows the system only while the preference is system', () => {
     expect(resolveTheme('system', true)).toBe('dark');
     expect(resolveTheme('system', false)).toBe('light');
     expect(resolveTheme('light', true)).toBe('light');
@@ -349,8 +271,7 @@ describe('resolveTheme', () => {
 });
 
 describe('applyTheme', () => {
-  it('toggles only the dark class on the document element', async () => {
-    const { applyTheme } = await loadTheme();
+  it('toggles only the dark class on the document element', () => {
     document.documentElement.className = 'sidebar-open';
     applyTheme('dark');
     expect(document.documentElement.classList.contains('dark')).toBe(true);
@@ -361,8 +282,7 @@ describe('applyTheme', () => {
     expect(document.documentElement.classList.contains('sidebar-open')).toBe(true);
   });
 
-  it('sets an existing theme-color meta to the trimmed --bg token', async () => {
-    const { applyTheme } = await loadTheme();
+  it('sets an existing theme-color meta to the trimmed --bg token', () => {
     stubBackgroundToken('  oklch(0.98 0.002 268)  ');
     const meta = themeColorMeta('#0f172a');
     applyTheme('dark');
@@ -370,8 +290,7 @@ describe('applyTheme', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(true);
   });
 
-  it('keeps the existing theme-color when --bg is empty', async () => {
-    const { applyTheme } = await loadTheme();
+  it('keeps the existing theme-color when --bg is empty', () => {
     stubBackgroundToken('   ');
     const meta = themeColorMeta('#0f172a');
     applyTheme('light');
@@ -379,16 +298,14 @@ describe('applyTheme', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(false);
   });
 
-  it('does not create a theme-color meta when the page has none', async () => {
-    const { applyTheme } = await loadTheme();
+  it('does not create a theme-color meta when the page has none', () => {
     stubBackgroundToken('oklch(0.2 0 0)');
     applyTheme('dark');
     expect(document.head.querySelector('meta[name="theme-color"]')).toBeNull();
     expect(document.documentElement.classList.contains('dark')).toBe(true);
   });
 
-  it('updates theme-color from --bg when the resolved theme is light', async () => {
-    const { applyTheme } = await loadTheme();
+  it('updates theme-color from --bg when the resolved theme is light', () => {
     stubBackgroundToken('oklch(0.99 0.001 268)');
     const meta = themeColorMeta('#111111');
     document.documentElement.classList.add('dark');
@@ -399,8 +316,7 @@ describe('applyTheme', () => {
 });
 
 describe('writeThemePreference', () => {
-  it('writes light, dark, and system under krypton:theme', async () => {
-    const { THEME_STORAGE_KEY, writeThemePreference } = await loadTheme();
+  it('writes light, dark, and system under krypton:theme', () => {
     writeThemePreference('dark');
     expect(localStorage.getItem('krypton:theme')).toBe('dark');
     writeThemePreference('light');
@@ -410,8 +326,7 @@ describe('writeThemePreference', () => {
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
   });
 
-  it('swallows storage exceptions', async () => {
-    const { writeThemePreference } = await loadTheme();
+  it('swallows storage exceptions', () => {
     localStorage.setItem('krypton:theme', 'light');
     const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new TypeError('quota');
@@ -427,8 +342,7 @@ describe('writeThemePreference', () => {
 });
 
 describe('useThemePreference', () => {
-  it('follows a system scheme change, then drops the listener when leaving system', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('follows a system scheme change, then drops the listener when leaving system', () => {
     localStorage.setItem('krypton:theme', 'system');
     const media = installColorScheme(false);
     const { result } = renderHook(() => useThemePreference());
@@ -457,8 +371,7 @@ describe('useThemePreference', () => {
     expect(media.listenerCount()).toBe(0);
   });
 
-  it('keeps following later scheme changes while the preference stays system', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('keeps following later scheme changes while the preference stays system', () => {
     localStorage.setItem('krypton:theme', 'system');
     const media = installColorScheme(true);
     const { result } = renderHook(() => useThemePreference());
@@ -481,8 +394,7 @@ describe('useThemePreference', () => {
     expect(media.listenerCount()).toBeGreaterThan(0);
   });
 
-  it('does not subscribe when a stored light or dark preference wins over the server and the scheme', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('does not subscribe when a stored light or dark preference wins over the server and the scheme', () => {
     localStorage.setItem('krypton:theme', 'light');
     const lightMedia = installColorScheme(true);
     const light = renderHook(() => useThemePreference('dark'));
@@ -510,8 +422,7 @@ describe('useThemePreference', () => {
     expect(darkMedia.listenerCount()).toBe(0);
   });
 
-  it('starts a subscription when setPreference switches back to system', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('starts a subscription when setPreference switches back to system', () => {
     localStorage.setItem('krypton:theme', 'light');
     const media = installColorScheme(true);
     const { result } = renderHook(() => useThemePreference());
@@ -540,8 +451,7 @@ describe('useThemePreference', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(true);
   });
 
-  it('uses the server theme only when storage has no preference', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('uses the server theme only when storage has no preference', () => {
     const darkMedia = installColorScheme(false);
     const darkServer = renderHook(() => useThemePreference('dark'));
     expect(darkServer.result.current.preference).toBe('dark');
@@ -559,8 +469,7 @@ describe('useThemePreference', () => {
     expect(lightMedia.listenerCount()).toBeGreaterThan(0);
   });
 
-  it('uses the scheme at subscription time when switching back to system', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('uses the scheme at subscription time when switching back to system', () => {
     localStorage.setItem('krypton:theme', 'light');
     const media = installColorScheme(false);
     const { result } = renderHook(() => useThemePreference());
@@ -582,8 +491,7 @@ describe('useThemePreference', () => {
     expect(media.listenerCount()).toBeGreaterThan(0);
   });
 
-  it('applies the current system scheme on the first effect when preference starts as system', async () => {
-    const { useThemePreference } = await loadTheme();
+  it('applies the current system scheme on the first effect when preference starts as system', () => {
     installColorScheme(true);
     const applied: boolean[] = [];
     const originalToggle = DOMTokenList.prototype.toggle;
@@ -613,8 +521,7 @@ describe('useThemePreference', () => {
 });
 
 describe('index.html', () => {
-  it('inlines THEME_BOOT_SCRIPT in head before the KRYPTON_HEAD marker', async () => {
-    const { THEME_BOOT_SCRIPT } = await loadTheme();
+  it('inlines THEME_BOOT_SCRIPT in head before the KRYPTON_HEAD marker', () => {
     const html = readFileSync(resolve(import.meta.dirname, '../../index.html'), 'utf8');
     const headAt = html.indexOf('<head');
     const scriptAt = html.indexOf(`<script>${THEME_BOOT_SCRIPT}</script>`);
@@ -641,8 +548,7 @@ describe('index.html', () => {
 });
 
 describe('theme boot script', () => {
-  it('adds dark for a dark preference, leaves light alone, and otherwise follows the scheme', async () => {
-    const { THEME_BOOT_SCRIPT } = await loadTheme();
+  it('adds dark for a dark preference, leaves light alone, and otherwise follows the scheme', () => {
     expect(THEME_BOOT_SCRIPT).not.toContain('__KRYPTON_BOOTSTRAP__');
     expect(bootAddsDark(THEME_BOOT_SCRIPT, 'dark', false)).toBe(true);
     expect(bootAddsDark(THEME_BOOT_SCRIPT, 'light', true)).toBe(false);
@@ -654,8 +560,7 @@ describe('theme boot script', () => {
     expect(bootAddsDark(THEME_BOOT_SCRIPT, 'blue', false)).toBe(false);
   });
 
-  it('clears a dark class already on the document element when the boot result is light', async () => {
-    const { THEME_BOOT_SCRIPT } = await loadTheme();
+  it('clears a dark class already on the document element when the boot result is light', () => {
     document.documentElement.classList.add('dark');
     localStorage.setItem('krypton:theme', 'light');
     installColorScheme(true);
@@ -670,15 +575,13 @@ describe('theme boot script', () => {
     expect(document.documentElement.classList.contains('sidebar-open')).toBe(true);
   });
 
-  it('does not read the bootstrap payload that is assigned later in the body', async () => {
-    const { THEME_BOOT_SCRIPT } = await loadTheme();
+  it('does not read the bootstrap payload that is assigned later in the body', () => {
     Reflect.set(window, '__KRYPTON_BOOTSTRAP__', { theme: 'dark' });
     expect(bootAddsDark(THEME_BOOT_SCRIPT, null, false)).toBe(false);
     expect(bootAddsDark(THEME_BOOT_SCRIPT, 'light', true)).toBe(false);
   });
 
-  it('swallows localStorage and matchMedia failures', async () => {
-    const { THEME_BOOT_SCRIPT } = await loadTheme();
+  it('swallows localStorage and matchMedia failures', () => {
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new TypeError('denied');
     });

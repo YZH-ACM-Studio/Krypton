@@ -229,10 +229,13 @@ describe('p3.22 code implementation authoring and student contract', () => {
     const workspace = read('packages/ui-next/src/pages/structured-code-editors.tsx');
     const lifecycle = read('packages/hydrooj/src/model/code-evaluation-lifecycle.ts');
     const config = read('packages/hydrooj/src/lib/problem-config.ts');
+    const commonStructuredCode = read('packages/common/structured-code.ts');
     expect(workspace).to.include('作答区标题（可选）');
     expect(workspace).to.include('局部要求（可选）');
     expect(workspace).not.to.include('函数签名');
-    expect(config).to.include("['id', 'startLine', 'endLine', 'title', 'description']");
+    expect(config).to.include('validateStructuredCodeTemplate');
+    expect(config).to.include("from '@hydrooj/common'");
+    expect(commonStructuredCode).to.include("['id', 'startLine', 'endLine', 'title', 'description']");
     expect(lifecycle).not.to.include("['id', 'startLine', 'endLine', 'title', 'description']");
     expect(lifecycle).not.to.include('allowEmptySignature');
     expect(lifecycle).not.to.include('region.order');

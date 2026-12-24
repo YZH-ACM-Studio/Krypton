@@ -1,33 +1,15 @@
-import { type ReactNode } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { StepRail, type StepRailItem, type StepState } from '@/components/admin/step-rail';
 import { expectGateClean } from '../design/helpers.ts';
-
-// A static import fails collection while step-rail.tsx is absent.
-const stepRailLoaders = import.meta.glob('../../src/components/admin/step-rail.tsx');
 
 const STEP_RAIL_FILE = 'src/components/admin/step-rail.tsx';
 const RAIL_LABEL = '考试活动步骤';
 
 type StepId = 'basics' | 'policy' | 'targets' | 'run';
-type StepState = 'done' | 'attention' | 'active' | 'todo';
 
-interface StepRailItem {
-  id: StepId;
-  label: string;
-  summary: ReactNode;
-  state: StepState;
-}
-
-interface StepRailProps {
-  items: StepRailItem[];
-  value: StepId;
-  onValueChange: (id: StepId) => void;
-  'aria-label': string;
-}
-
-const ITEMS: readonly StepRailItem[] = [
+const ITEMS: readonly StepRailItem<StepId>[] = [
   { id: 'basics', label: '基本信息', summary: '已计划', state: 'done' },
   { id: 'policy', label: '网络策略', summary: 'v3 已生效', state: 'active' },
   { id: 'targets', label: '目标终端', summary: '草稿有改动', state: 'attention' },
@@ -58,36 +40,6 @@ const MARKER_CLASS: Record<StepState, readonly string[]> = {
 };
 
 const LIST_CLASS = ['flex', 'flex-col', 'gap-0.5', 'p-1.5'] as const;
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function stepRailLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(stepRailLoaders)) {
-    if (key.endsWith(STEP_RAIL_FILE)) return load;
-  }
-  return undefined;
-}
-
-async function loadStepRail(): Promise<(props: StepRailProps) => ReactNode> {
-  const load = stepRailLoader();
-  expect(typeof load, STEP_RAIL_FILE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${STEP_RAIL_FILE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('step-rail module must be an object');
-  }
-  const value = readField(imported, 'StepRail');
-  expect(typeof value, 'StepRail').toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError('StepRail must be a function');
-  }
-  return value as (props: StepRailProps) => ReactNode;
-}
 
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
@@ -328,9 +280,10 @@ function expectRelativeContext(line: Element, item: Element): void {
   expect(classTokens(item), 'relative').toContain('relative');
 }
 
-async function renderRail(overrides: Partial<Omit<StepRailProps, 'onValueChange'>> = {}): Promise<ReturnType<typeof vi.fn>> {
-  const StepRail = await loadStepRail();
-  const onValueChange = vi.fn();
+function renderRail(
+  overrides: Partial<Omit<Parameters<typeof StepRail<StepId>>[0], 'onValueChange'>> = {},
+): ReturnType<typeof vi.fn<(id: StepId) => void>> {
+  const onValueChange = vi.fn<(id: StepId) => void>();
   render(
     <StepRail
       aria-label={overrides['aria-label'] ?? RAIL_LABEL}
@@ -343,8 +296,8 @@ async function renderRail(overrides: Partial<Omit<StepRailProps, 'onValueChange'
 }
 
 describe('step rail', () => {
-  it('names the navigation and marks only the selected step as current', async () => {
-    await renderRail();
+  it('names the navigation and marks only the selected step as current', () => {
+    renderRail();
     const nav = navigation();
     expect(nav.tagName.toLowerCase()).toBe('nav');
     expect(nav).toHaveAttribute('data-slot', 'step-rail');
@@ -364,8 +317,8 @@ describe('step rail', () => {
     }
   });
 
-  it('exposes only the label as the accessible name and describes the summary', async () => {
-    await renderRail();
+  it('exposes only the label as the accessible name and describes the summary', () => {
+    renderRail();
     const button = buttonNamed('基本信息');
     expect(button).toHaveAccessibleName('基本信息');
 
@@ -377,13 +330,12 @@ describe('step rail', () => {
     expect(summary.id).toContain('basics');
     expect(label.id).not.toBe(summary.id);
 
-    const StepRail = await loadStepRail();
     const second = render(
       <StepRail
         aria-label={RAIL_LABEL}
         items={[...ITEMS]}
         value="policy"
-        onValueChange={vi.fn()}
+        onValueChange={vi.fn<(id: StepId) => void>()}
       />,
     );
     const firstLabelId = label.id;
@@ -395,7 +347,7 @@ describe('step rail', () => {
 
   it('calls onValueChange with the clicked step id, including the current step', async () => {
     const user = userEvent.setup();
-    const onValueChange = await renderRail();
+    const onValueChange = renderRail();
 
     await user.click(buttonNamed('目标终端'));
     expect(onValueChange).toHaveBeenCalledTimes(1);
@@ -406,8 +358,8 @@ describe('step rail', () => {
     expect(onValueChange).toHaveBeenLastCalledWith('policy');
   });
 
-  it('renders a check for done and a warning summary for attention', async () => {
-    await renderRail();
+  it('renders a check for done and a warning summary for attention', () => {
+    renderRail();
     const done = buttonNamed('基本信息');
     expect(done).toHaveAttribute('data-state', 'done');
     const doneMarker = marker(done);
@@ -425,8 +377,8 @@ describe('step rail', () => {
     expect(summary.getAttribute('class') ?? '').toContain('text-warning-fg');
   });
 
-  it('paints marker, label, summary, and button classes for every state', async () => {
-    await renderRail();
+  it('paints marker, label, summary, and button classes for every state', () => {
+    renderRail();
 
     for (const [index, item] of ITEMS.entries()) {
       const button = buttonNamed(item.label);
@@ -471,8 +423,8 @@ describe('step rail', () => {
     }
   });
 
-  it('draws a non-interactive connector on every step except the first', async () => {
-    await renderRail();
+  it('draws a non-interactive connector on every step except the first', () => {
+    renderRail();
     const nav = navigation();
     const gap = listGapRem(stepList(nav));
     const items = stepItems(nav);
@@ -500,8 +452,8 @@ describe('step rail', () => {
     }
   });
 
-  it('renders an empty navigation without buttons', async () => {
-    await renderRail({ items: [] });
+  it('renders an empty navigation without buttons', () => {
+    renderRail({ items: [] });
     const nav = navigation();
     expect(nav).toHaveAttribute('data-slot', 'step-rail');
     expect(nav.querySelector('button')).toBeNull();

@@ -1,13 +1,26 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/problem-sets/model.ts is absent.
 import { describe, expect, it } from 'vitest';
+import {
+  calendarRowView,
+  durationText,
+  endedResultText,
+  formatDate,
+  formatMoment,
+  parseStudentCalendar,
+  parseStudentSets,
+  studentSetRowView,
+  type ContestRow,
+  type PracticeRow,
+  type RowTone,
+  type RowView,
+  type StudentSetRow,
+  type StudentSetsBody,
+  type TeamRow,
+} from '@/pages/problem-sets/model';
 
 // The sample instant in Lane U1 is 2026-10-18T14:00:00+08:00. Pin that calendar
 // so same-day and same-year text does not follow the runner's zone.
 process.env.TZ = 'Asia/Shanghai';
-
-const modelLoaders = import.meta.glob('../../src/pages/problem-sets/model.ts');
-const MODEL_SOURCE = 'src/pages/problem-sets/model.ts';
 
 const SEP = ' \u00B7 ';
 const DASH = '\u2014';
@@ -36,104 +49,6 @@ const HOMEWORK_HREF = '/homework/64b8000000000000000000a2';
 const PRACTICE_HREF = '/problem-sets/64b8000000000000000000b1';
 const TEAM_HREF = '/teams/batch-1';
 
-type StudentSetsTab = 'running' | 'upcoming' | 'practice' | 'ended';
-type ContestFlavor = 'paper' | 'acm' | 'ioi' | 'oi' | 'homework';
-type RowTone = 'neutral' | 'warning';
-
-interface ContestRow {
-  kind: 'exam' | 'homework';
-  id: string;
-  flavor: ContestFlavor;
-  title: string;
-  href: string;
-  beginAt: string;
-  endAt: string;
-  dueAt: string | null;
-  durationMinutes: number | null;
-  startAt: string | null;
-  personalEndAt: string | null;
-  attended: boolean;
-  clientRequired: boolean;
-  team: boolean;
-  problemCount: number;
-  progress: { answered: number } | { accepted: number } | { score: number } | null;
-  finalized: boolean;
-  done: boolean;
-}
-
-interface PracticeRow {
-  description: string;
-  enrolled: boolean;
-  participantCount: number;
-  sourceLabels: string[];
-  stages: Array<{ id: number; title: string; status: 'done' | 'progress' | 'open' | 'locked' }>;
-  kind: 'practice';
-  id: string;
-  title: string;
-  href: string;
-  stageCount: number;
-  problemCount: number;
-  doneCount: number;
-  sourceLabel: string;
-}
-
-interface TeamRow {
-  kind: 'team';
-  id: string;
-  title: string;
-  href: string;
-  description: string;
-  myState: 'none' | 'invited' | 'joined';
-  inviteCount: number;
-  memberCount: number | null;
-}
-
-type StudentSetRow = ContestRow | PracticeRow | TeamRow;
-
-interface EndedRow {
-  kind: 'exam' | 'homework';
-  id: string;
-  flavor: ContestFlavor;
-  title: string;
-  href: string;
-  endAt: string;
-  result: { kind: 'absent' } | { kind: 'hidden' } | { kind: 'score'; score: number } | { kind: 'accepted'; accepted: number };
-}
-
-interface StudentSetsBody {
-  tab: StudentSetsTab;
-  counts: { running: number; upcoming: number; practice: number };
-  rows: StudentSetRow[];
-  practice: { page: number; pageCount: number; q: string } | null;
-  ended: {
-    rows: EndedRow[];
-    page: number;
-    pageCount: number;
-    total: number;
-    type: 'all' | 'exam' | 'homework';
-    q: string;
-  } | null;
-}
-
-interface RowView {
-  typeLabel: string;
-  meta: string;
-  time: { kind: 'text'; text: string } | { kind: 'countdown'; endAt: number; label: '剩余' };
-  sub: { text: string; tone: RowTone } | null;
-  progress: { text: string; ratio: number | null } | null;
-  action: { label: string; variant: 'soft' | 'ghost'; href: string; target: 'overview' | 'problems' } | null;
-  done: boolean;
-}
-
-interface SetsModel {
-  parseStudentSets: (raw: unknown) => StudentSetsBody;
-  studentSetRowView: (row: StudentSetRow, now: number) => RowView;
-  endedResultText: (result: EndedRow['result']) => string;
-  formatMoment: (iso: string, now: number) => string;
-  formatDate: (iso: string, now: number) => string;
-  durationText: (ms: number) => string;
-}
-
 interface ExpectedAction {
   label: string;
   variant: 'soft' | 'ghost';
@@ -149,36 +64,6 @@ interface ExpectedRow {
   progress?: RowView['progress'];
   action: ExpectedAction;
   done: boolean;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadModel(): Promise<SetsModel> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(modelLoaders)) {
-    if (key.endsWith(MODEL_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${MODEL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${MODEL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${MODEL_SOURCE} must be a module`);
-  return {
-    parseStudentSets: asFunction<SetsModel['parseStudentSets']>(readField(imported, 'parseStudentSets'), 'parseStudentSets'),
-    studentSetRowView: asFunction<SetsModel['studentSetRowView']>(readField(imported, 'studentSetRowView'), 'studentSetRowView'),
-    endedResultText: asFunction<SetsModel['endedResultText']>(readField(imported, 'endedResultText'), 'endedResultText'),
-    formatMoment: asFunction<SetsModel['formatMoment']>(readField(imported, 'formatMoment'), 'formatMoment'),
-    formatDate: asFunction<SetsModel['formatDate']>(readField(imported, 'formatDate'), 'formatDate'),
-    durationText: asFunction<SetsModel['durationText']>(readField(imported, 'durationText'), 'durationText'),
-  };
 }
 
 function contestMeta(count: number, parts: readonly string[] = []): string {
@@ -353,8 +238,7 @@ function upcomingRow(overrides: Partial<ContestRow> & Pick<ContestRow, 'kind' | 
 }
 
 async function viewOf(row: StudentSetRow): Promise<RowView> {
-  const model = await loadModel();
-  return model.studentSetRowView(row, NOW);
+  return studentSetRowView(row, NOW);
 }
 
 function expectRow(view: RowView, expected: ExpectedRow): void {
@@ -375,13 +259,11 @@ function expectRow(view: RowView, expected: ExpectedRow): void {
 
 describe('problem sets view model', () => {
   it('parses a running list of exam and team rows', async () => {
-    const model = await loadModel();
     const fixture = runningFixture();
-    expect(model.parseStudentSets(fixture)).toMatchObject(fixture);
+    expect(parseStudentSets(fixture)).toMatchObject(fixture);
   });
 
   it.each(['acm', 'ioi', 'oi'] as const)('renders registered and started configured %s contests in the list and calendar', async (flavor) => {
-    const { parseStudentSets, parseStudentCalendar, studentSetRowView, calendarRowView } = await import('../../src/pages/problem-sets/model');
     const base = { ...contestRow({ kind: 'exam', flavor, attended: true }), purpose: 'contest' };
     for (const [row, label] of [
       [base, '未开始'],
@@ -402,7 +284,6 @@ describe('problem sets view model', () => {
   });
 
   it('uses the overview action once the set closes or the group can only view problems', async () => {
-    const { studentSetRowView } = await import('../../src/pages/problem-sets/model');
     const row = { ...homeworkRow({ startAt: STARTED, personalEndAt: PERSONAL_END, durationMinutes: 160 }), purpose: 'homework' as const };
     for (const access of ['hidden', 'view'] as const) {
       expect(studentSetRowView({ ...row, problemAccess: access }, NOW).action).toMatchObject({ label: '查看', target: 'overview' });
@@ -412,70 +293,60 @@ describe('problem sets view model', () => {
   });
 
   it('parses a practice page', async () => {
-    const model = await loadModel();
     const fixture = practiceFixture();
-    expect(model.parseStudentSets(fixture)).toMatchObject(fixture);
+    expect(parseStudentSets(fixture)).toMatchObject(fixture);
   });
 
   it('parses an ended page', async () => {
-    const model = await loadModel();
     const fixture = endedFixture();
-    expect(model.parseStudentSets(fixture)).toMatchObject(fixture);
+    expect(parseStudentSets(fixture)).toMatchObject(fixture);
   });
 
   it('rejects a payload that omits counts', async () => {
-    const model = await loadModel();
     const { counts: _counts, ...rest } = runningFixture();
-    expect(() => model.parseStudentSets(rest)).toThrow(TypeError);
+    expect(() => parseStudentSets(rest)).toThrow(TypeError);
   });
 
   it('rejects a payload whose rows are not an array', async () => {
-    const model = await loadModel();
     const fixture = runningFixture();
-    expect(() => model.parseStudentSets({ ...fixture, rows: {} })).toThrow(TypeError);
+    expect(() => parseStudentSets({ ...fixture, rows: {} })).toThrow(TypeError);
   });
 
   it('rejects a row whose kind is unknown', async () => {
-    const model = await loadModel();
     const fixture = runningFixture();
     const rows = fixture.rows.map((row, index) => (index === 0 ? { ...row, kind: 'contest' } : row));
-    expect(() => model.parseStudentSets({ ...fixture, rows })).toThrow(TypeError);
+    expect(() => parseStudentSets({ ...fixture, rows })).toThrow(TypeError);
   });
 
   it('formats zero as one minute, ninety minutes, and two exact days', async () => {
-    const model = await loadModel();
-    expect(model.durationText(0)).toBe('1 分钟');
-    expect(model.durationText(90 * 60e3)).toBe('1 小时 30 分钟');
-    expect(model.durationText(2 * 864e5)).toBe('2 天');
+    expect(durationText(0)).toBe('1 分钟');
+    expect(durationText(90 * 60e3)).toBe('1 小时 30 分钟');
+    expect(durationText(2 * 864e5)).toBe('2 天');
   });
 
   it('omits a zero hour or minute part and keeps a non-zero part', async () => {
-    const model = await loadModel();
-    expect(model.durationText(45 * 60e3)).toBe('45 分钟');
-    expect(model.durationText(60 * 60e3)).toBe('1 小时');
-    expect(model.durationText(864e5)).toBe('1 天');
-    expect(model.durationText(864e5 + (2 * 60 * 60e3))).toBe('1 天 2 小时');
+    expect(durationText(45 * 60e3)).toBe('45 分钟');
+    expect(durationText(60 * 60e3)).toBe('1 小时');
+    expect(durationText(864e5)).toBe('1 天');
+    expect(durationText(864e5 + (2 * 60 * 60e3))).toBe('1 天 2 小时');
   });
 
   it('formats a moment as a clock, a month and day, or a full date', async () => {
-    const model = await loadModel();
-    expect(model.formatMoment('2026-10-18T09:05:00+08:00', NOW)).toBe('09:05');
-    expect(model.formatMoment('2026-01-05T09:05:00+08:00', NOW)).toBe('01/05 09:05');
-    expect(model.formatMoment('2025-01-05T09:05:00+08:00', NOW)).toBe('2025-01-05 09:05');
+    expect(formatMoment('2026-10-18T09:05:00+08:00', NOW)).toBe('09:05');
+    expect(formatMoment('2026-01-05T09:05:00+08:00', NOW)).toBe('01/05 09:05');
+    expect(formatMoment('2025-01-05T09:05:00+08:00', NOW)).toBe('2025-01-05 09:05');
   });
 
   it('formats a date as month and day in the same year, otherwise the full date', async () => {
-    const model = await loadModel();
-    expect(model.formatDate('2026-03-07T00:30:00+08:00', NOW)).toBe('03/07');
-    expect(model.formatDate('2025-03-07T00:30:00+08:00', NOW)).toBe('2025-03-07');
+    expect(formatDate('2026-03-07T00:30:00+08:00', NOW)).toBe('03/07');
+    expect(formatDate('2025-03-07T00:30:00+08:00', NOW)).toBe('2025-03-07');
   });
 
   it('formats an ended result as absent, hidden, score, or accepted', async () => {
-    const model = await loadModel();
-    expect(model.endedResultText({ kind: 'absent' })).toBe('未参加');
-    expect(model.endedResultText({ kind: 'hidden' })).toBe('未公布');
-    expect(model.endedResultText({ kind: 'score', score: 86 })).toBe('86 分');
-    expect(model.endedResultText({ kind: 'accepted', accepted: 3 })).toBe('通过 3 题');
+    expect(endedResultText({ kind: 'absent' })).toBe('未参加');
+    expect(endedResultText({ kind: 'hidden' })).toBe('未公布');
+    expect(endedResultText({ kind: 'score', score: 86 })).toBe('86 分');
+    expect(endedResultText({ kind: 'accepted', accepted: 3 })).toBe('通过 3 题');
   });
 
   it('shows an open batch before the student has a team', async () => {

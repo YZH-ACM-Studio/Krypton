@@ -160,7 +160,8 @@ describe('p3.16 structured metadata and unsaved-navigation contracts', () => {
     expect(clone).to.include('cloneKnowledge = await materializeKnowledgeMindmapTags(original.knowledgeNodeIds ?? [], {');
     expect(clone).to.include('cloneKnowledge?.tags ?? original.tag');
     expect(access.match(/canonicalizeStructuredKnowledgePatch\(/g)).to.have.length(2);
-    expect(model.match(/assertNoCanonicalProblemPrimitiveMutation\(/g)).to.have.length(3);
+    expect(model).to.include('static incMany(');
+    expect(model.match(/assertNoCanonicalProblemPrimitiveMutation\(/g)).to.have.length(4);
   });
 
   it('rejects login redirects and other ambiguous 2xx responses before reporting a save', async () => {

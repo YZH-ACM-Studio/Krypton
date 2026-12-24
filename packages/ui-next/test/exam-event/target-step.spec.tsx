@@ -1,27 +1,23 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
+import { type ComponentProps } from 'react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expectExplicitButtonVariants, expectGateClean } from '../design/helpers.ts';
 import { toast } from '@/components/ui/toast';
+import { TargetStep } from '@/pages/exam-event/target-step';
 import {
   formatDate,
   parseAssignment,
   parseBoundEndpointOptions,
   parseClassroomSummaries,
   parseConfig,
-  type BoundEndpointOption,
-  type ClassroomSummary,
   type ConfirmPlan,
   type ExamPreparationSummary,
   type NetworkConfig,
   type TargetAssignment,
-} from '../../src/pages/exam-event/model.ts';
-
-// A static import fails collection while target-step.tsx is absent.
-const targetStepLoaders = import.meta.glob('../../src/pages/exam-event/target-step.tsx');
+} from '@/pages/exam-event/model';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 const TARGET_STEP_SOURCE = 'src/pages/exam-event/target-step.tsx';
@@ -50,24 +46,7 @@ interface Posted {
   body: Record<string, unknown>;
 }
 
-interface TargetStepProps {
-  eventId: string;
-  schoolId: string;
-  assignment: TargetAssignment | null;
-  preparation: ExamPreparationSummary | null;
-  config: NetworkConfig | null;
-  classrooms: ClassroomSummary[];
-  boundEndpoints: BoundEndpointOption[];
-  readOnly: boolean;
-  displayName: (uid: number | null | undefined) => string;
-  reload: () => Promise<void>;
-  requestConfirm: (plan: ConfirmPlan) => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
+type TargetStepProps = ComponentProps<typeof TargetStep>;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -182,25 +161,6 @@ function previewFailureResponse(): Response {
   }, 409);
 }
 
-function targetStepLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(targetStepLoaders)) {
-    if (key.endsWith(TARGET_STEP_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadTargetStep(): Promise<ComponentType<TargetStepProps>> {
-  const load = targetStepLoader();
-  expect(typeof load, TARGET_STEP_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TARGET_STEP_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('target step module must be an object');
-  const value = readField(imported, 'TargetStep');
-  expect(typeof value, 'TargetStep').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('TargetStep must be a function');
-  return value as ComponentType<TargetStepProps>;
-}
-
 function deferredGate(): { promise: Promise<void>; release: () => void } {
   let release: () => void = () => {};
   const promise = new Promise<void>((resolveGate) => {
@@ -304,7 +264,6 @@ function targetPanelText(): string {
 }
 
 async function renderTarget(overrides: Partial<TargetStepProps> = {}): Promise<TargetStepProps> {
-  const TargetStep = await loadTargetStep();
   const props: TargetStepProps = {
     eventId: EVENT_ID,
     schoolId: SCHOOL_ID,
@@ -414,7 +373,6 @@ describe('exam event target step', () => {
   it('添加指定终端后保存并预览，并显示新增终端的位置', async () => {
     const posted = installFetch('preview');
     const user = userEvent.setup();
-    const TargetStep = await loadTargetStep();
     let assignment = detailFetchAssignment(['e1']);
     const requestConfirm = vi.fn<(plan: ConfirmPlan) => void>();
     const reload = vi.fn<() => Promise<void>>();

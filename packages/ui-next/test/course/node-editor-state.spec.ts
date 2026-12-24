@@ -1,16 +1,12 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/course/node-editor/state.ts is absent.
-import { beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   MAX_INCLUDED,
   moveIntoMutation,
   moveMutation,
   nextProblemIds,
-  parseCourseNodeEditorSnapshot as parseSnapshotDirect,
-} from '../../src/pages/course/node-editor/state';
-
-const stateLoaders = import.meta.glob('../../src/pages/course/node-editor/state.ts');
-const STATE_SOURCE = 'src/pages/course/node-editor/state.ts';
+  parseCourseNodeEditorSnapshot,
+} from '@/pages/course/node-editor/state';
 
 const VERSION = '2026-10-16T00:00:00.000Z';
 const MAP_ID = 'map-merged';
@@ -22,48 +18,6 @@ const ARRAY_ID = 'node-array';
 const KID_ID = 'node-kid';
 const COURSE_TITLE = '程序设计基础(I)';
 const LOOP_DESCRIPTION = '先写循环条件，再写循环体。';
-
-interface ParsedCourseNode {
-  id: string;
-  title: string;
-  order: number;
-  visibility: string;
-  ownerUids: number[];
-}
-
-interface ParsedNode {
-  _id: string;
-  topic: string;
-  parentId: string | null;
-  tags: string[];
-  problemIds: string[];
-  description?: string;
-  color?: string;
-  order: number;
-}
-
-interface ParsedSnapshot {
-  canEdit: boolean;
-  courseNode: ParsedCourseNode;
-  nodes: ParsedNode[];
-  referenceCounts: Record<string, number>;
-  config: {
-    _id: string;
-    title: string;
-    rootNodeId: string;
-    visibility: string;
-    layoutDirection: string;
-  };
-}
-
-let parseCourseNodeEditorSnapshot: (raw: unknown) => ParsedSnapshot = () => {
-  throw new Error('parseCourseNodeEditorSnapshot was not loaded');
-};
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -144,29 +98,6 @@ function replaceNode(raw: Record<string, unknown>, index: number, patch: Record<
   nextNodes[index] = { ...current, ...patch };
   return { ...raw, nodes: nextNodes };
 }
-
-async function loadParse(): Promise<(raw: unknown) => ParsedSnapshot> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(stateLoaders)) {
-    if (key.endsWith(STATE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${STATE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${STATE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${STATE_SOURCE} must be a module`);
-  const parse = readField(imported, 'parseCourseNodeEditorSnapshot');
-  expect(typeof parse, 'parseCourseNodeEditorSnapshot').toBe('function');
-  if (typeof parse !== 'function') throw new TypeError('parseCourseNodeEditorSnapshot must be a function');
-  return (raw: unknown) => {
-    const parsed: unknown = parse(raw);
-    if (!isRecord(parsed)) throw new TypeError('parseCourseNodeEditorSnapshot must return an object');
-    return parsed as unknown as ParsedSnapshot;
-  };
-}
-
-beforeAll(async () => {
-  parseCourseNodeEditorSnapshot = await loadParse();
-});
 
 describe('course node editor snapshot', () => {
   it('reads a course subtree snapshot and keeps canEdit', () => {
@@ -282,7 +213,7 @@ describe('course node editor moves and collected problems', () => {
     counts[NESTED_ID] = 0;
     counts[ARRAY_ID] = 1;
     counts[KID_ID] = 0;
-    const snapshot = parseSnapshotDirect(raw);
+    const snapshot = parseCourseNodeEditorSnapshot(raw);
 
     expect(moveIntoMutation(snapshot, LOOP_ID, LOOP_ID)).toBeNull();
     expect(moveIntoMutation(snapshot, COURSE_ID, ARRAY_ID)).toBeNull();
@@ -299,7 +230,7 @@ describe('course node editor moves and collected problems', () => {
   });
 
   it('puts a node last among its siblings when dropped onto its current parent', () => {
-    const snapshot = parseSnapshotDirect(validRaw());
+    const snapshot = parseCourseNodeEditorSnapshot(validRaw());
     expect(moveIntoMutation(snapshot, LOOP_ID, COURSE_ID)).toMatchObject({
       operation: 'move',
       body: {

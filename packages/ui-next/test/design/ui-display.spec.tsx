@@ -1,126 +1,22 @@
 // @vitest-environment jsdom
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType, type ReactNode } from 'react';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import * as badgeModule from '../../src/components/ui/badge';
-
-// Resolved when the test runs. A static import fails collection while display.tsx is absent.
-const displayLoaders = import.meta.glob('../../src/components/ui/display.tsx');
+import { Badge } from '@/components/ui/badge';
+import {
+  Code,
+  Kbd,
+  Progress,
+  Skeleton,
+  Spinner,
+  Stat,
+  StatusDot,
+} from '@/components/ui/display';
 
 const DISPLAY_SOURCE = 'src/components/ui/display.tsx';
 const PULSE_CLASS = 'animate-[kr-pulse-dot_1.6s_ease-in-out_infinite]';
 const CODE_SIZE_ALLOW = 'ds-allow DS009: 行内代码相对父级字号缩小 10%，阶梯字号无法表达';
-
-type BadgeTone = 'neutral' | 'brand' | 'success' | 'warning' | 'danger' | 'info' | 'violet' | 'orange';
-type BadgeVariant = 'soft' | 'outline' | 'solid' | 'default' | 'secondary' | 'destructive';
-
-interface BadgeProps {
-  tone?: BadgeTone;
-  variant?: BadgeVariant;
-  size?: 'sm' | 'md';
-  dot?: boolean;
-  className?: string;
-  children?: ReactNode;
-  id?: string;
-  title?: string;
-}
-
-interface StatusDotProps {
-  tone?: BadgeTone;
-  pulse?: boolean;
-  className?: string;
-}
-
-interface ProgressProps {
-  value: number;
-  tone?: 'brand' | 'success' | 'warning' | 'danger';
-  size?: 'sm' | 'md';
-  className?: string;
-}
-
-interface StatProps {
-  label: string;
-  value: ReactNode;
-  unit?: string;
-  delta?: number;
-  hint?: string;
-}
-
-interface ClassNameProps {
-  className?: string;
-  children?: ReactNode;
-}
-
-interface DisplayApi {
-  Spinner: ComponentType<ClassNameProps>;
-  StatusDot: ComponentType<StatusDotProps>;
-  Kbd: ComponentType<ClassNameProps>;
-  Progress: ComponentType<ProgressProps>;
-  Skeleton: ComponentType<ClassNameProps>;
-  Stat: ComponentType<StatProps>;
-  Code: ComponentType<ClassNameProps>;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) {
-    return undefined;
-  }
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as ComponentType<Props>;
-}
-
-function loadBadge(): ComponentType<BadgeProps> {
-  const record: unknown = badgeModule;
-  if (typeof record !== 'object' || record === null) {
-    throw new TypeError('badge module must be an object');
-  }
-  const value = readField(record, 'Badge');
-  if (typeof value !== 'function') {
-    throw new TypeError('Badge must be a function');
-  }
-  return value as ComponentType<BadgeProps>;
-}
-
-const Badge = loadBadge();
-
-function displayLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(displayLoaders)) {
-    if (key.endsWith(DISPLAY_SOURCE)) {
-      return load;
-    }
-  }
-  return undefined;
-}
-
-async function loadDisplay(): Promise<DisplayApi> {
-  const load = displayLoader();
-  expect(typeof load, DISPLAY_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${DISPLAY_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('display module must be an object');
-  }
-  return {
-    Spinner: asComponent<ClassNameProps>(readField(imported, 'Spinner'), 'Spinner'),
-    StatusDot: asComponent<StatusDotProps>(readField(imported, 'StatusDot'), 'StatusDot'),
-    Kbd: asComponent<ClassNameProps>(readField(imported, 'Kbd'), 'Kbd'),
-    Progress: asComponent<ProgressProps>(readField(imported, 'Progress'), 'Progress'),
-    Skeleton: asComponent<ClassNameProps>(readField(imported, 'Skeleton'), 'Skeleton'),
-    Stat: asComponent<StatProps>(readField(imported, 'Stat'), 'Stat'),
-    Code: asComponent<ClassNameProps>(readField(imported, 'Code'), 'Code'),
-  };
-}
 
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
@@ -376,8 +272,7 @@ describe('badge', () => {
 });
 
 describe('display primitives', () => {
-  it('clamps progress into the aria value and the inner width', async () => {
-    const { Progress } = await loadDisplay();
+  it('clamps progress into the aria value and the inner width', () => {
     const over = render(<Progress value={140} />);
     const overBar = over.getByRole('progressbar');
 
@@ -392,8 +287,7 @@ describe('display primitives', () => {
     expect(inlineWidth(underBar)).toBe('0%');
   });
 
-  it('colors a negative stat delta as danger and a positive one as success', async () => {
-    const { Stat } = await loadDisplay();
+  it('colors a negative stat delta as danger and a positive one as success', () => {
     const down = render(
       <Stat
         label="通过率"
@@ -422,8 +316,7 @@ describe('display primitives', () => {
     expect(classTokens(positive)).not.toContain('text-danger-fg');
   });
 
-  it('adds the pulse halo only when pulse is set', async () => {
-    const { StatusDot } = await loadDisplay();
+  it('adds the pulse halo only when pulse is set', () => {
     const pulsing = render(
       <StatusDot
         tone="success"
@@ -448,8 +341,7 @@ describe('display primitives', () => {
     expect(quiet.some((dot) => classTokens(dot).some((token) => token.includes('kr-pulse-dot')))).toBe(false);
   });
 
-  it('renders Kbd as a kbd element', async () => {
-    const { Kbd } = await loadDisplay();
+  it('renders Kbd as a kbd element', () => {
     const view = render(<Kbd>K</Kbd>);
     const kbd = renderedRoot(view.container);
 
@@ -457,8 +349,7 @@ describe('display primitives', () => {
     expect(kbd.textContent).toBe('K');
   });
 
-  it('renders Spinner as an svg at the default size', async () => {
-    const { Spinner } = await loadDisplay();
+  it('renders Spinner as an svg at the default size', () => {
     const view = render(<Spinner />);
     const svg = view.container.querySelector('svg');
 
@@ -469,8 +360,7 @@ describe('display primitives', () => {
     expect(classTokens(svg)).toContain('size-4');
   });
 
-  it('renders Skeleton with the skeleton class and the caller size', async () => {
-    const { Skeleton } = await loadDisplay();
+  it('renders Skeleton with the skeleton class and the caller size', () => {
     const view = render(<Skeleton className="h-3 w-2/5" />);
     const skeleton = renderedRoot(view.container);
 
@@ -479,8 +369,7 @@ describe('display primitives', () => {
     expect(classTokens(skeleton)).toContain('w-2/5');
   });
 
-  it('renders Code as code and exempts the relative size on the previous line', async () => {
-    const { Code } = await loadDisplay();
+  it('renders Code as code and exempts the relative size on the previous line', () => {
     const view = render(<Code>pid</Code>);
     const code = renderedRoot(view.container);
 
@@ -498,8 +387,7 @@ describe('display primitives', () => {
     }
   });
 
-  it('keeps an in-range progress value', async () => {
-    const { Progress } = await loadDisplay();
+  it('keeps an in-range progress value', () => {
     const view = render(<Progress value={40} />);
     const bar = view.getByRole('progressbar');
 
@@ -507,8 +395,7 @@ describe('display primitives', () => {
     expect(inlineWidth(bar)).toBe('40%');
   });
 
-  it('uses the md track by default and the sm track when asked', async () => {
-    const { Progress } = await loadDisplay();
+  it('uses the md track by default and the sm track when asked', () => {
     const medium = render(<Progress value={10} />);
     const mediumBar = medium.getByRole('progressbar');
 
@@ -528,8 +415,7 @@ describe('display primitives', () => {
     expect(classTokens(smallBar)).not.toContain('h-1.5');
   });
 
-  it('fills progress with brand when tone is omitted', async () => {
-    const { Progress } = await loadDisplay();
+  it('fills progress with brand when tone is omitted', () => {
     const view = render(<Progress value={10} />);
     const fill = view.getByRole('progressbar').firstElementChild;
 
@@ -540,16 +426,14 @@ describe('display primitives', () => {
     expect(classTokens(fill)).not.toContain('bg-danger');
   });
 
-  it('exposes progress bounds of 0 and 100', async () => {
-    const { Progress } = await loadDisplay();
+  it('exposes progress bounds of 0 and 100', () => {
     const bar = render(<Progress value={10} />).getByRole('progressbar');
 
     expect(bar).toHaveAttribute('aria-valuemin', '0');
     expect(bar).toHaveAttribute('aria-valuemax', '100');
   });
 
-  it('treats a zero stat delta as non-negative', async () => {
-    const { Stat } = await loadDisplay();
+  it('treats a zero stat delta as non-negative', () => {
     const view = render(
       <Stat
         delta={0}
@@ -563,8 +447,7 @@ describe('display primitives', () => {
     expect(classTokens(delta)).not.toContain('text-danger-fg');
   });
 
-  it('omits the delta when a stat has none', async () => {
-    const { Stat } = await loadDisplay();
+  it('omits the delta when a stat has none', () => {
     const view = render(
       <Stat
         label="通过率"
@@ -575,8 +458,7 @@ describe('display primitives', () => {
     expect(view.container.textContent ?? '').not.toContain('%');
   });
 
-  it('renders a stat hint when one is given', async () => {
-    const { Stat } = await loadDisplay();
+  it('renders a stat hint when one is given', () => {
     const view = render(
       <Stat
         hint="较上周"
@@ -588,8 +470,7 @@ describe('display primitives', () => {
     expect(view.container.textContent ?? '').toContain('较上周');
   });
 
-  it('uses a neutral status dot when tone is omitted', async () => {
-    const { StatusDot } = await loadDisplay();
+  it('uses a neutral status dot when tone is omitted', () => {
     const view = render(<StatusDot />);
     const dots = roundedDots(view.container);
     const dot = dots[0];
@@ -602,8 +483,7 @@ describe('display primitives', () => {
     expect(classTokens(dot)).not.toContain('bg-brand');
   });
 
-  it('colors the pulse halo with the status tone', async () => {
-    const { StatusDot } = await loadDisplay();
+  it('colors the pulse halo with the status tone', () => {
     const view = render(
       <StatusDot
         pulse

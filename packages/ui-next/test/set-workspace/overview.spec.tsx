@@ -1,10 +1,9 @@
-// A static import fails collection while src/pages/set-workspace/overview.tsx is absent.
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { formatMoment } from '../../src/pages/problem-sets/model';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { formatMoment } from '@/pages/problem-sets/model';
+import { WorkspaceOverview } from '@/pages/set-workspace/overview';
 import type {
   SetWorkspace,
   WsAction,
@@ -13,7 +12,7 @@ import type {
   WsTotals,
   WsUrls,
   WsWindow,
-} from '../../src/pages/set-workspace/model';
+} from '@/pages/set-workspace/model';
 
 const transport = vi.hoisted(() => ({
   postForm: vi.fn<(path: string, body: URLSearchParams, fallback: string) => Promise<Record<string, unknown>>>(),
@@ -24,9 +23,6 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/pages/teach/api')>();
   return { ...actual, postForm: transport.postForm, postJson: transport.postJson };
 });
-
-const overviewLoaders = import.meta.glob('../../src/pages/set-workspace/overview.tsx');
-const OVERVIEW_SOURCE = 'src/pages/set-workspace/overview.tsx';
 
 const MINUTE_MS = 60_000;
 const NOW_ISO = '2026-10-18T06:00:00.000Z';
@@ -63,46 +59,12 @@ const AFTER_DUE = '已过截止，迟交会扣分';
 
 type PointerUser = ReturnType<typeof userEvent.setup>;
 
-interface WorkspaceOverviewProps {
-  ws: SetWorkspace;
-}
-
 interface OpenedDialog {
   dialog: HTMLElement;
   done: Promise<void>;
 }
 
 let restoreLocation: () => void = () => undefined;
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-async function loadOverview(): Promise<ComponentType<WorkspaceOverviewProps>> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(overviewLoaders)) {
-    if (key.endsWith(OVERVIEW_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${OVERVIEW_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${OVERVIEW_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${OVERVIEW_SOURCE} must be a module`);
-  return asComponent<WorkspaceOverviewProps>(readField(imported, 'WorkspaceOverview'), 'WorkspaceOverview');
-}
-
-let loading: Promise<ComponentType<WorkspaceOverviewProps>> | undefined;
-
-function overviewComponent(): Promise<ComponentType<WorkspaceOverviewProps>> {
-  loading ??= loadOverview();
-  return loading;
-}
 
 function windowOf(overrides: Partial<WsWindow> = {}): WsWindow {
   return {
@@ -397,11 +359,10 @@ function rowHref(label: string): string {
 }
 
 async function renderOverview(ws: SetWorkspace, generatedAt: string = NOW_ISO): Promise<PointerUser> {
-  const View = await overviewComponent();
   const user = userEvent.setup();
   render(
     <BootstrapProvider bootstrap={bootstrap(generatedAt)}>
-      <View ws={ws} />
+      <WorkspaceOverview ws={ws} />
     </BootstrapProvider>,
   );
   return user;

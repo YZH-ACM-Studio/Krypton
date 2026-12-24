@@ -235,7 +235,8 @@ describe('small interface fixes', () => {
     expect(binding).to.include("classroomWarning: 'classroom_sources_unavailable'");
     const paper = source('packages/hydrooj/src/handler/paper.ts');
     const print = paper.slice(paper.indexOf('class ExamModePrintHandler'), paper.indexOf('class ExamModeProblemSubmitHandler'));
-    expect(print).to.include('const { tsdoc } = await ensureExamModeAccess');
+    expect(print).to.include('const access = await ensureExamModeAccess');
+    expect(print).to.include('const { tsdoc } = access;');
     expect(print).to.include('!this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !tsdoc?.attend');
     expect(print).not.to.include('isAdminBypass');
     const problems = paper.slice(paper.indexOf('class ExamModeProblemListHandler'), paper.indexOf('class ExamModeAnnouncementsHandler'));
@@ -258,12 +259,16 @@ describe('small interface fixes', () => {
 
   it('exposes scoreboard unlock and problem archive on the same trusted write the list already has', () => {
     const contestHandler = source('packages/hydrooj/src/handler/contest.ts');
-    const contestManage = source('packages/ui-next/src/pages/contest-manage.tsx');
-    const contestUpdateAt = contestManage.indexOf('name="operation" value="update"');
-    const contestEdit = contestManage.slice(contestUpdateAt, contestManage.indexOf('ContestExamSeatEntry', contestUpdateAt));
-    const contestSaveClose = contestEdit.indexOf('</form>');
-    expect(contestEdit.slice(0, contestSaveClose)).not.to.include('name="operation" value="delete"');
-    expect(contestEdit.slice(contestSaveClose)).to.include('name="operation" value="delete"');
+    const resolver = source('packages/ui-next/src/pages/resolver.tsx');
+    expect(resolver).to.include("'contest_edit.html': LegacyEditRedirectPage");
+    const settingsKit = source('packages/ui-next/src/pages/teach/settings-kit.tsx');
+    const dangerPanelStart = settingsKit.indexOf('export function DangerPanel(');
+    expect(dangerPanelStart).to.be.greaterThan(-1);
+    const dangerPanel = settingsKit.slice(dangerPanelStart);
+    expect(dangerPanel).not.to.include('<form');
+    expect(dangerPanel).to.include('<Button type="button"');
+    expect(dangerPanel).to.include("body.set('operation', 'delete')");
+    expect(dangerPanel).to.include('await postForm(deletePath(type, id), body, DELETE_FAILED)');
     const discussionHandler = source('packages/hydrooj/src/handler/discussion.ts');
     const discussionEditGet = discussionHandler.slice(
       discussionHandler.indexOf('class DiscussionEditHandler'),

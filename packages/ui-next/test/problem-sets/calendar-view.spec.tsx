@@ -1,16 +1,13 @@
-// A static import fails collection while src/pages/problem-sets/calendar-view.tsx is absent.
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Profiler, type ReactElement } from 'react';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../../src/lib/bootstrap.tsx';
-import { examServerClock, type ExamServerClock } from '../../src/lib/exam-server-clock.ts';
-import { calendarHeadline, monthGrid } from '../../src/pages/problem-sets/calendar-layout.ts';
-import { StudentHomePage } from '../../src/pages/home/student-home.tsx';
-import { schoolWeekStart, studentCalendarUrl, type ContestRow } from '../../src/pages/problem-sets/model.ts';
-
-const viewLoaders = import.meta.glob('../../src/pages/problem-sets/calendar-view.tsx');
-const VIEW_SOURCE = 'src/pages/problem-sets/calendar-view.tsx';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '@/lib/bootstrap';
+import { examServerClock } from '@/lib/exam-server-clock';
+import { StudentHomePage } from '@/pages/home/student-home';
+import { calendarHeadline, monthGrid } from '@/pages/problem-sets/calendar-layout';
+import { CalendarView } from '@/pages/problem-sets/calendar-view';
+import { schoolWeekStart, studentCalendarUrl, type ContestRow } from '@/pages/problem-sets/model';
 
 const GENERATED_AT = '2026-10-21T06:32:00.000Z';
 const SERVER_NOW = Date.parse(GENERATED_AT);
@@ -28,31 +25,6 @@ let failAt: number | null = null;
 let rowsForCall: (call: number) => readonly ContestRow[] = () => [chapterRow()];
 let user = userEvent.setup();
 const originalMatchMedia = window.matchMedia;
-
-type CalendarViewComponent = (props: { now?: number; clock?: ExamServerClock; endpoint?: string; teacher?: boolean }) => ReactElement;
-
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function viewLoader(): (() => Promise<unknown>) | undefined {
-  const load = Object.values(viewLoaders).find((item) => typeof item === 'function');
-  if (typeof load !== 'function') return undefined;
-  return load as () => Promise<unknown>;
-}
-
-async function loadCalendarView(): Promise<CalendarViewComponent> {
-  const load = viewLoader();
-  expect(typeof load, `${VIEW_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${VIEW_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${VIEW_SOURCE} must be a module`);
-  const component = readField(imported, 'CalendarView');
-  expect(typeof component, 'CalendarView').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('CalendarView must be a function');
-  return component as CalendarViewComponent;
-}
 
 function chapterRow(): ContestRow {
   return {
@@ -284,10 +256,10 @@ function calendarBootstrap(): KryptonBootstrap {
   };
 }
 
-function renderCalendar(View: CalendarViewComponent, props: { endpoint?: string; teacher?: boolean } = {}) {
+function renderCalendar(props: { endpoint?: string; teacher?: boolean } = {}) {
   return render(
     <BootstrapProvider bootstrap={calendarBootstrap()}>
-      <View now={SERVER_NOW} {...props} />
+      <CalendarView now={SERVER_NOW} {...props} />
     </BootstrapProvider>,
   );
 }
@@ -317,8 +289,7 @@ describe('problem sets calendar view', () => {
   it('keeps teacher filters and links shared events to copying without student progress', async () => {
     installViewport(400);
     rowsForCall = () => [{ ...chapterRow(), teacherAction: 'copy', href: '/teach/new?copy=homework:chapter-3' }];
-    const View = await loadCalendarView();
-    renderCalendar(View, { endpoint: '/teach?scope=shared&type=quiz&status=running&q=第三章', teacher: true });
+    renderCalendar({ endpoint: '/teach?scope=shared&type=quiz&status=running&q=第三章', teacher: true });
     const links = await screen.findAllByRole('link', { name: '使用这个题目集' });
     for (const link of links) expect(link).toHaveAttribute('href', '/teach/new?copy=homework:chapter-3');
     const request = callAt(0);
@@ -331,8 +302,7 @@ describe('problem sets calendar view', () => {
   });
 
   it('requests the current school week and shows its headline', async () => {
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
 
     expect(await screen.findByText(CHAPTER_TITLE)).toBeInTheDocument();
     expect(calls).toHaveLength(1);
@@ -351,8 +321,7 @@ describe('problem sets calendar view', () => {
 
   it('moves the week forward by seven days and can return to today', async () => {
     rowsForCall = (call) => (call === 2 ? [] : [chapterRow()]);
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
     await screen.findByText(CHAPTER_TITLE);
 
     await user.click(screen.getByRole('button', { name: NEXT }));
@@ -372,8 +341,7 @@ describe('problem sets calendar view', () => {
   });
 
   it('requests the month grid and shows the month view', async () => {
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
     await screen.findByText(CHAPTER_TITLE);
 
     await user.click(screen.getByRole('tab', { name: '月' }));
@@ -397,8 +365,7 @@ describe('problem sets calendar view', () => {
 
   it('shows the agenda and hides the week month switch below sm', async () => {
     installViewport(500);
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
 
     expect(screen.queryByRole('tab', { name: '周' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '月' })).toBeNull();
@@ -415,8 +382,7 @@ describe('problem sets calendar view', () => {
   });
 
   it('keeps the selected week when the month view narrows below sm', async () => {
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
     expect(await screen.findByText(CHAPTER_TITLE)).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: '月' }));
@@ -437,8 +403,7 @@ describe('problem sets calendar view', () => {
 
   it('keeps the previous week when the next request fails', async () => {
     failAt = 2;
-    const View = await loadCalendarView();
-    renderCalendar(View);
+    renderCalendar();
     expect(await screen.findByText(CHAPTER_TITLE)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: NEXT }));
@@ -452,13 +417,12 @@ describe('problem sets calendar view', () => {
     try {
       const start = Date.parse('2026-10-21T06:32:15.000Z'); // 14:32:15 +08:00
       vi.setSystemTime(start);
-      const View = await loadCalendarView();
       const clock = examServerClock(new Date(start).toISOString());
       let renders = 0;
 
       render(
         <Profiler id="calendar-view" onRender={() => { renders += 1; }}>
-          <View clock={clock} />
+          <CalendarView clock={clock} />
         </Profiler>,
       );
       await act(async () => {

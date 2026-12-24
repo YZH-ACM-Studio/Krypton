@@ -1,10 +1,10 @@
-// A static import fails collection while src/pages/problem-sets/list.tsx is absent.
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Profiler, type ReactElement } from 'react';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { calendarHeadline, monthGrid } from '../../src/pages/problem-sets/calendar-layout.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { calendarHeadline, monthGrid } from '@/pages/problem-sets/calendar-layout';
+import { StudentSetsPage } from '@/pages/problem-sets/list';
 import {
   endedResultText,
   formatDate,
@@ -16,10 +16,7 @@ import {
   type StudentSetsBody,
   type StudentSetsTab,
   type TeamRow,
-} from '../../src/pages/problem-sets/model.ts';
-
-const pageLoaders = import.meta.glob('../../src/pages/problem-sets/list.tsx');
-const PAGE_SOURCE = 'src/pages/problem-sets/list.tsx';
+} from '@/pages/problem-sets/model';
 
 const GENERATED_AT = '2025-06-15T06:00:00.000Z';
 const SERVER_NOW = Date.parse(GENERATED_AT);
@@ -51,8 +48,6 @@ const HIDDEN_TITLE = '寒假作业';
 const ACCEPTED_TITLE = '校赛';
 const SCORE_TITLE = '期末选拔';
 
-type PageComponent = () => ReactElement;
-
 interface CountedTab {
   value: 'running' | 'upcoming' | 'practice';
   label: string;
@@ -63,27 +58,6 @@ const COUNTED_TABS: readonly CountedTab[] = [
   { value: 'upcoming', label: '即将开始' },
   { value: 'practice', label: '练习' },
 ];
-
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function isPage(value: unknown): value is PageComponent {
-  return typeof value === 'function';
-}
-
-async function loadPage(): Promise<PageComponent> {
-  const load = Object.values(pageLoaders).find((item) => typeof item === 'function');
-  expect(typeof load, `${PAGE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PAGE_SOURCE} must be a module`);
-  const component = readField(imported, 'StudentSetsPage');
-  expect(typeof component, 'StudentSetsPage').toBe('function');
-  if (!isPage(component)) throw new TypeError('StudentSetsPage must be a function');
-  return component;
-}
 
 function pageBootstrap(data: unknown): KryptonBootstrap {
   return {
@@ -100,11 +74,11 @@ function pageBootstrap(data: unknown): KryptonBootstrap {
   };
 }
 
-function renderPage(Page: PageComponent, data: unknown) {
+function renderPage(data: unknown) {
   window.history.replaceState(null, '', '/problem-sets');
   return render(
     <BootstrapProvider bootstrap={pageBootstrap(data)}>
-      <Page />
+      <StudentSetsPage />
     </BootstrapProvider>,
   );
 }
@@ -332,10 +306,9 @@ function endedSummary(page: number, total: number): string {
 
 describe('student sets list page', () => {
   it('places finished running rows under the separator and reads counts from the payload', async () => {
-    const Page = await loadPage();
-    const counts = { running: 9, upcoming: 0, practice: 4 };
+      const counts = { running: 9, upcoming: 0, practice: 4 };
     const rows = runningRows();
-    renderPage(Page, setsBody('running', { counts, rows }));
+    renderPage(setsBody('running', { counts, rows }));
 
     expectPageTabs('running', counts);
     const openTeam = screen.getByText(TEAM_TITLE);
@@ -355,8 +328,7 @@ describe('student sets list page', () => {
   });
 
   it('places finished upcoming rows under the same separator', async () => {
-    const Page = await loadPage();
-    const rows = [
+      const rows = [
       contestRow({
         id: '64b8000000000000000000c1',
         title: OPEN_UPCOMING_TITLE,
@@ -374,7 +346,7 @@ describe('student sets list page', () => {
         progress: { answered: 4 },
       }),
     ];
-    renderPage(Page, setsBody('upcoming', { counts: { running: 2, upcoming: 2, practice: 1 }, rows }));
+    renderPage(setsBody('upcoming', { counts: { running: 2, upcoming: 2, practice: 1 }, rows }));
 
     const openRow = screen.getByText(OPEN_UPCOMING_TITLE);
     const doneRow = screen.getByText(DONE_UPCOMING_TITLE);
@@ -387,9 +359,8 @@ describe('student sets list page', () => {
   });
 
   it('shows the running empty copy', async () => {
-    const Page = await loadPage();
-    const counts = { running: 0, upcoming: 1, practice: 2 };
-    renderPage(Page, setsBody('running', { counts }));
+      const counts = { running: 0, upcoming: 1, practice: 2 };
+    renderPage(setsBody('running', { counts }));
 
     expectPageTabs('running', counts);
     expect(screen.getByText(RUNNING_EMPTY)).toBeInstanceOf(HTMLElement);
@@ -400,9 +371,8 @@ describe('student sets list page', () => {
   });
 
   it('shows the upcoming empty copy', async () => {
-    const Page = await loadPage();
-    const counts = { running: 0, upcoming: 0, practice: 3 };
-    renderPage(Page, setsBody('upcoming', { counts }));
+      const counts = { running: 0, upcoming: 0, practice: 3 };
+    renderPage(setsBody('upcoming', { counts }));
 
     expectPageTabs('upcoming', counts);
     expect(screen.getByText(UPCOMING_EMPTY)).toBeInstanceOf(HTMLElement);
@@ -413,10 +383,9 @@ describe('student sets list page', () => {
   });
 
   it('searches practice with a hidden tab field and paginates past the first page', async () => {
-    const Page = await loadPage();
-    const row = practiceRow();
+      const row = practiceRow();
     const counts = { running: 1, upcoming: 1, practice: 6 };
-    renderPage(Page, setsBody('practice', {
+    renderPage(setsBody('practice', {
       counts,
       rows: [row],
       practice: { page: 2, pageCount: 3, q: PRACTICE_QUERY },
@@ -445,12 +414,11 @@ describe('student sets list page', () => {
   });
 
   it('shows each practice card with its own progress including untouched and completed sets', async () => {
-    const Page = await loadPage();
-    const rows = [0, 2, 4].map((doneCount) => ({
+      const rows = [0, 2, 4].map((doneCount) => ({
       ...practiceRow(), id: `practice-${doneCount}`, title: `练习 ${doneCount}`,
       href: `/problem-sets/practice-${doneCount}`, problemCount: 4, doneCount,
     }));
-    renderPage(Page, setsBody('practice', { rows }));
+    renderPage(setsBody('practice', { rows }));
     for (const row of rows) {
       const card = screen.getByRole('link', { name: new RegExp(row.title) });
       expect(card).toHaveAttribute('href', row.href);
@@ -464,8 +432,7 @@ describe('student sets list page', () => {
   });
 
   it('shows the practice empty copy and hides pagination on a single page', async () => {
-    const Page = await loadPage();
-    renderPage(Page, setsBody('practice', {
+      renderPage(setsBody('practice', {
       counts: { running: 0, upcoming: 0, practice: 0 },
       practice: { page: 1, pageCount: 1, q: '' },
     }));
@@ -479,8 +446,7 @@ describe('student sets list page', () => {
   });
 
   it('links ended type filters to type=exam and renders one table row per ended row', async () => {
-    const Page = await loadPage();
-    const rows = endedRows();
+      const rows = endedRows();
     const page = 2;
     const total = 24;
     const counts = { running: 3, upcoming: 1, practice: 8 };
@@ -489,7 +455,7 @@ describe('student sets list page', () => {
       rows: [],
       ended: { rows, page, pageCount: 2, total, type: 'all', q: ENDED_QUERY },
     });
-    const desktopView = renderPage(Page, endedData);
+    const desktopView = renderPage(endedData);
 
     expectPageTabs('ended', counts);
     const exam = screen.getByRole('tab', { name: '考试及比赛' });
@@ -564,7 +530,7 @@ describe('student sets list page', () => {
         dispatchEvent: vi.fn(() => false),
       })),
     );
-    const mobileView = renderPage(Page, endedData);
+    const mobileView = renderPage(endedData);
     const mobileRoot = mobileView.container.querySelector('[data-slot="data-table"]');
     if (!(mobileRoot instanceof HTMLElement)) throw new TypeError('ended mobile table is missing');
     for (const row of rows) {
@@ -579,8 +545,7 @@ describe('student sets list page', () => {
   });
 
   it('shows the ended empty copy without a single-page pager', async () => {
-    const Page = await loadPage();
-    renderPage(Page, setsBody('ended', {
+      renderPage(setsBody('ended', {
       counts: { running: 0, upcoming: 0, practice: 0 },
       ended: { rows: [], page: 1, pageCount: 1, total: 0, type: 'all', q: '' },
     }));
@@ -593,11 +558,10 @@ describe('student sets list page', () => {
   });
 
   it('rejects a payload that is missing counts', async () => {
-    const Page = await loadPage();
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       expect(() => {
-        renderPage(Page, { tab: 'running', rows: [], practice: null, ended: null });
+        renderPage({ tab: 'running', rows: [], practice: null, ended: null });
       }).toThrow(TypeError);
     } finally {
       consoleError.mockRestore();
@@ -837,7 +801,7 @@ describe('student sets calendar view', () => {
     }));
   }
 
-  function renderSets(Page: PageComponent, hash = '') {
+  function renderSets(hash = '') {
     const suffix = hash === '' ? '' : (hash.startsWith('#') ? hash : `#${hash}`);
     window.history.replaceState(null, '', `/problem-sets${suffix}`);
     const bootstrap = pageBootstrap(setsBody('running', {
@@ -847,7 +811,7 @@ describe('student sets calendar view', () => {
     bootstrap.generatedAt = CALENDAR_NOW;
     return render(
       <BootstrapProvider bootstrap={bootstrap}>
-        <Page />
+        <StudentSetsPage />
       </BootstrapProvider>,
     );
   }
@@ -870,8 +834,7 @@ describe('student sets calendar view', () => {
   });
 
   it('keeps one server clock across rows, a week boundary and calendar remounts', async () => {
-    const Page = await loadPage();
-    const start = Date.parse('2026-10-25T15:55:00Z'); // Sunday 23:55 in Shanghai
+      const start = Date.parse('2026-10-25T15:55:00Z'); // Sunday 23:55 in Shanghai
     const skew = 3 * CALENDAR_DAY_MS;
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     const startTimer = vi.spyOn(globalThis, 'setInterval');
@@ -886,7 +849,7 @@ describe('student sets calendar view', () => {
     }));
     const bootstrap = pageBootstrap(setsBody('running', { rows, counts: { running: rows.length, upcoming: 0, practice: 0 } }));
     bootstrap.generatedAt = new Date(start).toISOString();
-    const page = render(<BootstrapProvider bootstrap={bootstrap}><Page /></BootstrapProvider>);
+    const page = render(<BootstrapProvider bootstrap={bootstrap}><StudentSetsPage /></BootstrapProvider>);
     expect(screen.getByText('剩余 00:30:00')).toBeInTheDocument();
     expect(screen.getByText('剩余 00:40:00')).toBeInTheDocument();
     vi.setSystemTime(start + skew + 10 * 60_000 - 1000);
@@ -911,8 +874,7 @@ describe('student sets calendar view', () => {
   });
 
   it('opens the calendar from the header and remembers that choice', async () => {
-    const Page = await loadPage();
-    renderSets(Page);
+      renderSets();
 
     expect(screen.getByRole('tab', { name: /进行中/ })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /即将开始/ })).toBeInTheDocument();
@@ -942,8 +904,7 @@ describe('student sets calendar view', () => {
 
   it('opens the calendar from the hash even when the saved choice is the list', async () => {
     installStorage({ [VIEW_KEY]: 'list' });
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
 
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     expect(screen.queryByText(OPEN_HOMEWORK_TITLE)).toBeNull();
@@ -955,8 +916,7 @@ describe('student sets calendar view', () => {
 
   it('opens the calendar when that choice was saved', async () => {
     installStorage({ [VIEW_KEY]: 'calendar' });
-    const Page = await loadPage();
-    renderSets(Page);
+      renderSets();
 
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     expect(screen.getByRole('tab', { name: '日历' })).toHaveAttribute('aria-selected', 'true');
@@ -966,8 +926,7 @@ describe('student sets calendar view', () => {
 
   it('stays on the list when the saved choice cannot be read', async () => {
     installStorage({}, 'get');
-    const Page = await loadPage();
-    renderSets(Page);
+      renderSets();
 
     expect(screen.getByRole('tab', { name: '列表' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('tab', { name: /进行中/ })).toBeInTheDocument();
@@ -977,8 +936,7 @@ describe('student sets calendar view', () => {
 
   it('still opens the calendar when saving the choice throws', async () => {
     installStorage({}, 'set');
-    const Page = await loadPage();
-    renderSets(Page);
+      renderSets();
 
     await user.click(screen.getByRole('tab', { name: '日历' }));
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
@@ -988,8 +946,7 @@ describe('student sets calendar view', () => {
 
   it('requests the next week and can return to this week', async () => {
     rowsForCall = (call) => (call === 2 ? [] : [calendarChapter()]);
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     await screen.findByText(CHAPTER_TITLE);
 
@@ -1013,8 +970,7 @@ describe('student sets calendar view', () => {
   });
 
   it('requests the month grid and shows the month view', async () => {
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     await screen.findByRole('tab', { name: '月' });
 
@@ -1034,8 +990,7 @@ describe('student sets calendar view', () => {
   });
 
   it('keeps the selected week when the month view narrows below sm', async () => {
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
     expect(await screen.findByText(CHAPTER_TITLE)).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: '月' }));
@@ -1056,8 +1011,7 @@ describe('student sets calendar view', () => {
 
   it('shows the agenda without the week month switch on a narrow viewport', async () => {
     installViewport(500);
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
 
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     expect(screen.queryByRole('tab', { name: '周' })).toBeNull();
@@ -1075,8 +1029,7 @@ describe('student sets calendar view', () => {
   it('shows a failed calendar request and can return to the list', async () => {
     failAt = 2;
     installStorage({ [VIEW_KEY]: 'calendar' });
-    const Page = await loadPage();
-    renderSets(Page, '#calendar');
+      renderSets('#calendar');
     expect(screen.queryByRole('tab', { name: /进行中/ })).toBeNull();
     expect(await screen.findByText(CHAPTER_TITLE)).toBeInTheDocument();
 
@@ -1097,8 +1050,7 @@ describe('student sets calendar view', () => {
     const startTimer = vi.spyOn(globalThis, 'setInterval');
     try {
       vi.setSystemTime(SERVER_NOW);
-      const Page = await loadPage();
-      let practiceRenders = 0;
+          let practiceRenders = 0;
       const practiceView = render(
         <BootstrapProvider bootstrap={pageBootstrap(setsBody('practice', {
           rows: [practiceRow()],
@@ -1106,7 +1058,7 @@ describe('student sets calendar view', () => {
         }))}
         >
           <Profiler id="practice-tab" onRender={() => { practiceRenders += 1; }}>
-            <Page />
+            <StudentSetsPage />
           </Profiler>
         </BootstrapProvider>,
       );
@@ -1126,7 +1078,7 @@ describe('student sets calendar view', () => {
         }))}
         >
           <Profiler id="ended-tab" onRender={() => { endedRenders += 1; }}>
-            <Page />
+            <StudentSetsPage />
           </Profiler>
         </BootstrapProvider>,
       );
@@ -1148,7 +1100,6 @@ describe('student sets calendar view', () => {
       const start = Date.parse('2026-10-21T06:00:10.000Z'); // 14:00:10 +08:00 (mid-minute and mid-day)
       const boundaryIso = new Date(start + 15_000).toISOString(); // 14:00:25 +08:00
       vi.setSystemTime(start);
-      const Page = await loadPage();
 
       // Minute tier -> Minute tier crossing dueAt into late submission window
       const homeworkDueRow = contestRow({
@@ -1185,7 +1136,7 @@ describe('student sets calendar view', () => {
       }));
       bootstrap.generatedAt = new Date(start).toISOString();
 
-      render(<BootstrapProvider bootstrap={bootstrap}><Page /></BootstrapProvider>);
+      render(<BootstrapProvider bootstrap={bootstrap}><StudentSetsPage /></BootstrapProvider>);
 
       expect(screen.getByText('14:00 截止')).toBeInTheDocument();
       expect(screen.queryByText(/截止迟交/)).toBeNull();

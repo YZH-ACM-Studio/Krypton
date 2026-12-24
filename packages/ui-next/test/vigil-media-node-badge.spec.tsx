@@ -1,37 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { type ComponentType } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { VigilMediaNode, VigilMediaNodes } from '@/lib/vigil-api';
+import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
 
-// A static import fails collection while media-node-badge.tsx is absent.
-const badgeLoaders = import.meta.glob('../src/pages/vigil/media-node-badge.tsx');
-
-const BADGE_FILE = 'src/pages/vigil/media-node-badge.tsx';
 const POLL_MS = 15_000;
 const EM_DASH = '\u2014';
-
-interface MediaNode {
-  serverId: string;
-  deviceId: string;
-  ip: string;
-  rtmp: string[];
-  http: string[];
-  api: string[];
-  updatedAt: string | null;
-  registered: boolean;
-  apiReachable: boolean | null;
-  streams: number | null;
-  cpuPercent: number | null;
-}
-
-interface MediaNodes {
-  configured: boolean;
-  healthy: number;
-  total: number;
-  error: 'redis_unavailable' | null;
-  nodes: MediaNode[];
-}
 
 const { getMediaNodes } = vi.hoisted(() => ({
   getMediaNodes: vi.fn(),
@@ -42,37 +17,7 @@ vi.mock('@/lib/vigil-api', async (importOriginal) => {
   return { ...actual, getMediaNodes };
 });
 
-function badgeLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(badgeLoaders)) {
-    if (key.endsWith('media-node-badge.tsx')) return load;
-  }
-  return undefined;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-async function loadMediaNodeBadge(): Promise<ComponentType> {
-  const load = badgeLoader();
-  expect(typeof load, BADGE_FILE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${BADGE_FILE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('media-node-badge module must be an object');
-  }
-  const value = readField(imported, 'MediaNodeBadge');
-  expect(typeof value, 'MediaNodeBadge').toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError('MediaNodeBadge must be a function');
-  }
-  return value as ComponentType;
-}
-
-function mediaNode(overrides: Partial<MediaNode> = {}): MediaNode {
+function mediaNode(overrides: Partial<VigilMediaNode> = {}): VigilMediaNode {
   return {
     serverId: 'srv',
     deviceId: 'dev',
@@ -89,7 +34,7 @@ function mediaNode(overrides: Partial<MediaNode> = {}): MediaNode {
   };
 }
 
-function mediaNodes(overrides: Partial<MediaNodes> = {}): MediaNodes {
+function mediaNodes(overrides: Partial<VigilMediaNodes> = {}): VigilMediaNodes {
   return {
     configured: true,
     healthy: 0,
@@ -139,13 +84,12 @@ describe('media node badge', () => {
   });
 
   it('renders nothing before the first response and when media nodes are not configured', async () => {
-    let resolveNodes: (value: MediaNodes) => void = () => {
+    let resolveNodes: (value: VigilMediaNodes) => void = () => {
       throw new Error('getMediaNodes has not been called');
     };
-    getMediaNodes.mockImplementation(() => new Promise<MediaNodes>((fulfill) => {
+    getMediaNodes.mockImplementation(() => new Promise<VigilMediaNodes>((fulfill) => {
       resolveNodes = fulfill;
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const { container } = render(<MediaNodeBadge />);
 
     expect(getMediaNodes).toHaveBeenCalledTimes(1);
@@ -166,7 +110,6 @@ describe('media node badge', () => {
       total: 1,
       nodes: [mediaNode({ deviceId: 'dev-1', ip: '10.0.0.8' })],
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const { container } = render(<MediaNodeBadge />);
     await flush();
 
@@ -181,7 +124,6 @@ describe('media node badge', () => {
 
   it('uses danger when none are healthy and warning when only some are', async () => {
     getMediaNodes.mockResolvedValue(mediaNodes({ healthy: 0, total: 2 }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const danger = render(<MediaNodeBadge />);
     await flush();
     expect(danger.container.textContent).toBe('媒体节点 0/2 正常');
@@ -203,7 +145,6 @@ describe('media node badge', () => {
       error: null,
       nodes: [],
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const view = render(<MediaNodeBadge />);
     await flush();
     expect(view.container.textContent).toBe('媒体节点 0/0 正常');
@@ -212,7 +153,6 @@ describe('media node badge', () => {
 
   it('shows an unknown badge when the request fails or redis is unavailable', async () => {
     getMediaNodes.mockImplementation(() => quietRejection('down'));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const rejected = render(<MediaNodeBadge />);
     await flush();
     expect(rejected.container.textContent).toBe('媒体节点状态未知');
@@ -238,7 +178,6 @@ describe('media node badge', () => {
 
   it('polls every 15000ms and does not poll after unmount', async () => {
     getMediaNodes.mockResolvedValue(mediaNodes({ healthy: 1, total: 1 }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const view = render(<MediaNodeBadge />);
     await flush();
     expect(getMediaNodes).toHaveBeenCalledTimes(1);
@@ -263,7 +202,6 @@ describe('media node badge', () => {
 
   it('keeps polling on each later 15000ms tick while the badge stays mounted', async () => {
     getMediaNodes.mockResolvedValue(mediaNodes({ healthy: 1, total: 1 }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const view = render(<MediaNodeBadge />);
     await flush();
     expect(getMediaNodes).toHaveBeenCalledTimes(1);
@@ -309,7 +247,6 @@ describe('media node badge', () => {
         }),
       ],
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const { container } = render(<MediaNodeBadge />);
     await flush();
 
@@ -351,7 +288,6 @@ describe('media node badge', () => {
         }),
       ],
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const { container } = render(<MediaNodeBadge />);
     await flush();
     fireEvent.click(screen.getByRole('button', { name: '媒体节点 0/1 正常' }));
@@ -372,7 +308,6 @@ describe('media node badge', () => {
       error: null,
       nodes: [],
     }));
-    const MediaNodeBadge = await loadMediaNodeBadge();
     const { container } = render(<MediaNodeBadge />);
     await flush();
     fireEvent.click(screen.getByRole('button', { name: '媒体节点 1/1 正常' }));

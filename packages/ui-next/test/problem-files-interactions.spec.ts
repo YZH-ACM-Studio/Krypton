@@ -28,8 +28,10 @@ describe('problem files interactions', () => {
     const config = read('packages/ui-next/src/pages/problem-config-editor.tsx');
     const files = read('packages/ui-next/src/pages/problem-manage.tsx');
 
-    expect(config).to.include("import { ProblemTestdataFileDialog } from '@/components/problem-testdata-file-dialog'");
-    expect(files).to.include("import { ProblemTestdataFileDialog } from '@/components/problem-testdata-file-dialog'");
+    const dialogImportPattern =
+      /import \{ ProblemTestdataFileDialog \} from '@\/components\/problem-testdata-file-dialog'|const ProblemTestdataFileDialog = lazy\(\(\) =>[\s\S]*?import\('@\/components\/problem-testdata-file-dialog'\)/;
+    expect(config).to.match(dialogImportPattern);
+    expect(files).to.match(dialogImportPattern);
     expect(config).to.include('<ProblemTestdataFileDialog');
     expect(files).to.include('<ProblemTestdataFileDialog');
     expect(dialog).to.include('const MAX_FILE_PREVIEW_BYTES = 1 * 1024 * 1024');

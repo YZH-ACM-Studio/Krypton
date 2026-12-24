@@ -13,8 +13,8 @@ Environment=PATH=/root/.nix-profile/bin:/opt/Krypton/node_modules/.bin:/usr/loca
 # Optional; missing file is ignored. Create as root:root mode 0600 with
 # CAMPUS_NET_USERNAME and CAMPUS_NET_PASSWORD. Never put the password here.
 EnvironmentFile=-/root/.hydro/campus-net.env
-# Builtin addons are not in ~/.hydro/addon.json, so `hydrooj campus-net:tick`
-# cannot discover command.ts via getAddons(). `hydrooj cli` loads BUILTIN_ADDONS
-# and apply() dispatches campus-net:tick.
-ExecStart=/root/.nix-profile/bin/node /opt/Krypton/packages/hydrooj/bin/hydrooj.js cli campus-net:tick
+# `hydrooj.js campus-net:tick` discovers command.ts via BUILTIN_ADDONS without
+# booting Hydro/Mongo up front. Runtime loads lazily only when a transition or
+# new dial failure actually emits a notification to Hydro root.
+ExecStart=/root/.nix-profile/bin/node /opt/Krypton/packages/hydrooj/bin/hydrooj.js campus-net:tick
 SyslogIdentifier=krypton-campus-net

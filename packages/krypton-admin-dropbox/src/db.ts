@@ -22,6 +22,10 @@ export async function ensureIndexes(): Promise<void> {
                 { name: 'admin_dropbox_domain_created' },
             ),
             dropboxFilesColl.createIndex(
+                { domainId: 1, expireAt: 1 },
+                { name: 'admin_dropbox_domain_expireAt' },
+            ),
+            dropboxFilesColl.createIndex(
                 { expireAt: 1 },
                 { name: 'admin_dropbox_expireAt' },
             ),

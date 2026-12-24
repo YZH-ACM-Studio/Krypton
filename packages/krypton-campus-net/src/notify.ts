@@ -5,7 +5,6 @@
  * Callers must only invoke this on 通→断, 断→通, or a new dial-fail.
  */
 import { Logger } from '@hydrooj/utils';
-import { MessageModel, UserModel } from 'hydrooj';
 
 const logger = new Logger('campus-net.notify');
 
@@ -50,11 +49,14 @@ export interface CampusNetNotifyDependencies {
     flagUnread: number;
 }
 
-const defaultDependencies: CampusNetNotifyDependencies = {
-    getByUname: (domainId, uname) => UserModel.getByUname(domainId, uname),
-    send: (from, to, content, flag) => MessageModel.send(from, to, content, flag),
-    flagUnread: MessageModel.FLAG_UNREAD,
-};
+function loadDefaultDependencies(): CampusNetNotifyDependencies {
+    const { MessageModel, UserModel } = require('hydrooj') as typeof import('hydrooj');
+    return {
+        getByUname: (domainId, uname) => UserModel.getByUname(domainId, uname),
+        send: (from, to, content, flag) => MessageModel.send(from, to, content, flag),
+        flagUnread: MessageModel.FLAG_UNREAD,
+    };
+}
 
 export function buildNotifyContent(payload: CampusNetNotifyPayload): string {
     const probe = oneLine(payload.probeDetail);
@@ -70,8 +72,9 @@ export function buildNotifyContent(payload: CampusNetNotifyPayload): string {
     throw new Error(`unknown campus-net notify event: ${String((payload as { event: unknown }).event)}`);
 }
 
-export async function resolveRootUid(deps: CampusNetNotifyDependencies = defaultDependencies): Promise<number> {
-    const user = await deps.getByUname(CAMPUS_NET_ROOT_DOMAIN_ID, CAMPUS_NET_ROOT_UNAME);
+export async function resolveRootUid(deps?: CampusNetNotifyDependencies): Promise<number> {
+    const resolved = deps ?? loadDefaultDependencies();
+    const user = await resolved.getByUname(CAMPUS_NET_ROOT_DOMAIN_ID, CAMPUS_NET_ROOT_UNAME);
     if (!user) {
         throw new Error('Hydro user uname "root" not found; campus-net will not send to uid 1');
     }
@@ -88,11 +91,12 @@ export async function resolveRootUid(deps: CampusNetNotifyDependencies = default
 
 export async function notifyRoot(
     payload: CampusNetNotifyPayload,
-    deps: CampusNetNotifyDependencies = defaultDependencies,
+    deps?: CampusNetNotifyDependencies,
 ): Promise<void> {
-    const uid = await resolveRootUid(deps);
+    const resolved = deps ?? loadDefaultDependencies();
+    const uid = await resolveRootUid(resolved);
     const content = buildNotifyContent(payload);
-    await deps.send(CAMPUS_NET_SYSTEM_SENDER_UID, uid, content, deps.flagUnread);
+    await resolved.send(CAMPUS_NET_SYSTEM_SENDER_UID, uid, content, resolved.flagUnread);
     logger.info('notified uid=%d event=%s', uid, payload.event);
 }
 

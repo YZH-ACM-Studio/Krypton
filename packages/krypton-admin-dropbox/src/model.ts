@@ -41,6 +41,8 @@ const logger = new Logger('admin-dropbox.model');
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const HEADER_LEN = 512;
 export const ADMIN_DROPBOX_MAX_FILE_BYTES_SETTING = 'admin-dropbox.maxFileBytes';
+export const ADMIN_DROPBOX_PURGE_BATCH_LIMIT = 50;
+export const ADMIN_DROPBOX_PURGE_INTERVAL_MS = 10 * 60 * 1000;
 
 const PDF_MAGIC = Uint8Array.of(0x25, 0x50, 0x44, 0x46);
 const PNG_MAGIC = Uint8Array.of(0x89, 0x50, 0x4e, 0x47);
@@ -87,6 +89,17 @@ export type AdminDropboxFileInput =
         filepath?: string;
         size?: number;
     };
+
+export interface ListAdminDropboxOptions {
+    purgeExpired?: boolean;
+    purgeLimit?: number;
+    limit?: number;
+    skip?: number;
+}
+
+export interface PurgeAdminDropboxOptions {
+    limit?: number;
+}
 
 export interface AdminDropboxDownload {
     url: string;
@@ -584,10 +597,10 @@ async function deleteBlobAndDoc(
     doc: AdminDropboxFileDoc,
     stage: string,
     operatorUid: number,
-): Promise<void> {
-    await withDropboxLock(dropboxFileLockKey(doc.domainId, String(doc._id)), async () => {
+): Promise<boolean> {
+    return withDropboxLock(dropboxFileLockKey(doc.domainId, String(doc._id)), async () => {
         const current = await dropboxFilesColl.findOne({ domainId: doc.domainId, _id: doc._id });
-        if (!current) return;
+        if (!current) return false;
         let path: string;
         try {
             path = assertCanonicalPath(current);
@@ -606,6 +619,7 @@ async function deleteBlobAndDoc(
             throw new TypeError('admin dropbox metadata delete did not match');
         }
         logStage(stage, operatorUid, current._id, current.size);
+        return true;
     });
 }
 
@@ -687,11 +701,13 @@ export async function create(
 
 export async function list(
     actor: AdminDropboxActor,
-    opts?: { purgeExpired?: boolean },
+    opts?: ListAdminDropboxOptions,
 ): Promise<AdminDropboxFileDoc[]> {
     assertActor(actor);
-    if (opts?.purgeExpired !== false) await purgeExpired(actor.domainId);
-    const files = await listFiles(actor.domainId);
+    if (opts?.purgeExpired === true) {
+        await purgeExpired(actor.domainId, { limit: opts.purgeLimit });
+    }
+    const files = await listFiles(actor.domainId, opts);
     logStage('list', actor._id);
     return files;
 }
@@ -743,13 +759,24 @@ export async function putFile(input: PutAdminDropboxFileInput): Promise<AdminDro
     return create(actor, file, input.originalName, input.expireAt, input.note);
 }
 
-async function listFiles(domainId: string): Promise<AdminDropboxFileDoc[]> {
+async function listFiles(
+    domainId: string,
+    opts?: Pick<ListAdminDropboxOptions, 'limit' | 'skip'>,
+): Promise<AdminDropboxFileDoc[]> {
     assertDomainId(domainId);
+    if (opts?.skip !== undefined && (!Number.isInteger(opts.skip) || opts.skip < 0)) {
+        throw new RangeError('admin dropbox list skip must be a non-negative integer');
+    }
+    if (opts?.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit <= 0)) {
+        throw new RangeError('admin dropbox list limit must be a positive integer');
+    }
     const now = new Date();
-    const docs = await dropboxFilesColl
-        .find({ domainId })
-        .sort({ createdAt: -1, _id: -1 })
-        .toArray();
+    let cursor = dropboxFilesColl
+        .find({ domainId, expireAt: { $gt: now } })
+        .sort({ createdAt: -1, _id: -1 });
+    if (opts?.skip !== undefined) cursor = cursor.skip(opts.skip);
+    if (opts?.limit !== undefined) cursor = cursor.limit(opts.limit);
+    const docs = await cursor.toArray();
     const live: AdminDropboxFileDoc[] = [];
     for (const doc of docs) {
         if (isExpired(doc, now)) continue;
@@ -764,13 +791,61 @@ async function listFiles(domainId: string): Promise<AdminDropboxFileDoc[]> {
     return live;
 }
 
-async function purgeExpired(domainId?: string): Promise<number> {
+export async function purgeExpired(
+    domainId?: string,
+    opts?: PurgeAdminDropboxOptions,
+): Promise<number> {
     if (domainId !== undefined) assertDomainId(domainId);
+    const limit = opts?.limit ?? ADMIN_DROPBOX_PURGE_BATCH_LIMIT;
+    if (!Number.isInteger(limit) || limit <= 0) {
+        throw new RangeError('admin dropbox purge limit must be a positive integer');
+    }
     const now = new Date();
     const filter = domainId ? { domainId, expireAt: { $lte: now } } : { expireAt: { $lte: now } };
-    const expired = await dropboxFilesColl.find(filter).toArray();
+    const expired = await dropboxFilesColl
+        .find(filter)
+        .sort({ expireAt: 1, _id: 1 })
+        .limit(limit)
+        .toArray();
+    let purged = 0;
     for (const doc of expired) {
-        await deleteBlobAndDoc(doc, 'expire', doc.ownerUid);
+        if (await deleteBlobAndDoc(doc, 'expire', doc.ownerUid)) purged += 1;
     }
-    return expired.length;
+    return purged;
+}
+
+let scheduledPurgeInFlight: Promise<number> | null = null;
+
+export function runScheduledPurgeSweep(opts?: PurgeAdminDropboxOptions): Promise<number> {
+    if (scheduledPurgeInFlight) {
+        logger.info('stage=expire_sweep_skipped reason=in_flight');
+        return scheduledPurgeInFlight;
+    }
+    const run = purgeExpired(undefined, opts)
+        .catch((error) => {
+            logger.error('stage=expire_sweep_failed error=%o', error);
+            return 0;
+        })
+        .finally(() => {
+            if (scheduledPurgeInFlight === run) scheduledPurgeInFlight = null;
+        });
+    scheduledPurgeInFlight = run;
+    return run;
+}
+
+export function registerAdminDropboxPurgeSchedule(ctx: Context): void {
+    if (process.env.HYDRO_CLI) return;
+    const timerCtx = ctx as Context & {
+        on?: (event: string, listener: () => void) => unknown;
+        effect?: (cb: () => () => void) => unknown;
+        setInterval?: (cb: () => void, ms: number) => () => void;
+    };
+    if (typeof timerCtx.on !== 'function' || typeof timerCtx.effect !== 'function' || typeof timerCtx.setInterval !== 'function') {
+        return;
+    }
+    const sweep = () => {
+        void runScheduledPurgeSweep();
+    };
+    timerCtx.on('app/started', sweep);
+    timerCtx.effect(() => timerCtx.setInterval!(sweep, ADMIN_DROPBOX_PURGE_INTERVAL_MS));
 }

@@ -3,15 +3,17 @@
  *
  * Two discovery paths, neither of which may be added to hydrooj/bin/commands.ts:
  *
- * 1. Top-level `hydrooj campus-net:tick` — Hydro's bin/commands.ts only
- *    requires `$addon/command.ts` (then command.js) for paths in
- *    ~/.hydro/addon.json (getAddons()). Builtin addons are not listed there.
+ * 1. Top-level `hydrooj campus-net:tick` — Hydro's bin/commands.ts discovers
+ *    `$addon/command.ts` (then command.js) from BUILTIN_ADDONS and
+ *    ~/.hydro/addon.json without booting Hydro/Mongo up front. Runtime loads
+ *    lazily only when a transition or new dial failure actually notifies root.
  * 2. `hydrooj cli campus-net:tick` — loadCli() preloads BUILTIN_ADDONS and
  *    calls apply(). There is no ctx.cli during that runtime, so apply()
  *    dispatches this argv explicitly.
  */
 import { Logger } from '@hydrooj/utils';
 import type { CampusNetTickOptions, CampusNetTickResult } from './daemon';
+import type { CampusNetNotifyPayload } from './notify';
 
 const logger = new Logger('campus-net.cli');
 
@@ -47,11 +49,55 @@ export interface DispatchHydroCliTickOptions {
     exitProcess?: (code: number) => void;
 }
 
+export interface RunCampusNetTickCommandDeps {
+    loadRuntime?: () => Promise<void>;
+    tick?: (options?: CampusNetTickOptions) => Promise<CampusNetTickResult>;
+    notifyRoot?: (payload: CampusNetNotifyPayload) => Promise<void>;
+    tickOptions?: Omit<CampusNetTickOptions, 'envFile' | 'stateFile' | 'notifyRoot'>;
+}
+
+let defaultRuntimeLoaded = false;
+let defaultRuntimeLoadInFlight: Promise<void> | null = null;
+
 async function loadCampusNetRuntime(): Promise<void> {
     const { loadAddonCommandContext } = require('hydrooj/src/loader') as {
         loadAddonCommandContext(): Promise<void>;
     };
     await loadAddonCommandContext();
+}
+
+async function ensureDefaultCampusNetRuntime(): Promise<void> {
+    if (defaultRuntimeLoaded) return;
+    if (!defaultRuntimeLoadInFlight) {
+        defaultRuntimeLoadInFlight = loadCampusNetRuntime()
+            .then(() => {
+                defaultRuntimeLoaded = true;
+            })
+            .finally(() => {
+                defaultRuntimeLoadInFlight = null;
+            });
+    }
+    await defaultRuntimeLoadInFlight;
+}
+
+/**
+ * Wraps notify delivery so Hydro/Mongo runtime boots lazily on the first
+ * notification (single-flight and cached per tick/runtime), never during
+ * steady-state ticks and never before probe/dial/state persistence.
+ */
+export function createLazyCampusNetNotifyRoot(
+    loadRuntime: () => Promise<void> = ensureDefaultCampusNetRuntime,
+    sendNotify?: (payload: CampusNetNotifyPayload) => Promise<void>,
+): (payload: CampusNetNotifyPayload) => Promise<void> {
+    let runtimePromise: Promise<void> | null = null;
+    return async (payload: CampusNetNotifyPayload) => {
+        if (!runtimePromise) {
+            runtimePromise = loadRuntime();
+        }
+        await runtimePromise;
+        const deliver = sendNotify ?? (require('./notify') as typeof import('./notify')).notifyRoot;
+        await deliver(payload);
+    };
 }
 
 function tickOptionsFromCli(options: CampusNetTickCliOptions): CampusNetTickOptions {
@@ -61,10 +107,20 @@ function tickOptionsFromCli(options: CampusNetTickCliOptions): CampusNetTickOpti
     return tickOptions;
 }
 
-export async function runCampusNetTickCommand(options: CampusNetTickCliOptions = {}): Promise<CampusNetTickResult> {
-    await loadCampusNetRuntime();
-    const { tick } = require('./daemon') as typeof import('./daemon');
-    return tick(tickOptionsFromCli(options));
+export async function runCampusNetTickCommand(
+    options: CampusNetTickCliOptions = {},
+    deps: RunCampusNetTickCommandDeps = {},
+): Promise<CampusNetTickResult> {
+    const runTick = deps.tick ?? (require('./daemon') as typeof import('./daemon')).tick;
+    const notifyRoot = createLazyCampusNetNotifyRoot(
+        deps.loadRuntime ?? ensureDefaultCampusNetRuntime,
+        deps.notifyRoot,
+    );
+    return runTick({
+        ...deps.tickOptions,
+        ...tickOptionsFromCli(options),
+        notifyRoot,
+    });
 }
 
 /** Runtime is already loaded by `hydrooj cli`; do not call loadAddonCommandContext again. */

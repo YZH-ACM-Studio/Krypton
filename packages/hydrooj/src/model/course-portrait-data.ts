@@ -224,49 +224,50 @@ async function detectSourcesWithSubmissions(
     const active = new Set<string>();
     if (oids.length === 0) return active;
 
-    const [recordGroups, roundGroups, statusGroups] = await Promise.all([
-        record.coll
-            .aggregate<{ _id: ObjectId }>([
-                {
-                    $match: {
-                        domainId,
-                        contest: { $in: [...oids] },
-                        status: { $ne: STATUS.STATUS_CANCELED },
-                        setPractice: { $exists: false },
-                        setPracticePretest: { $exists: false },
-                        virtualAttemptId: { $exists: false },
-                        hackTarget: { $exists: false },
-                        input: { $exists: false },
-                    },
-                },
-                { $group: { _id: '$contest' } },
-            ])
-            .toArray(),
-        db
-            .collection('contest.rounds')
-            .aggregate<{ _id: ObjectId }>([
-                { $match: { domainId, tid: { $in: [...oids] } } },
-                { $group: { _id: '$tid' } },
-            ])
-            .toArray(),
-        db
-            .collection('document.status')
-            .aggregate<{ _id: ObjectId }>([
-                { $match: { domainId, docType: document.TYPE_CONTEST, docId: { $in: [...oids] }, attend: 1 } },
-                { $group: { _id: '$docId' } },
-            ])
-            .toArray(),
-    ]);
+    const roundsColl = db.collection('contest.rounds');
+    const statusColl = db.collection('document.status');
+    const concurrency = Math.min(16, oids.length);
+    let cursor = 0;
 
-    for (const row of recordGroups) {
-        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
-    }
-    for (const row of roundGroups) {
-        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
-    }
-    for (const row of statusGroups) {
-        if (row._id instanceof ObjectId) active.add(row._id.toHexString());
-    }
+    const worker = async () => {
+        while (cursor < oids.length) {
+            const oid = oids[cursor++];
+            const hasAttend = await statusColl.findOne(
+                { domainId, docType: document.TYPE_CONTEST, docId: oid, attend: 1 },
+                { projection: { _id: 1 } },
+            );
+            if (hasAttend) {
+                active.add(oid.toHexString());
+                continue;
+            }
+            const hasRound = await roundsColl.findOne(
+                { domainId, tid: oid },
+                { projection: { _id: 1 } },
+            );
+            if (hasRound) {
+                active.add(oid.toHexString());
+                continue;
+            }
+            const hasRecord = await record.coll.findOne(
+                {
+                    domainId,
+                    contest: oid,
+                    status: { $ne: STATUS.STATUS_CANCELED },
+                    setPractice: { $exists: false },
+                    setPracticePretest: { $exists: false },
+                    virtualAttemptId: { $exists: false },
+                    hackTarget: { $exists: false },
+                    input: { $exists: false },
+                },
+                { projection: { _id: 1 } },
+            );
+            if (hasRecord) {
+                active.add(oid.toHexString());
+            }
+        }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
     return active;
 }
 
@@ -511,23 +512,35 @@ export async function collectCoursePortraitData(params: {
     const validOids = validDocs.map((v) => v.cdoc.docId);
     const participantKeys = rosterUids.map((uid) => `u:${uid}`);
 
-    // Load formal code/legacy records (projecting code ONLY to measure length in memory, never stored)
+    // Load formal code/legacy records using MongoDB $strLenCP so full source strings never enter Node heap
     const rawRecords = await record.coll
-        .find(
+        .aggregate<{
+            _id: ObjectId;
+            contest?: ObjectId;
+            uid: number;
+            pid: number;
+            lang?: string;
+            status: number;
+            score?: number;
+            setAcceptedAt?: Date;
+            codeLength: number;
+        }>([
             {
-                domainId,
-                contest: { $in: validOids },
-                uid: { $in: rosterUids },
-                status: { $ne: STATUS.STATUS_CANCELED },
-                setPractice: { $exists: false },
-                setPracticePretest: { $exists: false },
-                virtualAttemptId: { $exists: false },
-                hackTarget: { $exists: false },
-                input: { $exists: false },
-                setAnswerVersion: { $exists: false },
+                $match: {
+                    domainId,
+                    contest: { $in: validOids },
+                    uid: { $in: rosterUids },
+                    status: { $ne: STATUS.STATUS_CANCELED },
+                    setPractice: { $exists: false },
+                    setPracticePretest: { $exists: false },
+                    virtualAttemptId: { $exists: false },
+                    hackTarget: { $exists: false },
+                    input: { $exists: false },
+                    setAnswerVersion: { $exists: false },
+                },
             },
             {
-                projection: {
+                $project: {
                     _id: 1,
                     contest: 1,
                     uid: 1,
@@ -536,10 +549,16 @@ export async function collectCoursePortraitData(params: {
                     status: 1,
                     score: 1,
                     setAcceptedAt: 1,
-                    code: 1,
+                    codeLength: {
+                        $cond: [
+                            { $eq: [{ $type: '$code' }, 'string'] },
+                            { $strLenCP: '$code' },
+                            0,
+                        ],
+                    },
                 },
             },
-        )
+        ])
         .toArray();
 
     const subsByTid = new Map<string, PortraitRawSubmission[]>();
@@ -549,7 +568,7 @@ export async function collectCoursePortraitData(params: {
         const at = r.setAcceptedAt instanceof Date ? r.setAcceptedAt : r._id.getTimestamp();
         const lang = typeof r.lang === 'string' && r.lang ? r.lang : '_';
         const isCode = lang !== '_';
-        const codeLen = isCode && typeof r.code === 'string' ? r.code.length : 0;
+        const codeLen = isCode && typeof r.codeLength === 'number' && Number.isFinite(r.codeLength) ? r.codeLength : 0;
         let arr = subsByTid.get(hex);
         if (!arr) {
             arr = [];

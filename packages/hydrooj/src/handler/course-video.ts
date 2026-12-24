@@ -29,6 +29,7 @@ import {
     parseHeartbeatCovered,
     parseRequireRewatch,
 } from '../lib/course-video';
+import * as document from '../model/document';
 import * as oplog from '../model/oplog';
 import {
     applyProgressHeartbeat,
@@ -46,6 +47,83 @@ import { courseStatsQueryGroupIds, parseStatsGroupIds, statsGroupOption } from '
 import { isCourseKind } from '../lib/training-kind';
 
 const logger = new Logger('course-video');
+
+const courseVideoLocks = new Map<string, Promise<void>>();
+
+export async function withCourseVideoMutationBoundary<T>(
+    domainId: string,
+    tid: ObjectId,
+    work: () => Promise<T>,
+): Promise<T> {
+    const key = `${domainId}:${tid.toHexString()}`;
+    const prev = courseVideoLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    courseVideoLocks.set(key, tail);
+    await prev;
+    try {
+        return await work();
+    } finally {
+        release();
+        if (courseVideoLocks.get(key) === tail) {
+            courseVideoLocks.delete(key);
+        }
+    }
+}
+
+async function updateCourseDagWithoutUpsert<T>(
+    handler: Handler,
+    domainId: string,
+    tid: ObjectId,
+    mutate: (latestTdoc: TrainingDoc) => { dag: TrainingDoc['dag']; result: T },
+): Promise<T> {
+    return withCourseVideoMutationBoundary(domainId, tid, async () => {
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const latestTdoc = await loadCourse(domainId, tid);
+            await assertCanManage(handler, domainId, latestTdoc);
+            const { dag: nextDag, result } = mutate(latestTdoc);
+            const filter: Record<string, unknown> = {
+                _id: latestTdoc._id,
+                domainId,
+                docType: document.TYPE_TRAINING,
+                docId: tid,
+                kind: 'course',
+            };
+            if (latestTdoc.dag === undefined) {
+                filter.$or = [{ dag: { $exists: false } }, { dag: null }];
+            } else {
+                filter.dag = latestTdoc.dag;
+            }
+            const writeResult = await document.coll.updateOne(
+                filter as any,
+                { $set: { dag: nextDag } },
+                { upsert: false },
+            );
+            if (writeResult.matchedCount === 1) {
+                return result;
+            }
+            const stillExists = await document.coll.findOne(
+                { domainId, docType: document.TYPE_TRAINING, docId: tid, kind: 'course' },
+                { projection: { _id: 1 } },
+            );
+            if (!stillExists) {
+                throw new TrainingNotFoundError(domainId, tid);
+            }
+            logger.warn(
+                'Course video dag CAS retry domain=%s tid=%s attempt=%d/%d',
+                domainId,
+                tid,
+                attempt,
+                maxAttempts,
+            );
+        }
+        throw new ValidationError('dag', null, localizedErrorText`课程章节已被同时修改，请重试`);
+    });
+}
 
 async function loadCourse(domainId: string, tid: ObjectId): Promise<TrainingDoc> {
     const tdoc = await training.get(domainId, tid);
@@ -95,7 +173,7 @@ function videoPublicView(video: CourseVideo) {
     };
 }
 
-class CourseVideoWriteHandler extends Handler {
+export class CourseVideoWriteHandler extends Handler {
     tdoc: TrainingDoc;
     domainId: string;
 
@@ -133,18 +211,26 @@ class CourseVideoWriteHandler extends Handler {
             contentRevision,
         };
         const sectionId = parseSectionId(sectionIdRaw);
-        const dag = mutateCourseVideos(this.tdoc.dag || [], chapterId, sectionId, (videos) => [...videos, video]);
+        // Validate target chapter/section before uploading large blobs.
+        mutateCourseVideos(this.tdoc.dag || [], chapterId, sectionId, (videos) => [...videos, video]);
         const target = courseVideoStoragePath(this.domainId, String(tid), id, contentRevision, ext);
+        let uploaded = false;
         try {
             await storage.put(target, file.filepath, this.user._id);
+            uploaded = true;
             const meta = await storage.getMeta(target);
             if (!meta) throw new FileUploadError();
-            await training.edit(this.domainId, tid, { dag });
+            await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => ({
+                dag: mutateCourseVideos(latestTdoc.dag || [], chapterId, sectionId, (videos) => [...videos, video]),
+                result: undefined,
+            }));
         } catch (error) {
             logger.error('Course video upload failed domain=%s tid=%s video=%s error=%o', this.domainId, tid, id, error);
-            await storage.del([target], this.user._id).catch((cleanupError) => {
-                logger.error('Course video upload cleanup failed domain=%s path=%s error=%o', this.domainId, target, cleanupError);
-            });
+            if (uploaded) {
+                await storage.del([target], this.user._id).catch((cleanupError) => {
+                    logger.error('Course video upload cleanup failed domain=%s path=%s error=%o', this.domainId, target, cleanupError);
+                });
+            }
             throw error;
         }
         await oplog.log(this, 'course.video.upload', { tid, videoId: id, chapterId, sectionId, size: file.size });
@@ -159,14 +245,17 @@ class CourseVideoWriteHandler extends Handler {
         if (durationMs < COURSE_VIDEO_MIN_DURATION_MS || durationMs > COURSE_VIDEO_MAX_DURATION_MS) {
             throw new ValidationError('durationMs', null, localizedErrorText`视频时长超出范围`);
         }
-        const located = findCourseVideo(this.tdoc.dag || [], videoId);
-        if (!located) throw new NotFoundError(localizedErrorText`video`);
-        const dag = mutateCourseVideos(this.tdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
-            videos.map((item) => (item.id === videoId ? { ...item, durationMs, confirmed: true } : item)),
-        );
-        await training.edit(this.domainId, tid, { dag });
+        const confirmedVideo = await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => {
+            const located = findCourseVideo(latestTdoc.dag || [], videoId);
+            if (!located) throw new NotFoundError(localizedErrorText`video`);
+            const nextVideo: CourseVideo = { ...located.video, durationMs, confirmed: true };
+            const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
+                videos.map((item) => (item.id === videoId ? nextVideo : item)),
+            );
+            return { dag, result: nextVideo };
+        });
         await oplog.log(this, 'course.video.confirm', { tid, videoId, durationMs });
-        this.response.body = { video: videoPublicView({ ...located.video, durationMs, confirmed: true }) };
+        this.response.body = { video: videoPublicView(confirmedVideo) };
     }
 
     @param('tid', Types.ObjectId)
@@ -177,63 +266,88 @@ class CourseVideoWriteHandler extends Handler {
         const file = this.request.files?.file;
         if (!file) throw new ValidationError('file');
         if (file.size > COURSE_VIDEO_MAX_BYTES) throw new FileLimitExceededError('size');
-        const located = findCourseVideo(this.tdoc.dag || [], videoId);
-        if (!located) throw new NotFoundError(localizedErrorText`video`);
-        const original = file.originalFilename || located.video.filename;
+        const initialLocated = findCourseVideo(this.tdoc.dag || [], videoId);
+        if (!initialLocated) throw new NotFoundError(localizedErrorText`video`);
+        const original = file.originalFilename || initialLocated.video.filename;
         const ext = courseVideoExtOf(String(original));
         const sha256 = await hashFileSha256(file.filepath);
-        const contentRevision = requireRewatch ? located.video.contentRevision + 1 : located.video.contentRevision;
-        const next: CourseVideo = {
-            ...located.video,
-            title: title.trim() || located.video.title,
-            filename: String(original),
-            ext,
-            size: file.size,
-            sha256,
-            durationMs: 0,
-            confirmed: false,
-            contentRevision,
-        };
+        const contentRevision = requireRewatch ? initialLocated.video.contentRevision + 1 : initialLocated.video.contentRevision;
         const target = courseVideoStoragePath(this.domainId, String(tid), videoId, contentRevision, ext);
-        const previousPath = courseVideoStoragePath(
+        const initialPreviousPath = courseVideoStoragePath(
             this.domainId,
             String(tid),
             videoId,
-            located.video.contentRevision,
-            located.video.ext,
+            initialLocated.video.contentRevision,
+            initialLocated.video.ext,
         );
+        let uploaded = false;
+        let committed: { next: CourseVideo; previousPath: string };
         try {
             await storage.put(target, file.filepath, this.user._id);
+            uploaded = true;
             const meta = await storage.getMeta(target);
             if (!meta) throw new FileUploadError();
-            const dag = mutateCourseVideos(this.tdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
-                videos.map((item) => (item.id === videoId ? next : item)),
-            );
-            await training.edit(this.domainId, tid, { dag });
-            if (requireRewatch && previousPath !== target) {
-                await storage.del([previousPath], this.user._id).catch((error) => {
-                    logger.error('Course video replace leftover domain=%s path=%s error=%o', this.domainId, previousPath, error);
-                });
-            }
+            committed = await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => {
+                const located = findCourseVideo(latestTdoc.dag || [], videoId);
+                if (!located) throw new NotFoundError(localizedErrorText`video`);
+                const expectedPrevRevision = requireRewatch ? contentRevision - 1 : contentRevision;
+                if (located.video.contentRevision !== expectedPrevRevision) {
+                    throw new ValidationError('videoId', null, localizedErrorText`视频已被同时替换，请刷新后重试`);
+                }
+                const next: CourseVideo = {
+                    ...located.video,
+                    title: title.trim() || located.video.title,
+                    filename: String(original),
+                    ext,
+                    size: file.size,
+                    sha256,
+                    durationMs: 0,
+                    confirmed: false,
+                    contentRevision,
+                };
+                const previousPath = courseVideoStoragePath(
+                    this.domainId,
+                    String(tid),
+                    videoId,
+                    located.video.contentRevision,
+                    located.video.ext,
+                );
+                const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
+                    videos.map((item) => (item.id === videoId ? next : item)),
+                );
+                return { dag, result: { next, previousPath } };
+            });
         } catch (error) {
             logger.error('Course video replace failed domain=%s tid=%s video=%s error=%o', this.domainId, tid, videoId, error);
+            if (uploaded && target !== initialPreviousPath) {
+                await storage.del([target], this.user._id).catch((cleanupError) => {
+                    logger.error('Course video replace cleanup failed domain=%s path=%s error=%o', this.domainId, target, cleanupError);
+                });
+            }
             throw error;
         }
+        if (committed.previousPath !== target) {
+            await storage.del([committed.previousPath], this.user._id).catch((error) => {
+                logger.error('Course video replace leftover domain=%s path=%s error=%o', this.domainId, committed.previousPath, error);
+            });
+        }
         await oplog.log(this, 'course.video.replace', { tid, videoId, requireRewatch, contentRevision, size: file.size });
-        this.response.body = { video: videoPublicView(next), requireRewatch };
+        this.response.body = { video: videoPublicView(committed.next), requireRewatch };
     }
 
     @param('tid', Types.ObjectId)
     @param('videoId', Types.String)
     async postDelete(_domainId: string, tid: ObjectId, videoId: string) {
-        const located = findCourseVideo(this.tdoc.dag || [], videoId);
-        if (!located) throw new NotFoundError(localizedErrorText`video`);
-        const dag = mutateCourseVideos(this.tdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
-            videos.filter((item) => item.id !== videoId),
-        );
-        const path = courseVideoStoragePath(this.domainId, String(tid), videoId, located.video.contentRevision, located.video.ext);
-        await training.edit(this.domainId, tid, { dag });
-        await storage.del([path], this.user._id);
+        const deletedPath = await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => {
+            const located = findCourseVideo(latestTdoc.dag || [], videoId);
+            if (!located) throw new NotFoundError(localizedErrorText`video`);
+            const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
+                videos.filter((item) => item.id !== videoId),
+            );
+            const path = courseVideoStoragePath(this.domainId, String(tid), videoId, located.video.contentRevision, located.video.ext);
+            return { dag, result: path };
+        });
+        await storage.del([deletedPath], this.user._id);
         await oplog.log(this, 'course.video.delete', { tid, videoId });
         this.response.body = { deleted: videoId };
     }
@@ -244,18 +358,20 @@ class CourseVideoWriteHandler extends Handler {
     @param('videoIds', Types.CommaSeperatedArray)
     async postReorder(_domainId: string, tid: ObjectId, chapterId: number, sectionIdRaw = 0, videoIds: string[]) {
         const sectionId = parseSectionId(sectionIdRaw);
-        const dag = mutateCourseVideos(this.tdoc.dag || [], chapterId, sectionId, (videos) => {
-            if (videoIds.length !== videos.length || new Set(videoIds).size !== videos.length) {
-                throw new ValidationError('videoIds', null, localizedErrorText`视频顺序必须包含全部现有视频`);
-            }
-            const byId = new Map(videos.map((item) => [item.id, item]));
-            return videoIds.map((id) => {
-                const item = byId.get(id);
-                if (!item) throw new ValidationError('videoIds', null, localizedErrorText`视频顺序包含未知视频`);
-                return item;
-            });
-        });
-        await training.edit(this.domainId, tid, { dag });
+        await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => ({
+            dag: mutateCourseVideos(latestTdoc.dag || [], chapterId, sectionId, (videos) => {
+                if (videoIds.length !== videos.length || new Set(videoIds).size !== videos.length) {
+                    throw new ValidationError('videoIds', null, localizedErrorText`视频顺序必须包含全部现有视频`);
+                }
+                const byId = new Map(videos.map((item) => [item.id, item]));
+                return videoIds.map((id) => {
+                    const item = byId.get(id);
+                    if (!item) throw new ValidationError('videoIds', null, localizedErrorText`视频顺序包含未知视频`);
+                    return item;
+                });
+            }),
+            result: undefined,
+        }));
         this.response.body = { ok: true };
     }
 }

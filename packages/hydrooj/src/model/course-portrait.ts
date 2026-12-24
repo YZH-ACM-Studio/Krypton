@@ -203,7 +203,11 @@ export async function refreshCoursePortraitResult(params: {
     compute: (config: CoursePortraitConfig) => Promise<CoursePortraitResult>;
     defaultInitialConfig?: () => Promise<CoursePortraitConfig>;
     verifyCourseExists?: () => Promise<void>;
+    onlyIfStale?: boolean;
+    force?: boolean;
 }): Promise<CoursePortraitDoc> {
+    const lockKey = `${params.domainId}:${params.courseId.toHexString()}`;
+    const waitedForLock = courseLocks.has(lockKey);
     return withCoursePortraitBoundary(params.domainId, params.courseId, async () => {
         const existing = await loadCoursePortraitDoc(params.domainId, params.courseId);
         if (!existing) {
@@ -232,6 +236,18 @@ export async function refreshCoursePortraitResult(params: {
                 }
                 throw error;
             }
+        }
+
+        const shouldRecheckStaleness = params.onlyIfStale === true || (waitedForLock && params.force !== true);
+        if (shouldRecheckStaleness && !isPortraitResultStale(existing, params.now)) {
+            logger.info(
+                'Course portrait refresh skipped because result is already fresh domain=%s course=%s actor=%d rev=%d',
+                params.domainId,
+                params.courseId,
+                params.actorUid,
+                existing.config.revision,
+            );
+            return existing;
         }
 
         const refreshed = await params.compute(existing.config);

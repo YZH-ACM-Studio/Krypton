@@ -109,11 +109,27 @@ export function postContestPracticeCells(
             domainId, uid: { $in: uids }, ...personalPracticeFilter(pids),
             _id: { $gte: ObjectId.createFromTime(firstSecond) }, status: { $in: judged }, scoreCancellation: { $exists: false },
         } },
-        // Match the personal status view. Prefer the latest AC, otherwise the latest judged submission.
-        { $project: { uid: 1, pid: 1, score: 1, accepted: { $eq: ['$status', STATUS_ACCEPTED] } } },
-        { $sort: { accepted: -1, _id: -1 } },
-        { $group: { _id: { uid: '$uid', pid: '$pid' }, rid: { $first: '$_id' }, score: { $first: '$score' } } },
-    ]).toArray();
+        // Match the personal status view without a blocking $sort: prefer the latest AC, otherwise the latest judged submission.
+        {
+            $group: {
+                _id: { uid: '$uid', pid: '$pid' },
+                best: {
+                    $max: {
+                        accepted: { $eq: ['$status', STATUS_ACCEPTED] },
+                        rid: '$_id',
+                        score: '$score',
+                    },
+                },
+            },
+        },
+        {
+            $project: {
+                _id: 1,
+                rid: '$best.rid',
+                score: '$best.score',
+            },
+        },
+    ], { allowDiskUse: true }).toArray();
 }
 
 function isNewerRecord(candidate: PersonalPracticeRecord, current: PersonalPracticeRecord | undefined): boolean {

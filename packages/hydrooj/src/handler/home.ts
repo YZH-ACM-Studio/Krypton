@@ -818,7 +818,7 @@ export class HomeMessagesHandler extends Handler {
             for (const target of targetArr) {
                 parsed[target] ||= {
                     _id: target,
-                    udoc: { ...udict[target], avatarUrl: avatar(udict[target].avatar) },
+                    udoc: { ...udict[target], avatarUrl: avatar(udict[target]?.avatar) },
                     messages: [],
                 };
                 parsed[target].messages.push(m);
@@ -866,12 +866,29 @@ export function apply(ctx: Context) {
     ctx.Route('home_domain_create', '/home/domain/create', HomeDomainCreateHandler, PRIV.PRIV_CREATE_DOMAIN);
     ctx.Route('home_messages', '/home/messages', HomeMessagesHandler, PRIV.PRIV_USER_PROFILE);
 
+    function sanitizeBroadcastMessageForRecipient(recipientUid: number | null, mdoc: any) {
+        if (!mdoc || typeof mdoc !== 'object') return mdoc;
+        const { readBy: _readBy, ...rest } = mdoc;
+        if (recipientUid === null) {
+            return {
+                ...rest,
+                ...(Array.isArray(rest.to) ? { to: [] } : {}),
+            };
+        }
+        if (rest.from === recipientUid) return rest;
+        return {
+            ...rest,
+            to: Array.isArray(rest.to) ? [recipientUid] : recipientUid,
+        };
+    }
+
     async function notifyMessage(uid: number[], mdoc: any, h) {
         const udoc = (await user.getById('system', mdoc.from))!;
+        const payloadMdoc = sanitizeBroadcastMessageForRecipient(uid.length === 1 ? uid[0] : null, mdoc);
         return {
             operation: 'event',
             channels: uid.map((u) => `message:${u}`),
-            payload: { udoc: { ...(udoc.serialize(h) as any), avatarUrl: avatar(udoc.avatar, 128) }, mdoc },
+            payload: { udoc: { ...(udoc.serialize(h) as any), avatarUrl: avatar(udoc.avatar, 128) }, mdoc: payloadMdoc },
         };
     }
 

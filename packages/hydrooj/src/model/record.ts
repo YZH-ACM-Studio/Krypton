@@ -29,6 +29,80 @@ import task from './task';
 
 const logger = new Logger('record');
 
+const RESET_CHUNK_SIZE = 500;
+const NON_TERMINAL_JUDGE_STATUSES = new Set<number>([
+    STATUS.STATUS_WAITING,
+    STATUS.STATUS_FETCHED,
+    STATUS.STATUS_COMPILING,
+    STATUS.STATUS_JUDGING,
+]);
+const NON_STATUS_SCORING_FIELDS = new Set(['score', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
+const RESET_PREFLIGHT_PROJECTION = {
+    _id: 1,
+    domainId: 1,
+    pid: 1,
+    uid: 1,
+    lang: 1,
+    code: 1,
+    manualPending: 1,
+    manualGrade: 1,
+} as const;
+const RESET_HISTORY_PROJECTION = {
+    _id: 1,
+    domainId: 1,
+    contest: 1,
+    uid: 1,
+    contestTeamId: 1,
+    setRoundId: 1,
+    setPractice: 1,
+    compilerTexts: 1,
+    judgeTexts: 1,
+    testCases: 1,
+    subtasks: 1,
+    score: 1,
+    time: 1,
+    memory: 1,
+    status: 1,
+    judgeAt: 1,
+    judger: 1,
+    scoreCancellation: 1,
+} as const;
+const UPDATE_ROUTING_PROJECTION = {
+    _id: 1,
+    domainId: 1,
+    contest: 1,
+    uid: 1,
+    contestTeamId: 1,
+    setRoundId: 1,
+    setPractice: 1,
+} as const;
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+    const chunks: T[][] = [];
+    for (let i = 0; i < items.length; i += size) {
+        chunks.push(items.slice(i, i + size));
+    }
+    return chunks;
+}
+
+function isNonTerminalProgressUpdate(
+    $set?: MatchKeysAndValues<RecordDoc>,
+    $push?: PushOperator<RecordDoc>,
+    $unset?: OnlyFieldsOfType<RecordDoc, any, true | '' | 1>,
+    $inc?: Partial<Record<NumberKeys<RecordDoc>, number>>,
+): boolean {
+    const touchesNonStatusScoreField = [$set, $push, $unset, $inc].some((update) =>
+        Object.keys(update ?? {}).some((field) => NON_STATUS_SCORING_FIELDS.has(field)),
+    );
+    if (touchesNonStatusScoreField) return false;
+    const touchesStatusOutsideSet = [$push, $unset, $inc].some((update) => Object.keys(update ?? {}).includes('status'));
+    if (touchesStatusOutsideSet) return false;
+    if ($set && Object.hasOwn($set, 'status')) {
+        return typeof $set.status === 'number' && NON_TERMINAL_JUDGE_STATUSES.has($set.status);
+    }
+    return true;
+}
+
 export default class RecordModel {
     static coll = db.collection('record');
     static collStat = db.collection('record.stat');
@@ -559,10 +633,12 @@ export default class RecordModel {
         }
         if (Object.keys($update).length) {
             const filter = options.onlyIfUnjudged ? { _id, domainId, judgeAt: null } : { _id, domainId };
-            const scoringFields = new Set(['score', 'status', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
-            const affectsScore = [$set, $push, $unset, $inc].some((update) => Object.keys(update ?? {}).some((field) => scoringFields.has(field)));
-            if (options.judgeRun !== undefined || affectsScore) {
-                const current = await RecordModel.get(domainId, _id);
+            const affectsScore = !isNonTerminalProgressUpdate($set, $push, $unset, $inc);
+            if (options.judgeRun !== undefined || options.renewPracticeRun || affectsScore) {
+                const current = await RecordModel.coll.findOne(
+                    { _id, domainId },
+                    { projection: UPDATE_ROUTING_PROJECTION },
+                );
                 if (current?.setPractice) {
                     if (options.judgeRun !== undefined) {
                         return RecordModel.coll.findOneAndUpdate(
@@ -599,18 +675,7 @@ export default class RecordModel {
 
     static async reset(domainId: string, rid: MaybeArray<ObjectId>, isRejudge: boolean, interruptedPracticeRun?: string | null) {
         const rids = Array.isArray(rid) ? rid : [rid];
-        if (isRejudge) {
-            const rdocs = await RecordModel.coll.find({ domainId, _id: { $in: rids } }, { readPreference: 'primary' }).toArray();
-            await RecordModel.preflightJudgeRecords(domainId, rdocs, { rejudge: true });
-        }
-        const manual = await RecordModel.coll.findOne(
-            {
-                _id: { $in: rids },
-                $or: [{ manualPending: true }, { manualGrade: { $exists: true } }],
-            },
-            { projection: { _id: 1 } },
-        );
-        if (manual) throw new ValidationError('rid', null, localizedErrorText`人工阅卷记录不能重判`);
+        if (!rids.length) return null;
         const upd: any = {
             score: 0,
             status: STATUS.STATUS_WAITING,
@@ -623,35 +688,98 @@ export default class RecordModel {
             judgeAt: null,
             judger: null,
         };
-        if (interruptedPracticeRun !== undefined) return RecordModel.update(domainId, rid, upd, undefined, undefined, undefined, { judgeRun: interruptedPracticeRun });
-        if (isRejudge) upd.rejudged = true;
-        const [rdocs] = await Promise.all([
-            RecordModel.coll.find({ _id: { $in: rids }, judgeAt: { $exists: true, $ne: null } }).toArray(),
-            RecordModel.collStat.deleteMany({ _id: { $in: rids } }),
-            task.deleteMany({ rid: { $in: rids } }),
-        ]);
-        if (rdocs.length) {
-            await RecordModel.collHistory.insertMany(
-                rdocs.map((rdoc) => ({
-                    ...pick(rdoc, [
-                        'compilerTexts',
-                        'judgeTexts',
-                        'testCases',
-                        'subtasks',
-                        'score',
-                        'time',
-                        'memory',
-                        'status',
-                        'judgeAt',
-                        'judger',
-                        'scoreCancellation',
-                    ]),
-                    rid: rdoc._id,
-                    _id: new ObjectId(),
-                })),
-            );
+        const chunks = chunkArray(rids, RESET_CHUNK_SIZE);
+        for (const chunk of chunks) {
+            if (isRejudge) {
+                const rdocs = await RecordModel.coll
+                    .find({ domainId, _id: { $in: chunk } }, { readPreference: 'primary', projection: RESET_PREFLIGHT_PROJECTION })
+                    .toArray();
+                await RecordModel.preflightJudgeRecords(domainId, rdocs, { rejudge: true });
+            } else {
+                const manual = await RecordModel.coll.findOne(
+                    {
+                        _id: { $in: chunk },
+                        $or: [{ manualPending: true }, { manualGrade: { $exists: true } }],
+                    },
+                    { projection: { _id: 1 } },
+                );
+                if (manual) throw new ValidationError('rid', null, localizedErrorText`人工阅卷记录不能重判`);
+            }
         }
-        return RecordModel.update(domainId, rid, upd, undefined, isRejudge ? { scoreCancellation: '' } : undefined, undefined, { renewPracticeRun: isRejudge });
+        if (interruptedPracticeRun !== undefined) {
+            return RecordModel.update(domainId, rid, upd, undefined, undefined, undefined, { judgeRun: interruptedPracticeRun });
+        }
+        if (isRejudge) upd.rejudged = true;
+        const $unset = isRejudge ? { scoreCancellation: '' as const } : undefined;
+
+        for (const chunk of chunks) {
+            const [chunkDocs] = await Promise.all([
+                RecordModel.coll
+                    .find({ domainId, _id: { $in: chunk } }, { projection: RESET_HISTORY_PROJECTION })
+                    .toArray(),
+                RecordModel.collStat.deleteMany({ _id: { $in: chunk } }),
+                task.deleteMany({ rid: { $in: chunk } }),
+            ]);
+            const judgedDocs = chunkDocs.filter((rdoc) => rdoc.judgeAt !== undefined && rdoc.judgeAt !== null);
+            if (judgedDocs.length) {
+                await RecordModel.collHistory.insertMany(
+                    judgedDocs.map((rdoc) => ({
+                        ...pick(rdoc, [
+                            'compilerTexts',
+                            'judgeTexts',
+                            'testCases',
+                            'subtasks',
+                            'score',
+                            'time',
+                            'memory',
+                            'status',
+                            'judgeAt',
+                            'judger',
+                            'scoreCancellation',
+                        ]),
+                        rid: rdoc._id,
+                        _id: new ObjectId(),
+                    })),
+                );
+            }
+            const setRoundDocs = chunkDocs.filter((rdoc) => Boolean(rdoc.setRoundId));
+            const setRoundIds = new Set(setRoundDocs.map((rdoc) => rdoc._id.toHexString()));
+            const practiceIds = new Set(
+                chunkDocs.filter((rdoc) => Boolean(rdoc.setPractice)).map((rdoc) => rdoc._id.toHexString()),
+            );
+            const bulkOps = chunk
+                .filter((id) => !setRoundIds.has(id.toHexString()))
+                .map((id) => {
+                    const $set = isRejudge && practiceIds.has(id.toHexString())
+                        ? { ...upd, 'setPractice.run': new ObjectId().toHexString() }
+                        : upd;
+                    const update: UpdateFilter<RecordDoc> = $unset ? { $set, $unset } : { $set };
+                    return {
+                        updateOne: {
+                            filter: { _id: id, domainId },
+                            update,
+                        },
+                    };
+                });
+            if (bulkOps.length) {
+                await RecordModel.coll.bulkWrite(bulkOps, { ordered: false });
+            }
+            if (setRoundDocs.length) {
+                for (const roundDoc of setRoundDocs) {
+                    const $set = isRejudge && roundDoc.setPractice
+                        ? { ...upd, 'setPractice.run': new ObjectId().toHexString() }
+                        : upd;
+                    const update: UpdateFilter<RecordDoc> = $unset ? { $set, $unset } : { $set };
+                    await RecordModel.withSetScoreMutation(roundDoc, () =>
+                        RecordModel.coll.updateOne({ _id: roundDoc._id, domainId }, update),
+                    );
+                }
+            }
+        }
+        if (!Array.isArray(rid)) {
+            return await RecordModel.coll.findOne({ domainId, _id: rid }, { readPreference: 'primary' });
+        }
+        return null;
     }
 
     static async resetCanceledScore(domainId: string, rid: ObjectId, expectedCancellationAt: Date) {

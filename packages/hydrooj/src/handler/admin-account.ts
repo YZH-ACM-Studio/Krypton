@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ObjectId } from 'mongodb';
+import { type Filter, ObjectId } from 'mongodb';
 import { Context } from '../context';
 import {
     localizedErrorText,
@@ -16,11 +16,9 @@ import {
     AccountCsvRow,
     AccountTargetOperation,
     buildAccountCsv,
-    filterAndSortAccountRows,
     markCanonicalImportDuplicates,
     normalizeTargetUids,
     normalizeAccountListReturnTo,
-    paginateAccountRows,
     parseAccountImportForCommit,
     redactAccountSecrets,
     resolveRestoredPrivilege,
@@ -38,6 +36,7 @@ import system from '../model/system';
 import token from '../model/token';
 import user, { handleMailLower } from '../model/user';
 import { Handler, param, Types } from '../service/server';
+import db from '../service/db';
 import { studentDirectory } from '../service/student-directory';
 
 const logger = new Logger('admin-account');
@@ -444,8 +443,157 @@ function parseListQuery(args: any): ListQuery {
     };
 }
 
-async function listAccountRows(handler: Handler, query: ListQuery): Promise<{ rows: AccountListRow[]; bindingAvailable: boolean }> {
-    const rawUsers = await user.coll.find({ _id: { $gt: 0 } }, { projection: ACCOUNT_PROJECTION }).toArray();
+function escapeRegexLiteral(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function intersectUidSets(current: Set<number> | null, incoming: Iterable<number>): Set<number> {
+    const incomingSet = incoming instanceof Set ? incoming : new Set(incoming);
+    if (!current) return new Set(incomingSet);
+    const next = new Set<number>();
+    for (const uid of current) {
+        if (incomingSet.has(uid)) next.add(uid);
+    }
+    return next;
+}
+
+function buildAccountMongoSort(sort: string, order: string): Record<string, 1 | -1> {
+    const direction: 1 | -1 = order === 'asc' ? 1 : -1;
+    if (sort === 'username') return { unameLower: direction, _id: 1 };
+    if (sort === 'registeredAt') return { regat: direction, _id: 1 };
+    if (sort === 'lastLoginAt') return { loginat: direction, _id: 1 };
+    return { _id: direction };
+}
+
+async function listBoundStudentUids(): Promise<number[]> {
+    const raw = await db
+        .collection('userbind.students')
+        .distinct('boundUserId', { domainId: 'system', boundUserId: { $type: 'number', $gt: 0 } });
+    return raw.filter((uid): uid is number => typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0);
+}
+
+async function listOauthUids(handler: Handler): Promise<number[]> {
+    const coll = handler.ctx.oauth.coll as any;
+    const raw: unknown[] = typeof coll.distinct === 'function'
+        ? await coll.distinct('uid', { uid: { $gt: 0 } })
+        : (await coll.find({ uid: { $gt: 0 } }, { projection: { uid: 1 } }).toArray()).map((row: any) => row.uid);
+    return [...new Set(raw.filter((uid): uid is number => typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0))];
+}
+
+async function buildAccountListMongoFilter(
+    handler: Handler,
+    query: ListQuery,
+): Promise<{ filter: Filter<any> | null }> {
+    let allowedUids: Set<number> | null = query.selected ? new Set(query.selected) : null;
+    const excludedUids = new Set<number>();
+
+    if (query.group) {
+        const group = await user.collGroup.findOne({ domainId: query.groupDomain, name: query.group }, { projection: { uids: 1 } });
+        if (!group) validation('group', localizedErrorText`所选用户组不存在`);
+        allowedUids = intersectUidSets(allowedUids, group.uids || []);
+        if (allowedUids.size === 0) return { filter: null };
+    }
+    if (query.role) {
+        const roleDocs = await domain.collUser
+            .find({ domainId: query.roleDomain, role: query.role, join: true }, { projection: { uid: 1 } })
+            .toArray();
+        allowedUids = intersectUidSets(allowedUids, roleDocs.map((row) => row.uid));
+        if (allowedUids.size === 0) return { filter: null };
+    }
+
+    if (query.security === 'oauth') {
+        allowedUids = intersectUidSets(allowedUids, await listOauthUids(handler));
+        if (allowedUids.size === 0) return { filter: null };
+    } else if (query.security === 'none') {
+        for (const uid of await listOauthUids(handler)) excludedUids.add(uid);
+    }
+
+    if (query.binding === 'bound') {
+        allowedUids = intersectUidSets(allowedUids, await listBoundStudentUids());
+        if (allowedUids.size === 0) return { filter: null };
+    } else if (query.binding === 'unbound') {
+        for (const uid of await listBoundStudentUids()) excludedUids.add(uid);
+    }
+
+    if (allowedUids && excludedUids.size > 0) {
+        for (const uid of excludedUids) allowedUids.delete(uid);
+        if (allowedUids.size === 0) return { filter: null };
+    }
+
+    const andClauses: Filter<any>[] = [{ _id: { $gt: 0 } }];
+    if (allowedUids) {
+        andClauses.push({ _id: { $in: [...allowedUids] } });
+    } else if (excludedUids.size > 0) {
+        andClauses.push({ _id: { $nin: [...excludedUids] } });
+    }
+
+    if (query.status === 'disabled') andClauses.push({ priv: PRIV.PRIV_NONE });
+    else if (query.status === 'enabled') andClauses.push({ priv: { $ne: PRIV.PRIV_NONE } });
+
+    if (query.admin === 'yes') andClauses.push({ priv: { $bitsAllSet: PRIV.PRIV_EDIT_SYSTEM } });
+    else if (query.admin === 'no') andClauses.push({ priv: { $not: { $bitsAllSet: PRIV.PRIV_EDIT_SYSTEM } } });
+
+    if (query.security === 'tfa') {
+        andClauses.push({ tfa: { $exists: true, $nin: [null, ''] } });
+    } else if (query.security === 'webauthn') {
+        andClauses.push({ 'authenticators.0': { $exists: true } });
+    } else if (query.security === 'none') {
+        andClauses.push({
+            $or: [{ tfa: { $exists: false } }, { tfa: null }, { tfa: '' }],
+        });
+        andClauses.push({ 'authenticators.0': { $exists: false } });
+    }
+
+    if (query.registeredFrom || query.registeredTo) {
+        const range: Record<string, Date> = {};
+        if (query.registeredFrom) range.$gte = query.registeredFrom;
+        if (query.registeredTo) range.$lte = query.registeredTo;
+        andClauses.push({ regat: range });
+    }
+    if (query.loginFrom || query.loginTo) {
+        const range: Record<string, Date> = {};
+        if (query.loginFrom) range.$gte = query.loginFrom;
+        if (query.loginTo) range.$lte = query.loginTo;
+        andClauses.push({ loginat: range });
+    }
+
+    if (query.q) {
+        const escaped = escapeRegexLiteral(query.q);
+        const regex = new RegExp(escaped, 'i');
+        const [displayRows, studentMatches] = await Promise.all([
+            domain.collUser
+                .find({ domainId: 'system', displayName: { $regex: regex } }, { projection: { uid: 1 } })
+                .toArray(),
+            studentDirectory().searchBoundStudents('system', query.q, 0),
+        ]);
+        const auxUids = new Set<number>();
+        for (const row of displayRows) {
+            if (typeof row.uid === 'number' && row.uid > 0) auxUids.add(row.uid);
+        }
+        for (const row of studentMatches) {
+            if (typeof row.boundUserId === 'number' && row.boundUserId > 0) auxUids.add(row.boundUserId);
+        }
+        const qOr: Filter<any>[] = [
+            { uname: { $regex: regex } },
+            { mail: { $regex: regex } },
+            { school: { $regex: regex } },
+            { studentId: { $regex: regex } },
+        ];
+        if (/^\d+$/.test(query.q)) {
+            qOr.push({ _id: Number(query.q) });
+            qOr.push({ $expr: { $regexMatch: { input: { $toString: '$_id' }, regex: escaped } } });
+        }
+        if (auxUids.size > 0) {
+            qOr.push({ _id: { $in: [...auxUids] } });
+        }
+        andClauses.push({ $or: qOr });
+    }
+
+    return { filter: andClauses.length === 1 ? andClauses[0] : { $and: andClauses } };
+}
+
+async function hydrateAccountRows(handler: Handler, rawUsers: any[]): Promise<AccountListRow[]> {
+    if (!rawUsers.length) return [];
     const uids = rawUsers.map((row) => row._id);
     const [systemUsers, oauthRows, bindingDict] = await Promise.all([
         domain.collUser.find({ domainId: 'system', uid: { $in: uids } }, { projection: { uid: 1, displayName: 1 } }).toArray(),
@@ -459,21 +607,7 @@ async function listAccountRows(handler: Handler, query: ListQuery): Promise<{ ro
         if (!providers.includes(relation.platform)) providers.push(relation.platform);
         oauthByUid.set(relation.uid, providers);
     }
-
-    let groupMembers: Set<number> | null = null;
-    if (query.group) {
-        const group = await user.collGroup.findOne({ domainId: query.groupDomain, name: query.group }, { projection: { uids: 1 } });
-        if (!group) validation('group', localizedErrorText`所选用户组不存在`);
-        groupMembers = new Set(group.uids || []);
-    }
-    let roleMembers: Set<number> | null = null;
-    if (query.role) {
-        const roleDocs = await domain.collUser
-            .find({ domainId: query.roleDomain, role: query.role, join: true }, { projection: { uid: 1 } })
-            .toArray();
-        roleMembers = new Set(roleDocs.map((row) => row.uid));
-    }
-    const candidates: AccountListRow[] = rawUsers.map((raw) => {
+    return rawUsers.map((raw) => {
         const binding = bindingDict[String(raw._id)] || null;
         const oauthProviders = (oauthByUid.get(raw._id) || []).sort();
         return {
@@ -502,11 +636,62 @@ async function listAccountRows(handler: Handler, query: ListQuery): Promise<{ ro
             protected: raw._id === SUPERADMIN_UID,
         };
     });
-    const rows = filterAndSortAccountRows(candidates, query, {
-        selected: query.selected ? new Set(query.selected) : null,
-        groupMembers,
-        roleMembers,
-    });
+}
+
+async function listAccountPage(
+    handler: Handler,
+    query: ListQuery,
+    requestedPage: number,
+    requestedPageSize: number,
+): Promise<{
+    rows: AccountListRow[];
+    total: number;
+    page: number;
+    pageSize: number;
+    pageCount: number;
+    bindingAvailable: boolean;
+}> {
+    if (!Number.isSafeInteger(requestedPage) || requestedPage <= 0) validation('page', localizedErrorText`页码必须是正整数`);
+    if (!Number.isSafeInteger(requestedPageSize) || requestedPageSize <= 0) validation('pageSize', localizedErrorText`每页数量必须是正整数`);
+    const pageSize = Math.min(requestedPageSize, 100);
+    const { filter } = await buildAccountListMongoFilter(handler, query);
+    if (!filter) {
+        return { rows: [], total: 0, page: 1, pageSize, pageCount: 1, bindingAvailable: true };
+    }
+    const total = await user.coll.countDocuments(filter);
+    const pageCount = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(requestedPage, pageCount);
+    if (total === 0) {
+        return { rows: [], total: 0, page, pageSize, pageCount, bindingAvailable: true };
+    }
+    const mongoSort = buildAccountMongoSort(query.sort, query.order);
+    const pageUsers = await user.coll
+        .find(filter, { projection: ACCOUNT_PROJECTION })
+        .sort(mongoSort)
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .toArray();
+    const rows = await hydrateAccountRows(handler, pageUsers);
+    return { rows, total, page, pageSize, pageCount, bindingAvailable: true };
+}
+
+async function listAccountRowsForExport(
+    handler: Handler,
+    query: ListQuery,
+    maxRows = 5000,
+): Promise<{ rows: AccountListRow[]; bindingAvailable: boolean }> {
+    const { filter } = await buildAccountListMongoFilter(handler, query);
+    if (!filter) return { rows: [], bindingAvailable: true };
+    const total = await user.coll.countDocuments(filter);
+    if (total > maxRows) validation('format', localizedErrorText`单次最多导出 ${maxRows} 个账号`);
+    if (total === 0) return { rows: [], bindingAvailable: true };
+    const mongoSort = buildAccountMongoSort(query.sort, query.order);
+    const rawUsers = await user.coll
+        .find(filter, { projection: ACCOUNT_PROJECTION })
+        .sort(mongoSort)
+        .limit(maxRows)
+        .toArray();
+    const rows = await hydrateAccountRows(handler, rawUsers);
     return { rows, bindingAvailable: true };
 }
 
@@ -730,7 +915,7 @@ class AdminAccountManagementHandler extends Handler {
     }
 }
 
-class AdminAccountsHandler extends AdminAccountManagementHandler {
+export class AdminAccountsHandler extends AdminAccountManagementHandler {
     async get(args: any) {
         if (args.uid != null && String(args.uid).trim() !== '') {
             const uid = integerArg(args.uid, 'uid');
@@ -738,9 +923,8 @@ class AdminAccountsHandler extends AdminAccountManagementHandler {
             return;
         }
         const query = parseListQuery(args);
-        const { rows, bindingAvailable } = await listAccountRows(this, query);
         if (String(args.format || '') === 'csv') {
-            if (rows.length > 5000) validation('format', localizedErrorText`单次最多导出 5000 个账号`);
+            const { rows } = await listAccountRowsForExport(this, query, 5000);
             this.response.type = 'text/csv; charset=utf-8';
             this.response.disposition = 'attachment; filename="krypton-accounts.csv"';
             this.response.body = buildAccountCsv(rows);
@@ -748,12 +932,14 @@ class AdminAccountsHandler extends AdminAccountManagementHandler {
         }
         const requestedPage = args.page ? integerArg(args.page, 'page') : 1;
         const pageSizeRaw = args.pageSize ? integerArg(args.pageSize, 'pageSize') : 50;
-        const paginated = paginateAccountRows(rows, requestedPage, pageSizeRaw);
-        const metadata = await listAdminMetadata(query.groupDomain, query.roleDomain);
+        const [paginated, metadata] = await Promise.all([
+            listAccountPage(this, query, requestedPage, pageSizeRaw),
+            listAdminMetadata(query.groupDomain, query.roleDomain),
+        ]);
         this.response.template = 'admin_accounts.html';
         this.response.body = {
             accounts: paginated.rows,
-            total: rows.length,
+            total: paginated.total,
             page: paginated.page,
             pageSize: paginated.pageSize,
             pageCount: paginated.pageCount,
@@ -774,7 +960,7 @@ class AdminAccountsHandler extends AdminAccountManagementHandler {
                 sort: query.sort,
                 order: query.order,
             },
-            bindingAvailable,
+            bindingAvailable: paginated.bindingAvailable,
             metadata,
         };
     }

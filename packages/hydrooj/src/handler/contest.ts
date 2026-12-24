@@ -1,5 +1,5 @@
 import { Readable } from 'stream';
-import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
+import { TextReader, ZipWriter } from '@zip.js/zip.js';
 import { stringify as toCSV } from 'csv-stringify/sync';
 import { readFile } from 'fs-extra';
 import { pick } from 'lodash';
@@ -2700,40 +2700,230 @@ export class ContestCodeHandler extends Handler {
         if (!(await contest.canShowRecordForUser.call(this, tdoc as any, true))) {
             throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
         }
-        const rnames = {};
+        const rnames: Record<string, string> = {};
         for (const { identity, status: tsdoc } of statusSources) {
             if (all) {
                 for (const j of tsdoc.journal || []) {
                     let name = `${identity}_P${j.pid}_R${j.rid}`;
                     if (typeof j.score === 'number') name += `_S${j.status || 0}@${j.score}`;
-                    rnames[j.rid] = name;
+                    rnames[String(j.rid)] = name;
                 }
             } else {
                 for (const pid in tsdoc.detail || {}) {
                     let name = `${identity}_P${pid}_R${tsdoc.detail[pid].rid}`;
                     if (typeof tsdoc.detail[pid].score === 'number') name += `_S${tsdoc.detail[pid].status || 0}@${tsdoc.detail[pid].score}`;
-                    rnames[tsdoc.detail[pid].rid] = name;
+                    rnames[String(tsdoc.detail[pid].rid)] = name;
                 }
             }
         }
-        const zip = new ZipWriter(new BlobWriter('application/zip'), { bufferedWrite: true });
-        const rdocs = await record
-            .getMulti(authoritativeDomainId, {
-                _id: { $in: Array.from(Object.keys(rnames)).map((id) => new ObjectId(id)) },
-            })
-            .toArray();
-        await Promise.all(
-            rdocs.map(async (rdoc) => {
-                if (rdoc.files?.code) {
-                    const [id, filename] = rdoc.files?.code?.split('#') || [];
-                    if (!id) return;
-                    await zip.add(`${rnames[rdoc._id.toHexString()]}.${filename || 'txt'}`, Readable.toWeb(await storage.get(`submission/${id}`)));
-                } else if (rdoc.code) {
-                    await zip.add(`${rnames[rdoc._id.toHexString()]}.${rdoc.lang}`, new TextReader(rdoc.code));
+        const recordIds = Object.keys(rnames)
+            .filter((id) => ObjectId.isValid(id))
+            .map((id) => new ObjectId(id));
+
+        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+        const zip = new ZipWriter(writable, { bufferedWrite: false });
+        const nodeStream = Readable.fromWeb(readable as any);
+
+        let aborted = false;
+        let finished = false;
+        const openStreams = new Set<Readable>();
+        const activeCursors = new Set<{ close?: () => Promise<void> }>();
+
+        const destroyStorageStream = (stream: Readable) => {
+            if (stream.listenerCount('error') === 0) stream.on('error', () => {});
+            if (!stream.destroyed) stream.destroy();
+        };
+
+        const destroyReadableSafe = (stream: Readable, err?: Error) => {
+            if (stream.destroyed) return;
+            if (stream.listenerCount('error') === 0) stream.once('error', () => {});
+            stream.destroy(err);
+        };
+
+        const abortAll = (err?: unknown) => {
+            if (aborted) return;
+            aborted = true;
+            const errorObj = err instanceof Error ? err : undefined;
+            for (const stream of openStreams) {
+                destroyStorageStream(stream);
+            }
+            openStreams.clear();
+            for (const cursor of activeCursors) {
+                cursor.close?.().catch(() => {});
+            }
+            activeCursors.clear();
+            if (!nodeStream.destroyed) {
+                destroyReadableSafe(nodeStream, errorObj);
+            }
+            writable.abort(err).catch(() => {});
+            readable.cancel(err).catch(() => {});
+        };
+
+        const res = (this as any).context?.res;
+        const req = (this as any).context?.req;
+        const onResClose = () => {
+            if (!res?.writableFinished) abortAll();
+        };
+        const onReqAborted = () => {
+            abortAll();
+        };
+        const detachAbortListeners = () => {
+            res?.off?.('close', onResClose);
+            req?.off?.('aborted', onReqAborted);
+        };
+        res?.once?.('close', onResClose);
+        req?.once?.('aborted', onReqAborted);
+        nodeStream.once('close', () => {
+            detachAbortListeners();
+            if (!finished) abortAll();
+        });
+        nodeStream.once('end', detachAbortListeners);
+        nodeStream.once('error', (err) => {
+            detachAbortListeners();
+            abortAll(err);
+        });
+
+        const MAX_STORAGE_CONCURRENCY = 4;
+        const RECORD_CHUNK_SIZE = 500;
+
+        interface PrefetchedStream {
+            stream: Readable;
+            getEarlyError: () => unknown;
+            detachEarlyError: () => void;
+        }
+
+        const openStorageStream = (submissionId: string): Promise<PrefetchedStream> => {
+            const promise = Promise.resolve(storage.get(`submission/${submissionId}`)).then((stream) => {
+                let earlyError: unknown = null;
+                const onEarlyError = (err: unknown) => {
+                    earlyError = err;
+                };
+                const detachEarlyError = () => {
+                    if (stream instanceof Readable) stream.off('error', onEarlyError);
+                };
+                if (stream instanceof Readable) {
+                    stream.once('error', onEarlyError);
                 }
-            }),
-        );
-        this.binary(await zip.close(), `${tdoc.title}.zip`);
+                if (aborted) {
+                    detachEarlyError();
+                    if (stream instanceof Readable) destroyStorageStream(stream);
+                    return { stream, getEarlyError: () => earlyError, detachEarlyError };
+                }
+                if (stream instanceof Readable) openStreams.add(stream);
+                return { stream, getEarlyError: () => earlyError, detachEarlyError };
+            });
+            // Attach rejection guard while queued in prefetch window; flushNext rethrows it.
+            promise.catch(() => {});
+            return promise;
+        };
+
+        const streamArchive = async () => {
+            interface PrefetchTask {
+                entryName: string;
+                streamPromise?: Promise<PrefetchedStream>;
+                code?: string;
+            }
+            const pending: PrefetchTask[] = [];
+            const flushNext = async () => {
+                const task = pending.shift();
+                if (!task) return;
+                if (task.streamPromise) {
+                    const { stream, getEarlyError, detachEarlyError } = await task.streamPromise;
+                    if (aborted) {
+                        openStreams.delete(stream);
+                        detachEarlyError();
+                        if (stream instanceof Readable) destroyStorageStream(stream);
+                        return;
+                    }
+                    const earlyErr = getEarlyError() ?? (stream instanceof Readable ? stream.errored : null);
+                    if (earlyErr) {
+                        openStreams.delete(stream);
+                        detachEarlyError();
+                        if (stream instanceof Readable) destroyStorageStream(stream);
+                        throw earlyErr;
+                    }
+                    try {
+                        detachEarlyError();
+                        await zip.add(task.entryName, Readable.toWeb(stream) as any);
+                    } finally {
+                        openStreams.delete(stream);
+                        detachEarlyError();
+                        if (stream instanceof Readable) destroyStorageStream(stream);
+                    }
+                } else if (task.code !== undefined && !aborted) {
+                    await zip.add(task.entryName, new TextReader(task.code));
+                }
+            };
+
+            try {
+                for (let offset = 0; offset < recordIds.length && !aborted; offset += RECORD_CHUNK_SIZE) {
+                    const chunk = recordIds.slice(offset, offset + RECORD_CHUNK_SIZE);
+                    const cursor = record
+                        .getMulti(authoritativeDomainId, { _id: { $in: chunk } })
+                        .project<{ _id: ObjectId; code?: string; lang?: string; files?: Record<string, string> }>({
+                            _id: 1,
+                            code: 1,
+                            lang: 1,
+                            files: 1,
+                        });
+                    activeCursors.add(cursor);
+                    try {
+                        for await (const rdoc of cursor) {
+                            if (aborted) break;
+                            const baseName = rnames[rdoc._id.toHexString()];
+                            if (!baseName) continue;
+                            if (rdoc.files?.code) {
+                                const [id, filename] = rdoc.files.code.split('#');
+                                if (!id) continue;
+                                const entryName = `${baseName}.${filename || 'txt'}`;
+                                pending.push({ entryName, streamPromise: openStorageStream(id) });
+                                if (pending.length >= MAX_STORAGE_CONCURRENCY) {
+                                    await flushNext();
+                                }
+                            } else if (rdoc.code) {
+                                while (pending.length > 0 && !aborted) {
+                                    await flushNext();
+                                }
+                                if (aborted) break;
+                                await zip.add(`${baseName}.${rdoc.lang}`, new TextReader(rdoc.code));
+                            }
+                        }
+                    } finally {
+                        activeCursors.delete(cursor);
+                        await cursor.close?.().catch(() => {});
+                    }
+                }
+                while (pending.length > 0 && !aborted) {
+                    await flushNext();
+                }
+                if (!aborted) {
+                    await zip.close();
+                    finished = true;
+                }
+            } catch (error) {
+                logger.error('Contest code archive stream failed domain=%s tid=%s error=%o', authoritativeDomainId, tid, error);
+                abortAll(error);
+            } finally {
+                // Drain any remaining prefetched streams on early abort/error so no handles leak.
+                const leftovers = pending.splice(0, pending.length);
+                await Promise.allSettled(
+                    leftovers.map(async (item) => {
+                        if (!item.streamPromise) return;
+                        try {
+                            const { stream, detachEarlyError } = await item.streamPromise;
+                            openStreams.delete(stream);
+                            detachEarlyError();
+                            if (stream instanceof Readable) destroyStorageStream(stream);
+                        } catch {
+                            // Already handled in abortAll
+                        }
+                    }),
+                );
+            }
+        };
+
+        void streamArchive();
+        this.binary(nodeStream, `${tdoc.title}.zip`);
     }
 }
 

@@ -492,7 +492,7 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
         assert.equal(calls.problemGet, 0);
     });
 
-    it('still checks verdict filter revocation when status filter is set and closes socket with 4003', async () => {
+    it('still checks verdict filter revocation during throttled flush when status filter is set and closes socket with 4003', async () => {
         canFilterStatus = false;
         const socket = makeSocket({
             pid: 7,
@@ -502,14 +502,20 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
 
         await socket.onRecordChange(makeRecord({ status: STATUS.STATUS_WRONG_ANSWER }));
 
+        assert.equal(calls.contestGet, 0);
+        assert.equal(calls.canFilterRecordStatus, 0);
+        assert.equal(socket.queue.size, 1);
+
+        await socket.queueClear();
+
         assert.equal(calls.contestGet, 1);
         assert.equal(calls.canFilterRecordStatus, 1);
         assert.equal(calls.closed.length, 1);
         assert.equal(calls.closed[0].code, 4003);
-        assert.equal(socket.queue.size, 0);
+        assert.equal(calls.sent.length, 0);
     });
 
-    it('avoids duplicate contest.get and applyProjection for setConfig live batches', async () => {
+    it('avoids duplicate contest.get, applyProjection, and template lookups for setConfig live batches', async () => {
         const socket = makeSocket({ noTemplate: true });
 
         await socket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 7 }));
@@ -519,6 +525,8 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
         assert.equal(calls.contestGet, 0);
         assert.equal(calls.applyProjection, 0);
         assert.equal(calls.projectCurrentSetTdoc, 0);
+        assert.equal(calls.userGetById, 0);
+        assert.equal(calls.problemGet, 0);
         assert.equal(socket.queue.size, 3);
 
         await socket.queueClear();
@@ -526,6 +534,8 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
         assert.equal(calls.contestGet, 1);
         assert.equal(calls.applyProjection, 3);
         assert.equal(calls.projectCurrentSetTdoc, 0);
+        assert.equal(calls.userGetById, 0);
+        assert.equal(calls.problemGet, 0);
         assert.equal(calls.sent.length, 3);
         expect(calls.sent.every((payload) => payload.rdoc.projected === true)).to.equal(true);
     });

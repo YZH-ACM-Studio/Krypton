@@ -1,11 +1,9 @@
-// A static import fails collection while the overview tab module is absent.
 import type { ProblemKind, TeachTab, TeachType } from '@hydrooj/common';
 import { teachStatusOf } from '@hydrooj/common';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import type {
   TeachAudienceSummary,
   TeachLinks,
@@ -13,12 +11,10 @@ import type {
   TeachPaperProblem,
   TeachStats,
   TeachWorkbenchPayload,
-} from '../../src/pages/teach/model.ts';
-import { paperFromPayload, paperSummary } from '../../src/pages/teach/paper.ts';
+} from '@/pages/teach/model';
+import { paperFromPayload, paperSummary } from '@/pages/teach/paper';
+import { OverviewTab, readinessItems } from '@/pages/teach/tabs/overview';
 
-const overviewLoaders = import.meta.glob('../../src/pages/teach/tabs/overview.tsx');
-
-const OVERVIEW_SOURCE = 'src/pages/teach/tabs/overview.tsx';
 const NOW_ISO = '2031-06-15T00:00:00.000Z';
 const NOW_MS = Date.parse(NOW_ISO);
 const HOUR_MS = 3_600_000;
@@ -58,23 +54,6 @@ const IDS: Record<TeachType, string> = {
 
 type AudienceMode = TeachAudienceSummary['mode'];
 type EntryMode = 'open' | 'client_required';
-
-interface ReadinessItem {
-  state: 'ok' | 'todo' | 'opt';
-  title: string;
-  detail: string;
-  tab: TeachTab | null;
-}
-
-interface OverviewProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
-
-interface OverviewApi {
-  OverviewTab: ComponentType<OverviewProps>;
-  readinessItems: (payload: TeachWorkbenchPayload) => ReadinessItem[];
-}
 
 interface Fixture {
   type: TeachType;
@@ -118,48 +97,9 @@ interface StatPair {
 }
 
 let fetchMock: ReturnType<typeof vi.fn> = vi.fn();
-let overviewApi: OverviewApi | null = null;
 
 function at(offsetMs: number): string {
   return new Date(NOW_MS + offsetMs).toISOString();
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function overviewLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(overviewLoaders)) {
-    if (key.endsWith(OVERVIEW_SOURCE) && typeof load === 'function') return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadOverview(): Promise<OverviewApi> {
-  if (overviewApi) return overviewApi;
-  const load = overviewLoader();
-  expect(typeof load, OVERVIEW_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${OVERVIEW_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('overview module must be an object');
-  overviewApi = {
-    OverviewTab: asComponent(readField(imported, 'OverviewTab'), 'OverviewTab'),
-    readinessItems: asFunction(readField(imported, 'readinessItems'), 'readinessItems'),
-  };
-  return overviewApi;
 }
 
 function problem(docId: number, title: string, score: number | null, kind: ProblemKind = 'programming'): TeachPaperProblem {
@@ -387,13 +327,11 @@ function bootstrap(): KryptonBootstrap {
 }
 
 function renderOverview(payload: TeachWorkbenchPayload, onNavigateTab: (tab: TeachTab) => void = vi.fn()) {
-  const api = overviewApi;
-  if (!api) throw new TypeError('overview module is not loaded');
   // BootstrapProvider mounts the single DialogHost; unmount the previous tree before rendering another one.
   cleanup();
   return render(
     <BootstrapProvider bootstrap={bootstrap()}>
-      <api.OverviewTab payload={payload} onNavigateTab={onNavigateTab} />
+      <OverviewTab payload={payload} onNavigateTab={onNavigateTab} />
     </BootstrapProvider>,
   );
 }
@@ -419,7 +357,6 @@ beforeEach(() => {
 
 describe('readiness items', () => {
   it('puts an unset exam pass line on the settings tab', async () => {
-    const api = await loadOverview();
     const payload = build({
       type: 'exam',
       problems: [problem(101, FIRST_TITLE, 20), problem(102, SECOND_TITLE, 20)],
@@ -428,7 +365,7 @@ describe('readiness items', () => {
       vigilEnabled: false,
     });
     expect(addedDetail(payload)).toBe('满分 40');
-    expect(api.readinessItems(payload)).toEqual([
+    expect(readinessItems(payload)).toEqual([
       { state: 'ok', title: '已添加 2 道题', detail: '满分 40', tab: null },
       { state: 'ok', title: '已指定 1 个用户组', detail: `${GROUP_NAME} · 共 41 名已绑定学生`, tab: null },
       { state: 'todo', title: '还没设置及格线', detail: PASS_MISSING_DETAIL, tab: 'settings' },
@@ -437,10 +374,9 @@ describe('readiness items', () => {
   });
 
   it('makes zero problems the first todo for every type', async () => {
-    const api = await loadOverview();
     const types: TeachType[] = ['practice', 'homework', 'exam', 'acm', 'oi'];
     for (const type of types) {
-      const items = api.readinessItems(build({ type, problems: [] }));
+      const items = readinessItems(build({ type, problems: [] }));
       expect(items[0], type).toEqual({
         state: 'todo',
         title: '还没有题目',
@@ -451,7 +387,6 @@ describe('readiness items', () => {
   });
 
   it('describes a pass line, an open vigil room, and a school audience', async () => {
-    const api = await loadOverview();
     const payload = build({
       type: 'exam',
       audienceMode: 'schools',
@@ -460,7 +395,7 @@ describe('readiness items', () => {
       vigilEnabled: true,
       entryMode: 'open',
     });
-    expect(api.readinessItems(payload)).toEqual([
+    expect(readinessItems(payload)).toEqual([
       { state: 'ok', title: '已添加 1 道题', detail: '满分 20', tab: null },
       { state: 'ok', title: `给谁做：${SCHOOL_NAME}`, detail: '按学生记录所在学校', tab: null },
       { state: 'ok', title: '及格线 60 分', detail: '最多考 3 次', tab: null },
@@ -469,8 +404,7 @@ describe('readiness items', () => {
   });
 
   it('requires the client when vigil entry is client required', async () => {
-    const api = await loadOverview();
-    const items = api.readinessItems(build({
+    const items = readinessItems(build({
       type: 'exam',
       problems: [],
       examPassScore: 60,
@@ -487,8 +421,7 @@ describe('readiness items', () => {
   });
 
   it('sends redeem-only audience to the advanced tab', async () => {
-    const api = await loadOverview();
-    const items = api.readinessItems(build({
+    const items = readinessItems(build({
       type: 'exam',
       audienceMode: 'redeem_only',
       examPassScore: null,
@@ -502,8 +435,7 @@ describe('readiness items', () => {
   });
 
   it('keeps every group name and the bound-student count', async () => {
-    const api = await loadOverview();
-    const items = api.readinessItems(build({
+    const items = readinessItems(build({
       type: 'homework',
       audienceMode: 'groups',
       groupNames: [OTHER_GROUP, GROUP_NAME],
@@ -517,13 +449,11 @@ describe('readiness items', () => {
   });
 
   it('lets everyone log in when the audience is all', async () => {
-    const api = await loadOverview();
-    const items = api.readinessItems(build({ type: 'acm', audienceMode: 'all' }));
+    const items = readinessItems(build({ type: 'acm', audienceMode: 'all' }));
     expect(items[1]).toEqual({ state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null });
   });
 
   it('uses the draw summary without the plain problem prefix', async () => {
-    const api = await loadOverview();
     const payload = build({
       type: 'exam',
       problems: [problem(101, FIRST_TITLE, 10), problem(102, SECOND_TITLE, 10)],
@@ -534,7 +464,7 @@ describe('readiness items', () => {
       entryMode: 'client_required',
     });
     expect(addedDetail(payload)).toBe('题库 2 道 · 每人 1 道 · 满分 10');
-    expect(api.readinessItems(payload)[0]).toEqual({
+    expect(readinessItems(payload)[0]).toEqual({
       state: 'ok',
       title: '已添加 2 道题',
       detail: '题库 2 道 · 每人 1 道 · 满分 10',
@@ -543,7 +473,6 @@ describe('readiness items', () => {
   });
 
   it('prefers a personal limit over a late window', async () => {
-    const api = await loadOverview();
     const endAt = at(48 * HOUR_MS);
     const payload = build({
       type: 'homework',
@@ -554,7 +483,7 @@ describe('readiness items', () => {
       audienceMode: 'all',
     });
     expect(addedDetail(payload)).toBe('满分 25');
-    expect(api.readinessItems(payload)).toEqual([
+    expect(readinessItems(payload)).toEqual([
       { state: 'ok', title: '已添加 2 道题', detail: '满分 25', tab: null },
       { state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null },
       { state: 'ok', title: '个人限时 90 分钟', detail: PERSONAL_DETAIL, tab: null },
@@ -562,9 +491,8 @@ describe('readiness items', () => {
   });
 
   it('counts late hours from the penalty start to the end', async () => {
-    const api = await loadOverview();
     const endAt = at(48 * HOUR_MS);
-    const items = api.readinessItems(build({
+    const items = readinessItems(build({
       type: 'homework',
       durationMinutes: null,
       penaltySince: at(0),
@@ -581,16 +509,15 @@ describe('readiness items', () => {
   });
 
   it('rejects late work when the penalty window is not later than the end', async () => {
-    const api = await loadOverview();
     const endAt = at(DAY_MS);
-    const sameEnd = api.readinessItems(build({
+    const sameEnd = readinessItems(build({
       type: 'homework',
       durationMinutes: null,
       penaltySince: endAt,
       endAt,
       audienceMode: 'all',
     }));
-    const missingPenalty = api.readinessItems(build({
+    const missingPenalty = readinessItems(build({
       type: 'homework',
       durationMinutes: null,
       penaltySince: null,
@@ -603,7 +530,6 @@ describe('readiness items', () => {
   });
 
   it('reports an acm lock and leaves an unlocked contest as optional', async () => {
-    const api = await loadOverview();
     const endAt = at(10 * HOUR_MS);
     const locked = build({
       type: 'acm',
@@ -615,13 +541,13 @@ describe('readiness items', () => {
       lockAt: at(10 * HOUR_MS - 60 * MINUTE_MS),
     });
     expect(addedDetail(locked)).toBe('A\u2013B');
-    expect(api.readinessItems(locked)).toEqual([
+    expect(readinessItems(locked)).toEqual([
       { state: 'ok', title: '已添加 2 道题', detail: 'A\u2013B', tab: null },
       { state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null },
       { state: 'opt', title: '机房监考（可选）', detail: VIGIL_OFF_DETAIL, tab: 'advanced' },
       { state: 'ok', title: '封榜', detail: '结束前 60 分钟', tab: null },
     ]);
-    const unlocked = api.readinessItems(build({
+    const unlocked = readinessItems(build({
       type: 'acm',
       lockAt: null,
       vigilEnabled: true,
@@ -643,7 +569,6 @@ describe('readiness items', () => {
   });
 
   it('keeps practice integrity optional and strips a multi-stage summary', async () => {
-    const api = await loadOverview();
     const staged = build({
       type: 'practice',
       problems: [problem(101, FIRST_TITLE, null), problem(102, SECOND_TITLE, null)],
@@ -654,7 +579,7 @@ describe('readiness items', () => {
       audienceMode: 'all',
     });
     expect(addedDetail(staged)).toBe('2 个阶段');
-    expect(api.readinessItems(staged)).toEqual([
+    expect(readinessItems(staged)).toEqual([
       { state: 'ok', title: '已添加 2 道题', detail: '2 个阶段', tab: null },
       { state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null },
       { state: 'opt', title: '真实性训练策略（可选）', detail: INTEGRITY_DETAIL, tab: 'advanced' },
@@ -664,12 +589,11 @@ describe('readiness items', () => {
       problems: [problem(101, FIRST_TITLE, null), problem(102, SECOND_TITLE, null)],
       stages: [{ id: 1, title: '阶段一', requireIds: [], pids: [101, 102] }],
     });
-    expect(api.readinessItems(singleStage)[0]?.detail).toBe('共 2 道');
+    expect(readinessItems(singleStage)[0]?.detail).toBe('共 2 道');
   });
 
   it('does not mix exam, homework, acm, and practice rows', async () => {
-    const api = await loadOverview();
-    const titles = (payload: TeachWorkbenchPayload) => api.readinessItems(payload).map((entry) => entry.title);
+    const titles = (payload: TeachWorkbenchPayload) => readinessItems(payload).map((entry) => entry.title);
     expect(titles(build({ type: 'oi', vigilEnabled: false }))).toEqual([
       '已添加 1 道题',
       '给谁做：所有人',
@@ -684,7 +608,6 @@ describe('readiness items', () => {
 
 describe('overview readiness', () => {
   it('opens settings from the missing pass-line action', async () => {
-    const api = await loadOverview();
     const payload = build({ type: 'exam', examPassScore: null, vigilEnabled: false, audienceMode: 'groups' });
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     renderOverview(payload, onNavigateTab);
@@ -698,15 +621,14 @@ describe('overview readiness', () => {
     expect(action).toHaveAttribute('data-size', 'sm');
     await userEvent.setup().click(action);
     expect(onNavigateTab).toHaveBeenCalledWith('settings');
-    expect(api.readinessItems(payload).some((entry) => entry.title === '还没设置及格线' && entry.tab === 'settings')).toBe(true);
+    expect(readinessItems(payload).some((entry) => entry.title === '还没设置及格线' && entry.tab === 'settings')).toBe(true);
   });
 
   it('opens the tab stored on each ready action', async () => {
-    const api = await loadOverview();
     const payload = build({ type: 'exam', problems: [], examPassScore: null, vigilEnabled: false });
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     renderOverview(payload, onNavigateTab);
-    const linked = api.readinessItems(payload).filter((entry) => entry.tab !== null);
+    const linked = readinessItems(payload).filter((entry) => entry.tab !== null);
     const buttons = within(panelByHeading('准备情况')).getAllByRole('button', { name: '去处理' });
     expect(buttons).toHaveLength(linked.length);
     const user = userEvent.setup();
@@ -723,7 +645,6 @@ describe('overview readiness', () => {
   });
 
   it('hides the action when a row has no tab', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'homework',
       audienceMode: 'all',
@@ -737,7 +658,6 @@ describe('overview readiness', () => {
 
 describe('pass rates', () => {
   it('skips practice and numbers acm problems a and b', async () => {
-    await loadOverview();
     const stats = [
       { docId: 102, accepted: 0, attempted: 5 },
       { docId: 101, accepted: 3, attempted: 4 },
@@ -797,7 +717,6 @@ describe('pass rates', () => {
   });
 
   it('hides the panel when a contest has no problem stats', async () => {
-    await loadOverview();
     renderOverview(build({ type: 'acm', problemStats: [] }));
     expect(screen.queryByRole('heading', { name: '各题通过率' })).toBeNull();
     renderOverview(build({ type: 'oi', problemStats: null }));
@@ -805,7 +724,6 @@ describe('pass rates', () => {
   });
 
   it('numbers homework rows from the paper order', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'homework',
       problems: [problem(101, FIRST_TITLE, 10), problem(102, SECOND_TITLE, 10)],
@@ -829,7 +747,6 @@ describe('pass rates', () => {
 
 describe('overview stats', () => {
   it('counts practice work, problems, and stages', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'practice',
       problems: [problem(101, FIRST_TITLE, null), problem(102, SECOND_TITLE, null)],
@@ -851,7 +768,6 @@ describe('overview stats', () => {
   });
 
   it('shows homework audience, submissions, and the time until the deadline', async () => {
-    await loadOverview();
     const endAt = at(3 * DAY_MS + 4 * HOUR_MS + SLACK_MS);
     renderOverview(build({
       type: 'homework',
@@ -874,7 +790,6 @@ describe('overview stats', () => {
   });
 
   it('counts the homework deadline to an earlier penalty start', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'homework',
       audienceMode: 'groups',
@@ -911,7 +826,6 @@ describe('overview stats', () => {
   });
 
   it('adds started students only when homework has a personal limit', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'homework',
       durationMinutes: 90,
@@ -930,7 +844,6 @@ describe('overview stats', () => {
   });
 
   it('counts who should sit an exam and how far the window is', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'exam',
       audienceMode: 'groups',
@@ -972,7 +885,6 @@ describe('overview stats', () => {
   });
 
   it('counts acm and oi entries, records, problems, and the meet window', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'acm',
       problems: [problem(101, FIRST_TITLE, null), problem(102, SECOND_TITLE, null)],
@@ -1009,7 +921,6 @@ describe('overview stats', () => {
 
 describe('quick links', () => {
   it('links practice to the student view, grades, and redemption', async () => {
-    await loadOverview();
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     const hidden = build({ type: 'practice', redemption: null });
     renderOverview(hidden, onNavigateTab);
@@ -1035,7 +946,6 @@ describe('quick links', () => {
   });
 
   it('links homework to the student view, records, and files', async () => {
-    await loadOverview();
     const payload = build({ type: 'homework' });
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     renderOverview(payload, onNavigateTab);
@@ -1051,7 +961,6 @@ describe('quick links', () => {
   });
 
   it('links an exam to the paper, clarifications, grading, and seats', async () => {
-    await loadOverview();
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     renderOverview(build({ type: 'exam', canGrade: false }), onNavigateTab);
     expect(controlNames(panelByHeading('快捷入口'))).toEqual(['预览试卷', '答疑与公告', '座位与机房']);
@@ -1072,7 +981,6 @@ describe('quick links', () => {
   });
 
   it('links acm and oi to clarifications, the scoreboard, users, and records', async () => {
-    await loadOverview();
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     const acm = build({ type: 'acm' });
     renderOverview(acm, onNavigateTab);
@@ -1095,7 +1003,6 @@ describe('quick links', () => {
 
 describe('basic information', () => {
   it('shows the copy source and the shared state', async () => {
-    await loadOverview();
     const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
     renderOverview(build({
       type: 'homework',
@@ -1123,7 +1030,6 @@ describe('basic information', () => {
   });
 
   it('says there is no collaborator and the set is not shared', async () => {
-    await loadOverview();
     renderOverview(build({ type: 'exam', maintainers: [], copiedFrom: null, schoolShared: null }));
     expect(detailFor('协作者')).toBe('无');
     expect(detailFor('学校共享')).toBe('未共享');
@@ -1132,7 +1038,6 @@ describe('basic information', () => {
   });
 
   it('hides collaborators on a practice set', async () => {
-    await loadOverview();
     renderOverview(build({
       type: 'practice',
       maintainers: [{ uid: 8, name: '王老师' }],
@@ -1145,7 +1050,6 @@ describe('basic information', () => {
 
 describe('overview layout', () => {
   it('uses the two-column shell and no primary button', async () => {
-    await loadOverview();
     const payload = build({
       type: 'exam',
       examPassScore: null,

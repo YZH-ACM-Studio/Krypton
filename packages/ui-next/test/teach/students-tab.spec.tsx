@@ -1,9 +1,8 @@
-import { createDraftConfig, type TeachTab, type TeachType } from '@hydrooj/common';
+import { createDraftConfig, type TeachType } from '@hydrooj/common';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { DialogHost } from '../../src/components/ui/dialog.tsx';
+import { DialogHost } from '@/components/ui/dialog';
 import {
   contestFormBody,
   homeworkFormBody,
@@ -11,14 +10,11 @@ import {
   parseHomeworkSnapshot,
   parsePracticeSnapshot,
   practiceFormBody,
-} from '../../src/pages/teach/legacy-forms.ts';
-import type { TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '../../src/pages/teach/settings-kit.tsx';
+} from '@/pages/teach/legacy-forms';
+import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
+import { StudentsTab } from '@/pages/teach/tabs/students';
 
-// A static import fails collection while students.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/students.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/students.tsx';
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d11';
 const ACM_ID = '64b7c3a2e4b0f96d1a2c3d22';
 const EXAM_ID = '64b7c3a2e4b0f96d1a2c3d33';
@@ -35,11 +31,6 @@ const TEAM_BACK_MESSAGE = '这场比赛已经有 3 支队伍，保存后会清�
 const TEAM_BACK_CONFIRM = '清空队伍并改回';
 const GROUP_PLACEHOLDER = '搜索用户组';
 
-interface StudentsTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
-
 interface RecordedCall {
   method: string;
   pathname: string;
@@ -50,33 +41,6 @@ interface RoutedCall {
   method: string;
   url: URL;
   body: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (key.endsWith(TAB_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadStudentsTab(): Promise<ComponentType<StudentsTabProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('students tab module must be an object');
-  return asComponent<StudentsTabProps>(readField(imported, 'StudentsTab'), 'StudentsTab');
 }
 
 function requestUrl(input: RequestInfo | URL): URL {
@@ -305,7 +269,7 @@ function workbench(
   };
 }
 
-function renderTab(StudentsTab: ComponentType<StudentsTabProps>, payload: TeachWorkbenchPayload) {
+function renderTab(payload: TeachWorkbenchPayload) {
   render(
     <WorkbenchDirtyProvider>
       <LegacySnapshotProvider type={payload.container.type} id={payload.container.id}>
@@ -331,9 +295,8 @@ describe('students tab', () => {
       data.scopeGroups = [{ _id: 'a', name: '甲班' }, { _id: 'b', name: '乙班' }];
       return data;
     };
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(EXAM_PATH, [snapshot(false), snapshot(true)]);
-    renderTab(StudentsTab, workbench('exam', EXAM_ID, 'exam', 'individual'));
+    renderTab(workbench('exam', EXAM_ID, 'exam', 'individual'));
     await screen.findByRole('radio', { name: /所有人/ });
     expect(screen.queryByRole('switch', { name: '不在比赛列表中显示' })).toBeNull();
     await chooseTwoGroups(user);
@@ -360,9 +323,8 @@ describe('students tab', () => {
     expect(expected.get('penaltyRules')).not.toBe(stale.get('penaltyRules'));
     expect(expected.get('penaltyRules')).toBe('5: 0.75');
 
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(HOMEWORK_PATH, [homeworkRaw('mount'), homeworkRaw('fresh')]);
-    renderTab(StudentsTab, workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
+    renderTab(workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
 
     const everyone = await screen.findByRole('radio', { name: /所有人/ });
     await waitFor(() => {
@@ -390,9 +352,8 @@ describe('students tab', () => {
     const setConfig = createDraftConfig('contest');
     setConfig.settings.codePolicy = 'acm';
     const data = contestRaw('exam', { rule, ...(rule === 'contest' ? { setConfig } : {}) });
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(EXAM_PATH, [data, { ...data, participationRevision: 6 }]);
-    renderTab(StudentsTab, workbench(rule === 'contest' ? 'exam' : 'acm', EXAM_ID, rule, 'individual'));
+    renderTab(workbench(rule === 'contest' ? 'exam' : 'acm', EXAM_ID, rule, 'individual'));
     await user.click(await screen.findByRole('switch', { name: '组队参赛' }));
     const dialog = await screen.findByRole('dialog', { name: '改成组队参赛？' });
     await user.click(within(dialog).getByRole('button', { name: '改成组队参赛' }));
@@ -410,9 +371,8 @@ describe('students tab', () => {
     setConfig.settings.codePolicy = 'acm';
     const initial = contestRaw('exam', { rule: 'contest', setConfig });
     const changed = contestRaw('exam', { rule: 'contest', setConfig, participationMode: 'team' });
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(EXAM_PATH, [initial, { ...changed, participationRevision: 5 }]);
-    renderTab(StudentsTab, workbench('exam', EXAM_ID, 'contest', 'individual'));
+    renderTab(workbench('exam', EXAM_ID, 'contest', 'individual'));
     await user.click(await screen.findByRole('switch', { name: '需要邀请码' }));
     await user.type(screen.getByRole('textbox', { name: /邀请码/ }), 'course');
     await user.click(screen.getByRole('button', { name: '保存' }));
@@ -424,9 +384,8 @@ describe('students tab', () => {
 
   it('does not offer teams when the configured policy supersedes the old ACM rule', async () => {
     const data = contestRaw('exam', { rule: 'acm', setConfig: createDraftConfig('contest') });
-    const StudentsTab = await loadStudentsTab();
     installSnapshots(EXAM_PATH, [data]);
-    renderTab(StudentsTab, workbench('acm', EXAM_ID, 'acm', 'individual'));
+    renderTab(workbench('acm', EXAM_ID, 'acm', 'individual'));
     await screen.findByRole('switch', { name: '需要邀请码' });
     expect(screen.queryByRole('switch', { name: '组队参赛' })).toBeNull();
   });
@@ -446,9 +405,8 @@ describe('students tab', () => {
     expect(expected.get('teamModeClearConfirmation')).toBe(CLEAR_TOKEN);
     expect(expected.get('participationMode')).toBe('individual');
 
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(ACM_PATH, [contestRaw('acm')]);
-    renderTab(StudentsTab, workbench('acm', ACM_ID, 'acm', 'team'));
+    renderTab(workbench('acm', ACM_ID, 'acm', 'team'));
 
     const team = await screen.findByRole('switch', { name: '组队参赛' });
     await waitFor(() => {
@@ -492,9 +450,8 @@ describe('students tab', () => {
     expect(parsed.state.code).toBe('');
     expect(parsed.state.rule).toBe('exam');
 
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(EXAM_PATH, [contestRaw('exam')]);
-    renderTab(StudentsTab, workbench('exam', EXAM_ID, 'exam', 'individual'));
+    renderTab(workbench('exam', EXAM_ID, 'exam', 'individual'));
 
     const invite = await screen.findByRole('switch', { name: '需要邀请码' });
     await waitFor(() => {
@@ -521,9 +478,8 @@ describe('students tab', () => {
     const expected = practiceFormBody({ ...parsed.state, audiencePublic: true });
     expect(expected.get('audiencePublic')).toBe('1');
 
-    const StudentsTab = await loadStudentsTab();
     const calls = installSnapshots(PRACTICE_PATH, [practiceRaw()]);
-    renderTab(StudentsTab, workbench('practice', PRACTICE_ID, 'problem_set', 'individual'));
+    renderTab(workbench('practice', PRACTICE_ID, 'problem_set', 'individual'));
 
     const groups = await screen.findByRole('radio', { name: /指定用户组/ });
     await waitFor(() => {
@@ -546,9 +502,8 @@ describe('students tab', () => {
 
   it('asks before a sidebar link leaves unsaved audience changes', async () => {
     const user = userEvent.setup();
-    const StudentsTab = await loadStudentsTab();
     installSnapshots(HOMEWORK_PATH, [homeworkRaw('mount')]);
-    renderTab(StudentsTab, workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
+    renderTab(workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
 
     const everyone = await screen.findByRole('radio', { name: /所有人/ });
     await waitFor(() => {

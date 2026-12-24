@@ -1,21 +1,17 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
+import { CopyDialog } from '@/pages/teach/copy-dialog';
 import {
   formatTeachWindow,
   parseTeachListPayload,
   type TeachListPayload,
   type TeachListRow,
   type TeachSharedRow,
-} from '../../src/pages/teach/model.ts';
+} from '@/pages/teach/model';
 
-// A static import fails collection while copy-dialog.tsx is absent.
-const dialogLoaders = import.meta.glob('../../src/pages/teach/copy-dialog.tsx');
-
-const DIALOG_SOURCE = 'src/pages/teach/copy-dialog.tsx';
 const EXAM_ID = '64b7c3a2e4b0f96d1a2c3d4e';
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d4f';
 const SHARED_ID = '64b7c3a2e4b0f96d1a2c3d50';
@@ -40,11 +36,6 @@ const FOCUS_RING = [
   'focus-visible:outline-ring',
 ] as const;
 
-interface CopyDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}
-
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
 
 function classTokens(element: Element): string[] {
@@ -65,34 +56,6 @@ function ancestorHasToken(element: HTMLElement, token: string): boolean {
     current = current.parentElement;
   }
   return false;
-}
-
-function dialogLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(dialogLoaders)) {
-    if (key.endsWith(DIALOG_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadCopyDialog(): Promise<ComponentType<CopyDialogProps>> {
-  const load = dialogLoader();
-  expect(typeof load, DIALOG_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${DIALOG_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('copy dialog module must be an object');
-  }
-  if (!('CopyDialog' in imported)) {
-    throw new TypeError('CopyDialog must be exported');
-  }
-  const component: unknown = imported.CopyDialog;
-  expect(typeof component, 'CopyDialog').toBe('function');
-  if (typeof component !== 'function') {
-    throw new TypeError('CopyDialog must be a function');
-  }
-  return component as ComponentType<CopyDialogProps>;
 }
 
 function requestUrl(input: unknown): URL {
@@ -322,7 +285,7 @@ async function expectListPayloadFailure() {
   expect(screen.queryByRole('link')).toBeNull();
 }
 
-function renderOpen(CopyDialog: ComponentType<CopyDialogProps>) {
+function renderOpen() {
   const onOpenChange = vi.fn<(open: boolean) => void>();
   const view = render(<CopyDialog open onOpenChange={onOpenChange} />);
   return { onOpenChange, ...view };
@@ -337,7 +300,6 @@ describe('copy dialog', () => {
   it('requests mine when the dialog opens and shared after switching source', async () => {
     const fetchMock = installFetch(respondRows);
     const user = userEvent.setup();
-    const CopyDialog = await loadCopyDialog();
     const onOpenChange = vi.fn<(open: boolean) => void>();
     const view = render(<CopyDialog open={false} onOpenChange={onOpenChange} />);
 
@@ -374,11 +336,10 @@ describe('copy dialog', () => {
   });
 
   it('requests the typed title 300ms after typing stops', async () => {
-    const CopyDialog = await loadCopyDialog();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const timer = window.setTimeout;
     const fetchMock = installFetch(respondRows);
-    renderOpen(CopyDialog);
+    renderOpen();
 
     const search = screen.getByPlaceholderText('搜索标题');
     expect(window.setTimeout).toBe(timer);
@@ -406,8 +367,7 @@ describe('copy dialog', () => {
 
   it('links each row to a same-type copy on the new page', async () => {
     installFetch(respondRows);
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     expect(await screen.findByRole('link', { name: new RegExp(EXAM_TITLE) })).toBeInTheDocument();
 
@@ -442,8 +402,7 @@ describe('copy dialog', () => {
   it('shows the sharer, problem count and time on a shared row', async () => {
     installFetch(respondRows);
     const user = userEvent.setup();
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     await user.click(screen.getByRole('tab', { name: '学校共享' }));
 
@@ -458,8 +417,7 @@ describe('copy dialog', () => {
   it('shows an empty state for mine and for school sharing', async () => {
     installFetch(respondEmpty);
     const user = userEvent.setup();
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     const mineEmpty = await screen.findByText(MINE_EMPTY);
     expect(ancestorHasToken(mineEmpty, 'py-8')).toBe(true);
@@ -476,8 +434,7 @@ describe('copy dialog', () => {
 
   it('shows the server message when loading the list fails', async () => {
     installFetch(() => hydroError(SERVER_MESSAGE));
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     expect(await screen.findByRole('alert')).toHaveTextContent(SERVER_MESSAGE);
     expect(screen.queryByText(MINE_EMPTY)).toBeNull();
@@ -493,8 +450,7 @@ describe('copy dialog', () => {
       finish = done;
     });
     installFetch(() => pending);
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     expect(document.querySelector('.skeleton')).not.toBeNull();
     expect(screen.queryByText(EXAM_TITLE)).toBeNull();
@@ -511,8 +467,7 @@ describe('copy dialog', () => {
   it('shows at most twenty rows from the first page', async () => {
     const rows = mineRows(21);
     installFetch(() => jsonResponse(minePayload('', rows)));
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     expect(await screen.findByRole('link', { name: /题目集 0/ })).toBeInTheDocument();
     expect(screen.getAllByRole('link')).toHaveLength(20);
@@ -525,8 +480,7 @@ describe('copy dialog', () => {
   it('does not list rows when the payload is not the first page', async () => {
     const first = minePayload('', [examRow()]);
     installFetch(() => jsonResponse(parseTeachListPayload({ ...first, page: 2 })));
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     await expectListPayloadFailure();
   });
@@ -534,8 +488,7 @@ describe('copy dialog', () => {
   it('does not list rows when the payload scope is not the one requested', async () => {
     const first = minePayload('', [examRow()]);
     installFetch(() => jsonResponse(parseTeachListPayload({ ...first, scope: 'shared' })));
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     await expectListPayloadFailure();
   });
@@ -552,8 +505,7 @@ describe('copy dialog', () => {
       return minePending;
     });
     const user = userEvent.setup();
-    const CopyDialog = await loadCopyDialog();
-    renderOpen(CopyDialog);
+    renderOpen();
 
     await user.click(screen.getByRole('tab', { name: '学校共享' }));
     expect(await screen.findByText(SHARED_TITLE)).toBeInTheDocument();
@@ -571,7 +523,6 @@ describe('copy dialog', () => {
   it('requests mine when the dialog opens again', async () => {
     const fetchMock = installFetch(respondRows);
     const user = userEvent.setup();
-    const CopyDialog = await loadCopyDialog();
     const onOpenChange = vi.fn<(open: boolean) => void>();
     const view = render(<CopyDialog open onOpenChange={onOpenChange} />);
 

@@ -1,12 +1,11 @@
-import { useState, type ComponentType } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { AudienceField, audienceErrors, type AudienceValue } from '@/components/teach/audience-field';
 
-// A static import fails collection while audience-field.tsx is absent.
-const fieldLoaders = import.meta.glob('../../src/components/teach/audience-field.tsx');
+type AudienceFieldProps = ComponentProps<typeof AudienceField>;
 
-const FIELD_SOURCE = 'src/components/teach/audience-field.tsx';
 const GROUP_DESCRIPTION = '只有组里已绑定的学生能看到';
 const SCHOOL_DESCRIPTION = '按学生记录所在学校限定';
 const GROUP_HINT = '只能选你自己的组，或学校开放给老师的组。';
@@ -20,48 +19,12 @@ const SCHOOL_ERROR = '请至少选择一所学校';
 const LOCKED_REASON = '跟随课程班级';
 const ARCHIVED_SUFFIX = '（已归档）';
 
-interface AudienceGroup {
-  id: string;
-  name: string;
-  archived: boolean;
-}
-
-interface AudienceSchool {
-  id: string;
-  name: string;
-}
-
-type AudienceMode = 'all' | 'groups' | 'schools';
-
-interface AudienceValue {
-  mode: AudienceMode | null;
-  groupIds: string[];
-  schoolIds: string[];
-}
-
-interface AudienceFieldProps {
-  name: string;
-  value: AudienceValue;
-  onChange: (next: AudienceValue) => void;
-  allowSchools: boolean;
-  groups: AudienceGroup[];
-  schools: AudienceSchool[];
-  allDescription: string;
-  error?: string | null;
-  lockedReason?: string | null;
-}
-
-interface AudienceApi {
-  AudienceField: ComponentType<AudienceFieldProps>;
-  audienceErrors: (value: AudienceValue) => string | null;
-}
-
-const GROUPS: AudienceGroup[] = [
+const GROUPS: AudienceFieldProps['groups'] = [
   { id: 'g-soft', name: '软工 2501', archived: false },
   { id: 'g-old', name: '已结课班', archived: true },
 ];
 
-const SCHOOLS: AudienceSchool[] = [
+const SCHOOLS: AudienceFieldProps['schools'] = [
   { id: 's-cauc', name: '中国民航大学' },
   { id: 's-other', name: '其他学校' },
 ];
@@ -72,50 +35,6 @@ function audienceValue(overrides: Partial<AudienceValue> = {}): AudienceValue {
     groupIds: [],
     schoolIds: [],
     ...overrides,
-  };
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as Fn;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as ComponentType<Props>;
-}
-
-function fieldLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(fieldLoaders)) {
-    if (key.endsWith(FIELD_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadAudience(): Promise<AudienceApi> {
-  const load = fieldLoader();
-  expect(typeof load, FIELD_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${FIELD_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('audience field module must be an object');
-  }
-  return {
-    AudienceField: asComponent<AudienceFieldProps>(readField(imported, 'AudienceField'), 'AudienceField'),
-    audienceErrors: asFunction<AudienceApi['audienceErrors']>(readField(imported, 'audienceErrors'), 'audienceErrors'),
   };
 }
 
@@ -159,13 +78,11 @@ function hintElement(): HTMLElement {
 }
 
 interface ControlledAudienceProps extends Omit<AudienceFieldProps, 'value' | 'onChange'> {
-  Field: ComponentType<AudienceFieldProps>;
   initial: AudienceValue;
   onChange: (next: AudienceValue) => void;
 }
 
 function ControlledAudience({
-  Field,
   initial,
   onChange,
   name,
@@ -178,7 +95,7 @@ function ControlledAudience({
 }: ControlledAudienceProps) {
   const [value, setValue] = useState(initial);
   return (
-    <Field
+    <AudienceField
       name={name}
       value={value}
       onChange={(next) => {
@@ -195,13 +112,10 @@ function ControlledAudience({
   );
 }
 
-function renderField(
-  Field: ComponentType<AudienceFieldProps>,
-  props: Partial<AudienceFieldProps> = {},
-) {
+function renderField(props: Partial<AudienceFieldProps> = {}) {
   const onChange = vi.fn<(next: AudienceValue) => void>();
   const view = render(
-    <Field
+    <AudienceField
       name={props.name ?? 'naud'}
       value={props.value ?? audienceValue()}
       onChange={onChange}
@@ -227,13 +141,11 @@ function lastAudience(onChange: { mock: { calls: AudienceValue[][] } }): Audienc
 }
 
 function renderControlled(
-  Field: ComponentType<AudienceFieldProps>,
   props: Partial<Omit<AudienceFieldProps, 'onChange' | 'value'>> & { initial?: AudienceValue } = {},
 ) {
   const onChange = vi.fn<(next: AudienceValue) => void>();
   const view = render(
     <ControlledAudience
-      Field={Field}
       initial={props.initial ?? audienceValue()}
       onChange={onChange}
       name={props.name ?? 'naud'}
@@ -249,9 +161,8 @@ function renderControlled(
 }
 
 describe('audience field', () => {
-  it('shows only everyone and group choices when schools are not allowed', async () => {
-    const { AudienceField } = await loadAudience();
-    renderField(AudienceField, {
+  it('shows only everyone and group choices when schools are not allowed', () => {
+    renderField({
       allowSchools: false,
       allDescription: SEEN_DESCRIPTION,
       value: audienceValue(),
@@ -277,8 +188,7 @@ describe('audience field', () => {
 
   it('selects groups and places the group picker after the radio group', async () => {
     const user = userEvent.setup();
-    const { AudienceField } = await loadAudience();
-    const { onChange } = renderControlled(AudienceField, {
+    const { onChange } = renderControlled({
       allowSchools: true,
       allDescription: JOIN_DESCRIPTION,
       initial: audienceValue(),
@@ -335,13 +245,12 @@ describe('audience field', () => {
 
   it('keeps the chosen groups when leaving that mode and coming back', async () => {
     const user = userEvent.setup();
-    const { AudienceField } = await loadAudience();
     const initial = audienceValue({
       mode: 'groups',
       groupIds: ['g-old'],
       schoolIds: ['s-cauc'],
     });
-    const { onChange } = renderControlled(AudienceField, {
+    const { onChange } = renderControlled({
       allowSchools: true,
       initial,
     });
@@ -387,8 +296,7 @@ describe('audience field', () => {
 
   it('keeps a school id that is outside the catalog when another school is chosen', async () => {
     const user = userEvent.setup();
-    const { AudienceField } = await loadAudience();
-    const { onChange } = renderControlled(AudienceField, {
+    const { onChange } = renderControlled({
       allowSchools: true,
       schools: [
         { id: 's-cauc', name: '中国民航大学' },
@@ -413,8 +321,7 @@ describe('audience field', () => {
 
   it('keeps a group id that is outside the catalog when another group is chosen', async () => {
     const user = userEvent.setup();
-    const { AudienceField } = await loadAudience();
-    const { onChange } = renderControlled(AudienceField, {
+    const { onChange } = renderControlled({
       allowSchools: false,
       initial: audienceValue({
         mode: 'groups',
@@ -433,9 +340,8 @@ describe('audience field', () => {
     expect(sortedIds(next.groupIds)).toEqual(sortedIds(['g-missing', 'g-soft', 'g-old']));
   });
 
-  it('shows the field error under the choices', async () => {
-    const { AudienceField } = await loadAudience();
-    renderField(AudienceField, {
+  it('shows the field error under the choices', () => {
+    renderField({
       allowSchools: false,
       value: audienceValue({ mode: 'groups' }),
       error: GROUP_ERROR,
@@ -448,9 +354,8 @@ describe('audience field', () => {
     expect(isAfter(screen.getByText(GROUP_HINT), alert)).toBe(true);
   });
 
-  it('disables every choice and shows the lock reason underneath', async () => {
-    const { AudienceField } = await loadAudience();
-    renderField(AudienceField, {
+  it('disables every choice and shows the lock reason underneath', () => {
+    renderField({
       allowSchools: true,
       allDescription: JOIN_DESCRIPTION,
       value: audienceValue({ mode: 'groups' }),
@@ -468,8 +373,7 @@ describe('audience field', () => {
     expect(isAfter(screen.getByText(GROUP_HINT), reason)).toBe(true);
   });
 
-  it('leaves the choices enabled when the lock reason is empty', async () => {
-    const { AudienceField } = await loadAudience();
+  it('leaves the choices enabled when the lock reason is empty', () => {
     const props = {
       name: 'naud',
       value: audienceValue(),
@@ -479,7 +383,7 @@ describe('audience field', () => {
       schools: SCHOOLS,
       allDescription: JOIN_DESCRIPTION,
     };
-    const { rerender } = renderField(AudienceField, { ...props, lockedReason: null });
+    const { rerender } = renderField({ ...props, lockedReason: null });
 
     for (const radio of screen.getAllByRole('radio')) {
       expect(radio).toBeEnabled();
@@ -495,9 +399,7 @@ describe('audience field', () => {
 });
 
 describe('audience errors', () => {
-  it('asks for a choice, and for a group or school once that mode is selected', async () => {
-    const { audienceErrors } = await loadAudience();
-
+  it('asks for a choice, and for a group or school once that mode is selected', () => {
     expect(audienceErrors(audienceValue())).toBe(CHOOSE_ERROR);
     expect(audienceErrors(audienceValue({
       groupIds: ['g-soft'],

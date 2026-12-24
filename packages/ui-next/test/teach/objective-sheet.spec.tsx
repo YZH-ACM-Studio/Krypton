@@ -1,15 +1,14 @@
-// A static import fails collection while objective-sheet.tsx is absent.
-import { type ComponentType } from 'react';
+import type { ComponentProps } from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { BasicObjectiveKind } from '@hydrooj/common';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
   type Mock,
 } from 'vitest';
+import { ObjectiveSheet } from '@/pages/teach/compose/objective-sheet';
+import type { PaperItem } from '@/pages/teach/paper';
 
-const sheetLoaders = import.meta.glob('../../src/pages/teach/compose/objective-sheet.tsx');
-
-const SHEET_SOURCE = 'src/pages/teach/compose/objective-sheet.tsx';
 const ORIGIN = 'http://krypton.local';
 const SAVE = '保存并加入试卷';
 const CANCEL = '取消';
@@ -35,10 +34,9 @@ const CREATE_FIELDS = [
   'title',
 ] as const;
 
-type TeachType = 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
-type BasicObjectiveKind = 'true_false' | 'single' | 'multi' | 'blank';
 type User = ReturnType<typeof userEvent.setup>;
 type TextControl = HTMLInputElement | HTMLTextAreaElement;
+type ObjectiveSheetProps = ComponentProps<typeof ObjectiveSheet>;
 
 const SCORES: Record<BasicObjectiveKind, number> = {
   true_false: 2,
@@ -50,27 +48,6 @@ const SCORES: Record<BasicObjectiveKind, number> = {
 const STACK = { id: 'node-stack', mapId: 'map-algo', label: '栈' };
 const QUEUE = { id: 'node-queue', mapId: 'map-ds', label: '队列' };
 
-interface CreatedItem {
-  docId: number;
-  pid: string;
-  title: string;
-  kind: string;
-  score: number | null;
-  hidden: boolean;
-  stageId: number | null;
-}
-
-interface ObjectiveSheetProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  type: TeachType;
-  initialKind: BasicObjectiveKind;
-  defaultScore: (kind: BasicObjectiveKind) => number | null;
-  knowledgeOptions: Array<{ id: string; mapId: string; label: string }>;
-  defaultNodeId: string | null;
-  onCreated: (item: CreatedItem) => void;
-}
-
 interface CapturedCall {
   pathname: string;
   method: string;
@@ -80,7 +57,7 @@ interface CapturedCall {
 }
 
 interface SheetHandle {
-  onCreated: Mock<(item: CreatedItem) => void>;
+  onCreated: Mock<(item: PaperItem) => void>;
   onOpenChange: Mock<(open: boolean) => void>;
   unmount: () => void;
 }
@@ -90,7 +67,6 @@ let nextBody: unknown = { ok: true, pid: 42, hidden: true, problemKind: 'single'
 let nextStatus = 200;
 let fetchHold: Promise<void> | null = null;
 let releaseHeldFetch: (() => void) | null = null;
-let Sheet: ComponentType<ObjectiveSheetProps>;
 
 function scoreFor(kind: BasicObjectiveKind): number | null {
   return SCORES[kind];
@@ -101,7 +77,7 @@ function sheetDescription(kindLabel: string, nodeLabel: string | null): string {
   return `保存后${attached}加入「${kindLabel}」组。${OWNED}`;
 }
 
-function createdItem(fields: { docId: number; title: string; kind: string; score: number | null }): CreatedItem {
+function createdItem(fields: { docId: number; title: string; kind: BasicObjectiveKind; score: number | null }): PaperItem {
   return {
     docId: fields.docId,
     pid: `P${fields.docId}`,
@@ -113,32 +89,8 @@ function createdItem(fields: { docId: number; title: string; kind: string; score
   };
 }
 
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function loader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(sheetLoaders)) {
-    if (key.endsWith(SHEET_SOURCE)) return () => load();
-  }
-  return undefined;
-}
-
-async function loadSheet(): Promise<ComponentType<ObjectiveSheetProps>> {
-  const load = loader();
-  expect(typeof load, SHEET_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SHEET_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${SHEET_SOURCE} must be a module`);
-  const component = readField(imported, 'ObjectiveSheet');
-  expect(typeof component, 'ObjectiveSheet').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('ObjectiveSheet must be exported');
-  return component as ComponentType<ObjectiveSheetProps>;
 }
 
 function headerValue(headers: HeadersInit | undefined, name: string): string {
@@ -281,22 +233,22 @@ function sheetProps(overrides: Partial<ObjectiveSheetProps> = {}): ObjectiveShee
 }
 
 function renderSheet(overrides: Partial<ObjectiveSheetProps> = {}): SheetHandle {
-  const onCreated = vi.fn<(item: CreatedItem) => void>();
+  const onCreated = vi.fn<(item: PaperItem) => void>();
   const onOpenChange = vi.fn<(open: boolean) => void>();
-  const view = render(<Sheet {...sheetProps({ ...overrides, onCreated, onOpenChange })} />);
+  const view = render(<ObjectiveSheet {...sheetProps({ ...overrides, onCreated, onOpenChange })} />);
   return { onCreated, onOpenChange, unmount: view.unmount };
 }
 
 function renderOpenSheet(): SheetHandle & { setOpen: (open: boolean) => void } {
-  const onCreated = vi.fn<(item: CreatedItem) => void>();
+  const onCreated = vi.fn<(item: PaperItem) => void>();
   const onOpenChange = vi.fn<(open: boolean) => void>();
-  const view = render(<Sheet {...sheetProps({ onCreated, onOpenChange })} />);
+  const view = render(<ObjectiveSheet {...sheetProps({ onCreated, onOpenChange })} />);
   return {
     onCreated,
     onOpenChange,
     unmount: view.unmount,
     setOpen: (open: boolean) => {
-      view.rerender(<Sheet {...sheetProps({ open, onCreated, onOpenChange })} />);
+      view.rerender(<ObjectiveSheet {...sheetProps({ open, onCreated, onOpenChange })} />);
     },
   };
 }
@@ -475,12 +427,11 @@ function expectClosed(handle: SheetHandle) {
   expect(handle.onOpenChange).toHaveBeenCalledWith(false);
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   fetchHold = null;
   releaseHeldFetch = null;
   reply(successBody(42, 'single'));
   installFetch();
-  Sheet = await loadSheet();
 });
 
 afterEach(() => {

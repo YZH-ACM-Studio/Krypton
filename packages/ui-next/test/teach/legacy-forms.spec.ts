@@ -2,11 +2,19 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  contestFormBody,
+  DEFAULT_PENALTY_RULES,
+  homeworkFormBody,
+  legacyEditPath,
+  parseContestSnapshot,
+  parsePracticeSnapshot,
+  practiceFormBody,
+  type ContestFormState,
+  type ContestVigilFields,
+  type HomeworkFormState,
+} from '@/pages/teach/legacy-forms';
 
-// A static import fails collection while legacy-forms.ts is absent.
-const formLoaders = import.meta.glob('../../src/pages/teach/legacy-forms.ts');
-
-const FORM_SOURCE = 'src/pages/teach/legacy-forms.ts';
 const repoRoot = resolve(import.meta.dirname, '../../../..');
 const BEGIN_ISO = '2026-10-16T06:30:00.000Z';
 const CONTEST_ID = '64b7c3a2e4b0f96d1a2c3d4e';
@@ -15,155 +23,6 @@ const FINAL_BATCH_ID = '64b7c3a2e4b0f96d1a2c3d40';
 const COURSE_ID = '64b7c3a2e4b0f96d1a2c3d41';
 
 const EXAM_FIELD_NAMES = ['examShowVerdict', 'examPassScore', 'examAttemptLimit', 'examPaperQuotas', 'examScores'] as const;
-
-interface LegacyCatalogs {
-  groups: Array<{ id: string; name: string; archived: boolean }>;
-  schools: Array<{ id: string; name: string }>;
-}
-
-interface ContestVigilFields {
-  vigilEnabled: boolean;
-  entryMode: 'open' | 'client_required';
-  approvalMode: 'strict' | 'auto';
-  lockdownMode: boolean;
-  networkLockdownMode: boolean;
-  networkLockdownFailurePolicy: string;
-  networkWhitelistHosts: string;
-  networkWhitelistIps: string;
-  networkWhitelistPorts: string;
-  pauseOnDisconnect: boolean;
-  screenshotIntervalMs: number;
-  exclusive: boolean;
-  clientLoginBlockBeforeMinutes: number;
-  clientLoginBlockAfterMinutes: number;
-  liveEnabled: boolean;
-  recordEnabled: boolean;
-  cameraEnabled: boolean;
-  screenshotJitterMs: number;
-  vigilProcessWhitelist: string;
-}
-
-interface ContestFormState {
-  rule: string;
-  title: string;
-  content: string;
-  beginDate: string;
-  beginTime: string;
-  windowHours: number;
-  personalHours: number | null;
-  pids: number[];
-  scores: Record<number, number> | null;
-  examPaperQuotas: Partial<Record<string, number>> | null;
-  rated: boolean;
-  code: string;
-  autoHide: boolean;
-  assign: string[];
-  hidden: boolean;
-  lockMinutes: number | null;
-  maintainer: number[];
-  allowViewCode: boolean;
-  allowPrint: boolean;
-  keepScoreboardHidden: boolean;
-  allowVirtual: boolean | null;
-  allowPostContestPractice: boolean | null;
-  allowPostContestView: boolean | null;
-  allowPostContestSubmit: boolean | null;
-  langs: string[];
-  vigil: ContestVigilFields;
-  participantScopeMode: 'none' | 'schools' | 'groups';
-  participantSchoolIds: string[];
-  participantGroupIds: string[];
-  participationMode: 'individual' | 'team';
-  participationRevision: number;
-  teamModeClearConfirmation: string;
-  plannedTeamBatchId: string | null;
-  examShowVerdict: boolean | null;
-  examPassScore: number | null;
-  examAttemptLimit: number | null;
-}
-
-interface HomeworkFormState {
-  deadlineRevision?: number;
-  deadlinePractice?: boolean;
-  title: string;
-  content: string;
-  beginDate: string;
-  beginTime: string;
-  deadlineDate: string;
-  deadlineTime: string;
-  extensionDays: number;
-  penaltyRules: Array<{ hours: number; coefficient: number }>;
-  personalMinutes: number | null;
-  pids: number[];
-  scores: Record<number, number> | null;
-  rated: boolean;
-  maintainer: number[];
-  assign: string[];
-  langs: string[];
-  participantScopeMode: 'none' | 'groups';
-  participantGroupIds: string[];
-  fromCourse: { courseId: string; chapterId: number } | null;
-  homeworkShowObjectiveVerdict: boolean;
-  hidden: boolean;
-}
-
-interface PracticeStage {
-  id: number;
-  title: string;
-  requireIds: number[];
-  pids: number[];
-}
-
-interface PracticeFormState {
-  title: string;
-  content: string;
-  description: string;
-  pin: boolean;
-  pinRank: number;
-  stages: PracticeStage[];
-  audiencePublic: boolean;
-  audienceGroupIds: string[];
-}
-
-interface ContestSnapshot {
-  tid: string | null;
-  state: ContestFormState;
-  catalogs: LegacyCatalogs;
-  extras: {
-    activeTeamCount: number;
-    recordCount: number;
-    canAutoHideProblems: boolean;
-    teamModeClearToken: string;
-    canManageTeamBatches: boolean;
-    canUpdatePlannedTeamBatch: boolean;
-    teamBatchId: string | null;
-    teamBatches: Array<{ batchId: string; name: string; status: string; teamCount: number; memberCount: number }>;
-  };
-}
-
-interface HomeworkSnapshot {
-  tid: string | null;
-  state: HomeworkFormState;
-  catalogs: LegacyCatalogs;
-  courseContext: { courseTitle: string; chapterTitle: string } | null;
-}
-
-interface PracticeSnapshot {
-  tid: string | null;
-  state: PracticeFormState;
-  catalogs: LegacyCatalogs;
-}
-
-interface LegacyFormsApi {
-  parseContestSnapshot: (raw: unknown, createRule?: 'exam' | 'acm' | 'oi' | 'ioi' | 'strictioi') => ContestSnapshot;
-  parseHomeworkSnapshot: (raw: unknown) => HomeworkSnapshot;
-  parsePracticeSnapshot: (raw: unknown) => PracticeSnapshot;
-  contestFormBody: (state: ContestFormState) => URLSearchParams;
-  homeworkFormBody: (state: HomeworkFormState) => URLSearchParams;
-  practiceFormBody: (state: PracticeFormState) => URLSearchParams;
-  legacyEditPath: (type: 'practice' | 'homework' | 'exam' | 'acm' | 'oi', id: string | null, query?: URLSearchParams) => string;
-  DEFAULT_PENALTY_RULES: ReadonlyArray<{ hours: number; coefficient: number }>;
-}
 
 const VIGIL: ContestVigilFields = {
   vigilEnabled: false,
@@ -186,45 +45,6 @@ const VIGIL: ContestVigilFields = {
   screenshotJitterMs: 30000,
   vigilProcessWhitelist: '',
 };
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} is not exported`);
-  return value as Fn;
-}
-
-function formLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(formLoaders)) {
-    if (key.endsWith(FORM_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadLegacyForms(): Promise<LegacyFormsApi> {
-  const load = formLoader();
-  expect(typeof load, FORM_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${FORM_SOURCE} is not exported`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('legacy forms module must be an object');
-  const rules = readField(imported, 'DEFAULT_PENALTY_RULES');
-  expect(Array.isArray(rules), 'DEFAULT_PENALTY_RULES').toBe(true);
-  if (!Array.isArray(rules)) throw new TypeError('DEFAULT_PENALTY_RULES is not exported');
-  return {
-    parseContestSnapshot: asFunction(readField(imported, 'parseContestSnapshot'), 'parseContestSnapshot'),
-    parseHomeworkSnapshot: asFunction(readField(imported, 'parseHomeworkSnapshot'), 'parseHomeworkSnapshot'),
-    parsePracticeSnapshot: asFunction(readField(imported, 'parsePracticeSnapshot'), 'parsePracticeSnapshot'),
-    contestFormBody: asFunction(readField(imported, 'contestFormBody'), 'contestFormBody'),
-    homeworkFormBody: asFunction(readField(imported, 'homeworkFormBody'), 'homeworkFormBody'),
-    practiceFormBody: asFunction(readField(imported, 'practiceFormBody'), 'practiceFormBody'),
-    legacyEditPath: asFunction(readField(imported, 'legacyEditPath'), 'legacyEditPath'),
-    DEFAULT_PENALTY_RULES: rules as LegacyFormsApi['DEFAULT_PENALTY_RULES'],
-  };
-}
 
 function sourceText(relativePath: string): string {
   return readFileSync(resolve(repoRoot, relativePath), 'utf8');
@@ -484,10 +304,9 @@ function createPayload(duration: number, canAutoHideProblems: boolean): Record<s
 }
 
 describe('contest form body', () => {
-  it('posts every contest update field for an exam snapshot', async () => {
-    const api = await loadLegacyForms();
+  it('posts every contest update field for an exam snapshot', () => {
     const state = examBodyState();
-    const body = api.contestFormBody(state);
+    const body = contestFormBody(state);
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/contest.ts'), 'ContestEditHandler').filter(
       (name) => name !== 'tid',
     );
@@ -520,48 +339,43 @@ describe('contest form body', () => {
     expect(JSON.parse(requiredParam(body, 'examScores'))).toEqual({ 8: 10, 9: 20 });
   });
 
-  it('omits exam-only fields from an acm snapshot', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody(contestState());
+  it('omits exam-only fields from an acm snapshot', () => {
+    const body = contestFormBody(contestState());
     for (const name of EXAM_FIELD_NAMES) {
       expect(body.has(name), name).toBe(false);
     }
   });
 
-  it('omits exam scores for acm even when scores are set', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody(contestState({ scores: { 8: 10, 9: 20 } }));
+  it('omits exam scores for acm even when scores are set', () => {
+    const body = contestFormBody(contestState({ scores: { 8: 10, 9: 20 } }));
     expect(body.has('examScores')).toBe(false);
   });
 
-  it('sends live and camera flags even when they are false', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody(examBodyState());
+  it('sends live and camera flags even when they are false', () => {
+    const body = contestFormBody(examBodyState());
     expect(body.getAll('liveEnabled')).toEqual(['false']);
     expect(body.getAll('cameraEnabled')).toEqual(['false']);
   });
 
-  it('omits a null allowVirtual and sends an explicit false', async () => {
-    const api = await loadLegacyForms();
-    const omitted = api.contestFormBody(contestState({ allowVirtual: null }));
-    const sent = api.contestFormBody(contestState({ allowVirtual: false }));
+  it('omits a null allowVirtual and sends an explicit false', () => {
+    const omitted = contestFormBody(contestState({ allowVirtual: null }));
+    const sent = contestFormBody(contestState({ allowVirtual: false }));
     expect(omitted.has('allowVirtual')).toBe(false);
     expect(sent.get('allowVirtual')).toBe('false');
-    const omittedPost = api.contestFormBody(contestState({ allowPostContestPractice: null }));
-    const sentPost = api.contestFormBody(contestState({ allowPostContestPractice: false }));
+    const omittedPost = contestFormBody(contestState({ allowPostContestPractice: null }));
+    const sentPost = contestFormBody(contestState({ allowPostContestPractice: false }));
     expect(omittedPost.has('allowPostContestPractice')).toBe(false);
     expect(sentPost.get('allowPostContestPractice')).toBe('false');
   });
 
-  it('omits null post-contest view and submit switches', async () => {
-    const api = await loadLegacyForms();
-    const omitted = api.contestFormBody(contestState({
+  it('omits null post-contest view and submit switches', () => {
+    const omitted = contestFormBody(contestState({
       allowPostContestView: null,
       allowPostContestSubmit: null,
     }));
     expect(omitted.has('allowPostContestView')).toBe(false);
     expect(omitted.has('allowPostContestSubmit')).toBe(false);
-    const sent = api.contestFormBody(contestState({
+    const sent = contestFormBody(contestState({
       allowPostContestView: false,
       allowPostContestSubmit: false,
     }));
@@ -569,54 +383,49 @@ describe('contest form body', () => {
     expect(sent.get('allowPostContestSubmit')).toBe('false');
   });
 
-  it('encodes an exam attempt limit of one as empty and quotas as json', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody(examBodyState());
+  it('encodes an exam attempt limit of one as empty and quotas as json', () => {
+    const body = contestFormBody(examBodyState());
     expect(body.get('examAttemptLimit')).toBe('');
     expect(body.get('examPassScore')).toBe('');
     expect(body.get('examPaperQuotas')).toBe('{"single":2}');
     expect(body.get('examShowVerdict')).toBe('true');
   });
 
-  it('clears a missing exam attempt limit and sends a higher limit', async () => {
-    const api = await loadLegacyForms();
-    const missing = api.contestFormBody({ ...examBodyState(), examAttemptLimit: null });
-    const twice = api.contestFormBody({ ...examBodyState(), examAttemptLimit: 2 });
+  it('clears a missing exam attempt limit and sends a higher limit', () => {
+    const missing = contestFormBody({ ...examBodyState(), examAttemptLimit: null });
+    const twice = contestFormBody({ ...examBodyState(), examAttemptLimit: 2 });
     expect(missing.get('examAttemptLimit')).toBe('');
     expect(twice.get('examAttemptLimit')).toBe('2');
   });
 
-  it('sends an empty exam paper quota string when quotas are null', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody({ ...examBodyState(), examPaperQuotas: null });
+  it('sends an empty exam paper quota string when quotas are null', () => {
+    const body = contestFormBody({ ...examBodyState(), examPaperQuotas: null });
     expect(body.has('examPaperQuotas')).toBe(true);
     expect(body.get('examPaperQuotas')).toBe('');
   });
 
-  it('writes personal hours into contest duration without converting them again', async () => {
-    const api = await loadLegacyForms();
-    const body = api.contestFormBody(contestState({ personalHours: 2 }));
+  it('writes personal hours into contest duration without converting them again', () => {
+    const body = contestFormBody(contestState({ personalHours: 2 }));
     expect(body.get('contestDuration')).toBe('2');
   });
 
-  it('clears a planned batch for an individual contest and keeps one for a team', async () => {
-    const api = await loadLegacyForms();
-    const individual = api.contestFormBody(contestState({
+  it('clears a planned batch for an individual contest and keeps one for a team', () => {
+    const individual = contestFormBody(contestState({
       participationMode: 'individual',
       plannedTeamBatchId: PLANNED_BATCH_ID,
     }));
     expect(individual.get('plannedTeamBatchId')).toBe('');
-    const individualUnset = api.contestFormBody(contestState({
+    const individualUnset = contestFormBody(contestState({
       participationMode: 'individual',
       plannedTeamBatchId: null,
     }));
     expect(individualUnset.get('plannedTeamBatchId')).toBe('');
-    const team = api.contestFormBody(contestState({
+    const team = contestFormBody(contestState({
       participationMode: 'team',
       plannedTeamBatchId: PLANNED_BATCH_ID,
     }));
     expect(team.get('plannedTeamBatchId')).toBe(PLANNED_BATCH_ID);
-    const teamUnset = api.contestFormBody(contestState({
+    const teamUnset = contestFormBody(contestState({
       participationMode: 'team',
       plannedTeamBatchId: null,
     }));
@@ -625,10 +434,9 @@ describe('contest form body', () => {
 });
 
 describe('homework form body', () => {
-  it('turns off penalty rules when extension days are zero and converts personal minutes', async () => {
-    const api = await loadLegacyForms();
+  it('turns off penalty rules when extension days are zero and converts personal minutes', () => {
     const state = homeworkState();
-    const body = api.homeworkFormBody(state);
+    const body = homeworkFormBody(state);
     expect(body.get('penaltyRules')).toBe('{}');
     expect(body.get('contestDuration')).toBe('1.5');
     expect(body.get('operation')).toBe('update');
@@ -638,9 +446,8 @@ describe('homework form body', () => {
     expect(body.get('hidden')).toBe('false');
   });
 
-  it('writes penalty rules as yaml lines when late submission is allowed', async () => {
-    const api = await loadLegacyForms();
-    const body = api.homeworkFormBody(
+  it('writes penalty rules as yaml lines when late submission is allowed', () => {
+    const body = homeworkFormBody(
       homeworkState({
         extensionDays: 2,
         personalMinutes: null,
@@ -654,26 +461,23 @@ describe('homework form body', () => {
     expect(body.get('contestDuration')).toBe('');
   });
 
-  it('posts problem scores json only when scores are present', async () => {
-    const api = await loadLegacyForms();
-    const body = api.homeworkFormBody(homeworkState({ scores: { 3: 5, 4: 8 }, personalMinutes: 90 }));
+  it('posts problem scores json only when scores are present', () => {
+    const body = homeworkFormBody(homeworkState({ scores: { 3: 5, 4: 8 }, personalMinutes: 90 }));
     expect(JSON.parse(requiredParam(body, 'problemScores'))).toEqual({ 3: 5, 4: 8 });
   });
 
-  it('posts course chapter fields only for a course quiz', async () => {
-    const api = await loadLegacyForms();
-    const body = api.homeworkFormBody(homeworkState({ fromCourse: { courseId: COURSE_ID, chapterId: 2 } }));
+  it('posts course chapter fields only for a course quiz', () => {
+    const body = homeworkFormBody(homeworkState({ fromCourse: { courseId: COURSE_ID, chapterId: 2 } }));
     expect(body.get('fromCourse')).toBe(COURSE_ID);
     expect(body.get('chapter')).toBe('2');
   });
 
-  it('posts the legacy homework update fields without configured end dates, course links, or null scores', async () => {
-    const api = await loadLegacyForms();
+  it('posts the legacy homework update fields without configured end dates, course links, or null scores', () => {
     const state = homeworkState({ deadlineRevision: 0, deadlinePractice: false });
-    const body = api.homeworkFormBody(state);
+    const body = homeworkFormBody(state);
     expect(body.get('deadlinePractice')).toBe('false');
     expect(body.get('deadlineRevision')).toBe('0');
-    const old = api.homeworkFormBody(homeworkState());
+    const old = homeworkFormBody(homeworkState());
     expect(old.has('deadlineRevision')).toBe(false);
     expect(old.has('deadlinePractice')).toBe(false);
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/homework.ts'), 'HomeworkEditHandler').filter(
@@ -702,9 +506,8 @@ describe('homework form body', () => {
 });
 
 describe('practice form body', () => {
-  it('serializes stage ids and prerequisite ids into dag', async () => {
-    const api = await loadLegacyForms();
-    const body = api.practiceFormBody({
+  it('serializes stage ids and prerequisite ids into dag', () => {
+    const body = practiceFormBody({
       title: '入门练习',
       content: '正文',
       description: '简介',
@@ -730,9 +533,8 @@ describe('practice form body', () => {
     expect(body.has('operation')).toBe(false);
   });
 
-  it('keeps a sort rank above one until the pin switch is turned off', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parsePracticeSnapshot({
+  it('keeps a sort rank above one until the pin switch is turned off', () => {
+    const parsed = parsePracticeSnapshot({
       page_name: 'problem_set_edit',
       groups: [],
       audience: { public: true, groupIds: [] },
@@ -747,13 +549,12 @@ describe('practice form body', () => {
     });
     expect(parsed.state.pin).toBe(true);
     expect(parsed.state.pinRank).toBe(7);
-    expect(api.practiceFormBody(parsed.state).get('pin')).toBe('7');
-    expect(api.practiceFormBody({ ...parsed.state, pin: false }).get('pin')).toBe('0');
-    expect(api.practiceFormBody({ ...parsed.state, pin: true, pinRank: 0 }).get('pin')).toBe('1');
+    expect(practiceFormBody(parsed.state).get('pin')).toBe('7');
+    expect(practiceFormBody({ ...parsed.state, pin: false }).get('pin')).toBe('0');
+    expect(practiceFormBody({ ...parsed.state, pin: true, pinRank: 0 }).get('pin')).toBe('1');
   });
 
-  it('rejects a pin that is not a whole rank', async () => {
-    const api = await loadLegacyForms();
+  it('rejects a pin that is not a whole rank', () => {
     const raw = {
       page_name: 'problem_set_edit',
       groups: [],
@@ -766,16 +567,15 @@ describe('practice form body', () => {
         pin: 1.5,
       },
     };
-    expect(() => api.parsePracticeSnapshot(raw)).toThrow(TypeError);
-    expect(() => api.parsePracticeSnapshot({
+    expect(() => parsePracticeSnapshot(raw)).toThrow(TypeError);
+    expect(() => parsePracticeSnapshot({
       ...raw,
       tdoc: { ...raw.tdoc, pin: -3 },
     })).toThrow(TypeError);
   });
 
-  it('starts a new practice on one stage with no problems', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parsePracticeSnapshot({
+  it('starts a new practice on one stage with no problems', () => {
+    const parsed = parsePracticeSnapshot({
       page_name: 'problem_set_create',
       groups: [],
     });
@@ -790,10 +590,9 @@ describe('practice form body', () => {
 });
 
 describe('contest snapshot parser', () => {
-  it('rejects an edit payload that omits participationRevision', async () => {
-    const api = await loadLegacyForms();
+  it('rejects an edit payload that omits participationRevision', () => {
     const raw = editPayload(4);
-    const parsed = api.parseContestSnapshot(raw, 'acm');
+    const parsed = parseContestSnapshot(raw, 'acm');
     expect(parsed.tid).toBe(CONTEST_ID);
     expect(parsed.state.rule).toBe('exam');
     expect(parsed.state.participationRevision).toBe(4);
@@ -832,68 +631,61 @@ describe('contest snapshot parser', () => {
       { id: 'group-old', name: '旧班', archived: true },
     ]);
     const { participationRevision: _dropped, ...broken } = raw;
-    expect(() => api.parseContestSnapshot(broken)).toThrow(TypeError);
+    expect(() => parseContestSnapshot(broken)).toThrow(TypeError);
   });
 
-  it('accepts participation revision zero on an edit payload', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(editPayload(0));
+  it('accepts participation revision zero on an edit payload', () => {
+    const parsed = parseContestSnapshot(editPayload(0));
     expect(parsed.state.participationRevision).toBe(0);
   });
 
-  it('rejects a payload that is not an object', async () => {
-    const api = await loadLegacyForms();
-    expect(() => api.parseContestSnapshot(null)).toThrow(TypeError);
+  it('rejects a payload that is not an object', () => {
+    expect(() => parseContestSnapshot(null)).toThrow(TypeError);
   });
 
-  it('reads a string invite code when the document has no code fields', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(editPayload(4));
+  it('reads a string invite code when the document has no code fields', () => {
+    const parsed = parseContestSnapshot(editPayload(4));
     expect(parsed.tid).not.toBeNull();
     expect(parsed.state.code).toBe('abc123');
-    expect(api.contestFormBody(parsed.state).get('code')).toBe('abc123');
+    expect(contestFormBody(parsed.state).get('code')).toBe('abc123');
   });
 
-  it('reads the top-level invite code and ignores document code fields', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(editPayload(4, { _code: 'from-private', code: 'from-public' }));
+  it('reads the top-level invite code and ignores document code fields', () => {
+    const parsed = parseContestSnapshot(editPayload(4, { _code: 'from-private', code: 'from-public' }));
     expect(parsed.tid).toBe(CONTEST_ID);
     expect(parsed.state.code).toBe('abc123');
-    expect(api.contestFormBody(parsed.state).get('code')).toBe('abc123');
+    expect(contestFormBody(parsed.state).get('code')).toBe('abc123');
   });
 
-  it('rejects an edit snapshot without a string invite code', async () => {
-    const api = await loadLegacyForms();
+  it('rejects an edit snapshot without a string invite code', () => {
     const missing = editPayload(4);
     delete missing.inviteCode;
-    expect(thrownMessage(() => api.parseContestSnapshot(missing))).toBe('teach_payload_invalid:inviteCode');
-    expect(thrownMessage(() => api.parseContestSnapshot(editPayload(4, {}, 12)))).toBe('teach_payload_invalid:inviteCode');
-    const blank = api.parseContestSnapshot(editPayload(4, {}, ''));
+    expect(thrownMessage(() => parseContestSnapshot(missing))).toBe('teach_payload_invalid:inviteCode');
+    expect(thrownMessage(() => parseContestSnapshot(editPayload(4, {}, 12)))).toBe('teach_payload_invalid:inviteCode');
+    const blank = parseContestSnapshot(editPayload(4, {}, ''));
     expect(blank.state.code).toBe('');
-    expect(api.contestFormBody(blank.state).get('code')).toBe('');
+    expect(contestFormBody(blank.state).get('code')).toBe('');
   });
 
-  it('uses an empty invite code when a new contest omits it', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(createPayload(2, true), 'acm');
+  it('uses an empty invite code when a new contest omits it', () => {
+    const parsed = parseContestSnapshot(createPayload(2, true), 'acm');
     expect(parsed.tid).toBeNull();
     expect(parsed.state.code).toBe('');
     const named = createPayload(2, true);
     named.inviteCode = 'fresh-code';
-    expect(api.parseContestSnapshot(named, 'acm').state.code).toBe('fresh-code');
+    expect(parseContestSnapshot(named, 'acm').state.code).toBe('fresh-code');
   });
 
-  it('does not resubmit a finalized roster as a planned batch', async () => {
-    const api = await loadLegacyForms();
-    const finalized = api.parseContestSnapshot(
+  it('does not resubmit a finalized roster as a planned batch', () => {
+    const finalized = parseContestSnapshot(
       editPayload(4, { participationMode: 'team', teamBatchId: FINAL_BATCH_ID }),
     );
     expect(finalized.state.plannedTeamBatchId).toBeNull();
     expect(finalized.extras.teamBatchId).toBe(FINAL_BATCH_ID);
-    const finalizedBody = api.contestFormBody(finalized.state);
+    const finalizedBody = contestFormBody(finalized.state);
     expect(finalizedBody.has('plannedTeamBatchId')).toBe(false);
 
-    const both = api.parseContestSnapshot(
+    const both = parseContestSnapshot(
       editPayload(4, {
         participationMode: 'team',
         teamBatchId: FINAL_BATCH_ID,
@@ -902,12 +694,11 @@ describe('contest snapshot parser', () => {
     );
     expect(both.state.plannedTeamBatchId).toBe(PLANNED_BATCH_ID);
     expect(both.extras.teamBatchId).toBe(FINAL_BATCH_ID);
-    expect(api.contestFormBody(both.state).get('plannedTeamBatchId')).toBe(PLANNED_BATCH_ID);
+    expect(contestFormBody(both.state).get('plannedTeamBatchId')).toBe(PLANNED_BATCH_ID);
   });
 
-  it('uses exam create defaults and the returned window', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(createPayload(5, true), 'exam');
+  it('uses exam create defaults and the returned window', () => {
+    const parsed = parseContestSnapshot(createPayload(5, true), 'exam');
     const local = localDateAndTime(BEGIN_ISO);
     expect(parsed.tid).toBeNull();
     expect(parsed.state.rule).toBe('exam');
@@ -928,9 +719,8 @@ describe('contest snapshot parser', () => {
     expect(parsed.catalogs.schools).toEqual([]);
   });
 
-  it('uses the old acm create defaults, including rated', async () => {
-    const api = await loadLegacyForms();
-    const parsed = api.parseContestSnapshot(createPayload(2, true), 'acm');
+  it('uses the old acm create defaults, including rated', () => {
+    const parsed = parseContestSnapshot(createPayload(2, true), 'acm');
     expect(parsed.tid).toBeNull();
     expect(parsed.state.rule).toBe('acm');
     expect(parsed.state.windowHours).toBe(2);
@@ -948,23 +738,21 @@ describe('contest snapshot parser', () => {
 });
 
 describe('legacy edit paths', () => {
-  it('points contest, homework, and practice at the old edit endpoints', async () => {
-    const api = await loadLegacyForms();
+  it('points contest, homework, and practice at the old edit endpoints', () => {
     const rule = new URLSearchParams({ rule: 'oi' });
-    expect(api.legacyEditPath('exam', null)).toBe('/contest/create');
-    expect(api.legacyEditPath('acm', CONTEST_ID)).toBe(`/contest/${CONTEST_ID}/edit`);
-    expect(api.legacyEditPath('oi', null, rule)).toBe('/contest/create?rule=oi');
-    expect(api.legacyEditPath('homework', null)).toBe('/homework/create');
-    expect(api.legacyEditPath('homework', CONTEST_ID)).toBe(`/homework/${CONTEST_ID}/edit`);
-    expect(api.legacyEditPath('practice', null)).toBe('/problem-sets/create');
-    expect(api.legacyEditPath('practice', CONTEST_ID)).toBe(`/problem-sets/${CONTEST_ID}/edit`);
+    expect(legacyEditPath('exam', null)).toBe('/contest/create');
+    expect(legacyEditPath('acm', CONTEST_ID)).toBe(`/contest/${CONTEST_ID}/edit`);
+    expect(legacyEditPath('oi', null, rule)).toBe('/contest/create?rule=oi');
+    expect(legacyEditPath('homework', null)).toBe('/homework/create');
+    expect(legacyEditPath('homework', CONTEST_ID)).toBe(`/homework/${CONTEST_ID}/edit`);
+    expect(legacyEditPath('practice', null)).toBe('/problem-sets/create');
+    expect(legacyEditPath('practice', CONTEST_ID)).toBe(`/problem-sets/${CONTEST_ID}/edit`);
   });
 });
 
 describe('homework penalty defaults', () => {
-  it('copies the homework editor default penalty rows', async () => {
-    const api = await loadLegacyForms();
-    expect(api.DEFAULT_PENALTY_RULES).toEqual([
+  it('copies the homework editor default penalty rows', () => {
+    expect(DEFAULT_PENALTY_RULES).toEqual([
       { hours: 1, coefficient: 0.9 },
       { hours: 3, coefficient: 0.8 },
       { hours: 12, coefficient: 0.75 },

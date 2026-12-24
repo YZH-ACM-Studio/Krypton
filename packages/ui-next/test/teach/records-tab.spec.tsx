@@ -1,18 +1,14 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { TeachTab } from '@hydrooj/common';
-import { Component, type ComponentType, type ReactNode } from 'react';
+import { Component, type ReactNode } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { paperFromPayload, paperNumbering } from '../../src/pages/teach/paper.ts';
-import type { TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { paperFromPayload, paperNumbering } from '@/pages/teach/paper';
+import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { RecordsTab } from '@/pages/teach/tabs/records';
 
-// A static import fails collection while the records tab is absent.
-const pageLoaders = import.meta.glob('../../src/pages/teach/tabs/records.tsx');
-
-const RECORDS_SOURCE = 'src/pages/teach/tabs/records.tsx';
 const TID = '64b7c3a2e4b0f96d1a2c3d4e';
 const SERVER = Date.parse('2020-01-15T12:00:00.000Z');
 const TODAY_MS = Date.parse('2020-01-15T12:00:07.000Z');
@@ -56,11 +52,6 @@ interface RecordDoc {
 interface SeenRequest {
   url: URL;
   init: RequestInit | undefined;
-}
-
-interface RecordsTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
 }
 
 class RecordFailureBoundary extends Component<{ children: ReactNode }, FailureState> {
@@ -365,36 +356,6 @@ function expectGetJson(request: SeenRequest) {
   expect(new Headers(init.headers).get('Accept')).toBe('application/json');
 }
 
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(RECORDS_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-function readExport(imported: object, key: string): unknown {
-  if (!(key in imported)) return undefined;
-  return Reflect.get(imported, key) as unknown;
-}
-
-async function loadRecordsTab(): Promise<ComponentType<RecordsTabProps>> {
-  const load = pageLoader();
-  expect(typeof load, RECORDS_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${RECORDS_SOURCE} must exist`);
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('records tab module must be an object');
-  const component = readExport(imported, 'RecordsTab');
-  expect(typeof component, 'RecordsTab').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('RecordsTab must be a function');
-  return component as ComponentType<RecordsTabProps>;
-}
-
 function installFetch(respond: (url: URL) => Response): FetchMock {
   const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
     (input) => Promise.resolve(respond(requestUrl(input))),
@@ -416,8 +377,7 @@ function installRecords(options?: { participants?: 'fail' | Record<string, unkno
   });
 }
 
-async function renderRecords(boundary = false): Promise<void> {
-  const RecordsTab = await loadRecordsTab();
+function renderRecords(boundary = false): void {
   const tab = <RecordsTab payload={workbench()} onNavigateTab={vi.fn()} />;
   render(
     <BootstrapProvider bootstrap={pageBootstrap()}>
@@ -485,7 +445,7 @@ describe('records tab', () => {
     window.history.replaceState(null, '', `/teach/homework/${TID}?tab=records&uidOrName=学生甲&pid=${FIRST_DOC}&status=1&lang=cc.cc17&from=2026-10-01&to=2026-10-31&page=2`);
     const user = userEvent.setup();
     const fetchMock = installRecords();
-    await renderRecords();
+    renderRecords();
     await waitFor(() => expect(recordRequests(fetchMock).length).toBeGreaterThan(0));
     const first = recordRequests(fetchMock)[0].url.searchParams;
     for (const [key, value] of Object.entries({ page: '2', uidOrName: '学生甲', pid: String(FIRST_DOC), status: '1', lang: 'cc.cc17', from: '2026-10-01', to: '2026-10-31' })) {
@@ -505,7 +465,7 @@ describe('records tab', () => {
   it('requests the first page, then the selected problem by doc id', async () => {
     const user = userEvent.setup();
     const fetchMock = installRecords();
-    await renderRecords();
+    renderRecords();
 
     await waitFor(() => {
       expect(recordRequests(fetchMock).some((request) => request.url.search === `?tid=${TID}&page=1`)).toBe(true);
@@ -531,7 +491,7 @@ describe('records tab', () => {
 
   it('shows a student id and name, or the username when there is no identity', async () => {
     const fetchMock = installRecords();
-    await renderRecords();
+    renderRecords();
 
     await waitFor(() => {
       expect(screen.getAllByText(KNOWN_NAME).length).toBeGreaterThan(0);
@@ -601,7 +561,7 @@ describe('records tab', () => {
         }])
         : recordResponse(pageOneRows())),
     });
-    await renderRecords();
+    renderRecords();
 
     await waitFor(() => {
       expect(screen.getAllByText(KNOWN_NAME).length).toBeGreaterThan(0);
@@ -634,7 +594,7 @@ describe('records tab', () => {
 
   it('disables the next page and shows the empty state when the page is empty', async () => {
     const fetchMock = installRecords({ record: () => recordResponse([]) });
-    await renderRecords();
+    renderRecords();
 
     await waitFor(() => {
       expect(screen.getByText(EMPTY_TITLE)).toBeInTheDocument();
@@ -656,7 +616,7 @@ describe('records tab', () => {
   it('applies the result filter and the username only after enter, then refreshes', async () => {
     const user = userEvent.setup();
     const fetchMock = installRecords();
-    await renderRecords();
+    renderRecords();
     await waitFor(() => {
       expect(screen.getAllByText(KNOWN_NAME).length).toBeGreaterThan(0);
     });
@@ -689,7 +649,7 @@ describe('records tab', () => {
 
   it('shows the participant error above the table and falls back to usernames', async () => {
     installRecords({ participants: 'fail' });
-    await renderRecords();
+    renderRecords();
 
     await waitFor(() => {
       expect(screen.getAllByText(KNOWN_UNAME).length).toBeGreaterThan(0);
@@ -721,7 +681,7 @@ describe('records tab', () => {
         },
       }),
     });
-    await renderRecords(true);
+    renderRecords(true);
 
     await waitFor(() => {
       expect(document.querySelector('[data-slot="data-table"]')).toBeInstanceOf(HTMLElement);
@@ -741,7 +701,7 @@ describe('records tab', () => {
         },
       }),
     });
-    await renderRecords(true);
+    renderRecords(true);
     expect(await screen.findByRole('alert')).toHaveTextContent('record_list_invalid:record.rdocs[0].problem.pid');
     expect(document.querySelector('[data-slot="data-table"]')).toBeNull();
   });
@@ -760,7 +720,7 @@ describe('records tab', () => {
         udict: { [String(KNOWN_UID)]: { _id: KNOWN_UID, uname: 'partialuser' } },
       }),
     });
-    await renderRecords(true);
+    renderRecords(true);
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toBeInTheDocument();
@@ -784,7 +744,7 @@ describe('records tab', () => {
         pdict: { [String(FIRST_DOC)]: problemSummary(FIRST_DOC) },
       }),
     });
-    await renderRecords(true);
+    renderRecords(true);
 
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull();

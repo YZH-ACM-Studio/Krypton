@@ -1,20 +1,29 @@
-import type { TeachTab, TeachType } from '@hydrooj/common';
+import type { TeachType } from '@hydrooj/common';
 import {
   cleanup, render, screen, waitFor, within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import {
   describe, expect, it, vi,
 } from 'vitest';
-import { DialogHost } from '../../src/components/ui/dialog.tsx';
-import { toast } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { DialogHost } from '@/components/ui/dialog';
+import { toast } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import {
+  CollaboratorsPanel,
+  countChangedKeys,
+  DangerPanel,
+  LegacySnapshotProvider,
+  SaveBar,
+  SharePanel,
+  SwitchRow,
+  useLegacySnapshot,
+  useWorkbenchDirty,
+  WorkbenchDirtyProvider,
+  type AnyLegacySnapshot,
+} from '@/pages/teach/settings-kit';
 
-// A static import fails collection while settings-kit.tsx is absent.
-const kitLoaders = import.meta.glob('../../src/pages/teach/settings-kit.tsx');
-
-const KIT_SOURCE = 'src/pages/teach/settings-kit.tsx';
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d4f';
 const EDIT_PATH = `/problem-sets/${PRACTICE_ID}/edit`;
 const SHARE_PATH = `/teach/practice/${PRACTICE_ID}/share`;
@@ -54,79 +63,6 @@ const FRESH_HIDDEN: Record<string, unknown> = {
   title: '新的隐藏题',
 };
 
-interface SnapshotValue {
-  tid: string | null;
-  state: { title?: string };
-}
-
-type AnyLegacySnapshot =
-  | { kind: 'contest'; value: SnapshotValue }
-  | { kind: 'homework'; value: SnapshotValue }
-  | { kind: 'practice'; value: SnapshotValue };
-
-interface LegacySnapshotController {
-  status: 'loading' | 'ready' | 'error';
-  snapshot: AnyLegacySnapshot | null;
-  error: string | null;
-  reload: () => Promise<void>;
-  save: (build: (latest: AnyLegacySnapshot) => URLSearchParams) => Promise<void>;
-}
-
-interface DirtyController {
-  dirtyTabs: ReadonlySet<TeachTab>;
-  setTabDirty: (tab: TeachTab, dirty: boolean) => void;
-}
-
-interface SaveBarProps {
-  dirtyCount: number;
-  saving: boolean;
-  onSave: () => void;
-  onDiscard: () => void;
-}
-
-interface SwitchRowProps {
-  id: string;
-  label: string;
-  description?: ReactNode;
-  checked: boolean;
-  onCheckedChange: (next: boolean) => void;
-  disabled?: boolean;
-  disabledReason?: string | null;
-}
-
-interface CollaboratorsPanelProps {
-  noun: string;
-  value: number[];
-  onChange: (next: number[]) => void;
-}
-
-interface SharePanelProps {
-  type: TeachType;
-  id: string;
-  canShare: boolean;
-}
-
-interface DangerPanelProps {
-  type: TeachType;
-  id: string;
-  title: string;
-  noun: string;
-  canDelete: boolean;
-}
-
-interface SettingsKit {
-  LegacySnapshotProvider: ComponentType<{ type: TeachType; id: string; children: ReactNode }>;
-  useLegacySnapshot: () => LegacySnapshotController;
-  WorkbenchDirtyProvider: ComponentType<{ children: ReactNode }>;
-  useWorkbenchDirty: () => DirtyController;
-  SaveBar: ComponentType<SaveBarProps>;
-  SwitchRow: ComponentType<SwitchRowProps>;
-  countChangedKeys: (base: Record<string, unknown>, draft: Record<string, unknown>, keys: readonly string[]) => number;
-  CollaboratorsPanel: ComponentType<CollaboratorsPanelProps>;
-  SharePanel: ComponentType<SharePanelProps>;
-  DangerPanel: ComponentType<DangerPanelProps>;
-}
-
 interface RecordedCall {
   method: string;
   pathname: string;
@@ -140,50 +76,6 @@ interface RoutedCall {
 }
 
 type SaveResult = { ok: true } | { ok: false; message: string };
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function kitLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(kitLoaders)) {
-    if (key.endsWith(KIT_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadKit(): Promise<SettingsKit> {
-  const load = kitLoader();
-  expect(typeof load, KIT_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${KIT_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('settings kit module must be an object');
-  return {
-    LegacySnapshotProvider: asComponent(readField(imported, 'LegacySnapshotProvider'), 'LegacySnapshotProvider'),
-    useLegacySnapshot: asFunction(readField(imported, 'useLegacySnapshot'), 'useLegacySnapshot'),
-    WorkbenchDirtyProvider: asComponent(readField(imported, 'WorkbenchDirtyProvider'), 'WorkbenchDirtyProvider'),
-    useWorkbenchDirty: asFunction(readField(imported, 'useWorkbenchDirty'), 'useWorkbenchDirty'),
-    SaveBar: asComponent(readField(imported, 'SaveBar'), 'SaveBar'),
-    SwitchRow: asComponent(readField(imported, 'SwitchRow'), 'SwitchRow'),
-    countChangedKeys: asFunction(readField(imported, 'countChangedKeys'), 'countChangedKeys'),
-    CollaboratorsPanel: asComponent(readField(imported, 'CollaboratorsPanel'), 'CollaboratorsPanel'),
-    SharePanel: asComponent(readField(imported, 'SharePanel'), 'SharePanel'),
-    DangerPanel: asComponent(readField(imported, 'DangerPanel'), 'DangerPanel'),
-  };
-}
 
 function requestUrl(input: RequestInfo | URL): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -390,15 +282,13 @@ function withDialog(children: ReactNode) {
 }
 
 function SnapshotProbe({
-  useSnapshot,
   build,
   onDone,
 }: {
-  useSnapshot: SettingsKit['useLegacySnapshot'];
   build: (latest: AnyLegacySnapshot) => URLSearchParams;
   onDone: (result: SaveResult) => void;
 }) {
-  const snapshot = useSnapshot();
+  const snapshot = useLegacySnapshot();
   return (
     <>
       <p data-testid="snapshot-state">{`${snapshot.status}:${titleOf(snapshot.snapshot)}`}</p>
@@ -419,8 +309,8 @@ function SnapshotProbe({
   );
 }
 
-function DirtyProbe({ useDirty }: { useDirty: SettingsKit['useWorkbenchDirty'] }) {
-  const dirty = useDirty();
+function DirtyProbe() {
+  const dirty = useWorkbenchDirty();
   const names = [...dirty.dirtyTabs].sort().join(',');
   return (
     <>
@@ -443,7 +333,6 @@ function openDeferred(): { promise: Promise<SaveResult>; settle: (result: SaveRe
 }
 
 async function renderSnapshot(
-  kit: SettingsKit,
   titles: string[],
   post: () => Response,
 ): Promise<{ calls: RecordedCall[]; seen: string[]; done: Promise<SaveResult> }> {
@@ -467,9 +356,9 @@ async function renderSnapshot(
     return body;
   };
   render(
-    <kit.LegacySnapshotProvider type="practice" id={PRACTICE_ID}>
-      <SnapshotProbe useSnapshot={kit.useLegacySnapshot} build={build} onDone={gate.settle} />
-    </kit.LegacySnapshotProvider>,
+    <LegacySnapshotProvider type="practice" id={PRACTICE_ID}>
+      <SnapshotProbe build={build} onDone={gate.settle} />
+    </LegacySnapshotProvider>,
   );
   await waitFor(() => {
     expect(screen.getByTestId('snapshot-state').textContent).toBe('ready:mount-title');
@@ -480,9 +369,7 @@ async function renderSnapshot(
 describe('legacy snapshot save', () => {
   it('posts the body built from the snapshot read after mount and before the post', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const { calls, seen, done } = await renderSnapshot(
-      kit,
       ['mount-title', 'fresh-title', 'saved-title'],
       () => jsonResponse({ ok: true }),
     );
@@ -509,9 +396,7 @@ describe('legacy snapshot save', () => {
 
   it('throws the server sentence when the save post is rejected', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const { calls, done } = await renderSnapshot(
-      kit,
       ['mount-title', 'fresh-title'],
       () => hydroError(SERVER_MESSAGE, 400),
     );
@@ -527,9 +412,7 @@ describe('legacy snapshot save', () => {
 
   it('keeps the saved snapshot when the refresh after a successful post fails', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const { done } = await renderSnapshot(
-      kit,
       ['mount-title', 'fresh-title'],
       () => jsonResponse({ ok: true }),
     );
@@ -545,7 +428,6 @@ describe('legacy snapshot save', () => {
 describe('share panel', () => {
   it('asks to share two own hidden problems and posts both ids', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const calls = installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) {
         return jsonResponse(sharePayload({ ownHiddenUnshared: OWN_HIDDEN }));
@@ -555,7 +437,7 @@ describe('share panel', () => {
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
 
     expect(await screen.findByRole('heading', { name: '学校内共享' })).toBeTruthy();
     expect(screen.getByText(SHARE_PANEL_DESCRIPTION)).toBeTruthy();
@@ -587,7 +469,6 @@ describe('share panel', () => {
 
   it('reloads hidden problems after a rejected share confirmation and posts the new ids', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     let reads = 0;
     const calls = installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) {
@@ -601,7 +482,7 @@ describe('share panel', () => {
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
     const dialog = await screen.findByRole('dialog', { name: OWN_DIALOG_TITLE });
     await user.click(within(dialog).getByRole('button', { name: '一并共享并开启' }));
@@ -641,7 +522,6 @@ describe('share panel', () => {
 
   it('does not post sharing when another teacher owns an unshared hidden problem', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     let shareGetCount = 0;
     const calls = installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) {
@@ -654,7 +534,7 @@ describe('share panel', () => {
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
 
     const dialog = await screen.findByRole('dialog', { name: OTHERS_TITLE });
@@ -679,7 +559,6 @@ describe('share panel', () => {
 
   it('posts shared true directly when nothing blocks sharing', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const pending: { release: ((response: Response) => void) | null } = { release: null };
     const calls = installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) return jsonResponse(sharePayload());
@@ -690,7 +569,7 @@ describe('share panel', () => {
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
 
     await waitFor(() => {
@@ -712,14 +591,13 @@ describe('share panel', () => {
 
   it('closes the own-problem dialog without posting when the teacher cancels', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const calls = installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) {
         return jsonResponse(sharePayload({ ownHiddenUnshared: OWN_HIDDEN }));
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
     const dialog = await screen.findByRole('dialog', { name: OWN_DIALOG_TITLE });
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
@@ -732,7 +610,6 @@ describe('share panel', () => {
 
   it('stops sharing with a toast and restores the switch when the post fails', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     const success = vi.spyOn(toast, 'success');
     const calls = installFetch(({ method, url, body }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) {
@@ -745,7 +622,7 @@ describe('share panel', () => {
       }
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     const toggle = await screen.findByRole('switch', { name: SHARE_LABEL });
     await waitFor(() => {
       expect(toggle).toBeChecked();
@@ -767,7 +644,7 @@ describe('share panel', () => {
       if (method === 'POST' && url.pathname === SHARE_PATH) return hydroError(SHARE_REJECTED, 400);
       return hydroError('不该请求这个地址。', 404);
     });
-    render(withDialog(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
     await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(SHARE_REJECTED);
@@ -779,12 +656,11 @@ describe('share panel', () => {
   });
 
   it('disables sharing for someone who is not the owner', async () => {
-    const kit = await loadKit();
     installFetch(({ method, url }) => {
       if (method === 'GET' && url.pathname === SHARE_PATH) return jsonResponse(sharePayload({ canShare: false }));
       return hydroError('不该请求这个地址。', 404);
     });
-    render(<kit.SharePanel type="practice" id={PRACTICE_ID} canShare={false} />);
+    render(<SharePanel type="practice" id={PRACTICE_ID} canShare={false} />);
     const toggle = await screen.findByRole('switch', { name: SHARE_LABEL });
     expect(toggle).toBeDisabled();
     expect(screen.getByText(SHARE_LABEL)).toBeTruthy();
@@ -795,7 +671,6 @@ describe('share panel', () => {
 
 describe('danger panel', () => {
   async function confirmDelete(
-    kit: SettingsKit,
     type: TeachType,
     pathname: string,
     title: string,
@@ -807,7 +682,7 @@ describe('danger panel', () => {
       return hydroError('不该请求这个地址。', 404);
     });
     render(withDialog(
-      <kit.DangerPanel type={type} id={PRACTICE_ID} title={title} noun={noun} canDelete />,
+      <DangerPanel type={type} id={PRACTICE_ID} title={title} noun={noun} canDelete />,
     ));
     expect(screen.getByRole('heading', { name: '危险操作' })).toBeTruthy();
     expect(screen.getByText(`删除这个${noun}`)).toBeTruthy();
@@ -828,14 +703,13 @@ describe('danger panel', () => {
   }
 
   it.each(['', '/d/physics'])('deletes and returns to the teach list within "%s"', async (prefix) => {
-    const kit = await loadKit();
     const assign = vi.fn();
     window.history.replaceState(null, '', `${prefix}/teach/practice/${PRACTICE_ID}`);
     vi.stubGlobal('location', { pathname: window.location.pathname, assign });
     try {
-      await confirmDelete(kit, 'practice', `${prefix}/problem-sets/${PRACTICE_ID}`, '链表练习', '练习');
-      await confirmDelete(kit, 'homework', `${prefix}/homework/${PRACTICE_ID}/edit`, '一次函数', '作业');
-      await confirmDelete(kit, 'exam', `${prefix}/contest/${PRACTICE_ID}/edit`, '期末考试', '考试');
+      await confirmDelete('practice', `${prefix}/problem-sets/${PRACTICE_ID}`, '链表练习', '练习');
+      await confirmDelete('homework', `${prefix}/homework/${PRACTICE_ID}/edit`, '一次函数', '作业');
+      await confirmDelete('exam', `${prefix}/contest/${PRACTICE_ID}/edit`, '期末考试', '考试');
       await waitFor(() => expect(assign).toHaveBeenCalledTimes(3));
       for (const [url] of assign.mock.calls) expect(url).toBe(`${prefix}/teach`);
     } finally {
@@ -844,10 +718,9 @@ describe('danger panel', () => {
     }
   });
 
-  it('does not render the danger panel when the teacher cannot delete', async () => {
-    const kit = await loadKit();
+  it('does not render the danger panel when the teacher cannot delete', () => {
     const { container } = render(
-      <kit.DangerPanel type="practice" id={PRACTICE_ID} title="链表练习" noun="练习" canDelete={false} />,
+      <DangerPanel type="practice" id={PRACTICE_ID} title="链表练习" noun="练习" canDelete={false} />,
     );
     expect(container).toBeEmptyDOMElement();
     expect(screen.queryByRole('heading', { name: '危险操作' })).toBeNull();
@@ -857,11 +730,10 @@ describe('danger panel', () => {
 
 describe('save bar and switch row', () => {
   it('hides the save bar when nothing is dirty and shows it while saving', async () => {
-    const kit = await loadKit();
     const onSave = vi.fn<() => void>();
     const onDiscard = vi.fn<() => void>();
     const hidden = render(
-      <kit.SaveBar dirtyCount={0} saving={false} onSave={onSave} onDiscard={onDiscard} />,
+      <SaveBar dirtyCount={0} saving={false} onSave={onSave} onDiscard={onDiscard} />,
     );
     expect(hidden.container).toBeEmptyDOMElement();
     expect(screen.queryByRole('status')).toBeNull();
@@ -870,7 +742,7 @@ describe('save bar and switch row', () => {
 
     const user = userEvent.setup();
     const shown = render(
-      <kit.SaveBar dirtyCount={2} saving={false} onSave={onSave} onDiscard={onDiscard} />,
+      <SaveBar dirtyCount={2} saving={false} onSave={onSave} onDiscard={onDiscard} />,
     );
     const status = screen.getByRole('status');
     expect(status.textContent).toContain('2 项修改未保存');
@@ -884,19 +756,18 @@ describe('save bar and switch row', () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     shown.unmount();
 
-    render(<kit.SaveBar dirtyCount={1} saving onSave={onSave} onDiscard={onDiscard} />);
+    render(<SaveBar dirtyCount={1} saving onSave={onSave} onDiscard={onDiscard} />);
     const busy = screen.getByRole('button', { name: '保存' });
     expect(busy).toBeDisabled();
     expect(busy.querySelector('svg')).not.toBeNull();
     expect(screen.getByRole('status').textContent).toContain('1 项修改未保存');
   });
 
-  it('keeps the switch label when the row is disabled', async () => {
-    const kit = await loadKit();
+  it('keeps the switch label when the row is disabled', () => {
     const onCheckedChange = vi.fn<(next: boolean) => void>();
     render(
       <>
-        <kit.SwitchRow
+        <SwitchRow
           id="share-off"
           label={SHARE_LABEL}
           description={SHARE_OFF}
@@ -905,7 +776,7 @@ describe('save bar and switch row', () => {
           disabled
           disabledReason={SHARE_DISABLED}
         />
-        <kit.SwitchRow
+        <SwitchRow
           id="share-on"
           label={SHARE_LABEL}
           description={SHARE_ON}
@@ -938,7 +809,6 @@ describe('save bar and switch row', () => {
 
 describe('collaborators and dirty tabs', () => {
   it('shows collaborator names and falls back to uid when lookup fails', async () => {
-    const kit = await loadKit();
     installFetch(({ method, url }) => {
       if (method === 'POST' && url.pathname === '/d/system/api/users') {
         return jsonResponse([{ _id: 7, uname: 'wang', displayName: '王老师' }]);
@@ -947,7 +817,7 @@ describe('collaborators and dirty tabs', () => {
     });
     const loaded = render(
       <BootstrapProvider bootstrap={pageBootstrap()}>
-        <kit.CollaboratorsPanel noun="作业" value={[7]} onChange={vi.fn()} />
+        <CollaboratorsPanel noun="作业" value={[7]} onChange={vi.fn()} />
       </BootstrapProvider>,
     );
     expect(screen.getByRole('heading', { name: '协作者' })).toBeTruthy();
@@ -958,7 +828,7 @@ describe('collaborators and dirty tabs', () => {
     installFetch(() => hydroError('用户资料加载失败', 500));
     render(
       <BootstrapProvider bootstrap={pageBootstrap()}>
-        <kit.CollaboratorsPanel noun="作业" value={[7]} onChange={vi.fn()} />
+        <CollaboratorsPanel noun="作业" value={[7]} onChange={vi.fn()} />
       </BootstrapProvider>,
     );
     expect(await screen.findByText('UID 7')).toBeTruthy();
@@ -967,11 +837,10 @@ describe('collaborators and dirty tabs', () => {
 
   it('records which tabs are dirty and counts changed keys by json text', async () => {
     const user = userEvent.setup();
-    const kit = await loadKit();
     render(
-      <kit.WorkbenchDirtyProvider>
-        <DirtyProbe useDirty={kit.useWorkbenchDirty} />
-      </kit.WorkbenchDirtyProvider>,
+      <WorkbenchDirtyProvider>
+        <DirtyProbe />
+      </WorkbenchDirtyProvider>,
     );
     expect(screen.getByTestId('dirty-tabs').textContent).toBe('');
     await user.click(screen.getByRole('button', { name: '标设置' }));
@@ -984,14 +853,13 @@ describe('collaborators and dirty tabs', () => {
     const base: Record<string, unknown> = { title: '甲', hours: 1, tags: ['a', 'b'], vigil: { hosts: 'a', ports: '1' } };
     const same: Record<string, unknown> = { title: '甲', hours: 1, tags: ['a', 'b'], vigil: { hosts: 'a', ports: '1' } };
     const draft: Record<string, unknown> = { title: '乙', hours: 1, tags: ['b', 'a'], vigil: { ports: '1', hosts: 'a' } };
-    expect(kit.countChangedKeys(base, same, ['title', 'hours', 'tags', 'vigil'])).toBe(0);
-    expect(kit.countChangedKeys(base, draft, ['title', 'hours', 'tags', 'vigil'])).toBe(3);
-    expect(kit.countChangedKeys(base, draft, ['hours'])).toBe(0);
+    expect(countChangedKeys(base, same, ['title', 'hours', 'tags', 'vigil'])).toBe(0);
+    expect(countChangedKeys(base, draft, ['title', 'hours', 'tags', 'vigil'])).toBe(3);
+    expect(countChangedKeys(base, draft, ['hours'])).toBe(0);
   });
 });
 
 it('serializes simultaneous settings saves and builds the second from the first saved result', async () => {
-  const kit = await loadKit();
   let title = 'mount-title';
   const seen: string[] = [];
   const calls = installFetch(({ method, url, body }) => {
@@ -1002,15 +870,15 @@ it('serializes simultaneous settings saves and builds the second from the first 
     }
     throw new Error('Unexpected request');
   });
-  let controller: LegacySnapshotController | null = null;
+  let controller: ReturnType<typeof useLegacySnapshot> | null = null;
   function Probe() {
-    controller = kit.useLegacySnapshot();
+    controller = useLegacySnapshot();
     return <p>{controller.status}</p>;
   }
-  render(<kit.LegacySnapshotProvider type="practice" id={PRACTICE_ID}><Probe /></kit.LegacySnapshotProvider>);
+  render(<LegacySnapshotProvider type="practice" id={PRACTICE_ID}><Probe /></LegacySnapshotProvider>);
   await screen.findByText('ready');
   if (!controller) throw new Error('Snapshot not mounted');
-  const api = controller as LegacySnapshotController;
+  const api = controller as ReturnType<typeof useLegacySnapshot>;
   await Promise.all([
     api.save((latest) => { seen.push(titleOf(latest)); return new URLSearchParams({ title: 'first' }); }),
     api.save((latest) => { seen.push(titleOf(latest)); return new URLSearchParams({ title: 'second' }); }),

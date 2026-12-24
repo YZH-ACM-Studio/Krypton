@@ -1,18 +1,16 @@
-// grades-load.ts is the new module and may be absent until the export lands.
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { GradesTab } from '../../src/pages/teach/tabs/grades.tsx';
-import type { GradeColumn, GradeRow } from '../../src/pages/teach/grades-model.ts';
-import type { TeachPaper, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-
-const gradeLoaders = import.meta.glob('../../src/pages/teach/grades-load.ts');
-const GRADES_LOAD_SOURCE = 'src/pages/teach/grades-load.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import type { XlsxSheet } from '@/lib/xlsx';
+import { gradesSheet, loadGrades } from '@/pages/teach/grades-load';
+import type { GradeColumn, GradeRow } from '@/pages/teach/grades-model';
+import type { TeachPaper, TeachWorkbenchPayload } from '@/pages/teach/model';
+import { GradesTab } from '@/pages/teach/tabs/grades';
 
 const downloadBlob = vi.hoisted(() => vi.fn<(filename: string, blob: Blob) => void>());
-const buildXlsx = vi.hoisted(() => vi.fn<(sheets: readonly unknown[]) => Promise<Blob>>());
+const buildXlsx = vi.hoisted(() => vi.fn<(sheets: readonly XlsxSheet[]) => Promise<Blob>>());
 
 vi.mock('@/lib/download-zip', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/download-zip')>();
@@ -33,66 +31,6 @@ const DASH = '\u2014';
 const HOMEWORK_TITLE = '循环作业';
 
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-type SheetCell = string | number | null;
-type GradesSheet = (title: string, columns: GradeColumn[], rows: GradeRow[]) => unknown;
-
-interface BuiltSheet {
-  name: string;
-  rows: SheetCell[][];
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-function gradesSheetOf(value: unknown): GradesSheet {
-  if (typeof value !== 'function') throw new TypeError('gradesSheet must be a function');
-  return value as GradesSheet;
-}
-
-function cellValue(value: unknown, where: string): SheetCell {
-  if (value === null || typeof value === 'string' || typeof value === 'number') return value;
-  throw new TypeError(`${where} must be text, a number, or null`);
-}
-
-function readSheet(value: unknown): BuiltSheet {
-  if (typeof value !== 'object' || value === null) throw new TypeError('grades sheet is missing');
-  const name = Reflect.get(value, 'name');
-  const rows = Reflect.get(value, 'rows');
-  if (typeof name !== 'string') throw new TypeError('grades sheet name is missing');
-  if (!Array.isArray(rows)) throw new TypeError('grades sheet rows are missing');
-  return {
-    name,
-    rows: rows.map((row, rowIndex) => {
-      if (!Array.isArray(row)) throw new TypeError(`grades sheet row ${rowIndex + 1} is not an array`);
-      return row.map((cell, columnIndex) => cellValue(cell, `grades sheet row ${rowIndex + 1} column ${columnIndex + 1}`));
-    }),
-  };
-}
-
-function readBuiltSheets(value: unknown): BuiltSheet[] {
-  if (!Array.isArray(value)) throw new TypeError('buildXlsx expected a list of sheets');
-  return value.map((sheet) => readSheet(sheet));
-}
 
 function requestUrl(input: unknown): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -588,7 +526,8 @@ describe('teach grades excel export', () => {
     await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
     expect(downloadBlob).toHaveBeenCalledWith(`${HOMEWORK_TITLE}-成绩.xlsx`, blob);
     expect(buildXlsx).toHaveBeenCalledTimes(1);
-    const sheets = readBuiltSheets(buildXlsx.mock.calls[0]?.[0]);
+    const sheets = buildXlsx.mock.calls[0]?.[0];
+    if (!sheets) throw new TypeError('buildXlsx expected a list of sheets');
     expect(sheets).toHaveLength(1);
     const sheet = sheets[0];
     if (!sheet) throw new TypeError('missing grades sheet');
@@ -644,10 +583,8 @@ describe('teach grades excel export', () => {
     expectNoExcelButton();
   });
 
-  it('exports numeric scores and text identifiers', async () => {
-    const imported = await loadModule(gradeLoaders, GRADES_LOAD_SOURCE);
-    expect(typeof readField(imported, 'loadGrades'), 'loadGrades').toBe('function');
-    const gradesSheet = gradesSheetOf(readField(imported, 'gradesSheet'));
+  it('exports numeric scores and text identifiers', () => {
+    expect(typeof loadGrades, 'loadGrades').toBe('function');
     const columns: GradeColumn[] = [
       { key: 'studentId', header: '学号', align: 'left' },
       { key: 'name', header: '姓名', align: 'left' },
@@ -694,7 +631,7 @@ describe('teach grades excel export', () => {
       }),
     ];
 
-    const sheet = readSheet(gradesSheet('期中整卷', columns, rows));
+    const sheet = gradesSheet('期中整卷', columns, rows);
     expect(sheet.rows[0]).toEqual(columns.map((column) => column.header));
     expect(sheet).toEqual({
       name: '期中整卷',
@@ -707,9 +644,7 @@ describe('teach grades excel export', () => {
     });
   });
 
-  it('drops characters excel forbids from the grades sheet name', async () => {
-    const imported = await loadModule(gradeLoaders, GRADES_LOAD_SOURCE);
-    const gradesSheet = gradesSheetOf(readField(imported, 'gradesSheet'));
+  it('drops characters excel forbids from the grades sheet name', () => {
     const columns: GradeColumn[] = [{ key: 'total', header: '总分', align: 'right' }];
     const rows = [
       gradeRow({
@@ -719,7 +654,7 @@ describe('teach grades excel export', () => {
         cells: { total: '95' },
       }),
     ];
-    const sheet = readSheet(gradesSheet('第一章：循环/数组[期中]', columns, rows));
+    const sheet = gradesSheet('第一章：循环/数组[期中]', columns, rows);
     expect(sheet.name).toBe('第一章循环数组期中');
     expect(sheet.rows).toEqual([['总分'], [95]]);
   });

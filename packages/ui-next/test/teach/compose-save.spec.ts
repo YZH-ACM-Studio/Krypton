@@ -1,10 +1,10 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/teach/compose/save.ts is absent.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDraftConfig, type ProblemKind, type TeachType } from '@hydrooj/common';
-import { parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '../../src/pages/teach/legacy-forms';
-import { paperFromPayload, paperIssues, paperQuotas, paperScores } from '../../src/pages/teach/paper';
-import type { PaperItem, PaperStage, PaperState } from '../../src/pages/teach/paper';
+import { saveComposition } from '@/pages/teach/compose/save';
+import { parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '@/pages/teach/legacy-forms';
+import { paperFromPayload, paperIssues, paperQuotas, paperScores } from '@/pages/teach/paper';
+import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 
 const transport = vi.hoisted(() => ({
   reason: vi.fn<(options: unknown) => Promise<string | null>>(),
@@ -14,8 +14,8 @@ const transport = vi.hoisted(() => ({
 
 vi.mock('@/components/ui/dialog', () => ({ promptDialog: transport.reason }));
 
-vi.mock('../../src/pages/teach/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/pages/teach/api')>();
+vi.mock('@/pages/teach/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/pages/teach/api')>();
   return {
     ...actual,
     getJson: transport.getJson,
@@ -23,43 +23,12 @@ vi.mock('../../src/pages/teach/api', async (importOriginal) => {
   };
 });
 
-const saveLoaders = import.meta.glob('../../src/pages/teach/compose/save.ts');
-const SAVE_SOURCE = 'src/pages/teach/compose/save.ts';
 const ROUTE_ID = 'route-id';
 const SNAPSHOT_ID = 'snapshot-doc';
 const BLOCKED = '试卷还有问题没解决，不能保存';
 const SERVER_ERROR = '标题不能为空';
 
 type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid';
-
-interface SaveApi {
-  saveComposition: (args: { type: TeachType; id: string; current: PaperState }) => Promise<void>;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-async function loadSave(): Promise<SaveApi> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(saveLoaders)) {
-    if (key.endsWith(SAVE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, `${SAVE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SAVE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${SAVE_SOURCE} must be a module`);
-  return {
-    saveComposition: asFunction<SaveApi['saveComposition']>(readField(imported, 'saveComposition'), 'saveComposition'),
-  };
-}
 
 function item(docId: number, kind: ProblemKind, score: number | null, stageId: number | null = null): PaperItem {
   return {
@@ -198,7 +167,7 @@ function allowSave(payload: unknown): void {
   transport.postForm.mockResolvedValue({ revision: 2 });
 }
 
-async function rejectedError(run: () => Promise<void>): Promise<Error> {
+async function rejectedError(run: () => Promise<unknown>): Promise<Error> {
   try {
     await run();
   } catch (error) {
@@ -224,8 +193,7 @@ describe('compose save', () => {
     expect(parseContestSnapshot(payload).state.setCodePolicy).toBe('highest');
     const current = { ...paperState(type, rule, [item(8, 'single', 35), item(9, 'programming', 65)]), setCodePolicy: 'highest' as const, revision: 1 };
     allowSave(payload);
-    const save = await loadSave();
-    await save.saveComposition({ type, id: ROUTE_ID, current });
+    await saveComposition({ type, id: ROUTE_ID, current });
     const { body } = postedForm(false);
     expect(JSON.parse(requiredParam(body, 'paperEdit'))).toEqual({ revision: 1, points: { 8: 35, 9: 65 }, target: null, quotas: null, excluded: [] });
     expect(body.get('operation')).toBe('update_problems');
@@ -241,8 +209,7 @@ describe('compose save', () => {
     transport.reason.mockResolvedValue('更正题目');
     const current = { ...paperState('exam', 'exam', [item(8, 'single', 2.55), { ...item(9, 'programming', 10), excluded: true }]),
       revision: 7, target: 100, setCodePolicy: 'highest' as const };
-    const api = await loadSave();
-    await expect(api.saveComposition({ type: 'exam', id: ROUTE_ID, current })).resolves.toBe(8);
+    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current })).resolves.toBe(8);
     expect(transport.reason).toHaveBeenCalledOnce();
     expect(sent[0]).toEqual({ revision: 7, points: { 8: 2.55, 9: 10 }, excluded: [9], target: 100, quotas: null });
     expect(sent[1]).toEqual({ ...sent[0], confirm: 'preview', reason: '更正题目' });
@@ -256,9 +223,8 @@ describe('compose save', () => {
     config.settings.codePolicy = 'acm';
     Reflect.set(doc, 'setConfig', config);
     allowSave(payload);
-    const save = await loadSave();
     transport.postForm.mockRejectedValueOnce(new Error('试卷已被修改'));
-    await expect(save.saveComposition({ type: 'exam', id: ROUTE_ID, current: { ...paperState('exam', 'contest', [item(8, 'programming', 100)]), setCodePolicy: 'highest', revision: 1 } })).rejects.toThrow('试卷已被修改');
+    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current: { ...paperState('exam', 'contest', [item(8, 'programming', 100)]), setCodePolicy: 'highest', revision: 1 } })).rejects.toThrow('试卷已被修改');
   });
 
   it('refuses a homework save when a stale ACM composer no longer matches the scoring policy', async () => {
@@ -267,8 +233,7 @@ describe('compose save', () => {
     if (typeof doc !== 'object' || doc === null) throw new Error('missing homework document');
     Reflect.set(doc, 'setConfig', createDraftConfig('homework'));
     allowSave(payload);
-    const save = await loadSave();
-    await expect(save.saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...paperState('homework', 'homework', [item(8, 'programming', null)]), setCodePolicy: 'acm' } })).rejects.toThrow('题目集设置已变更');
+    await expect(saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...paperState('homework', 'homework', [item(8, 'programming', null)]), setCodePolicy: 'acm' } })).rejects.toThrow('题目集设置已变更');
     expect(transport.postForm).not.toHaveBeenCalled();
   });
 
@@ -278,8 +243,7 @@ describe('compose save', () => {
     if (typeof doc !== 'object' || doc === null) throw new Error('missing homework document');
     Reflect.set(doc, 'setConfig', createDraftConfig('homework'));
     allowSave(payload);
-    const save = await loadSave();
-    await save.saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...paperState('homework', 'homework', [item(8, 'single', 15)]), setCodePolicy: 'highest', revision: 1 } });
+    await saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...paperState('homework', 'homework', [item(8, 'single', 15)]), setCodePolicy: 'highest', revision: 1 } });
     const { body } = postedForm(false);
     expect([...body.keys()].sort()).toEqual(['operation', 'paperEdit', 'pids']);
     expect(JSON.parse(requiredParam(body, 'paperEdit')).points).toEqual({ 8: 15 });
@@ -296,9 +260,8 @@ describe('compose save', () => {
     ]);
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
-    const save = await loadSave();
 
-    await save.saveComposition({ type: 'acm', id: ROUTE_ID, current });
+    await saveComposition({ type: 'acm', id: ROUTE_ID, current });
 
     const { path, body } = postedForm();
     expect(path).toBe(`/contest/${ROUTE_ID}/edit`);
@@ -319,9 +282,8 @@ describe('compose save', () => {
     expect(paperScores(current)).toEqual({ 21: 30, 8: 70 });
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
-    const save = await loadSave();
 
-    await save.saveComposition({ type: 'oi', id: ROUTE_ID, current });
+    await saveComposition({ type: 'oi', id: ROUTE_ID, current });
 
     const { path, body } = postedForm();
     expect(path).toBe(`/contest/${ROUTE_ID}/edit`);
@@ -341,10 +303,9 @@ describe('compose save', () => {
     expect(paperQuotas(closed)).toBeNull();
     expect(paperIssues(drawn)).toEqual([]);
     expect(paperIssues(closed)).toEqual([]);
-    const save = await loadSave();
 
     allowSave(payload);
-    await save.saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn });
+    await saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn });
     const drawnPost = postedForm();
     expect(drawnPost.path).toBe(`/contest/${ROUTE_ID}/edit`);
     expect(drawnPost.body.get('pids')).toBe('11,12');
@@ -354,7 +315,7 @@ describe('compose save', () => {
     transport.getJson.mockClear();
     transport.postForm.mockClear();
     allowSave(payload);
-    await save.saveComposition({ type: 'exam', id: ROUTE_ID, current: closed });
+    await saveComposition({ type: 'exam', id: ROUTE_ID, current: closed });
     const closedPost = postedForm();
     expect(closedPost.path).toBe(`/contest/${ROUTE_ID}/edit`);
     expect(closedPost.body.get('examPaperQuotas')).toBe('');
@@ -373,9 +334,8 @@ describe('compose save', () => {
     expect(paperScores(current)).toEqual({ 31: 5, 32: 8 });
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
-    const save = await loadSave();
 
-    await save.saveComposition({ type: 'homework', id: ROUTE_ID, current });
+    await saveComposition({ type: 'homework', id: ROUTE_ID, current });
 
     const { path, body } = postedForm();
     expect(path).toBe(`/homework/${ROUTE_ID}/edit`);
@@ -400,9 +360,8 @@ describe('compose save', () => {
     ], false, {}, stages);
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
-    const save = await loadSave();
 
-    await save.saveComposition({ type: 'practice', id: ROUTE_ID, current });
+    await saveComposition({ type: 'practice', id: ROUTE_ID, current });
 
     const { path, body } = postedForm();
     expect(path).toBe(`/problem-sets/${ROUTE_ID}/edit`);
@@ -432,12 +391,11 @@ describe('compose save', () => {
     for (const entry of cases) {
       expect(paperIssues(entry.current).some((issue) => issue.issue === entry.issue), entry.issue).toBe(true);
     }
-    const save = await loadSave();
 
     for (const entry of cases) {
       transport.getJson.mockClear();
       transport.postForm.mockClear();
-      const error = await rejectedError(() => save.saveComposition({ type: 'exam', id: ROUTE_ID, current: entry.current }));
+      const error = await rejectedError(() => saveComposition({ type: 'exam', id: ROUTE_ID, current: entry.current }));
       expect(Object.getPrototypeOf(error), entry.issue).toBe(Error.prototype);
       expect(error.message, entry.issue).toBe(BLOCKED);
       expect(transport.getJson, entry.issue).not.toHaveBeenCalled();
@@ -462,8 +420,7 @@ describe('compose save', () => {
         ...item(docId, 'programming', null), mine: true, difficulty: null,
       }))),
     }, { type: 'practice', rule: 'problem_set' });
-    const save = await loadSave();
-    await save.saveComposition({ type: 'practice', id: ROUTE_ID, current });
+    await saveComposition({ type: 'practice', id: ROUTE_ID, current });
     const { path, body } = postedForm();
     expect(path).toBe(`/problem-sets/${ROUTE_ID}/edit`);
     expect(JSON.parse(requiredParam(body, 'dag'))).toEqual(dag);
@@ -479,9 +436,8 @@ describe('compose save', () => {
     expect(paperIssues(current)).toEqual([]);
     transport.getJson.mockResolvedValue(payload);
     transport.postForm.mockRejectedValue(new Error(SERVER_ERROR));
-    const save = await loadSave();
 
-    const error = await rejectedError(() => save.saveComposition({ type: 'acm', id: ROUTE_ID, current }));
+    const error = await rejectedError(() => saveComposition({ type: 'acm', id: ROUTE_ID, current }));
 
     expect(error.message).toBe(SERVER_ERROR);
     expect(Object.getPrototypeOf(error)).toBe(Error.prototype);
@@ -493,7 +449,6 @@ describe('compose save', () => {
   });
 
   it('sends syncRawMax in paperEdit and includes sync count in confirmation prompt', async () => {
-    const save = await loadSave();
     const current: PaperState = {
       ...paperState('oi', 'oi', [
         { ...item(3661, 'programming', 20), rawMax: 25, currentRawMax: 20, syncRawMax: true },
@@ -510,7 +465,7 @@ describe('compose save', () => {
       .mockResolvedValueOnce({ revision: 10 });
     transport.reason.mockResolvedValueOnce('同步题库测试点满分');
 
-    await save.saveComposition({ type: 'oi', id: ROUTE_ID, current });
+    await saveComposition({ type: 'oi', id: ROUTE_ID, current });
 
     const first = callAt(transport.postForm.mock.calls, 0);
     expect(first[1]).toBeInstanceOf(URLSearchParams);

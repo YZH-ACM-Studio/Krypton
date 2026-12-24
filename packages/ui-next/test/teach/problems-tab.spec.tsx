@@ -1,55 +1,17 @@
-// A static import fails collection while problems.tsx is absent.
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it } from 'vitest';
-import type { ProblemKind, TeachTab, TeachType } from '@hydrooj/common';
-import type { TeachPaperProblem, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { paperFromPayload, paperSummary } from '../../src/pages/teach/paper.ts';
+import type { ProblemKind, TeachType } from '@hydrooj/common';
+import type { TeachPaperProblem, TeachWorkbenchPayload } from '@/pages/teach/model';
+import { paperFromPayload, paperSummary } from '@/pages/teach/paper';
+import { ProblemsTab } from '@/pages/teach/tabs/problems';
 
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/problems.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/problems.tsx';
 const EXAM_ID = 'midterm-3';
 const HOMEWORK_ID = 'hw-12';
 const EDIT_LABEL = '编辑题目';
 const EMPTY_SUMMARY = '还没有题目';
 const EMPTY_DESCRIPTION = '点「编辑题目」从题库里加题。';
 const SUMMARY_CLASS = ['text-sm', 'text-fg-muted', 'tabular'] as const;
-
-interface ProblemsTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (!key.endsWith(TAB_SOURCE)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadProblemsTab(): Promise<ComponentType<ProblemsTabProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('problems tab module must be an object');
-  return asComponent<ProblemsTabProps>(readField(imported, 'ProblemsTab'), 'ProblemsTab');
-}
 
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
@@ -200,7 +162,7 @@ function expectSummary(summary: string) {
   expect(styled).toBeInstanceOf(Element);
 }
 
-function renderTab(ProblemsTab: ComponentType<ProblemsTabProps>, value: TeachWorkbenchPayload) {
+function renderTab(value: TeachWorkbenchPayload) {
   render(<ProblemsTab payload={value} onNavigateTab={() => undefined} />);
 }
 
@@ -244,14 +206,13 @@ const SINGLE = problem({
 });
 
 describe('problems tab', () => {
-  it('links 编辑题目 to the exam compose path and shows paperSummary', async () => {
+  it('links 编辑题目 to the exam compose path and shows paperSummary', () => {
     const value = payload('exam', EXAM_ID, 'exam', [TRUE_FALSE_A, TRUE_FALSE_B, SINGLE], null);
     const summary = summaryOf(value);
     expect(summary.startsWith('共 ')).toBe(true);
     expect(summary).toContain('满分');
 
-    const ProblemsTab = await loadProblemsTab();
-    renderTab(ProblemsTab, value);
+    renderTab(value);
 
     expectEditLink(`/teach/exam/${EXAM_ID}/compose`);
     expectSummary(summary);
@@ -266,8 +227,7 @@ describe('problems tab', () => {
     const user = userEvent.setup();
     const value = payload('exam', EXAM_ID, 'exam', [TRUE_FALSE_A, TRUE_FALSE_B, SINGLE], null);
     const summary = summaryOf(value);
-    const ProblemsTab = await loadProblemsTab();
-    renderTab(ProblemsTab, value);
+    renderTab(value);
 
     expect(tabByLabel('判断题')).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByText(SINGLE.title)).toBeNull();
@@ -283,13 +243,12 @@ describe('problems tab', () => {
     expect(screen.queryByRole('spinbutton')).toBeNull();
   });
 
-  it('shows the empty paperSummary and the read-only empty paper', async () => {
+  it('shows the empty paperSummary and the read-only empty paper', () => {
     const value = payload('exam', EXAM_ID, 'exam', [], null);
     const summary = summaryOf(value);
     expect(summary).toBe(EMPTY_SUMMARY);
 
-    const ProblemsTab = await loadProblemsTab();
-    renderTab(ProblemsTab, value);
+    renderTab(value);
 
     expectEditLink(`/teach/exam/${EXAM_ID}/compose`);
     expectSummary(summary);
@@ -300,7 +259,7 @@ describe('problems tab', () => {
     expect(screen.queryByRole('spinbutton')).toBeNull();
   });
 
-  it('uses the homework compose path and that paperSummary', async () => {
+  it('uses the homework compose path and that paperSummary', () => {
     const programming = problem({
       docId: 31,
       pid: 'P3001',
@@ -313,8 +272,7 @@ describe('problems tab', () => {
     expect(summary.startsWith('共 ')).toBe(true);
     expect(summary).toContain('满分');
 
-    const ProblemsTab = await loadProblemsTab();
-    renderTab(ProblemsTab, value);
+    renderTab(value);
 
     expectEditLink(`/teach/homework/${HOMEWORK_ID}/compose`);
     expectSummary(summary);
@@ -322,7 +280,7 @@ describe('problems tab', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 
-  it('shows the draw paperSummary for an exam with quotas', async () => {
+  it('shows the draw paperSummary for an exam with quotas', () => {
     const value = payload('exam', EXAM_ID, 'exam', [TRUE_FALSE_A, TRUE_FALSE_B, SINGLE], {
       true_false: 1,
       single: 1,
@@ -331,8 +289,7 @@ describe('problems tab', () => {
     expect(summary.startsWith('题库 ')).toBe(true);
     expect(summary).toContain('每人');
 
-    const ProblemsTab = await loadProblemsTab();
-    renderTab(ProblemsTab, value);
+    renderTab(value);
 
     expectEditLink(`/teach/exam/${EXAM_ID}/compose`);
     expectSummary(summary);

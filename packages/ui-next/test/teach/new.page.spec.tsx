@@ -1,21 +1,15 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { PRIV } from '../../src/lib/perms.ts';
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { PRIV } from '@/lib/perms';
+import { TeachNewPage } from '@/pages/teach/new';
 
-const pageLoaders = import.meta.glob('../../src/pages/teach/new.tsx');
-const PAGE_SOURCE = 'src/pages/teach/new.tsx';
 const TITLE = '第一章作业';
 const DRAFT_ID = '64b8000000000000000000aa';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function pageBootstrap(data: Record<string, unknown>, priv: number): KryptonBootstrap {
   return {
@@ -48,26 +42,6 @@ function pageBootstrap(data: Record<string, unknown>, priv: number): KryptonBoot
   };
 }
 
-async function loadTeachNewPage(): Promise<ComponentType> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} must exist`);
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ''}` : String(error);
-    expect.fail(`${PAGE_SOURCE} failed to load: ${message}`);
-  }
-  if (!isRecord(imported) || typeof imported.TeachNewPage !== 'function') {
-    throw new TypeError('TeachNewPage must be exported');
-  }
-  return imported.TeachNewPage as ComponentType;
-}
-
 function newPayload(): Record<string, unknown> {
   return {
     canCreate: {
@@ -83,12 +57,11 @@ function newPayload(): Record<string, unknown> {
   };
 }
 
-async function renderNew(priv: number, data = newPayload()) {
-  const Page = await loadTeachNewPage();
+function renderNew(priv: number, data = newPayload()) {
   return render(
     <ToastProvider>
       <BootstrapProvider bootstrap={pageBootstrap(data, priv)}>
-        <Page />
+        <TeachNewPage />
       </BootstrapProvider>
     </ToastProvider>,
   );
@@ -163,7 +136,7 @@ describe('teach new homework draft', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
-    await renderNew(0);
+    renderNew(0);
     expectNoAnswerModeCopy();
 
     await user.click(screen.getByRole('radio', { name: /^作业/ }));
@@ -206,7 +179,7 @@ it.each([
     fetchMock.mockRejectedValueOnce(new Error('复制失败，请重试'));
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
-    await renderNew(kind === 'contest' ? PRIV.PRIV_EDIT_SYSTEM : 0, {
+    renderNew(kind === 'contest' ? PRIV.PRIV_EDIT_SYSTEM : 0, {
       ...newPayload(),
       copy: {
         type, setPurpose: kind, rule: kind, id: DRAFT_ID,

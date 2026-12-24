@@ -1,16 +1,20 @@
 // @vitest-environment node
-// A static import fails collection while src/pages/teach/grades-model.ts is absent.
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { describe, expect, it } from 'vitest';
 import { readZip } from '../lib/read-zip';
-import { buildXlsx } from '../../src/lib/xlsx';
-import { gradesSheet } from '../../src/pages/teach/grades-load';
-import { summarySheets } from '../../src/pages/teach/grades-summary';
-import type { TeachPaper, TeachParticipant, TeachParticipantsPayload } from '../../src/pages/teach/model.ts';
-import { paperFromPayload, type PaperState } from '../../src/pages/teach/paper.ts';
-
-const modelLoaders = import.meta.glob('../../src/pages/teach/grades-model.ts');
-const MODEL_SOURCE = 'src/pages/teach/grades-model.ts';
+import { buildXlsx } from '@/lib/xlsx';
+import { gradesSheet } from '@/pages/teach/grades-load';
+import {
+  buildGrades,
+  gradesCsv,
+  parseScoreboard,
+  type GradeColumn,
+  type GradeRow,
+  type PracticeRosterMember,
+} from '@/pages/teach/grades-model';
+import { summarySheets } from '@/pages/teach/grades-summary';
+import type { TeachPaper, TeachParticipant, TeachParticipantsPayload } from '@/pages/teach/model';
+import { paperFromPayload, type PaperState } from '@/pages/teach/paper';
 
 const DASH = '\u2014';
 const DOT = '\u00B7';
@@ -31,69 +35,6 @@ interface BoardCell {
   team?: { name: string; captainUid: number; memberUids: number[] };
 }
 
-interface GradeColumn {
-  key: string;
-  header: string;
-  align: 'left' | 'right' | 'center';
-}
-
-interface GradeRow {
-  key: string;
-  studentId: string;
-  name: string;
-  groupNames: string;
-  groupIds: string[];
-  cells: Record<string, string>;
-  tones: Record<string, 'success' | 'danger' | null>;
-}
-
-interface ScoreCell {
-  value: string;
-  score: number | null;
-}
-
-interface ScoreRow {
-  uid: number | null;
-  teamName: string | null;
-  teamMemberUids: number[];
-  rank: string;
-  cells: Map<number, ScoreCell>;
-  total: string;
-  solved: string | null;
-  penalty: string | null;
-}
-
-interface ScoreboardTable {
-  columns: Array<{ docId: number; header: string }>;
-  rows: ScoreRow[];
-}
-
-interface GradesApi {
-  parseScoreboard: (raw: unknown) => ScoreboardTable;
-  buildGrades: (input: {
-    type: TeachType;
-    rule: string;
-    paper: PaperState;
-    participants: TeachParticipantsPayload | null;
-    board: ScoreboardTable | null;
-    roster: unknown | null;
-    groupsById: Map<string, string>;
-  }) => { columns: GradeColumn[]; rows: GradeRow[] };
-  gradesCsv: (columns: GradeColumn[], rows: GradeRow[]) => string;
-}
-
-interface RosterMember {
-  uid: number;
-  uname: string;
-  realName: string;
-  studentId: string;
-  groups: string[];
-  groupIds: string[];
-  done: number;
-  total: number;
-  completedPids: number[];
-}
-
 /** P15 journal facts. Keys are the numeric problem id (`String(docId)`), not the display pid. */
 interface ProblemFact {
   submits: number;
@@ -103,109 +44,6 @@ interface ProblemFact {
 type GradePerson = TeachParticipant & {
   problems: Record<string, ProblemFact>;
 };
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadGrades(): Promise<GradesApi> {
-  const model = await loadModule(modelLoaders, MODEL_SOURCE);
-  return {
-    parseScoreboard: asFunction<GradesApi['parseScoreboard']>(readField(model, 'parseScoreboard'), 'parseScoreboard'),
-    buildGrades: asFunction<GradesApi['buildGrades']>(readField(model, 'buildGrades'), 'buildGrades'),
-    gradesCsv: asFunction<GradesApi['gradesCsv']>(readField(model, 'gradesCsv'), 'gradesCsv'),
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readColumn(value: unknown, index: number): GradeColumn {
-  if (!isRecord(value)) throw new TypeError(`column ${index} is missing`);
-  const { key, header, align } = value;
-  if (typeof key !== 'string' || typeof header !== 'string') throw new TypeError(`column ${index} is missing a header`);
-  if (align !== 'left' && align !== 'right' && align !== 'center') throw new TypeError(`column ${index} align`);
-  return { key, header, align };
-}
-
-function readCells(value: unknown): Record<string, string> {
-  if (!isRecord(value)) throw new TypeError('grade cells must be a record');
-  const cells: Record<string, string> = {};
-  for (const [key, cell] of Object.entries(value)) {
-    if (typeof cell !== 'string') throw new TypeError(`grade cell ${key} must be a string`);
-    cells[key] = cell;
-  }
-  return cells;
-}
-
-function readTones(value: unknown): GradeRow['tones'] {
-  if (!isRecord(value)) throw new TypeError('grade tones must be a record');
-  const tones: GradeRow['tones'] = {};
-  for (const [key, tone] of Object.entries(value)) {
-    if (tone !== 'success' && tone !== 'danger' && tone !== null) throw new TypeError(`grade tone ${key}`);
-    tones[key] = tone;
-  }
-  return tones;
-}
-
-function readStringList(value: unknown, label: string): string[] {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new TypeError(label);
-  return value.slice();
-}
-
-function readRow(value: unknown, index: number): GradeRow {
-  if (!isRecord(value)) throw new TypeError(`grade row ${index} is missing`);
-  const { key, studentId, name, groupNames } = value;
-  if (typeof key !== 'string' || key === '') throw new TypeError(`grade row ${index} key`);
-  if (typeof studentId !== 'string' || typeof name !== 'string' || typeof groupNames !== 'string') {
-    throw new TypeError(`grade row ${index} identity`);
-  }
-  return {
-    key,
-    studentId,
-    name,
-    groupNames,
-    groupIds: readStringList(value.groupIds, `grade row ${index} groups`),
-    cells: readCells(value.cells),
-    tones: readTones(value.tones),
-  };
-}
-
-function readTable(value: unknown): { columns: GradeColumn[]; rows: GradeRow[] } {
-  if (!isRecord(value) || !Array.isArray(value.columns) || !Array.isArray(value.rows)) {
-    throw new TypeError('buildGrades must return columns and rows');
-  }
-  return {
-    columns: value.columns.map((column, index) => readColumn(column, index)),
-    rows: value.rows.map((row, index) => readRow(row, index)),
-  };
-}
 
 function problem(docId: number, kind: ProblemKind, score: number | null, title = `题目 ${docId}`): TeachPaper['problems'][number] {
   return {
@@ -354,7 +192,7 @@ function penalty(solved: string, time: string): string {
   return `${solved} ${DOT} ${time}`;
 }
 
-async function gradesFor(input: {
+function gradesFor(input: {
   type: TeachType;
   rule: string;
   paper: PaperState;
@@ -362,10 +200,9 @@ async function gradesFor(input: {
   board: { rows: BoardCell[][] } | null;
   roster: unknown | null;
   groupsById: Map<string, string>;
-}): Promise<{ columns: GradeColumn[]; rows: GradeRow[] }> {
-  const api = await loadGrades();
-  const board = input.board === null ? null : api.parseScoreboard(input.board);
-  return readTable(api.buildGrades({
+}): { columns: GradeColumn[]; rows: GradeRow[] } {
+  const board = input.board === null ? null : parseScoreboard(input.board);
+  return buildGrades({
     type: input.type,
     rule: input.rule,
     paper: input.paper,
@@ -373,7 +210,7 @@ async function gradesFor(input: {
     board,
     roster: input.roster,
     groupsById: input.groupsById,
-  }));
+  });
 }
 
 function csvBody(csv: string): string {
@@ -394,18 +231,20 @@ function sheetColumn(key: string, header: string): GradeColumn {
 function sheetRow(cells: Record<string, string>): GradeRow {
   return {
     key: 'row-1',
+    totalScore: null,
     studentId: '',
     name: '',
     groupNames: '',
     groupIds: [],
+    searchText: '',
     cells,
     tones: {},
+    attempts: {},
   };
 }
 
 describe('teach grades model', () => {
   it('exports official points across drawn exams and homework, keeping identities as text', async () => {
-    const { buildGrades, parseScoreboard } = await import('../../src/pages/teach/grades-model');
     const participants = people([
       person({ uid: 41, studentId: '001', realName: '123', groupIds: ['g'] }),
       person({ uid: 93, studentId: '001', realName: '乙' }),
@@ -450,7 +289,6 @@ describe('teach grades model', () => {
       { type: 'problem', value: 'A', raw: 101, practiceColumn: 'code' }];
     const missed = [{ type: 'rank', value: '' }, { type: 'user', value: 'student7', raw: 7, practiceOnly: true, formalSubmitted: false },
       { type: 'total_score', value: '' }, { type: 'record', value: '', practice: { formal: null, best: 100, pending: false } }];
-    const { buildGrades, parseScoreboard, gradesCsv } = await import('../../src/pages/teach/grades-model');
     const table = buildGrades({ type: 'homework', rule: 'homework', paper: paperOf('homework', 'homework', [problem(101, 'programming', 100)]),
       board: parseScoreboard({ rows: [header, missed] }), participants: people([person({ uid: 7, studentId: '070', realName: '小林', attended: false })]),
       roster: null, groupsById: new Map() });
@@ -470,9 +308,9 @@ describe('teach grades model', () => {
     expect(xml).toContain('已补');
     expect(xml).toMatch(/<c [^>]*><v>100<\/v><\/c>/);
   });
-  it('orders oi columns and rows by numeric rank', async () => {
+  it('orders oi columns and rows by numeric rank', () => {
     const groupsById = new Map([['g1', '计科 2401']]);
-    const table = await gradesFor({
+    const table = gradesFor({
       type: 'oi',
       rule: 'oi',
       paper: paperOf('oi', 'oi', [
@@ -555,9 +393,9 @@ describe('teach grades model', () => {
     expect(toneAt(absent, table.columns, 'A')).toBeNull();
   });
 
-  it('sums undrawn exam kinds into pta columns and shows the hand-in time', async () => {
+  it('sums undrawn exam kinds into pta columns and shows the hand-in time', () => {
     const started = '2026-10-24T06:10:00.000Z';
-    const table = await gradesFor({
+    const table = gradesFor({
       type: 'exam',
       rule: 'exam',
       paper: paperOf('exam', 'exam', [
@@ -676,8 +514,7 @@ describe('teach grades model', () => {
     expect(scoreOf(cellBy(missing, table.columns, /总分/))).toBe(DASH);
     expect(toneBy(missing, table.columns, /总分/)).toBeNull();
 
-    const api = await loadGrades();
-    const sheet = csvLines(api.gradesCsv(table.columns, table.rows)).map((line) => parseCsvLine(line));
+    const sheet = csvLines(gradesCsv(table.columns, table.rows)).map((line) => parseCsvLine(line));
     expect(sheet[0]).toEqual(['学生', '判断题(1-1~1-2)', '单选题(2-1~2-2)', '多选题(3-1~3-1)', '总分', '交卷时间']);
     const exported = sheet.find((line) => line.some((cell) => cell.includes('240199')));
     expect(exported?.[1]).toBe('4');
@@ -688,8 +525,8 @@ describe('teach grades model', () => {
     expect(exported?.[2]).not.toContain('次');
   });
 
-  it('hides kind columns when the exam draws questions', async () => {
-    const table = await gradesFor({
+  it('hides kind columns when the exam draws questions', () => {
+    const table = gradesFor({
       type: 'exam',
       rule: 'exam',
       paper: paperOf('exam', 'exam', [problem(202, 'single', 5), problem(203, 'single', 5)], null, { single: 1 }),
@@ -733,11 +570,10 @@ describe('teach grades model', () => {
     expect(cellText(rowNamed(table.rows, '王浩然'), table.columns, '状态')).toBe('已交卷');
     expect(cellText(rowNamed(table.rows, '赵一鸣'), table.columns, '总分')).toBe(DASH);
     expect(cellText(rowNamed(table.rows, '赵一鸣'), table.columns, '状态')).toBe('未开考');
-    const api = await loadGrades();
-    expect(csvLines(api.gradesCsv(table.columns, table.rows))[0]).toBe('学号,姓名,用户组,总分,状态');
+    expect(csvLines(gradesCsv(table.columns, table.rows))[0]).toBe('学号,姓名,用户组,总分,状态');
   });
 
-  it('groups ten true-false questions and keeps the function column alone', async () => {
+  it('groups ten true-false questions and keeps the function column alone', () => {
     const trueFalse = Array.from({ length: 10 }, (_, index) => problem(101 + index, 'true_false', 2));
     const docIds = [601, ...trueFalse.map((item) => item.docId)];
     const scoresFor = (scores: Record<number, string>): BoardCell[] => docIds.map((docId) => scoreCell(scores[docId] ?? '0'));
@@ -757,7 +593,7 @@ describe('teach grades model', () => {
     const chenScores: Record<number, string> = { 601: '0' };
     for (let docId = 101; docId <= 110; docId += 1) chenScores[docId] = '2';
 
-    const table = await gradesFor({
+    const table = gradesFor({
       type: 'homework',
       rule: 'homework',
       paper: paperOf('homework', 'homework', [problem(601, 'function', 25, '删除倒数第 k 个'), ...trueFalse]),
@@ -838,8 +674,7 @@ describe('teach grades model', () => {
     expect(scoreOf(cellBy(none, table.columns, /总分/))).toBe(DASH);
     expect(cellBy(none, table.columns, /迟交/)).toBe('0');
 
-    const api = await loadGrades();
-    const sheet = csvLines(api.gradesCsv(table.columns, table.rows)).map((line) => parseCsvLine(line));
+    const sheet = csvLines(gradesCsv(table.columns, table.rows)).map((line) => parseCsvLine(line));
     const header = sheet[0] ?? [];
     expect(header).toHaveLength(5);
     expect(header[0]).toBe('学生');
@@ -857,9 +692,9 @@ describe('teach grades model', () => {
     expect(exported?.[1]).not.toContain('迟');
   });
 
-  it('shows acm markers and the penalty column', async () => {
+  it('shows acm markers and the penalty column', () => {
     const problems = [101, 102, 103, 104, 105].map((docId) => problem(docId, 'programming', null));
-    const table = await gradesFor({
+    const table = gradesFor({
       type: 'acm',
       rule: 'acm',
       paper: paperOf('acm', 'acm', problems),
@@ -910,8 +745,8 @@ describe('teach grades model', () => {
     expect(cellText(row, table.columns, `通过 ${DOT} 罚时`)).toBe(penalty('4', '90'));
   });
 
-  it('keeps one row per team and leaves the student columns blank', async () => {
-    const table = await gradesFor({
+  it('keeps one row per team and leaves the student columns blank', () => {
+    const table = gradesFor({
       type: 'acm',
       rule: 'acm',
       paper: paperOf('acm', 'acm', [problem(101, 'programming', null)]),
@@ -956,8 +791,8 @@ describe('teach grades model', () => {
     expect(cellText(row, table.columns, `通过 ${DOT} 罚时`)).toBe(penalty('1', '12'));
   });
 
-  it('projects the practice roster without a recent submit column', async () => {
-    const members: RosterMember[] = [
+  it('projects the practice roster without a recent submit column', () => {
+    const members: PracticeRosterMember[] = [
       {
         uid: 3,
         uname: 'lin',
@@ -992,7 +827,7 @@ describe('teach grades model', () => {
         completedPids: [101, 102],
       },
     ];
-    const table = await gradesFor({
+    const table = gradesFor({
       type: 'practice',
       rule: 'problem_set',
       paper: paperOf('practice', 'problem_set', [101, 102, 103, 104].map((docId) => problem(docId, 'programming', null)), [
@@ -1029,9 +864,8 @@ describe('teach grades model', () => {
     expect(Number(cellText(fresh, table.columns, '进度'))).toBe(0);
   });
 
-  it('reads scoreboard rows and rejects a bad shape', async () => {
-    const api = await loadGrades();
-    const parsed = api.parseScoreboard(scoreboard([
+  it('reads scoreboard rows and rejects a bad shape', () => {
+    const parsed = parseScoreboard(scoreboard([
       [
         { type: 'rank', value: '#' },
         { type: 'user', value: 'User' },
@@ -1064,7 +898,7 @@ describe('teach grades model', () => {
     expect(row.cells.get(101)).toEqual({ value: '30', score: 30 });
     expect(row.cells.get(102)).toEqual({ value: '5', score: null });
 
-    const team = api.parseScoreboard(scoreboard([
+    const team = parseScoreboard(scoreboard([
       [
         { type: 'rank', value: '#' },
         { type: 'string', value: 'Team' },
@@ -1109,24 +943,23 @@ describe('teach grades model', () => {
       },
     ];
     for (const value of bad) {
-      expect(() => api.parseScoreboard(value)).toThrow(TypeError);
+      expect(() => parseScoreboard(value)).toThrow(TypeError);
     }
-    expect(() => api.parseScoreboard({ members: {} })).toThrow(TypeError);
+    expect(() => parseScoreboard({ members: {} })).toThrow(TypeError);
   });
 
-  it('prefixes formula csv cells and quotes special characters', async () => {
-    const api = await loadGrades();
-    const formula = api.gradesCsv([sheetColumn('total', '总分')], [sheetRow({ total: '=1+1' })]);
+  it('prefixes formula csv cells and quotes special characters', () => {
+    const formula = gradesCsv([sheetColumn('total', '总分')], [sheetRow({ total: '=1+1' })]);
     expect(csvLines(formula)).toEqual(['总分', '\u0027=1+1']);
-    expect(csvLines(api.gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '+1' })]))).toEqual(['记号', '\u0027+1']);
-    expect(csvLines(api.gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '-3' })]))).toEqual(['记号', '\u0027-3']);
-    expect(csvLines(api.gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '@cmd' })]))).toEqual(['记号', '\u0027@cmd']);
-    expect(csvLines(api.gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'a,b' })]))).toEqual(['备注', '"a,b"']);
-    expect(csvLines(api.gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'say "hi"' })]))).toEqual(['备注', '"say ""hi"""']);
-    expect(csvBody(api.gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'a\nb' })])).startsWith('备注\n"a\nb"')).toBe(true);
+    expect(csvLines(gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '+1' })]))).toEqual(['记号', '\u0027+1']);
+    expect(csvLines(gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '-3' })]))).toEqual(['记号', '\u0027-3']);
+    expect(csvLines(gradesCsv([sheetColumn('mark', '记号')], [sheetRow({ mark: '@cmd' })]))).toEqual(['记号', '\u0027@cmd']);
+    expect(csvLines(gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'a,b' })]))).toEqual(['备注', '"a,b"']);
+    expect(csvLines(gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'say "hi"' })]))).toEqual(['备注', '"say ""hi"""']);
+    expect(csvBody(gradesCsv([sheetColumn('note', '备注')], [sheetRow({ note: 'a\nb' })])).startsWith('备注\n"a\nb"')).toBe(true);
   });
 
-  it('marks absent students as 非本卷 on drawn sets and fixed exams, while keeping 未补 on regular homework', async () => {
+  it('marks absent students as 非本卷 on drawn sets and fixed exams, while keeping 未补 on regular homework', () => {
     const header = [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
       { type: 'problem', value: '7-1', raw: 101, practiceColumn: 'code' }];
     const present = [{ type: 'rank', value: '1' }, { type: 'user', value: 'student1', raw: 1, formalSubmitted: true },
@@ -1137,20 +970,20 @@ describe('teach grades model', () => {
     ]);
 
     const drawnPaper = paperOf('homework', 'homework', [problem(101, 'programming', 100)], null, { programming: 1 });
-    const drawnTable = await gradesFor({
+    const drawnTable = gradesFor({
       type: 'homework', rule: 'homework', paper: drawnPaper,
       board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
     });
     expect(drawnTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('非本卷');
 
     const examPaper = paperOf('exam', 'exam', [problem(101, 'programming', 100)]);
-    const examTable = await gradesFor({
+    const examTable = gradesFor({
       type: 'exam', rule: 'exam', paper: examPaper,
       board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
     });
     expect(examTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('非本卷');
 
-    const homeworkTable = await gradesFor({
+    const homeworkTable = gradesFor({
       type: 'homework', rule: 'homework', paper: paperOf('homework', 'homework', [problem(101, 'programming', 100)]),
       board: { rows: [header, present] }, participants: peoplePayload, roster: null, groupsById: new Map(),
     });

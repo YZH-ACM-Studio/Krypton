@@ -1,27 +1,26 @@
-// A static import fails collection while workbench.tsx is absent.
 import type { TeachTab, TeachType } from '@hydrooj/common';
 import { createDraftConfig, teachTabsFor } from '@hydrooj/common';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
+import { useEffect } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { examServerClock } from '../../src/lib/exam-server-clock.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { examServerClock } from '@/lib/exam-server-clock';
 import {
   formatTeachWindow,
   parseTeachWorkbenchPayload,
   TEACH_STATUS_LABEL,
   TEACH_TYPE_LABEL,
   type TeachWorkbenchPayload,
-} from '../../src/pages/teach/model.ts';
+} from '@/pages/teach/model';
+import { useWorkbenchDirty } from '@/pages/teach/settings-kit';
+import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 
 // Tab bodies stay out of this shell test. OverviewTab marks itself dirty
 // through the real workbench context so a tab click can show the confirm.
-vi.mock('../../src/pages/teach/tabs/overview.tsx', async () => {
-  const { createElement, useEffect } = await import('react');
-  const { useWorkbenchDirty } = await import('../../src/pages/teach/settings-kit.tsx');
+vi.mock('@/pages/teach/tabs/overview', () => {
   function OverviewTab() {
     const { setTabDirty } = useWorkbenchDirty();
     useEffect(() => {
@@ -30,42 +29,39 @@ vi.mock('../../src/pages/teach/tabs/overview.tsx', async () => {
         setTabDirty('overview', false);
       };
     }, [setTabDirty]);
-    return createElement('div', null, '页签-概况');
+    return <div>页签-概况</div>;
   }
   return { OverviewTab };
 });
 
-vi.mock('../../src/pages/teach/tabs/problems.tsx', () => ({
+vi.mock('@/pages/teach/tabs/problems', () => ({
   ProblemsTab: () => <div>页签-题目</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/settings-contest.tsx', () => ({
+vi.mock('@/pages/teach/tabs/settings-contest', () => ({
   SettingsContestTab: () => <div>设置-比赛</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/settings-homework.tsx', () => ({
+vi.mock('@/pages/teach/tabs/settings-homework', () => ({
   SettingsHomeworkTab: () => <div>设置-作业</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/settings-practice.tsx', () => ({
+vi.mock('@/pages/teach/tabs/settings-practice', () => ({
   SettingsPracticeTab: () => <div>设置-练习</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/grades.tsx', () => ({
+vi.mock('@/pages/teach/tabs/grades', () => ({
   GradesTab: () => <div>页签-成绩</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/records.tsx', () => ({
+vi.mock('@/pages/teach/tabs/records', () => ({
   RecordsTab: () => <div>页签-提交</div>,
 }));
 
-vi.mock('../../src/pages/teach/tabs/advanced.tsx', () => ({
+vi.mock('@/pages/teach/tabs/advanced', () => ({
   AdvancedTab: () => <div>页签-高级</div>,
 }));
 
-const pageLoaders = import.meta.glob('../../src/pages/teach/workbench.tsx');
-
-const WORKBENCH_SOURCE = 'src/pages/teach/workbench.tsx';
 const GENERATED_AT = '2024-06-15T04:00:00.000Z';
 const BEGIN_AT = '2024-06-15T02:00:00.000Z';
 const END_AT = '2024-06-15T06:00:00.000Z';
@@ -132,36 +128,6 @@ interface PayloadSpec {
   durationMinutes?: number | null;
   studentView: string;
   scoreboard: string | null;
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(WORKBENCH_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importPageModule(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadWorkbenchPage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, WORKBENCH_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${WORKBENCH_SOURCE} must exist`);
-  const imported = await importPageModule(load);
-  if (typeof imported !== 'object' || imported === null || !('TeachWorkbenchPage' in imported)) {
-    throw new TypeError('TeachWorkbenchPage must be exported');
-  }
-  const component: unknown = imported.TeachWorkbenchPage;
-  expect(typeof component, 'TeachWorkbenchPage').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('TeachWorkbenchPage must be a function');
-  return component as ComponentType;
 }
 
 function pageBootstrap(data: TeachWorkbenchPayload): KryptonBootstrap {
@@ -300,13 +266,12 @@ function setLocation(type: TeachType, id: string, tab?: string) {
   window.history.replaceState(null, '', `/teach/${type}/${id}${search}`);
 }
 
-async function renderWorkbench(data: TeachWorkbenchPayload, tab?: string) {
+function renderWorkbench(data: TeachWorkbenchPayload, tab?: string) {
   setLocation(data.container.type, data.container.id, tab);
-  const Page = await loadWorkbenchPage();
   const user = userEvent.setup();
   const view = render(
     <BootstrapProvider bootstrap={pageBootstrap(data)}>
-      <Page />
+      <TeachWorkbenchPage />
     </BootstrapProvider>,
   );
   return { user, ...view };
@@ -435,7 +400,7 @@ afterEach(() => {
 describe('teach workbench page', () => {
   it('selects the grades tab from the query', async () => {
     const data = examPayload();
-    await renderWorkbench(data, 'grades');
+    renderWorkbench(data, 'grades');
 
     expect(document.querySelector('[data-slot="page"]')).toHaveAttribute('data-width', 'wide');
     expect(screen.getByRole('heading', { level: 1, name: EXAM_TITLE })).toBeInTheDocument();
@@ -455,7 +420,7 @@ describe('teach workbench page', () => {
       studentView: `/student/${PRACTICE_ID}`,
       scoreboard: null,
     });
-    await renderWorkbench(data, 'records');
+    renderWorkbench(data, 'records');
 
     expect(tabNamed('概况')).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText('页签-概况')).toBeInTheDocument();
@@ -470,7 +435,7 @@ describe('teach workbench page', () => {
       studentView: `/student/${PRACTICE_ID}`,
       scoreboard: null,
     });
-    await renderWorkbench(data);
+    renderWorkbench(data);
 
     expectTabOrder('practice');
     expect(screen.queryByRole('tab', { name: '提交' })).toBeNull();
@@ -481,7 +446,7 @@ describe('teach workbench page', () => {
 
   it('asks before leaving a dirty tab and stays when the teacher cancels', async () => {
     const data = examPayload();
-    const { user } = await renderWorkbench(data);
+    const { user } = renderWorkbench(data);
 
     expect(tabNamed('概况')).toHaveAttribute('aria-selected', 'true');
     await user.click(tabNamed('题目'));
@@ -501,7 +466,7 @@ describe('teach workbench page', () => {
 
   it('writes the tab query after the teacher discards unsaved edits', async () => {
     const data = examPayload();
-    const { user } = await renderWorkbench(data);
+    const { user } = renderWorkbench(data);
 
     await user.click(tabNamed('成绩'));
     const dialog = await screen.findByRole('dialog', { name: DISCARD_TITLE });
@@ -524,7 +489,7 @@ describe('teach workbench page', () => {
 
   it('opens the student view from the payload link in a new tab', async () => {
     const data = examPayload();
-    await renderWorkbench(data);
+    renderWorkbench(data);
 
     const student = screen.getByRole('link', { name: '学生视角' });
     expect(student).toHaveAttribute('href', data.container.links.studentView);
@@ -533,7 +498,7 @@ describe('teach workbench page', () => {
 
   it('copies into a new set and shows the scoreboard only when one exists', async () => {
     const exam = examPayload();
-    const { user } = await renderWorkbench(exam);
+    const { user } = renderWorkbench(exam);
     await user.click(screen.getByRole('button', { name: '更多' }));
     expect(await screen.findByRole('menuitem', { name: '复制为新题目集' })).toHaveAttribute('href', `/teach/new?copy=exam:${EXAM_ID}`);
     expect(screen.getByRole('menuitem', { name: '查看排行榜' })).toHaveAttribute('href', exam.container.links.scoreboard);
@@ -546,7 +511,7 @@ describe('teach workbench page', () => {
       studentView: `/student/${PRACTICE_ID}`,
       scoreboard: null,
     });
-    const again = await renderWorkbench(practice);
+    const again = renderWorkbench(practice);
     await again.user.click(screen.getByRole('button', { name: '更多' }));
     expect(await screen.findByRole('menuitem', { name: '复制为新题目集' })).toHaveAttribute('href', `/teach/new?copy=practice:${PRACTICE_ID}`);
     expect(screen.queryByRole('menuitem', { name: '查看排行榜' })).toBeNull();
@@ -554,7 +519,7 @@ describe('teach workbench page', () => {
 
   it('shows the type badge, status, and server time window', async () => {
     const windowLabel = serverWindow('exam', 90);
-    await renderWorkbench(examPayload(90));
+    renderWorkbench(examPayload(90));
 
     expect(header().textContent ?? '').toContain(TEACH_TYPE_LABEL.exam);
     expect(header().textContent ?? '').toContain(TEACH_STATUS_LABEL.running);
@@ -570,13 +535,13 @@ describe('teach workbench page', () => {
       studentView: `/student/${OI_ID}`,
       scoreboard: `/board/${OI_ID}`,
     });
-    await renderWorkbench(oi);
+    renderWorkbench(oi);
     expect(header().textContent ?? '').toContain(TEACH_TYPE_LABEL.oi);
   });
 
   it.each(['homework', 'exam', 'contest'] as const)('automatically saves %s settings and updates the workbench title', async (purpose) => {
     const fixture = unifiedFixture(purpose);
-    const { user } = await renderWorkbench(fixture.data, 'settings');
+    const { user } = renderWorkbench(fixture.data, 'settings');
     const title = await screen.findByRole('textbox', { name: '题目集名称' });
     fireEvent.change(title, { target: { value: '统一设置标题' } });
     await user.click(screen.getByRole('switch', { name: '不在学生列表中显示' }));
@@ -594,7 +559,7 @@ describe('teach workbench page', () => {
     const fixture = unifiedFixture('contest');
     fixture.settings.codePolicy = 'acm';
     fixture.data.container.setCodePolicy = 'acm';
-    const { user } = await renderWorkbench(fixture.data, 'students');
+    const { user } = renderWorkbench(fixture.data, 'students');
     await user.click(await screen.findByRole('switch', { name: '组队参赛' }));
     const dialog = await screen.findByRole('dialog', { name: '改成组队参赛？' });
     await user.click(within(dialog).getByRole('button', { name: '改成组队参赛' }));
@@ -608,7 +573,7 @@ describe('teach workbench page', () => {
 
   it('refreshes the form when moving directly from saved visibility to student groups', async () => {
     const fixture = unifiedFixture('exam');
-    const { user } = await renderWorkbench(fixture.data, 'settings');
+    const { user } = renderWorkbench(fixture.data, 'settings');
     await user.click(await screen.findByRole('switch', { name: '不在学生列表中显示' }));
     await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
     await user.click(tabNamed('学生'));
@@ -625,7 +590,7 @@ describe('teach workbench page', () => {
 
   it('saves an unscheduled draft then initializes its window', async () => {
     const fixture = unifiedFixture('homework', true);
-    const { user } = await renderWorkbench(fixture.data, 'settings');
+    const { user } = renderWorkbench(fixture.data, 'settings');
     await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
     const begin = screen.getByLabelText('开放时间');
     const end = screen.getByLabelText('结束时间');
@@ -644,7 +609,7 @@ describe('teach workbench page', () => {
 
   it('retains invalid time edits without writing', async () => {
     const fixture = unifiedFixture('homework');
-    const { user } = await renderWorkbench(fixture.data, 'settings');
+    const { user } = renderWorkbench(fixture.data, 'settings');
     await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
     fireEvent.change(screen.getByLabelText('结束时间'), { target: { value: '2000-01-01T00:00' } });
     expect(await screen.findByRole('alert')).toHaveTextContent('结束时间');
@@ -655,7 +620,7 @@ describe('teach workbench page', () => {
   it('guards leaving failed edits and supports an explicit retry', async () => {
     const fixture = unifiedFixture('exam');
     fixture.failSave(true);
-    const { user } = await renderWorkbench(fixture.data, 'settings');
+    const { user } = renderWorkbench(fixture.data, 'settings');
     const title = await screen.findByRole('textbox', { name: '题目集名称' });
     fireEvent.change(title, { target: { value: '待保存标题' } });
     await screen.findByRole('alert');
@@ -718,7 +683,7 @@ describe('teach workbench page', () => {
 
     for (const item of cases) {
       cleanup();
-      await renderWorkbench(item.data, 'settings');
+      renderWorkbench(item.data, 'settings');
       expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
       expect(screen.getByText(item.marker)).toBeInTheDocument();
     }

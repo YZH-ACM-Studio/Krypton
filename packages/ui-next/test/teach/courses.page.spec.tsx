@@ -1,15 +1,15 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import {
+  TeachCourseListPage,
+  type TeachCourseListPayload,
+  type TeachCourseRow,
+} from '@/pages/teach/courses';
 
-// A static import fails collection while courses.tsx is absent.
-const pageLoaders = import.meta.glob('../../src/pages/teach/courses.tsx');
-
-const PAGE_SOURCE = 'src/pages/teach/courses.tsx';
 const PAGE_DESCRIPTION = '你创建或协作管理的课程。';
 const EMPTY_TITLE = '还没有课程';
 const EMPTY_DESCRIPTION = '新建一门课程，按章节组织视频、讲义和题目。';
@@ -37,30 +37,8 @@ const ROLE_LABEL = {
   admin: '管理员',
 } as const;
 
-type CourseRole = keyof typeof ROLE_LABEL;
+type CourseRole = TeachCourseRow['role'];
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-
-interface TeachCourseRow {
-  id: string;
-  title: string;
-  term: string;
-  hidden: boolean;
-  groupNames: string[];
-  chapterCount: number;
-  videoCount: number;
-  problemCount: number;
-  boundStudentCount: number | null;
-  role: CourseRole;
-  createdAt: string;
-}
-
-interface TeachCourseListPayload {
-  scope: 'mine' | 'all';
-  canSeeAll: boolean;
-  canCreate: boolean;
-  q: string;
-  rows: TeachCourseRow[];
-}
 
 const originalLocation = window.location;
 
@@ -93,40 +71,6 @@ function pageBootstrap(data: TeachCourseListPayload): KryptonBootstrap {
     udict: {},
     page: { templateName: 'teach_courses.html', data },
   };
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importPageModule(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadTeachCourseListPage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${PAGE_SOURCE} must exist`);
-  }
-  const imported = await importPageModule(load);
-  if (typeof imported !== 'object' || imported === null || !('TeachCourseListPage' in imported)) {
-    throw new TypeError('TeachCourseListPage must be exported');
-  }
-  const component: unknown = imported.TeachCourseListPage;
-  expect(typeof component, 'TeachCourseListPage').toBe('function');
-  if (typeof component !== 'function') {
-    throw new TypeError('TeachCourseListPage must be a function');
-  }
-  return component as ComponentType;
 }
 
 function requestUrl(input: unknown): URL {
@@ -441,12 +385,11 @@ function assignedPath(assign: ReturnType<typeof vi.fn<(url: string) => void>>): 
   return new URL(target, 'http://krypton.local');
 }
 
-async function renderPage(payload: TeachCourseListPayload, openNew = false) {
+function renderPage(payload: TeachCourseListPayload, openNew = false) {
   rememberLocation(payload, openNew);
-  const Page = await loadTeachCourseListPage();
   return render(
     <BootstrapProvider bootstrap={pageBootstrap(payload)}>
-      <Page />
+      <TeachCourseListPage />
     </BootstrapProvider>,
   );
 }
@@ -469,11 +412,11 @@ afterEach(() => {
 });
 
 describe('teacher course list page', () => {
-  it('links each row to the course editor and shows its columns', async () => {
+  it('links each row to the course editor and shows its columns', () => {
     const payload = shell({
       rows: [dataCourse(), algoCourse(), netCourse()],
     });
-    const desktopView = await renderPage(payload);
+    const desktopView = renderPage(payload);
 
     expect(screen.getByRole('heading', { level: 1, name: '课程' })).toBeInTheDocument();
     expect(screen.getByText(PAGE_DESCRIPTION)).toBeInTheDocument();
@@ -537,15 +480,15 @@ describe('teacher course list page', () => {
         dispatchEvent: vi.fn(() => false),
       })),
     );
-    await renderPage(payload);
+    renderPage(payload);
     expect(stackAnchor(DATA_TITLE)).toHaveAttribute('href', `/course/${DATA_ID}/edit`);
     expect(stackAnchor(ALGO_TITLE)).toHaveAttribute('href', `/course/${ALGO_ID}/edit`);
     expect(stackAnchor(NET_TITLE)).toHaveAttribute('href', `/course/${NET_ID}/edit`);
   });
 
-  it('keeps scope and the search query on the list toolbar', async () => {
+  it('keeps scope and the search query on the list toolbar', () => {
     const q = '图';
-    await renderPage(shell({
+    renderPage(shell({
       scope: 'all',
       canSeeAll: true,
       q,
@@ -568,8 +511,8 @@ describe('teacher course list page', () => {
     expectListHref(all, 'all', q);
   });
 
-  it('hides the all-courses tab when the viewer cannot see every course', async () => {
-    await renderPage(shell({ canSeeAll: false, canCreate: true }));
+  it('hides the all-courses tab when the viewer cannot see every course', () => {
+    renderPage(shell({ canSeeAll: false, canCreate: true }));
 
     expect(screen.queryByRole('tab', { name: '全部' })).toBeNull();
     expect(screen.getByRole('heading', { level: 1, name: '课程' })).toBeInTheDocument();
@@ -577,8 +520,8 @@ describe('teacher course list page', () => {
     expect(search).toHaveAttribute('name', 'q');
   });
 
-  it('hides the create button when the viewer cannot create a course', async () => {
-    await renderPage(shell({ canSeeAll: true, canCreate: false, scope: 'mine' }));
+  it('hides the create button when the viewer cannot create a course', () => {
+    renderPage(shell({ canSeeAll: true, canCreate: false, scope: 'mine' }));
 
     expect(headerCreateButton()).toBeNull();
     expect(screen.queryByRole('button', { name: '新建课程' })).toBeNull();
@@ -586,8 +529,8 @@ describe('teacher course list page', () => {
     expect(screen.getByText(DATA_TITLE)).toBeInTheDocument();
   });
 
-  it('shows the empty state when the teacher has no courses', async () => {
-    await renderPage(shell({ rows: [], canCreate: true }));
+  it('shows the empty state when the teacher has no courses', () => {
+    renderPage(shell({ rows: [], canCreate: true }));
 
     expect(screen.getAllByText(EMPTY_TITLE).length).toBeGreaterThan(0);
     expect(screen.getAllByText(EMPTY_DESCRIPTION).length).toBeGreaterThan(0);
@@ -596,7 +539,7 @@ describe('teacher course list page', () => {
 
   it('opens the create dialog from the page button and closes it on cancel', async () => {
     const user = userEvent.setup();
-    await renderPage(shell());
+    renderPage(shell());
 
     expect(screen.queryByRole('dialog')).toBeNull();
     const opener = headerCreateButton();
@@ -616,7 +559,7 @@ describe('teacher course list page', () => {
   it('opens the create dialog from ?new=1 and refuses to submit a missing field', async () => {
     const user = userEvent.setup();
     const fetchMock = installFetch(() => jsonResponse({ tid: NEW_ID }));
-    await renderPage(shell(), true);
+    renderPage(shell(), true);
     const assign = stubAssign();
 
     const dialog = await screen.findByRole('dialog', { name: '新建课程' });
@@ -653,7 +596,7 @@ describe('teacher course list page', () => {
       expect(url.pathname).toBe(`${prefix}/course/create`);
       return jsonResponse({ tid: NEW_ID });
     });
-    await renderPage(shell(), true);
+    renderPage(shell(), true);
     window.history.replaceState(null, '', `${prefix}/teach/courses?new=1`);
     const assign = stubAssign();
     const dialog = await screen.findByRole('dialog', { name: '新建课程' });
@@ -681,7 +624,7 @@ describe('teacher course list page', () => {
   it('shows the server message when creating a course fails', async () => {
     const user = userEvent.setup();
     const fetchMock = installFetch(() => hydroError(SERVER_MESSAGE));
-    await renderPage(shell(), true);
+    renderPage(shell(), true);
     const assign = stubAssign();
     const dialog = await screen.findByRole('dialog', { name: '新建课程' });
 
@@ -699,7 +642,7 @@ describe('teacher course list page', () => {
   it('shows the create fallback when the error response cannot be read', async () => {
     const user = userEvent.setup();
     installFetch(() => new Response('nope', { status: 500, headers: { 'Content-Type': 'text/plain' } }));
-    await renderPage(shell(), true);
+    renderPage(shell(), true);
     const assign = stubAssign();
     const dialog = await screen.findByRole('dialog', { name: '新建课程' });
 

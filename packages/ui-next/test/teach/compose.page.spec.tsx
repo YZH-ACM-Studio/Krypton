@@ -1,22 +1,18 @@
-// A static import fails collection while compose/page.tsx is absent.
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, beforeAll, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { parseHomeworkSnapshot } from '../../src/pages/teach/legacy-forms.ts';
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { TeachComposePage } from '@/pages/teach/compose/page';
+import { parseHomeworkSnapshot } from '@/pages/teach/legacy-forms';
 import {
   parseTeachBankPage,
   parseTeachComposePayload,
   parseTeachKnowledgeTree,
-} from '../../src/pages/teach/model.ts';
+} from '@/pages/teach/model';
 
-const pageLoaders = import.meta.glob('../../src/pages/teach/compose/page.tsx');
-
-const PAGE_SOURCE = 'src/pages/teach/compose/page.tsx';
 const ORIGIN = 'http://krypton.local';
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d63';
 const EXAM_ID = '64b7c3a2e4b0f96d1a2c3d65';
@@ -79,10 +75,6 @@ let rejectSave = false;
 let holdSave = false;
 const dragBoxes = new WeakMap<Element, DOMRect>();
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function pageBootstrap(data: Record<string, unknown>): KryptonBootstrap {
   return {
     appName: 'Krypton',
@@ -112,33 +104,6 @@ function pageBootstrap(data: Record<string, unknown>): KryptonBootstrap {
     udict: {},
     page: { templateName: 'teach_compose.html', data },
   };
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importPageModule(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadTeachComposePage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, `${PAGE_SOURCE} must exist`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} must exist`);
-  const imported = await importPageModule(load);
-  if (!isRecord(imported) || typeof imported.TeachComposePage !== 'function') {
-    throw new TypeError('TeachComposePage must be exported');
-  }
-  return imported.TeachComposePage as ComponentType;
 }
 
 function links(id: string, kind: 'homework' | 'exam'): Record<string, unknown> {
@@ -468,13 +433,12 @@ function locationAssign(): ReturnType<typeof vi.fn> {
   return assign as ReturnType<typeof vi.fn>;
 }
 
-async function renderCompose(data: Record<string, unknown>) {
-  const Page = await loadTeachComposePage();
+function renderCompose(data: Record<string, unknown>) {
   const user = userEvent.setup();
   const view = render(
     <ToastProvider>
       <BootstrapProvider bootstrap={pageBootstrap(data)}>
-        <Page />
+        <TeachComposePage />
       </BootstrapProvider>
     </ToastProvider>,
   );
@@ -696,7 +660,7 @@ describe('teach compose page', () => {
         examPaperQuotas: null,
       },
     };
-    const { user } = await renderCompose(data);
+    const { user } = renderCompose(data);
     const editor = screen.getByRole('region', { name: '当前阶段编辑区' });
     expect(within(editor).getByText('跨章题目')).toBeInTheDocument();
     expect(within(editor).getByText(FIRST_TITLE)).toBeInTheDocument();
@@ -722,7 +686,7 @@ describe('teach compose page', () => {
   });
 
   it('shows a read-only banner for a running homework and hides it after confirming edits', async () => {
-    const { user } = await renderCompose(runningHomework());
+    const { user } = renderCompose(runningHomework());
 
     expect(await screen.findByText(RUNNING_BANNER)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
@@ -749,7 +713,7 @@ describe('teach compose page', () => {
 
   it('keeps the unsaved notice mounted while clean and counts one added problem', async () => {
     bankItems = [programmingBankItem()];
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     expect(await screen.findByText(UPCOMING_TITLE)).toBeInTheDocument();
 
     const clean = unsavedNotice();
@@ -768,7 +732,7 @@ describe('teach compose page', () => {
 
   it('toasts when a single-choice problem lands off the programming tab', async () => {
     bankItems = [singleBankItem()];
-    const { user } = await renderCompose(programmingExam());
+    const { user } = renderCompose(programmingExam());
 
     const kinds = await screen.findByRole('tablist', { name: '题型' });
     expect(within(kinds).getByRole('tab', { name: /编程题/ })).toHaveAttribute('aria-selected', 'true');
@@ -780,7 +744,7 @@ describe('teach compose page', () => {
 
   it('reads the legacy snapshot before posting and clears the change count', async () => {
     bankItems = [programmingBankItem()];
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     await openBankItem(user, ADDED_PID);
     await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
     await waitFor(() => {
@@ -816,7 +780,7 @@ describe('teach compose page', () => {
   it('shows the server message when saving fails and keeps the unsaved change', async () => {
     bankItems = [programmingBankItem()];
     rejectSave = true;
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     await openBankItem(user, ADDED_PID);
     await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
     await waitFor(() => {
@@ -843,7 +807,7 @@ describe('teach compose page', () => {
   it('asks before leaving the workbench and stays when the teacher cancels', async () => {
     bankItems = [programmingBankItem()];
     const href = window.location.href;
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     await openBankItem(user, ADDED_PID);
     await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
     await waitFor(() => {
@@ -866,7 +830,7 @@ describe('teach compose page', () => {
   });
 
   it('keeps both problems when the first is dropped on the toolbar', async () => {
-    await renderCompose(twoProblemHomework());
+    renderCompose(twoProblemHomework());
     expect(await screen.findByText(FIRST_TITLE)).toBeInTheDocument();
     const handles = dragHandles();
     const rows = handles.map(rowOfHandle);
@@ -882,7 +846,7 @@ describe('teach compose page', () => {
   });
 
   it('keeps the first problem ahead when it is dropped on the second row', async () => {
-    await renderCompose(twoProblemHomework());
+    renderCompose(twoProblemHomework());
     expect(await screen.findByText(SECOND_TITLE)).toBeInTheDocument();
     const handles = dragHandles();
     const rows = handles.map(rowOfHandle);
@@ -898,7 +862,7 @@ describe('teach compose page', () => {
   });
 
   it('moves the second problem before the first when dropped on its top half', async () => {
-    await renderCompose(twoProblemHomework());
+    renderCompose(twoProblemHomework());
     expect(await screen.findByText(FIRST_TITLE)).toBeInTheDocument();
     const handles = dragHandles();
     const rows = handles.map(rowOfHandle);
@@ -919,7 +883,7 @@ describe('teach compose page', () => {
 
   it('appends a bank problem dropped on the blank below the paper cards', async () => {
     bankItems = [programmingBankItem()];
-    const { user } = await renderCompose(twoProblemHomework());
+    const { user } = renderCompose(twoProblemHomework());
     expect(await screen.findByText(FIRST_TITLE)).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: NODE_TITLE }));
     expect(await screen.findByRole('button', { name: `加入 ${ADDED_PID}` }, { timeout: 3000 })).toBeEnabled();
@@ -935,7 +899,7 @@ describe('teach compose page', () => {
   });
 
   it('blocks beforeunload while a clean paper waits on objective creation', async () => {
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     expect(await screen.findByText(UPCOMING_TITLE)).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: NODE_TITLE }));
     await user.click(await screen.findByRole('button', { name: '新建' }));
@@ -978,7 +942,7 @@ describe('teach compose page', () => {
   });
 
   it('leaves immediately when the create sheet has not been submitted', async () => {
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     expect(await screen.findByText(UPCOMING_TITLE)).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: NODE_TITLE }));
     await user.click(await screen.findByRole('button', { name: '新建' }));
@@ -993,7 +957,7 @@ describe('teach compose page', () => {
 
   it('assigns as soon as leaving a dirty paper is confirmed, even while the create sheet is open', async () => {
     bankItems = [programmingBankItem()];
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     await openBankItem(user, ADDED_PID);
     await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
     await waitFor(() => {
@@ -1012,7 +976,7 @@ describe('teach compose page', () => {
   });
 
   it('keeps a score edit out of the save that follows a created problem, and stays on failure', async () => {
-    const { user } = await renderCompose(upcomingHomework());
+    const { user } = renderCompose(upcomingHomework());
     expect(await screen.findByText(UPCOMING_TITLE)).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: NODE_TITLE }));
     await user.click(await screen.findByRole('button', { name: '新建' }));
@@ -1049,7 +1013,7 @@ describe('teach compose page', () => {
   });
 
   it('allows beforeunload when the paper is clean and the create sheet is closed', async () => {
-    await renderCompose(upcomingHomework());
+    renderCompose(upcomingHomework());
     expect(await screen.findByText(UPCOMING_TITLE)).toBeInTheDocument();
     expect(unsavedNotice().textContent ?? '').toContain(ZERO_CHANGES);
     expect(screen.queryByRole('heading', { name: '新建判断题' })).toBeNull();

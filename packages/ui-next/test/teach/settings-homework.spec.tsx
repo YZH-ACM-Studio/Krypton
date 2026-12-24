@@ -1,17 +1,13 @@
-import { createDraftConfig, type TeachTab } from '@hydrooj/common';
+import { createDraftConfig } from '@hydrooj/common';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { DEFAULT_PENALTY_RULES, parseHomeworkSnapshot } from '../../src/pages/teach/legacy-forms.ts';
-import { parseTeachShareState, type TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '../../src/pages/teach/settings-kit.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { DEFAULT_PENALTY_RULES, parseHomeworkSnapshot } from '@/pages/teach/legacy-forms';
+import { parseTeachShareState, type TeachWorkbenchPayload } from '@/pages/teach/model';
+import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
+import { SettingsHomeworkTab } from '@/pages/teach/tabs/settings-homework';
 
-// A static import fails collection while settings-homework.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/settings-homework.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/settings-homework.tsx';
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d4e';
 const EDIT_PATH = `/homework/${HOMEWORK_ID}/edit`;
 const SHARE_PATH = `/teach/homework/${HOMEWORK_ID}/share`;
@@ -25,11 +21,6 @@ const LATE_LOCKS_PERSONAL = '已经允许迟交，不能再设个人限时。关
 const PERSONAL_HINT = '设了以后，学生先点「开始作答」才计时，到时自动截止；同时不能再允许迟交。';
 const PENALTY_HINT = '超过截止时间多久，得分乘以多少';
 const PENALTY_LINE = /^\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*$/;
-
-interface SettingsHomeworkTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
 
 interface RecordedCall {
   method: string;
@@ -57,33 +48,6 @@ interface HomeworkFixture {
   beginTime?: string;
   deadlineDate?: string;
   deadlineTime?: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (key.endsWith(TAB_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadTab(): Promise<ComponentType<SettingsHomeworkTabProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('settings homework module must be an object');
-  return asComponent<SettingsHomeworkTabProps>(readField(imported, 'SettingsHomeworkTab'), 'SettingsHomeworkTab');
 }
 
 function pad(value: number): string {
@@ -468,7 +432,6 @@ async function renderHomework(fixture: HomeworkFixture, configured = false): Pro
   const snapshot = homeworkSnapshot({ ...fixture, ...stamp });
   parseHomeworkSnapshot(snapshot);
   parseTeachShareState(shareBody());
-  const Tab = await loadTab();
   const calls = installFetch(snapshot);
   const payload = homeworkPayload();
   if (configured) payload.container.setPublication = 'published';
@@ -477,7 +440,7 @@ async function renderHomework(fixture: HomeworkFixture, configured = false): Pro
     <BootstrapProvider bootstrap={pageBootstrap()}>
       <WorkbenchDirtyProvider>
         <LegacySnapshotProvider type="homework" id={HOMEWORK_ID}>
-          <Tab payload={payload} onNavigateTab={vi.fn()} />
+          <SettingsHomeworkTab payload={payload} onNavigateTab={vi.fn()} />
         </LegacySnapshotProvider>
       </WorkbenchDirtyProvider>
     </BootstrapProvider>,

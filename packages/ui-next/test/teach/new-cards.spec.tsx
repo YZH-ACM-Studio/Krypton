@@ -1,19 +1,12 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { PRIV } from '../../src/lib/perms.ts';
-
-const pageLoaders = import.meta.glob('../../src/pages/teach/new.tsx');
-const PAGE_SOURCE = 'src/pages/teach/new.tsx';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+import { ToastProvider } from '@/components/ui/toast';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { PRIV } from '@/lib/perms';
+import { TeachNewPage } from '@/pages/teach/new';
 
 function pageBootstrap(data: Record<string, unknown>, priv: number): KryptonBootstrap {
   return {
@@ -46,26 +39,6 @@ function pageBootstrap(data: Record<string, unknown>, priv: number): KryptonBoot
   };
 }
 
-async function loadTeachNewPage(): Promise<ComponentType> {
-  let load: unknown;
-  for (const [key, candidate] of Object.entries(pageLoaders)) {
-    if (key.endsWith(PAGE_SOURCE)) load = candidate;
-  }
-  expect(typeof load, PAGE_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PAGE_SOURCE} must exist`);
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ''}` : String(error);
-    expect.fail(`${PAGE_SOURCE} failed to load: ${message}`);
-  }
-  if (!isRecord(imported) || typeof imported.TeachNewPage !== 'function') {
-    throw new TypeError('TeachNewPage must be exported');
-  }
-  return imported.TeachNewPage as ComponentType;
-}
-
 function newPayload(): Record<string, unknown> {
   return {
     canCreate: {
@@ -85,12 +58,11 @@ function radioValues(): string[] {
   return screen.getAllByRole('radio').map((node) => node.getAttribute('value') ?? '');
 }
 
-async function renderNew(priv: number) {
-  const Page = await loadTeachNewPage();
+function renderNew(priv: number) {
   return render(
     <ToastProvider>
       <BootstrapProvider bootstrap={pageBootstrap(newPayload(), priv)}>
-        <Page />
+        <TeachNewPage />
       </BootstrapProvider>
     </ToastProvider>,
   );
@@ -105,7 +77,7 @@ describe('teach new type cards', () => {
   it('shows homework and exam to a non-admin and hides practice, contest, and answer-mode phrases', async () => {
     expect(PRIV.PRIV_EDIT_SYSTEM).toBe(1);
     const user = userEvent.setup();
-    await renderNew(0);
+    renderNew(0);
 
     expect(radioValues()).toEqual(['homework', 'exam']);
     expect(screen.getByRole('radio', { name: /^作业/ })).toBeInTheDocument();
@@ -132,8 +104,8 @@ describe('teach new type cards', () => {
     expect(document.body.textContent ?? '').not.toContain('整卷作答');
   });
 
-  it('also shows practice and contest when PRIV_EDIT_SYSTEM is set', async () => {
-    await renderNew(PRIV.PRIV_EDIT_SYSTEM);
+  it('also shows practice and contest when PRIV_EDIT_SYSTEM is set', () => {
+    renderNew(PRIV.PRIV_EDIT_SYSTEM);
 
     expect(radioValues()).toEqual(['practice', 'homework', 'exam', 'contest']);
     expect(screen.getByRole('radio', { name: /^练习/ })).toBeInTheDocument();

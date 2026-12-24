@@ -1,12 +1,14 @@
-// paper-export-model.ts is new and may be absent until the export lands.
 // @vitest-environment node
 import type { ProblemKind } from '@hydrooj/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DocxBlock } from '../../src/lib/docx.ts';
-import type { MdInline } from '../../src/lib/markdown-blocks.ts';
-
-const modelLoaders = import.meta.glob('../../src/pages/teach/paper-export-model.ts');
-const MODEL_SOURCE = 'src/pages/teach/paper-export-model.ts';
+import type { DocxBlock } from '@/lib/docx';
+import {
+  paperDocxBlocks,
+  parseTeachPaperExport,
+  type PaperExportImage,
+  type TeachPaperExport,
+  type TeachPaperItem,
+} from '@/pages/teach/paper-export-model';
 
 const TITLE = '一次函数测验';
 const IDENTITY_LINE = `姓名 ${'_'.repeat(6)}  学号 ${'_'.repeat(6)}  班级 ${'_'.repeat(6)}`;
@@ -29,138 +31,10 @@ const PROGRAM_HEADING = '七、编程题（共 10 分）';
 const SUBJECTIVE_HEADING = '八、主观题（共 8 分）';
 const PROGRAM_STATEMENT = '实现一个栈。\n\n```cpp\nint a;\n```';
 
-interface PaperExportImage {
-  data: Uint8Array;
-  contentType: 'image/png' | 'image/jpeg' | 'image/gif';
-  widthPx: number;
-  heightPx: number;
-}
-
-interface TeachPaperItem {
-  label: string;
-  pid: number;
-  title: string;
-  score: number | null;
-  kind: ProblemKind;
-  statement: string;
-  options: string[] | null;
-  answer: string | null;
-}
-
-interface TeachPaperSection {
-  kind: ProblemKind | null;
-  heading: string;
-  drawNote: string | null;
-  items: TeachPaperItem[];
-}
-
-interface TeachPaperExport {
-  title: string;
-  type: 'homework' | 'exam' | 'acm' | 'oi' | 'practice';
-  answers: boolean;
-  grouped: boolean;
-  sections: TeachPaperSection[];
-}
-
 type PaperImages = ReadonlyMap<string, PaperExportImage>;
-type ParseTeachPaperExport = (raw: unknown) => unknown;
-type PaperDocxBlocks = (paper: TeachPaperExport, images: PaperImages) => unknown;
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function moduleLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(modelLoaders)) {
-    if (!key.endsWith(MODEL_SOURCE)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadExportModel(): Promise<object> {
-  const load = moduleLoader();
-  expect(typeof load, `${MODEL_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${MODEL_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${MODEL_SOURCE} must be a module`);
-  return imported;
-}
-
-function parserOf(value: unknown): ParseTeachPaperExport {
-  if (typeof value !== 'function') throw new TypeError('parseTeachPaperExport must be a function');
-  return value as ParseTeachPaperExport;
-}
-
-function blocksOf(value: unknown): PaperDocxBlocks {
-  if (typeof value !== 'function') throw new TypeError('paperDocxBlocks must be a function');
-  return value as PaperDocxBlocks;
-}
-
-function readString(value: unknown, where: string): string {
-  if (typeof value !== 'string') throw new TypeError(`${where} must be a string`);
-  return value;
-}
-
-function readInlines(value: unknown, where: string): MdInline[] {
-  if (!Array.isArray(value)) throw new TypeError(`${where} must be inlines`);
-  return value.map((inline, index) => {
-    if (!isRecord(inline)) throw new TypeError(`${where}[${index}] must be an inline`);
-    const next: MdInline = { text: readString(inline.text, `${where}[${index}].text`) };
-    if (inline.bold !== undefined) {
-      if (typeof inline.bold !== 'boolean') throw new TypeError(`${where}[${index}].bold`);
-      next.bold = inline.bold;
-    }
-    if (inline.italic !== undefined) {
-      if (typeof inline.italic !== 'boolean') throw new TypeError(`${where}[${index}].italic`);
-      next.italic = inline.italic;
-    }
-    if (inline.code !== undefined) {
-      if (typeof inline.code !== 'boolean') throw new TypeError(`${where}[${index}].code`);
-      next.code = inline.code;
-    }
-    return next;
-  });
-}
-
-function readBlock(value: unknown, where: string): DocxBlock {
-  if (!isRecord(value)) throw new TypeError(`${where} must be a block`);
-  const { kind } = value;
-  if (kind === 'title' || kind === 'heading' || kind === 'code') {
-    return { kind, text: readString(value.text, `${where}.text`) };
-  }
-  if (kind === 'paragraph') return { kind, inlines: readInlines(value.inlines, `${where}.inlines`) };
-  if (kind === 'blankLines') {
-    if (typeof value.count !== 'number' || !Number.isInteger(value.count)) throw new TypeError(`${where}.count`);
-    return { kind, count: value.count };
-  }
-  if (kind === 'image') {
-    if (!(value.data instanceof Uint8Array)) throw new TypeError(`${where}.data`);
-    const { contentType } = value;
-    if (contentType !== 'image/png' && contentType !== 'image/jpeg' && contentType !== 'image/gif') {
-      throw new TypeError(`${where}.contentType`);
-    }
-    if (typeof value.widthPx !== 'number' || typeof value.heightPx !== 'number') throw new TypeError(`${where}.size`);
-    return {
-      kind,
-      data: value.data,
-      contentType,
-      widthPx: value.widthPx,
-      heightPx: value.heightPx,
-    };
-  }
-  throw new TypeError(`${where} has an unknown kind`);
-}
-
-function readBlocks(value: unknown): DocxBlock[] {
-  if (!Array.isArray(value)) throw new TypeError('paperDocxBlocks must return blocks');
-  return value.map((block, index) => readBlock(block, `blocks[${index}]`));
 }
 
 function blockText(block: DocxBlock): string {
@@ -435,14 +309,8 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
-async function parsePaper(raw: unknown): Promise<unknown> {
-  const parseTeachPaperExport = parserOf(readField(await loadExportModel(), 'parseTeachPaperExport'));
-  return parseTeachPaperExport(raw);
-}
-
-async function renderBlocks(paper: TeachPaperExport, images: PaperImages = new Map()): Promise<DocxBlock[]> {
-  const paperDocxBlocks = blocksOf(readField(await loadExportModel(), 'paperDocxBlocks'));
-  return readBlocks(await paperDocxBlocks(paper, images));
+function renderBlocks(paper: TeachPaperExport, images: PaperImages = new Map()): Promise<DocxBlock[]> {
+  return paperDocxBlocks(paper, images);
 }
 
 function mockCalls(value: unknown): readonly unknown[][] {
@@ -469,16 +337,15 @@ function installImageFetch(png: Uint8Array | null): void {
 }
 
 describe('parseTeachPaperExport', () => {
-  it('reads a grouped homework paper and an ungrouped contest paper', async () => {
+  it('reads a grouped homework paper and an ungrouped contest paper', () => {
     const homework = homeworkPaper(false);
     const answered = homeworkPaper(true);
-    await expect(parsePaper(homework)).resolves.toEqual(homework);
-    await expect(parsePaper(answered)).resolves.toEqual(answered);
-    await expect(parsePaper(acmPaper())).resolves.toEqual(acmPaper());
+    expect(parseTeachPaperExport(homework)).toEqual(homework);
+    expect(parseTeachPaperExport(answered)).toEqual(answered);
+    expect(parseTeachPaperExport(acmPaper())).toEqual(acmPaper());
   });
 
-  it('rejects a payload that is not the paper export', async () => {
-    const parseTeachPaperExport = parserOf(readField(await loadExportModel(), 'parseTeachPaperExport'));
+  it('rejects a payload that is not the paper export', () => {
     const homework = homeworkPaper(false);
     const invalid: unknown[] = [
       null,
@@ -536,29 +403,29 @@ describe('parseTeachPaperExport', () => {
       },
     ];
     for (const raw of invalid) {
-      await expect(Promise.resolve().then(() => parseTeachPaperExport(raw))).rejects.toThrow();
+      expect(() => parseTeachPaperExport(raw)).toThrow();
     }
   });
 
-  it('rejects a blank paper that still carries an answer', async () => {
+  it('rejects a blank paper that still carries an answer', () => {
     const paper = homeworkPaper(false);
     const section = paper.sections[0];
     const first = section?.items[0];
     if (!section || !first) throw new TypeError('fixture missing item');
     section.items = [{ ...first, answer: '对' }];
-    await expect(parsePaper(paper)).rejects.toThrow();
+    expect(() => parseTeachPaperExport(paper)).toThrow();
   });
 
-  it('rejects an ungrouped section whose kind is not null', async () => {
+  it('rejects an ungrouped section whose kind is not null', () => {
     const paper = acmPaper();
     const section = paper.sections[0];
     if (!section) throw new TypeError('fixture missing section');
     section.kind = 'programming';
-    await expect(parsePaper(paper)).rejects.toThrow();
+    expect(() => parseTeachPaperExport(paper)).toThrow();
   });
 
-  it('rejects a paper payload with an unknown field', async () => {
-    await expect(parsePaper({ ...homeworkPaper(false), note: 'extra' })).rejects.toThrow();
+  it('rejects a paper payload with an unknown field', () => {
+    expect(() => parseTeachPaperExport({ ...homeworkPaper(false), note: 'extra' })).toThrow();
   });
 });
 

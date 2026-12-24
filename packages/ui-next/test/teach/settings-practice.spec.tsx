@@ -1,23 +1,19 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { TeachTab } from '@hydrooj/common';
-import type { ComponentType } from 'react';
 import {
   afterEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { parsePracticeSnapshot } from '../../src/pages/teach/legacy-forms.ts';
-import type { TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { parsePracticeSnapshot } from '@/pages/teach/legacy-forms';
+import type { TeachWorkbenchPayload } from '@/pages/teach/model';
 import {
   LegacySnapshotProvider,
   useWorkbenchDirty,
   WorkbenchDirtyProvider,
-} from '../../src/pages/teach/settings-kit.tsx';
+} from '@/pages/teach/settings-kit';
+import { SettingsPracticeTab } from '@/pages/teach/tabs/settings-practice';
 
-// A static import fails collection while settings-practice.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/settings-practice.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/settings-practice.tsx';
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d4f';
 const EDIT_PATH = `/problem-sets/${PRACTICE_ID}/edit`;
 const SHARE_PATH = `/teach/practice/${PRACTICE_ID}/share`;
@@ -51,11 +47,6 @@ interface RoutedCall {
 
 interface FetchGate {
   fresh: boolean;
-}
-
-interface SettingsPracticeProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
 }
 
 const MOUNT_DAG: StageWire[] = [
@@ -204,38 +195,6 @@ function pageBootstrap(): KryptonBootstrap {
   };
 }
 
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (key.endsWith(TAB_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadTab(): Promise<ComponentType<SettingsPracticeProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  let imported: unknown;
-  try {
-    imported = await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('settings practice module must be an object');
-  }
-  const component = readField(imported, 'SettingsPracticeTab');
-  expect(typeof component, 'SettingsPracticeTab').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('SettingsPracticeTab must be a function');
-  return component as ComponentType<SettingsPracticeProps>;
-}
-
 function requestUrl(input: RequestInfo | URL): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
   if (input instanceof URL) return input;
@@ -328,13 +287,12 @@ function withPin(document: Record<string, unknown>, pin: number): Record<string,
   return { ...document, tdoc: { ...tdoc, pin } };
 }
 
-async function renderPractice(
+function renderPractice(
   canPin: boolean,
   gate: FetchGate = { fresh: false },
   mount: Record<string, unknown> = MOUNT_DOCUMENT,
-): Promise<RecordedCall[]> {
+): RecordedCall[] {
   assertFixtures();
-  const Tab = await loadTab();
   const calls = installFetch(gate, mount);
   const onNavigateTab = vi.fn<(tab: TeachTab) => void>();
   render(
@@ -342,7 +300,7 @@ async function renderPractice(
       <WorkbenchDirtyProvider>
         <LegacySnapshotProvider type="practice" id={PRACTICE_ID}>
           <DirtyMarker />
-          <Tab payload={workbenchPayload(canPin)} onNavigateTab={onNavigateTab} />
+          <SettingsPracticeTab payload={workbenchPayload(canPin)} onNavigateTab={onNavigateTab} />
         </LegacySnapshotProvider>
       </WorkbenchDirtyProvider>
     </BootstrapProvider>,
@@ -370,7 +328,7 @@ describe('practice settings tab', () => {
   it('posts the edited description and the dag from the snapshot read at save time', async () => {
     const user = userEvent.setup();
     const gate: FetchGate = { fresh: false };
-    const calls = await renderPractice(true, gate);
+    const calls = renderPractice(true, gate);
     const description = await readyDescription();
     expect(description).toHaveValue(MOUNT_DESCRIPTION);
     expect(screen.getByTestId('dirty-tabs').textContent).toBe('');
@@ -401,7 +359,7 @@ describe('practice settings tab', () => {
   });
 
   it('does not render pin when the teacher cannot pin', async () => {
-    await renderPractice(false);
+    renderPractice(false);
     await readyDescription();
     expect(screen.queryByRole('switch', { name: fieldName(PIN_LABEL) })).toBeNull();
     expect(screen.queryByText(PIN_LABEL)).toBeNull();
@@ -409,7 +367,7 @@ describe('practice settings tab', () => {
   });
 
   it('renders pin when the teacher can pin', async () => {
-    await renderPractice(true);
+    renderPractice(true);
     await readyDescription();
     expect(screen.getByRole('switch', { name: fieldName(PIN_LABEL) })).toBeTruthy();
     expect(screen.getByText(PIN_DESCRIPTION)).toBeTruthy();
@@ -420,7 +378,7 @@ describe('practice settings tab', () => {
     const ranked = withPin(MOUNT_DOCUMENT, 7);
     expect(parsePracticeSnapshot(ranked).state.pin).toBe(true);
     expect(parsePracticeSnapshot(ranked).state.pinRank).toBe(7);
-    const calls = await renderPractice(true, { fresh: false }, ranked);
+    const calls = renderPractice(true, { fresh: false }, ranked);
     const pin = await screen.findByRole('switch', { name: fieldName(PIN_LABEL) });
     expect(pin).toBeChecked();
 
@@ -445,7 +403,7 @@ describe('practice settings tab', () => {
   });
 
   it('does not render a collaborator panel', async () => {
-    await renderPractice(true);
+    renderPractice(true);
     await readyDescription();
     expect(screen.getByText('删除这个练习')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: '协作者' })).toBeNull();

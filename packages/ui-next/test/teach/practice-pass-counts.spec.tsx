@@ -1,99 +1,20 @@
-// Same glob load as teach/grades-model.spec.ts and teach/grades-tab.spec.tsx.
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ProblemKind, TeachTab, TeachType } from '@hydrooj/common';
-import type { ReactElement } from 'react';
+import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { TeachPaper, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-
-const modelLoaders = import.meta.glob('../../src/pages/teach/grades-model.ts');
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/grades.tsx');
-const MODEL_SOURCE = 'src/pages/teach/grades-model.ts';
-const TAB_SOURCE = 'src/pages/teach/tabs/grades.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import {
+  parsePracticeRoster,
+  practicePassCounts,
+  type PracticeRosterMember,
+} from '@/pages/teach/grades-model';
+import type { TeachPaper, TeachWorkbenchPayload } from '@/pages/teach/model';
+import { GradesTab } from '@/pages/teach/tabs/grades';
 
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d55';
 const DOT = '\u00B7';
 
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-type GradesTabType = (props: { payload: TeachWorkbenchPayload; onNavigateTab: (tab: TeachTab) => void }) => ReactElement;
-
-interface RosterMember {
-  uid: number;
-  uname: string;
-  realName: string;
-  studentId: string;
-  groups: string[];
-  groupIds: string[];
-  done: number;
-  total: number;
-  completedPids: number[];
-}
-
-interface PracticeProblem {
-  pid: number;
-  label: string;
-  title: string;
-}
-
-interface PassCount extends PracticeProblem {
-  count: number;
-}
-
-interface ModelApi {
-  parsePracticeRoster: (raw: unknown) => {
-    rosterProblemIds: number[];
-    rosterProblems: PracticeProblem[];
-  };
-  practicePassCounts: (members: readonly RosterMember[], problems: readonly PracticeProblem[]) => PassCount[];
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadParser(): Promise<ModelApi['parsePracticeRoster']> {
-  const model = await loadModule(modelLoaders, MODEL_SOURCE);
-  return asFunction<ModelApi['parsePracticeRoster']>(readField(model, 'parsePracticeRoster'), 'parsePracticeRoster');
-}
-
-async function loadPassCounts(): Promise<ModelApi['practicePassCounts']> {
-  const model = await loadModule(modelLoaders, MODEL_SOURCE);
-  return asFunction<ModelApi['practicePassCounts']>(readField(model, 'practicePassCounts'), 'practicePassCounts');
-}
-
-async function loadGradesTab(): Promise<GradesTabType> {
-  const imported = await loadModule(tabLoaders, TAB_SOURCE);
-  const component = readField(imported, 'GradesTab');
-  expect(typeof component, 'GradesTab').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('GradesTab must be a function');
-  return component as GradesTabType;
-}
 
 function requestUrl(input: unknown): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -161,10 +82,10 @@ function pageBootstrap(): KryptonBootstrap {
   };
 }
 
-function renderGrades(Tab: GradesTabType, payload: TeachWorkbenchPayload) {
+function renderGrades(payload: TeachWorkbenchPayload) {
   return render(
     <BootstrapProvider bootstrap={pageBootstrap()}>
-      <Tab payload={payload} onNavigateTab={() => undefined} />
+      <GradesTab payload={payload} onNavigateTab={() => undefined} />
     </BootstrapProvider>,
   );
 }
@@ -188,7 +109,7 @@ function member(input: {
   completedPids: number[];
   groupId: string;
   groupName: string;
-}): RosterMember {
+}): PracticeRosterMember {
   return {
     uid: input.uid,
     uname: `user${input.uid}`,
@@ -202,7 +123,7 @@ function member(input: {
   };
 }
 
-function practiceMembers(): RosterMember[] {
+function practiceMembers(): PracticeRosterMember[] {
   return [
     member({
       uid: 10,
@@ -357,8 +278,7 @@ async function chooseGroup(user: ReturnType<typeof userEvent.setup>, name: strin
 }
 
 describe('practice pass counts', () => {
-  it('parses a numeric roster problem list into labels', async () => {
-    const parsePracticeRoster = await loadParser();
+  it('parses a numeric roster problem list into labels', () => {
     const parsed = parsePracticeRoster(practiceRoster([101, 102]));
     expect(parsed.rosterProblemIds).toEqual([101, 102]);
     expect(parsed.rosterProblems).toEqual([
@@ -367,8 +287,7 @@ describe('practice pass counts', () => {
     ]);
   });
 
-  it('parses an object roster problem into its label and title', async () => {
-    const parsePracticeRoster = await loadParser();
+  it('parses an object roster problem into its label and title', () => {
     const parsed = parsePracticeRoster(practiceRoster([
       { pid: 101, title: 'A+B', pidLabel: 'P1000' },
       { pid: 102, title: '求和', pidLabel: 'P1001' },
@@ -380,13 +299,11 @@ describe('practice pass counts', () => {
     ]);
   });
 
-  it('rejects a roster problem whose pid is not an integer', async () => {
-    const parsePracticeRoster = await loadParser();
+  it('rejects a roster problem whose pid is not an integer', () => {
     expect(() => parsePracticeRoster(practiceRoster([{ pid: 'x' }]))).toThrow(TypeError);
   });
 
-  it('counts each member once per problem, even when a completed ID repeats', async () => {
-    const practicePassCounts = await loadPassCounts();
+  it('counts each member once per problem, even when a completed ID repeats', () => {
     const members = practiceMembers();
     members[0]!.completedPids.push(101);
     const counts = practicePassCounts(members, [
@@ -400,7 +317,6 @@ describe('practice pass counts', () => {
   });
 
   it('shows pass counts under the table and follows the group and the search', async () => {
-    const Tab = await loadGradesTab();
     const user = userEvent.setup();
     installFetch((url) => {
       if (url.pathname === `/problem-sets/${PRACTICE_ID}/roster`) {
@@ -411,7 +327,7 @@ describe('practice pass counts', () => {
       }
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    renderGrades(Tab, practicePayload());
+    renderGrades(practicePayload());
     expect(await screen.findByRole('cell', { name: '陈思远' })).toBeInTheDocument();
     expectPanelFollowsTable();
     expectPassState(2, [

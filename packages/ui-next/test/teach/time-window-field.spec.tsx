@@ -1,11 +1,13 @@
-import { type ComponentType } from 'react';
+import type { ComponentProps } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-
-// A static import fails collection while time-window-field.tsx is absent.
-const fieldLoaders = import.meta.glob('../../src/components/teach/time-window-field.tsx');
-
-const FIELD_SOURCE = 'src/components/teach/time-window-field.tsx';
+import {
+  TimeWindowField,
+  timeWindowErrors,
+  timeWindowFromIso,
+  timeWindowHours,
+  type TimeWindowValue,
+} from '@/components/teach/time-window-field';
 
 const OPEN_HINT = {
   contest: '比赛的开始和结束时间。',
@@ -26,85 +28,10 @@ const ORDER_ERROR = '结束时间必须晚于开始时间';
 const LATE_REASON = '已经允许迟交，不能再设个人限时。关掉「允许迟交」后可以设。';
 const SOURCE_HINT = '原题目集：10-24 14:00 → 16:00。必须重新填。';
 
-interface TimeWindowValue {
-  beginDate: string;
-  beginTime: string;
-  endDate: string;
-  endTime: string;
-  personalMinutes: string;
-}
-
-type TimeWindowMode = 'contest' | 'exam' | 'homework';
-type TimeWindowErrorMap = Partial<Record<'begin' | 'end' | 'personal', string>>;
-
-interface TimeWindowFieldProps {
-  idPrefix: string;
-  mode: TimeWindowMode;
-  value: TimeWindowValue;
-  onChange: (next: TimeWindowValue) => void;
-  personalDisabledReason?: string | null;
-  sourceHint?: string | null;
-  errors?: TimeWindowErrorMap;
-  endLabel?: string;
-}
-
-interface TimeWindowApi {
-  TimeWindowField: ComponentType<TimeWindowFieldProps>;
-  timeWindowHours: (value: TimeWindowValue) => number | null;
-  timeWindowErrors: (value: TimeWindowValue) => TimeWindowErrorMap;
-  timeWindowFromIso: (beginAt: string, endAt: string, personalMinutes: number | null) => TimeWindowValue;
-}
-
 interface InputPlace {
   parent: HTMLElement;
   index: number;
   siblings: string[];
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as Fn;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') {
-    throw new TypeError(`${key} must be a function`);
-  }
-  return value as ComponentType<Props>;
-}
-
-function fieldLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(fieldLoaders)) {
-    if (key.endsWith(FIELD_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadTimeWindow(): Promise<TimeWindowApi> {
-  const load = fieldLoader();
-  expect(typeof load, FIELD_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${FIELD_SOURCE} must exist`);
-  }
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('time window module must be an object');
-  }
-  return {
-    TimeWindowField: asComponent<TimeWindowFieldProps>(readField(imported, 'TimeWindowField'), 'TimeWindowField'),
-    timeWindowHours: asFunction<TimeWindowApi['timeWindowHours']>(readField(imported, 'timeWindowHours'), 'timeWindowHours'),
-    timeWindowErrors: asFunction<TimeWindowApi['timeWindowErrors']>(readField(imported, 'timeWindowErrors'), 'timeWindowErrors'),
-    timeWindowFromIso: asFunction<TimeWindowApi['timeWindowFromIso']>(readField(imported, 'timeWindowFromIso'), 'timeWindowFromIso'),
-  };
 }
 
 function windowValue(overrides: Partial<TimeWindowValue> = {}): TimeWindowValue {
@@ -164,13 +91,10 @@ function labelOf(text: string): HTMLLabelElement {
   return label;
 }
 
-function renderField(
-  Field: ComponentType<TimeWindowFieldProps>,
-  props: Partial<TimeWindowFieldProps> = {},
-) {
+function renderField(props: Partial<ComponentProps<typeof TimeWindowField>> = {}) {
   const onChange = vi.fn<(next: TimeWindowValue) => void>();
   const view = render(
-    <Field
+    <TimeWindowField
       idPrefix="tw"
       mode={props.mode ?? 'homework'}
       value={props.value ?? windowValue()}
@@ -185,9 +109,8 @@ function renderField(
 }
 
 describe('time window field', () => {
-  it('renders four date and time inputs and one number input', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
-    const { container } = renderField(TimeWindowField, { value: windowValue({ personalMinutes: '90' }) });
+  it('renders four date and time inputs and one number input', () => {
+    const { container } = renderField({ value: windowValue({ personalMinutes: '90' }) });
     const inputs = inputsIn(container);
 
     expect(inputs).toHaveLength(5);
@@ -217,10 +140,9 @@ describe('time window field', () => {
     expect(screen.getByText(PERSONAL_HINT.homework)).toBeInTheDocument();
   });
 
-  it('keeps the personal limit input in place when its disabled reason is cleared', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
+  it('keeps the personal limit input in place when its disabled reason is cleared', () => {
     const value = windowValue({ personalMinutes: '45' });
-    const { rerender } = renderField(TimeWindowField, {
+    const { rerender } = renderField({
       value,
       personalDisabledReason: LATE_REASON,
     });
@@ -249,18 +171,16 @@ describe('time window field', () => {
     expect(after.siblings).toEqual(before.siblings);
   });
 
-  it('keeps the personal limit editable when the disabled reason is empty', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
-    renderField(TimeWindowField, { personalDisabledReason: '' });
+  it('keeps the personal limit editable when the disabled reason is empty', () => {
+    renderField({ personalDisabledReason: '' });
 
     expect(personalInput()).toBeEnabled();
     expect(screen.getByText(PERSONAL_HINT.homework)).toBeInTheDocument();
   });
 
-  it('replaces the open-window hint when sourceHint is set', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
+  it('replaces the open-window hint when sourceHint is set', () => {
     const value = windowValue();
-    const { rerender } = renderField(TimeWindowField, { mode: 'contest', value });
+    const { rerender } = renderField({ mode: 'contest', value });
 
     expect(screen.getByText(OPEN_HINT.contest)).toBeInTheDocument();
     expect(screen.getByText(PERSONAL_HINT.contest)).toBeInTheDocument();
@@ -292,9 +212,8 @@ describe('time window field', () => {
     expect(screen.getByText(PERSONAL_HINT.homework)).toBeInTheDocument();
   });
 
-  it('uses 截止 as the end caption when endLabel says so', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
-    renderField(TimeWindowField, { endLabel: '截止' });
+  it('uses 截止 as the end caption when endLabel says so', () => {
+    renderField({ endLabel: '截止' });
 
     expect(screen.getByText('开始')).toBeInTheDocument();
     expect(screen.getByText('截止')).toBeInTheDocument();
@@ -303,10 +222,9 @@ describe('time window field', () => {
     expect(screen.getByLabelText('截止时间')).toHaveAttribute('type', 'time');
   });
 
-  it('merges begin and end errors with a Chinese semicolon', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
+  it('merges begin and end errors with a Chinese semicolon', () => {
     const value = windowValue();
-    const { rerender } = renderField(TimeWindowField, {
+    const { rerender } = renderField({
       value,
       errors: { begin: BEGIN_ERROR, end: END_ERROR },
     });
@@ -337,9 +255,8 @@ describe('time window field', () => {
     expect(screen.queryByText(BEGIN_ERROR)).not.toBeInTheDocument();
   });
 
-  it('passes input strings through onChange without correcting them', async () => {
-    const { TimeWindowField } = await loadTimeWindow();
-    const { onChange } = renderField(TimeWindowField);
+  it('passes input strings through onChange without correcting them', () => {
+    const { onChange } = renderField();
 
     fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-11-02' } });
     expect(onChange).toHaveBeenLastCalledWith(windowValue({ beginDate: '2026-11-02' }));
@@ -359,16 +276,12 @@ describe('time window field', () => {
 });
 
 describe('time window errors', () => {
-  it('rejects an end that is not later than the start and a fractional personal limit', async () => {
-    const { timeWindowErrors } = await loadTimeWindow();
-
+  it('rejects an end that is not later than the start and a fractional personal limit', () => {
     expect(timeWindowErrors(windowValue({ endTime: '13:00' }))).toEqual({ end: ORDER_ERROR });
     expect(timeWindowErrors(windowValue({ personalMinutes: '1.5' }))).toEqual({ personal: PERSONAL_ERROR });
   });
 
-  it('asks for a missing begin or end and treats an equal window as not later', async () => {
-    const { timeWindowErrors } = await loadTimeWindow();
-
+  it('asks for a missing begin or end and treats an equal window as not later', () => {
     expect(timeWindowErrors(windowValue({
       beginDate: '',
       beginTime: '',
@@ -385,9 +298,7 @@ describe('time window errors', () => {
     expect(timeWindowErrors(windowValue({ endTime: '14:01' }))).toEqual({});
   });
 
-  it('accepts only whole personal minutes from 1 through 100000', async () => {
-    const { timeWindowErrors } = await loadTimeWindow();
-
+  it('accepts only whole personal minutes from 1 through 100000', () => {
     expect(timeWindowErrors(windowValue())).toEqual({});
     expect(timeWindowErrors(windowValue({ personalMinutes: '1' }))).toEqual({});
     expect(timeWindowErrors(windowValue({ personalMinutes: '100000' }))).toEqual({});
@@ -407,9 +318,7 @@ describe('time window errors', () => {
     }))).toEqual({ begin: BEGIN_ERROR, personal: PERSONAL_ERROR });
   });
 
-  it('treats an impossible date or clock as unfilled', async () => {
-    const { timeWindowErrors } = await loadTimeWindow();
-
+  it('treats an impossible date or clock as unfilled', () => {
     expect(timeWindowErrors(windowValue({ beginDate: '2026-02-31' }))).toEqual({ begin: BEGIN_ERROR });
     expect(timeWindowErrors(windowValue({ beginDate: '2026-02-29' }))).toEqual({ begin: BEGIN_ERROR });
     expect(timeWindowErrors(windowValue({ endDate: '2026-04-31' }))).toEqual({ end: END_ERROR });
@@ -426,9 +335,7 @@ describe('time window errors', () => {
 });
 
 describe('time window hours', () => {
-  it('returns 2 hours for 10-24 14:00 to 10-24 16:00', async () => {
-    const { timeWindowHours } = await loadTimeWindow();
-
+  it('returns 2 hours for 10-24 14:00 to 10-24 16:00', () => {
     expect(timeWindowHours(windowValue())).toBe(2);
     expect(timeWindowHours(windowValue({ endTime: '15:30' }))).toBe(1.5);
     expect(timeWindowHours(windowValue({
@@ -439,9 +346,7 @@ describe('time window hours', () => {
     }))).toBe(2);
   });
 
-  it('returns null when a date or time cannot be parsed', async () => {
-    const { timeWindowHours } = await loadTimeWindow();
-
+  it('returns null when a date or time cannot be parsed', () => {
     expect(timeWindowHours(windowValue({
       beginDate: '',
       beginTime: '',
@@ -459,17 +364,14 @@ describe('time window hours', () => {
     expect(timeWindowHours(windowValue({ endTime: '16:60' }))).toBeNull();
   });
 
-  it('returns the signed difference when the end is not later than the start', async () => {
-    const { timeWindowHours } = await loadTimeWindow();
-
+  it('returns the signed difference when the end is not later than the start', () => {
     expect(timeWindowHours(windowValue({ endTime: '13:00' }))).toBe(-1);
     expect(timeWindowHours(windowValue({ endTime: '14:00' }))).toBe(0);
   });
 });
 
 describe('time window from iso', () => {
-  it('splits instants into local date and time fields', async () => {
-    const { timeWindowFromIso } = await loadTimeWindow();
+  it('splits instants into local date and time fields', () => {
     const begin = new Date(2026, 5, 15, 14, 5, 0, 0);
     const end = new Date(2026, 5, 16, 9, 0, 0, 0);
     const beginStamp = localStamp(begin);

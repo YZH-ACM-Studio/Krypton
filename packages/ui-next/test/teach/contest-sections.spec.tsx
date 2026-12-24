@@ -3,18 +3,18 @@ import { resolve } from 'node:path';
 import type { TeachType } from '@hydrooj/common';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { PRIV } from '../../src/lib/perms.ts';
-import { parseContestSnapshot } from '../../src/pages/teach/legacy-forms.ts';
-import type { TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { LegacySnapshotProvider } from '../../src/pages/teach/settings-kit.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { PRIV } from '@/lib/perms';
+import {
+  OtherContestSettingsSection,
+  PlannedTeamBatchSection,
+  VigilEntrySection,
+} from '@/pages/teach/advanced/contest-sections';
+import { parseContestSnapshot } from '@/pages/teach/legacy-forms';
+import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { LegacySnapshotProvider } from '@/pages/teach/settings-kit';
 
-// A static import fails collection while contest-sections.tsx is absent.
-const sectionLoaders = import.meta.glob('../../src/pages/teach/advanced/contest-sections.tsx');
-
-const SECTION_SOURCE = 'src/pages/teach/advanced/contest-sections.tsx';
 const SECTION_FILE = resolve(import.meta.dirname, '../../src/pages/teach/advanced/contest-sections.tsx');
 const CONTEST_ID = '64b7c3a2e4b0f96d1a2c3d4e';
 const BEGIN_ISO = '2026-10-16T06:30:00.000Z';
@@ -50,9 +50,10 @@ const VIGIL_FIELD_NAMES = [
   'vigilProcessWhitelist',
 ] as const;
 
-interface SectionProps {
-  payload: TeachWorkbenchPayload;
-}
+type ContestSection =
+  | typeof VigilEntrySection
+  | typeof PlannedTeamBatchSection
+  | typeof OtherContestSettingsSection;
 
 interface RecordedCall {
   method: string;
@@ -64,33 +65,6 @@ interface RoutedCall {
   method: string;
   url: URL;
   body: string;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function sectionLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(sectionLoaders)) {
-    if (key.endsWith(SECTION_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadSection(name: string): Promise<ComponentType<SectionProps>> {
-  const load = sectionLoader();
-  expect(typeof load, SECTION_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${SECTION_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('contest sections module must be an object');
-  return asComponent(readField(imported, name), name);
 }
 
 function requestUrl(input: RequestInfo | URL): URL {
@@ -329,7 +303,7 @@ function checkedSnapshot(raw: Record<string, unknown>): Record<string, unknown> 
   return raw;
 }
 
-function renderSection(Section: ComponentType<SectionProps>, type: TeachType, payload: TeachWorkbenchPayload, priv: number) {
+function renderSection(Section: ContestSection, type: TeachType, payload: TeachWorkbenchPayload, priv: number) {
   return render(
     <BootstrapProvider bootstrap={pageBootstrap(priv)}>
       <LegacySnapshotProvider type={type} id={CONTEST_ID}>
@@ -357,9 +331,8 @@ describe('vigil entry section', () => {
 
   it('hides the resync control from a teacher who is not a system admin', async () => {
     const raw = checkedSnapshot(contestEdit({}));
-    const Section = await loadSection('VigilEntrySection');
     installFetch(raw);
-    renderSection(Section, 'acm', workbench({
+    renderSection(VigilEntrySection, 'acm', workbench({
       type: 'acm',
       rule: 'acm',
       team: false,
@@ -373,9 +346,8 @@ describe('vigil entry section', () => {
 
   it('posts the existing vigil resync route when a system admin clicks it', async () => {
     const raw = checkedSnapshot(contestEdit({}));
-    const Section = await loadSection('VigilEntrySection');
     const calls = installFetch(raw);
-    renderSection(Section, 'acm', workbench({
+    renderSection(VigilEntrySection, 'acm', workbench({
       type: 'acm',
       rule: 'acm',
       team: false,
@@ -391,9 +363,8 @@ describe('vigil entry section', () => {
 
   it('turns a client-required contest back to a normal page and keeps Vigil on', async () => {
     const raw = checkedSnapshot(contestEdit({ entryMode: 'client_required', vigilEnabled: true }));
-    const Section = await loadSection('VigilEntrySection');
     installFetch(raw);
-    renderSection(Section, 'acm', workbench({
+    renderSection(VigilEntrySection, 'acm', workbench({
       type: 'acm',
       rule: 'acm',
       team: false,
@@ -412,9 +383,8 @@ describe('vigil entry section', () => {
 
   it('saves cleared live and camera switches as false and keeps the snapshot title and pids', async () => {
     const raw = checkedSnapshot(contestEdit({}));
-    const Section = await loadSection('VigilEntrySection');
     const calls = installFetch(raw);
-    renderSection(Section, 'acm', workbench({
+    renderSection(VigilEntrySection, 'acm', workbench({
       type: 'acm',
       rule: 'acm',
       team: false,
@@ -454,9 +424,8 @@ describe('planned team batch section', () => {
         }],
       },
     ));
-    const Section = await loadSection('PlannedTeamBatchSection');
     const calls = installFetch(raw);
-    renderSection(Section, 'acm', workbench({
+    renderSection(PlannedTeamBatchSection, 'acm', workbench({
       type: 'acm',
       rule: 'acm',
       team: true,
@@ -477,9 +446,8 @@ describe('planned team batch section', () => {
 describe('other contest settings section', () => {
   it('shows the rating switch for an oi contest and hides it for an exam', async () => {
     const oi = checkedSnapshot(contestEdit({ rule: 'oi' }));
-    const Section = await loadSection('OtherContestSettingsSection');
     installFetch(oi);
-    const first = renderSection(Section, 'oi', workbench({
+    const first = renderSection(OtherContestSettingsSection, 'oi', workbench({
       type: 'oi',
       rule: 'oi',
       team: false,
@@ -491,7 +459,7 @@ describe('other contest settings section', () => {
 
     const exam = checkedSnapshot(contestEdit({ rule: 'exam' }));
     installFetch(exam);
-    renderSection(Section, 'exam', workbench({
+    renderSection(OtherContestSettingsSection, 'exam', workbench({
       type: 'exam',
       rule: 'exam',
       team: false,
@@ -504,7 +472,6 @@ describe('other contest settings section', () => {
 
   it('disables rated with an explicit note for setConfig contests (rule=contest) and submits rated=false', async () => {
     const setConfigContest = checkedSnapshot(contestEdit({ rule: 'contest', rated: true, autoHide: false }));
-    const Section = await loadSection('OtherContestSettingsSection');
     const calls = installFetch(setConfigContest);
     const payload = workbench({
       type: 'exam',
@@ -514,7 +481,7 @@ describe('other contest settings section', () => {
       manageBatches: false,
     });
     payload.container.setPublication = 'published';
-    renderSection(Section, 'exam', payload, 0);
+    renderSection(OtherContestSettingsSection, 'exam', payload, 0);
 
     const ratedSwitch = await screen.findByRole('switch', { name: RATING_LABEL });
     expect(ratedSwitch).toBeDisabled();

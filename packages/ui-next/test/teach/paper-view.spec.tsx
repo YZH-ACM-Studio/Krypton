@@ -1,16 +1,13 @@
-// A static import fails collection while the paper view modules are absent.
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState, type ComponentType } from 'react';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import type { ProblemKind, SetCodePolicy } from '@hydrooj/common';
-import { TEACH_KIND_LABEL } from '../../src/pages/teach/model.ts';
+import type { ProblemKind } from '@hydrooj/common';
+import { KindTabs } from '@/components/teach/kind-tabs';
+import { TEACH_KIND_LABEL } from '@/pages/teach/model';
+import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
+import { PaperView } from '@/pages/teach/paper-view';
 
-const kindTabLoaders = import.meta.glob('../../src/components/teach/kind-tabs.tsx');
-const paperViewLoaders = import.meta.glob('../../src/pages/teach/paper-view.tsx');
-
-const KIND_TABS_SOURCE = 'src/components/teach/kind-tabs.tsx';
-const PAPER_VIEW_SOURCE = 'src/pages/teach/paper-view.tsx';
 const DOT = '\u00B7';
 const EMPTY_TITLE = '还没有题目';
 const EMPTY_DESCRIPTION = '点「编辑题目」从题库里加题。';
@@ -24,93 +21,6 @@ const HEADER_TOKENS = ['flex', 'flex-wrap', 'items-center', 'gap-x-4', 'gap-y-1'
 const COMPACT_TOKENS = ['gap-2', 'px-4', 'py-8'] as const;
 const HINT_TOKENS = ['text-xs', 'text-fg-subtle'] as const;
 const SMALL_CONTROL = 'h-[calc(var(--control-sm)-4px)]';
-
-interface PaperItem {
-  docId: number;
-  pid: string;
-  title: string;
-  kind: ProblemKind;
-  score: number | null;
-  rawMax?: number;
-  currentRawMax?: number;
-  syncRawMax?: boolean;
-  hidden: boolean;
-  stageId: number | null;
-}
-
-interface PaperStage {
-  id: number;
-  title: string;
-  requireIds: number[];
-}
-
-interface PaperState {
-  type: 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
-  rule: string;
-  setCodePolicy?: SetCodePolicy;
-  revision?: number;
-  items: PaperItem[];
-  stages: PaperStage[] | null;
-  draw: boolean;
-  quotas: Partial<Record<ProblemKind, number>>;
-}
-
-interface KindTabsProps {
-  kinds: readonly ProblemKind[];
-  counts: Partial<Record<ProblemKind, number>>;
-  value: ProblemKind;
-  onValueChange: (kind: ProblemKind) => void;
-  'aria-label'?: string;
-}
-
-interface PaperViewProps {
-  state: PaperState;
-  activeKind: ProblemKind | null;
-  onActiveKindChange: (kind: ProblemKind) => void;
-}
-
-interface PaperViews {
-  KindTabs: ComponentType<KindTabsProps>;
-  PaperView: ComponentType<PaperViewProps>;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadViews(): Promise<PaperViews> {
-  const tabs = await loadModule(kindTabLoaders, KIND_TABS_SOURCE);
-  const view = await loadModule(paperViewLoaders, PAPER_VIEW_SOURCE);
-  return {
-    KindTabs: asComponent<KindTabsProps>(readField(tabs, 'KindTabs'), 'KindTabs'),
-    PaperView: asComponent<PaperViewProps>(readField(view, 'PaperView'), 'PaperView'),
-  };
-}
 
 function classTokens(element: Element): string[] {
   return (element.getAttribute('class') ?? '').split(/\s+/).filter((token) => token.length > 0);
@@ -277,19 +187,17 @@ function paper(fields: {
 }
 
 function PaperHarness({
-  View,
   state,
   initialKind,
   onActiveKindChange,
 }: {
-  View: ComponentType<PaperViewProps>;
   state: PaperState;
   initialKind: ProblemKind | null;
   onActiveKindChange?: (kind: ProblemKind) => void;
 }) {
   const [kind, setKind] = useState<ProblemKind | null>(initialKind);
   return (
-    <View
+    <PaperView
       state={state}
       activeKind={kind}
       onActiveKindChange={(next) => {
@@ -301,11 +209,9 @@ function PaperHarness({
 }
 
 function KindDriver({
-  View,
   state,
   onActiveKindChange,
 }: {
-  View: ComponentType<PaperViewProps>;
   state: PaperState;
   onActiveKindChange: (kind: ProblemKind) => void;
 }) {
@@ -314,7 +220,7 @@ function KindDriver({
     <>
       <button type="button" onClick={() => setKind('programming')}>pick-programming</button>
       <button type="button" onClick={() => setKind('multi')}>pick-multi</button>
-      <View
+      <PaperView
         state={state}
         activeKind={kind}
         onActiveKindChange={(next) => {
@@ -358,8 +264,7 @@ function examPaper(): PaperState {
 }
 
 describe('teach kind tabs', () => {
-  it('reserves a two-digit tabular count and scrolls the given kind order', async () => {
-    const { KindTabs } = await loadViews();
+  it('reserves a two-digit tabular count and scrolls the given kind order', () => {
     render(
       <KindTabs
         kinds={['programming', 'true_false', 'single']}
@@ -381,7 +286,6 @@ describe('teach kind tabs', () => {
   });
 
   it('uses a caller label and reports the kind that was chosen', async () => {
-    const { KindTabs } = await loadViews();
     const onValueChange = vi.fn();
     const user = userEvent.setup();
     render(
@@ -401,8 +305,7 @@ describe('teach kind tabs', () => {
     expect(onValueChange).toHaveBeenCalledWith('programming');
   });
 
-  it('shows zero when a count is missing or not a finite number', async () => {
-    const { KindTabs } = await loadViews();
+  it('shows zero when a count is missing or not a finite number', () => {
     render(
       <KindTabs
         kinds={['true_false', 'programming']}
@@ -422,8 +325,7 @@ describe('teach kind tabs', () => {
 });
 
 describe('teach paper view', () => {
-  it('uses configured PTA grouping and hides numerical score cells for ACM', async () => {
-    const { PaperView } = await loadViews();
+  it('uses configured PTA grouping and hides numerical score cells for ACM', () => {
     const current = examPaper();
     current.setCodePolicy = 'acm';
     current.type = 'acm';
@@ -437,12 +339,10 @@ describe('teach paper view', () => {
     expect(screen.getByText('7-1')).toBeInTheDocument();
   });
   it('shows three occupied exam tabs and continues numbering on the programming tab', async () => {
-    const { PaperView } = await loadViews();
     const onActiveKindChange = vi.fn();
     const user = userEvent.setup();
     render(
       <PaperHarness
-        View={PaperView}
         state={examPaper()}
         initialKind="true_false"
         onActiveKindChange={onActiveKindChange}
@@ -491,11 +391,9 @@ describe('teach paper view', () => {
     expectGroupedRow('编程乙', 'PG10', '7-2', '20 分');
   });
 
-  it('letters an acm paper from A to D without a score column', async () => {
-    const { PaperView } = await loadViews();
+  it('letters an acm paper from A to D without a score column', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'acm',
           items: [
@@ -540,11 +438,9 @@ describe('teach paper view', () => {
     }
   });
 
-  it('shows an oi score column and a kind badge only after a non-programming title', async () => {
-    const { PaperView } = await loadViews();
+  it('shows an oi score column and a kind badge only after a non-programming title', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'oi',
           items: [
@@ -576,11 +472,9 @@ describe('teach paper view', () => {
     expect(classTokens(badge)).toEqual(expect.arrayContaining(['h-4.5', 'text-2xs']));
   });
 
-  it('splits two practice stages into panels and names the prerequisite', async () => {
-    const { PaperView } = await loadViews();
+  it('splits two practice stages into panels and names the prerequisite', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'practice',
           items: [
@@ -622,11 +516,9 @@ describe('teach paper view', () => {
     expect(normalizedText(first)).not.toContain('链表选择');
   });
 
-  it('lays one practice stage out like a flat list numbered from 1', async () => {
-    const { PaperView } = await loadViews();
+  it('lays one practice stage out like a flat list numbered from 1', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'practice',
           items: [
@@ -665,11 +557,9 @@ describe('teach paper view', () => {
   });
 
   it('warns only on the drawn group whose scores differ', async () => {
-    const { PaperView } = await loadViews();
     const user = userEvent.setup();
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'exam',
           draw: true,
@@ -719,11 +609,9 @@ describe('teach paper view', () => {
     expect(within(uniform).getByText('7-2', { exact: true })).toBeTruthy();
   });
 
-  it('shows different homework scores without a draw line', async () => {
-    const { PaperView } = await loadViews();
+  it('shows different homework scores without a draw line', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'homework',
           draw: false,
@@ -753,12 +641,10 @@ describe('teach paper view', () => {
     expect(tabTexts()).toEqual([`${TEACH_KIND_LABEL.single}2`]);
   });
 
-  it('shows the first occupied kind and notifies once when the active kind is absent', async () => {
-    const { PaperView } = await loadViews();
+  it('shows the first occupied kind and notifies once when the active kind is absent', () => {
     const onActiveKindChange = vi.fn();
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'exam',
           items: [
@@ -786,11 +672,9 @@ describe('teach paper view', () => {
     ]);
   });
 
-  it('shows the empty state and no draft badge when the paper has no problems', async () => {
-    const { PaperView } = await loadViews();
+  it('shows the empty state and no draft badge when the paper has no problems', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({ type: 'exam', items: [] })}
         initialKind={null}
         onActiveKindChange={ignoreKind}
@@ -805,12 +689,10 @@ describe('teach paper view', () => {
     expect(panels()).toHaveLength(0);
   });
 
-  it('shows the first occupied kind when the active kind has no problems', async () => {
-    const { PaperView } = await loadViews();
+  it('shows the first occupied kind when the active kind has no problems', () => {
     const onActiveKindChange = vi.fn();
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'exam',
           items: [
@@ -840,12 +722,10 @@ describe('teach paper view', () => {
   });
 
   it('reports the fallback again after the parent leaves the occupied kinds', async () => {
-    const { PaperView } = await loadViews();
     const onActiveKindChange = vi.fn();
     const user = userEvent.setup();
     render(
       <KindDriver
-        View={PaperView}
         state={paper({
           type: 'exam',
           items: [
@@ -879,12 +759,10 @@ describe('teach paper view', () => {
     expect(screen.queryByText('编程甲')).toBeNull();
   });
 
-  it('orders occupied kind tabs by canonical kind order, not item order', async () => {
-    const { PaperView } = await loadViews();
+  it('orders occupied kind tabs by canonical kind order, not item order', () => {
     const onActiveKindChange = vi.fn();
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'homework',
           items: [
@@ -911,11 +789,9 @@ describe('teach paper view', () => {
     expect(screen.queryByText('编程甲')).toBeNull();
   });
 
-  it('shows the empty state instead of stage panels when a practice paper has no problems', async () => {
-    const { PaperView } = await loadViews();
+  it('shows the empty state instead of stage panels when a practice paper has no problems', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'practice',
           items: [],
@@ -939,11 +815,9 @@ describe('teach paper view', () => {
     expect(screen.queryAllByRole('tablist')).toHaveLength(0);
   });
 
-  it('does not show a score column on a multi-stage practice paper', async () => {
-    const { PaperView } = await loadViews();
+  it('does not show a score column on a multi-stage practice paper', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'practice',
           items: [
@@ -974,11 +848,9 @@ describe('teach paper view', () => {
     expect(text).not.toContain('分');
   });
 
-  it('names every prerequisite of a practice stage', async () => {
-    const { PaperView } = await loadViews();
+  it('names every prerequisite of a practice stage', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'practice',
           items: [
@@ -1007,11 +879,9 @@ describe('teach paper view', () => {
     expectStyled(screen.getByText('需先完成「顺序表」、「链表」', { exact: true }), HINT_TOKENS);
   });
 
-  it('treats a missing draw quota as zero and scores the group from that quota', async () => {
-    const { PaperView } = await loadViews();
+  it('treats a missing draw quota as zero and scores the group from that quota', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={paper({
           type: 'exam',
           draw: true,
@@ -1042,11 +912,9 @@ describe('teach paper view', () => {
     expect(screen.queryByText(DRAW_MISMATCH)).toBeNull();
   });
 
-  it('shows drift warning alert and scaling hints on read-only paper view', async () => {
-    const { PaperView } = await loadViews();
+  it('shows drift warning alert and scaling hints on read-only paper view', () => {
     render(
       <PaperHarness
-        View={PaperView}
         state={{
           ...paper({
             type: 'oi',

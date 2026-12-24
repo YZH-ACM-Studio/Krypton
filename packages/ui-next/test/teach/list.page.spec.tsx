@@ -1,14 +1,14 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { teachPath, type TeachType } from '@hydrooj/common';
-import type { ComponentType } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { formatRelativeTime } from '../../src/lib/format.ts';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { GradeColumn, GradeRow } from '../../src/pages/teach/grades-model.ts';
-import type { ReadyGrades } from '../../src/pages/teach/grades-load.ts';
+import { formatRelativeTime } from '@/lib/format';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import type { GradeColumn, GradeRow } from '@/pages/teach/grades-model';
+import type { ReadyGrades } from '@/pages/teach/grades-load';
+import { TeachListPage } from '@/pages/teach/list';
 import {
   formatTeachWindow,
   parseTeachCopySource,
@@ -18,7 +18,7 @@ import {
   type TeachListRow,
   type TeachSharedRow,
   type TeachWorkbenchPayload,
-} from '../../src/pages/teach/model.ts';
+} from '@/pages/teach/model';
 
 const downloadBlob = vi.hoisted(() => vi.fn<(filename: string, blob: Blob) => void>());
 const buildXlsx = vi.hoisted(() => vi.fn<(sheets: readonly unknown[]) => Promise<Blob>>());
@@ -39,10 +39,6 @@ vi.mock('@/pages/teach/grades-load', async (importOriginal) => {
   return { ...actual, loadGrades };
 });
 
-// A static import fails collection while list.tsx is absent.
-const pageLoaders = import.meta.glob('../../src/pages/teach/list.tsx');
-
-const LIST_SOURCE = 'src/pages/teach/list.tsx';
 const ACM_ID = '64b7c3a2e4b0f96d1a2c3d54';
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d55';
 const ENDED_ID = '64b7c3a2e4b0f96d1a2c3d56';
@@ -112,43 +108,6 @@ function pageBootstrap(data: TeachListPayload, generatedAt = '2026-10-17T00:00:0
     udict: {},
     page: { templateName: 'teach_main.html', data },
   };
-}
-
-function pageLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(pageLoaders)) {
-    if (key.endsWith(LIST_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importPageModule(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadTeachListPage(): Promise<ComponentType> {
-  const load = pageLoader();
-  expect(typeof load, LIST_SOURCE).toBe('function');
-  if (typeof load !== 'function') {
-    throw new TypeError(`${LIST_SOURCE} must exist`);
-  }
-  const imported = await importPageModule(load);
-  if (typeof imported !== 'object' || imported === null) {
-    throw new TypeError('teach list module must be an object');
-  }
-  if (!('TeachListPage' in imported)) {
-    throw new TypeError('TeachListPage must be exported');
-  }
-  const component: unknown = imported.TeachListPage;
-  expect(typeof component, 'TeachListPage').toBe('function');
-  if (typeof component !== 'function') {
-    throw new TypeError('TeachListPage must be a function');
-  }
-  return component as ComponentType;
 }
 
 function requestUrl(input: unknown): URL {
@@ -643,12 +602,11 @@ function installLocationAssign(): { assign: ReturnType<typeof vi.fn>; restore: (
   };
 }
 
-async function renderList(payload: TeachListPayload, generatedAt?: string) {
+function renderList(payload: TeachListPayload, generatedAt?: string) {
   rememberLocation(payload);
-  const Page = await loadTeachListPage();
   return render(
     <BootstrapProvider bootstrap={pageBootstrap(payload, generatedAt)}>
-      <Page />
+      <TeachListPage />
     </BootstrapProvider>,
   );
 }
@@ -891,7 +849,7 @@ describe('teach list page', () => {
         view: 'calendar', from: url.searchParams.get('from'), to: url.searchParams.get('to'), rows: [],
       }), { headers: { 'Content-Type': 'application/json' } });
     }));
-    await renderList(mineFixture(), '2026-10-25T15:59:00Z');
+    renderList(mineFixture(), '2026-10-25T15:59:00Z');
     vi.setSystemTime('2026-10-24T00:02:00Z');
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: '日历' }));
@@ -909,7 +867,7 @@ describe('teach list page', () => {
 
   it('labels a configured contest preset by purpose while keeping its existing workbench route', async () => {
     const row = { ...acmRow(), type: 'exam' as const, rule: 'contest', setPurpose: 'contest' as const };
-    await renderList(shell({ rows: [row], typeCounts: counts(1, 0, 1, 0, 0) }));
+    renderList(shell({ rows: [row], typeCounts: counts(1, 0, 1, 0, 0) }));
     const rendered = tableRow(ACM_TITLE);
     expect(badgeOf(rendered, '比赛')).toBeInTheDocument();
     expect(within(rendered).getByRole('link', { name: ACM_TITLE })).toHaveAttribute('href', `/teach/exam/${ACM_ID}`);
@@ -917,7 +875,7 @@ describe('teach list page', () => {
 
   it('links mine rows to the workbench and shows collaborator and owner roles', async () => {
     const payload = mineFixture();
-    await renderList(payload);
+    renderList(payload);
 
     expect(screen.getByRole('heading', { level: 1, name: '题目集' })).toBeInTheDocument();
     expect(screen.getByText(MINE_DESCRIPTION)).toBeInTheDocument();
@@ -982,7 +940,7 @@ describe('teach list page', () => {
       creatable: true,
       typeCounts: counts(14, 2, 7, 1, 4),
     });
-    await renderList(payload);
+    renderList(payload);
 
     const typeList = tablistOf(/作业/);
     expect(within(typeList).getAllByRole('tab')).toHaveLength(5);
@@ -1052,7 +1010,7 @@ describe('teach list page', () => {
   });
 
   it('shows only mine and shared scope tabs when the viewer cannot see all', async () => {
-    await renderList(shell({
+    renderList(shell({
       canSeeAll: false,
       status: 'ended',
       page: 2,
@@ -1082,7 +1040,7 @@ describe('teach list page', () => {
     const firstShared = sharedHomework(HOMEWORK_A, HOMEWORK_A_TITLE);
     const secondShared = sharedHomework(HOMEWORK_B, HOMEWORK_B_TITLE);
     const previewSource = homeworkSource(HOMEWORK_A, HOMEWORK_A_TITLE);
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [firstShared, secondShared],
       typeCounts: counts(2, 0, 2, 0, 0),
@@ -1141,7 +1099,7 @@ describe('teach list page', () => {
   it('shows an absolute timestamp when a set was shared more than seven days ago', async () => {
     const sharedAt = new Date(Date.now() - (10 * 24 * 60 * 60 * 1000)).toISOString();
     const aged = sharedHomework(HOMEWORK_B, HOMEWORK_B_TITLE, sharedAt);
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [aged],
       typeCounts: counts(1, 0, 1, 0, 0),
@@ -1157,7 +1115,7 @@ describe('teach list page', () => {
     const pending = deferredResponse();
     const fetchMock = installFetch(() => pending.promise);
     const previewSource = examSource();
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [sharedExam()],
       typeCounts: counts(1, 0, 1, 0, 0),
@@ -1186,7 +1144,7 @@ describe('teach list page', () => {
   it('shows a danger alert when the shared preview fails', async () => {
     const pending = deferredResponse();
     const fetchMock = installFetch(() => pending.promise);
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [sharedHomework(HOMEWORK_A, HOMEWORK_A_TITLE)],
     }));
@@ -1202,7 +1160,7 @@ describe('teach list page', () => {
   });
 
   it('shows one primary button while the preview dialog is closed', async () => {
-    await renderList(mineFixture());
+    renderList(mineFixture());
 
     expect(screen.queryByRole('dialog')).toBeNull();
     const primary = outsideDialog(primaryControls());
@@ -1215,7 +1173,7 @@ describe('teach list page', () => {
   });
 
   it('hides the create button when every type is closed', async () => {
-    await renderList(shell({
+    renderList(shell({
       rows: [practiceRow()],
       creatable: false,
     }));
@@ -1228,7 +1186,7 @@ describe('teach list page', () => {
   });
 
   it('shows the empty state and a secondary create action when nothing exists', async () => {
-    await renderList(shell({ rows: [] }));
+    renderList(shell({ rows: [] }));
 
     expect(screen.getByText(EMPTY_TITLE)).toBeInTheDocument();
     expect(screen.getByText(EMPTY_DESCRIPTION)).toBeInTheDocument();
@@ -1242,7 +1200,7 @@ describe('teach list page', () => {
   });
 
   it('clears the active filters back to the current scope', async () => {
-    await renderList(shell({
+    renderList(shell({
       scope: 'all',
       canSeeAll: true,
       q: '栈',
@@ -1257,7 +1215,7 @@ describe('teach list page', () => {
   });
 
   it('shows the shared empty state without the mine empty copy', async () => {
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [],
     }));
@@ -1272,7 +1230,7 @@ describe('teach list page', () => {
   it('opens the copy dialog from the header', async () => {
     const fetchMock = installFetch(() => jsonResponse(shell({ rows: [] })));
     const user = userEvent.setup();
-    await renderList(mineFixture());
+    renderList(mineFixture());
 
     expect(fetchMock).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '从已有复制' }));
@@ -1288,7 +1246,7 @@ describe('teach list page', () => {
   it('offers the workbench, a new-tab student view, and copy from the row menu', async () => {
     const user = userEvent.setup();
     const opened = vi.spyOn(window, 'open').mockImplementation(() => null);
-    await renderList(mineFixture());
+    renderList(mineFixture());
 
     const menuButton = namedIn(tableRow(ACM_TITLE), '更多操作');
     const raised = menuButton.closest('.relative.z-10');
@@ -1316,7 +1274,7 @@ describe('teach list page', () => {
     const practice = practiceRow();
     const homework = endedRow();
     const acm = acmRow();
-    await renderList(shell({
+    renderList(shell({
       rows: [practice, homework, acm],
       typeCounts: counts(3, 1, 1, 1, 0),
     }));
@@ -1353,7 +1311,7 @@ describe('teach list page', () => {
   });
 
   it('shows upcoming and ended status marks, the admin role, and the draw count', async () => {
-    await renderList(shell({
+    renderList(shell({
       rows: [drawRow(), endedRow()],
       typeCounts: counts(2, 0, 2, 0, 0),
     }));
@@ -1376,7 +1334,7 @@ describe('teach list page', () => {
   });
 
   it('labels legacy programming contests by purpose', async () => {
-    await renderList(shell({
+    renderList(shell({
       rows: [oiRow()],
       typeCounts: counts(1, 0, 0, 0, 1),
     }));
@@ -1385,7 +1343,7 @@ describe('teach list page', () => {
   });
 
   it('shows the create button when only one type can be created', async () => {
-    await renderList(listPayload({
+    renderList(listPayload({
       scope: 'mine',
       canSeeAll: false,
       filter: { type: 'all', status: 'all', q: '' },
@@ -1411,7 +1369,7 @@ describe('teach list page', () => {
   });
 
   it('treats a status filter as active when the list is empty', async () => {
-    await renderList(shell({
+    renderList(shell({
       scope: 'mine',
       status: 'ended',
       rows: [],
@@ -1428,7 +1386,7 @@ describe('teach list page', () => {
   it('opens the homework student view in a new tab', async () => {
     const user = userEvent.setup();
     const opened = vi.spyOn(window, 'open').mockImplementation(() => null);
-    await renderList(shell({ rows: [endedRow()] }));
+    renderList(shell({ rows: [endedRow()] }));
 
     await user.click(namedIn(tableRow(ENDED_TITLE), '更多操作'));
     expect(await screen.findByRole('menuitem', { name: '打开工作台' })).toHaveAttribute('href', `/teach/homework/${ENDED_ID}`);
@@ -1437,7 +1395,7 @@ describe('teach list page', () => {
 
   it('keeps the search text when the status filter changes', async () => {
     const user = userEvent.setup();
-    await renderList(shell({
+    renderList(shell({
       scope: 'all',
       canSeeAll: true,
       type: 'homework',
@@ -1473,7 +1431,7 @@ describe('teach list page', () => {
     row.problemCount = 7;
     row.stageCount = 1;
     row.participantCount = 3;
-    await renderList(shell({
+    renderList(shell({
       rows: [row],
       typeCounts: counts(1, 1, 0, 0, 0),
     }));
@@ -1490,7 +1448,7 @@ describe('teach list page', () => {
     const previewSource = examSource();
     previewSource.examPaperQuotas = { single: 2, programming: 3 };
     parseTeachCopySource(previewSource);
-    await renderList(shell({
+    renderList(shell({
       scope: 'shared',
       sharedRows: [sharedExam()],
       typeCounts: counts(1, 0, 1, 0, 0),
@@ -1522,7 +1480,7 @@ describe('teach list summary export', () => {
       rows: [acmRow(), practiceRow(), oiRow(), gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('exam', EXAM_ID, EXAM_TITLE)],
       typeCounts: counts(5, 1, 2, 1, 1),
     });
-    const desktop = await renderList(payload);
+    const desktop = renderList(payload);
 
     expectNoUsableTableCheckbox(ACM_TITLE);
     expectNoUsableTableCheckbox(PRACTICE_TITLE);
@@ -1534,7 +1492,7 @@ describe('teach list summary export', () => {
     desktop.unmount();
 
     stubMobileViewport(true);
-    await renderList(payload);
+    renderList(payload);
     expectNoUsableStackCheckbox(ACM_TITLE);
     expectNoUsableStackCheckbox(PRACTICE_TITLE);
     expectNoUsableStackCheckbox(OI_TITLE);
@@ -1544,7 +1502,7 @@ describe('teach list summary export', () => {
 
   it('shows the selection bar for two graded sets and clears it', async () => {
     const user = userEvent.setup();
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('exam', EXAM_ID, EXAM_TITLE), acmRow()],
       typeCounts: counts(3, 0, 2, 1, 0),
     }));
@@ -1574,7 +1532,7 @@ describe('teach list summary export', () => {
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), acmRow()],
       typeCounts: counts(3, 0, 2, 1, 0),
     });
-    const first = await renderList(pageOne);
+    const first = renderList(pageOne);
     await user.click(usableCheckbox(HOMEWORK_A_TITLE));
     expect(screen.getByText('已选 1 项')).toBeInTheDocument();
     first.unmount();
@@ -1592,7 +1550,7 @@ describe('teach list summary export', () => {
       rows: [gradedRow('exam', EXAM_ID, EXAM_TITLE)],
       typeCounts: counts(3, 0, 2, 1, 0),
     });
-    await renderList(pageTwo);
+    renderList(pageTwo);
 
     expect(screen.queryByText(HOMEWORK_A_TITLE)).toBeNull();
     expect(screen.getByText('已选 1 项')).toBeInTheDocument();
@@ -1619,7 +1577,7 @@ describe('teach list summary export', () => {
         summaryGradeRow(2024001, 'S2024001', '李四', '80'),
       ]);
     });
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('homework', HOMEWORK_B, HOMEWORK_B_TITLE)],
       typeCounts: counts(2, 0, 2, 0, 0),
     }), EXPORT_SERVER_INSTANT);
@@ -1676,7 +1634,7 @@ describe('teach list summary export', () => {
       if (payload.container.id === HOMEWORK_B) return gradesB;
       throw new Error(`unexpected grades load ${payload.container.id}`);
     });
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('homework', HOMEWORK_B, HOMEWORK_B_TITLE)],
       typeCounts: counts(2, 0, 2, 0, 0),
     }), EXPORT_SERVER_INSTANT);
@@ -1707,7 +1665,7 @@ describe('teach list summary export', () => {
 
   it('unchecks one selected set and keeps the other selected', async () => {
     const user = userEvent.setup();
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE), gradedRow('exam', EXAM_ID, EXAM_TITLE)],
       typeCounts: counts(2, 0, 1, 1, 0),
     }));
@@ -1735,7 +1693,7 @@ describe('teach list summary export', () => {
     });
     loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow(1, 'S1', '张三', '90')]));
     // The page is generated at 23:30 in Shanghai; the export happens two hours later, past midnight.
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE)],
       typeCounts: counts(1, 0, 1, 0, 0),
     }), '2026-10-17T15:30:00.000Z');
@@ -1766,7 +1724,7 @@ describe('teach list summary export', () => {
     });
     loadGrades.mockResolvedValue(summaryGrades([summaryGradeRow(1, 'S1', '张三', '90')]));
     buildXlsx.mockResolvedValue(new Blob(['summary-xlsx']));
-    await renderList(shell({
+    renderList(shell({
       rows: [gradedRow('homework', HOMEWORK_A, HOMEWORK_A_TITLE)],
       typeCounts: counts(1, 0, 1, 0, 0),
     }));

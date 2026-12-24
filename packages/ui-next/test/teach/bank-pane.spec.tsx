@@ -1,61 +1,25 @@
-// Static imports fail collection while the compose bank modules are absent.
-import { useState, type ComponentType } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors,
 } from '@dnd-kit/core';
+import type { TeachType } from '@hydrooj/common';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { ToastProvider } from '../../src/components/ui/toast.tsx';
+import { ToastProvider } from '@/components/ui/toast';
+import { BankPane } from '@/pages/teach/compose/bank-pane';
+import type { TeachBankItem, TeachKnowledgeCourse, TeachKnowledgeNode } from '@/pages/teach/model';
 
-const paneLoaders = import.meta.glob('../../src/pages/teach/compose/bank-pane.tsx');
-const previewLoaders = import.meta.glob('../../src/pages/teach/compose/bank-preview.tsx');
-
-const PANE_SOURCE = 'src/pages/teach/compose/bank-pane.tsx';
-const PREVIEW_SOURCE = 'src/pages/teach/compose/bank-preview.tsx';
 const ORIGIN = 'http://krypton.local';
 const SHARE_ERROR = '这道题不能共享。';
 const PREVIEW_CONTENT = '给定一张无向图。';
 const TREE_NOTE = '数字是这个知识点（含下级）里你能选、而且这个比赛能用的题。';
 const HIDDEN_KINDS = ['判断题', '单选题', '多选题', '填空题', '主观题'] as const;
 
-type TeachType = 'practice' | 'homework' | 'exam' | 'acm' | 'oi';
-type BasicObjectiveKind = 'single' | 'multi' | 'true_false' | 'blank';
 type User = ReturnType<typeof userEvent.setup>;
-
-interface KnowledgeNode {
-  id: string;
-  title: string;
-  count: number;
-  children: KnowledgeNode[];
-}
-
-interface KnowledgeCourse {
-  id: string;
-  title: string;
-  hidden: boolean;
-  total: number;
-  nodes: KnowledgeNode[];
-}
-
-interface BankItem {
-  docId: number;
-  pid: string;
-  title: string;
-  kind: string;
-  difficulty: number | null;
-  tags: string[];
-  nSubmit: number;
-  nAccept: number;
-  hidden: boolean;
-  mine: boolean;
-  schoolShared: boolean;
-  ownerName: string;
-  courseId: string | null;
-  nodePath: string[];
-}
+type BankPaneProps = ComponentProps<typeof BankPane>;
 
 interface CapturedRequest {
   url: string;
@@ -68,29 +32,15 @@ interface HeldResponse {
   finish: (response: Response) => void;
 }
 
-interface BankPaneProps {
-  type: TeachType;
-  locked: boolean;
-  inPaper: ReadonlySet<number>;
-  selection: ReadonlySet<number>;
-  onToggleSelect: (docId: number, on: boolean) => void;
-  onClearSelection: () => void;
-  onAdd: (items: BankItem[]) => void;
-  onCreateObjective: (kind: BasicObjectiveKind, node: { courseId: string; nodeId: string } | null) => void;
-  onItemsLoaded: (items: BankItem[]) => void;
-  refreshToken: number;
-}
-
 interface HarnessProps {
-  Pane: ComponentType<BankPaneProps>;
   type: TeachType;
   locked: boolean;
   paper: ReadonlySet<number>;
   keyboard: boolean;
   onDragStart?: () => void;
-  onAdd: (items: BankItem[]) => void;
+  onAdd: (items: TeachBankItem[]) => void;
   onCreateObjective: BankPaneProps['onCreateObjective'];
-  onItemsLoaded: (items: BankItem[]) => void;
+  onItemsLoaded: (items: TeachBankItem[]) => void;
 }
 
 interface RenderOptions {
@@ -101,29 +51,29 @@ interface RenderOptions {
   onDragStart?: () => void;
 }
 
-let tree: { courses: KnowledgeCourse[] } = { courses: [] };
-let bankItems: BankItem[] = [];
+let tree: { courses: TeachKnowledgeCourse[] } = { courses: [] };
+let bankItems: TeachBankItem[] = [];
 let bankPageCount = 1;
 let shareFails = false;
 let captured: CapturedRequest[] = [];
 let heldBanks: HeldResponse[] = [];
 let holdQuery = '';
 let pageFailuresLeft = new Map<number, number>();
-let pageItems: Map<number, BankItem[]> | null = null;
+let pageItems: Map<number, TeachBankItem[]> | null = null;
 
-function knowledgeNode(id: string, title: string, count: number, children: KnowledgeNode[] = []): KnowledgeNode {
+function knowledgeNode(id: string, title: string, count: number, children: TeachKnowledgeNode[] = []): TeachKnowledgeNode {
   return {
     id, title, count, children,
   };
 }
 
-function course(id: string, title: string, total: number, hidden: boolean, nodes: KnowledgeNode[]): KnowledgeCourse {
+function course(id: string, title: string, total: number, hidden: boolean, nodes: TeachKnowledgeNode[]): TeachKnowledgeCourse {
   return {
     id, title, hidden, total, nodes,
   };
 }
 
-function algoTree(): { courses: KnowledgeCourse[] } {
+function algoTree(): { courses: TeachKnowledgeCourse[] } {
   return {
     courses: [
       course('empty', '空课程', 0, false, [knowledgeNode('empty-node', '空节点', 0)]),
@@ -136,7 +86,7 @@ function algoTree(): { courses: KnowledgeCourse[] } {
   };
 }
 
-function emptyTree(): { courses: KnowledgeCourse[] } {
+function emptyTree(): { courses: TeachKnowledgeCourse[] } {
   return {
     courses: [
       course('first', '先出现的课', 0, false, [knowledgeNode('first-node', '先出现的点', 0)]),
@@ -145,7 +95,7 @@ function emptyTree(): { courses: KnowledgeCourse[] } {
   };
 }
 
-function bankItem(overrides: Partial<BankItem> & Pick<BankItem, 'docId' | 'pid' | 'title' | 'kind'>): BankItem {
+function bankItem(overrides: Partial<TeachBankItem> & Pick<TeachBankItem, 'docId' | 'pid' | 'title' | 'kind'>): TeachBankItem {
   return {
     difficulty: 2,
     tags: ['图'],
@@ -458,40 +408,7 @@ function parseShare(raw: string): { docIds: number[]; shared: boolean } {
   return { docIds, shared: parsed.shared };
 }
 
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function loaderFor(source: string): (() => Promise<unknown>) | undefined {
-  const groups = source === PREVIEW_SOURCE ? previewLoaders : paneLoaders;
-  for (const [key, load] of Object.entries(groups)) {
-    if (key.endsWith(source)) return () => load();
-  }
-  return undefined;
-}
-
-async function importModule(source: string): Promise<object> {
-  const load = loaderFor(source);
-  expect(typeof load, source).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadBankPane(): Promise<ComponentType<BankPaneProps>> {
-  const paneModule = await importModule(PANE_SOURCE);
-  const previewModule = await importModule(PREVIEW_SOURCE);
-  const preview = readField(previewModule, 'BankPreview');
-  const pane = readField(paneModule, 'BankPane');
-  if (typeof preview !== 'function') throw new TypeError('BankPreview must be a function');
-  if (typeof pane !== 'function') throw new TypeError('BankPane must be a function');
-  return pane as ComponentType<BankPaneProps>;
-}
-
 function BankHarness({
-  Pane,
   type,
   locked,
   paper,
@@ -509,7 +426,7 @@ function BankHarness({
   return (
     <ToastProvider>
       <DndContext sensors={keyboard ? sensors : undefined} onDragStart={onDragStart}>
-        <Pane
+        <BankPane
           type={type}
           locked={locked}
           inPaper={paper}
@@ -533,14 +450,13 @@ function BankHarness({
   );
 }
 
-function renderPane(Pane: ComponentType<BankPaneProps>, options: RenderOptions) {
-  const onAdd = vi.fn<(items: BankItem[]) => void>();
+function renderPane(options: RenderOptions) {
+  const onAdd = vi.fn<(items: TeachBankItem[]) => void>();
   const onCreateObjective = vi.fn<BankPaneProps['onCreateObjective']>();
-  const onItemsLoaded = vi.fn<(items: BankItem[]) => void>();
+  const onItemsLoaded = vi.fn<(items: TeachBankItem[]) => void>();
   const paper = new Set(options.inPaper ?? []);
   const view = render(
     <BankHarness
-      Pane={Pane}
       type={options.type}
       locked={options.locked ?? false}
       paper={paper}
@@ -556,10 +472,9 @@ function renderPane(Pane: ComponentType<BankPaneProps>, options: RenderOptions) 
   };
 }
 
-async function renderLoaded(options: RenderOptions) {
-  const Pane = await loadBankPane();
+function renderLoaded(options: RenderOptions) {
   const user = userEvent.setup();
-  return { user, ...renderPane(Pane, options) };
+  return { user, ...renderPane(options) };
 }
 
 async function openNode(user: User, name: string) {
@@ -694,7 +609,7 @@ afterEach(() => {
 
 describe('compose bank pane', () => {
   it('requests the acm knowledge tree and selects the first course that has problems', async () => {
-    await renderLoaded({ type: 'acm' });
+    renderLoaded({ type: 'acm' });
 
     expect(await screen.findByRole('button', { name: '图论' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '题库' })).toBeInTheDocument();
@@ -721,7 +636,7 @@ describe('compose bank pane', () => {
 
   it('selects the first course when every course total is zero', async () => {
     tree = emptyTree();
-    await renderLoaded({ type: 'acm' });
+    renderLoaded({ type: 'acm' });
 
     expect(await screen.findByRole('button', { name: '先出现的点' })).toBeInTheDocument();
     expect(screen.getByRole('combobox').textContent ?? '').toContain('先出现的课');
@@ -730,7 +645,7 @@ describe('compose bank pane', () => {
 
   it('loads the chosen node and returns to the tree', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user, onItemsLoaded } = await renderLoaded({ type: 'acm' });
+    const { user, onItemsLoaded } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
 
     expect(await screen.findByRole('button', { name: '回到知识点树' })).toBeInTheDocument();
@@ -768,7 +683,7 @@ describe('compose bank pane', () => {
 
   it('excludes problems already in the paper when that filter is on', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user } = await renderLoaded({ type: 'acm', inPaper: [11, 99] });
+    const { user } = renderLoaded({ type: 'acm', inPaper: [11, 99] });
     await openNode(user, '图论');
     await screen.findByRole('checkbox', { name: '只看未加入的' });
     await waitFor(() => {
@@ -787,7 +702,7 @@ describe('compose bank pane', () => {
 
   it('marks problems already in the paper with a disabled check and a check icon', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user } = await renderLoaded({ type: 'acm', inPaper: [11] });
+    const { user } = renderLoaded({ type: 'acm', inPaper: [11] });
     await openNode(user, '图论');
     await screen.findByRole('checkbox', { name: '选择 P0011' });
 
@@ -812,7 +727,7 @@ describe('compose bank pane', () => {
 
   it('adds the two checked problems', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user, onAdd } = await renderLoaded({ type: 'acm' });
+    const { user, onAdd } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByRole('checkbox', { name: '选择 P0011' });
 
@@ -834,7 +749,7 @@ describe('compose bank pane', () => {
 
   it('previews my objective with the standard answer and hides the share switch on someone else\'s problem', async () => {
     bankItems = [MINE_SINGLE, OTHER_SINGLE];
-    const { user } = await renderLoaded({ type: 'exam' });
+    const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     await screen.findByText('我的单选题');
     expect(screen.queryByText(/不能加/)).toBeNull();
@@ -859,7 +774,7 @@ describe('compose bank pane', () => {
   it('rolls the share switch back when the school bank request fails', async () => {
     bankItems = [MINE_SINGLE];
     shareFails = true;
-    const { user } = await renderLoaded({ type: 'exam' });
+    const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     const dialog = await openPreview(user, '我的单选题');
     const share = within(dialog).getByRole('switch', { name: '共享到学校题库' });
@@ -882,7 +797,7 @@ describe('compose bank pane', () => {
 
   it('disables create and every add button when locked', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user } = await renderLoaded({ type: 'acm', locked: true });
+    const { user } = renderLoaded({ type: 'acm', locked: true });
     await openNode(user, '图论');
 
     const created = await screen.findByRole('button', { name: '新建' });
@@ -906,7 +821,7 @@ describe('compose bank pane', () => {
         course('many', '题很多', 5, false, [knowledgeNode('many-node', '很多知识点', 5)]),
       ],
     };
-    await renderLoaded({ type: 'acm' });
+    renderLoaded({ type: 'acm' });
 
     expect(await screen.findByRole('button', { name: '唯一知识点' })).toBeInTheDocument();
     expect(screen.getByRole('combobox').textContent ?? '').toContain('只有一题');
@@ -916,7 +831,7 @@ describe('compose bank pane', () => {
 
   it('shows the pass rate when one submission exists', async () => {
     bankItems = [ONCE, NEVER];
-    const { user } = await renderLoaded({ type: 'acm' });
+    const { user } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByText('只交过一次');
 
@@ -926,7 +841,7 @@ describe('compose bank pane', () => {
 
   it('names the owner only for a hidden shared problem that is not mine', async () => {
     bankItems = [PUBLIC_SHARED, HIDDEN_SHARED, MINE_SHARED];
-    const { user } = await renderLoaded({ type: 'acm' });
+    const { user } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByText('别人共享的隐藏题');
 
@@ -937,7 +852,7 @@ describe('compose bank pane', () => {
 
   it('calls a public problem a public school-bank item in the preview', async () => {
     bankItems = [SHORTEST];
-    const { user } = await renderLoaded({ type: 'acm' });
+    const { user } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     const dialog = await openPreview(user, '最短路');
 
@@ -949,7 +864,7 @@ describe('compose bank pane', () => {
 
   it('puts the standard answer badge on the true option', async () => {
     bankItems = [TRUE_FALSE];
-    const { user } = await renderLoaded({ type: 'exam' });
+    const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     const dialog = await openPreview(user, '判断对错');
 
@@ -960,7 +875,7 @@ describe('compose bank pane', () => {
   it('shows load more while another page remains', async () => {
     bankItems = [TRAVERSAL];
     bankPageCount = 2;
-    const { user } = await renderLoaded({ type: 'acm' });
+    const { user } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByText('图的遍历');
 
@@ -975,7 +890,7 @@ describe('compose bank pane', () => {
   it('activates add and select from the keyboard without starting a drag', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
     const onDragStart = vi.fn();
-    const { user, onAdd } = await renderLoaded({ type: 'acm', keyboard: true, onDragStart });
+    const { user, onAdd } = renderLoaded({ type: 'acm', keyboard: true, onDragStart });
     await openNode(user, '图论');
     const add = await screen.findByRole('button', { name: '加入 P0012' });
     add.focus();
@@ -993,7 +908,7 @@ describe('compose bank pane', () => {
 
   it('keeps a successful school-bank share after a later failure and a reopen', async () => {
     bankItems = [MINE_SINGLE];
-    const { user } = await renderLoaded({ type: 'exam' });
+    const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     const dialog = await openPreview(user, '我的单选题');
     expect(within(dialog).getByRole('switch', { name: '共享到学校题库' })).not.toBeChecked();
@@ -1030,7 +945,7 @@ describe('compose bank pane', () => {
 
   it('drops the selection when the source tab changes', async () => {
     bankItems = [TRAVERSAL, SHORTEST];
-    const { user, onAdd } = await renderLoaded({ type: 'acm' });
+    const { user, onAdd } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByRole('checkbox', { name: '选择 P0011' });
     await user.click(screen.getByRole('checkbox', { name: '选择 P0011' }));
@@ -1053,13 +968,13 @@ describe('compose bank pane', () => {
   it('retries the same page when load more fails and then asks for the next page', async () => {
     bankItems = [TRAVERSAL];
     bankPageCount = 3;
-    pageItems = new Map<number, BankItem[]>([
+    pageItems = new Map<number, TeachBankItem[]>([
       [1, [TRAVERSAL]],
       [2, [SHORTEST]],
       [3, [ONCE]],
     ]);
     pageFailuresLeft.set(2, 1);
-    const { user } = await renderLoaded({ type: 'acm' });
+    const { user } = renderLoaded({ type: 'acm' });
     await openNode(user, '图论');
     await screen.findByText('图的遍历');
     expect(bankPages().filter((page) => page === '1').length).toBeGreaterThan(0);
@@ -1092,7 +1007,7 @@ describe('compose bank pane', () => {
 
   it('keeps a share on when a debounced list response arrives with the old value', async () => {
     bankItems = [MINE_SINGLE, HIDDEN_SHARED];
-    const { user, onAdd } = await renderLoaded({ type: 'exam' });
+    const { user, onAdd } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     await screen.findByText('我的单选题');
     expect(within(rowOf('P0042')).getByText('共享自郑老师')).toBeInTheDocument();
@@ -1145,7 +1060,7 @@ describe('compose bank pane', () => {
 
   it('shows a warning instead of throwing when a single question has 27 options', async () => {
     bankItems = [LONG_SINGLE];
-    const { user } = await renderLoaded({ type: 'exam' });
+    const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
     await screen.findByText('选项很多的单选题');
     const dialog = await openPreview(user, '选项很多的单选题');

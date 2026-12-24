@@ -1,17 +1,13 @@
-import { createDraftConfig, type TeachTab, type TeachType } from '@hydrooj/common';
+import { createDraftConfig, type TeachType } from '@hydrooj/common';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { legacyEditPath, parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '../../src/pages/teach/legacy-forms.ts';
-import type { TeachCapabilities, TeachLinks, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '../../src/pages/teach/settings-kit.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { legacyEditPath, parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '@/pages/teach/legacy-forms';
+import type { TeachCapabilities, TeachLinks, TeachWorkbenchPayload } from '@/pages/teach/model';
+import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
+import { AdvancedTab } from '@/pages/teach/tabs/advanced';
 
-// A static import fails collection while advanced.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/advanced.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/advanced.tsx';
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d40';
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d41';
 const ACM_ID = '64b7c3a2e4b0f96d1a2c3d42';
@@ -20,11 +16,6 @@ const OI_ID = '64b7c3a2e4b0f96d1a2c3d44';
 const SCHOOL_ID = '64b7c3a2e4b0f96d1a2c3d50';
 const SEAT_INVITE_CODE = 'seat-invite';
 const CREATE_SEAT_LABEL = '创建考试活动并安排座位';
-
-interface AdvancedTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
 
 interface RecordedCall {
   method: string;
@@ -35,35 +26,6 @@ interface RecordedCall {
 interface RoutedCall {
   method: string;
   url: URL;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (!key.endsWith(TAB_SOURCE)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadAdvancedTab(): Promise<ComponentType<AdvancedTabProps>> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('advanced tab module must be an object');
-  return asComponent<AdvancedTabProps>(readField(imported, 'AdvancedTab'), 'AdvancedTab');
 }
 
 function requestUrl(input: RequestInfo | URL): URL {
@@ -383,7 +345,6 @@ function editDocument(value: TeachWorkbenchPayload, snapshotManageBatches: boole
 }
 
 function renderTab(
-  AdvancedTab: ComponentType<AdvancedTabProps>,
   value: TeachWorkbenchPayload,
   snapshotManageBatches = value.capabilities.canManageTeamBatches,
   editRaw?: Record<string, unknown>,
@@ -419,14 +380,14 @@ describe('advanced settings categories', () => {
       rule: 'homework',
       links: { grading: `/manage/grading/${HOMEWORK_ID}`, print: '/print', code: '/code' },
     });
-    renderTab(await loadAdvancedTab(), value);
+    renderTab(value);
     await select('管理工具');
     expect(screen.getByRole('link', { name: /附件文件/ })).toBeVisible();
     expect(screen.queryByRole('link', { name: /打印服务|主观题阅卷|导出代码/ })).toBeNull();
   });
   it('omits stage editor on practice advanced tab and switches between integrity and tools', async () => {
     const value = workbench({ type: 'practice', id: PRACTICE_ID, rule: 'problem_set', links: { redemption: '/manage/redemption-codes' } });
-    const calls = renderTab(await loadAdvancedTab(), value);
+    const calls = renderTab(value);
     expect(screen.queryByRole('tab', { name: '阶段与先修' })).toBeNull();
     expect(await screen.findByText('禁止粘贴或拖入外部代码')).toBeVisible();
     await waitFor(() => expect(calls.some((call) => call.pathname === `/practice-integrity/problemSet/${PRACTICE_ID}`)).toBe(true));
@@ -434,12 +395,12 @@ describe('advanced settings categories', () => {
     expect(screen.getByRole('link', { name: /兑换码/ })).toHaveAttribute('href', '/manage/redemption-codes');
   });
   it('omits unavailable management links', async () => {
-    renderTab(await loadAdvancedTab(), workbench({ type: 'practice', id: PRACTICE_ID, rule: 'problem_set' }));
+    renderTab(workbench({ type: 'practice', id: PRACTICE_ID, rule: 'problem_set' }));
     await select('管理工具');
     expect(screen.queryByRole('link', { name: /兑换码/ })).toBeNull();
   });
   it.each([false, true])('only exposes team-batch management with capability %s', async (manageBatches) => {
-    renderTab(await loadAdvancedTab(), workbench({ type: 'acm', id: ACM_ID, rule: 'acm', team: true, manageBatches }), manageBatches);
+    renderTab(workbench({ type: 'acm', id: ACM_ID, rule: 'acm', team: true, manageBatches }), manageBatches);
     await screen.findByRole('tab', { name: '其它设置' });
     if (manageBatches) {
       await select('队伍批次预绑定');
@@ -453,14 +414,14 @@ describe('advanced settings categories', () => {
     const setConfig = createDraftConfig('contest');
     setConfig.settings.codePolicy = 'acm';
     edit.tdoc.setConfig = setConfig;
-    renderTab(await loadAdvancedTab(), payload, true, edit);
+    renderTab(payload, true, edit);
     await select('队伍批次预绑定');
     expect(await screen.findByText('赛前组队批次')).toBeVisible();
     await select('座位与机房');
     expect(await screen.findByRole('button', { name: CREATE_SEAT_LABEL })).toBeVisible();
   });
   it('explains the team prerequisite for individual contests', async () => {
-    renderTab(await loadAdvancedTab(), workbench({ type: 'acm', id: ACM_ID, rule: 'acm', team: false, manageBatches: true }), true);
+    renderTab(workbench({ type: 'acm', id: ACM_ID, rule: 'acm', team: false, manageBatches: true }), true);
     await select('队伍批次预绑定');
     expect(await screen.findByText(/先在「学生」里打开组队参赛/)).toBeVisible();
   });
@@ -471,13 +432,13 @@ describe('advanced settings categories', () => {
       participantScopeMode: 'schools',
       participantSchoolIds: [SCHOOL_ID],
     });
-    renderTab(await loadAdvancedTab(), value, false, edit);
+    renderTab(value, false, edit);
     await select('座位与机房');
     expect(await screen.findByText(/仅邀请码/)).toBeVisible();
     expect(screen.queryByRole('button', { name: CREATE_SEAT_LABEL })).toBeNull();
   });
   it('does not show exam seating or team batches for OI', async () => {
-    renderTab(await loadAdvancedTab(), workbench({ type: 'oi', id: OI_ID, rule: 'oi', team: true, manageBatches: true }), true);
+    renderTab(workbench({ type: 'oi', id: OI_ID, rule: 'oi', team: true, manageBatches: true }), true);
     await screen.findByRole('tab', { name: '其它设置' });
     expect(screen.queryByRole('tab', { name: '座位与机房' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '队伍批次预绑定' })).toBeNull();

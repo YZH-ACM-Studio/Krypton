@@ -1,16 +1,12 @@
-// A static import fails collection while src/pages/teach/tabs/grades.tsx is absent.
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ProblemKind, TeachTab, TeachType } from '@hydrooj/common';
-import type { ReactElement } from 'react';
+import type { ProblemKind, TeachType } from '@hydrooj/common';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { TeachPaper, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/grades.tsx');
-const TAB_SOURCE = 'src/pages/teach/tabs/grades.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import type { TeachPaper, TeachWorkbenchPayload } from '@/pages/teach/model';
+import { GradesTab } from '@/pages/teach/tabs/grades';
 
 const EXAM_ID = '64b7c3a2e4b0f96d1a2c3d53';
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d52';
@@ -20,44 +16,12 @@ const DOT = '\u00B7';
 const DASH = '\u2014';
 
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-type GradesTabType = (props: { payload: TeachWorkbenchPayload; onNavigateTab: (tab: TeachTab) => void }) => ReactElement;
 
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 
 let capturedBlobs: Blob[] = [];
 let clickedAnchors: HTMLAnchorElement[] = [];
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-async function loadGradesTab(): Promise<GradesTabType> {
-  const imported = await loadModule(tabLoaders, TAB_SOURCE);
-  const component = readField(imported, 'GradesTab');
-  expect(typeof component, 'GradesTab').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('GradesTab must be a function');
-  return component as GradesTabType;
-}
 
 function requestUrl(input: unknown): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -141,10 +105,10 @@ function pageBootstrap(): KryptonBootstrap {
   };
 }
 
-function renderGrades(Tab: GradesTabType, payload: TeachWorkbenchPayload) {
+function renderGrades(payload: TeachWorkbenchPayload) {
   return render(
     <BootstrapProvider bootstrap={pageBootstrap()}>
-      <Tab payload={payload} onNavigateTab={() => undefined} />
+      <GradesTab payload={payload} onNavigateTab={() => undefined} />
     </BootstrapProvider>,
   );
 }
@@ -399,14 +363,13 @@ interface Opened {
 }
 
 async function openExam(rapidReview?: (init?: RequestInit) => Response): Promise<Opened> {
-  const Tab = await loadGradesTab();
   const user = userEvent.setup();
   const fetchMock = installFetch((url) => {
     if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) return jsonResponse(examParticipants());
     if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) return jsonResponse(examBoard());
     return hydroError(`未知请求 ${url.pathname}`, 404);
   }, rapidReview);
-  renderGrades(Tab, examPayload());
+  renderGrades(examPayload());
   await screen.findByRole('cell', { name: /陈思远/ });
   return { user, fetchMock };
 }
@@ -586,7 +549,6 @@ describe('teach grades tab', () => {
       zhaoScores[docId] = docId <= 107 ? '2' : '0';
       chenScores[docId] = '2';
     }
-    const Tab = await loadGradesTab();
     const user = userEvent.setup();
     const fetchMock = installFetch((url) => {
       if (url.pathname === `/teach/homework/${HOMEWORK_ID}/participants`) {
@@ -649,7 +611,7 @@ describe('teach grades tab', () => {
       }
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    renderGrades(Tab, workbench({
+    renderGrades(workbench({
       type: 'homework',
       rule: 'homework',
       id: HOMEWORK_ID,
@@ -736,7 +698,6 @@ describe('teach grades tab', () => {
   });
 
   it('loads the roster as progress and does not request a scoreboard', async () => {
-    const Tab = await loadGradesTab();
     const fetchMock = installFetch((url) => {
       if (url.pathname === `/problem-sets/${PRACTICE_ID}/roster`) {
         return jsonResponse({
@@ -771,7 +732,7 @@ describe('teach grades tab', () => {
       }
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    renderGrades(Tab, workbench({
+    renderGrades(workbench({
       type: 'practice',
       rule: 'problem_set',
       id: PRACTICE_ID,
@@ -835,7 +796,6 @@ describe('teach grades tab', () => {
   });
 
   it('shows the server message and retries', async () => {
-    const Tab = await loadGradesTab();
     let participantCalls = 0;
     installFetch((url) => {
       if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) {
@@ -846,7 +806,7 @@ describe('teach grades tab', () => {
       if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) return jsonResponse(examBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    renderGrades(Tab, examPayload());
+    renderGrades(examPayload());
     const alert = await screen.findByRole('alert');
     expect(alert.textContent ?? '').toContain(SERVER_MESSAGE);
     const user = userEvent.setup();
@@ -857,7 +817,6 @@ describe('teach grades tab', () => {
   });
 
   it('merges post-deadline practice scores as formal/practice inside coding cells without extra table columns', async () => {
-    const Tab = await loadGradesTab();
     const hwId = '64c000000000000000000022';
     const hwPayload = workbench({
       type: 'homework',
@@ -951,7 +910,7 @@ describe('teach grades tab', () => {
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
 
-    renderGrades(Tab, hwPayload);
+    renderGrades(hwPayload);
     expect(await screen.findByRole('cell', { name: /付冰玉/ })).toBeInTheDocument();
 
     const headers = headerTexts();

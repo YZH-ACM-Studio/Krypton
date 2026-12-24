@@ -1,10 +1,9 @@
 import { teachPath } from '@hydrooj/common';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
-import type { ComponentType } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap, type KryptonUser } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUser } from '@/lib/bootstrap';
 import {
   parseTeachComposePayload,
   parseTeachListPayload,
@@ -14,15 +13,13 @@ import {
   type TeachListPayload,
   type TeachNewPayload,
   type TeachWorkbenchPayload,
-} from '../../src/pages/teach/model.ts';
-import { paperFromPayload } from '../../src/pages/teach/paper.ts';
-import { initialComposeState } from '../../src/pages/teach/compose/draft.ts';
-import { PageResolver } from '../../src/pages/resolver.tsx';
-import { Sidebar } from '../../src/components/layout/sidebar.tsx';
+} from '@/pages/teach/model';
+import { paperFromPayload } from '@/pages/teach/paper';
+import { initialComposeState } from '@/pages/teach/compose/draft';
+import { LegacyEditRedirectPage } from '@/pages/teach/legacy-redirect';
+import { PageResolver } from '@/pages/resolver';
+import { Sidebar } from '@/components/layout/sidebar';
 
-const redirectLoaders = import.meta.glob('../../src/pages/teach/legacy-redirect.tsx');
-
-const REDIRECT_SOURCE = 'src/pages/teach/legacy-redirect.tsx';
 const GENERATED_AT = '2024-06-15T04:00:00.000Z';
 const BEGIN_AT = '2024-06-15T02:00:00.000Z';
 const END_AT = '2024-06-15T06:00:00.000Z';
@@ -148,36 +145,6 @@ function navGroups(): HTMLElement[] {
   return [...nav.children].filter((node): node is HTMLElement => node instanceof HTMLElement);
 }
 
-function redirectLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(redirectLoaders)) {
-    if (key.endsWith(REDIRECT_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function importRedirect(load: () => Promise<unknown>): Promise<unknown> {
-  try {
-    return await load();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    expect.fail(message);
-  }
-}
-
-async function loadRedirectPage(): Promise<ComponentType> {
-  const load = redirectLoader();
-  expect(typeof load, REDIRECT_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${REDIRECT_SOURCE} must exist`);
-  const imported = await importRedirect(load);
-  if (typeof imported !== 'object' || imported === null || !('LegacyEditRedirectPage' in imported)) {
-    throw new TypeError('LegacyEditRedirectPage must be exported');
-  }
-  const component: unknown = imported.LegacyEditRedirectPage;
-  expect(typeof component, 'LegacyEditRedirectPage').toBe('function');
-  if (typeof component !== 'function') throw new TypeError('LegacyEditRedirectPage must be a function');
-  return component as ComponentType;
-}
-
 function installLocation(href: string): ReturnType<typeof vi.fn> {
   const saved = window.location;
   const url = new URL(href, saved.origin);
@@ -214,20 +181,19 @@ function replacedUrl(replace: ReturnType<typeof vi.fn>): URL {
   return new URL(target, 'http://krypton.local');
 }
 
-async function renderRedirect(options: {
+function renderRedirect(options: {
   templateName: string;
   pageName: string;
   href: string;
   tdoc?: Record<string, unknown>;
-}): Promise<ReturnType<typeof vi.fn>> {
+}): ReturnType<typeof vi.fn> {
   const replace = installLocation(options.href);
-  const Page = await loadRedirectPage();
   render(
     <BootstrapProvider bootstrap={bootstrap(options.templateName, {
       page_name: options.pageName,
       tdoc: options.tdoc ?? {},
     })}>
-      <Page />
+      <LegacyEditRedirectPage />
     </BootstrapProvider>,
   );
   return replace;
@@ -474,7 +440,7 @@ describe('teach page registration', () => {
 
 describe('legacy edit redirect', () => {
   it('sends an ioi contest edit to the oi workbench settings tab', async () => {
-    const replace = await renderRedirect({
+    const replace = renderRedirect({
       templateName: 'contest_edit.html',
       pageName: 'contest_edit',
       href: `/contest/${CONTEST_ID}/edit`,
@@ -492,7 +458,7 @@ describe('legacy edit redirect', () => {
   });
 
   it('keeps fromCourse and chapter when opening homework create', async () => {
-    const replace = await renderRedirect({
+    const replace = renderRedirect({
       templateName: 'homework_edit.html',
       pageName: 'homework_create',
       href: '/homework/create?fromCourse=a&chapter=2',
@@ -510,7 +476,7 @@ describe('legacy edit redirect', () => {
   });
 
   it('sends contest create to exam or acm from the rule query', async () => {
-    const exam = await renderRedirect({
+    const exam = renderRedirect({
       templateName: 'contest_edit.html',
       pageName: 'contest_create',
       href: '/contest/create?rule=exam',
@@ -523,7 +489,7 @@ describe('legacy edit redirect', () => {
 
     cleanup();
     releaseLocation();
-    const acm = await renderRedirect({
+    const acm = renderRedirect({
       templateName: 'contest_edit.html',
       pageName: 'contest_create',
       href: '/contest/create',
@@ -536,7 +502,7 @@ describe('legacy edit redirect', () => {
   });
 
   it('sends homework and problem set edits to settings and practice create to the new form', async () => {
-    const homework = await renderRedirect({
+    const homework = renderRedirect({
       templateName: 'homework_edit.html',
       pageName: 'homework_edit',
       href: `/homework/${HOMEWORK_ID}/edit`,
@@ -550,7 +516,7 @@ describe('legacy edit redirect', () => {
 
     cleanup();
     releaseLocation();
-    const practice = await renderRedirect({
+    const practice = renderRedirect({
       templateName: 'problem_set_edit.html',
       pageName: 'problem_set_edit',
       href: `/problem-sets/${PRACTICE_ID}/edit`,
@@ -564,7 +530,7 @@ describe('legacy edit redirect', () => {
 
     cleanup();
     releaseLocation();
-    const created = await renderRedirect({
+    const created = renderRedirect({
       templateName: 'problem_set_edit.html',
       pageName: 'problem_set_create',
       href: '/problem-sets/create',
@@ -577,7 +543,7 @@ describe('legacy edit redirect', () => {
   });
 
   it('stays on the page and explains when the edit target is missing', async () => {
-    const replace = await renderRedirect({
+    const replace = renderRedirect({
       templateName: 'contest_edit.html',
       pageName: 'contest_edit',
       href: '/contest/edit',

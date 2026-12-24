@@ -1,14 +1,32 @@
 // @vitest-environment node
-// Static imports fail collection while the teach model and api modules are absent.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  getJson,
+  postForm,
+  postJson,
+  teachApi,
+  type TeachBankQuery,
+} from '@/pages/teach/api';
+import {
+  formatTeachWindow,
+  OI_RULE_LABEL,
+  parseTeachBankPage,
+  parseTeachBankPreview,
+  parseTeachComposePayload,
+  parseTeachCopySource,
+  parseTeachKnowledgeTree,
+  parseTeachListPayload,
+  parseTeachNewPayload,
+  parseTeachParticipants,
+  parseTeachShareState,
+  parseTeachWorkbenchPayload,
+  TEACH_KIND_LABEL,
+  TEACH_STATUS_LABEL,
+  TEACH_TYPE_LABEL,
+  TEACH_TYPE_NOUN,
+} from '@/pages/teach/model';
 
 process.env.TZ = 'Asia/Shanghai';
-
-const modelLoaders = import.meta.glob('../../src/pages/teach/model.ts');
-const apiLoaders = import.meta.glob('../../src/pages/teach/api.ts');
-
-const MODEL_SOURCE = 'src/pages/teach/model.ts';
-const API_SOURCE = 'src/pages/teach/api.ts';
 
 const DENIED = '你不能管理这个题目集。';
 const LOAD_FAILED = '加载题目集失败';
@@ -16,89 +34,18 @@ const PARSE_FAILED = '服务器返回了无法解析的响应';
 const CONTAINER_ID = '64b8000000000000000000a1';
 const SHANGHAI_NOW = new Date('2026-10-16T12:00:00Z');
 
-const PARSER_NAMES = [
-  'parseTeachListPayload',
-  'parseTeachNewPayload',
-  'parseTeachCopySource',
-  'parseTeachWorkbenchPayload',
-  'parseTeachComposePayload',
-  'parseTeachShareState',
-  'parseTeachKnowledgeTree',
-  'parseTeachBankPage',
-  'parseTeachBankPreview',
-  'parseTeachParticipants',
-] as const;
-
-interface TeachBankQuery {
-  type: string;
-  course: string;
-  node: string;
-  source: string;
-  kind: string;
-  difficulty: number | string;
-  q: string;
-  exclude: number[];
-  page: number;
-}
-
-interface TeachWindowInput {
-  type: string;
-  beginAt: string | null;
-  endAt: string | null;
-  durationMinutes: number | null;
-}
-
-interface TeachApi {
-  getJson: (path: string, fallback: string) => Promise<unknown>;
-  postForm: (path: string, body: URLSearchParams, fallback: string) => Promise<unknown>;
-  postJson: (path: string, body: Record<string, unknown>, fallback: string) => Promise<unknown>;
-  list: (query: URLSearchParams) => string;
-  copyable: (type: string, id: string) => string;
-  provenance: (type: string, id: string) => string;
-  share: (type: string, id: string) => string;
-  participants: (type: string, id: string) => string;
-  knowledgeTree: (type: string) => string;
-  bank: (query: TeachBankQuery) => string;
-  bankPreview: (type: string, docId: number) => string;
-  schoolBank: unknown;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asFunction<Fn extends (...args: never[]) => unknown>(value: unknown, key: string): Fn {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as Fn;
-}
-
-function moduleLoader(loaders: object, source: string): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(loaders)) {
-    if (!key.endsWith(source)) continue;
-    if (typeof load !== 'function') return undefined;
-    return load as () => Promise<unknown>;
-  }
-  return undefined;
-}
-
-async function loadModule(loaders: object, source: string): Promise<object> {
-  const load = moduleLoader(loaders, source);
-  expect(typeof load, `${source} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${source} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${source} must be a module`);
-  return imported;
-}
-
-function loadModel(): Promise<object> {
-  return loadModule(modelLoaders, MODEL_SOURCE);
-}
-
-function loadApiModule(): Promise<object> {
-  return loadModule(apiLoaders, API_SOURCE);
-}
+const PARSERS: ReadonlyArray<readonly [string, (raw: unknown) => unknown]> = [
+  ['parseTeachListPayload', parseTeachListPayload],
+  ['parseTeachNewPayload', parseTeachNewPayload],
+  ['parseTeachCopySource', parseTeachCopySource],
+  ['parseTeachWorkbenchPayload', parseTeachWorkbenchPayload],
+  ['parseTeachComposePayload', parseTeachComposePayload],
+  ['parseTeachShareState', parseTeachShareState],
+  ['parseTeachKnowledgeTree', parseTeachKnowledgeTree],
+  ['parseTeachBankPage', parseTeachBankPage],
+  ['parseTeachBankPreview', parseTeachBankPreview],
+  ['parseTeachParticipants', parseTeachParticipants],
+];
 
 function typeErrorMessage(run: () => unknown): string {
   try {
@@ -309,46 +256,12 @@ function expectShanghaiClock(): void {
   expect(new Date('2026-10-24T06:00:00Z').getHours(), 'test clock must be Asia/Shanghai').toBe(14);
 }
 
-async function readApi(): Promise<TeachApi> {
-  const api = await loadApiModule();
-  const teachApi = readField(api, 'teachApi');
-  if (typeof teachApi !== 'object' || teachApi === null) throw new TypeError('teachApi must be an object');
-  return {
-    getJson: asFunction<TeachApi['getJson']>(readField(api, 'getJson'), 'getJson'),
-    postForm: asFunction<TeachApi['postForm']>(readField(api, 'postForm'), 'postForm'),
-    postJson: asFunction<TeachApi['postJson']>(readField(api, 'postJson'), 'postJson'),
-    list: asFunction<TeachApi['list']>(readField(teachApi, 'list'), 'teachApi.list'),
-    copyable: asFunction<TeachApi['copyable']>(readField(teachApi, 'copyable'), 'teachApi.copyable'),
-    provenance: asFunction<TeachApi['provenance']>(readField(teachApi, 'provenance'), 'teachApi.provenance'),
-    share: asFunction<TeachApi['share']>(readField(teachApi, 'share'), 'teachApi.share'),
-    participants: asFunction<TeachApi['participants']>(readField(teachApi, 'participants'), 'teachApi.participants'),
-    knowledgeTree: asFunction<TeachApi['knowledgeTree']>(readField(teachApi, 'knowledgeTree'), 'teachApi.knowledgeTree'),
-    bank: asFunction<TeachApi['bank']>(readField(teachApi, 'bank'), 'teachApi.bank'),
-    bankPreview: asFunction<TeachApi['bankPreview']>(readField(teachApi, 'bankPreview'), 'teachApi.bankPreview'),
-    schoolBank: readField(teachApi, 'schoolBank'),
-  };
-}
-
-async function formatWindow(input: TeachWindowInput, now: Date): Promise<string> {
-  const model = await loadModel();
-  const formatTeachWindow = asFunction<(value: TeachWindowInput, at: Date) => string>(
-    readField(model, 'formatTeachWindow'),
-    'formatTeachWindow',
-  );
-  return formatTeachWindow(input, now);
-}
-
 describe('teach model and api', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('parses a complete workbench payload and rejects a missing links field', async () => {
-    const model = await loadModel();
-    const parseTeachWorkbenchPayload = asFunction<(raw: unknown) => unknown>(
-      readField(model, 'parseTeachWorkbenchPayload'),
-      'parseTeachWorkbenchPayload',
-    );
+  it('parses a complete workbench payload and rejects a missing links field', () => {
     const fixture = workbenchFixture();
 
     expect(parseTeachWorkbenchPayload(fixture)).toEqual(fixture);
@@ -360,22 +273,15 @@ describe('teach model and api', () => {
     expect(message).toContain('container.links');
   });
 
-  it('parses a bank page and rejects a kind that is not a problem kind', async () => {
-    const model = await loadModel();
-    const parseTeachBankPage = asFunction<(raw: unknown) => unknown>(
-      readField(model, 'parseTeachBankPage'),
-      'parseTeachBankPage',
-    );
+  it('parses a bank page and rejects a kind that is not a problem kind', () => {
     const fixture = bankPage('single');
 
     expect(parseTeachBankPage(fixture)).toEqual(fixture);
     expect(() => parseTeachBankPage(bankPage('essay'))).toThrow(TypeError);
   });
 
-  it('rejects a non-object from every teach payload parser', async () => {
-    const model = await loadModel();
-    for (const name of PARSER_NAMES) {
-      const parse = asFunction<(raw: unknown) => unknown>(readField(model, name), name);
+  it('rejects a non-object from every teach payload parser', () => {
+    for (const [name, parse] of PARSERS) {
       const message = typeErrorMessage(() => {
         parse(null);
       });
@@ -383,85 +289,84 @@ describe('teach model and api', () => {
     }
   });
 
-  it('formats the shanghai exam window with a personal limit', async () => {
+  it('formats the shanghai exam window with a personal limit', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'exam',
       beginAt: '2026-10-24T06:00:00Z',
       endAt: '2026-10-24T08:00:00Z',
       durationMinutes: 90,
-    }, SHANGHAI_NOW)).resolves.toBe('10-24 14:00 → 16:00 · 限时 90 分钟');
+    }, SHANGHAI_NOW)).toBe('10-24 14:00 → 16:00 · 限时 90 分钟');
   });
 
-  it('formats a homework window with null dates as unset', async () => {
+  it('formats a homework window with null dates as unset', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'homework',
       beginAt: null,
       endAt: null,
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('时间未设置');
+    }, SHANGHAI_NOW)).toBe('时间未设置');
   });
 
-  it('formats practice as unlimited and omits a missing personal limit', async () => {
+  it('formats practice as unlimited and omits a missing personal limit', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'practice',
       beginAt: '2026-10-24T06:00:00Z',
       endAt: '2026-10-24T08:00:00Z',
       durationMinutes: 90,
-    }, SHANGHAI_NOW)).resolves.toBe('不限时');
-    await expect(formatWindow({
+    }, SHANGHAI_NOW)).toBe('不限时');
+    expect(formatTeachWindow({
       type: 'exam',
       beginAt: '2026-10-24T06:00:00Z',
       endAt: '2026-10-24T08:00:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('10-24 14:00 → 16:00');
+    }, SHANGHAI_NOW)).toBe('10-24 14:00 → 16:00');
   });
 
-  it('formats a window that crosses days', async () => {
+  it('formats a window that crosses days', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'acm',
       beginAt: '2026-10-13T00:00:00Z',
       endAt: '2026-10-20T15:59:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('10-13 08:00 → 10-20 23:59');
+    }, SHANGHAI_NOW)).toBe('10-13 08:00 → 10-20 23:59');
   });
 
-  it('writes the year when the window is outside the current year', async () => {
+  it('writes the year when the window is outside the current year', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'oi',
       beginAt: '2025-10-24T06:00:00Z',
       endAt: '2025-10-24T08:00:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('2025-10-24 14:00 → 16:00');
+    }, SHANGHAI_NOW)).toBe('2025-10-24 14:00 → 16:00');
   });
 
-  it('uses the locked teach labels', async () => {
-    const model = await loadModel();
-    expect(readField(model, 'TEACH_STATUS_LABEL')).toEqual({
+  it('uses the locked teach labels', () => {
+    expect(TEACH_STATUS_LABEL).toEqual({
       upcoming: '即将开始',
       running: '进行中',
       ended: '已结束',
       open: '不限时',
     });
-    expect(readField(model, 'TEACH_TYPE_LABEL')).toEqual({
+    expect(TEACH_TYPE_LABEL).toEqual({
       practice: '练习',
       homework: '作业',
       exam: '考试',
       acm: '比赛',
       oi: '比赛',
     });
-    expect(readField(model, 'TEACH_TYPE_NOUN')).toEqual({
+    expect(TEACH_TYPE_NOUN).toEqual({
       practice: '练习',
       homework: '作业',
       exam: '考试',
       acm: '比赛',
       oi: '比赛',
     });
-    expect(readField(model, 'TEACH_KIND_LABEL')).toEqual({
+    expect(TEACH_KIND_LABEL).toEqual({
       true_false: '判断题',
       single: '单选题',
       multi: '多选题',
@@ -471,7 +376,7 @@ describe('teach model and api', () => {
       programming: '编程题',
       subjective: '主观题',
     });
-    expect(readField(model, 'OI_RULE_LABEL')).toEqual({
+    expect(OI_RULE_LABEL).toEqual({
       oi: 'OI',
       ioi: 'IOI',
       strictioi: '严格 IOI',
@@ -481,7 +386,6 @@ describe('teach model and api', () => {
 
   it('returns the hydro chinese message for a forbidden response', async () => {
     const fetchMock = stubFetch(hydroDenied(DENIED));
-    const { getJson } = await readApi();
     const error = await rejectedError(() => getJson('/teach/exam/1', LOAD_FAILED));
 
     expect(error.message).toBe(DENIED);
@@ -491,7 +395,6 @@ describe('teach model and api', () => {
 
   it('rejects a 200 response that is not json', async () => {
     stubFetch(textResponse('not-json'));
-    const { getJson } = await readApi();
     const error = await rejectedError(() => getJson('/teach', LOAD_FAILED));
 
     expect(error.message).toBe(PARSE_FAILED);
@@ -504,7 +407,6 @@ describe('teach model and api', () => {
     form.set('title', '期中考试');
 
     const getMock = stubFetch(jsonResponse({ ok: true, total: 1 }));
-    const { getJson, postForm, postJson } = await readApi();
     await expect(getJson('/teach', LOAD_FAILED)).resolves.toEqual({ ok: true, total: 1 });
     expectJsonRequest(getMock.mock.calls[0]?.[1]);
 
@@ -522,7 +424,6 @@ describe('teach model and api', () => {
   });
 
   it('shares the get error contract for form and json posts', async () => {
-    const { postForm, postJson } = await readApi();
     const form = new URLSearchParams();
     form.set('operation', 'update');
 
@@ -543,9 +444,8 @@ describe('teach model and api', () => {
     expect(badJson.message).toBe(PARSE_FAILED);
   });
 
-  it('builds a bank query whose all and exclude values round-trip', async () => {
-    const { bank } = await readApi();
-    const url = bank({
+  it('builds a bank query whose all and exclude values round-trip', () => {
+    const url = teachApi.bank({
       type: 'homework',
       course: 'all',
       node: 'all',
@@ -570,45 +470,43 @@ describe('teach model and api', () => {
     expect(parsed.searchParams.get('page')).toBe('2');
   });
 
-  it('builds the other teach api paths', async () => {
-    const api = await readApi();
+  it('builds the other teach api paths', () => {
     const params = new URLSearchParams();
     params.set('scope', 'mine');
     params.set('type', 'quiz');
 
-    expect(api.list(params)).toBe(`/teach?${params.toString()}`);
-    expect(api.copyable('exam', CONTAINER_ID)).toBe(`/teach/exam/${CONTAINER_ID}/copyable`);
-    expect(api.provenance('practice', CONTAINER_ID)).toBe(`/teach/practice/${CONTAINER_ID}/provenance`);
-    expect(api.share('homework', CONTAINER_ID)).toBe(`/teach/homework/${CONTAINER_ID}/share`);
-    expect(api.participants('acm', CONTAINER_ID)).toBe(`/teach/acm/${CONTAINER_ID}/participants`);
-    expect(api.knowledgeTree('oi')).toBe('/teach-api/knowledge-tree?type=oi');
-    expect(api.bankPreview('exam', 12)).toBe('/teach-api/bank/12?type=exam');
-    expect(api.schoolBank).toBe('/problem/school-bank');
+    expect(teachApi.list(params)).toBe(`/teach?${params.toString()}`);
+    expect(teachApi.copyable('exam', CONTAINER_ID)).toBe(`/teach/exam/${CONTAINER_ID}/copyable`);
+    expect(teachApi.provenance('practice', CONTAINER_ID)).toBe(`/teach/practice/${CONTAINER_ID}/provenance`);
+    expect(teachApi.share('homework', CONTAINER_ID)).toBe(`/teach/homework/${CONTAINER_ID}/share`);
+    expect(teachApi.participants('acm', CONTAINER_ID)).toBe(`/teach/acm/${CONTAINER_ID}/participants`);
+    expect(teachApi.knowledgeTree('oi')).toBe('/teach-api/knowledge-tree?type=oi');
+    expect(teachApi.bankPreview('exam', 12)).toBe('/teach-api/bank/12?type=exam');
+    expect(teachApi.schoolBank).toBe('/problem/school-bank');
   });
 
-  it('writes the year on both ends when only one end is outside this year', async () => {
+  it('writes the year on both ends when only one end is outside this year', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'acm',
       beginAt: '2025-10-13T00:00:00Z',
       endAt: '2026-10-20T15:59:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('2025-10-13 08:00 → 2026-10-20 23:59');
+    }, SHANGHAI_NOW)).toBe('2025-10-13 08:00 → 2026-10-20 23:59');
   });
 
-  it('prints both dates when the same month and day fall in different years', async () => {
+  it('prints both dates when the same month and day fall in different years', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'exam',
       beginAt: '2025-10-24T06:00:00Z',
       endAt: '2026-10-24T08:00:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('2025-10-24 14:00 → 2026-10-24 16:00');
+    }, SHANGHAI_NOW)).toBe('2025-10-24 14:00 → 2026-10-24 16:00');
   });
 
-  it('rejects a bank difficulty outside 0 to 10', async () => {
-    const { bank } = await readApi();
-    const query = {
+  it('rejects a bank difficulty outside 0 to 10', () => {
+    const query: TeachBankQuery = {
       type: 'homework',
       course: 'all',
       node: 'all',
@@ -616,35 +514,35 @@ describe('teach model and api', () => {
       kind: 'all',
       difficulty: 10,
       q: '',
-      exclude: [] as number[],
+      exclude: [],
       page: 1,
     };
 
-    expect(new URL(bank({ ...query, difficulty: 0 }), 'https://teach.local').searchParams.get('difficulty')).toBe('0');
-    expect(new URL(bank(query), 'https://teach.local').searchParams.get('difficulty')).toBe('10');
+    expect(new URL(teachApi.bank({ ...query, difficulty: 0 }), 'https://teach.local').searchParams.get('difficulty')).toBe('0');
+    expect(new URL(teachApi.bank(query), 'https://teach.local').searchParams.get('difficulty')).toBe('10');
     const message = typeErrorMessage(() => {
-      bank({ ...query, difficulty: 11 });
+      teachApi.bank({ ...query, difficulty: 11 });
     });
     expect(message).toContain('teach_payload_invalid:bank.difficulty');
   });
 
-  it('pads a single-digit month in the window', async () => {
+  it('pads a single-digit month in the window', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'homework',
       beginAt: '2026-01-05T00:30:00Z',
       endAt: '2026-01-05T02:00:00Z',
       durationMinutes: null,
-    }, SHANGHAI_NOW)).resolves.toBe('01-05 08:30 → 10:00');
+    }, SHANGHAI_NOW)).toBe('01-05 08:30 → 10:00');
   });
 
-  it('keeps a zero-minute personal limit in the window text', async () => {
+  it('keeps a zero-minute personal limit in the window text', () => {
     expectShanghaiClock();
-    await expect(formatWindow({
+    expect(formatTeachWindow({
       type: 'homework',
       beginAt: '2026-10-24T06:00:00Z',
       endAt: '2026-10-24T08:00:00Z',
       durationMinutes: 0,
-    }, SHANGHAI_NOW)).resolves.toBe('10-24 14:00 → 16:00 · 限时 0 分钟');
+    }, SHANGHAI_NOW)).toBe('10-24 14:00 → 16:00 · 限时 0 分钟');
   });
 });

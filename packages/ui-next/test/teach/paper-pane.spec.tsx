@@ -1,19 +1,16 @@
-// A static import fails collection while paper-pane.tsx is absent.
-import { useState, type ComponentType } from 'react';
+import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DndContext, useDndContext } from '@dnd-kit/core';
 import { describe, expect, it } from 'vitest';
 import { TEACH_ALLOWED_KINDS } from '@hydrooj/common';
 import type { ProblemKind, TeachStatus } from '@hydrooj/common';
-import { composeReducer, initialComposeState } from '../../src/pages/teach/compose/draft.ts';
-import type { ComposeAction, ComposeState } from '../../src/pages/teach/compose/draft.ts';
-import { TEACH_KIND_LABEL } from '../../src/pages/teach/model.ts';
-import type { PaperItem, PaperStage, PaperState } from '../../src/pages/teach/paper.ts';
+import { composeReducer, initialComposeState } from '@/pages/teach/compose/draft';
+import type { ComposeAction, ComposeState } from '@/pages/teach/compose/draft';
+import { PaperPane } from '@/pages/teach/compose/paper-pane';
+import { TEACH_KIND_LABEL } from '@/pages/teach/model';
+import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 
-const paneLoaders = import.meta.glob('../../src/pages/teach/compose/paper-pane.tsx');
-
-const PANE_SOURCE = 'src/pages/teach/compose/paper-pane.tsx';
 const DECOY = '底稿题';
 const DOT = '\u00B7';
 const GROUP_HINT = '拖进来的题会自动放进对应题型组；在组内拖动可以调整顺序。把题拖回左边就是移出。';
@@ -35,11 +32,6 @@ const PREREQ_TOKENS = ['text-xs', 'text-fg-subtle'] as const;
 type User = ReturnType<typeof userEvent.setup>;
 type ActionOf<T extends ComposeAction['type']> = Extract<ComposeAction, { type: T }>;
 
-interface PaperPaneProps {
-  state: ComposeState;
-  dispatch: (action: ComposeAction) => void;
-}
-
 interface DropSnapshot {
   id: string;
   from: unknown;
@@ -50,7 +42,6 @@ interface DropSnapshot {
 }
 
 interface HarnessProps {
-  Pane: ComponentType<PaperPaneProps>;
   initial: ComposeState;
   dispatched: ComposeAction[];
   drops: { current: DropSnapshot[] };
@@ -60,25 +51,6 @@ interface RenderedPane {
   user: User;
   dispatched: ComposeAction[];
   drops: { current: DropSnapshot[] };
-}
-
-function readField(record: object, key: string): unknown {
-  if (!Object.hasOwn(record, key)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent(value: unknown): ComponentType<PaperPaneProps> {
-  if (typeof value !== 'function') throw new TypeError('PaperPane must be a function');
-  return value as ComponentType<PaperPaneProps>;
-}
-
-async function loadPane(): Promise<ComponentType<PaperPaneProps>> {
-  const load = Object.entries(paneLoaders).find(([key]) => key.endsWith(PANE_SOURCE))?.[1];
-  expect(typeof load, `${PANE_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PANE_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError(`${PANE_SOURCE} must be a module`);
-  return asComponent(readField(imported, 'PaperPane'));
 }
 
 function classTokens(element: Element): string[] {
@@ -155,14 +127,14 @@ function composeOf(current: PaperState, status: TeachStatus = 'upcoming'): Compo
 }
 
 function snapshotFrom(id: unknown, raw: unknown): DropSnapshot {
-  const record = typeof raw === 'object' && raw !== null ? raw : {};
+  const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
   return {
     id: String(id),
-    from: readField(record, 'from'),
-    to: readField(record, 'to'),
-    docId: readField(record, 'docId'),
-    kind: readField(record, 'kind'),
-    stageId: readField(record, 'stageId'),
+    from: record.from,
+    to: record.to,
+    docId: record.docId,
+    kind: record.kind,
+    stageId: record.stageId,
   };
 }
 
@@ -175,7 +147,7 @@ function DropProbe({ drops }: { drops: { current: DropSnapshot[] } }) {
 }
 
 function PaperHarness({
-  Pane, initial, dispatched, drops,
+  initial, dispatched, drops,
 }: HarnessProps) {
   const [state, setState] = useState(initial);
   const dispatch = (action: ComposeAction) => {
@@ -184,17 +156,17 @@ function PaperHarness({
   };
   return (
     <DndContext>
-      <Pane state={state} dispatch={dispatch} />
+      <PaperPane state={state} dispatch={dispatch} />
       <DropProbe drops={drops} />
     </DndContext>
   );
 }
 
-function renderPane(Pane: ComponentType<PaperPaneProps>, initial: ComposeState): RenderedPane {
+function renderPane(initial: ComposeState): RenderedPane {
   const dispatched: ComposeAction[] = [];
   const drops: { current: DropSnapshot[] } = { current: [] };
   render(
-    <PaperHarness Pane={Pane} initial={initial} dispatched={dispatched} drops={drops} />,
+    <PaperHarness initial={initial} dispatched={dispatched} drops={drops} />,
   );
   return { user: userEvent.setup(), dispatched, drops };
 }
@@ -377,8 +349,7 @@ const TWO_SINGLES = [
 
 describe('compose paper pane', () => {
   it('letters an acm paper without kind tabs', async () => {
-    const Pane = await loadPane();
-    const { drops } = renderPane(Pane, composeOf(paperOf({
+    const { drops } = renderPane(composeOf(paperOf({
       type: 'acm',
       items: [
         problem({
@@ -411,8 +382,7 @@ describe('compose paper pane', () => {
   });
 
   it('keeps a zero-count exam tab and shows its empty state', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched, drops } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched, drops } = renderPane(composeOf(paperOf({
       type: 'exam',
       items: [
         ...TWO_SINGLES,
@@ -476,8 +446,7 @@ describe('compose paper pane', () => {
   });
 
   it('keeps a draw quota and the over-quota badge on an empty kind', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched } = renderPane(composeOf(paperOf({
       type: 'exam',
       draw: true,
       quotas: { true_false: 2 },
@@ -507,8 +476,7 @@ describe('compose paper pane', () => {
   });
 
   it('hides the footer when a grouped paper has no problems', async () => {
-    const Pane = await loadPane();
-    const { drops } = renderPane(Pane, composeOf(paperOf({ type: 'exam', items: [] })));
+    const { drops } = renderPane(composeOf(paperOf({ type: 'exam', items: [] })));
 
     expectShell();
     expect(countSlot(tabByLabel('判断题')).textContent).toBe('0');
@@ -521,8 +489,7 @@ describe('compose paper pane', () => {
   });
 
   it('commits a group score on blur or enter and restores illegal scores', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched } = renderPane(composeOf(paperOf({
       type: 'homework',
       items: TWO_SINGLES,
     })));
@@ -572,8 +539,7 @@ describe('compose paper pane', () => {
   });
 
   it('commits a quota on blur or enter and restores a negative quota', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched } = renderPane(composeOf(paperOf({
       type: 'exam',
       draw: true,
       quotas: { single: 2 },
@@ -619,8 +585,7 @@ describe('compose paper pane', () => {
   });
 
   it('shows the quota alert at the top of the paper', async () => {
-    const Pane = await loadPane();
-    renderPane(Pane, composeOf(paperOf({
+    renderPane(composeOf(paperOf({
       type: 'exam',
       draw: true,
       quotas: { single: 0 },
@@ -643,8 +608,7 @@ describe('compose paper pane', () => {
   });
 
   it('shows mixed-score and over-quota badges on the drawn group', async () => {
-    const Pane = await loadPane();
-    renderPane(Pane, composeOf(paperOf({
+    renderPane(composeOf(paperOf({
       type: 'exam',
       draw: true,
       quotas: { programming: 5 },
@@ -671,8 +635,7 @@ describe('compose paper pane', () => {
   });
 
   it('removes a problem through dispatch', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched } = renderPane(composeOf(paperOf({
       type: 'acm',
       items: [
         problem({
@@ -696,8 +659,7 @@ describe('compose paper pane', () => {
   });
 
   it('hides drag handles and disables inputs while locked', async () => {
-    const Pane = await loadPane();
-    renderPane(Pane, composeOf(paperOf({
+    renderPane(composeOf(paperOf({
       type: 'exam',
       draw: true,
       quotas: { single: 1 },
@@ -717,8 +679,7 @@ describe('compose paper pane', () => {
   });
 
   it('shows oi scores on a flat paper', async () => {
-    const Pane = await loadPane();
-    const { drops } = renderPane(Pane, composeOf(paperOf({
+    const { drops } = renderPane(composeOf(paperOf({
       type: 'oi',
       rule: 'oi',
       items: [
@@ -745,8 +706,7 @@ describe('compose paper pane', () => {
   });
 
   it('commits a row score on blur and restores zero', async () => {
-    const Pane = await loadPane();
-    const { user, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, dispatched } = renderPane(composeOf(paperOf({
       type: 'oi',
       rule: 'oi',
       items: [
@@ -776,8 +736,7 @@ describe('compose paper pane', () => {
   });
 
   it('shows one practice stage as a single numeric list', async () => {
-    const Pane = await loadPane();
-    const { drops } = renderPane(Pane, composeOf(paperOf({
+    const { drops } = renderPane(composeOf(paperOf({
       type: 'practice',
       items: [
         problem({
@@ -804,13 +763,12 @@ describe('compose paper pane', () => {
   });
 
   it('splits practice stages and drops onto each stage', async () => {
-    const Pane = await loadPane();
     const stages: PaperStage[] = [
       { id: 7, title: '顺序表', requireIds: [] },
       { id: 8, title: '链表', requireIds: [7] },
       { id: 9, title: '树', requireIds: [] },
     ];
-    const { drops } = renderPane(Pane, composeOf(paperOf({
+    const { drops } = renderPane(composeOf(paperOf({
       type: 'practice',
       items: [
         problem({
@@ -858,8 +816,7 @@ describe('compose paper pane', () => {
   });
 
   it('registers distinct draggable chapter references and removes only the clicked occurrence', async () => {
-    const Pane = await loadPane();
-    const { user, drops, dispatched } = renderPane(Pane, composeOf(paperOf({
+    const { user, drops, dispatched } = renderPane(composeOf(paperOf({
       type: 'practice',
       stages: [{ id: 32, title: '2022秋', requireIds: [] }, { id: 28, title: '2021秋', requireIds: [32] }],
       items: [32, 28].map((stageId) => problem({ docId: 2854, kind: 'programming', title: '跨章题目', stageId })),
@@ -880,7 +837,6 @@ describe('compose paper pane', () => {
 });
 
 it('updates the target gap while entering decimal marks and restores withdrawn questions in place', async () => {
-  const Pane = await loadPane();
   const current = {
     ...paperOf({ type: 'exam', items: [
       problem({ docId: 1, kind: 'single', title: '第一题', score: 20 }),
@@ -888,7 +844,7 @@ it('updates the target gap while entering decimal marks and restores withdrawn q
     ] }),
     revision: 4, setCodePolicy: 'highest' as const, target: 100,
   };
-  const { user } = renderPane(Pane, composeOf(current, 'running'));
+  const { user } = renderPane(composeOf(current, 'running'));
   expect(screen.getByText('已配 90 分，还差 10 分')).toBeInTheDocument();
   const score = labeledNumber('P1 分值');
   await user.clear(score);
@@ -902,18 +858,16 @@ it('updates the target gap while entering decimal marks and restores withdrawn q
   expect(screen.getByText('已配 90.25 分，还差 9.75 分')).toBeInTheDocument();
 });
 
-it('shows the possible totals and target gap when a draw includes different point values', async () => {
-  const Pane = await loadPane();
+it('shows the possible totals and target gap when a draw includes different point values', () => {
   const paper = paperOf({ type: 'exam', draw: true, quotas: { single: 1 }, items: [
     problem({ docId: 1, kind: 'single', title: '第一题', score: 20 }),
     problem({ docId: 2, kind: 'single', title: '第二题', score: 30 }),
   ] });
-  renderPane(Pane, composeOf({ ...paper, revision: 1, setCodePolicy: 'highest', target: 40 }));
+  renderPane(composeOf({ ...paper, revision: 1, setCodePolicy: 'highest', target: 40 }));
   expect(screen.getByText('每份卷满分 20–30 分，还差 10–20 分')).toBeInTheDocument();
 });
 
 it('displays rawMax scaling hints, drift warnings, and stages rawMax synchronization', async () => {
-  const Pane = await loadPane();
   const paper: PaperState = {
     ...paperOf({
       type: 'oi',
@@ -925,7 +879,7 @@ it('displays rawMax scaling hints, drift warnings, and stages rawMax synchroniza
     revision: 7,
     setCodePolicy: 'highest',
   };
-  const { user, dispatched } = renderPane(Pane, composeOf(paper, 'running'));
+  const { user, dispatched } = renderPane(composeOf(paper, 'running'));
   expect(screen.getByText(/有 1 道题的试卷折算基数与当前题库评测满分不一致/)).toBeInTheDocument();
   expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
   expect(screen.getByText('原题 100 分折算')).toBeInTheDocument();

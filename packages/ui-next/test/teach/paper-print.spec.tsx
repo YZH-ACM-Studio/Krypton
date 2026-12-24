@@ -1,15 +1,12 @@
-// paper-print.tsx is new and may be absent until the print page lands.
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { TeachPaperProblem, TeachWorkbenchPayload } from '../../src/pages/teach/model.ts';
-import { ProblemsTab } from '../../src/pages/teach/tabs/problems.tsx';
-
-const printLoaders = import.meta.glob('../../src/pages/teach/paper-print.tsx');
-const PRINT_SOURCE = 'src/pages/teach/paper-print.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import type { TeachPaperProblem, TeachWorkbenchPayload } from '@/pages/teach/model';
+import type { TeachPaperExport, TeachPaperItem } from '@/pages/teach/paper-export-model';
+import { TeachPaperPrintPage } from '@/pages/teach/paper-print';
+import { ProblemsTab } from '@/pages/teach/tabs/problems';
 
 const downloadBlob = vi.hoisted(() => vi.fn<(filename: string, blob: Blob) => void>());
 
@@ -31,64 +28,12 @@ const PROGRAM_HEADING = '七、编程题（共 10 分）';
 const EXPORT_ACTIONS = ['Word 空白卷', 'Word 答案卷', '打印空白卷', '打印答案卷'] as const;
 const SERVER_ERROR = '这份试卷暂时不能导出。';
 
-interface TeachPaperItem {
-  label: string;
-  pid: number;
-  title: string;
-  score: number | null;
-  kind: ProblemKind;
-  statement: string;
-  options: string[] | null;
-  answer: string | null;
-}
-
-interface TeachPaperExport {
-  title: string;
-  type: 'homework' | 'exam' | 'acm' | 'oi' | 'practice';
-  answers: boolean;
-  grouped: boolean;
-  sections: Array<{
-    kind: ProblemKind | null;
-    heading: string;
-    drawNote: string | null;
-    items: TeachPaperItem[];
-  }>;
-}
-
 interface DeferredResponse {
   promise: Promise<Response>;
   finish: (response: Response) => void;
 }
 
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function asComponent(value: unknown): ComponentType {
-  expect(typeof value, 'TeachPaperPrintPage').toBe('function');
-  if (typeof value !== 'function') throw new TypeError('TeachPaperPrintPage must be a function');
-  return value as ComponentType;
-}
-
-async function loadPrintPage(): Promise<ComponentType> {
-  let load: (() => Promise<unknown>) | undefined;
-  for (const [key, candidate] of Object.entries(printLoaders)) {
-    if (!key.endsWith(PRINT_SOURCE) || typeof candidate !== 'function') continue;
-    load = candidate as () => Promise<unknown>;
-  }
-  expect(typeof load, `${PRINT_SOURCE} is missing`).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${PRINT_SOURCE} is missing`);
-  const imported: unknown = await load();
-  if (!isRecord(imported)) throw new TypeError(`${PRINT_SOURCE} must be a module`);
-  return asComponent(readField(imported, 'TeachPaperPrintPage'));
-}
 
 function requestUrl(input: unknown): URL {
   if (typeof input === 'string') return new URL(input, 'http://krypton.local');
@@ -354,11 +299,10 @@ function renderProblems(type: TeachType, id: string) {
   );
 }
 
-async function renderPrint(data: unknown) {
-  const Page = await loadPrintPage();
+function renderPrint(data: unknown) {
   return render(
     <BootstrapProvider bootstrap={pageBootstrap(data)}>
-      <Page />
+      <TeachPaperPrintPage />
     </BootstrapProvider>,
   );
 }
@@ -542,7 +486,7 @@ describe('paper print page', () => {
   it('renders the blank paper and prints from the primary button', async () => {
     const user = userEvent.setup();
     const print = vi.spyOn(window, 'print').mockImplementation(() => undefined);
-    await renderPrint(printedPaper(false));
+    renderPrint(printedPaper(false));
 
     expect(screen.getByText(deepestIncludes(TRUE_FALSE_HEADING))).toBeInTheDocument();
     expect(screen.getByText(deepestIncludes(SINGLE_HEADING))).toBeInTheDocument();
@@ -582,8 +526,8 @@ describe('paper print page', () => {
     }
   });
 
-  it('renders choice answers and the no-answer mark on the answer paper', async () => {
-    await renderPrint(printedPaper(true));
+  it('renders choice answers and the no-answer mark on the answer paper', () => {
+    renderPrint(printedPaper(true));
 
     expect(screen.getByText(deepestIncludes('答案\uFF1AB'))).toBeInTheDocument();
     expect(screen.getByText(deepestIncludes('答案\uFF1A对'))).toBeInTheDocument();
@@ -591,12 +535,11 @@ describe('paper print page', () => {
     expect(screen.queryByText(deepestIncludes(IDENTITY_LINE))).toBeNull();
   });
 
-  it('rejects a print payload that is not the paper export', async () => {
-    const Page = await loadPrintPage();
+  it('rejects a print payload that is not the paper export', () => {
     expect(() => {
       render(
         <BootstrapProvider bootstrap={pageBootstrap(null)}>
-          <Page />
+          <TeachPaperPrintPage />
         </BootstrapProvider>,
       );
     }).toThrow();

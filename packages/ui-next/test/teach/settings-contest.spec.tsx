@@ -1,14 +1,13 @@
-import { createDraftConfig, type TeachTab, type TeachType } from '@hydrooj/common';
+import { createDraftConfig, type TeachType } from '@hydrooj/common';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentType } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import {
   contestFormBody,
   parseContestSnapshot,
   type ContestFormState,
-} from '../../src/pages/teach/legacy-forms.ts';
+} from '@/pages/teach/legacy-forms';
 import type {
   TeachCapabilities,
   TeachContainerSummary,
@@ -17,13 +16,10 @@ import type {
   TeachPaperProblem,
   TeachStats,
   TeachWorkbenchPayload,
-} from '../../src/pages/teach/model.ts';
-import { LegacySnapshotProvider, useWorkbenchDirty, WorkbenchDirtyProvider } from '../../src/pages/teach/settings-kit.tsx';
+} from '@/pages/teach/model';
+import { LegacySnapshotProvider, useWorkbenchDirty, WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
+import { SettingsContestTab } from '@/pages/teach/tabs/settings-contest';
 
-// A static import fails collection while settings-contest.tsx is absent.
-const tabLoaders = import.meta.glob('../../src/pages/teach/tabs/settings-contest.tsx');
-
-const TAB_SOURCE = 'src/pages/teach/tabs/settings-contest.tsx';
 const CONTEST_ID = '64b7c3a2e4b0f96d1a2c3d4e';
 const MAINTAINER_ID = 7;
 const INVITE_CODE = 'keep-invite';
@@ -60,15 +56,6 @@ const FULL_SCORE_TEXT = '满分 110';
 const BEGIN_MISSING = '请填写开始时间';
 const UNSAVED_ONE = '1 项修改未保存';
 
-interface SettingsTabProps {
-  payload: TeachWorkbenchPayload;
-  onNavigateTab: (tab: TeachTab) => void;
-}
-
-interface SettingsContestModule {
-  SettingsContestTab: ComponentType<SettingsTabProps>;
-}
-
 interface RecordedCall {
   method: string;
   pathname: string;
@@ -93,35 +80,6 @@ interface EditOptions {
   scores: Record<string, number> | null;
   begin?: Date;
   windowHours?: number;
-}
-
-function readField(record: object, key: string): unknown {
-  if (!(key in record)) return undefined;
-  return Reflect.get(record, key) as unknown;
-}
-
-function asComponent<Props>(value: unknown, key: string): ComponentType<Props> {
-  expect(typeof value, key).toBe('function');
-  if (typeof value !== 'function') throw new TypeError(`${key} must be a function`);
-  return value as ComponentType<Props>;
-}
-
-function tabLoader(): (() => Promise<unknown>) | undefined {
-  for (const [key, load] of Object.entries(tabLoaders)) {
-    if (key.endsWith(TAB_SOURCE)) return load;
-  }
-  return undefined;
-}
-
-async function loadSettingsContest(): Promise<SettingsContestModule> {
-  const load = tabLoader();
-  expect(typeof load, TAB_SOURCE).toBe('function');
-  if (typeof load !== 'function') throw new TypeError(`${TAB_SOURCE} must exist`);
-  const imported: unknown = await load();
-  if (typeof imported !== 'object' || imported === null) throw new TypeError('settings contest module must be an object');
-  return {
-    SettingsContestTab: asComponent<SettingsTabProps>(readField(imported, 'SettingsContestTab'), 'SettingsContestTab'),
-  };
 }
 
 function pad(value: number): string {
@@ -484,7 +442,6 @@ function DirtyProbe() {
 }
 
 function renderSettings(
-  Tab: ComponentType<SettingsTabProps>,
   type: TeachType,
   rule: string,
   title: string,
@@ -500,7 +457,7 @@ function renderSettings(
       <WorkbenchDirtyProvider>
         <LegacySnapshotProvider type={type} id={CONTEST_ID}>
           <DirtyProbe />
-          <Tab payload={payload} onNavigateTab={() => undefined} />
+          <SettingsContestTab payload={payload} onNavigateTab={() => undefined} />
         </LegacySnapshotProvider>
       </WorkbenchDirtyProvider>
     </BootstrapProvider>,
@@ -567,9 +524,8 @@ function ruleTabNames(): string[] {
 
 describe('contest and exam settings', () => {
   it('keeps configured exam policies in advanced settings and strips legacy settings from basic saves', async () => {
-    const { SettingsContestTab } = await loadSettingsContest();
     const raw = editDocument({ rule: 'exam', title: '考试', exam: true, scores: null, allowPostContestView: true, allowPostContestPractice: false, allowPostContestSubmit: false, allowViewCode: false, keepScoreboardHidden: false });
-    const calls = renderSettings(SettingsContestTab, 'exam', 'exam', '考试', raw, false, true);
+    const calls = renderSettings('exam', 'exam', '考试', raw, false, true);
     await screen.findByRole('tab', { name: '高级规则' });
     expect(screen.queryByLabelText('个人限时')).toBeNull();
     expect(screen.queryByText('成绩与补考')).toBeNull();
@@ -583,7 +539,6 @@ describe('contest and exam settings', () => {
   });
 
   it('forces rated=false when saving a setConfig contest with rule=contest even if snapshot had rated=true', async () => {
-    const { SettingsContestTab } = await loadSettingsContest();
     const raw = editDocument({
       rule: 'contest',
       title: '新版比赛',
@@ -596,7 +551,7 @@ describe('contest and exam settings', () => {
       keepScoreboardHidden: false,
     });
     (raw.tdoc as Record<string, unknown>).rated = true;
-    const calls = renderSettings(SettingsContestTab, 'exam', 'contest', '新版比赛', raw, false, true);
+    const calls = renderSettings('exam', 'contest', '新版比赛', raw, false, true);
     await screen.findByRole('tab', { name: '高级规则' });
     fireEvent.change(screen.getByLabelText('标题'), { target: { value: '新版比赛二' } });
     await userEvent.setup().click(screen.getByRole('button', { name: '保存' }));
@@ -611,8 +566,7 @@ describe('contest and exam settings', () => {
     expect(parsed.state.lockMinutes).toBeNull();
     expect(parsed.state.personalHours).toBeNull();
     expect(parsed.state.windowHours).toBe(WINDOW_HOURS);
-    const tab = await loadSettingsContest();
-    renderSettings(tab.SettingsContestTab, 'acm', 'acm', title, raw, false);
+    renderSettings('acm', 'acm', title, raw, false);
 
     expect(await screen.findByRole('heading', { name: '基本信息' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '时间' })).toBeInTheDocument();
@@ -669,8 +623,7 @@ describe('contest and exam settings', () => {
     expect(parsed.state.beginTime).toBe('14:00');
     expect(parsed.state.windowHours).toBe(windowHours);
     expect(parsed.state.personalHours).toBeNull();
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'acm', 'acm', title, raw, false);
+    const calls = renderSettings('acm', 'acm', title, raw, false);
     const stamp = localStamp(begin);
 
     expect(await screen.findByLabelText('开始时间')).toHaveValue('14:00');
@@ -691,8 +644,7 @@ describe('contest and exam settings', () => {
   it('keeps a newer exam closing time when only the title is edited', async () => {
     const user = userEvent.setup();
     const raw = examDocument('期末整卷');
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'exam', 'exam', '期末整卷', raw, true);
+    const calls = renderSettings('exam', 'exam', '期末整卷', raw, true);
     await screen.findByLabelText('标题');
     const tdoc = raw.tdoc;
     if (!tdoc || typeof tdoc !== 'object' || !('endAt' in tdoc)) throw new Error('missing exam end');
@@ -711,8 +663,7 @@ describe('contest and exam settings', () => {
     expect(parsed.state.examPassScore).toBeNull();
     expect(parsed.state.examAttemptLimit).toBeNull();
     expect(parsed.state.vigil.vigilEnabled).toBe(true);
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'exam', 'exam', title, raw, true);
+    const calls = renderSettings('exam', 'exam', title, raw, true);
 
     expect(await screen.findByRole('heading', { name: '成绩与补考' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '结束以后' })).toBeInTheDocument();
@@ -756,8 +707,7 @@ describe('contest and exam settings', () => {
   it('refuses a pass score above the known paper full score and does not post', async () => {
     const user = userEvent.setup();
     const raw = examDocument('期末整卷');
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'exam', 'exam', '期末整卷', raw, true);
+    const calls = renderSettings('exam', 'exam', '期末整卷', raw, true);
 
     expect(await screen.findByText(FULL_SCORE_TEXT, { exact: false })).toBeInTheDocument();
     setInputValue(inputByLabel(PASS_LABEL), '111');
@@ -771,8 +721,7 @@ describe('contest and exam settings', () => {
   it('does not post when the open window is missing a start time', async () => {
     const user = userEvent.setup();
     const raw = acmDocument('校赛');
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'acm', 'acm', '校赛', raw, false);
+    const calls = renderSettings('acm', 'acm', '校赛', raw, false);
 
     const beginDate = await screen.findByLabelText('开始日期');
     expect(beginDate).toHaveValue(localStamp(BEGIN).date);
@@ -789,8 +738,7 @@ describe('contest and exam settings', () => {
     expect(parsed.state.allowPostContestView).toBe(true);
     expect(parsed.state.allowPostContestPractice).toBe(false);
     expect(parsed.state.allowPostContestSubmit).toBe(false);
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'acm', 'acm', '校赛', raw, false);
+    const calls = renderSettings('acm', 'acm', '校赛', raw, false);
 
     expect(await screen.findByRole('heading', { name: '赛后' })).toBeInTheDocument();
     await waitFor(() => expect(switchByLabel(VIEW_LABEL)).toBeChecked());
@@ -837,8 +785,7 @@ describe('contest and exam settings', () => {
     const title = '数据结构校赛';
     const nextTitle = '数据结构校赛修订';
     const raw = acmDocument(title);
-    const tab = await loadSettingsContest();
-    const calls = renderSettings(tab.SettingsContestTab, 'acm', 'acm', title, raw, false);
+    const calls = renderSettings('acm', 'acm', title, raw, false);
 
     expect(await screen.findByLabelText('标题')).toHaveValue(title);
     expect(screen.getByText(MARKDOWN_HINT)).toBeInTheDocument();
@@ -865,8 +812,7 @@ describe('contest and exam settings', () => {
     const ledoTitle = 'Ledo 模拟';
     const ledoRaw = oiDocument('ledo', ledoTitle);
     expect(parseContestSnapshot(ledoRaw).state.rule).toBe('ledo');
-    const tab = await loadSettingsContest();
-    renderSettings(tab.SettingsContestTab, 'oi', 'ledo', ledoTitle, ledoRaw, false);
+    renderSettings('oi', 'ledo', ledoTitle, ledoRaw, false);
 
     expect(await screen.findByRole('tab', { name: 'Ledo' })).toBeInTheDocument();
     expect(screen.getByText('赛制')).toBeInTheDocument();
@@ -881,7 +827,7 @@ describe('contest and exam settings', () => {
     const ioiTitle = 'IOI 模拟';
     const ioiRaw = oiDocument('ioi', ioiTitle);
     expect(parseContestSnapshot(ioiRaw).state.rule).toBe('ioi');
-    renderSettings(tab.SettingsContestTab, 'oi', 'ioi', ioiTitle, ioiRaw, false);
+    renderSettings('oi', 'ioi', ioiTitle, ioiRaw, false);
 
     expect(await screen.findByRole('tab', { name: 'IOI' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByRole('tab', { name: 'Ledo' })).toBeNull();
@@ -901,7 +847,6 @@ describe('contest and exam settings', () => {
       endAt: currentEndIso,
     };
 
-    const { SettingsContestTab } = await loadSettingsContest();
     const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
       const url = requestUrl(input);
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -979,7 +924,6 @@ describe('contest and exam settings', () => {
     let shareGets = 0;
     const postedEdits: URLSearchParams[] = [];
 
-    const { SettingsContestTab } = await loadSettingsContest();
     const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
       const url = requestUrl(input);
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -1096,7 +1040,6 @@ describe('contest and exam settings', () => {
     const reloadEditDeferred = Promise.withResolvers<Response>();
     const savePostDeferred = Promise.withResolvers<Response>();
 
-    const { SettingsContestTab } = await loadSettingsContest();
     const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
       const url = requestUrl(input);
       const method = (init?.method ?? 'GET').toUpperCase();

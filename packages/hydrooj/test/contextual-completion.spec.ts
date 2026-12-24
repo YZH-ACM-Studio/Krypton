@@ -163,17 +163,13 @@ async function capture(run: () => Promise<unknown>): Promise<Error | null> {
 }
 
 describe('contextual completion model', () => {
-    it('creates only the exact idempotency and scoped progress indexes', async () => {
+    it('creates only the exact idempotency index (which also covers scoped progress prefixes)', async () => {
         const { service, completions } = makeService();
         await service.ensureIndexes();
         expect(completions.indexes).to.deep.equal([
             {
                 key: { domainId: 1, uid: 1, containerKind: 1, containerId: 1, scopeKind: 1, scopeId: 1, pid: 1, revisionId: 1 },
                 options: { name: 'contextualCompletionIdentity', unique: true },
-            },
-            {
-                key: { domainId: 1, uid: 1, containerKind: 1, containerId: 1, scopeKind: 1, scopeId: 1, pid: 1 },
-                options: { name: 'contextualCompletionProgress' },
             },
         ]);
     });

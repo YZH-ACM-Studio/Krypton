@@ -112,16 +112,11 @@ export class ContextualCompletionService {
 
     async ensureIndexes(): Promise<void> {
         if (!this.indexesPromise) {
-            this.indexesPromise = Promise.all([
-                this.completions.createIndex(
+            this.indexesPromise = this.completions
+                .createIndex(
                     { domainId: 1, uid: 1, containerKind: 1, containerId: 1, scopeKind: 1, scopeId: 1, pid: 1, revisionId: 1 },
                     { name: 'contextualCompletionIdentity', unique: true },
-                ),
-                this.completions.createIndex(
-                    { domainId: 1, uid: 1, containerKind: 1, containerId: 1, scopeKind: 1, scopeId: 1, pid: 1 },
-                    { name: 'contextualCompletionProgress' },
-                ),
-            ])
+                )
                 .then(() => undefined)
                 .catch((error) => {
                     this.indexesPromise = undefined;

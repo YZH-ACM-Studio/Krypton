@@ -3501,19 +3501,18 @@ export class ProblemModel {
         if (!res) return null;
         stripSelfCheckFields(res);
         // A public statement must not load schoolBank: a dirty share would turn
-        // a visible page into a 500. Hidden statements prove the share here,
-        // then drop the field unless the caller asked for it.
+        // a visible page into a 500. Hidden statements grant the school-bank
+        // view only when the caller explicitly requested schoolBank, and drop
+        // the field otherwise without an extra database read.
         if (res.hidden === true) {
-            const docId = typeof res.docId === 'number' ? res.docId : typeof pid === 'number' ? pid : null;
-            const bankSource = requestedSchoolBank
-                ? res
-                : docId === null
-                  ? null
-                  : await document.get(domainId, document.TYPE_PROBLEM, docId, ['docId', 'schoolBank']);
-            if (requestedSchoolBank && bankSource && docId !== null) {
-                grantProblemSchoolBankView(schoolBankViews, domainId, { docId, schoolBank: bankSource.schoolBank });
+            if (requestedSchoolBank) {
+                const docId = typeof res.docId === 'number' ? res.docId : typeof pid === 'number' ? pid : null;
+                if (docId !== null) {
+                    grantProblemSchoolBankView(schoolBankViews, domainId, { docId, schoolBank: res.schoolBank });
+                }
+            } else {
+                delete (res as { schoolBank?: ProblemDoc['schoolBank'] }).schoolBank;
             }
-            if (!requestedSchoolBank) delete (res as { schoolBank?: ProblemDoc['schoolBank'] }).schoolBank;
         }
         try {
             if (!rawConfig && safeProjection.includes('config')) res.config = await parseConfig(res.config, res.data?.map((i) => i.name) || []);

@@ -36,6 +36,7 @@ import {
     type TeachActor,
     type TeachDoc,
 } from './teach-access';
+import { buildProblemContainerSelectionScope, type ProblemAccessScopeUser } from './problem-access-scope';
 import { readCopiedFrom, readSchoolShared } from './teach-fields';
 import { isCourseKind } from './training-kind';
 import { storedSetConfigOrNull } from './set-publication';
@@ -313,94 +314,10 @@ export function canReadTeachCopy(actor: TeachActor, type: TeachType, doc: TeachD
     return sharedForCopy(doc) && canCreateTeachType(actor, type);
 }
 
-interface SelectionActor extends TeachActor {
-    _problemAclLoaded?: boolean;
-    _pidNamespaceAclLoaded?: boolean;
-    _problemAclDomainId?: string;
-    _pidNamespaceAclDomainId?: string;
-    _ownsLegacyProblems?: boolean;
-    _authoredPids?: Set<number>;
-    _maintainedPids?: Set<number>;
-    _aclFencedPids?: Set<number>;
-    _pidNamespaceManagerIds?: Set<string>;
-    _pidNamespaceEditAllIds?: Set<string>;
-}
-
-const DENY_ALL_PROBLEMS: Filter<ProblemDoc> = { docId: { $in: [] } };
-
-function sortedIds(values?: Set<number>): number[] {
-    return Array.from(values || []).sort((left, right) => left - right);
-}
+type SelectionActor = TeachActor & ProblemAccessScopeUser;
 
 function selectionActor(actor: TeachActor): SelectionActor {
     return actor as SelectionActor;
-}
-
-/**
- * Same filter as buildProblemContainerSelectionScope (contributions off, school bank on).
- * Importing that module also loads the database and the Hydro loader, which this request path must not boot.
- */
-function containerSelectionScope(actor: SelectionActor): Filter<ProblemDoc> {
-    const fenced = sortedIds(actor._aclFencedPids);
-    if (actor._problemAclLoaded !== true) return { ...DENY_ALL_PROBLEMS };
-    const liveLockExclusion: Filter<ProblemDoc> = { 'aclMutationLocks.uid': { $ne: actor._id } } as Filter<ProblemDoc>;
-    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
-        return fenced.length ? { $and: [{ docId: { $nin: fenced } }, liveLockExclusion] } : liveLockExclusion;
-    }
-    const canBrowse = actor._pidNamespaceAclLoaded === true
-        && actor._problemAclDomainId === actor._pidNamespaceAclDomainId
-        && (
-            actor.hasPerm(PERM.PERM_VIEW_PROBLEM_BANK)
-            || actor.hasPerm(PERM.PERM_CREATE_PROBLEM)
-            || actor.hasPerm(PERM.PERM_CREATE_PROGRAMMING_DRAFT)
-            || actor._ownsLegacyProblems === true
-            || (actor._authoredPids?.size || 0) > 0
-            || (actor._maintainedPids?.size || 0) > 0
-            || (actor._pidNamespaceManagerIds?.size || 0) > 0
-            || (actor._pidNamespaceEditAllIds?.size || 0) > 0
-        );
-    if (!canBrowse) return { ...DENY_ALL_PROBLEMS };
-    const maintained = sortedIds(new Set(sortedIds(actor._maintainedPids).filter((pid) => !actor._aclFencedPids?.has(pid))));
-    const authored = sortedIds(new Set(sortedIds(actor._authoredPids).filter((pid) => !actor._aclFencedPids?.has(pid))));
-    const managerNamespaceIds = Array.from(actor._pidNamespaceManagerIds || []).sort();
-    const editAllNamespaceIds = Array.from(actor._pidNamespaceEditAllIds || []).sort();
-    const authorScopes: Filter<ProblemDoc>[] = [];
-    if (actor.hasPerm(PERM.PERM_CREATE_PROBLEM) || actor._ownsLegacyProblems === true) {
-        authorScopes.push({ $and: [{ owner: actor._id }, { authoringMode: { $ne: 'managed' } }] });
-    }
-    if (maintained.length) {
-        const maintainedScope: Filter<ProblemDoc>[] = [{ docId: { $in: maintained } }, { maintainer: actor._id }];
-        if (!actor.hasPerm(PERM.PERM_CREATE_PROBLEM)) maintainedScope.push({ authoringMode: 'managed' });
-        authorScopes.push({ $and: maintainedScope });
-    }
-    if (authored.length) {
-        authorScopes.push({ $and: [{ docId: { $in: authored } }, { authoringMode: 'managed' }] });
-    }
-    if (editAllNamespaceIds.length) authorScopes.push({ pidNamespaceId: { $in: editAllNamespaceIds } });
-    if (managerNamespaceIds.length) {
-        authorScopes.push({
-            pidNamespaceId: { $in: managerNamespaceIds },
-            authoringMode: 'managed',
-            hidden: true,
-            archivedAt: { $exists: false },
-            'managedAuthoring.metadataStatus': { $in: ['draft', 'confirmed'] },
-        });
-    }
-    if (actor.hasPerm(PERM.PERM_VIEW_PROBLEM_BANK) && actor.hasPerm(PERM.PERM_CREATE_PROBLEM)) {
-        authorScopes.push({ hidden: { $ne: true } });
-        authorScopes.push({ 'schoolBank.sharedAt': { $exists: true } } as Filter<ProblemDoc>);
-    }
-    if (!authorScopes.length) {
-        if (!actor.hasPerm(PERM.PERM_VIEW_PROBLEM_BANK)) return { ...DENY_ALL_PROBLEMS };
-        const publicCatalog: Filter<ProblemDoc> = { hidden: { $ne: true } };
-        return fenced.length
-            ? { $and: [publicCatalog, { docId: { $nin: fenced } }, liveLockExclusion] }
-            : { $and: [publicCatalog, liveLockExclusion] };
-    }
-    const authorScope: Filter<ProblemDoc> = authorScopes.length === 1 ? authorScopes[0] : { $or: authorScopes };
-    return fenced.length
-        ? { $and: [authorScope, { docId: { $nin: fenced } }, liveLockExclusion] }
-        : { $and: [authorScope, liveLockExclusion] };
 }
 
 async function loadProblemRows(domainId: string, pids: readonly number[]): Promise<Map<number, Record<string, unknown>>> {
@@ -431,7 +348,7 @@ export async function loadUsableDocIds(domainId: string, actor: TeachActor, pids
     if (!pids.length) return usable;
     const selected = selectionActor(actor);
     await reloadCopiedProblemAcl(selected, domainId);
-    const scope = containerSelectionScope(selected);
+    const scope = buildProblemContainerSelectionScope(selected);
     const query: Filter<ProblemDoc> = {
         $and: [scope, { docId: { $in: [...new Set(pids)] } }, { archivedAt: { $exists: false } }],
     };

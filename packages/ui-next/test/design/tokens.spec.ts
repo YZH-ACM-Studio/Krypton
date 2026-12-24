@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildTokens,
@@ -151,16 +152,18 @@ describe('design token generator', () => {
   });
 
   it('rewrites tokens.css from the default params when the generator script runs', () => {
-    const tokensCssPath = resolve(import.meta.dirname, '../../src/design/tokens.css');
     const scriptPath = resolve(import.meta.dirname, '../../src/design/build-tokens.ts');
-    const original = readFileSync(tokensCssPath, 'utf8');
-    writeFileSync(tokensCssPath, '/* not generated */\n');
+    const tempDir = mkdtempSync(join(tmpdir(), 'krypton-build-tokens-'));
+    const outputPath = join(tempDir, 'tokens.css');
+    writeFileSync(outputPath, '/* not generated */\n');
     try {
-      const result = spawnSync(process.execPath, [scriptPath], { encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [scriptPath, '--output', outputPath], { encoding: 'utf8' });
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
       expect(result.status, result.stderr ?? '').to.equal(0);
-      expect(readFileSync(tokensCssPath, 'utf8')).to.equal(`${tokensToCss(DEFAULT_PARAMS)}\n`);
+      expect(readFileSync(outputPath, 'utf8')).to.equal(`${tokensToCss(DEFAULT_PARAMS)}\n`);
     } finally {
-      writeFileSync(tokensCssPath, original);
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 

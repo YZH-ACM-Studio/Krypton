@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -352,13 +352,16 @@ function caughtError(run: () => void): Error {
 }
 
 function withRelativeFile(contents: string, run: (relativePath: string) => void): void {
-  const relativePath = `test/design/.f03-${process.pid}-${randomUUID()}.tsx`;
-  const absolutePath = resolve(packageRoot, relativePath);
+  const cacheRoot = resolve(packageRoot, 'node_modules/.cache');
+  mkdirSync(cacheRoot, { recursive: true });
+  const tempDir = mkdtempSync(join(cacheRoot, `design-gate-f03-${process.pid}-`));
+  const absolutePath = join(tempDir, 'fixture.tsx');
+  const relativePath = relative(packageRoot, absolutePath).split(sep).join('/');
   writeFileSync(absolutePath, contents);
   try {
     run(relativePath);
   } finally {
-    rmSync(absolutePath, { force: true });
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -425,26 +428,25 @@ function runDesignGate(args: readonly string[]): { status: number; stdout: strin
     cwd: packageRoot,
     encoding: 'utf8',
   });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.signal !== null) {
+    throw new Error(`design-gate terminated by signal ${result.signal}`);
+  }
   if (typeof result.status !== 'number' || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
     throw new TypeError('design-gate did not return a status and string output');
   }
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function withMovedBaseline(run: (baselinePath: string) => void): void {
-  const baselinePath = resolve(packageRoot, 'design-gate.baseline.json');
-  const backupPath = `${baselinePath}.f03-backup-${process.pid}-${randomUUID()}`;
-  const existed = existsSync(baselinePath);
-  if (existed) {
-    renameSync(baselinePath, backupPath);
-  }
+function withTempBaseline(run: (baselinePath: string) => void): void {
+  const tempDir = mkdtempSync(join(tmpdir(), `krypton-design-gate-${process.pid}-`));
+  const baselinePath = join(tempDir, 'design-gate.baseline.json');
   try {
     run(baselinePath);
   } finally {
-    rmSync(baselinePath, { force: true });
-    if (existed) {
-      renameSync(backupPath, baselinePath);
-    }
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -907,26 +909,29 @@ describe('design gate', () => {
   it('fails closed when the baseline is missing, already exists, or would rise', async () => {
     const { scanTree } = await loadGate();
     expect(Object.keys(positiveCounts(scanTree())).length).toBeGreaterThan(0);
-    withMovedBaseline((baselinePath) => {
-      const missing = runDesignGate([]);
+    withTempBaseline((baselinePath) => {
+      const missingFlagArg = runDesignGate(['--baseline']);
+      expect(missingFlagArg.status).toBe(2);
+
+      const missing = runDesignGate(['--baseline', baselinePath]);
       expect(missing.status).toBe(2);
       expect(missing.stdout).toContain('design-gate: baseline missing, run --init');
       expect(existsSync(baselinePath)).toBe(false);
 
       const fresh = positiveCounts(scanTree());
-      const created = runDesignGate(['--init']);
+      const created = runDesignGate(['--baseline', baselinePath, '--init']);
       expect(created.status).toBe(0);
       const createdText = readFileSync(baselinePath, 'utf8');
       expect(createdText.endsWith('\n')).toBe(true);
       expect(createdText).toBe(serializeCounts(fresh));
 
-      const existing = runDesignGate(['--init']);
+      const existing = runDesignGate(['--baseline', baselinePath, '--init']);
       expect(existing.status).toBe(2);
       expect(readFileSync(baselinePath, 'utf8')).toBe(createdText);
 
       const raised = serializeCounts({});
       writeFileSync(baselinePath, raised);
-      const updated = runDesignGate(['--update']);
+      const updated = runDesignGate(['--baseline', baselinePath, '--update']);
       expect(updated.status).toBe(1);
       expect(readFileSync(baselinePath, 'utf8')).toBe(raised);
       expect(`${updated.stdout}${updated.stderr}`).toContain('can only go down');
@@ -934,7 +939,7 @@ describe('design gate', () => {
       const live = positiveCounts(scanTree());
       const padded = padCounts(live);
       writeFileSync(baselinePath, serializeCounts(padded));
-      const ok = runDesignGate([]);
+      const ok = runDesignGate(['--baseline', baselinePath]);
       expect(ok.status).toBe(0);
       expect(ok.stdout).toContain(
         `design-gate: ok (${Object.keys(padded).length} files, ${countViolations(padded)} violations in baseline)`,

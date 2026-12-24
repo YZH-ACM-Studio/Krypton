@@ -442,8 +442,8 @@ function serializeBaseline(baseline) {
   return `${JSON.stringify({ version: 1, files }, null, 2)}\n`;
 }
 
-function readBaseline() {
-  const raw = readFileSync(baselinePath, 'utf8');
+function readBaseline(targetBaselinePath = baselinePath) {
+  const raw = readFileSync(targetBaselinePath, 'utf8');
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -497,12 +497,12 @@ function printRises(rises) {
   }
 }
 
-function runCheck() {
-  if (!existsSync(baselinePath)) {
+function runCheck(targetBaselinePath = baselinePath) {
+  if (!existsSync(targetBaselinePath)) {
     console.log('design-gate: baseline missing, run --init');
     return 2;
   }
-  const baseline = readBaseline();
+  const baseline = readBaseline(targetBaselinePath);
   const rises = compareToBaseline(scanTree(), baseline);
   if (rises.length > 0) {
     printRises(rises);
@@ -514,21 +514,21 @@ function runCheck() {
   return 0;
 }
 
-function runInit() {
-  if (existsSync(baselinePath)) {
+function runInit(targetBaselinePath = baselinePath) {
+  if (existsSync(targetBaselinePath)) {
     console.error('design-gate: baseline already exists');
     return 2;
   }
-  writeFileSync(baselinePath, serializeBaseline({ version: 1, files: scanTree() }));
+  writeFileSync(targetBaselinePath, serializeBaseline({ version: 1, files: scanTree() }));
   return 0;
 }
 
-function runUpdate() {
-  if (!existsSync(baselinePath)) {
+function runUpdate(targetBaselinePath = baselinePath) {
+  if (!existsSync(targetBaselinePath)) {
     console.error('design-gate: baseline missing, run --init');
     return 2;
   }
-  const baseline = readBaseline();
+  const baseline = readBaseline(targetBaselinePath);
   const current = scanTree();
   const rises = compareToBaseline(current, baseline);
   if (rises.length > 0) {
@@ -536,7 +536,7 @@ function runUpdate() {
     console.error('design-gate: baseline can only go down');
     return 1;
   }
-  writeFileSync(baselinePath, serializeBaseline(lowerBaseline(current, baseline)));
+  writeFileSync(targetBaselinePath, serializeBaseline(lowerBaseline(current, baseline)));
   return 0;
 }
 
@@ -548,25 +548,57 @@ function runFile(file) {
   return found.length > 0 ? 1 : 0;
 }
 
+function parseCliArgs(argv) {
+  let targetBaselinePath = null;
+  const rest = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--baseline') {
+      if (targetBaselinePath !== null) {
+        return { error: 'design-gate: --baseline specified more than once' };
+      }
+      const next = argv[index + 1];
+      if (!next || next.trim().length === 0 || next.startsWith('--')) {
+        return { error: 'design-gate: --baseline requires a path' };
+      }
+      targetBaselinePath = resolve(next);
+      index += 1;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return {
+    baselinePath: targetBaselinePath ?? baselinePath,
+    hasExplicitBaseline: targetBaselinePath !== null,
+    rest,
+  };
+}
+
 function main(argv) {
-  if (argv.length === 0) {
-    return runCheck();
+  const parsed = parseCliArgs(argv);
+  if ('error' in parsed) {
+    console.error(parsed.error);
+    return 2;
   }
-  if (argv.length === 1 && argv[0] === '--init') {
-    return runInit();
+  const { baselinePath: targetBaselinePath, hasExplicitBaseline, rest } = parsed;
+  if (rest.length === 0) {
+    return runCheck(targetBaselinePath);
   }
-  if (argv.length === 1 && argv[0] === '--update') {
-    return runUpdate();
+  if (rest.length === 1 && rest[0] === '--init') {
+    return runInit(targetBaselinePath);
   }
-  if (argv.length === 2 && argv[0] === '--file') {
-    const file = argv[1];
+  if (rest.length === 1 && rest[0] === '--update') {
+    return runUpdate(targetBaselinePath);
+  }
+  if (!hasExplicitBaseline && rest.length === 2 && rest[0] === '--file') {
+    const file = rest[1];
     if (!file) {
       console.error('design-gate: --file requires a path');
       return 2;
     }
     return runFile(file);
   }
-  console.error('design-gate: usage: node scripts/design-gate.mjs [--init | --update | --file <path>]');
+  console.error('design-gate: usage: node scripts/design-gate.mjs [--baseline <path>] [--init | --update] | --file <path>');
   return 2;
 }
 

@@ -430,9 +430,33 @@ describe('playground renders real components', () => {
       maxBuffer: 20 * 1024 * 1024,
     });
     expect(result.error).toBeUndefined();
+    expect(result.signal, `tsc terminated by signal: ${String(result.signal)}`).toBeNull();
     expect(typeof result.status).toBe('number');
-    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
-    const playgroundErrors = output.split('\n').filter((line) => line.startsWith('src/playground/'));
+    const stdout = result.stdout ?? '';
+    const stderr = result.stderr ?? '';
+    const lines = `${stdout}\n${stderr}`
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (result.status !== 0) {
+      const hasFileDiagnostics = stdout
+        .split(/\r?\n/)
+        .some((line) => /^.+\(\d+,\d+\): error TS\d+:/.test(line));
+      const hasGlobalTsError = lines.some((line) => /^error TS\d+:/.test(line));
+      expect(
+        stderr.trim(),
+        `tsc exited with status ${String(result.status)} and stderr:\n${stderr}`,
+      ).toBe('');
+      expect(
+        hasGlobalTsError,
+        `tsc failed with global/config error (status ${String(result.status)}):\n${lines.join('\n')}`,
+      ).toBe(false);
+      expect(
+        hasFileDiagnostics,
+        `tsc exited with status ${String(result.status)} without emitting diagnostics:\n${lines.join('\n')}`,
+      ).toBe(true);
+    }
+    const playgroundErrors = lines.filter((line) => line.startsWith('src/playground/'));
     expect(playgroundErrors).toEqual([]);
   }, 180_000);
 

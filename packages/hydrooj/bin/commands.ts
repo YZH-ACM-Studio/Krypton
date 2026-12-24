@@ -56,9 +56,8 @@ export function registerAddonCommands(cli: CAC, configuredAddons: readonly strin
     return registered;
 }
 
-const argv = cac().parse(process.argv, { run: false });
-
-async function main() {
+export async function main() {
+    const argv = cac().parse(process.argv, { run: false });
     if (shouldLoadHydroRuntime(argv.args, argv.options)) {
         const hydro = require('../src/loader');
         await (argv.args[0] === 'cli' ? hydro.loadCli : hydro.load)();

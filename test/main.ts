@@ -71,13 +71,14 @@ describe('App', () => {
         for (const route of routes) {
             it(`Performance test ${route}`, { timeout: 60000 }, async () => {
                 const result = await autocannon({ url: `http://localhost:8888${route}` });
-                assert(result.errors === 0, `test ${route} returns errors`);
+                assert.strictEqual(result.errors, 0, `test ${route} returns errors`);
+                assert.strictEqual(result.non2xx, 0, `test ${route} returns non-2xx responses`);
                 results[route] = result;
             });
         }
     }
 
-    after(() => {
+    after(async () => {
         if (process.env.BENCHMARK) {
             const metrics = Object.entries(results).map(([k, v]) => ({
                 name: `Benchmark - ${k} - Req/sec`,
@@ -86,6 +87,24 @@ describe('App', () => {
             }));
             writeFileSync('./benchmark.json', JSON.stringify(metrics, null, 2));
         }
-        setTimeout(() => process.exit(0), 1000);
+        const hydro = require('hydrooj');
+        const framework = require('@hydrooj/framework');
+        if (framework.wsServer) {
+            await new Promise<void>((resolve) => {
+                framework.wsServer.close(() => resolve());
+            });
+        }
+        if (hydro.httpServer?.listening) {
+            await new Promise<void>((resolve) => {
+                hydro.httpServer.close(() => resolve());
+                hydro.httpServer.closeAllConnections?.();
+            });
+        }
+        try {
+            await hydro.db?.client?.close?.();
+        } catch {}
+        try {
+            await (global as any).app?.stop?.();
+        } catch {}
     });
 });

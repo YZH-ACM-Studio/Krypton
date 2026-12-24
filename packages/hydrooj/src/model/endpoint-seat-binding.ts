@@ -1399,6 +1399,61 @@ export class EndpointSeatBindingService {
         });
     }
 
+    private async releaseFailedInitialClaim(
+        windowId: ObjectId,
+        domainId: string,
+        classroomId: ObjectId,
+        sourceSeatId: string,
+        claimRequestId: string,
+        endpointId: string,
+    ): Promise<void> {
+        await withEndpointSeatWindowDocumentBoundary(windowId, async () => {
+            const binding = await this.loadBinding(domainId, classroomId, sourceSeatId);
+            if (
+                binding?.status === 'active' &&
+                binding.endpointId === endpointId &&
+                binding.history.some((item) => item.action === 'bind' && item.requestId === claimRequestId && item.endpointId === endpointId)
+            ) {
+                return;
+            }
+            for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+                const current = await this.loadWindowById(domainId, classroomId, windowId);
+                if (!current || !current.windowId.equals(windowId)) return;
+                const index = current.entries.findIndex((candidate) => candidate.sourceSeatId === sourceSeatId);
+                const currentEntry = current.entries[index];
+                if (
+                    !currentEntry ||
+                    currentEntry.mode !== 'bind' ||
+                    currentEntry.status !== 'claimed' ||
+                    currentEntry.claimRequestId !== claimRequestId ||
+                    currentEntry.claimedEndpointId !== endpointId
+                ) {
+                    return;
+                }
+                const now = this.now();
+                assertDate(now, 'now');
+                const releaseAt = now >= current.updatedAt ? now : new Date(current.updatedAt);
+                const target = cloneWindow(current);
+                target.revision++;
+                target.updatedActor = endpointActor(endpointId);
+                target.updatedAt = releaseAt;
+                const {
+                    claimedEndpointId: _claimedEndpointId,
+                    claimRequestId: _claimRequestId,
+                    claimedAt: _claimedAt,
+                    ...openEntry
+                } = target.entries[index];
+                target.entries[index] = {
+                    ...openEntry,
+                    status: 'open',
+                    revision: 1,
+                };
+                if (await this.replaceWindow(current, target)) return;
+            }
+            throw new EndpointSeatBindingError('pairing_window_revision_conflict');
+        });
+    }
+
     private async finishInitialBinding(
         window: EndpointSeatPairingWindowDoc,
         entry: EndpointSeatPairingEntry,
@@ -1406,30 +1461,43 @@ export class EndpointSeatBindingService {
         if (entry.mode !== 'bind' || !entry.claimedEndpointId || !entry.claimRequestId || !entry.claimedAt) {
             throw new EndpointSeatBindingError('pairing_claim_changed');
         }
+        const claimedEndpointId = entry.claimedEndpointId;
+        const claimRequestId = entry.claimRequestId;
+        const failPreCommit = async (reason: string): Promise<never> => {
+            await this.releaseFailedInitialClaim(
+                window.windowId,
+                window.domainId,
+                window.classroomId,
+                entry.sourceSeatId,
+                claimRequestId,
+                claimedEndpointId,
+            );
+            throw new EndpointSeatBindingError(reason);
+        };
         const existing = await this.loadBinding(window.domainId, window.classroomId, entry.sourceSeatId);
-        const operation = existing?.history.find((item) => item.requestId === entry.claimRequestId);
+        const operation = existing?.history.find((item) => item.requestId === claimRequestId);
         let target: EndpointSeatBindingDoc;
         if (operation) {
-            if (existing?.status !== 'active' || existing.endpointId !== entry.claimedEndpointId || operation.action !== 'bind') {
+            if (existing?.status !== 'active' || existing.endpointId !== claimedEndpointId || operation.action !== 'bind') {
                 throw new EndpointSeatBindingError('request_replay_conflict');
             }
             target = existing;
         } else {
-            if ((existing?.revision || 0) !== entry.expectedBindingRevision) throw new EndpointSeatBindingError('binding_revision_conflict');
-            if (existing?.status === 'active') throw new EndpointSeatBindingError('seat_already_bound');
-            const endpointBinding = await this.loadActiveEndpointBinding(window.domainId, entry.claimedEndpointId);
+            if ((existing?.revision || 0) !== entry.expectedBindingRevision) return failPreCommit('binding_revision_conflict');
+            if (existing?.status === 'active') return failPreCommit('seat_already_bound');
+            const endpointBinding = await this.loadActiveEndpointBinding(window.domainId, claimedEndpointId);
             if (endpointBinding) {
-                if (!endpointBinding.schoolId.equals(window.schoolId)) throw new EndpointSeatBindingError('cross_school_endpoint');
-                throw new EndpointSeatBindingError('endpoint_already_bound');
+                if (!endpointBinding.schoolId.equals(window.schoolId)) return failPreCommit('cross_school_endpoint');
+                return failPreCommit('endpoint_already_bound');
             }
             const now = this.now();
-            if (now < entry.claimedAt || (existing && now < existing.updatedAt)) throw new EndpointSeatBindingError('clock_rollback');
+            if (now < entry.claimedAt || (existing && now < existing.updatedAt)) return failPreCommit('clock_rollback');
             const revision = (existing?.revision || 0) + 1;
             const historyEntry: EndpointSeatBindHistoryEntry = {
                 revision,
                 action: 'bind',
-                endpointId: entry.claimedEndpointId,
-                requestId: entry.claimRequestId,
+                endpointId: claimedEndpointId,
+                requestId: claimRequestId,
                 actorUid: window.createdBy,
                 at: now,
                 pairingWindowId: new ObjectId(window.windowId),
@@ -1441,7 +1509,7 @@ export class EndpointSeatBindingService {
                 classroomId: new ObjectId(window.classroomId),
                 sourceSeatId: entry.sourceSeatId,
                 status: 'active',
-                endpointId: entry.claimedEndpointId,
+                endpointId: claimedEndpointId,
                 revision,
                 history: [...(existing?.history || []), historyEntry],
                 createdBy: existing?.createdBy || window.createdBy,
@@ -1453,21 +1521,24 @@ export class EndpointSeatBindingService {
                 if (existing) await this.replaceBinding(existing, target);
                 else await this.insertBinding(target);
             } catch (error) {
+                if (error instanceof EndpointSeatBindingError && error.reason === 'binding_revision_conflict') {
+                    return failPreCommit('binding_revision_conflict');
+                }
                 if (!(error instanceof EndpointSeatBindingError) || error.reason !== 'binding_uniqueness_conflict') throw error;
                 const racedSeat = await this.loadBinding(window.domainId, window.classroomId, entry.sourceSeatId);
                 if (
                     racedSeat?.status === 'active' &&
-                    racedSeat.endpointId === entry.claimedEndpointId &&
-                    racedSeat.history.some((item) => item.requestId === entry.claimRequestId && item.action === 'bind')
+                    racedSeat.endpointId === claimedEndpointId &&
+                    racedSeat.history.some((item) => item.requestId === claimRequestId && item.action === 'bind')
                 ) {
                     target = racedSeat;
                 } else {
-                    const racedEndpoint = await this.loadActiveEndpointBinding(window.domainId, entry.claimedEndpointId);
+                    const racedEndpoint = await this.loadActiveEndpointBinding(window.domainId, claimedEndpointId);
                     if (racedEndpoint && !racedEndpoint.schoolId.equals(window.schoolId)) {
-                        throw new EndpointSeatBindingError('cross_school_endpoint');
+                        return failPreCommit('cross_school_endpoint');
                     }
-                    if (racedEndpoint) throw new EndpointSeatBindingError('endpoint_already_bound');
-                    throw new EndpointSeatBindingError('seat_already_bound');
+                    if (racedEndpoint) return failPreCommit('endpoint_already_bound');
+                    return failPreCommit('seat_already_bound');
                 }
             }
         }
@@ -1476,11 +1547,11 @@ export class EndpointSeatBindingService {
             window.domainId,
             window.classroomId,
             entry.sourceSeatId,
-            entry.claimRequestId,
-            entry.claimedEndpointId,
+            claimRequestId,
+            claimedEndpointId,
             target.revision,
             target.updatedAt,
-            endpointActor(entry.claimedEndpointId),
+            endpointActor(claimedEndpointId),
         );
         return { status: 'bound', binding: cloneBinding(target), entryRevision };
     }
@@ -1993,13 +2064,26 @@ export async function resolveProductionActivityReferences(
     schoolId: ObjectId,
     now: Date,
 ): Promise<EndpointSeatReferenceFact[]> {
+    const activeEvents = await examEventColl
+        .find({ domainId, lifecycle: { $ne: 'archived' }, endAt: { $gt: now } })
+        .project<ProjectedExamEventRef>({
+            _id: 1,
+            schoolId: 1,
+            lifecycle: 1,
+            title: 1,
+            startAt: 1,
+            endAt: 1,
+        })
+        .toArray();
+    if (!activeEvents.length) return [];
+    const activeEventIds = activeEvents.map((event) => event._id);
     const [configs, executions] = await Promise.all([
         examEventNetworkConfigColl
-            .find({ domainId, target: { $exists: true } })
+            .find({ domainId, eventId: { $in: activeEventIds }, target: { $exists: true } })
             .project<ProjectedNetworkConfigRef>({ _id: 0, eventId: 1, target: 1 })
             .toArray(),
         examNetworkExecutionColl
-            .find({ domainId })
+            .find({ domainId, eventId: { $in: activeEventIds } })
             .project<ProjectedNetworkExecutionRef>({ _id: 0, eventId: 1, schoolId: 1, targetRef: 1 })
             .toArray(),
     ]);
@@ -2007,38 +2091,21 @@ export async function resolveProductionActivityReferences(
         ...configs.map(targetReferenceFromConfig).filter((item): item is TargetReference => item !== null),
         ...executions.map(targetReferenceFromExecution),
     ];
+    if (!references.length) return [];
     const targetIds = Array.from(new Map(references.map((reference) => [reference.target.id.toHexString(), reference.target.id])).values());
-    const eventIds = Array.from(new Map(references.map((reference) => [reference.eventId.toHexString(), reference.eventId])).values());
-    const [assignments, events] = await Promise.all([
-        targetIds.length
-            ? examTargetAssignmentColl
-                  .find({ domainId, _id: { $in: targetIds } })
-                  .project<ProjectedTargetAssignmentRef>({
-                      _id: 1,
-                      eventId: 1,
-                      schoolId: 1,
-                      'revisions.revision': 1,
-                      'revisions.targetFingerprint': 1,
-                      'revisions.endpointIds': 1,
-                  })
-                  .toArray()
-            : Promise.resolve([] as ProjectedTargetAssignmentRef[]),
-        eventIds.length
-            ? examEventColl
-                  .find({ domainId, _id: { $in: eventIds } })
-                  .project<ProjectedExamEventRef>({
-                      _id: 1,
-                      schoolId: 1,
-                      lifecycle: 1,
-                      title: 1,
-                      startAt: 1,
-                      endAt: 1,
-                  })
-                  .toArray()
-            : Promise.resolve([] as ProjectedExamEventRef[]),
-    ]);
+    const assignments = await examTargetAssignmentColl
+        .find({ domainId, _id: { $in: targetIds } })
+        .project<ProjectedTargetAssignmentRef>({
+            _id: 1,
+            eventId: 1,
+            schoolId: 1,
+            'revisions.revision': 1,
+            'revisions.targetFingerprint': 1,
+            'revisions.endpointIds': 1,
+        })
+        .toArray();
     const assignmentsById = new Map(assignments.map((assignment) => [assignment._id.toHexString(), assignment]));
-    const eventsById = new Map(events.map((event) => [event._id.toHexString(), event]));
+    const eventsById = new Map(activeEvents.map((event) => [event._id.toHexString(), event]));
     const output: EndpointSeatReferenceFact[] = [];
     for (const reference of references) {
         const event = eventsById.get(reference.eventId.toHexString());
@@ -2051,7 +2118,8 @@ export async function resolveProductionActivityReferences(
         if (!revision || revision.targetFingerprint !== reference.target.fingerprint) {
             throw new EndpointSeatBindingError('reference_state_invalid');
         }
-        const referencedEndpointIds = endpointIds.filter((endpointId) => revision.endpointIds.includes(endpointId));
+        const revisionEndpointSet = new Set(revision.endpointIds);
+        const referencedEndpointIds = endpointIds.filter((endpointId) => revisionEndpointSet.has(endpointId));
         if (!referencedEndpointIds.length || event.lifecycle === 'archived' || event.endAt <= now) continue;
         if (
             !event.schoolId.equals(schoolId) ||

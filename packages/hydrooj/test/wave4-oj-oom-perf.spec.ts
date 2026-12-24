@@ -55,14 +55,33 @@ function mongoMatch(doc: unknown, filter: Record<string, unknown>): boolean {
         const actual = pathValue(doc, key);
         if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date) && !Array.isArray(expected)) {
             const ops = expected as Record<string, unknown>;
+            let matchedOp = false;
             if ('$in' in ops && Array.isArray(ops.$in)) {
+                matchedOp = true;
                 const inList = ops.$in;
                 const candidates = Array.isArray(actual) ? actual : [actual];
-                return candidates.some((item) => inList.some((target: unknown) => sameValue(item, target)));
+                if (!candidates.some((item) => inList.some((target: unknown) => sameValue(item, target)))) return false;
             }
             if ('$exists' in ops && typeof ops.$exists === 'boolean') {
-                return ops.$exists ? actual !== undefined : actual === undefined;
+                matchedOp = true;
+                if (!(ops.$exists ? actual !== undefined : actual === undefined)) return false;
             }
+            if ('$ne' in ops) {
+                matchedOp = true;
+                if (sameValue(actual, ops.$ne)) return false;
+            }
+            if ('$gt' in ops) {
+                matchedOp = true;
+                const gt = ops.$gt;
+                if (actual instanceof Date && gt instanceof Date) {
+                    if (!(actual.getTime() > gt.getTime())) return false;
+                } else if (typeof actual === 'number' && typeof gt === 'number') {
+                    if (!(actual > gt)) return false;
+                } else {
+                    return false;
+                }
+            }
+            if (matchedOp) return true;
             return sameValue(actual, expected);
         }
         return sameValue(actual, expected);

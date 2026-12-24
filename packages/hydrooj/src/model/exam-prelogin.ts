@@ -1692,7 +1692,11 @@ export class ExamPreloginService {
                     if (!resumeSessionId) throw new ExamPreloginError('retry_redeemed_session_missing');
                 } else {
                     if (resumeSessionId) throw new ExamPreloginError('retry_session_identity_conflict');
-                    if (!recoveringSavedRetry && now >= ticket.expiresAt) {
+                    if (
+                        !recoveringSavedRetry &&
+                        now >= ticket.expiresAt &&
+                        ticket.nonce !== this.renewalNonce(ticket._id, requestId, ticket.issuedAt)
+                    ) {
                         renewals.push({ index, ticket });
                     }
                 }
@@ -1723,14 +1727,19 @@ export class ExamPreloginService {
         });
     }
 
-    private async renewExpiredTicket(ticket: ExamPreloginTicketDoc, issuedAt: Date, requestId: string): Promise<ExamPreloginTicketDoc> {
-        if (ticket.state !== 'issued') throw new ExamPreloginError('retry_redeemed_ticket_expired');
-        const nonce = createHmac('sha256', Buffer.from(this.dependencies.ticketKey, 'hex'))
-            .update(`renew\0${ticket._id.toHexString()}\0${ticket.fingerprint}\0${requestId}\0${issuedAt.toISOString()}`, 'utf8')
+    private renewalNonce(ticketId: ObjectId, requestId: string, issuedAt: Date): string {
+        return createHmac('sha256', Buffer.from(this.dependencies.ticketKey, 'hex'))
+            .update(`renew\0${ticketId.toHexString()}\0${requestId}\0${issuedAt.toISOString()}`, 'utf8')
             .digest('hex')
             .slice(0, 32);
+    }
+
+    private async renewExpiredTicket(ticket: ExamPreloginTicketDoc, issuedAt: Date, requestId: string): Promise<ExamPreloginTicketDoc> {
+        if (ticket.state !== 'issued') throw new ExamPreloginError('retry_redeemed_ticket_expired');
+        const nonce = this.renewalNonce(ticket._id, requestId, issuedAt);
+        const { fingerprint: _fingerprint, ...ticketWithoutFingerprint } = ticket;
         const withoutDigest: Omit<ExamPreloginTicketDoc, 'fingerprint' | 'ticketDigest'> = {
-            ...ticket,
+            ...ticketWithoutFingerprint,
             nonce,
             issuedAt,
             expiresAt: new Date(issuedAt.getTime() + EXAM_PRELOGIN_TICKET_TTL_MS),
@@ -1749,6 +1758,7 @@ export class ExamPreloginService {
         const winner = await this.tickets.findOne({ _id: ticket._id });
         if (!winner) throw new ExamPreloginError('ticket_renewal_ack_unknown');
         assertTicketIntegrity(winner);
+        if (winner.state === 'issued' && winner.nonce === this.renewalNonce(winner._id, requestId, winner.issuedAt)) return winner;
         if (JSON.stringify(winner) !== JSON.stringify(target)) throw new ExamPreloginError('ticket_renewal_conflict');
         return winner;
     }

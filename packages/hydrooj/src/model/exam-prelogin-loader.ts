@@ -527,6 +527,119 @@ export async function loadExamPreloginDispatchRecovery(
     };
 }
 
+async function validateSingleExamPreloginTicketReadiness(input: {
+    event: ExamEventDoc;
+    assignment: { assignmentId: ObjectId; revision: number; fingerprint: string };
+    publicationRevision: number;
+    workspace: { kind: 'contest'; contestId: string; path: string };
+    ticket: ExamPreloginTicketDoc;
+    seatFact: {
+        studentRecordId: ObjectId;
+        sourceSeatId: string;
+        seatKey: string;
+        bindingId: ObjectId;
+        bindingRevision: number;
+        endpointId: string;
+        schoolId: ObjectId;
+        diagnostics: Array<{ code: 'seat_facing_changed'; severity: 'warning' }>;
+    };
+    preflightEndpoints: ExamPreloginEndpointPreflight;
+    observedAt: Date;
+}): Promise<void> {
+    const { event, assignment, publicationRevision, workspace, ticket, seatFact, preflightEndpoints, observedAt } = input;
+    const retry =
+        ticket.state === 'redeemed'
+            ? { batchId: ticket.batchId.toHexString(), ticketId: ticket._id.toHexString() }
+            : undefined;
+    const studentsByUidPromise = loadStudentsMapByUids(event.domainId, [ticket.uid]);
+    const [studentsByUid, eligibilityRows, readiness] = await Promise.all([
+        studentsByUidPromise,
+        contestEligibilityBatch(event, [ticket.uid], studentsByUidPromise, observedAt),
+        preflightEndpoints([
+            {
+                endpointId: ticket.endpointId,
+                uid: ticket.uid,
+                contestId: event.contestId?.toHexString() || null,
+                ...(retry ? { retry } : {}),
+            },
+        ]),
+    ]);
+    const student = studentsByUid.get(ticket.uid) ?? null;
+    const eligibility = eligibilityRows[0];
+    if (readiness.length !== 1 || readiness[0].endpointId !== ticket.endpointId) {
+        throw new TypeError('exam_prelogin_endpoint_preflight_identity_mismatch');
+    }
+    const endpointReadiness = readiness[0];
+    let effectiveActiveSessionId = endpointReadiness.activeSessionId;
+    if (endpointReadiness.resumableSessionId !== null) {
+        if (!retry || endpointReadiness.activeSessionId !== endpointReadiness.resumableSessionId) {
+            throw new TypeError('exam_prelogin_resume_session_invalid');
+        }
+        effectiveActiveSessionId = null;
+    }
+    const preparation = compileExamPreloginPreparation({
+        domainId: event.domainId,
+        eventId: event._id,
+        eventRevision: event.revision,
+        eventType: event.type,
+        eventLifecycle: event.lifecycle,
+        eventEndAt: event.endAt,
+        schoolId: event.schoolId,
+        assignment,
+        publicationRevision,
+        workspace,
+        assignments: [
+            {
+                uid: ticket.uid,
+                studentRecordId: seatFact.studentRecordId,
+                sourceSeatId: seatFact.sourceSeatId,
+                seatKey: seatFact.seatKey,
+                diagnostics: seatFact.diagnostics,
+            },
+        ],
+        students: [
+            {
+                uid: ticket.uid,
+                studentRecordId: student?.boundUserId === ticket.uid && student._id instanceof ObjectId ? student._id : null,
+                schoolId: student?.boundUserId === ticket.uid && student.schoolId instanceof ObjectId ? student.schoolId : null,
+            },
+        ],
+        bindings: [
+            {
+                sourceSeatId: seatFact.sourceSeatId,
+                seatKey: seatFact.seatKey,
+                bindingId: seatFact.bindingId,
+                bindingRevision: seatFact.bindingRevision,
+                endpointId: seatFact.endpointId,
+                schoolId: seatFact.schoolId,
+            },
+        ],
+        contestEligibility: [eligibility],
+        endpointFacts: [
+            {
+                endpointId: endpointReadiness.endpointId,
+                online: endpointReadiness.online,
+                serviceVersion: endpointReadiness.serviceVersion,
+                protocolVersion: endpointReadiness.protocolVersion,
+                capabilities: endpointReadiness.capabilities,
+                activeSessionId: effectiveActiveSessionId,
+            },
+        ],
+        observedAt,
+    });
+    const item = preparation.items[0];
+    if (
+        !item.ready ||
+        !item.studentRecordId.equals(ticket.studentRecordId) ||
+        item.sourceSeatId !== ticket.sourceSeatId ||
+        !item.bindingId?.equals(ticket.bindingId) ||
+        item.bindingRevision !== ticket.bindingRevision ||
+        item.endpointId !== ticket.endpointId
+    ) {
+        throw new TypeError('exam_prelogin_activity_changed');
+    }
+}
+
 export async function validateExamPreloginTicketCurrent(
     event: ExamEventDoc,
     ticket: ExamPreloginTicketDoc,
@@ -559,14 +672,15 @@ export async function validateExamPreloginTicketCurrent(
     ) {
         throw new TypeError('exam_prelogin_activity_changed');
     }
+    const workspace =
+        event.type === 'krypton' && event.contestId
+            ? ({ kind: 'contest', contestId: event.contestId.toHexString(), path: `/exam-mode/${event.contestId.toHexString()}` } as const)
+            : null;
+    if (!workspace || JSON.stringify(workspace) !== JSON.stringify(ticket.workspace)) {
+        throw new TypeError('exam_prelogin_activity_changed');
+    }
+    const assignmentRef = { assignmentId: assignment._id, revision: assignment.revision, fingerprint: assignment.fingerprint };
     if (isExamSeatAssignmentV2(assignment)) {
-        const workspace =
-            event.type === 'krypton' && event.contestId
-                ? ({ kind: 'contest', contestId: event.contestId.toHexString(), path: `/exam-mode/${event.contestId.toHexString()}` } as const)
-                : null;
-        if (!workspace || JSON.stringify(workspace) !== JSON.stringify(ticket.workspace)) {
-            throw new TypeError('exam_prelogin_activity_changed');
-        }
         const current = await loadCurrentExamSeatAssignmentV2TicketFact(event, assignment, ticket.uid);
         if (
             !current.studentRecordId.equals(ticket.studentRecordId) ||
@@ -577,102 +691,101 @@ export async function validateExamPreloginTicketCurrent(
         ) {
             throw new TypeError('exam_prelogin_activity_changed');
         }
-        const studentsByUidPromise = loadStudentsMapByUids(event.domainId, [ticket.uid]);
-        const [studentsByUid, eligibilityRows, readiness] = await Promise.all([
-            studentsByUidPromise,
-            contestEligibilityBatch(event, [ticket.uid], studentsByUidPromise, observedAt),
-            preflightEndpoints([{ endpointId: ticket.endpointId, uid: ticket.uid, contestId: event.contestId?.toHexString() || null }]),
-        ]);
-        const student = studentsByUid.get(ticket.uid) ?? null;
-        const eligibility = eligibilityRows[0];
-        if (readiness.length !== 1 || readiness[0].endpointId !== ticket.endpointId) {
-            throw new TypeError('exam_prelogin_endpoint_preflight_identity_mismatch');
-        }
-        const preparation = compileExamPreloginPreparation({
-            domainId: event.domainId,
-            eventId: event._id,
-            eventRevision: event.revision,
-            eventType: event.type,
-            eventLifecycle: event.lifecycle,
-            eventEndAt: event.endAt,
-            schoolId: event.schoolId,
-            assignment: { assignmentId: assignment._id, revision: assignment.revision, fingerprint: assignment.fingerprint },
+        await validateSingleExamPreloginTicketReadiness({
+            event,
+            assignment: assignmentRef,
             publicationRevision: publication.revision,
             workspace,
-            assignments: [
-                {
-                    uid: ticket.uid,
-                    studentRecordId: current.studentRecordId,
-                    sourceSeatId: current.sourceSeatId,
-                    seatKey: current.seatKey,
-                    diagnostics: current.facingChanged ? [{ code: 'seat_facing_changed', severity: 'warning' }] : [],
-                },
-            ],
-            students: [
-                {
-                    uid: ticket.uid,
-                    studentRecordId: student?.boundUserId === ticket.uid && student._id instanceof ObjectId ? student._id : null,
-                    schoolId: student?.boundUserId === ticket.uid && student.schoolId instanceof ObjectId ? student.schoolId : null,
-                },
-            ],
-            bindings: [
-                {
-                    sourceSeatId: current.sourceSeatId,
-                    seatKey: current.seatKey,
-                    bindingId: current.bindingId,
-                    bindingRevision: current.bindingRevision,
-                    endpointId: current.endpointId,
-                    schoolId: new ObjectId(event.schoolId),
-                },
-            ],
-            contestEligibility: [eligibility],
-            endpointFacts: readiness.map((item) => ({
-                endpointId: item.endpointId,
-                online: item.online,
-                serviceVersion: item.serviceVersion,
-                protocolVersion: item.protocolVersion,
-                capabilities: item.capabilities,
-                activeSessionId: item.activeSessionId,
-            })),
+            ticket,
+            seatFact: {
+                studentRecordId: current.studentRecordId,
+                sourceSeatId: current.sourceSeatId,
+                seatKey: current.seatKey,
+                bindingId: current.bindingId,
+                bindingRevision: current.bindingRevision,
+                endpointId: current.endpointId,
+                schoolId: new ObjectId(event.schoolId),
+                diagnostics: current.facingChanged ? [{ code: 'seat_facing_changed', severity: 'warning' }] : [],
+            },
+            preflightEndpoints,
             observedAt,
         });
-        const item = preparation.items[0];
-        if (
-            !item.ready ||
-            !item.studentRecordId.equals(ticket.studentRecordId) ||
-            item.sourceSeatId !== ticket.sourceSeatId ||
-            !item.bindingId?.equals(ticket.bindingId) ||
-            item.bindingRevision !== ticket.bindingRevision ||
-            item.endpointId !== ticket.endpointId
-        ) {
-            throw new TypeError('exam_prelogin_activity_changed');
-        }
         return;
     }
-    const preparation = await loadExamPreloginPreparation(event, ticket.assignment.revision, preflightEndpoints, observedAt);
+    const [seatPlan, roster, classroom, bindings] = await Promise.all([
+        examSeatPlanService.getSeatPlanRevision(event.domainId, event._id, assignment.seatPlan.revision),
+        examSeatPlanService.getRosterRevision(event.domainId, event._id, assignment.roster.revision),
+        examClassroomService.get(event.domainId, assignment.classroomId),
+        endpointSeatBindingService.listClassroomBindings(event.domainId, assignment.classroomId),
+    ]);
+    if (!seatPlan || !roster || !classroom || isExamSeatPlanV2(seatPlan)) {
+        throw new TypeError('exam_prelogin_activity_changed');
+    }
+    const rosterUids = roster.entries.map((entry) => entry.boundUserId).sort((left, right) => left - right);
+    const assignmentUids = assignment.assignments.map((entry) => entry.boundUserId).sort((left, right) => left - right);
     if (
-        preparation.fingerprint !== expectedPreparationFingerprint ||
-        !preparation.assignment.assignmentId.equals(ticket.assignment.assignmentId) ||
-        preparation.assignment.revision !== ticket.assignment.revision ||
-        preparation.assignment.fingerprint !== ticket.assignment.fingerprint ||
-        preparation.publicationRevision !== ticket.publicationRevision ||
-        preparation.workspace === null ||
-        JSON.stringify(preparation.workspace) !== JSON.stringify(ticket.workspace)
+        !assignment.schoolId.equals(event.schoolId) ||
+        assignment.eventRevision > event.revision ||
+        !seatPlan._id.equals(assignment.seatPlan.seatPlanId) ||
+        seatPlan.fingerprint !== assignment.seatPlan.fingerprint ||
+        !roster._id.equals(assignment.roster.rosterId) ||
+        roster.fingerprint !== assignment.roster.fingerprint ||
+        !seatPlan.classroomId.equals(assignment.classroomId) ||
+        seatPlan.layoutRevision !== assignment.layoutRevision ||
+        seatPlan.layoutFingerprint !== assignment.layoutFingerprint ||
+        !sameStrings(seatPlan.candidateSeatIds, assignment.candidateSeatIds) ||
+        !sameStrings(rosterUids.map(String), assignmentUids.map(String)) ||
+        !classroom.schoolId.equals(event.schoolId) ||
+        classroom.layoutRevision !== assignment.layoutRevision
     ) {
         throw new TypeError('exam_prelogin_activity_changed');
     }
-    const item = preparation.items.find((candidate) => candidate.uid === ticket.uid);
+    const currentLayout = examClassroomService.layout(classroom, classroom.layoutRevision).snapshot;
+    if (currentLayout.fingerprint !== assignment.layoutFingerprint) {
+        throw new TypeError('exam_prelogin_activity_changed');
+    }
+    const assignmentEntry = assignment.assignments.find((entry) => entry.boundUserId === ticket.uid);
+    const rosterEntry = roster.entries.find((entry) => entry.boundUserId === ticket.uid);
     if (
-        !item ||
-        !item.ready ||
-        !item.studentRecordId.equals(ticket.studentRecordId) ||
-        item.sourceSeatId !== ticket.sourceSeatId ||
-        !item.bindingId?.equals(ticket.bindingId) ||
-        item.bindingRevision !== ticket.bindingRevision ||
-        item.endpointId !== ticket.endpointId
+        !assignmentEntry ||
+        !rosterEntry ||
+        !rosterEntry.studentRecordId.equals(ticket.studentRecordId) ||
+        assignmentEntry.sourceSeatId !== ticket.sourceSeatId
     ) {
         throw new TypeError('exam_prelogin_activity_changed');
     }
+    const activeBinding = bindings.find(
+        (binding) => binding.status === 'active' && binding.sourceSeatId === ticket.sourceSeatId && Boolean(binding.endpointId),
+    );
+    if (
+        !activeBinding ||
+        !activeBinding.endpointId ||
+        !activeBinding._id.equals(ticket.bindingId) ||
+        activeBinding.revision !== ticket.bindingRevision ||
+        activeBinding.endpointId !== ticket.endpointId ||
+        !activeBinding.schoolId.equals(event.schoolId)
+    ) {
+        throw new TypeError('exam_prelogin_activity_changed');
+    }
+    await validateSingleExamPreloginTicketReadiness({
+        event,
+        assignment: assignmentRef,
+        publicationRevision: publication.revision,
+        workspace,
+        ticket,
+        seatFact: {
+            studentRecordId: rosterEntry.studentRecordId,
+            sourceSeatId: assignmentEntry.sourceSeatId,
+            seatKey: assignmentEntry.sourceSeatId,
+            bindingId: activeBinding._id,
+            bindingRevision: activeBinding.revision,
+            endpointId: activeBinding.endpointId,
+            schoolId: activeBinding.schoolId,
+            diagnostics: [],
+        },
+        preflightEndpoints,
+        observedAt,
+    });
 }
 
 export async function validateExamPreloginTicketsCurrent(

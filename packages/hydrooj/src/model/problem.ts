@@ -4,13 +4,14 @@ import { createHash } from 'crypto';
 import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { Entry, ZipReader } from '@zip.js/zip.js';
 import fs from 'fs-extra';
 import yaml from 'js-yaml';
 import { cloneDeep, isEqual, keyBy, pick } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
 import { effectiveProblemKind, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
-import { extractZip, Logger, size, streamToBuffer } from '@hydrooj/utils/lib/utils';
+import { extractZip, Logger, size } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
 import {
     localizeError,
@@ -6464,83 +6465,91 @@ export class ProblemModel {
     static async export(domainId: string, pidFilter = '') {
         console.log('Exporting problems...');
         const tmpdir = path.join(os.tmpdir(), 'hydro', `${Math.random()}.export`);
-        await fs.mkdir(tmpdir);
-        const pdocs = await ProblemModel.getMulti(
-            domainId,
-            pidFilter ? { pid: new RegExp(pidFilter) } : {},
-            ProblemModel.PROJECTION_PUBLIC,
-        ).toArray();
-        if (process.env.HYDRO_CLI) logger.info(`Exporting ${pdocs.length} problems`);
-        for (const pdoc of pdocs) {
-            if (process.env.HYDRO_CLI) logger.info(`Exporting problem ${pdoc.pid || `P${pdoc.docId}`} (${pdoc.title})`);
-            const problemPath = path.join(tmpdir, `${pdoc.docId}`);
-            await fs.mkdir(problemPath);
-            const problemYaml = path.join(problemPath, 'problem.yaml');
-            const problemYamlContent = yaml.dump({
-                pid: pdoc.pid || `P${pdoc.docId}`,
-                owner: pdoc.owner,
-                title: pdoc.title,
-                tag: pdoc.tag,
-                nSubmit: pdoc.nSubmit,
-                nAccept: pdoc.nAccept,
-                difficulty: pdoc.difficulty,
-            });
-            await fs.writeFile(problemYaml, problemYamlContent);
-            try {
-                const c = JSON.parse(pdoc.content);
-                for (const key of Object.keys(c)) {
-                    const problemContent = path.join(problemPath, `problem_${key}.md`);
-                    await fs.writeFile(problemContent, typeof c[key] === 'string' ? c[key] : JSON.stringify(c[key]));
-                }
-            } catch (e) {
-                const problemContent = path.join(problemPath, 'problem.md');
-                await fs.writeFile(problemContent, pdoc.content);
-            }
-            if (pdoc.statementFormat === 'structured-v1') {
-                let canonical: ReturnType<typeof normalizeProgrammingStatement>;
+        await fs.mkdir(tmpdir, { recursive: true });
+        try {
+            const pdocs = await ProblemModel.getMulti(
+                domainId,
+                pidFilter ? { pid: new RegExp(pidFilter) } : {},
+                ProblemModel.PROJECTION_PUBLIC,
+            ).toArray();
+            if (process.env.HYDRO_CLI) logger.info(`Exporting ${pdocs.length} problems`);
+            for (const pdoc of pdocs) {
+                if (process.env.HYDRO_CLI) logger.info(`Exporting problem ${pdoc.pid || `P${pdoc.docId}`} (${pdoc.title})`);
+                const problemPath = path.join(tmpdir, `${pdoc.docId}`);
+                await fs.mkdir(problemPath);
+                const problemYaml = path.join(problemPath, 'problem.yaml');
+                const problemYamlContent = yaml.dump({
+                    pid: pdoc.pid || `P${pdoc.docId}`,
+                    owner: pdoc.owner,
+                    title: pdoc.title,
+                    tag: pdoc.tag,
+                    nSubmit: pdoc.nSubmit,
+                    nAccept: pdoc.nAccept,
+                    difficulty: pdoc.difficulty,
+                });
+                await fs.writeFile(problemYaml, problemYamlContent);
                 try {
-                    canonical = normalizeProgrammingStatement(pdoc.programmingStatement);
-                } catch (error) {
-                    const formError = programmingStatementFormError(error);
-                    if (formError) throw formError;
-                    throw error;
+                    const c = JSON.parse(pdoc.content);
+                    for (const key of Object.keys(c)) {
+                        const problemContent = path.join(problemPath, `problem_${key}.md`);
+                        await fs.writeFile(problemContent, typeof c[key] === 'string' ? c[key] : JSON.stringify(c[key]));
+                    }
+                } catch (e) {
+                    const problemContent = path.join(problemPath, 'problem.md');
+                    await fs.writeFile(problemContent, pdoc.content);
                 }
-                if (compileProgrammingStatement(canonical) !== pdoc.content) {
-                    throw new ValidationError(
-                        'content',
-                        null,
-                        localizedErrorText`Problem ${pdoc.pid || pdoc.docId} has a mismatched statement projection`,
-                    );
+                if (pdoc.statementFormat === 'structured-v1') {
+                    let canonical: ReturnType<typeof normalizeProgrammingStatement>;
+                    try {
+                        canonical = normalizeProgrammingStatement(pdoc.programmingStatement);
+                    } catch (error) {
+                        const formError = programmingStatementFormError(error);
+                        if (formError) throw formError;
+                        throw error;
+                    }
+                    if (compileProgrammingStatement(canonical) !== pdoc.content) {
+                        throw new ValidationError(
+                            'content',
+                            null,
+                            localizedErrorText`Problem ${pdoc.pid || pdoc.docId} has a mismatched statement projection`,
+                        );
+                    }
+                    await fs.writeFile(path.join(problemPath, 'programming-statement.json'), `${JSON.stringify(canonical, null, 2)}\n`);
                 }
-                await fs.writeFile(path.join(problemPath, 'programming-statement.json'), `${JSON.stringify(canonical, null, 2)}\n`);
+                if ((pdoc.data || []).length) {
+                    const testdataPath = path.join(problemPath, 'testdata');
+                    await fs.mkdir(testdataPath);
+                    for (const file of pdoc.data) {
+                        const stream = await storage.get(`problem/${domainId}/${pdoc.docId}/testdata/${file.name}`);
+                        const testdataFile = path.join(testdataPath, file.name);
+                        await pipeline(stream, fs.createWriteStream(testdataFile));
+                    }
+                }
+                if ((pdoc.additional_file || []).length) {
+                    const additionalPath = path.join(problemPath, 'additional_file');
+                    await fs.mkdir(additionalPath);
+                    for (const file of pdoc.additional_file) {
+                        const stream = await storage.get(`problem/${domainId}/${pdoc.docId}/additional_file/${file.name}`);
+                        const additionalFile = path.join(additionalPath, file.name);
+                        await pipeline(stream, fs.createWriteStream(additionalFile));
+                    }
+                }
             }
-            if ((pdoc.data || []).length) {
-                const testdataPath = path.join(problemPath, 'testdata');
-                await fs.mkdir(testdataPath);
-                for (const file of pdoc.data) {
-                    const stream = await storage.get(`problem/${domainId}/${pdoc.docId}/testdata/${file.name}`);
-                    const buf = await streamToBuffer(stream);
-                    const testdataFile = path.join(testdataPath, file.name);
-                    await fs.writeFile(testdataFile, buf);
-                }
-            }
-            if ((pdoc.additional_file || []).length) {
-                const additionalPath = path.join(problemPath, 'additional_file');
-                await fs.mkdir(additionalPath);
-                for (const file of pdoc.additional_file) {
-                    const stream = await storage.get(`problem/${domainId}/${pdoc.docId}/additional_file/${file.name}`);
-                    const buf = await streamToBuffer(stream);
-                    const additionalFile = path.join(additionalPath, file.name);
-                    await fs.writeFile(additionalFile, buf);
-                }
-            }
+            const target = `${process.cwd()}/problem-${domainId}-${new Date().toISOString().replace(':', '-').split(':')[0]}.zip`;
+            await new Promise<void>((resolve, reject) => {
+                const proc = child.spawn('zip', ['-r', target, '.'], { cwd: tmpdir, stdio: 'inherit' });
+                proc.once('error', reject);
+                proc.once('close', (code, signal) => {
+                    if (code === 0) resolve();
+                    else if (signal) reject(new Error(`Error: Exited with signal ${signal}`));
+                    else reject(new Error(`Error: Exited with code ${code}`));
+                });
+            });
+            const stat = await fs.stat(target);
+            console.log(`Domain ${domainId} problems export saved at ${target} , size: ${size(stat.size)}`);
+        } finally {
+            await fs.rm(tmpdir, { recursive: true, force: true });
         }
-        const target = `${process.cwd()}/problem-${domainId}-${new Date().toISOString().replace(':', '-').split(':')[0]}.zip`;
-        const res = child.spawnSync('zip', ['-r', target, '.'], { cwd: tmpdir, stdio: 'inherit' });
-        if (res.error) throw res.error;
-        if (res.status) throw new Error(`Error: Exited with code ${res.status}`);
-        const stat = fs.statSync(target);
-        console.log(`Domain ${domainId} problems export saved at ${target} , size: ${size(stat.size)}`);
     }
 }
 

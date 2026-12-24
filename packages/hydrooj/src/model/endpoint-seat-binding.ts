@@ -5,7 +5,7 @@ import type { Context } from '../context';
 import db from '../service/db';
 import { ExamClassroomService, examClassroomService } from './exam-classroom';
 import { endpointEnrollmentBatchColl, endpointIdForMachineFingerprint, endpointRegistrationColl } from './endpoint-enrollment';
-import { examEventColl } from './exam-event';
+import { ExamEventDoc, examEventColl } from './exam-event';
 import { ExamEventNetworkConfigDoc, ExamTargetAssignmentDoc, examEventNetworkConfigColl, examTargetAssignmentColl } from './exam-network-config';
 import { ExamNetworkExecutionDoc, examNetworkExecutionColl } from './exam-network-execution';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
@@ -1972,23 +1972,36 @@ interface TargetReference {
     target: { id: ObjectId; revision: number; fingerprint: string };
 }
 
-function targetReferenceFromConfig(config: ExamEventNetworkConfigDoc): TargetReference | null {
+type ProjectedNetworkConfigRef = Pick<ExamEventNetworkConfigDoc, 'eventId' | 'target'>;
+type ProjectedNetworkExecutionRef = Pick<ExamNetworkExecutionDoc, 'eventId' | 'schoolId' | 'targetRef'>;
+type ProjectedTargetAssignmentRef = Pick<ExamTargetAssignmentDoc, '_id' | 'eventId' | 'schoolId'> & {
+    revisions: Array<Pick<ExamTargetAssignmentDoc['revisions'][number], 'revision' | 'targetFingerprint' | 'endpointIds'>>;
+};
+type ProjectedExamEventRef = Pick<ExamEventDoc, '_id' | 'schoolId' | 'lifecycle' | 'title' | 'startAt' | 'endAt'>;
+
+function targetReferenceFromConfig(config: ProjectedNetworkConfigRef): TargetReference | null {
     return config.target ? { kind: 'network-config', eventId: config.eventId, target: config.target } : null;
 }
 
-function targetReferenceFromExecution(execution: ExamNetworkExecutionDoc): TargetReference {
+function targetReferenceFromExecution(execution: ProjectedNetworkExecutionRef): TargetReference {
     return { kind: 'network-execution', eventId: execution.eventId, schoolId: execution.schoolId, target: execution.targetRef };
 }
 
-async function resolveProductionActivityReferences(
+export async function resolveProductionActivityReferences(
     domainId: string,
     endpointIds: string[],
     schoolId: ObjectId,
     now: Date,
 ): Promise<EndpointSeatReferenceFact[]> {
     const [configs, executions] = await Promise.all([
-        examEventNetworkConfigColl.find({ domainId, target: { $exists: true } }).toArray(),
-        examNetworkExecutionColl.find({ domainId }).toArray(),
+        examEventNetworkConfigColl
+            .find({ domainId, target: { $exists: true } })
+            .project<ProjectedNetworkConfigRef>({ _id: 0, eventId: 1, target: 1 })
+            .toArray(),
+        examNetworkExecutionColl
+            .find({ domainId })
+            .project<ProjectedNetworkExecutionRef>({ _id: 0, eventId: 1, schoolId: 1, targetRef: 1 })
+            .toArray(),
     ]);
     const references = [
         ...configs.map(targetReferenceFromConfig).filter((item): item is TargetReference => item !== null),
@@ -1998,9 +2011,31 @@ async function resolveProductionActivityReferences(
     const eventIds = Array.from(new Map(references.map((reference) => [reference.eventId.toHexString(), reference.eventId])).values());
     const [assignments, events] = await Promise.all([
         targetIds.length
-            ? examTargetAssignmentColl.find({ domainId, _id: { $in: targetIds } }).toArray()
-            : Promise.resolve([] as ExamTargetAssignmentDoc[]),
-        eventIds.length ? examEventColl.find({ domainId, _id: { $in: eventIds } }).toArray() : Promise.resolve([]),
+            ? examTargetAssignmentColl
+                  .find({ domainId, _id: { $in: targetIds } })
+                  .project<ProjectedTargetAssignmentRef>({
+                      _id: 1,
+                      eventId: 1,
+                      schoolId: 1,
+                      'revisions.revision': 1,
+                      'revisions.targetFingerprint': 1,
+                      'revisions.endpointIds': 1,
+                  })
+                  .toArray()
+            : Promise.resolve([] as ProjectedTargetAssignmentRef[]),
+        eventIds.length
+            ? examEventColl
+                  .find({ domainId, _id: { $in: eventIds } })
+                  .project<ProjectedExamEventRef>({
+                      _id: 1,
+                      schoolId: 1,
+                      lifecycle: 1,
+                      title: 1,
+                      startAt: 1,
+                      endAt: 1,
+                  })
+                  .toArray()
+            : Promise.resolve([] as ProjectedExamEventRef[]),
     ]);
     const assignmentsById = new Map(assignments.map((assignment) => [assignment._id.toHexString(), assignment]));
     const eventsById = new Map(events.map((event) => [event._id.toHexString(), event]));

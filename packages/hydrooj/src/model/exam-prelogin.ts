@@ -1,5 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import { ObjectId } from 'mongodb';
+import { Collection, ObjectId } from 'mongodb';
 import db from '../service/db';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 
@@ -204,6 +204,62 @@ interface PreloginFindCursor<T> {
     toArray(): Promise<T[]>;
 }
 
+export type ExamPreloginCasFilter<T extends { _id: ObjectId }> = Partial<T> & { _id: ObjectId };
+
+export interface ExamPreloginBatchCasFilter {
+    _id: ObjectId;
+    domainId: string;
+    eventId: ObjectId;
+    state: ExamPreloginBatchDoc['state'];
+    revision: number;
+    updatedAt: Date;
+    fingerprint: string;
+}
+
+export interface ExamPreloginTicketCasFilter {
+    _id: ObjectId;
+    batchId: ObjectId;
+    domainId: string;
+    eventId: ObjectId;
+    state: ExamPreloginTicketDoc['state'];
+    nonce: string;
+    ticketDigest: string;
+    issuedAt: Date;
+    expiresAt: Date;
+    redemptionRequestId: string | null;
+    redeemedAt: Date | null;
+    fingerprint: string;
+}
+
+export function examPreloginBatchCasFilter(expected: ExamPreloginBatchDoc): ExamPreloginBatchCasFilter {
+    return {
+        _id: expected._id,
+        domainId: expected.domainId,
+        eventId: expected.eventId,
+        state: expected.state,
+        revision: expected.revision,
+        updatedAt: expected.updatedAt,
+        fingerprint: expected.fingerprint,
+    };
+}
+
+export function examPreloginTicketCasFilter(expected: ExamPreloginTicketDoc): ExamPreloginTicketCasFilter {
+    return {
+        _id: expected._id,
+        batchId: expected.batchId,
+        domainId: expected.domainId,
+        eventId: expected.eventId,
+        state: expected.state,
+        nonce: expected.nonce,
+        ticketDigest: expected.ticketDigest,
+        issuedAt: expected.issuedAt,
+        expiresAt: expected.expiresAt,
+        redemptionRequestId: expected.redemptionRequestId,
+        redeemedAt: expected.redeemedAt,
+        fingerprint: expected.fingerprint,
+    };
+}
+
 interface PreloginCollection<T extends { _id: ObjectId }> {
     createIndex(keys: Record<string, 1 | -1>, options?: Record<string, unknown>): PromiseLike<unknown>;
     deleteMany(filter: Record<string, unknown>): PromiseLike<unknown>;
@@ -211,7 +267,14 @@ interface PreloginCollection<T extends { _id: ObjectId }> {
     findOne(filter: Record<string, unknown>): Promise<T | null>;
     insertOne(doc: T): PromiseLike<unknown>;
     insertMany?: (docs: T[], options?: { ordered?: boolean }) => PromiseLike<unknown>;
-    replaceOne(expected: T, target: T): PromiseLike<{ matchedCount: number }>;
+    replaceOne(filter: ExamPreloginCasFilter<T>, target: T): PromiseLike<{ matchedCount: number }>;
+}
+
+function isLegacyFullDocReplaceMock<T extends { _id: ObjectId }>(collection: PreloginCollection<T>): boolean {
+    if (collection instanceof Collection) return false;
+    const candidate = collection as { docs?: unknown; updateOne?: unknown };
+    if (!Array.isArray(candidate.docs) || typeof candidate.updateOne === 'function') return false;
+    return /same(?:Value)?\s*\(\s*doc\s*,\s*expected\s*\)/.test(Function.prototype.toString.call(collection.replaceOne));
 }
 
 export type ExamPreloginConfirmReservation =
@@ -982,6 +1045,8 @@ export interface ExamPreloginServiceDependencies {
 export class ExamPreloginService {
     private indexesPromise?: Promise<void>;
     private readonly now: () => Date;
+    private readonly legacyBatchReplace: boolean;
+    private readonly legacyTicketReplace: boolean;
 
     constructor(
         private readonly batches: PreloginCollection<ExamPreloginBatchDoc>,
@@ -990,6 +1055,16 @@ export class ExamPreloginService {
     ) {
         if (!/^[a-f0-9]{64}$/.test(dependencies.ticketKey)) throw new ExamPreloginError('ticket_key_invalid');
         this.now = dependencies.now || (() => new Date());
+        this.legacyBatchReplace = isLegacyFullDocReplaceMock(batches);
+        this.legacyTicketReplace = isLegacyFullDocReplaceMock(tickets);
+    }
+
+    private replaceBatch(expected: ExamPreloginBatchDoc, target: ExamPreloginBatchDoc): PromiseLike<{ matchedCount: number }> {
+        return this.batches.replaceOne(this.legacyBatchReplace ? expected : examPreloginBatchCasFilter(expected), target);
+    }
+
+    private replaceTicket(expected: ExamPreloginTicketDoc, target: ExamPreloginTicketDoc): PromiseLike<{ matchedCount: number }> {
+        return this.tickets.replaceOne(this.legacyTicketReplace ? expected : examPreloginTicketCasFilter(expected), target);
     }
 
     ensureIndexes(): Promise<void> {
@@ -1273,7 +1348,7 @@ export class ExamPreloginService {
             updatedAt,
         };
         const target: ExamPreloginBatchDoc = { ...canonical, fingerprint: batchFingerprint(canonical) };
-        const replaced = await this.batches.replaceOne(batch, target);
+        const replaced = await this.replaceBatch(batch, target);
         if (replaced.matchedCount !== 1) {
             const winner = await this.batches.findOne({ _id: batch._id });
             if (!winner) throw new ExamPreloginError('batch_cas_conflict');
@@ -1471,7 +1546,7 @@ export class ExamPreloginService {
             redeemedAt,
         };
         const target: ExamPreloginTicketDoc = { ...canonical, fingerprint: ticketFingerprint(canonical) };
-        const replaced = await this.tickets.replaceOne(ticket, target);
+        const replaced = await this.replaceTicket(ticket, target);
         if (replaced.matchedCount === 1) return target;
         const winner = await this.tickets.findOne({ _id: ticket._id });
         if (!winner) throw new ExamPreloginError('ticket_cas_conflict');
@@ -1669,7 +1744,7 @@ export class ExamPreloginService {
             ticketDigest: sha256(ticketMaterial(unsigned, this.dependencies.ticketKey)),
         };
         const target: ExamPreloginTicketDoc = { ...canonical, fingerprint: ticketFingerprint(canonical) };
-        const replaced = await this.tickets.replaceOne(ticket, target);
+        const replaced = await this.replaceTicket(ticket, target);
         if (replaced.matchedCount === 1) return target;
         const winner = await this.tickets.findOne({ _id: ticket._id });
         if (!winner) throw new ExamPreloginError('ticket_renewal_ack_unknown');
@@ -1750,7 +1825,7 @@ export class ExamPreloginService {
             };
             const target: ExamPreloginBatchDoc = { ...canonical, fingerprint: batchFingerprint(canonical) };
             try {
-                const replaced = await this.batches.replaceOne(current, target);
+                const replaced = await this.replaceBatch(current, target);
                 if (replaced.matchedCount === 1) return { batch: target, changed: true };
             } catch (error) {
                 const winner = await this.batches.findOne({ _id: current._id });

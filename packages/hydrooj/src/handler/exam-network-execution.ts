@@ -17,7 +17,6 @@ import {
     ExamPolicyRevision,
     ExamTargetRevision,
     examEventNetworkConfigColl,
-    examPolicyTemplateColl,
     examTargetAssignmentColl,
     loadExamPolicyRevisionByFrozenRef,
     loadExamTargetRevisionByFrozenRef,
@@ -173,7 +172,7 @@ export function readUnsignedIntBody(handler: Handler, key: string): number | und
     return value;
 }
 
-async function resolveConfig(
+export async function resolveConfig(
     domainId: string,
     eventId: ObjectId,
     schoolId: ObjectId,
@@ -183,45 +182,47 @@ async function resolveConfig(
     const policyRef = refs?.policyRef || config?.policy;
     const targetRef = refs?.targetRef || config?.target;
     if (!config || !policyRef || !targetRef) throw new ExamNetworkExecutionError('network_configuration_incomplete');
-    const [template, assignment] = await Promise.all([
-        examPolicyTemplateColl.findOne({ domainId, _id: policyRef.id, schoolId }),
-        examTargetAssignmentColl.findOne({ domainId, _id: targetRef.id, eventId, schoolId }),
+    // Frozen refs use ExamEvent.schoolId, the same identity beginApply freezes onto execution.
+    const [policyResult, targetResult] = await Promise.allSettled([
+        loadExamPolicyRevisionByFrozenRef({
+            domainId,
+            schoolId,
+            reference: policyRef,
+        }),
+        loadExamTargetRevisionByFrozenRef({
+            domainId,
+            eventId,
+            schoolId,
+            reference: targetRef,
+        }),
     ]);
-    if (!template) throw new ExamNetworkExecutionError('policy_revision_not_found');
-    if (!assignment) throw new ExamNetworkExecutionError('target_revision_not_found');
-    let policy: ExamPolicyRevision;
-    let target: ExamTargetRevision;
-    try {
-        // Frozen refs use ExamEvent.schoolId, the same identity beginApply freezes onto execution.
-        [policy, target] = await Promise.all([
-            loadExamPolicyRevisionByFrozenRef({
-                domainId,
-                schoolId,
-                reference: policyRef,
-            }),
-            loadExamTargetRevisionByFrozenRef({
-                domainId,
-                eventId,
-                schoolId,
-                reference: targetRef,
-            }),
-        ]);
-    } catch (error) {
-        if (error instanceof ExamNetworkConfigError) {
-            if (error.reason === 'target_revision_invalid') {
+    if (policyResult.status === 'rejected') {
+        if (policyResult.reason instanceof ExamNetworkConfigError) {
+            throw new ExamNetworkExecutionError(policyResult.reason.reason);
+        }
+        throw policyResult.reason;
+    }
+    if (targetResult.status === 'rejected') {
+        if (targetResult.reason instanceof ExamNetworkConfigError) {
+            if (targetResult.reason.reason === 'target_revision_invalid') {
+                const assignment = await examTargetAssignmentColl.findOne(
+                    { domainId, _id: targetRef.id, eventId, schoolId },
+                    { projection: { revisions: 1 } },
+                );
+                if (!assignment) throw new ExamNetworkExecutionError('target_revision_not_found');
                 const matched = assignment.revisions.find((revision) => revision.revision === targetRef.revision);
                 if (!matched?.endpointIds?.length) throw new ExamNetworkExecutionError('empty_target');
             }
-            throw new ExamNetworkExecutionError(error.reason);
+            throw new ExamNetworkExecutionError(targetResult.reason.reason);
         }
-        throw error;
+        throw targetResult.reason;
     }
     return {
         configRevision: config.revision,
         policyRef: { id: new ObjectId(policyRef.id), revision: policyRef.revision, fingerprint: policyRef.fingerprint },
         targetRef: { id: new ObjectId(targetRef.id), revision: targetRef.revision, fingerprint: targetRef.fingerprint },
-        policy,
-        target,
+        policy: policyResult.value,
+        target: targetResult.value,
     };
 }
 

@@ -1002,4 +1002,52 @@ describe('P2.9 file-collect lockout isolation', () => {
             (global as any).Hydro = prevHydro;
         }
     });
+
+    it('immediately revokes a stale or deactivated Vigil session cookie even on open contests or operator sessions, while keeping launch routes reachable', async () => {
+        const openContestId = new ObjectId().toHexString();
+        const revokedCtx = clientRequestContext('/p/100', { hasPriv: true, hasPerm: true, domainId: 'schoolA' });
+        Object.assign(revokedCtx.context.session, {
+            _id: 'hydro-sid',
+            sid: 'revoked-client-62',
+            sessionId: 'revoked-client-62',
+            examSessionId: 'ses-old-62',
+            examContestId: openContestId,
+            uid: 62,
+        });
+        revokedCtx.context.originalPath = '/d/schoolA/p/100';
+
+        expect(await runClientRequest(revokedCtx)).to.deep.equal({
+            handlerReached: true,
+            businessLogicRan: false,
+            control: 'cleanup',
+        });
+        expect(revokedCtx.context.session.uid).to.equal(0);
+        expect(revokedCtx.context.session.sessionId).to.equal(undefined);
+        expect(revokedCtx.context.session.sid).to.equal(undefined);
+        expect(revokedCtx.context.session.examSessionId).to.equal(undefined);
+        expect(revokedCtx.context.session.examContestId).to.equal(undefined);
+        expect(revokedCtx.response).to.include({
+            status: 302,
+            redirect: `/d/schoolA/client-required-notice?tid=${openContestId}`,
+        });
+
+        for (const entryPath of ['/vigil-launch', '/d/schoolA/vigil-launch', '/api/vigil/exchange-access-token']) {
+            const relaunch = clientRequestContext(entryPath, { domainId: 'schoolA' });
+            Object.assign(relaunch.context.session, {
+                _id: 'hydro-sid',
+                sid: 'revoked-client-62',
+                sessionId: 'revoked-client-62',
+                examSessionId: 'ses-old-62',
+                examContestId: openContestId,
+                uid: 62,
+            });
+            expect(await runClientRequest(relaunch)).to.deep.equal({
+                handlerReached: true,
+                businessLogicRan: true,
+                control: undefined,
+            });
+            expect(relaunch.context.session.uid).to.equal(62);
+            expect(relaunch.context.session.sessionId).to.equal(undefined);
+        }
+    });
 });

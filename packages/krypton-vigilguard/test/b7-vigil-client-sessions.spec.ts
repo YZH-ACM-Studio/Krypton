@@ -415,4 +415,55 @@ describe('ARCH-043: converged vigil.client_sessions write helpers & VigilForceFi
         expect(src).not.to.include("require('../service/vigil-bridge')");
         expect(src).not.to.include("(db as any).collection('vigil.client_sessions')");
     });
+
+    it('deactivates prior active individual sessions for the same user and contest while isolating other users/contests', async () => {
+        const contestA = new ObjectId();
+        const contestB = new ObjectId();
+        await helpers.activateVigilClientSession({
+            sessionId: 'ind_a_old',
+            domainId: 'system',
+            contestId: contestA,
+            uid: 88,
+            machineId: 'm_a',
+            clientProtocolVersion: 1,
+            clientVersion: '1.5.0',
+            role: { participationMode: 'individual', role: 'individual' },
+        });
+        await helpers.activateVigilClientSession({
+            sessionId: 'ind_other_contest',
+            domainId: 'system',
+            contestId: contestB,
+            uid: 88,
+            machineId: 'm_b',
+            clientProtocolVersion: 1,
+            clientVersion: '1.5.0',
+            role: { participationMode: 'individual', role: 'individual' },
+        });
+        await helpers.activateVigilClientSession({
+            sessionId: 'ind_other_user',
+            domainId: 'system',
+            contestId: contestA,
+            uid: 89,
+            machineId: 'm_c',
+            clientProtocolVersion: 1,
+            clientVersion: '1.5.0',
+            role: { participationMode: 'individual', role: 'individual' },
+        });
+
+        await helpers.activateVigilClientSession({
+            sessionId: 'ind_a_new',
+            domainId: 'system',
+            contestId: contestA,
+            uid: 88,
+            machineId: 'm_d',
+            clientProtocolVersion: 1,
+            clientVersion: '1.5.0',
+            role: { participationMode: 'individual', role: 'individual' },
+        });
+
+        expect(sessions.get('ind_a_old')?.active).to.equal(false);
+        expect(sessions.get('ind_a_new')?.active).to.equal(true);
+        expect(sessions.get('ind_other_contest')?.active).to.equal(true);
+        expect(sessions.get('ind_other_user')?.active).to.equal(true);
+    });
 });

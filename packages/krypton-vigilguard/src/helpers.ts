@@ -340,19 +340,19 @@ export async function activateVigilClientSession(
 ): Promise<void> {
     const tid = input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId);
     const now = input.now ?? new Date();
-    if (input.role.participationMode === 'team') {
-        await coll.updateMany(
-            {
-                domainId: input.domainId,
-                contestId: tid,
-                uid: input.uid,
-                participationMode: 'team',
-                active: true,
-                vigilSessionId: { $ne: input.sessionId },
-            },
-            { $set: { active: false, updatedAt: now, expiresAt: now } },
-        );
-    }
+    // Enforce single active session per (domain, contest, uid) across both
+    // individual and team modes so a displaced machine loses OJ access immediately
+    // even if it missed the WS close push while offline.
+    await coll.updateMany(
+        {
+            domainId: input.domainId,
+            contestId: tid,
+            uid: input.uid,
+            active: true,
+            vigilSessionId: { $ne: input.sessionId },
+        },
+        { $set: { active: false, updatedAt: now, expiresAt: now } },
+    );
     await coll.updateOne(
         { vigilSessionId: input.sessionId },
         {

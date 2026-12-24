@@ -126,6 +126,11 @@ function requestPathInsideDomain(path: string, domainId: string): string {
     return path;
 }
 
+function isVigilSessionEntryPath(path: string, domainId: string): boolean {
+    const normalized = requestPathInsideDomain(path, domainId);
+    return normalized === '/vigil-launch' || normalized === '/api/vigil/exchange-access-token';
+}
+
 function requestQueryValue(ctx: KoaContext, key: string): string {
     const value = (ctx.query as Record<string, unknown> | undefined)?.[key] ?? (ctx.request?.query as Record<string, unknown> | undefined)?.[key];
     if (Array.isArray(value)) return value.length === 1 ? String(value[0]) : '';
@@ -413,6 +418,7 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         return;
     }
 
+    const domainId = domain?._id || 'system';
     const sid = clientSessionKeyFromSession((ctx as any).session);
     const clientSession = sid ? await currentClientSession(sid) : null;
     if (clientSession && clientSession.uid === user._id) {
@@ -452,7 +458,42 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         return;
     }
 
-    const domainId = domain?._id || 'system';
+    if (sid) {
+        // A Vigil-bound HTTP cookie whose client_sessions record is missing,
+        // expired, or deactivated (e.g., overtaken on another machine) must
+        // be invalidated immediately on its next OJ request even for open
+        // contests or operator accounts, while still letting fresh launches
+        // and whitelisted recovery routes proceed cleanly.
+        const rawSession = (ctx as any).session as Record<string, unknown> | undefined;
+        const staleContestId = typeof rawSession?.examContestId === 'string' ? rawSession.examContestId : '';
+        if (rawSession) {
+            delete rawSession.sessionId;
+            delete rawSession.sid;
+            delete rawSession.examSessionId;
+            delete rawSession.examContestId;
+        }
+        if (!matchesWhitelist(path, domainId) && !isVigilSessionEntryPath(path, domainId)) {
+            const rawPath = (ctx as any).originalPath || hctx.request?.originalPath || path;
+            const redirectBase = staleContestId ? '/client-required-notice' : '/login';
+            const noticeBase = hasDomainPrefix(rawPath, domainId) ? domainPath(domainId, redirectBase) : redirectBase;
+            const notice = staleContestId ? `${noticeBase}?tid=${encodeURIComponent(staleContestId)}` : noticeBase;
+            logger.warn(
+                'Stale or revoked Vigil client session rejected domain=%s actor=%d path=%s redirect=%s',
+                domainId,
+                user._id,
+                path || '-',
+                notice,
+            );
+            const pendingRevoke: PendingBrowserLockout = { notice, applied: false };
+            (ctx as KoaContext & { [BROWSER_LOCKOUT_REDIRECT]?: PendingBrowserLockout })[BROWSER_LOCKOUT_REDIRECT] = pendingRevoke;
+            await next();
+            if (!pendingRevoke.applied) {
+                applyBrowserLockoutResponse(ctx.session, (ctx as any).HydroContext?.response, pendingRevoke.notice);
+                pendingRevoke.applied = true;
+            }
+            return;
+        }
+    }
 
     // Login/binding recovery routes bypass only the ordinary-browser
     // lockout. A live Client session must not turn `/logout`, `/bind`, or an

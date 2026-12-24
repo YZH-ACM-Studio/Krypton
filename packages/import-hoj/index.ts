@@ -26,14 +26,15 @@ fs.ensureDirSync(tmpdir);
 class ImportHojHandler extends Handler {
     async fromFile(domainId: string, zipfile: string, knowledgeMapId?: string) {
         const knowledge = await ProblemModel.resolveProgrammingKnowledgeMap(knowledgeMapId);
-        const zip = new Zip.ZipReader(Readable.toWeb(fs.createReadStream(zipfile)));
+        const readStream = fs.createReadStream(zipfile);
+        const zip = new Zip.ZipReader(Readable.toWeb(readStream));
         const tmp = path.resolve(tmpdir, randomstring(32));
-        await extractZip(zip, tmp, {
-            strip: true,
-            parseError: (e) => localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message),
-        });
         let cnt = 0;
         try {
+            await extractZip(zip, tmp, {
+                strip: true,
+                parseError: (e) => localizeErrorParameter(new ValidationError('zip', null, e.message), 2, 'Unable to read the archive: {0}', e.message),
+            });
             const folders = await fs.readdir(tmp, { withFileTypes: true });
             for (const { name: folder } of folders.filter((i) => i.isDirectory())) {
                 if (!fs.existsSync(path.join(tmp, `${folder}.json`))) continue;
@@ -118,6 +119,8 @@ class ImportHojHandler extends Handler {
                 cnt++;
             }
         } finally {
+            await zip.close().catch(() => {});
+            if (!readStream.destroyed) readStream.destroy();
             await fs.remove(tmp);
         }
         if (!cnt) throw localizeError(new ValidationError('zip', 'No problemset imported'), 'No problem set was imported.');

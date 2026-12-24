@@ -49,9 +49,12 @@ export async function runSetMigrateCommand(stage: string, reportInput: string, o
             if (!options.domain || !tidStrings.length || tidStrings.some((tid) => !/^[a-fA-F0-9]{24}$/.test(tid))) throw new Error('set_migrate_explicit_scope_required');
             const scope = { domainId: options.domain, tids: tidStrings.map((tid) => new ObjectId(tid)) };
             const now = dependencies.now();
-            const first = planMigration(await store.snapshot(), scope, store, now);
-            const second = planMigration(await store.snapshot(), scope, store, now);
-            if (first.fingerprint !== second.fingerprint) throw new Error('set_migrate_source_changed_during_plan');
+            const buildPlan = () => store.planFromStream
+                ? store.planFromStream(scope, store, now)
+                : store.snapshot().then((snapshot) => planMigration(snapshot, scope, store, now));
+            const firstFingerprint = (await buildPlan()).fingerprint;
+            const second = await buildPlan();
+            if (firstFingerprint !== second.fingerprint) throw new Error('set_migrate_source_changed_during_plan');
             await fs.writeFile(reportPath, BSON.EJSON.stringify(second, { relaxed: false }), { mode: 0o600, flag: 'wx' });
             return { stage, ok: second.diagnostics.length === 0, reportPath, fingerprint: second.fingerprint, targets: second.mutations.length, participants: second.participants.length, diagnostics: second.diagnostics };
         }

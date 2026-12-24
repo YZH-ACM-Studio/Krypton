@@ -56,6 +56,15 @@ export interface MigrateStore {
     connectionFingerprint: string;
     snapshot(): Promise<MigrationSnapshot>;
     compareAndSwap(mutation: MigrationMutation): Promise<boolean>;
+    planFromStream?(
+        scope: MigrationScope,
+        identity: Pick<MigrateStore, 'databaseName' | 'connectionFingerprint'>,
+        now: Date,
+    ): Promise<MigratePlan>;
+    inspectStateFromStream?(
+        plan: MigratePlan,
+        afterOnly: boolean,
+    ): Promise<Map<MigrationCollection, Map<string, Document>>>;
 }
 export interface MigrationGates {
     fingerprint: string;
@@ -77,11 +86,21 @@ function oid(value: unknown, field: string): ObjectId {
     if (!(value instanceof ObjectId)) fail(`set_migrate_invalid_${field}`);
     return value;
 }
-function sameId(left: unknown, right: ObjectId): boolean { return left instanceof ObjectId && left.equals(right); }
 function ids(value: unknown, field: string): number[] {
     if (!Array.isArray(value) || value.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)
         || new Set(value).size !== value.length) fail(`set_migrate_invalid_${field}`);
     return value;
+}
+function pushIndexed<K>(map: Map<K, Document[]>, key: K, doc: Document): void {
+    let list = map.get(key);
+    if (!list) {
+        list = [];
+        map.set(key, list);
+    }
+    list.push(doc);
+}
+async function closeCursor(cursor: { close?: () => Promise<void> }): Promise<void> {
+    if (typeof cursor.close === 'function') await cursor.close();
 }
 function ordered(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(ordered);
@@ -93,13 +112,25 @@ export function migrationHash(value: unknown): string {
 }
 function same(left: unknown, right: unknown): boolean { return migrationHash(left) === migrationHash(right); }
 function deterministicId(...scope: string[]): ObjectId { return new ObjectId(migrationHash(scope).slice(0, 24)); }
-function collectionFacts(rows: Document[]): { count: number; hash: string } {
-    return { count: rows.length, hash: migrationHash(rows.map((row) => migrationHash(row)).sort()) };
-}
-function protectedFacts(snapshot: MigrationSnapshot, mutations: readonly MigrationMutation[]): MigratePlan['protected'] {
+function protectedFacts(
+    snapshot: MigrationSnapshot,
+    mutations: readonly MigrationMutation[],
+    extraProtectedHashes?: Partial<Record<MigrationCollection, readonly string[]>>,
+): MigratePlan['protected'] {
+    const targetsByCollection = new Map<MigrationCollection, Set<string>>(
+        SET_MIGRATE_COLLECTIONS.map((collection) => [collection, new Set<string>()]),
+    );
+    for (const item of mutations) targetsByCollection.get(item.collection)!.add(item.id.toHexString());
     return Object.fromEntries(SET_MIGRATE_COLLECTIONS.map((collection) => {
-        const targets = new Set(mutations.filter((item) => item.collection === collection).map((item) => item.id.toHexString()));
-        return [collection, collectionFacts(snapshot[collection].filter((row) => !(row._id instanceof ObjectId) || !targets.has(row._id.toHexString())))];
+        const targets = targetsByCollection.get(collection)!;
+        const hashes: string[] = extraProtectedHashes?.[collection] ? [...extraProtectedHashes[collection]!] : [];
+        for (const row of snapshot[collection]) {
+            if (!(row._id instanceof ObjectId) || !targets.has(row._id.toHexString())) {
+                hashes.push(migrationHash(row));
+            }
+        }
+        hashes.sort();
+        return [collection, { count: hashes.length, hash: migrationHash(hashes) }];
     })) as MigratePlan['protected'];
 }
 export function migrationFingerprint(plan: Omit<MigratePlan, 'fingerprint'> | MigratePlan): string {
@@ -108,9 +139,6 @@ export function migrationFingerprint(plan: Omit<MigratePlan, 'fingerprint'> | Mi
 }
 function mutation(collection: MigrationCollection, before: Document | null, after: Document): MigrationMutation {
     return { collection, id: oid(after._id, '_id'), before, after };
-}
-function inContest(row: Document, domainId: string, tid: ObjectId, field: string): boolean {
-    return row.domainId === domainId && sameId(row[field], tid);
 }
 function uniqueBy(rows: Document[], key: (row: Document) => string, label: string): Map<string, Document> {
     const result = new Map<string, Document>();
@@ -186,7 +214,7 @@ function historicalScore(contest: Document, status: Document, pids: number[], ha
 }
 
 function planParticipant(
-    snapshot: MigrationSnapshot, contest: Document, config: SetConfig, status: Document,
+    problemsByPid: Map<number, Document[]>, contest: Document, config: SetConfig, status: Document,
     key: string, allRecords: Document[], statusCollection: 'document.status' | 'contest.teamStatuses', now: Date,
 ): { mutations: MigrationMutation[]; participant?: MigrationParticipant } {
     const tid = oid(contest.docId, 'contest_docId');
@@ -236,12 +264,19 @@ function planParticipant(
     }
     for (const item of Object.values(history.detail)) if (!recordsById.has(item.rid.toHexString())) incompleteReasons.add('missing_record');
     const mutations: MigrationMutation[] = [];
+    const recordMutationById = new Map<string, MigrationMutation>();
     const attempts: CodeAttempt[] = [];
     const answers: OfficialAnswer[] = [];
     const unboundRecordIds = new Set<string>();
     const codePids = new Set<number>();
     const weights = new Map<number, number>();
-    const problemByPid = uniqueBy(snapshot.document.filter((row) => row.domainId === contest.domainId && row.docType === 10 && pids.includes(row.docId)), (row) => String(row.docId), 'problem');
+    const problemByPid = new Map<string, Document>();
+    for (const pid of pids) {
+        const list = problemsByPid.get(pid);
+        if (!list || !list.length) continue;
+        if (list.length > 1) fail(`set_migrate_duplicate_problem:${pid}`);
+        problemByPid.set(String(pid), list[0]);
+    }
     const facts = new Map<number, ReturnType<typeof setProblemFact>>();
     for (const pid of pids) {
         const problem = problemByPid.get(String(pid));
@@ -289,7 +324,14 @@ function planParticipant(
             if (!eligible.length && record.status !== STATUS.STATUS_CANCELED) incompleteReasons.add('missing_judge_completion');
             attempts.push(...eligible);
         }
-        mutations.push(mutation('record', record, { ...record, setRoundId: roundId, setAcceptedAt: acceptedAt }));
+        const recordMutation = mutation('record', record, { ...record, setRoundId: roundId, setAcceptedAt: acceptedAt });
+        mutations.push(recordMutation);
+        recordMutationById.set(record._id.toHexString(), recordMutation);
+    }
+    const submittedByPid = new Map<number, Document[]>();
+    for (const record of currentRecords) {
+        if (record.status === STATUS.STATUS_CANCELED || unboundRecordIds.has(record._id.toHexString())) continue;
+        pushIndexed(submittedByPid, record.pid, record);
     }
     for (const [pid, fact] of facts) {
         if (fact.judged) continue;
@@ -301,15 +343,24 @@ function planParticipant(
             continue;
         }
         if (unboundRecordIds.has(selectedRecord._id.toHexString())) continue;
-        const submitted = currentRecords.filter((record) => record.pid === pid && record.status !== STATUS.STATUS_CANCELED
-            && !unboundRecordIds.has(record._id.toHexString()))
+        const submitted = (submittedByPid.get(pid) ?? [])
             .sort((a, b) => a._id.toHexString().localeCompare(b._id.toHexString()));
         // The new manual-save answer is the current formal body. A frozen or best-only
         // legacy detail cannot silently replace a later, different formal submission.
         if (!submitted.length || !selectedRecord._id.equals(submitted[submitted.length - 1]._id)) fail('set_migrate_official_selection_not_latest');
-        const historyRecords = config.settings.codePolicy === 'highest'
-            ? submitted.filter((record, index) => index === 0 || submitted.slice(0, index).every((older) => older.score < record.score))
-            : submitted;
+        let historyRecords: Document[];
+        if (config.settings.codePolicy === 'highest') {
+            historyRecords = [];
+            let bestScore = -Infinity;
+            for (const record of submitted) {
+                if (!historyRecords.length || record.score > bestScore) {
+                    historyRecords.push(record);
+                    bestScore = record.score;
+                }
+            }
+        } else {
+            historyRecords = submitted;
+        }
         if (!historyRecords[historyRecords.length - 1]?._id.equals(selectedRecord._id)) fail('set_migrate_official_selection_ambiguous');
         for (const [index, record] of historyRecords.entries()) {
             const version = index + 1;
@@ -318,7 +369,7 @@ function planParticipant(
                 pid, body: officialBody(record, fact.kind), rawScore: record.score, status: record.status, rid: record._id.toHexString(),
                 acceptedAt: recordTime(record), version, operationId,
             };
-            const recordChange = mutations.find((item) => item.collection === 'record' && item.id.equals(record._id));
+            const recordChange = recordMutationById.get(record._id.toHexString());
             if (!recordChange) fail('set_migrate_answer_record_missing');
             recordChange.after.setAnswerVersion = version;
             recordChange.after.setAnswerOperationId = operationId;
@@ -375,22 +426,76 @@ function planParticipant(
     };
 }
 
-/** Reads real source rows. A diagnostic makes the entire plan non-applicable. */
-export function planMigration(snapshot: MigrationSnapshot, scope: MigrationScope, identity: Pick<MigrateStore, 'databaseName' | 'connectionFingerprint'>, now: Date): MigratePlan {
-    if (!scope.domainId || !scope.tids.length || new Set(scope.tids.map((tid) => oid(tid, 'tid').toHexString())).size !== scope.tids.length) fail('set_migrate_scope_invalid');
+function validateMigrationScope(scope: MigrationScope): Set<string> {
+    if (!scope.domainId || !scope.tids.length) fail('set_migrate_scope_invalid');
+    const tidHexSet = new Set(scope.tids.map((tid) => oid(tid, 'tid').toHexString()));
+    if (tidHexSet.size !== scope.tids.length) fail('set_migrate_scope_invalid');
+    return tidHexSet;
+}
+
+function buildMigrationPlanCore(
+    snapshot: MigrationSnapshot,
+    scope: MigrationScope,
+    identity: Pick<MigrateStore, 'databaseName' | 'connectionFingerprint'>,
+    now: Date,
+): { plan: MigratePlan; existingIdsByCollection: Record<MigrationCollection, Set<string>> } {
+    validateMigrationScope(scope);
+    const contestsByTid = new Map<string, Document[]>();
+    const problemsByPid = new Map<number, Document[]>();
+    for (const row of snapshot.document) {
+        if (row.domainId !== scope.domainId) continue;
+        if (row.docType === 30 && row.docId instanceof ObjectId) pushIndexed(contestsByTid, row.docId.toHexString(), row);
+        else if (row.docType === 10 && typeof row.docId === 'number') pushIndexed(problemsByPid, row.docId, row);
+    }
+    const roundTids = new Set<string>();
+    for (const row of snapshot['contest.rounds']) {
+        if (row.domainId === scope.domainId && row.tid instanceof ObjectId) roundTids.add(row.tid.toHexString());
+    }
+    const docStatusesByTid = new Map<string, Document[]>();
+    for (const row of snapshot['document.status']) {
+        if (row.domainId === scope.domainId && row.docType === 30 && row.docId instanceof ObjectId) {
+            pushIndexed(docStatusesByTid, row.docId.toHexString(), row);
+        }
+    }
+    const teamStatusesByTid = new Map<string, Document[]>();
+    for (const row of snapshot['contest.teamStatuses']) {
+        if (row.domainId === scope.domainId && row.contestId instanceof ObjectId) {
+            pushIndexed(teamStatusesByTid, row.contestId.toHexString(), row);
+        }
+    }
+    const recordsByTid = new Map<string, Document[]>();
+    for (const row of snapshot.record) {
+        if (row.domainId === scope.domainId && row.contest instanceof ObjectId) {
+            pushIndexed(recordsByTid, row.contest.toHexString(), row);
+        }
+    }
+    const teamsByContestTeam = new Map<string, Document[]>();
+    for (const row of snapshot['contest.teams']) {
+        if (row.domainId === scope.domainId && row.contestId instanceof ObjectId && row.teamId instanceof ObjectId) {
+            pushIndexed(teamsByContestTeam, `${row.contestId.toHexString()}:${row.teamId.toHexString()}`, row);
+        }
+    }
+    const existingIdsByCollection = Object.fromEntries(SET_MIGRATE_COLLECTIONS.map((collection) => {
+        const idSet = new Set<string>();
+        for (const row of snapshot[collection]) {
+            if (row._id instanceof ObjectId) idSet.add(row._id.toHexString());
+        }
+        return [collection, idSet];
+    })) as Record<MigrationCollection, Set<string>>;
     const plan: MigratePlan = {
         schemaVersion: 1, databaseName: identity.databaseName, connectionFingerprint: identity.connectionFingerprint, scope, now,
         diagnostics: [], participants: [], mutations: [],
         protected: {} as MigratePlan['protected'], fingerprint: '',
     };
     for (const tid of scope.tids) {
+        const tidHex = tid.toHexString();
         try {
-            const contests = snapshot.document.filter((row) => row.docType === 30 && inContest(row, scope.domainId, tid, 'docId'));
+            const contests = contestsByTid.get(tidHex) ?? [];
             if (contests.length !== 1) fail('set_migrate_contest_missing_or_duplicate');
             const contest = contests[0];
             if (!LEGACY_CONTEST_RULES.includes(contest.rule)) fail('set_legacy_rule_unknown');
             if (contest.setConfig !== undefined) fail('set_migrate_config_already_present');
-            if (snapshot['contest.rounds'].some((row) => inContest(row, scope.domainId, tid, 'tid'))) fail('set_migrate_rounds_already_present');
+            if (roundTids.has(tidHex)) fail('set_migrate_rounds_already_present');
             const config = mapLegacyContest(contest);
             if (!(contest.beginAt instanceof Date) || !(contest.endAt instanceof Date) || !Number.isFinite(contest.beginAt.getTime())
                 || !Number.isFinite(contest.endAt.getTime()) || contest.beginAt >= contest.endAt) fail('set_migrate_invalid_window');
@@ -398,7 +503,7 @@ export function planMigration(snapshot: MigrationSnapshot, scope: MigrationScope
             const poolKinds = new Map<number, ProblemKind>();
             const poolFacts: SetProblemFact[] = [];
             for (const pid of pool) {
-                const problems = snapshot.document.filter((row) => row.domainId === contest.domainId && row.docType === 10 && row.docId === pid);
+                const problems = problemsByPid.get(pid) ?? [];
                 if (problems.length !== 1) fail(`set_migrate_problem_missing_or_duplicate:${pid}`);
                 const problem = problems[0];
                 const fact = setProblemFact({ ...problem, config: problem.problemKind === 'program_fill' ? parsedConfig(problem) : problem.config });
@@ -411,53 +516,73 @@ export function planMigration(snapshot: MigrationSnapshot, scope: MigrationScope
             const isTeam = contest.participationMode === 'team';
             if (isTeam && contest.rule !== 'acm') fail('set_migrate_team_rule_invalid');
             const statusCollection = isTeam ? 'contest.teamStatuses' : 'document.status';
-            const statuses = snapshot[statusCollection].filter((row) => inContest(row, scope.domainId, tid, isTeam ? 'contestId' : 'docId') && (isTeam || row.docType === 30));
+            const statuses = (isTeam ? teamStatusesByTid.get(tidHex) : docStatusesByTid.get(tidHex)) ?? [];
             const keyFor = (row: Document) => isTeam ? `t:${oid(row.teamId, 'teamId').toHexString()}` : `u:${number(row.uid, 'uid')}`;
             const byKey = uniqueBy(statuses, keyFor, 'participant');
-            const records = snapshot.record.filter((row) => inContest(row, scope.domainId, tid, 'contest'));
+            const records = recordsByTid.get(tidHex) ?? [];
+            const recordsByParticipantKey = new Map<string, Document[]>();
             for (const record of records) {
                 const key = isTeam ? `t:${oid(record.contestTeamId, 'contestTeamId').toHexString()}` : `u:${number(record.uid, 'uid')}`;
                 if (!byKey.has(key)) fail(`set_migrate_record_status_missing:${key}`);
+                pushIndexed(recordsByParticipantKey, key, record);
             }
             for (const [key, status] of byKey) {
                 try {
                     if (isTeam) {
-                        const teams = snapshot['contest.teams'].filter((team) => inContest(team, scope.domainId, tid, 'contestId') && sameId(team.teamId, status.teamId));
+                        const teams = teamsByContestTeam.get(`${tidHex}:${oid(status.teamId, 'teamId').toHexString()}`) ?? [];
                         if (teams.length !== 1) fail('set_migrate_team_missing_or_duplicate');
                     }
-                    const participantRecords = records.filter((row) => isTeam ? sameId(row.contestTeamId, status.teamId) : row.uid === status.uid);
-                    const result = planParticipant(snapshot, contest, config, status, key, participantRecords, statusCollection, now);
+                    const participantRecords = recordsByParticipantKey.get(key) ?? [];
+                    const result = planParticipant(problemsByPid, contest, config, status, key, participantRecords, statusCollection, now);
                     plan.mutations.push(...result.mutations);
                     if (result.participant) plan.participants.push(result.participant);
                 } catch (error) {
-                    plan.diagnostics.push({ tid: tid.toHexString(), participantKey: key, code: error instanceof Error ? error.message : String(error) });
+                    plan.diagnostics.push({ tid: tidHex, participantKey: key, code: error instanceof Error ? error.message : String(error) });
                 }
             }
             // Activate canonical config only after all records, answers, rounds and statuses are in place.
             plan.mutations.push(mutation('document', contest, { ...contest, setConfig: config }));
         } catch (error) {
-            plan.diagnostics.push({ tid: tid.toHexString(), code: error instanceof Error ? error.message : String(error) });
+            plan.diagnostics.push({ tid: tidHex, code: error instanceof Error ? error.message : String(error) });
         }
     }
+    return { plan, existingIdsByCollection };
+}
+
+function finalizeMigrationPlan(
+    plan: MigratePlan,
+    snapshot: MigrationSnapshot,
+    existingIdsByCollection: Record<MigrationCollection, Set<string>>,
+    extraProtectedHashes?: Partial<Record<MigrationCollection, readonly string[]>>,
+): MigratePlan {
     const seen = new Set<string>();
     for (const item of plan.mutations) {
         const key = `${item.collection}:${item.id.toHexString()}`;
         if (seen.has(key)) plan.diagnostics.push({ tid: '', code: `set_migrate_duplicate_target:${key}` });
         seen.add(key);
-        if (!item.before && snapshot[item.collection].some((row) => sameId(row._id, item.id))) plan.diagnostics.push({ tid: '', code: `set_migrate_target_exists:${key}` });
+        if (!item.before && existingIdsByCollection[item.collection].has(item.id.toHexString())) {
+            plan.diagnostics.push({ tid: '', code: `set_migrate_target_exists:${key}` });
+        }
     }
-    plan.protected = protectedFacts(snapshot, plan.mutations);
+    plan.protected = protectedFacts(snapshot, plan.mutations, extraProtectedHashes);
     plan.fingerprint = migrationFingerprint(plan);
     return plan;
+}
+
+/** Reads real source rows. A diagnostic makes the entire plan non-applicable. */
+export function planMigration(snapshot: MigrationSnapshot, scope: MigrationScope, identity: Pick<MigrateStore, 'databaseName' | 'connectionFingerprint'>, now: Date): MigratePlan {
+    const { plan, existingIdsByCollection } = buildMigrationPlanCore(snapshot, scope, identity, now);
+    return finalizeMigrationPlan(plan, snapshot, existingIdsByCollection);
 }
 
 export function assertMigrationPlan(plan: MigratePlan): void {
     if (Number(plan.schemaVersion) !== 1 || migrationFingerprint(plan) !== plan.fingerprint) fail('set_migrate_fingerprint_invalid');
     if (plan.diagnostics.length) fail('set_migrate_plan_has_diagnostics');
 }
-async function inspectState(store: MigrateStore, plan: MigratePlan, afterOnly: boolean) {
+async function inspectState(store: MigrateStore, plan: MigratePlan, afterOnly: boolean): Promise<Map<MigrationCollection, Map<string, Document>>> {
     assertMigrationPlan(plan);
     if (store.databaseName !== plan.databaseName || store.connectionFingerprint !== plan.connectionFingerprint) fail('set_migrate_connection_mismatch');
+    if (store.inspectStateFromStream) return store.inspectStateFromStream(plan, afterOnly);
     const snapshot = await store.snapshot();
     if (!same(protectedFacts(snapshot, plan.mutations), plan.protected)) fail('set_migrate_non_target_changed');
     const indexes = new Map(SET_MIGRATE_COLLECTIONS.map((collection) => [collection,
@@ -504,6 +629,157 @@ export function mongoMigrateStore(db: Db, connectionFingerprint: string): Migrat
         databaseName: db.databaseName, connectionFingerprint,
         async snapshot() {
             return Object.fromEntries(await Promise.all(SET_MIGRATE_COLLECTIONS.map(async (name) => [name, await db.collection(name).find({}).toArray()]))) as MigrationSnapshot;
+        },
+        async planFromStream(scope, identity, now) {
+            const scopeTidHexSet = validateMigrationScope(scope);
+            const inScopeSnapshot = Object.fromEntries(SET_MIGRATE_COLLECTIONS.map((name) => [name, []])) as MigrationSnapshot;
+            const outOfScopeHashes = Object.fromEntries(SET_MIGRATE_COLLECTIONS.map((name) => [name, []])) as Record<MigrationCollection, string[]>;
+            const neededPids = new Set<number>();
+            const previewCursor = db.collection('document').find({
+                docType: 30,
+                domainId: scope.domainId,
+                docId: { $in: scope.tids },
+            });
+            try {
+                for await (const doc of previewCursor) {
+                    if (doc.docType === 30 && doc.domainId === scope.domainId && doc.docId instanceof ObjectId && scopeTidHexSet.has(doc.docId.toHexString())) {
+                        if (Array.isArray(doc.pids)) {
+                            for (const pid of doc.pids) {
+                                if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) neededPids.add(pid);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                await closeCursor(previewCursor);
+            }
+            const streamInto = async (collection: MigrationCollection, keep: (doc: Document) => boolean) => {
+                const cursor = db.collection(collection).find({});
+                try {
+                    for await (const doc of cursor) {
+                        if (keep(doc)) inScopeSnapshot[collection].push(doc);
+                        else outOfScopeHashes[collection].push(migrationHash(doc));
+                    }
+                } finally {
+                    await closeCursor(cursor);
+                }
+            };
+            await streamInto('document', (doc) => {
+                if (doc.docType === 30 && doc.domainId === scope.domainId && doc.docId instanceof ObjectId && scopeTidHexSet.has(doc.docId.toHexString())) {
+                    if (Array.isArray(doc.pids)) {
+                        for (const pid of doc.pids) {
+                            if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && !neededPids.has(pid)) {
+                                fail('set_migrate_source_changed_during_plan');
+                            }
+                        }
+                    }
+                    return true;
+                }
+                return doc.docType === 10 && doc.domainId === scope.domainId && typeof doc.docId === 'number' && neededPids.has(doc.docId);
+            });
+            await streamInto('document.status', (doc) => (
+                doc.docType === 30 && doc.domainId === scope.domainId && doc.docId instanceof ObjectId && scopeTidHexSet.has(doc.docId.toHexString())
+            ));
+            await streamInto('record', (doc) => (
+                doc.domainId === scope.domainId && doc.contest instanceof ObjectId && scopeTidHexSet.has(doc.contest.toHexString())
+            ));
+            await streamInto('vigil.paper_draft', () => false);
+            await streamInto('contest.teams', (doc) => (
+                doc.domainId === scope.domainId && doc.contestId instanceof ObjectId && scopeTidHexSet.has(doc.contestId.toHexString())
+            ));
+            await streamInto('contest.teamStatuses', (doc) => (
+                doc.domainId === scope.domainId && doc.contestId instanceof ObjectId && scopeTidHexSet.has(doc.contestId.toHexString())
+            ));
+            await streamInto('contest.rounds', (doc) => (
+                doc.domainId === scope.domainId && doc.tid instanceof ObjectId && scopeTidHexSet.has(doc.tid.toHexString())
+            ));
+            const { plan, existingIdsByCollection } = buildMigrationPlanCore(inScopeSnapshot, scope, identity, now);
+            const roundTargetIds = plan.mutations
+                .filter((item) => item.collection === 'contest.rounds' && !item.before)
+                .map((item) => item.id);
+            if (roundTargetIds.length) {
+                const roundTargetIdSet = new Set(roundTargetIds.map((id) => id.toHexString()));
+                const collisionCursor = db.collection('contest.rounds').find({ _id: { $in: roundTargetIds } });
+                try {
+                    for await (const doc of collisionCursor) {
+                        if (!(doc._id instanceof ObjectId)) continue;
+                        const idHex = doc._id.toHexString();
+                        if (!roundTargetIdSet.has(idHex) || existingIdsByCollection['contest.rounds'].has(idHex)) continue;
+                        existingIdsByCollection['contest.rounds'].add(idHex);
+                        const docHash = migrationHash(doc);
+                        const hashIndex = outOfScopeHashes['contest.rounds'].indexOf(docHash);
+                        if (hashIndex < 0) fail('set_migrate_source_changed_during_plan');
+                        outOfScopeHashes['contest.rounds'].splice(hashIndex, 1);
+                    }
+                } finally {
+                    await closeCursor(collisionCursor);
+                }
+            }
+            for (const collection of ['contest.answers', 'contest.answerOperations'] as const) {
+                const targetIds = new Set(
+                    plan.mutations.filter((item) => item.collection === collection).map((item) => item.id.toHexString()),
+                );
+                const cursor = db.collection(collection).find({});
+                try {
+                    for await (const doc of cursor) {
+                        if (doc._id instanceof ObjectId && targetIds.has(doc._id.toHexString())) {
+                            existingIdsByCollection[collection].add(doc._id.toHexString());
+                        } else {
+                            outOfScopeHashes[collection].push(migrationHash(doc));
+                        }
+                    }
+                } finally {
+                    await closeCursor(cursor);
+                }
+            }
+            return finalizeMigrationPlan(plan, inScopeSnapshot, existingIdsByCollection, outOfScopeHashes);
+        },
+        async inspectStateFromStream(plan, afterOnly) {
+            assertMigrationPlan(plan);
+            if (db.databaseName !== plan.databaseName || connectionFingerprint !== plan.connectionFingerprint) {
+                fail('set_migrate_connection_mismatch');
+            }
+            const targetsByCollection = new Map<MigrationCollection, Set<string>>(
+                SET_MIGRATE_COLLECTIONS.map((collection) => [collection, new Set<string>()]),
+            );
+            for (const item of plan.mutations) targetsByCollection.get(item.collection)!.add(item.id.toHexString());
+            const indexes = new Map<MigrationCollection, Map<string, Document>>();
+            const computedProtected = {} as MigratePlan['protected'];
+            let duplicateTargetId: string | null = null;
+            for (const collection of SET_MIGRATE_COLLECTIONS) {
+                const targetIds = targetsByCollection.get(collection)!;
+                const targetMap = new Map<string, Document>();
+                const protectedHashes: string[] = [];
+                const cursor = db.collection(collection).find({});
+                try {
+                    for await (const row of cursor) {
+                        if (row._id instanceof ObjectId && targetIds.has(row._id.toHexString())) {
+                            const idHex = row._id.toHexString();
+                            if (targetMap.has(idHex)) {
+                                if (duplicateTargetId === null) duplicateTargetId = idHex;
+                            } else {
+                                targetMap.set(idHex, row);
+                            }
+                        } else {
+                            protectedHashes.push(migrationHash(row));
+                        }
+                    }
+                } finally {
+                    await closeCursor(cursor);
+                }
+                protectedHashes.sort();
+                computedProtected[collection] = { count: protectedHashes.length, hash: migrationHash(protectedHashes) };
+                indexes.set(collection, targetMap);
+            }
+            if (!same(computedProtected, plan.protected)) fail('set_migrate_non_target_changed');
+            if (duplicateTargetId !== null) fail(`set_migrate_duplicate_target:${duplicateTargetId}`);
+            for (const item of plan.mutations) {
+                const current = indexes.get(item.collection)!.get(item.id.toHexString()) ?? null;
+                if (!same(current, item.after) && (afterOnly || !same(current, item.before))) {
+                    fail(`set_migrate_target_changed:${item.collection}:${item.id.toHexString()}`);
+                }
+            }
+            return indexes;
         },
         async compareAndSwap(item) {
             const collection = db.collection(item.collection);

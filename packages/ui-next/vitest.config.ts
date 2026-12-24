@@ -125,21 +125,21 @@ export default defineConfig({
         'src/**/*.d.ts',
         'src/main.tsx',
         'src/routes/**',
-        'src/components/ui/**',
         'vite.config.ts',
         'vitest.config.ts',
         '**/node_modules/**',
         'public/**',
       ],
-      // Ratcheted floor, calibrated to measured coverage (2026-08-16: lines
-      // 36.31 / statements 35.4 / functions 30.05 / branches 28.02 across
-      // 1092 tests). Raise these as coverage grows; they must always stay just
-      // below reality so `test:coverage` is green and regressions fail.
+      // Ratcheted floor, calibrated to measured coverage (2026-12-24: lines
+      // 82.57 / statements 77.4 / functions 77.64 / branches 68.53 across
+      // 5586 tests in 468 files, including src/components/ui/**). Raise these
+      // as coverage grows; they must always stay just below reality so
+      // `test:coverage` is green and regressions fail.
       thresholds: {
-        lines: 36,
-        functions: 30,
-        branches: 28,
-        statements: 35,
+        lines: 80,
+        functions: 75,
+        branches: 66,
+        statements: 75,
       },
     },
   },

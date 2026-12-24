@@ -149,7 +149,6 @@ describe('m11 problem metadata and authoring panels', () => {
   it('结构锁定提示使用 Alert', () => {
     expectHintInAlert(METADATA, '题目结构已锁定；本侧元数据仍可保存，但题号不可修改。');
     expectHintInAlert(METADATA, '{visibilityLockedReason}');
-    expectHintInAlert(METADATA, '当前表单有未保存修改，请先保存或撤销后再切换导图。');
   });
 
   it('只读审核说明使用 Alert', () => {

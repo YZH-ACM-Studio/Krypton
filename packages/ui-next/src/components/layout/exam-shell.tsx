@@ -138,8 +138,6 @@ function rememberCountdownWarn(contestKey: string, slot: CountdownWarnSlot): voi
   }
 }
 
-export { examModeTidFromPath };
-
 function formatRemaining(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '00:00:00';
   const total = Math.floor(ms / 1000);
@@ -549,9 +547,6 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
     ) return;
     window.location.replace(overview);
   }, [blockDiscussionPartition, urls.overview]);
-  const beginAt = examMode.beginAt ? Date.parse(examMode.beginAt) : Number.NaN;
-  const beforeStart = Number.isFinite(beginAt) && Date.now() < beginAt && !examMode.previewMode;
-  const lockedBeforeStart = new Set<ExamSection>();
   const items = CLIENT_WORKSPACE_SIDEBAR.filter((item) => {
     if (item.key === 'discussion') return canViewDiscussion;
     return item.key !== 'print' || examMode.allowPrint;
@@ -635,7 +630,6 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
             section={section}
             layout="rail"
             hrefFor={hrefFor}
-            isDisabled={(key) => beforeStart && lockedBeforeStart.has(key)}
           />
           <main className="min-w-0 flex-1 overflow-hidden" onClickCapture={stopUserProfileLinks}>
             <ScrollArea className="h-full" viewportClassName="p-4 sm:p-6 xl:p-8">
@@ -648,7 +642,6 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
           section={section}
           layout="bar"
           hrefFor={hrefFor}
-          isDisabled={(key) => beforeStart && lockedBeforeStart.has(key)}
         />
         {teamContext?.teamId && teamCodeEndpoint ? (
           <TeamCodeSnapshotDrawer

@@ -1,17 +1,12 @@
-import { ArrowRight, ChevronDown, Tag } from 'lucide-react';
+import { ChevronDown, Tag } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Spinner } from '@/components/ui/display';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
 import { DIFFICULTY_LEVELS } from '@/components/ui/verdict';
 import { cn } from '@/lib/cn';
-import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 
 export interface KnowledgeMindmapOption {
   id: string;
@@ -51,22 +46,12 @@ interface StructuredProblemMetadataPanelProps {
   knowledgeMaps: KnowledgeMapOption[];
   mindmapOptions: KnowledgeMindmapOption[];
   canUseCustomPid: boolean;
-  formDirty: boolean;
+  formDirty?: boolean;
   onMetadataChange: () => void;
   onMetadataStateChange?: (state: StructuredProblemMetadataState) => void;
   layout?: 'sidebar' | 'inline';
   visibilityLockedReason?: string;
   children?: ReactNode;
-}
-
-interface KnowledgeTagPreview {
-  knowledgeMapId: string;
-  knowledgeMapTitle: string;
-  selectedNodeIds: string[];
-  retainedTags: string[];
-  addedTags: string[];
-  removedTags: string[];
-  fingerprint: string;
 }
 
 function objectIdString(value: unknown): string {
@@ -92,7 +77,6 @@ export function StructuredProblemMetadataPanel({
   knowledgeMaps,
   mindmapOptions,
   canUseCustomPid,
-  formDirty,
   onMetadataChange,
   onMetadataStateChange,
   layout = 'sidebar',
@@ -121,20 +105,12 @@ export function StructuredProblemMetadataPanel({
     );
   }, [initialKnowledgeMapId, initialKnowledgeNodeIds, knowledgeMaps, mindmapOptions]);
   const [selectedKnowledge, setSelectedKnowledge] = useState<KnowledgeMindmapOption[]>(initialKnowledge);
-  const [switchMapId, setSwitchMapId] = useState('');
-  const [switchKnowledge, setSwitchKnowledge] = useState<KnowledgeMindmapOption[]>([]);
-  const [switchPreview, setSwitchPreview] = useState<KnowledgeTagPreview | null>(null);
-  const [switchPreviewOpen, setSwitchPreviewOpen] = useState(false);
-  const [switchState, setSwitchState] = useState<'idle' | 'previewing' | 'applying' | 'error'>('idle');
-  const [switchError, setSwitchError] = useState('');
   const [hiddenValue, setHiddenValue] = useState(!!pdoc.hidden);
   const [title, setTitle] = useState(String(pdoc.title || ''));
   const [titleTouched, setTitleTouched] = useState(false);
   const hasInvalidKnowledge = selectedKnowledge.some((option) => option.invalid);
   const displayPid = typeof pdoc.pid === 'string' ? pdoc.pid : pdoc.docId ? `P${pdoc.docId}` : '';
   const persistedMapTitle = knowledgeMaps.find((map) => map.id === knowledgeMapId)?.title || '所属导图不可用';
-  const switchMindmapOptions = mindmapOptions.filter((option) => option.mapId === switchMapId);
-  const problemUrl = `/p/${encodeURIComponent(String(pdoc.docId || pdoc.pid || ''))}`;
   const knowledgeSelectionChanged =
     knowledgeMapId !== initialKnowledgeMapId ||
     !sameStringSet(
@@ -151,89 +127,6 @@ export function StructuredProblemMetadataPanel({
       hasInvalidKnowledge,
     });
   }, [hasInvalidKnowledge, onMetadataStateChange, selectedKnowledge, title]);
-
-  const requestMapSwitchPreview = async () => {
-    setSwitchError('');
-    if (formDirty) {
-      setSwitchError('请先保存或撤销当前表单修改，再单独更换所属导图。');
-      setSwitchState('error');
-      return;
-    }
-    if (!switchMapId || !switchKnowledge.length) {
-      setSwitchError('请选择新导图和至少一个知识节点。');
-      setSwitchState('error');
-      return;
-    }
-    setSwitchState('previewing');
-    try {
-      const response = await fetchHydroResponse(`${problemUrl}/tags/preview`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: new URLSearchParams({
-          knowledgeMapId: switchMapId,
-          knowledgeNodeIds: switchKnowledge.map((option) => option.id).join(','),
-        }),
-      });
-      if (!response.ok) {
-        throw new Error(await readHydroResponseError(response, response.status === 409 ? '题目或导图已变化，请刷新后重试' : '导图切换预览失败'));
-      }
-      const preview = (await response.json())?.preview as KnowledgeTagPreview | undefined;
-      if (
-        !preview ||
-        typeof preview.knowledgeMapId !== 'string' ||
-        typeof preview.knowledgeMapTitle !== 'string' ||
-        typeof preview.fingerprint !== 'string' ||
-        !Array.isArray(preview.selectedNodeIds) ||
-        !Array.isArray(preview.retainedTags) ||
-        !Array.isArray(preview.addedTags) ||
-        !Array.isArray(preview.removedTags)
-      ) {
-        throw new Error('导图切换预览响应格式错误');
-      }
-      setSwitchPreview(preview);
-      setSwitchPreviewOpen(true);
-      setSwitchState('idle');
-    } catch (error) {
-      console.error('Failed to preview structured problem knowledge map switch', error);
-      setSwitchError(error instanceof Error ? error.message : '导图切换预览失败');
-      setSwitchState('error');
-    }
-  };
-
-  const confirmMapSwitch = async () => {
-    if (!switchPreview) return;
-    setSwitchError('');
-    setSwitchState('applying');
-    try {
-      const response = await fetchHydroResponse(`${problemUrl}/tags/apply`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: new URLSearchParams({
-          knowledgeMapId: switchPreview.knowledgeMapId,
-          knowledgeNodeIds: switchPreview.selectedNodeIds.join(','),
-          intent: 'normalize',
-          confirmed: 'true',
-          previewFingerprint: switchPreview.fingerprint,
-        }),
-      });
-      if (!response.ok) {
-        throw new Error(await readHydroResponseError(response, response.status === 409 ? '预览已过期，请重新预览' : '更换所属导图失败'));
-      }
-      const body = await response.json();
-      if (body?.ok !== true || body?.programmingTagState?.knowledgeMapId !== switchPreview.knowledgeMapId) {
-        throw new Error('更换所属导图响应格式错误');
-      }
-      window.location.reload();
-    } catch (error) {
-      console.error('Failed to apply structured problem knowledge map switch', error);
-      setSwitchPreviewOpen(false);
-      setSwitchPreview(null);
-      setSwitchError(error instanceof Error ? error.message : '更换所属导图失败');
-      setSwitchState('error');
-    }
-  };
 
   return (
     <aside className={cn('min-w-0 space-y-5', layout === 'sidebar' && 'lg:border-l lg:border-line lg:pl-5')} aria-label="题目元数据">
@@ -342,62 +235,6 @@ export function StructuredProblemMetadataPanel({
             原选择中有已删除或不可选的节点；请移除并重新选择后再保存。
           </p>
         ) : null}
-        {!isCreate && knowledgeMaps.some((map) => map.id !== knowledgeMapId) ? (
-          <div className="mt-4 min-w-0 space-y-3 border-t border-line-subtle pt-4">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-fg">更换所属导图</p>
-              <p className="mt-1 text-xs text-fg-subtle">这是独立的原子操作；会先展示保留、新增和删除标签，再要求确认。</p>
-            </div>
-            <SimpleSelect
-              className="w-full min-w-0 [&>span]:min-w-0"
-              value={switchMapId}
-              onValueChange={(next) => {
-                setSwitchMapId(next);
-                setSwitchKnowledge([]);
-                setSwitchPreview(null);
-                setSwitchError('');
-                setSwitchState('idle');
-              }}
-              options={[
-                { value: '', label: '选择新的所属导图' },
-                ...knowledgeMaps.filter((map) => map.id !== knowledgeMapId).map((map) => ({ value: map.id, label: map.title })),
-              ]}
-              disabled={switchState === 'previewing' || switchState === 'applying'}
-            />
-            <MultiSelect<KnowledgeMindmapOption>
-              options={switchMindmapOptions}
-              value={switchKnowledge}
-              onChange={(next) => {
-                setSwitchKnowledge(next);
-                setSwitchPreview(null);
-                setSwitchError('');
-                setSwitchState('idle');
-              }}
-              getKey={(option) => option.id}
-              getLabel={(option) => option.label}
-              getDescription={(option) => option.tags.join(' / ')}
-              placeholder="选择新导图内的知识节点"
-              emptyText="没有匹配的知识节点"
-              disabled={!switchMapId || switchState === 'previewing' || switchState === 'applying'}
-            />
-            {formDirty ? <Alert tone="warning">当前表单有未保存修改，请先保存或撤销后再切换导图。</Alert> : null}
-            {switchError ? (
-              <p role="alert" className="min-w-0 break-words text-xs text-danger-fg">
-                {switchError}
-              </p>
-            ) : null}
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={requestMapSwitchPreview}
-              disabled={formDirty || !switchMapId || !switchKnowledge.length || switchState === 'previewing' || switchState === 'applying'}
-            >
-              {switchState === 'previewing' ? <Spinner className="size-3.5" /> : null}
-              预览导图切换
-            </Button>
-          </div>
-        ) : null}
       </section>
 
       <label className="block min-w-0 space-y-1.5">
@@ -441,84 +278,6 @@ export function StructuredProblemMetadataPanel({
         <Alert tone="warning">题目结构已锁定；本侧元数据仍可保存，但题号不可修改。</Alert>
       ) : null}
       {children}
-      <Dialog
-        open={switchPreviewOpen}
-        onOpenChange={(open) => {
-          if (switchState === 'applying') return;
-          setSwitchPreviewOpen(open);
-          if (!open) setSwitchPreview(null);
-        }}
-      >
-        <DialogContent size="xl">
-          <DialogHeader>
-            <DialogTitle>确认更换所属导图</DialogTitle>
-          </DialogHeader>
-          {switchPreview ? (
-            <DialogBody className="space-y-5">
-              <p className="text-sm text-fg-muted">
-                确认后，服务端会用当前题目与实时导图重新校验，并一次写入新导图、节点引用和派生标签。
-              </p>
-              <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface-sunken px-4 py-3 text-sm sm:flex-row sm:items-center">
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs text-fg-subtle">当前所属导图</p>
-                  <p className="mt-1 min-w-0 break-words font-medium text-fg">{persistedMapTitle}</p>
-                </div>
-                <ArrowRight className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs text-fg-subtle">确认后所属导图</p>
-                  <p className="mt-1 min-w-0 break-words font-medium text-fg">{switchPreview.knowledgeMapTitle}</p>
-                </div>
-              </div>
-              <div className="grid min-w-0 gap-3 md:grid-cols-3">
-                {[
-                  { label: '保留', tags: switchPreview.retainedTags, tone: 'neutral' as const },
-                  { label: '新增', tags: switchPreview.addedTags, tone: 'neutral' as const },
-                  { label: '删除', tags: switchPreview.removedTags, tone: 'danger' as const },
-                ].map((group) => (
-                  <div key={group.label} className="min-w-0 overflow-hidden rounded-lg border border-line bg-surface-sunken px-4 py-3">
-                    <p className="text-xs font-semibold text-fg">{group.label}</p>
-                    <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
-                      {group.tags.length ? (
-                        group.tags.map((tag, index) => (
-                          <Badge
-                            key={`${group.label}:${tag}:${index}`}
-                            variant="soft"
-                            tone={group.tone}
-                            className="inline-block h-auto max-w-full min-w-0 shrink whitespace-normal break-words py-0.5 text-left"
-                          >
-                            {tag}
-                          </Badge>
-                        ))
-                      ) : (
-                        <span className="text-xs text-fg-subtle">无</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </DialogBody>
-          ) : null}
-          {switchPreview ? (
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={switchState === 'applying'}
-                onClick={() => {
-                  setSwitchPreviewOpen(false);
-                  setSwitchPreview(null);
-                }}
-              >
-                取消
-              </Button>
-              <Button type="button" variant="primary" disabled={switchState === 'applying'} onClick={confirmMapSwitch}>
-                {switchState === 'applying' ? <Spinner /> : null}
-                确认并更换导图
-              </Button>
-            </DialogFooter>
-          ) : null}
-        </DialogContent>
-      </Dialog>
     </aside>
   );
 }

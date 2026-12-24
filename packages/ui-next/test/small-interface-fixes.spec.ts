@@ -368,7 +368,7 @@ describe('small interface fixes', () => {
       /hasPerm\(PERM\.PERM_VIEW_PROBLEM\)[\s\S]{0,120}getListViewableAuthorized/,
     );
     const examShell = source('packages/ui-next/src/components/layout/exam-shell.tsx');
-    expect(examShell).to.include('new Set<ExamSection>()');
+    expect(examShell).not.to.include('lockedBeforeStart');
     expect(examShell).not.to.include("['problems', 'print']");
     const paper = source('packages/hydrooj/src/handler/paper.ts');
     expect(paper).to.include('function assertPaperProblemsReadable');

@@ -269,7 +269,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     { label: '复制为新题目集', href: domainPath(`/teach/new?copy=${container.type}:${container.id}`) },
   ];
   if (container.links.scoreboard !== null) {
-    menuItems.push({ label: '查看排行榜', href: container.links.scoreboard });
+    menuItems.push({ label: '查看排行榜', href: domainPath(container.links.scoreboard) });
   }
   const onNavigateTab = (next: TeachTab) => {
     void chooseTab(next);

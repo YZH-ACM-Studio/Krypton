@@ -388,11 +388,11 @@ export function LegacyExamDeadline({
   );
 }
 
-function personalLimitMinutesOf(hours: number | null): number | null {
+export function personalLimitMinutesOf(hours: number | null): number | null {
   if (hours === null) return null;
   const minutes = hours * 60;
-  const rounded = Math.round(minutes);
-  return Math.abs(minutes - rounded) < 1e-6 ? rounded : minutes;
+  const nearestInt = Math.round(minutes);
+  return Math.abs(minutes - nearestInt) < 1e-6 ? nearestInt : minutes;
 }
 
 function isPositiveSafeIntMinutes(minutes: number | null): minutes is number {

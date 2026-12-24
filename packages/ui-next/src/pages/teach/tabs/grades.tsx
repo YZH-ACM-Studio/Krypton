@@ -18,6 +18,7 @@ import { Toolbar } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { participantRecordsUrl } from '@/lib/record-navigation';
 import { useBootstrap } from '@/lib/bootstrap';
 import { downloadBlob } from '@/lib/download-zip';
@@ -87,7 +88,7 @@ function downloadCsv(filename: string, csv: string) {
 function ActionLink({ href, children }: { href: string; children: ReactNode }) {
   return (
     <Button variant="secondary" asChild>
-      <a href={href}>{children}</a>
+      <a href={domainPath(href)}>{children}</a>
     </Button>
   );
 }
@@ -433,7 +434,7 @@ function GradesTable({
         if (column.key !== 'student' && column.key !== 'total' && !column.key.startsWith('problem:')) return content;
         let href = participantRecordsUrl(recordsBase, containerId, row.key.slice(5), containerType);
         if (column.key.startsWith('problem:')) href += `&pid=${encodeURIComponent(column.key.slice(8))}`;
-        return <a href={href} className="block hover:text-brand-fg hover:underline">{content}</a>;
+        return <a href={domainPath(href)} className="block hover:text-brand-fg hover:underline">{content}</a>;
       },
     })),
     [visibleColumns, matrixStats, practiceSortable, containerType, containerId, recordsBase, rapidSignals],
@@ -453,8 +454,8 @@ function GradesTable({
     setPracticeSort(nextSort);
     setPage(1);
   }, []);
-  const manageHref = payload.container.links.manage;
-  const boardHref = payload.container.links.scoreboard;
+  const manageHref = payload.container.links.manage ? domainPath(payload.container.links.manage) : null;
+  const boardHref = payload.container.links.scoreboard ? domainPath(payload.container.links.scoreboard) : null;
   const showRescore = payload.container.type === 'exam' && manageHref !== null && manageHref !== '';
   const showBoard = payload.container.type !== 'practice' && boardHref !== null && boardHref !== '';
   const showExcel = payload.container.type === 'homework' || payload.container.type === 'exam';
@@ -619,7 +620,9 @@ function GradeResults({ payload }: { payload: TeachWorkbenchPayload; onNavigateT
 
 export function GradesTab(props: { payload: TeachWorkbenchPayload; onNavigateTab: (tab: TeachTab) => void }) {
   const [view, setView] = useState<'results' | 'grading'>('results');
-  const grading = props.payload.capabilities.canGrade ? props.payload.container.links.grading : null;
+  const grading = props.payload.capabilities.canGrade && props.payload.container.links.grading
+    ? domainPath(props.payload.container.links.grading)
+    : null;
   return <div className="flex min-w-0 flex-col gap-5">
     {grading ? <MiniTabs aria-label="成绩与批改" value={view} onValueChange={setView} items={[{ value: 'results', label: '成绩' }, { value: 'grading', label: '批改' }]} /> : null}
     {view === 'grading' && grading ? <ManualGradingPanel endpoint={grading} /> : <GradeResults {...props} />}

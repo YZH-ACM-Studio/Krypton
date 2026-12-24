@@ -16,6 +16,7 @@ import { PracticeIntegrityPolicyPanel } from '@/components/practice-integrity-po
 import { Alert } from '@/components/ui/alert';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
+import { domainPath } from '@/lib/domain-path';
 import { ContestExamSeatEntry } from '@/pages/contest-manage';
 import {
   OtherContestSettingsSection,
@@ -137,7 +138,7 @@ function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
 
 function linkRow(title: string, description: string, href: string | null, icon: LucideIcon): RelatedRow | null {
   if (!href) return null;
-  return { title, description, href, icon };
+  return { title, description, href: domainPath(href), icon };
 }
 
 function listed(items: Array<RelatedRow | null>): RelatedRow[] {
@@ -161,7 +162,7 @@ function relatedRows(type: 'practice' | 'homework', links: TeachLinks): RelatedR
 function RelatedLink({ item }: { item: RelatedRow }): ReactElement {
   const Icon = item.icon;
   return (
-    <a href={item.href} target="_blank" rel="noopener" className={LINK_CLASS}>
+    <a href={domainPath(item.href)} target="_blank" rel="noopener" className={LINK_CLASS}>
       <span className={ICON_BOX_CLASS}>
         <Icon />
       </span>

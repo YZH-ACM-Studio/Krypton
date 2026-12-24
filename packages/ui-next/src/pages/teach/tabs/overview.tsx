@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { useClockMinuteNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatDateTime } from '@/lib/format';
 import { Button } from '@/components/ui/button';
@@ -299,32 +300,32 @@ function quickTargets(payload: TeachWorkbenchPayload): QuickTarget[] {
   const { links, type } = container;
   if (type === 'practice') {
     const rows: QuickTarget[] = [
-      { label: '学生视角', icon: Eye, href: links.studentView },
+      { label: '学生视角', icon: Eye, href: domainPath(links.studentView) },
       { label: '学习进度', icon: Users, tab: 'grades' },
     ];
-    if (links.redemption) rows.push({ label: '兑换码', icon: KeyRound, href: links.redemption });
+    if (links.redemption) rows.push({ label: '兑换码', icon: KeyRound, href: domainPath(links.redemption) });
     return rows;
   }
   if (type === 'homework') {
     return [
-      { label: '学生视角', icon: Eye, href: links.studentView },
+      { label: '学生视角', icon: Eye, href: domainPath(links.studentView) },
       { label: '全部提交', icon: Send, tab: 'records' },
-      { label: '附件文件', icon: FolderOpen, href: links.files },
+      { label: '附件文件', icon: FolderOpen, href: domainPath(links.files) },
     ];
   }
   if (type === 'exam') {
     const rows: QuickTarget[] = [
-      { label: '预览试卷', icon: Eye, href: links.studentView },
-      { label: '答疑与公告', icon: MessageSquare, href: requireLink(links.clarification, 'clarification') },
+      { label: '预览试卷', icon: Eye, href: domainPath(links.studentView) },
+      { label: '答疑与公告', icon: MessageSquare, href: domainPath(requireLink(links.clarification, 'clarification')) },
     ];
-    if (capabilities.canGrade) rows.push({ label: '主观题阅卷', icon: PenLine, href: requireLink(links.grading, 'grading') });
+    if (capabilities.canGrade) rows.push({ label: '主观题阅卷', icon: PenLine, href: domainPath(requireLink(links.grading, 'grading')) });
     rows.push({ label: '座位与机房', icon: Armchair, tab: 'advanced' });
     return rows;
   }
   return [
-    { label: '答疑与公告', icon: MessageSquare, href: requireLink(links.clarification, 'clarification') },
-    { label: '排行榜', icon: Trophy, href: requireLink(links.scoreboard, 'scoreboard') },
-    { label: '参赛选手', icon: Users, href: requireLink(links.users, 'users') },
+    { label: '答疑与公告', icon: MessageSquare, href: domainPath(requireLink(links.clarification, 'clarification')) },
+    { label: '排行榜', icon: Trophy, href: domainPath(requireLink(links.scoreboard, 'scoreboard')) },
+    { label: '参赛选手', icon: Users, href: domainPath(requireLink(links.users, 'users')) },
     { label: '全部提交', icon: Send, tab: 'records' },
   ];
 }
@@ -366,7 +367,7 @@ function QuickLinkControl({
   if ('href' in target) {
     return (
       <Button asChild variant="ghost" className="h-auto min-h-12 w-full justify-start px-2">
-        <a href={target.href} target="_blank" rel="noreferrer">{content}</a>
+        <a href={domainPath(target.href)} target="_blank" rel="noreferrer">{content}</a>
       </Button>
     );
   }

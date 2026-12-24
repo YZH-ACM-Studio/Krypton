@@ -1,6 +1,7 @@
 import { STATUS } from '@hydrooj/common';
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProblemMineCreateAction } from '@/components/problem-mine-create-action';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button, ButtonGroup } from '@/components/ui/button';
@@ -29,8 +30,21 @@ import {
   prioritizeCurrentScoreboardRows,
   type ScoreboardDisplayCell,
 } from '@/lib/contest-exam-display';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
 import { examModeTidFromPath } from '@/lib/exam-mode-path';
+import {
+  CourseFileRow,
+  courseFileDownloadHref,
+  courseFilePreviewHref,
+  CoursewareList,
+} from '@/pages/course/course-file-row';
+import { parseTeachWorkbenchPayload, type TeachWorkbenchPayload } from '@/pages/teach/model';
+import { AdvancedTab } from '@/pages/teach/tabs/advanced';
+import { GradesTab } from '@/pages/teach/tabs/grades';
+import { OverviewTab } from '@/pages/teach/tabs/overview';
+import { personalLimitMinutesOf } from '@/pages/teach/tabs/set-advanced-settings';
+import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 
 describe('wave 2 static-imported UI component runtime gates', () => {
   describe('button and ButtonGroup', () => {
@@ -501,5 +515,330 @@ describe('wave 0 path-domain and contest/exam runtime helpers', () => {
 
     const prioritized = prioritizeCurrentScoreboardRows(official, 1, 42);
     expect(prioritized.map((row) => row[1]?.raw)).toEqual([42, 10]);
+  });
+});
+
+function makeDomainGateBootstrap(templateName: string, data: unknown): KryptonBootstrap {
+  return {
+    appName: 'Krypton',
+    siteName: 'Krypton OJ',
+    locale: 'zh_CN',
+    theme: 'light',
+    generatedAt: '2026-10-01T08:00:00.000Z',
+    user: {
+      id: 7,
+      name: 'teacher',
+      mail: 'teacher@example.com',
+      signedIn: true,
+      theme: 'light',
+      viewLang: 'zh_CN',
+      unreadMessages: 0,
+      rp: 0,
+      bio: '',
+      priv: 0,
+      role: 'teacher',
+      tfa: false,
+      authn: false,
+      pinnedDomains: [],
+      canBrowseProblemBank: true,
+      canTeach: true,
+    },
+    domain: { id: 'cs2026', name: '计科 2026', bulletin: '', avatar: '' },
+    urls: {
+      home: '/d/cs2026/',
+      problems: '/p',
+      contests: '/contest',
+      homework: '/homework',
+      training: '/training',
+      ranking: '/ranking',
+      discussions: '/discuss',
+      domains: '/home/domain',
+      messages: '/home/messages',
+      login: '/login',
+      register: '/register',
+      logout: '/logout',
+      settings: '/home/settings',
+      security: '/home/security',
+      files: '/home/files',
+      records: '/record',
+      domainDashboard: '/domain/dashboard',
+      domainPermission: '/domain/permission',
+      manage: '/manage',
+      status: '/manage/status',
+      problemDetail: '/p/__PID__',
+      contestDetail: '/contest/__TID__',
+      homeworkDetail: '/homework/__TID__',
+      trainingDetail: '/training/__TID__',
+      discussionDetail: '/discuss/__DID__',
+      discussionNode: '/discuss/node/__TYPE__/__NAME__',
+      userDetail: '/user/__UID__',
+      recordDetail: '/record/__RID__',
+    },
+    udict: {},
+    page: { templateName, data },
+  };
+}
+
+function makeTeachGatePayload(
+  overrides: Partial<TeachWorkbenchPayload['container']> = {},
+  capOverrides: Partial<TeachWorkbenchPayload['capabilities']> = {},
+): TeachWorkbenchPayload {
+  const id = '66b800000000000000000021';
+  return parseTeachWorkbenchPayload({
+    container: {
+      type: 'exam',
+      id,
+      rule: 'exam',
+      title: '期中测试',
+      status: 'upcoming',
+      beginAt: '2026-10-01T09:00:00.000Z',
+      endAt: '2026-10-01T11:00:00.000Z',
+      durationMinutes: null,
+      penaltySince: null,
+      lockAt: null,
+      audience: { mode: 'all', groupNames: [], schoolNames: [], boundStudentCount: null },
+      owner: { uid: 7, name: '陈老师' },
+      maintainers: [],
+      createdAt: '2026-09-01T00:00:00.000Z',
+      schoolShared: null,
+      copiedFrom: null,
+      examPassScore: 60,
+      examAttemptLimit: 1,
+      participationMode: 'individual',
+      vigilEnabled: false,
+      entryMode: 'open',
+      setPublication: 'published',
+      setPurpose: 'exam',
+      setCodePolicy: 'highest',
+      setSummary: '摘要',
+      links: {
+        studentView: `/contest/${id}`,
+        scoreboard: `/contest/${id}/scoreboard`,
+        manage: `/contest/${id}/manage`,
+        users: `/contest/${id}/users`,
+        clarification: `/contest/${id}/clarification`,
+        grading: `/contest/${id}/grading`,
+        teams: null,
+        balloon: null,
+        print: null,
+        code: null,
+        files: `/contest/${id}/files`,
+        redemption: `/problem-sets/${id}/redemption`,
+      },
+      ...overrides,
+    },
+    paper: {
+      problems: [{ docId: 101, pid: 'P101', title: '题一', kind: 'programming', score: 100, hidden: false, mine: true, difficulty: null }],
+      stages: null,
+      examPaperQuotas: null,
+    },
+    stats: {
+      participantCount: 1,
+      startedCount: 1,
+      finalizedCount: 1,
+      submittedCount: 1,
+      recordCount: 1,
+      audienceCount: 1,
+      problemStats: null,
+    },
+    capabilities: {
+      canDelete: false,
+      canShare: false,
+      canGrade: true,
+      canManageTeamBatches: false,
+      isSystemAdmin: false,
+      canPin: false,
+      ...capOverrides,
+    },
+  });
+}
+
+describe('wave 5 review regression gates: domainPath preservation & personalLimitMinutesOf', () => {
+  const tid = '66b800000000000000000021';
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('rounds near-integer hours*60 values without snapping genuine fractional minutes', () => {
+    expect(personalLimitMinutesOf(null)).toBeNull();
+    expect(personalLimitMinutesOf(29 / 60)).toBe(29);
+    expect(personalLimitMinutesOf(7 / 60)).toBe(7);
+    expect(personalLimitMinutesOf(1 / 3)).toBe(20);
+    expect(personalLimitMinutesOf(1.5)).toBe(90);
+    expect(personalLimitMinutesOf(0.025)).toBe(1.5);
+  });
+
+  it('preserves /d/:domainId/ on ProblemMineCreateAction and course file helpers/rows', () => {
+    window.history.replaceState(null, '', '/d/cs2026/problem/mine');
+    render(<ProblemMineCreateAction allowed />);
+    expect(screen.getByRole('link', { name: '新建题目' })).toHaveAttribute('href', '/d/cs2026/problem/create');
+
+    cleanup();
+    window.history.replaceState(null, '', '/problem/mine');
+    render(<ProblemMineCreateAction allowed />);
+    expect(screen.getByRole('link', { name: '新建题目' })).toHaveAttribute('href', '/problem/create');
+
+    cleanup();
+    window.history.replaceState(null, '', '/d/cs2026/course/c1/edit');
+    expect(courseFileDownloadHref('c1', '第一讲 讲义.pptx')).toBe('/d/cs2026/course/c1/file/%E7%AC%AC%E4%B8%80%E8%AE%B2%20%E8%AE%B2%E4%B9%89.pptx');
+    expect(courseFileDownloadHref('c1', 'notes.pdf', 3)).toBe('/d/cs2026/course/c1/chapter/3/file/notes.pdf');
+    expect(courseFilePreviewHref('c1', 'slides.pptx', 3)).toBe('/d/cs2026/course/c1/chapter/3/file/slides.pptx?preview=1');
+
+    render(
+      <>
+        <CoursewareList
+          titleId="chapter-files"
+          title="本章课件"
+          courseId="c1"
+          chapterId={3}
+          files={[{ name: 'notes.pdf' }]}
+        />
+        <ul>
+          <CourseFileRow
+            name="raw.pdf"
+            downloadHref="/course/c1/file/raw.pdf"
+            previewHref="/course/c1/file/raw.pdf?preview=1"
+          />
+          <CourseFileRow
+            name="prefixed.pdf"
+            downloadHref="/d/other/course/c1/file/prefixed.pdf"
+          />
+        </ul>
+      </>,
+    );
+    expect(screen.getByRole('link', { name: '下载notes.pdf' })).toHaveAttribute('href', '/d/cs2026/course/c1/chapter/3/file/notes.pdf');
+    expect(screen.getByRole('link', { name: '下载raw.pdf' })).toHaveAttribute('href', '/d/cs2026/course/c1/file/raw.pdf');
+    expect(screen.getByRole('link', { name: '下载prefixed.pdf' })).toHaveAttribute('href', '/d/other/course/c1/file/prefixed.pdf');
+  });
+
+  it('preserves /d/:domainId/ on TeachWorkbenchPage, OverviewTab, AdvancedTab, and GradesTab links', async () => {
+    window.history.replaceState(null, '', `/d/cs2026/teach/exam/${tid}`);
+    const examPayload = makeTeachGatePayload();
+    const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/participants')) {
+        return new Response(
+          JSON.stringify({
+            participants: [
+              {
+                uid: 10,
+                uname: 'alice',
+                studentId: '2026001',
+                realName: '张小明',
+                groupIds: [],
+                attended: true,
+                startAt: null,
+                finalizedAt: null,
+                lastSubmitAt: null,
+                late: false,
+              },
+            ],
+            groups: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/scoreboard')) {
+        return new Response(
+          JSON.stringify({
+            rows: [
+              [
+                { type: 'rank', value: '#' },
+                { type: 'user', value: 'User' },
+                { type: 'total_score', value: 'Total' },
+                { type: 'problem', value: '1', raw: 101 },
+              ],
+              [
+                { type: 'rank', value: '1' },
+                { type: 'user', value: 'alice', raw: 10 },
+                { type: 'total_score', value: '100', score: 100 },
+                { type: 'record', value: '100', score: 100 },
+              ],
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/rapid-passes')) {
+        return new Response(JSON.stringify({ rule: { enabled: false, minutes: 8, minProblems: 4 }, revision: 0, signals: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <BootstrapProvider bootstrap={makeDomainGateBootstrap('teach_workbench.html', examPayload)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByRole('link', { name: '学生视角' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}`);
+    fireEvent.click(screen.getByRole('button', { name: '更多' }));
+    expect(screen.getByRole('menuitem', { name: '查看排行榜' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/scoreboard`);
+
+    expect(screen.getByRole('link', { name: '预览试卷' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}`);
+    expect(screen.getByRole('link', { name: '答疑与公告' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/clarification`);
+    expect(screen.getByRole('link', { name: '主观题阅卷' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/grading`);
+
+    cleanup();
+    const acmPayload = makeTeachGatePayload({ type: 'acm', rule: 'acm', setPurpose: null });
+    render(
+      <BootstrapProvider bootstrap={makeDomainGateBootstrap('teach_workbench.html', acmPayload)}>
+        <OverviewTab payload={acmPayload} onNavigateTab={vi.fn()} />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '排行榜' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/scoreboard`);
+    expect(screen.getByRole('link', { name: '参赛选手' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/users`);
+
+    cleanup();
+    const hwPayload = makeTeachGatePayload({
+      type: 'homework',
+      rule: 'homework',
+      setPurpose: null,
+      links: {
+        studentView: `/homework/${tid}`,
+        scoreboard: `/homework/${tid}/scoreboard`,
+        manage: `/homework/${tid}/manage`,
+        users: `/homework/${tid}/users`,
+        clarification: `/homework/${tid}/clarification`,
+        grading: null,
+        teams: null,
+        balloon: null,
+        print: null,
+        code: null,
+        files: `/homework/${tid}/file`,
+        redemption: null,
+      },
+    });
+    render(
+      <BootstrapProvider bootstrap={makeDomainGateBootstrap('teach_workbench.html', hwPayload)}>
+        <AdvancedTab payload={hwPayload} onNavigateTab={vi.fn()} />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: /参赛选手/ })).toHaveAttribute('href', `/d/cs2026/homework/${tid}/users`);
+    expect(screen.getByRole('link', { name: /答疑与公告/ })).toHaveAttribute('href', `/d/cs2026/homework/${tid}/clarification`);
+    expect(screen.getByRole('link', { name: /附件文件/ })).toHaveAttribute('href', `/d/cs2026/homework/${tid}/file`);
+
+    cleanup();
+    render(
+      <BootstrapProvider bootstrap={makeDomainGateBootstrap('teach_workbench.html', examPayload)}>
+        <GradesTab payload={examPayload} onNavigateTab={vi.fn()} />
+      </BootstrapProvider>,
+    );
+
+    const rescoreLink = await screen.findByRole('link', { name: '批量改分' });
+    expect(rescoreLink).toHaveAttribute('href', `/d/cs2026/contest/${tid}/manage`);
+    expect(screen.getByRole('link', { name: '查看排行榜' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/scoreboard`);
+    await waitFor(() => {
+      const studentLink = screen.getByRole('link', { name: /张小明/ });
+      expect(studentLink).toHaveAttribute('href', `/d/cs2026/teach/exam/${tid}?tab=records&uidOrName=10`);
+    });
   });
 });

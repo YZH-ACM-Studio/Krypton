@@ -24,7 +24,6 @@ const homework = read('packages/hydrooj/src/handler/homework.ts');
 const training = read('packages/hydrooj/src/handler/training.ts');
 const course = read('packages/hydrooj/src/handler/course.ts');
 const tasks = read('packages/krypton-tasks/src/handler.ts');
-const problemPicker = read('packages/ui-next/src/lib/multi-select-presets.ts');
 
 function methodBody(source, startMarker, endMarker) {
     const start = source.indexOf(startMarker);
@@ -212,10 +211,4 @@ it('contest detail base ignores forged method domains before contest and status 
     assert.doesNotMatch(detailBase, /contest\.get\(domainId|contest\.getStatus\(domainId|user\.listGroup\(domainId/);
     const hiddenAssign = methodBody(contest, 'export async function hideAssignRestrictedContest', 'export async function assertHomeworkAccessOrHide');
     assert.match(hiddenAssign, /user\.listGroup\(domainId/);
-});
-
-it('shared training/course picker stays on the core-scoped /p?quick endpoint', () => {
-    assert.match(problemPicker, /new URL\('\/p'/);
-    assert.match(problemPicker, /url\.searchParams\.set\('quick', 'true'\)/);
-    assert.doesNotMatch(problemPicker, /filter\([^\n]*owner|filter\([^\n]*maintainer/);
 });

@@ -505,7 +505,7 @@ function managementItems(tdoc: ContestDoc, contestUrl: string, canGradeSubjectiv
       icon: ClipboardCheck,
       show: canGradeSubjective,
     },
-    { key: 'balloon', label: '气球分发', href: `${contestUrl}/balloon`, icon: Trophy },
+    { key: 'balloon', label: '气球分发', href: `${contestUrl}/balloon`, icon: Trophy, show: !isExamRule(tdoc.rule) },
     { key: 'print', label: '打印服务', href: `${contestUrl}/print`, icon: Printer, show: !!tdoc.allowPrint },
     { key: 'scoreboard', label: '排行榜', href: `${contestUrl}/scoreboard`, icon: Trophy },
     { key: 'records', label: '全部提交', href: `/record?tid=${encodeURIComponent(contestId(tdoc))}`, icon: Send },

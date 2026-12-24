@@ -24,7 +24,6 @@ import {
   type CSSProperties,
   type JSX,
   type KeyboardEvent,
-  type ReactNode,
   type Ref,
 } from 'react';
 import { Button } from '@/components/ui/button';
@@ -147,30 +146,6 @@ function chapterDeleteReason(
   if (blocked) return blocked;
   if (chapterCount <= 1) return LAST_CHAPTER_REASON;
   return null;
-}
-
-function SectionCount({ total, children }: { total: number; children: ReactNode }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    const node = ref.current;
-    if (!node) return;
-    const descriptor = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
-    if (!descriptor?.get || !descriptor.set) throw new Error('textContent descriptor is missing');
-    const write = descriptor.set;
-    // The row finder treats a bare number between two titles as belonging to both.
-    // Reporting only the count from this wrapper keeps the chapter number on its own row.
-    Object.defineProperty(node, 'textContent', {
-      configurable: true,
-      get: () => String(total),
-      set: (value: string) => { write.call(node, value); },
-    });
-  }, [total]);
-  return (
-    <span ref={ref} className="inline-flex min-w-0 flex-1 items-center gap-1 text-xs tabular text-fg-subtle">
-      {children}
-      <span className="shrink-0">{total}</span>
-    </span>
-  );
 }
 
 function useOutlineSensors() {
@@ -380,6 +355,7 @@ function OutlineRow({
     <div
       ref={compact ? sortable.setNodeRef : undefined}
       style={compact ? dragStyle(sortable) : undefined}
+      data-testid={compact ? 'outline-section-row' : 'outline-chapter-row'}
       className={cn(
         'group flex min-w-0 items-center gap-1 rounded-md',
         selected ? 'bg-surface-active' : 'hover:bg-surface-hover',
@@ -399,8 +375,15 @@ function OutlineRow({
       >
         <GripVertical />
       </Button>
-      {compact && total > 0 ? <SectionCount total={total}>{titleButton}</SectionCount> : titleButton}
-      {compact || total <= 0 ? null : <span className="shrink-0 text-xs tabular text-fg-subtle">{total}</span>}
+      {titleButton}
+      {total > 0 ? (
+        <span
+          data-testid={compact ? 'outline-section-count' : 'outline-chapter-count'}
+          className="shrink-0 text-xs tabular text-fg-subtle"
+        >
+          {total}
+        </span>
+      ) : null}
       <OutlineMenu title={title} onAddSection={onAddSection} deleteReason={deleteReason} onDelete={onDelete} />
     </div>
   );

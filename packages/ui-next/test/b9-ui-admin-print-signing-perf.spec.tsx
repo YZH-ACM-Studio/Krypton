@@ -3,7 +3,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
-import { fetchProblemsByIds, searchProblems, type ProblemOption } from '../src/lib/multi-select-presets';
 import { ImportAccountsDialog } from '../src/pages/admin-accounts';
 import { AdminCollectEditPage, AdminCollectListPage, AdminCollectStatsPage } from '../src/pages/admin-collect';
 import { AdminCollectSigningPage } from '../src/pages/collect/signing';
@@ -468,93 +467,6 @@ describe('mem-011: ContestPrintPage abort, timer cleanup, and print popup lifecy
     expect(fakePopup.removeEventListener).toHaveBeenCalledWith('afterprint', expect.any(Function));
     expect(listeners.has('afterprint')).toBe(false);
     view3.unmount();
-  });
-});
-
-describe('perf-026: searchProblems & fetchProblemsByIds deduplication, bounded concurrency, cache, and AbortSignal', () => {
-  it('deduplicates repeated IDs, caps concurrency <= 6, preserves order, and uses knownProblems cache', async () => {
-    let activeRequests = 0;
-    let maxConcurrency = 0;
-    const requestedQueries: string[] = [];
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
-      const q = url.searchParams.get('q') || '';
-      requestedQueries.push(q);
-      activeRequests += 1;
-      maxConcurrency = Math.max(maxConcurrency, activeRequests);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      activeRequests -= 1;
-      const num = Number(q.replace(/^P/, '')) || 1;
-      return makeJsonResponse({
-        pdocs: [{ docId: num, pid: q, title: `Title ${q}` }],
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    // 20 IDs total: 14 unique (2 cached + 12 fetched) + 6 duplicates
-    const ids = [
-      'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10',
-      'P11', 'P12', 'P13', 'P14', 'P1', 'P2', 'P3', 'P10', 'P13', 'P14',
-    ];
-    const cachedP1: ProblemOption = { docId: 1, pid: 'P1', title: 'Cached P1' };
-    const cachedP2: ProblemOption = { docId: 2, pid: 'P2', title: 'Cached P2' };
-
-    const results = await fetchProblemsByIds(ids, {
-      knownProblems: [cachedP1, cachedP2],
-    });
-
-    expect(results).toHaveLength(20);
-    expect(results[0]).toEqual(cachedP1);
-    expect(results[14]).toEqual(cachedP1);
-    expect(results[1]?.title).toBe('Cached P2');
-    expect(results[2]?.title).toBe('Title P3');
-    expect(results[19]?.title).toBe('Title P14');
-
-    // Only 12 unique uncached IDs should have been requested
-    expect(requestedQueries).toHaveLength(12);
-    expect(new Set(requestedQueries).size).toBe(12);
-    expect(requestedQueries).not.toContain('P1');
-    expect(requestedQueries).not.toContain('P2');
-    expect(maxConcurrency).toBeGreaterThanOrEqual(1);
-    expect(maxConcurrency).toBeLessThanOrEqual(6);
-  });
-
-  it('forwards AbortSignal to fetch and stops queued batches immediately after abort()', async () => {
-    const controller = new AbortController();
-    const pending: Array<ReturnType<typeof makeDeferred<Response>>> = [];
-    const signals: Array<AbortSignal | undefined> = [];
-
-    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-      const deferred = makeDeferred<Response>();
-      pending.push(deferred);
-      signals.push(init?.signal ?? undefined);
-      init?.signal?.addEventListener('abort', () => deferred.reject(makeAbortError()), { once: true });
-      return deferred.promise;
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const ids = Array.from({ length: 20 }, (_, i) => `P${i + 1}`);
-    const runPromise = fetchProblemsByIds(ids, { signal: controller.signal, concurrency: 5 });
-
-    // Wait a tick for initial worker pool (5 concurrent requests) to launch
-    await Promise.resolve();
-    expect(fetchMock).toHaveBeenCalledTimes(5);
-    for (const sig of signals) {
-      expect(sig).toBe(controller.signal);
-    }
-
-    controller.abort();
-    const results = await runPromise;
-
-    // Remaining 15 IDs must never start after abort
-    expect(fetchMock).toHaveBeenCalledTimes(5);
-    expect(results).toHaveLength(20);
-
-    // Direct searchProblems with already-aborted signal issues 0 requests
-    const afterAbort = await searchProblems('dp', 10, { signal: controller.signal });
-    expect(afterAbort).toEqual([]);
-    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 });
 

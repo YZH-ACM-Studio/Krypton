@@ -23,7 +23,9 @@ import {
     copySigningDocument,
     openSigningAssetStream,
     ownSigningSubmission,
+    readCachedSigningPdf,
     readSigningAsset,
+    readSigningFontAsset,
     reopenStudentSigning,
     signingProgress,
     signingRequest,
@@ -165,6 +167,7 @@ class CollectSigningHandler extends Handler {
     @param('id', Types.ObjectId)
     async post(domainId: string, id: ObjectId) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
+        await this.limitRate('collect_sign', 60, 20);
         await assertNotBoundClient(this);
         try {
             this.response.body = await submitSignature(domainId, id, this.user, this.request.body.attemptId, this.request.body.signature, this.request.body.generation);
@@ -426,19 +429,25 @@ class SigningPreviewHandler extends SigningPrivateHandler {
         const request = await signingRequest(domainId, id);
         if (!request.signing) throw new CollectNotFoundError();
         const fields = parseSigningFields(fieldsValue(this.request.body.fields) || request.signing.fields, request.signing.pages);
-        const signature = cleanSignature(this.request.body.signature);
+        const rawSignature = this.request.body.signature;
+        const published = request.status !== 'draft' || !!request.publishedAt;
         this.response.type = 'application/pdf';
         this.response.addHeader('Cache-Control', 'private, no-store');
-        this.response.body = await withSigningWorker(async () =>
-            renderSignedPdf(
-                await readSigningAsset(request.signing.pdf),
-                await readSigningAsset(request.signing.font),
+        this.response.body = await withSigningWorker(async () => {
+            const signature = cleanSignature(rawSignature);
+            const [source, font] = await Promise.all([
+                published ? readCachedSigningPdf(request.signing.pdf) : readSigningAsset(request.signing.pdf),
+                readSigningFontAsset(request.signing.font),
+            ]);
+            return renderSignedPdf(
+                source,
+                font,
                 fields,
                 { studentId: '202600000001', realName: '签署示例' },
                 new Date(),
                 signature,
-            ),
-        );
+            );
+        });
     }
 }
 

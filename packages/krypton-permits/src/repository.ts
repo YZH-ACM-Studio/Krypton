@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { db, ObjectId } from 'hydrooj';
 import {
     AclMutationConflictError,
@@ -15,6 +16,35 @@ import type { AclServiceRepository, ProblemMaintainerMirror, ProblemWriteClaim }
 
 const TYPE_PROBLEM = 10;
 const documentColl = db.collection<any>('document');
+
+export interface AclPreloadContext {
+    domainId: string;
+    uid: number;
+    skipLegacyOwnedCheck: boolean;
+}
+
+const aclPreloadStorage = new AsyncLocalStorage<AclPreloadContext>();
+
+export function runWithAclPreloadContext<T>(context: AclPreloadContext, fn: () => Promise<T>): Promise<T> {
+    return aclPreloadStorage.run(context, fn);
+}
+
+let legacyOwnedIndexPromise: Promise<void> | null = null;
+
+export async function ensureLegacyOwnedProblemIndex(): Promise<void> {
+    legacyOwnedIndexPromise ||= (async () => {
+        await documentColl.createIndex(
+            { domainId: 1, docType: 1, owner: 1, authoringMode: 1 },
+            { name: 'problem_owner_authoring_mode' },
+        );
+    })();
+    try {
+        await legacyOwnedIndexPromise;
+    } catch (error) {
+        legacyOwnedIndexPromise = null;
+        throw error;
+    }
+}
 
 function canonicalPairFilter(pair: AclPair) {
     return { domainId: pair.domainId, pid: pair.pid, uid: pair.uid };
@@ -352,12 +382,19 @@ export class MongoAclRepository implements AclServiceRepository {
     }
 
     async listCanonicalForUser(domainId: string, uid: number): Promise<CanonicalPermit[]> {
-        const docs = await permitsColl.find({ domainId, uid, active: canonicalActiveFilter() }, this.options()).toArray();
+        const docs = await permitsColl
+            .find(
+                { domainId, uid, active: canonicalActiveFilter() },
+                { ...this.options(), projection: { _id: 0, domainId: 1, uid: 1, active: 1, role: 1, pid: 1 } },
+            )
+            .toArray();
         return docs.map(canonicalFromDoc);
     }
 
     async listFencesForUser(domainId: string, uid: number): Promise<AclMutationFence[]> {
-        const docs = await aclMutationFencesColl.find({ domainId, uid }, this.options()).toArray();
+        const docs = await aclMutationFencesColl
+            .find({ domainId, uid }, { ...this.options(), projection: { _id: 0, domainId: 1, uid: 1, pid: 1 } })
+            .toArray();
         return docs.map(fenceFromDoc);
     }
 
@@ -365,7 +402,7 @@ export class MongoAclRepository implements AclServiceRepository {
         const docs = await documentColl
             .find(
                 { domainId, docType: TYPE_PROBLEM, 'aclMutationLocks.uid': uid },
-                { ...this.options(), projection: { docId: 1, aclMutationLocks: 1 } },
+                { ...this.options(), projection: { _id: 0, docId: 1, aclMutationLocks: 1 } },
             )
             .toArray();
         return docs.flatMap((doc: any) =>
@@ -374,6 +411,10 @@ export class MongoAclRepository implements AclServiceRepository {
     }
 
     async hasLegacyOwnedProblem(domainId: string, uid: number): Promise<boolean> {
+        const preloadCtx = aclPreloadStorage.getStore();
+        if (preloadCtx && preloadCtx.skipLegacyOwnedCheck && preloadCtx.domainId === domainId && preloadCtx.uid === uid) {
+            return false;
+        }
         return !!(await documentColl.findOne(
             {
                 domainId,
@@ -381,7 +422,7 @@ export class MongoAclRepository implements AclServiceRepository {
                 owner: uid,
                 authoringMode: { $ne: 'managed' },
             },
-            { ...this.options(), projection: { _id: 1 } },
+            { ...this.options(), projection: { _id: 0, owner: 1 } },
         ));
     }
 

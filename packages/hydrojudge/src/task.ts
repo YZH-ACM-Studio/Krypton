@@ -1,4 +1,5 @@
-import { basename, join, relative } from 'path';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, join, relative } from 'path';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase } from '@hydrooj/common';
 import { sourceLanguageIds } from '@hydrooj/common/cases';
@@ -15,6 +16,23 @@ import { CopyIn, CopyInFile, get, PreparedFile, runQueued } from './sandbox';
 import { compilerText, Lock, md5 } from './utils';
 
 const logger = new Logger('judge');
+
+function makeSiblingTempPath(targetPath: string): string {
+    return join(dirname(targetPath), `.${basename(targetPath)}.tmp.${process.pid}.${randomUUID()}`);
+}
+
+async function atomicWriteFile(targetPath: string, content: string | Buffer): Promise<void> {
+    await fs.ensureDir(dirname(targetPath));
+    const tmpPath = makeSiblingTempPath(targetPath);
+    let moved = false;
+    try {
+        await fs.writeFile(tmpPath, content);
+        await fs.rename(tmpPath, targetPath);
+        moved = true;
+    } finally {
+        if (!moved) await fs.remove(tmpPath).catch(() => null);
+    }
+}
 
 export function usesConfigOnlyJudgeData(config: { type?: string; mode?: string } | null | undefined): boolean {
     if (!config || typeof config !== 'object') return false;
@@ -177,18 +195,42 @@ export class JudgeTask {
                 logger.info(`Getting problem data: ${this.session?.config.host || 'local'}/${source}`);
                 this.next({ message: { message: 'Syncing testdata, please wait...', params: [] } });
                 this.mainContext = trace.setSpan(context.active(), span);
-                await this.session.fetchFile(
-                    source,
-                    Object.fromEntries(files.filter((i) => filenames.includes(i.name)).map((i) => [i.name, join(filePath, i.name)])),
-                    this,
-                );
+                const targets = files.filter((i) => filenames.includes(i.name));
+                const staged: Array<{ name: string; tmpPath: string; finalPath: string; moved: boolean }> = [];
+                try {
+                    for (const item of targets) {
+                        const finalPath = join(filePath, item.name);
+                        await fs.ensureDir(dirname(finalPath));
+                        staged.push({
+                            name: item.name,
+                            tmpPath: makeSiblingTempPath(finalPath),
+                            finalPath,
+                            moved: false,
+                        });
+                    }
+                    await this.session.fetchFile(
+                        source,
+                        Object.fromEntries(staged.map((entry) => [entry.name, entry.tmpPath])),
+                        this,
+                    );
+                    for (const entry of staged) {
+                        await fs.rename(entry.tmpPath, entry.finalPath);
+                        entry.moved = true;
+                    }
+                } finally {
+                    await Promise.all(
+                        staged
+                            .filter((entry) => !entry.moved)
+                            .map((entry) => fs.remove(entry.tmpPath).catch(() => null)),
+                    );
+                }
             }
             if (allFilesToRemove.length || removedKeys.length || filenames.length) {
                 this.compileCache = {};
-                await fs.writeFile(join(filePath, 'etags'), JSON.stringify(version));
+                await atomicWriteFile(join(filePath, 'etags'), JSON.stringify(version));
             }
             this.etagsSnapshot = computeEtagsSnapshot(version);
-            await fs.writeFile(join(filePath, 'lastUsage'), Date.now().toString());
+            await atomicWriteFile(join(filePath, 'lastUsage'), Date.now().toString());
             return filePath;
         } catch (e) {
             span.recordException(e);
@@ -352,7 +394,15 @@ export class JudgeTask {
             // compiled checker should no longer need header file
             // delete this copyIn as it's shipped with hydrojudge and may disappear after upgrade
             delete newCopyIn['testlib.h'];
-            await get((result.copyIn[result._cacheable] as PreparedFile).fileId, loc);
+            const tmpLoc = makeSiblingTempPath(loc);
+            let movedLoc = false;
+            try {
+                await get((result.copyIn[result._cacheable] as PreparedFile).fileId, tmpLoc);
+                await fs.rename(tmpLoc, loc);
+                movedLoc = true;
+            } finally {
+                if (!movedLoc) await fs.remove(tmpLoc).catch(() => null);
+            }
             const cacheEntry = {
                 execute: result.execute,
                 copyIn: newCopyIn,
@@ -362,7 +412,7 @@ export class JudgeTask {
                 ...existingCache,
                 [cacheKey]: cacheEntry,
             };
-            await fs.writeFile(join(this.folder, 'etags'), JSON.stringify({ ...diskEtags, '*cache': mergedCache }));
+            await atomicWriteFile(join(this.folder, 'etags'), JSON.stringify({ ...diskEtags, '*cache': mergedCache }));
             this.compileCache[cacheKey] = {
                 ...cacheEntry,
                 [Symbol.asyncDispose]: () => Promise.resolve(null),

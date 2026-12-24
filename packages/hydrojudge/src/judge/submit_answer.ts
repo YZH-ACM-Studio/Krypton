@@ -7,17 +7,6 @@ import { Context, ContextSubTask } from './interface';
 
 function judgeCase(c: NormalizedCase) {
     return async (ctx: Context, ctxSubtask: ContextSubTask) => {
-        const chars = /[a-zA-Z0-9_.-]/;
-        const name =
-            ctx.config.filename && /^[a-zA-Z0-9-_#.]+$/.test(ctx.config.filename)
-                ? ctx.config.filename.replace('#', c.id.toString())
-                : await fs.readFile(c.input, 'utf-8').then((res) =>
-                      res
-                          .trim()
-                          .split('')
-                          .filter((i) => chars.test(i))
-                          .join(''),
-                  );
         let file = ctx.code;
         let status = STATUS.STATUS_ACCEPTED;
         let message: any = '';
@@ -29,6 +18,10 @@ function judgeCase(c: NormalizedCase) {
             },
         };
         if (ctx.config.subType === 'multi') {
+            const name =
+                ctx.config.filename && /^[a-zA-Z0-9-_#.]+$/.test(ctx.config.filename)
+                    ? ctx.config.filename.replace('#', c.id.toString())
+                    : (await fs.readFile(c.input, 'utf-8')).trim().replace(/[^a-zA-Z0-9_.-]+/g, '');
             const res = await runQueued(`/usr/bin/unzip -p foo.zip ${name}`, {
                 stdin: null,
                 copyIn: { 'foo.zip': ctx.code },

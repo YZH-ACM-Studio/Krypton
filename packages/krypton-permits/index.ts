@@ -20,7 +20,7 @@
  * call-site changes.
  */
 import { Logger } from '@hydrooj/utils';
-import type { Context } from 'hydrooj';
+import { type Context, PERM, PRIV } from 'hydrooj';
 import { registerCommands } from './src/cli';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
@@ -33,6 +33,7 @@ import {
     shouldSkipManagedContainerPreload,
     shouldSkipProblemAclPreload,
 } from './src/preload';
+import { ensureLegacyOwnedProblemIndex, runWithAclPreloadContext } from './src/repository';
 
 export * from './src/contributions';
 export { aclMutationFencesColl, contributionsColl, permitsColl, permitSourcesColl } from './src/db';
@@ -45,6 +46,7 @@ export async function apply(ctx: Context) {
     // Index drift is an authorization-integrity failure. Do not register a
     // partially functional plugin or let Cordis mark startup successful.
     await ensureIndexes();
+    await ensureLegacyOwnedProblemIndex();
 
     if (global.Hydro?.model) (global.Hydro.model as any).permits = publicPermitsModel;
 
@@ -65,10 +67,16 @@ export async function apply(ctx: Context) {
             return;
         }
         const domainId = h.domain?._id;
+        const skipLegacyOwnedCheck =
+            (typeof user?.hasPriv === 'function' && user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) ||
+            (typeof user?.hasPerm === 'function' && user.hasPerm(PERM.PERM_CREATE_PROBLEM));
         await preloadProblemAcl(
             user,
             domainId,
-            (loadedDomainId, uid) => permitsModel.loadAclForUser(loadedDomainId, uid),
+            (loadedDomainId, uid) =>
+                runWithAclPreloadContext({ domainId: loadedDomainId, uid, skipLegacyOwnedCheck }, () =>
+                    permitsModel.loadAclForUser(loadedDomainId, uid),
+                ),
             async (loadedDomainId, uid) => {
                 const pidNamespaces = (global.Hydro?.model as any)?.pidNamespaces;
                 if (typeof pidNamespaces?.loadAclForUser !== 'function') {

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { crc32 as zlibCrc32, deflateSync, inflateSync } from 'node:zlib';
 import fontkit from '@pdf-lib/fontkit';
 import { unzipSync } from 'fflate';
 import { degrees, PDFDocument, PDFName, PDFNumber, type PDFFont } from 'pdf-lib';
@@ -29,10 +29,20 @@ export async function withSigningWorker<T>(fn: () => Promise<T>): Promise<T> {
     }
 }
 
+let cachedSigningFontPromise: Promise<Buffer> | null = null;
+
 export async function signingFont(): Promise<Buffer> {
-    const bytes = await readFile(join(__dirname, '../assets/NotoSansSC-VF.ttf'));
-    if (sha256(bytes) !== FONT_SHA) throw new Error('Signing font checksum mismatch');
-    return bytes;
+    if (!cachedSigningFontPromise) {
+        cachedSigningFontPromise = (async () => {
+            const bytes = await readFile(join(__dirname, '../assets/NotoSansSC-VF.ttf'));
+            if (sha256(bytes) !== FONT_SHA) throw new Error('Signing font checksum mismatch');
+            return bytes;
+        })().catch((err) => {
+            cachedSigningFontPromise = null;
+            throw err;
+        });
+    }
+    return cachedSigningFontPromise;
 }
 
 export async function prepareSigningPdf(source: Buffer, ext: 'pdf' | 'docx') {
@@ -130,11 +140,21 @@ export async function prepareSigningPdf(source: Buffer, ext: 'pdf' | 'docx') {
     return { bytes, pages };
 }
 
-function crc32(bytes: Buffer) {
+const CRC32_TABLE = typeof zlibCrc32 === 'function' ? null : (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+        table[i] = c >>> 0;
+    }
+    return table;
+})();
+
+function crc32(bytes: Buffer): number {
+    if (typeof zlibCrc32 === 'function') return zlibCrc32(bytes) >>> 0;
     let crc = 0xffffffff;
-    for (const byte of bytes) {
-        crc ^= byte;
-        for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    for (let i = 0; i < bytes.length; i++) {
+        crc = CRC32_TABLE![(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
     }
     return (crc ^ 0xffffffff) >>> 0;
 }

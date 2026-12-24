@@ -7,7 +7,7 @@ import { CollectClosedError, CollectFileRejectedError, CollectForbiddenError, Co
 import { collectRequestLockKey, withCollectLock } from './lock';
 import { getRequest, resolveSigningAudience, studentMatchesAudience, userbindOrThrow, type CollectActor } from './model';
 import { sanitizeZipPart } from './name-format';
-import { cleanSignature, prepareSigningPdf, renderSignedPdf, sha256, signingFont, validateSigningTextLayout, withSigningWorker } from './signing-pdf';
+import { cleanSignature, FONT_SHA, prepareSigningPdf, renderSignedPdf, sha256, signingFont, validateSigningTextLayout, withSigningWorker } from './signing-pdf';
 import { assertSigningDocumentReady, parseSigningFields, signingFingerprint, signingRoundOpen } from './signing-protocol';
 import { collectKind, type CollectRequestDoc, type CollectSubmissionDoc } from './types';
 import type { SigningAsset, SigningDocument, SigningIdentity } from './signing-types';
@@ -21,6 +21,76 @@ export async function signingRequest(domainId: string, id: ObjectId | string) {
     return request;
 }
 const studentLock = (request: CollectRequestDoc, recordId: ObjectId) => `collect:${request.domainId}:${request._id}:student:${recordId}`;
+
+const MAX_SOURCE_PDF_CACHE_ENTRIES = 8;
+const MAX_SOURCE_PDF_CACHE_BYTES = 64 * 1024 * 1024;
+const sourcePdfCache = new Map<string, Buffer>();
+const inFlightSourcePdf = new Map<string, Promise<Buffer>>();
+let sourcePdfCacheBytes = 0;
+
+function sourcePdfCacheKey(asset: SigningAsset): string {
+    return `${asset.storagePath}\0${asset.sha256}\0${asset.size}`;
+}
+
+function getCachedSourcePdf(key: string): Buffer | undefined {
+    const cached = sourcePdfCache.get(key);
+    if (!cached) return undefined;
+    sourcePdfCache.delete(key);
+    sourcePdfCache.set(key, cached);
+    return cached;
+}
+
+function setCachedSourcePdf(key: string, bytes: Buffer): void {
+    if (bytes.length > MAX_SOURCE_PDF_CACHE_BYTES) return;
+    const prev = sourcePdfCache.get(key);
+    if (prev) {
+        sourcePdfCacheBytes -= prev.length;
+        sourcePdfCache.delete(key);
+    }
+    while ((sourcePdfCache.size >= MAX_SOURCE_PDF_CACHE_ENTRIES || sourcePdfCacheBytes + bytes.length > MAX_SOURCE_PDF_CACHE_BYTES) && sourcePdfCache.size > 0) {
+        const oldestKey = sourcePdfCache.keys().next().value as string;
+        const oldest = sourcePdfCache.get(oldestKey)!;
+        sourcePdfCache.delete(oldestKey);
+        sourcePdfCacheBytes -= oldest.length;
+    }
+    sourcePdfCache.set(key, bytes);
+    sourcePdfCacheBytes += bytes.length;
+}
+
+export function clearSigningSourcePdfCache(): void {
+    sourcePdfCache.clear();
+    sourcePdfCacheBytes = 0;
+}
+
+export function getSigningSourcePdfCacheStats(): { entries: number; bytes: number } {
+    return { entries: sourcePdfCache.size, bytes: sourcePdfCacheBytes };
+}
+
+export async function readCachedSigningPdf(asset: SigningAsset): Promise<Buffer> {
+    const key = sourcePdfCacheKey(asset);
+    const cached = getCachedSourcePdf(key);
+    if (cached) return cached;
+    const pending = inFlightSourcePdf.get(key);
+    if (pending) return pending;
+    const promise = readSigningAsset(asset).then((bytes) => {
+        setCachedSourcePdf(key, bytes);
+        return bytes;
+    });
+    inFlightSourcePdf.set(key, promise);
+    try {
+        return await promise;
+    } finally {
+        if (inFlightSourcePdf.get(key) === promise) inFlightSourcePdf.delete(key);
+    }
+}
+
+export async function readSigningFontAsset(asset: SigningAsset): Promise<Buffer> {
+    if (FONT_SHA && asset.sha256 === FONT_SHA) {
+        const local = await signingFont();
+        if (local.length === asset.size) return local;
+    }
+    return readSigningAsset(asset);
+}
 
 export async function readSigningAsset(asset: SigningAsset): Promise<Buffer> {
     if (!Number.isSafeInteger(asset.size) || asset.size < 0) throw new Error('Signing asset size mismatch');
@@ -162,13 +232,17 @@ export async function openSigningAssetStream(asset: SigningAsset): Promise<Reada
     return out;
 }
 
-async function putAsset(path: string, bytes: Buffer, uid: number): Promise<SigningAsset> {
-    const asset = { storagePath: path, sha256: sha256(bytes), size: bytes.length };
-    if (await StorageModel.getMeta(path)) await readSigningAsset(asset);
-    else {
-        await StorageModel.put(path, bytes, uid);
-        await readSigningAsset(asset);
+async function putAsset(path: string, bytes: Buffer, uid: number, precomputedSha256?: string): Promise<SigningAsset> {
+    const asset = { storagePath: path, sha256: precomputedSha256 || sha256(bytes), size: bytes.length };
+    const existing = await StorageModel.getMeta(path);
+    if (existing) {
+        if (existing.size !== asset.size) throw new Error('Signing asset size mismatch');
+        return asset;
     }
+    await StorageModel.put(path, bytes, uid);
+    const meta = await StorageModel.getMeta(path);
+    if (!meta) throw new Error(`Signing asset missing: ${path}`);
+    if (meta.size !== asset.size) throw new Error('Signing asset size mismatch');
     return asset;
 }
 
@@ -212,8 +286,9 @@ export async function uploadSigningSource(
             const prepared = await prepareSigningPdf(source, ext);
             const prefix = `collect/${domainId}/${id}/signing/source/${randomUUID()}`;
             const fontBytes = await signingFont();
+            const fontSha = FONT_SHA || sha256(fontBytes);
             const font = await withCollectLock('collect:signing:font', () =>
-                putAsset(`collect/signing-fonts/${sha256(fontBytes)}.ttf`, fontBytes, actor._id),
+                putAsset(`collect/signing-fonts/${fontSha}.ttf`, fontBytes, actor._id, fontSha),
             );
             const sourceAsset = await putAsset(`${prefix}.${ext}`, source, actor._id);
             const pdf = ext === 'pdf' ? sourceAsset : await putAsset(`${prefix}.pdf`, prepared.bytes, actor._id);
@@ -245,7 +320,7 @@ export async function copySigningDocument(domainId: string, id: ObjectId, actor:
 
 export async function validateSigningDocumentForAudience(document: SigningDocument, audience: Pick<SigningIdentity, 'studentId' | 'realName'>[]) {
     await withSigningWorker(async () => {
-        const [source, font] = await Promise.all([readSigningAsset(document.pdf), readSigningAsset(document.font)]);
+        const [source, font] = await Promise.all([readSigningAsset(document.pdf), readSigningFontAsset(document.font)]);
         await validateSigningTextLayout(source, font, document.fields, audience);
     });
 }
@@ -291,11 +366,45 @@ async function completedSigningResult(submission: CollectSubmissionDoc, attemptI
     return { signedAt: file.signing.signedAt, alreadySigned: true };
 }
 
-async function acceptedAttemptResult(submission: CollectSubmissionDoc, attemptId: string, png: unknown) {
+async function completedSigningResultGuarded(
+    request: CollectRequestDoc,
+    submission: CollectSubmissionDoc,
+    attemptId: string,
+    png: unknown,
+    acceptedFileId?: string,
+) {
+    const fileId = acceptedFileId || submission.currentFiles[0]?.fileId;
+    const file = fileId && await filesColl.findOne({ domainId: submission.domainId, requestId: submission.requestId, fileId });
+    if (!file?.signing || !submission.signing.acceptedFileIds?.includes(fileId)) throw new Error('Signed submission has no accepted file');
+    if (file.signing.attemptId === attemptId && png) {
+        const lockKey = submission.studentRecordId
+            ? studentLock(request, submission.studentRecordId)
+            : `collect:${request.domainId}:${request._id}:uid:${submission.uid}`;
+        await withCollectLock(lockKey, () =>
+            withSigningWorker(async () => {
+                if (sha256(cleanSignature(png)) !== file.signing.inputHash) {
+                    throw new CollectFileRejectedError('同一签署请求不能更换笔迹');
+                }
+            }),
+        );
+    }
+    return { signedAt: file.signing.signedAt, alreadySigned: true };
+}
+
+async function findAcceptedAttemptFileId(submission: CollectSubmissionDoc, attemptId: string): Promise<string | null> {
     if (!submission.signing.acceptedFileIds?.length) return null;
-    const file = await filesColl.findOne({ domainId: submission.domainId, requestId: submission.requestId,
-        fileId: { $in: submission.signing.acceptedFileIds }, 'signing.attemptId': attemptId });
-    return file ? completedSigningResult(submission, attemptId, png, file.fileId) : null;
+    const file = await filesColl.findOne({
+        domainId: submission.domainId,
+        requestId: submission.requestId,
+        fileId: { $in: submission.signing.acceptedFileIds },
+        'signing.attemptId': attemptId,
+    });
+    return file ? file.fileId : null;
+}
+
+async function acceptedAttemptResult(submission: CollectSubmissionDoc, attemptId: string, png: unknown) {
+    const fileId = await findAcceptedAttemptFileId(submission, attemptId);
+    return fileId ? completedSigningResult(submission, attemptId, png, fileId) : null;
 }
 
 export async function submitSignature(domainId: string, id: ObjectId, actor: CollectActor, attemptId: unknown, png: unknown, generation: unknown) {
@@ -303,9 +412,11 @@ export async function submitSignature(domainId: string, id: ObjectId, actor: Col
     const request = await signingRequest(domainId, id);
     if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || canViewCollect(actor, request)) throw new CollectForbiddenError('管理员和协作者不能提交正式签名');
     const existing = await ownSigningSubmission(request, actor._id);
-    const accepted = existing?.signing && await acceptedAttemptResult(existing, attemptId, png);
-    if (accepted) return accepted;
-    if (existing?.signing && !signingRoundOpen(existing.signing)) return completedSigningResult(existing, attemptId, png);
+    if (existing?.signing) {
+        const acceptedFileId = await findAcceptedAttemptFileId(existing, attemptId);
+        if (acceptedFileId) return completedSigningResultGuarded(request, existing, attemptId, png, acceptedFileId);
+        if (!signingRoundOpen(existing.signing)) return completedSigningResultGuarded(request, existing, attemptId, png);
+    }
     const identity = await signingStudent(request, actor);
     return withCollectLock(studentLock(request, identity.studentRecordId), async () =>
         withSigningWorker(async () => {
@@ -379,8 +490,8 @@ export async function submitSignature(domainId: string, id: ObjectId, actor: Col
             if (meta && attempt.outputHash) bytes = await readSigningAsset({ storagePath: path, sha256: attempt.outputHash, size: meta.size });
             else {
                 const [source, font] = await Promise.all([
-                    readSigningAsset(currentRequest.signing.pdf),
-                    readSigningAsset(currentRequest.signing.font),
+                    readCachedSigningPdf(currentRequest.signing.pdf),
+                    readSigningFontAsset(currentRequest.signing.font),
                 ]);
                 bytes = await renderSignedPdf(source, font, currentRequest.signing.fields, attempt.identity, attempt.signedAt, signature);
                 const hash = sha256(bytes);
@@ -393,7 +504,7 @@ export async function submitSignature(domainId: string, id: ObjectId, actor: Col
                     if (persisted.modifiedCount !== 1) throw new CollectRevisionConflictError();
                     attempt.outputHash = hash;
                 }
-                await putAsset(path, bytes, actor._id);
+                await putAsset(path, bytes, actor._id, hash);
             }
             if (file && (file.sha256 !== attempt.outputHash || file.signing?.attemptId !== attemptId || file.signing?.inputHash !== inputHash)) { throw new Error('Signing file metadata conflict'); }
             if (!file) {

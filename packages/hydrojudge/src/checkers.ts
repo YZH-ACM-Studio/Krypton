@@ -30,11 +30,11 @@ type Checker = (config: CheckConfig) => Promise<{
 }>;
 
 function parseDiffMsg(msg: string) {
-    msg = msg.trim();
+    if (!msg.trim()) return '';
+    const trimmed = msg.replace(/\r?\n$/, '');
     try {
-        if (!msg) return '';
-        if (!msg.startsWith('L=')) throw new Error();
-        const [meta, u, t] = msg.split('\n');
+        if (!trimmed.startsWith('L=')) throw new Error();
+        const [meta, u, t] = trimmed.split('\n');
         const lline = meta.split('L=')[1];
         if (lline?.trim() === 'EOF') {
             const next = u.split('EOF on ')[1].split(' ')[0];
@@ -65,45 +65,130 @@ function parseDiffMsg(msg: string) {
 
 const compareSh = `#!/bin/bash
 set -e
-process_file() {
-  cat $1 | awk '
-    {sub(/\\r+$/,"")}
-    /^$/{n=n RS};
-    /./{
-      printf "%s",n; n="";
-      for (i=length; i>0; i--) {
-        c = substr($0, i, 1);
-        if (c != " " && c != "\\t" && c != "\\r") break
-      }
-      if (i == 0) print ""
-      else print substr($0, 1, i);
-    }' >$2
+exec awk -v mode="$1" '
+function emit_diff(lno, ul, al,    lu, la, minl, off, blk, pos, s, e1, e2, su, sa) {
+    print "L=" lno
+    lu = length(ul)
+    la = length(al)
+    if (lu <= 1024 && la <= 1024) {
+        print ul
+        print al
+        return
+    }
+    minl = (lu < la ? lu : la)
+    off = 1
+    blk = 4096
+    while (off + blk - 1 <= minl && substr(ul, off, blk) == substr(al, off, blk)) {
+        off += blk
+    }
+    pos = off
+    while (pos <= minl && substr(ul, pos, 1) == substr(al, pos, 1)) {
+        pos++
+    }
+    s = pos
+    while (s > 1 && pos - s < 8 && substr(ul, s - 1, 1) != " " && substr(al, s - 1, 1) != " ") {
+        s--
+    }
+    if (pos <= minl) {
+        su = substr(ul, s, 64)
+        sa = substr(al, s, 64)
+        e1 = index(substr(su, pos - s + 1), " ")
+        e2 = index(substr(sa, pos - s + 1), " ")
+        if (e1 > 0) su = substr(su, 1, pos - s + e1 - 1)
+        if (e2 > 0) sa = substr(sa, 1, pos - s + e2 - 1)
+        if (su == sa) {
+            su = substr(ul, s, 64)
+            sa = substr(al, s, 64)
+        }
+    } else {
+        su = substr(ul, s, 128)
+        sa = substr(al, s, 128)
+    }
+    print su
+    print sa
 }
-if [ "$1" = "BZ" ]; then
-  process_file usrout usrout.processed
-  process_file answer answer.processed
-else
-  cat usrout | awk '{sub(/\\r+$/, ""); print $0;}' >usrout.processed
-  cat answer | awk '{sub(/\\r+$/, ""); print $0;}' >answer.processed
-fi
-usrsize=$(wc -c < usrout.processed)
-stdsize=$(wc -c < answer.processed)
-if [ "$usrsize" -gt "$stdsize" ]; then
-  echo " (EOF)${' '.repeat(64)}" >>answer.processed
-elif [ "$usrsize" -lt "$stdsize" ]; then
-  echo " (EOF)${' '.repeat(64)}" >>usrout.processed
-fi
-result=$(cmp usrout.processed answer.processed || true)
-linenum=$(echo "$result" | awk '{print $NF}')
-if [ -n "$linenum" ]; then
-  echo "L=$linenum"
-  awk "NR==$linenum" usrout.processed
-  awk "NR==$linenum" answer.processed
-elif [ -n "$result" ]; then
-  # cmp: EOF on [filename] which is empty
-  echo "L=EOF"
-  echo "$result"
-fi
+
+function read_bz(file, out,    r, line, blanks) {
+    blanks = 0
+    while ((r = (getline line < file)) > 0) {
+        sub(/[ \\t\\r]+$/, "", line)
+        if (line == "") {
+            blanks++
+        } else {
+            out["eof"] = 0
+            out["blanks"] = blanks
+            out["text"] = line
+            return 1
+        }
+    }
+    if (r < 0) return -1
+    out["eof"] = 1
+    out["blanks"] = 0
+    out["text"] = ""
+    return 0
+}
+
+BEGIN {
+    ufile = "usrout"
+    afile = "answer"
+    line_no = 0
+    if (mode == "BZ") {
+        while (1) {
+            ur = read_bz(ufile, u)
+            ar = read_bz(afile, a)
+            if (ur < 0 || ar < 0) exit 2
+            if (u["eof"] && a["eof"]) exit 0
+            if (u["eof"]) {
+                print "L=EOF"
+                print "cmp: EOF on usrout.processed"
+                exit 0
+            }
+            if (a["eof"]) {
+                print "L=EOF"
+                print "cmp: EOF on answer.processed"
+                exit 0
+            }
+            if (u["blanks"] != a["blanks"]) {
+                if (u["blanks"] < a["blanks"]) {
+                    emit_diff(line_no + u["blanks"] + 1, u["text"], "")
+                } else {
+                    emit_diff(line_no + a["blanks"] + 1, "", a["text"])
+                }
+                exit 0
+            }
+            line_no += u["blanks"] + 1
+            if (u["text"] != a["text"]) {
+                emit_diff(line_no, u["text"], a["text"])
+                exit 0
+            }
+        }
+    } else {
+        while (1) {
+            ur = (getline ul < ufile)
+            ar = (getline al < afile)
+            if (ur < 0 || ar < 0) exit 2
+            if (ur == 0 && ar == 0) exit 0
+            if (ur == 0) {
+                print "L=EOF"
+                print "cmp: EOF on usrout.processed"
+                exit 0
+            }
+            if (ar == 0) {
+                print "L=EOF"
+                print "cmp: EOF on answer.processed"
+                exit 0
+            }
+            line_no++
+            sub(/\\r+$/, "", ul)
+            sub(/\\r+$/, "", al)
+            if (ul != al) {
+                emit_diff(line_no, ul, al)
+                exit 0
+            }
+        }
+    }
+}
+'
 `;
 
 const getDefaultChecker = (strict: boolean) => async (config: CheckConfig) => {

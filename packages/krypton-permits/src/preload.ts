@@ -24,13 +24,30 @@ const SKIP_PRELOAD_EXACT_PATHS = new Set([
 
 const SKIP_PRELOAD_PREFIXES = ['/api/vigil/', '/paper/', '/api/scores/'];
 
-const SKIP_MANAGED_CONTAINER_EXACT_PATHS = new Set([
-    '/ranking',
-    '/rankboard',
-    '/userbind',
+const LOAD_MANAGED_CONTAINER_EXACT_PATHS = new Set([
+    '/p',
+    '/problem',
+    '/problem-contributions',
+    '/api/problem',
+    '/api/mindmap',
+    '/mindmap',
+    '/discuss',
+    '/teach',
+    '/permits',
 ]);
 
-const SKIP_MANAGED_CONTAINER_PREFIXES = ['/rankboard/', '/userbind/', '/user/'];
+const LOAD_MANAGED_CONTAINER_PREFIXES = [
+    '/p/',
+    '/problem/',
+    '/problem-contributions/',
+    '/api/problem/',
+    '/api/mindmap/',
+    '/mindmap/',
+    '/discuss/',
+    '/teach/',
+    '/teach-api/',
+    '/permits/',
+];
 
 function stripDomainPrefix(path: string): string {
     const match = /^\/d\/[^/]+(\/.*)?$/.exec(path);
@@ -55,16 +72,23 @@ export function shouldSkipProblemAclPreload(rawPath: string | undefined): boolea
 }
 
 /**
- * Explicit allowlist of AppShell routes that still preload permits and PID
- * namespace ACLs for SSR `canBrowseProblemBank(user)` (or resolve individual
- * problems lazily via `getListViewableAuthorized`), while skipping the
- * full-domain managed-container scan at request entry.
+ * Opt-in gate for full-domain managed-container preloading.
+ *
+ * Only routes that directly read `user._managedContainerPids` via
+ * `ProblemModel.canViewBy` (problem detail/bank, discussions, mindmap,
+ * teacher bank, permits) opt in to eager preloading. All other routes
+ * (`/record`, `/contest`, `/announce`, `/ranking`, `/tasks`, `/collect`,
+ * `/exam-mode`, `/user/*`, `/`, etc.) either never read `_managedContainerPids`
+ * or resolve individual problems lazily through `getViewableAuthorized` /
+ * `getListViewableAuthorized`.
  */
 export function shouldSkipManagedContainerPreload(rawPath: string | undefined): boolean {
     if (!rawPath) return false;
     const path = stripDomainPrefix(rawPath.split('?')[0] || '');
-    if (SKIP_MANAGED_CONTAINER_EXACT_PATHS.has(path)) return true;
-    return SKIP_MANAGED_CONTAINER_PREFIXES.some((prefix) => path.startsWith(prefix));
+    if (!path) return false;
+    if (LOAD_MANAGED_CONTAINER_EXACT_PATHS.has(path)) return false;
+    if (LOAD_MANAGED_CONTAINER_PREFIXES.some((prefix) => path.startsWith(prefix))) return false;
+    return true;
 }
 
 export function resetProblemAcl(user: any): void {

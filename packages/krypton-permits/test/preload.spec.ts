@@ -377,8 +377,19 @@ describe('problem ACL preload', () => {
         expect([...user._managedContainerPids]).to.deep.equal([]);
     });
 
-    it('skips managed-container preload only on designated AppShell routes while keeping problem routes full', () => {
+    it('opts in managed-container preload only on problem/discussion/mindmap/teach/permits routes and skips non-bank routes', () => {
         for (const path of [
+            '/',
+            '/d/schoolA',
+            '/d/schoolA/',
+            '/record',
+            '/record/66a72f000000000000000001',
+            '/d/schoolA/record',
+            '/contest',
+            '/contest/1',
+            '/d/schoolA/contest/1',
+            '/announce',
+            '/announce/1',
             '/ranking',
             '/ranking?board=rp&page=2',
             '/d/schoolA/ranking',
@@ -389,6 +400,11 @@ describe('problem ACL preload', () => {
             '/rankboard/gallery',
             '/rankboard/66a72f000000000000000001',
             '/d/schoolA/rankboard/66a72f000000000000000001?tab=awards',
+            '/tasks',
+            '/tasks/1',
+            '/collect',
+            '/collect/66a72f000000000000000001/sign',
+            '/exam-mode/66a72f000000000000000001/problem/1001',
             '/userbind',
             '/d/schoolA/userbind',
             '/userbind/applications',
@@ -402,28 +418,35 @@ describe('problem ACL preload', () => {
             '/d/schoolA/user/5/external-rating',
             '/user/sudo',
             '/user/delete',
+            '/user',
+            '/user-groups',
+            '/user-groups/123',
+            '/ranking-extra',
+            '/ranking/extra',
+            '/rankboard-extra',
+            '/userbind-extra',
         ]) {
             expect(shouldSkipManagedContainerPreload(path), path).to.equal(true);
         }
         for (const path of [
             undefined,
             '',
-            '/',
-            '/d/schoolA',
-            '/d/schoolA/',
+            '/p',
             '/p/1001',
             '/d/schoolA/p/1001',
+            '/problem/random',
+            '/problem-contributions/bulk',
             '/api/problem',
+            '/api/problem/1001',
             '/api/mindmap/problems',
+            '/mindmap',
+            '/mindmap/123/edit',
+            '/discuss',
+            '/discuss/66a72f000000000000000001',
+            '/d/schoolA/discuss/problem/1001',
             '/teach/problems',
-            '/contest/1',
-            '/ranking-extra',
-            '/ranking/extra',
-            '/rankboard-extra',
-            '/userbind-extra',
-            '/user',
-            '/user-groups',
-            '/user-groups/123',
+            '/teach-api/bank',
+            '/permits/inbox',
         ]) {
             expect(shouldSkipManagedContainerPreload(path), String(path)).to.equal(false);
         }

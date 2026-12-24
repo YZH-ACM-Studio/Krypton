@@ -29,13 +29,20 @@ class LegacyModeHandler extends Handler {
   }
 }
 
+const MAX_MARKDOWN_LENGTH = 64 * 1024;
+const MAX_MARKDOWN_DOLLARS = 400;
+
+function assertSafeMarkdownInput(text: unknown, field = 'text'): asserts text is string {
+  if (typeof text !== 'string' || text.length > MAX_MARKDOWN_LENGTH) throw new ValidationError(field);
+  if ((text.match(/\$/g)?.length ?? 0) > MAX_MARKDOWN_DOLLARS) throw new ValidationError(field);
+}
+
 class MarkdownHandler extends Handler {
   noCheckPermView = true;
 
   async post({ text, inline = false }) {
     await this.limitRate('markdown_render', 60, 60);
-    if (typeof text !== 'string' || text.length > 64 * 1024) throw new ValidationError('text');
-    if ((text.match(/\$/g)?.length ?? 0) > 400) throw new ValidationError('text');
+    assertSafeMarkdownInput(text, 'text');
     const useInline = Boolean(inline);
     this.response.body = useInline ? markdown.renderInline(text) : markdown.render(text);
     this.response.type = 'text/html';
@@ -128,6 +135,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   ctx.Route('markdown', '/markdown', MarkdownHandler);
   ctx.on('handler/after/DiscussionRaw', async (that) => {
     if (that.args.render && that.response.type === 'text/markdown') {
+      await that.limitRate('markdown_render', 60, 60);
+      assertSafeMarkdownInput(that.response.body, 'text');
       that.response.type = 'text/html';
       that.response.body = await markdown.render(that.response.body);
     }

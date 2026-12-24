@@ -14,7 +14,10 @@ async function authorize(handler: Handler): Promise<string> {
     handler.checkPriv(PRIV.PRIV_USER_PROFILE);
     if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) handler.checkPerm(PERM.PERM_CREATE_PROBLEM);
     const domainId = teachDomainId(handler);
-    await problem.refreshProblemAcl(actor, domainId);
+    await problem.refreshProblemAcl(actor, domainId, {
+        includeManagedContainers: false,
+        preserveLoadedManagedContainers: true,
+    });
     problem.assertProblemAclDomain(actor, domainId);
     if (!problem.canBrowseProblemBank(actor)) handler.checkPerm(PERM.PERM_VIEW_PROBLEM_BANK);
     return domainId;

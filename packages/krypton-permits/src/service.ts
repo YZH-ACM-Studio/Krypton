@@ -423,7 +423,7 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         await repairErroredProblemWriteClaim(domainId, pid, requestId);
     }
 
-    async function resumeFencesForProblem(domainId: string, pid: number): Promise<void> {
+    async function resumeFencesForProblem(domainId: string, pid: number): Promise<number> {
         const [fences, locks] = await Promise.all([
             repo.listFencesForProblem(domainId, pid),
             repo.listProblemAclMutationLocksForProblem(domainId, pid),
@@ -433,6 +433,7 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         for (const pair of [...pairs.values()].sort((a, b) => a.uid - b.uid)) {
             await resumeMarkersForPair(pair);
         }
+        return pairs.size;
     }
 
     async function prepareProblemWriteClaim(domainId: string, pid: number): Promise<void> {
@@ -443,13 +444,15 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         if (claim) {
             throw new Error(`problem ${domainId}/${pid} already has ${claim.state} write claim ${claim.requestId}`);
         }
-        await resumeFencesForProblem(domainId, pid);
-        const [fencesLeft, locksLeft] = await Promise.all([
-            repo.listFencesForProblem(domainId, pid),
-            repo.listProblemAclMutationLocksForProblem(domainId, pid),
-        ]);
-        if (fencesLeft.length || locksLeft.length) {
-            throw new Error(`ACL markers remain before problem write claim for ${domainId}/${pid}`);
+        const resumedCount = await resumeFencesForProblem(domainId, pid);
+        if (resumedCount > 0) {
+            const [fencesLeft, locksLeft] = await Promise.all([
+                repo.listFencesForProblem(domainId, pid),
+                repo.listProblemAclMutationLocksForProblem(domainId, pid),
+            ]);
+            if (fencesLeft.length || locksLeft.length) {
+                throw new Error(`ACL markers remain before problem write claim for ${domainId}/${pid}`);
+            }
         }
     }
 

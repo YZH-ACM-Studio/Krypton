@@ -28,7 +28,11 @@ import {
     runAuditedExamNetworkMutation,
     targetAssignmentAuditFacts,
 } from '../model/exam-network-audit';
-import { ExamNetworkPolicyError, suggestedExamNetworkPolicy } from '../model/exam-network-policy';
+import {
+    ExamNetworkPolicyError,
+    suggestedExamNetworkPolicy,
+    validateExamNetworkPolicyResolution,
+} from '../model/exam-network-policy';
 
 function auditContext(handler: ExamNetworkBaseHandler): ExamNetworkAuditContext {
     return {
@@ -350,24 +354,75 @@ class ExamPolicyTemplateDetailHandler extends ExamNetworkBaseHandler {
     @param('templateId', Types.ObjectId)
     @param('action', Types.Range(['saveDraft', 'publish', 'archive']))
     @param('expectedRevision', Types.PositiveInt)
-    @serializedExamEventWrite
     async post(_args: unknown, eventId: ObjectId, templateId: ObjectId, action: 'saveDraft' | 'publish' | 'archive', expectedRevision: number) {
         const domainId = String(this.domain._id);
+        if (action !== 'publish') {
+            await withExamEventBoundary(domainId, eventId, async () => {
+                const event = await this.loadEvent(eventId);
+                this.assertEventWritable(event);
+                const current = await this.loadTemplateForEvent(event, templateId);
+                const body = bodyObject(this);
+                try {
+                    if (action !== 'saveDraft' && ['name', 'policy', 'collaboratorUids'].some((field) => Object.hasOwn(body, field))) {
+                        throw new ExamNetworkConfigError('unexpected_fields');
+                    }
+                    const collaborators = optionalCollaborators(body.collaboratorUids);
+                    if (collaborators) await assertExamEventCollaborators(domainId, event.schoolId, current.ownerUid, collaborators);
+                    if (Object.hasOwn(body, 'name') && typeof body.name !== 'string') throw new ExamNetworkConfigError('invalid_name');
+                    const targetRevision = expectedRevision + 1;
+                    const result = await runAuditedExamNetworkMutation(
+                        auditContext(this),
+                        `policy-template.${action}`,
+                        {
+                            eventId,
+                            entityKind: 'policyTemplate',
+                            entityId: templateId,
+                            auditRef: templateAuditRef(templateId, targetRevision),
+                            expectedRevision,
+                            observedRevision: current.revision,
+                            targetRevision,
+                            fingerprint: current.draft.fingerprint,
+                        },
+                        async () => {
+                            if (action === 'archive') {
+                                return examNetworkConfigService.archiveTemplate({
+                                    domainId,
+                                    templateId,
+                                    expectedRevision,
+                                    actorUid: this.user._id,
+                                });
+                            }
+                            return examNetworkConfigService.saveTemplateDraft({
+                                domainId,
+                                templateId,
+                                expectedRevision,
+                                actorUid: this.user._id,
+                                ...(Object.hasOwn(body, 'name') ? { name: body.name as string } : {}),
+                                ...(Object.hasOwn(body, 'policy') ? { policy: body.policy } : {}),
+                                ...(collaborators !== undefined ? { collaboratorUids: collaborators } : {}),
+                            });
+                        },
+                        (template) => policyTemplateAuditFacts(action, template),
+                    );
+                    this.response.body = { template: serializeTemplate(result) };
+                } catch (error) {
+                    translateExamNetworkError(error);
+                }
+            });
+            return;
+        }
         const event = await this.loadEvent(eventId);
         this.assertEventWritable(event);
         const current = await this.loadTemplateForEvent(event, templateId);
         const body = bodyObject(this);
         try {
-            if (action !== 'saveDraft' && ['name', 'policy', 'collaboratorUids'].some((field) => Object.hasOwn(body, field))) {
+            if (['name', 'policy', 'collaboratorUids'].some((field) => Object.hasOwn(body, field))) {
                 throw new ExamNetworkConfigError('unexpected_fields');
             }
-            const collaborators = optionalCollaborators(body.collaboratorUids);
-            if (collaborators) await assertExamEventCollaborators(domainId, event.schoolId, current.ownerUid, collaborators);
-            if (Object.hasOwn(body, 'name') && typeof body.name !== 'string') throw new ExamNetworkConfigError('invalid_name');
             const targetRevision = expectedRevision + 1;
             const result = await runAuditedExamNetworkMutation(
                 auditContext(this),
-                `policy-template.${action}`,
+                'policy-template.publish',
                 {
                     eventId,
                     entityKind: 'policyTemplate',
@@ -379,8 +434,19 @@ class ExamPolicyTemplateDetailHandler extends ExamNetworkBaseHandler {
                     fingerprint: current.draft.fingerprint,
                 },
                 async () => {
-                    if (action === 'publish') {
-                        const controlPlane = await requireExamNetworkControlPlaneResolver()();
+                    if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
+                    if (current.revision !== expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
+                    // Resolve control plane & DNS outside the per-event write mutex.
+                    const controlPlane = await requireExamNetworkControlPlaneResolver()();
+                    await validateExamNetworkPolicyResolution(current.draft.policy, resolveHost, controlPlane);
+                    return withExamEventBoundary(domainId, eventId, async () => {
+                        const latestEvent = await this.loadEvent(eventId);
+                        this.assertEventWritable(latestEvent);
+                        const latestTemplate = await this.loadTemplateForEvent(latestEvent, templateId);
+                        if (latestTemplate.status === 'archived') throw new ExamNetworkConfigError('template_archived');
+                        if (latestTemplate.revision !== expectedRevision || latestTemplate.draft.fingerprint !== current.draft.fingerprint) {
+                            throw new ExamNetworkConfigError('revision_conflict');
+                        }
                         return examNetworkConfigService.publishTemplate({
                             domainId,
                             templateId,
@@ -388,27 +454,11 @@ class ExamPolicyTemplateDetailHandler extends ExamNetworkBaseHandler {
                             actorUid: this.user._id,
                             resolveHost,
                             controlPlane,
+                            validatedDraftFingerprint: current.draft.fingerprint,
                         });
-                    }
-                    if (action === 'archive') {
-                        return examNetworkConfigService.archiveTemplate({
-                            domainId,
-                            templateId,
-                            expectedRevision,
-                            actorUid: this.user._id,
-                        });
-                    }
-                    return examNetworkConfigService.saveTemplateDraft({
-                        domainId,
-                        templateId,
-                        expectedRevision,
-                        actorUid: this.user._id,
-                        ...(Object.hasOwn(body, 'name') ? { name: body.name as string } : {}),
-                        ...(Object.hasOwn(body, 'policy') ? { policy: body.policy } : {}),
-                        ...(collaborators !== undefined ? { collaboratorUids: collaborators } : {}),
                     });
                 },
-                (template) => policyTemplateAuditFacts(action, template),
+                (template) => policyTemplateAuditFacts('publish', template),
             );
             this.response.body = { template: serializeTemplate(result) };
         } catch (error) {
@@ -437,14 +487,14 @@ class ExamTargetAssignmentHandler extends ExamNetworkBaseHandler {
     @param('eventId', Types.ObjectId)
     @param('action', Types.Range(['saveDraft', 'preview', 'publish']))
     @param('expectedRevision', Types.UnsignedInt)
-    @serializedExamEventWrite
     async post(_args: unknown, eventId: ObjectId, action: 'saveDraft' | 'preview' | 'publish', expectedRevision: number) {
-        const event = await this.loadEvent(eventId);
-        this.assertEventWritable(event);
-        const body = bodyObject(this);
-        const domainId = event.domainId;
-        try {
-            if (action === 'preview') {
+        if (action === 'preview') {
+            // Pure-read preview must not hold the per-event write boundary.
+            const event = await this.loadEvent(eventId);
+            this.assertEventWritable(event);
+            bodyObject(this);
+            const domainId = event.domainId;
+            try {
                 // Selecting a historical snapshot only advances the event configuration.
                 const [preview, config] = await Promise.all([
                     examNetworkConfigService.previewTargets({
@@ -458,15 +508,64 @@ class ExamTargetAssignmentHandler extends ExamNetworkBaseHandler {
                 ]);
                 this.response.body = { preview, configRevision: config?.revision ?? 0 };
                 return;
+            } catch (error) {
+                translateExamNetworkError(error);
             }
+        }
+        if (action === 'saveDraft') {
+            await withExamEventBoundary(String(this.domain._id), eventId, async () => {
+                const event = await this.loadEvent(eventId);
+                this.assertEventWritable(event);
+                const body = bodyObject(this);
+                const domainId = event.domainId;
+                try {
+                    const current = await examNetworkConfigService.getAssignment(domainId, eventId);
+                    const assignmentId = current?._id || new ObjectId();
+                    const targetRevision = expectedRevision + 1;
+                    const result = await runAuditedExamNetworkMutation(
+                        auditContext(this),
+                        'target-assignment.saveDraft',
+                        {
+                            eventId,
+                            entityKind: 'targetAssignment',
+                            entityId: assignmentId,
+                            auditRef: assignmentAuditRef(assignmentId, targetRevision),
+                            expectedRevision,
+                            observedRevision: current?.revision || null,
+                            targetRevision,
+                        },
+                        () =>
+                            examNetworkConfigService.saveTargetDraft({
+                                assignmentId,
+                                domainId,
+                                eventId,
+                                schoolId: event.schoolId,
+                                expectedRevision,
+                                actorUid: this.user._id,
+                                sources: requiredBodyField(body, 'sources'),
+                            }),
+                        (assignment) => targetAssignmentAuditFacts('saveDraft', assignment),
+                    );
+                    this.response.body = { assignment: serializeAssignment(result) };
+                } catch (error) {
+                    translateExamNetworkError(error);
+                }
+            });
+            return;
+        }
+        const event = await this.loadEvent(eventId);
+        this.assertEventWritable(event);
+        const body = bodyObject(this);
+        const domainId = event.domainId;
+        try {
             const current = await examNetworkConfigService.getAssignment(domainId, eventId);
             const assignmentId = current?._id || new ObjectId();
             const targetRevision = expectedRevision + 1;
             const confirmationFingerprint = typeof body.confirmationFingerprint === 'string' ? body.confirmationFingerprint : undefined;
-            if (action === 'publish' && !confirmationFingerprint) throw new ExamNetworkConfigError('confirmation_required');
+            if (!confirmationFingerprint) throw new ExamNetworkConfigError('confirmation_required');
             const result = await runAuditedExamNetworkMutation(
                 auditContext(this),
-                `target-assignment.${action}`,
+                'target-assignment.publish',
                 {
                     eventId,
                     entityKind: 'targetAssignment',
@@ -475,29 +574,45 @@ class ExamTargetAssignmentHandler extends ExamNetworkBaseHandler {
                     expectedRevision,
                     observedRevision: current?.revision || null,
                     targetRevision,
-                    ...(confirmationFingerprint ? { fingerprint: confirmationFingerprint } : {}),
+                    fingerprint: confirmationFingerprint,
                 },
-                () =>
-                    action === 'publish'
-                        ? examNetworkConfigService.publishTargets({
-                              domainId,
-                              eventId,
-                              schoolId: event.schoolId,
-                              expectedRevision,
-                              confirmationFingerprint: confirmationFingerprint!,
-                              actorUid: this.user._id,
-                              resolver: requireExamTargetResolver(),
-                          })
-                        : examNetworkConfigService.saveTargetDraft({
-                              assignmentId,
-                              domainId,
-                              eventId,
-                              schoolId: event.schoolId,
-                              expectedRevision,
-                              actorUid: this.user._id,
-                              sources: requiredBodyField(body, 'sources'),
-                          }),
-                (assignment) => targetAssignmentAuditFacts(action, assignment),
+                async () => {
+                    // Resolve Vigil targets outside the per-event write mutex.
+                    const resolver = requireExamTargetResolver();
+                    const preview = await examNetworkConfigService.previewTargets({
+                        domainId,
+                        eventId,
+                        schoolId: event.schoolId,
+                        expectedRevision,
+                        resolver,
+                    });
+                    if (preview.previewFingerprint !== confirmationFingerprint) {
+                        throw new ExamNetworkConfigError('target_confirmation_stale');
+                    }
+                    return withExamEventBoundary(domainId, eventId, async () => {
+                        const latestEvent = await this.loadEvent(eventId);
+                        this.assertEventWritable(latestEvent);
+                        if (!latestEvent.schoolId.equals(event.schoolId)) {
+                            throw new ExamNetworkConfigError('event_school_mismatch');
+                        }
+                        const latestAssignment = await examNetworkConfigService.getAssignment(domainId, eventId);
+                        if (!latestAssignment) throw new ExamNetworkConfigError('target_assignment_not_found');
+                        if (latestAssignment.revision !== expectedRevision || !latestAssignment._id.equals(assignmentId)) {
+                            throw new ExamNetworkConfigError('revision_conflict');
+                        }
+                        return examNetworkConfigService.publishTargets({
+                            domainId,
+                            eventId,
+                            schoolId: latestEvent.schoolId,
+                            expectedRevision,
+                            confirmationFingerprint,
+                            actorUid: this.user._id,
+                            resolver,
+                            precomputedPreview: preview,
+                        });
+                    });
+                },
+                (assignment) => targetAssignmentAuditFacts('publish', assignment),
             );
             this.response.body = { assignment: serializeAssignment(result) };
         } catch (error) {

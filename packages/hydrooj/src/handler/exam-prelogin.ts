@@ -743,16 +743,11 @@ class VigilExamPreloginRedeemHandler extends VigilExamPreloginHandler {
                     if (!batch || !batch.ticketIds.some((ticketId) => ticketId.equals(currentTicket._id))) {
                         throw new ExamPreloginError('ticket_batch_mismatch');
                     }
-                    const current = await withExamEventBoundary(currentTicket.domainId, currentTicket.eventId, async () => {
-                        const loaded = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
-                        if (!loaded) throw new ExamPreloginError('event_not_found');
-                        return loaded;
-                    });
+                    const current = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
+                    if (!current) throw new ExamPreloginError('event_not_found');
                     await validateExamPreloginTicketCurrent(current, currentTicket, batch.preparationFingerprint, preflightExamPreloginOnVigil);
-                    await withExamEventBoundary(currentTicket.domainId, currentTicket.eventId, async () => {
-                        const latest = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
-                        if (!latest || latest.revision !== current.revision) throw new TypeError('exam_prelogin_activity_changed');
-                    });
+                    const latest = await examEventService.get(currentTicket.domainId, currentTicket.eventId);
+                    if (!latest || latest.revision !== current.revision) throw new TypeError('exam_prelogin_activity_changed');
                 },
             });
             logger.info(

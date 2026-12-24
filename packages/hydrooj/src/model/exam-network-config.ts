@@ -523,17 +523,27 @@ export class ExamNetworkConfigService {
         actorUid: number;
         resolveHost: (hostname: string) => Promise<string[]>;
         controlPlane: ExamNetworkControlPlane;
+        validatedDraftFingerprint?: string;
     }): Promise<ExamPolicyTemplateDoc> {
         assertDomainId(input.domainId);
         assertObjectId(input.templateId, 'templateId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
+        let validatedDraftFingerprint = input.validatedDraftFingerprint;
+        if (!validatedDraftFingerprint) {
+            const precheck = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
+            if (!precheck) throw new ExamNetworkConfigError('template_not_found');
+            if (precheck.status === 'archived') throw new ExamNetworkConfigError('template_archived');
+            if (precheck.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
+            await validateExamNetworkPolicyResolution(precheck.draft.policy, input.resolveHost, input.controlPlane);
+            validatedDraftFingerprint = precheck.draft.fingerprint;
+        }
         return this.runDomainWrite(input.domainId, async () => {
             const current = await this.templates.findOne({ domainId: input.domainId, _id: input.templateId });
             if (!current) throw new ExamNetworkConfigError('template_not_found');
             if (current.status === 'archived') throw new ExamNetworkConfigError('template_archived');
             if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
-            await validateExamNetworkPolicyResolution(current.draft.policy, input.resolveHost, input.controlPlane);
+            if (current.draft.fingerprint !== validatedDraftFingerprint) throw new ExamNetworkConfigError('revision_conflict');
             const now = this.now();
             const publishedRevision = (current.latestPublishedRevision || 0) + 1;
             const revision = input.expectedRevision + 1;
@@ -745,26 +755,45 @@ export class ExamNetworkConfigService {
         confirmationFingerprint: string;
         actorUid: number;
         resolver: ExamTargetResolver;
+        precomputedPreview?: TargetPreview;
     }): Promise<ExamTargetAssignmentDoc> {
         assertDomainId(input.domainId);
         assertObjectId(input.eventId, 'eventId');
         assertObjectId(input.schoolId, 'schoolId');
         assertRevision(input.expectedRevision);
         assertUid(input.actorUid);
+        let preview = input.precomputedPreview;
+        if (!preview) {
+            const precheck = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
+            if (!precheck) throw new ExamNetworkConfigError('target_assignment_not_found');
+            if (precheck.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
+            preview = await this.previewTargets(input);
+            if (preview.previewFingerprint !== input.confirmationFingerprint) throw new ExamNetworkConfigError('target_confirmation_stale');
+        }
         return this.runDomainWrite(input.domainId, async () => {
             const current = await this.assignments.findOne({ domainId: input.domainId, eventId: input.eventId });
             if (!current) throw new ExamNetworkConfigError('target_assignment_not_found');
             if (current.revision !== input.expectedRevision) throw new ExamNetworkConfigError('revision_conflict');
-            const preview = await this.previewTargets(input);
-            if (preview.previewFingerprint !== input.confirmationFingerprint) throw new ExamNetworkConfigError('target_confirmation_stale');
+            if (!current.schoolId.equals(input.schoolId)) throw new ExamNetworkConfigError('event_school_mismatch');
+            if (!Array.isArray(preview.endpointIds) || !preview.endpointIds.length) throw new ExamNetworkConfigError('empty_target');
+            const targetFingerprint = sha256({ endpointIds: preview.endpointIds });
+            const expectedPreviewFingerprint = sha256({
+                assignmentRevision: current.revision,
+                sources: current.draft.sources,
+                sourceFingerprint: preview.sourceFingerprint,
+                targetFingerprint,
+            });
+            if (preview.previewFingerprint !== expectedPreviewFingerprint || preview.previewFingerprint !== input.confirmationFingerprint) {
+                throw new ExamNetworkConfigError('target_confirmation_stale');
+            }
             const now = this.now();
             const publishedRevision = (current.latestPublishedRevision || 0) + 1;
             const revision = input.expectedRevision + 1;
             const published: ExamTargetRevision = {
                 revision: publishedRevision,
-                sources: preview.sources,
+                sources: cloneSources(preview.sources),
                 sourceFingerprint: preview.sourceFingerprint,
-                targetFingerprint: sha256({ endpointIds: preview.endpointIds }),
+                targetFingerprint,
                 endpointIds: [...preview.endpointIds],
                 targetCount: preview.targetCount,
                 publishedAt: now,

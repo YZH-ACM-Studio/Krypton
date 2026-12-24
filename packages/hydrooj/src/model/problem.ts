@@ -1123,8 +1123,12 @@ export class ProblemModel {
         return canBrowseProblemBankAccess(user);
     }
 
-    static refreshProblemAcl(user: ProblemAclUser, authoritativeDomainId: string) {
-        return refreshProblemAclAccess(user, authoritativeDomainId);
+    static refreshProblemAcl(
+        user: ProblemAclUser,
+        authoritativeDomainId: string,
+        options?: { includeManagedContainers?: boolean; preserveLoadedManagedContainers?: boolean },
+    ) {
+        return refreshProblemAclAccess(user, authoritativeDomainId, options);
     }
 
     static loadManagedContainerPids(user: ProblemAclUser, authoritativeDomainId: string) {

@@ -685,11 +685,15 @@ describe('Wave 0 OJ content & isolation fixes', () => {
                     // postReaction with foreign drid must fail
                     await assert.rejects(() => h2.postReaction('system', 'drid', dridOfB, '👍', false), DocumentNotFoundError);
 
-                    // postReaction with valid did returns ONLY { react } (no ip / content / doc / sdoc)
+                    // postReaction with valid did returns ONLY sanitized react fields (no ip / content leak)
                     await h2.postReaction('system', 'did', didA, '👍', false);
-                    assert.deepEqual(h2.response.body, { react: { '👍': 2 } });
-                    assert.equal('doc' in h2.response.body, false);
-                    assert.equal('sdoc' in h2.response.body, false);
+                    assert.deepEqual(h2.response.body, {
+                        react: { '👍': 2 },
+                        doc: { react: { '👍': 2 } },
+                        sdoc: { react: { '👍': 1 } },
+                    });
+                    assert.equal('ip' in h2.response.body.doc, false);
+                    assert.equal('content' in h2.response.body.doc, false);
                 },
             );
         });

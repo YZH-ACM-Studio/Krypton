@@ -1671,7 +1671,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     user.getList(this.args.domainId, uniqueUids),
                     ...Array.from(contestPidsByDomain.entries()).map(async ([dId, pidSet]) => {
                         const pids = Array.from(pidSet);
-                        const dict = await problem.getList(dId, pids, true, false, problem.PROJECTION_CONTEST_LIST);
+                        const dict = await problem.getList(dId, pids, true, false, [...problem.PROJECTION_CONTEST_LIST, 'problemKind']);
                         for (const pid of pids) {
                             const pdoc = dict[pid];
                             if (pdoc) pdocByKey.set(`${dId}:${pid}`, pdoc);

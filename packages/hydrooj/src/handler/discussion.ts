@@ -314,8 +314,12 @@ export class DiscussionDetailHandler extends DiscussionHandler {
             }
             docType = document.TYPE_DISCUSSION_REPLY;
         }
-        const [updated] = await discussion.react(domainId, docType, targetId, id, this.user._id, reverse);
-        this.response.body = { react: updated?.react || {} };
+        const [updated, sdoc] = await discussion.react(domainId, docType, targetId, id, this.user._id, reverse);
+        this.response.body = {
+            react: updated?.react || {},
+            doc: { react: updated?.react || {} },
+            sdoc: { react: sdoc?.react || {} },
+        };
         this.back();
     }
 

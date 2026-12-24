@@ -56,7 +56,9 @@ const calls = {
     getTeam: 0,
     userGetById: 0,
     problemGet: 0,
+    problemGetListProjections: [] as Array<string[] | undefined>,
     projectCurrentSetTdoc: 0,
+    renderedArgs: [] as Array<Record<string, any>>,
     sent: [] as any[],
     closed: [] as Array<{ code: number; reason: string }>,
 };
@@ -66,6 +68,7 @@ let allowRecordList = true;
 let allowSelfRecord = true;
 let currentTdoc: any;
 let queriedRecords: any[] = [];
+let storedProblems: Record<number, Record<string, any>> = {};
 
 function cursor(rows: any[]) {
     const value: any = {
@@ -166,11 +169,26 @@ const contestStub: any = {
 };
 
 const problemStub: any = {
-    async getList() {
-        return {};
+    async getList(_domainId: string, pids: number[], _canViewHidden?: boolean, _raw?: boolean, projection?: string[]) {
+        calls.problemGetListProjections.push(projection ? [...projection] : undefined);
+        const result: Record<number, any> = {};
+        for (const pid of pids) {
+            const stored = storedProblems[pid];
+            if (!stored) continue;
+            if (!projection) {
+                result[pid] = { ...stored };
+            } else {
+                const picked: Record<string, any> = {};
+                for (const field of projection) {
+                    if (field in stored) picked[field] = stored[field];
+                }
+                result[pid] = picked;
+            }
+        }
+        return result;
     },
-    PROJECTION_LIST: ['domainId', 'docId', 'pid', 'title', 'hidden'],
-    PROJECTION_PUBLIC: ['domainId', 'docId', 'pid', 'title', 'hidden'],
+    PROJECTION_LIST: ['domainId', 'docId', 'pid', 'title', 'hidden', 'problemKind'],
+    PROJECTION_PUBLIC: ['domainId', 'docId', 'pid', 'title', 'hidden', 'problemKind'],
     PROJECTION_CONTEST_LIST: ['domainId', 'docId', 'pid', 'title'],
     async get(_domainId: string, pid: number) {
         calls.problemGet++;
@@ -233,7 +251,8 @@ class ConnectionHandlerStub extends HandlerStub {
         calls.closed.push({ code, reason });
     }
 
-    async renderHTML() {
+    async renderHTML(_template: string, args: Record<string, any>) {
+        calls.renderedArgs.push(args);
         return '<tr />';
     }
 }
@@ -420,7 +439,9 @@ function resetCalls() {
     calls.getTeam = 0;
     calls.userGetById = 0;
     calls.problemGet = 0;
+    calls.problemGetListProjections.length = 0;
     calls.projectCurrentSetTdoc = 0;
+    calls.renderedArgs.length = 0;
     calls.sent.length = 0;
     calls.closed.length = 0;
 }
@@ -431,6 +452,7 @@ beforeEach(() => {
     allowRecordList = true;
     allowSelfRecord = true;
     queriedRecords = [];
+    storedProblems = {};
     currentTdoc = {
         domainId: 'd',
         docId: tid,
@@ -538,5 +560,74 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
         assert.equal(calls.problemGet, 0);
         assert.equal(calls.sent.length, 3);
         expect(calls.sent.every((payload) => payload.rdoc.projected === true)).to.equal(true);
+    });
+
+    it('projects problemKind in queueClear when needsTemplate=true so homework and legacy-exam objective/subjective verdicts stay concealed', async () => {
+        storedProblems = {
+            7: { domainId: 'd', docId: 7, pid: 'P7', title: 'Single Choice', problemKind: 'single' },
+            8: { domainId: 'd', docId: 8, pid: 'P8', title: 'Subjective Essay', problemKind: 'subjective' },
+            9: { domainId: 'd', docId: 9, pid: 'P9', title: 'Programming', problemKind: 'programming' },
+        };
+
+        // 1) Live homework (concealHomeworkObjectiveFromStudent === true) under needsTemplate === true
+        currentTdoc = {
+            domainId: 'd',
+            docId: tid,
+            rule: 'homework',
+            entryMode: 'open',
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 3_600_000),
+            pids: [7, 8, 9],
+            homeworkShowObjectiveVerdict: false,
+        };
+        const hwSocket = makeSocket({ noTemplate: false, applyProjection: false, tdoc: currentTdoc });
+        await hwSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 7, status: STATUS.STATUS_ACCEPTED, score: 100 }));
+        await hwSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 8, status: STATUS.STATUS_ACCEPTED, score: 85 }));
+        await hwSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 9, status: STATUS.STATUS_ACCEPTED, score: 100 }));
+        await hwSocket.queueClear();
+
+        assert.equal(calls.problemGetListProjections.length, 1);
+        expect(calls.problemGetListProjections[0]).to.include('problemKind');
+        assert.equal(calls.renderedArgs.length, 3);
+
+        const hwByPid = new Map(calls.renderedArgs.map((arg) => [arg.rdoc.pid, arg.rdoc]));
+        // Objective/subjective records MUST be concealed (status=STATUS_WAITING=0, score stripped), NOT defaulted to 'programming'
+        assert.equal(hwByPid.get(7)?.status, 0);
+        assert.equal('score' in (hwByPid.get(7) || {}), false);
+        assert.equal(hwByPid.get(8)?.status, 0);
+        assert.equal('score' in (hwByPid.get(8) || {}), false);
+        // Programming record still reveals verdict
+        assert.equal(hwByPid.get(9)?.status, STATUS.STATUS_ACCEPTED);
+        assert.equal(hwByPid.get(9)?.score, 100);
+
+        // 2) Live legacy exam (rule === 'exam', !tdoc.setConfig) under needsTemplate === true
+        resetCalls();
+        currentTdoc = {
+            domainId: 'd',
+            docId: tid,
+            rule: 'exam',
+            entryMode: 'open',
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 3_600_000),
+            pids: [7, 8, 9],
+            examShowVerdict: false,
+        };
+        const examSocket = makeSocket({ noTemplate: false, applyProjection: false, tdoc: currentTdoc });
+        await examSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 7, status: STATUS.STATUS_ACCEPTED, score: 100 }));
+        await examSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 8, status: STATUS.STATUS_WRONG_ANSWER, score: 20 }));
+        await examSocket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 9, status: STATUS.STATUS_ACCEPTED, score: 100 }));
+        await examSocket.queueClear();
+
+        assert.equal(calls.problemGetListProjections.length, 1);
+        expect(calls.problemGetListProjections[0]).to.include('problemKind');
+        assert.equal(calls.renderedArgs.length, 3);
+
+        const examByPid = new Map(calls.renderedArgs.map((arg) => [arg.rdoc.pid, arg.rdoc]));
+        assert.equal(examByPid.get(7)?.status, 0);
+        assert.equal('score' in (examByPid.get(7) || {}), false);
+        assert.equal(examByPid.get(8)?.status, 0);
+        assert.equal('score' in (examByPid.get(8) || {}), false);
+        assert.equal(examByPid.get(9)?.status, STATUS.STATUS_ACCEPTED);
+        assert.equal(examByPid.get(9)?.score, 100);
     });
 });

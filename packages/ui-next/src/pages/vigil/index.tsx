@@ -1784,6 +1784,10 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
   );
 }
 
+function isTransferApproval(approval: VigilApproval): boolean {
+  return Boolean(approval.is_machine_transfer || approval.takeover_session_id);
+}
+
 function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; onChanged: () => void }) {
   const reviewer = useBootstrap().user.id;
   const [approveTarget, setApproveTarget] = useState<VigilApproval | null>(null);
@@ -1807,7 +1811,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
   };
 
   const onApprove = async (a: VigilApproval) => {
-    if (a.is_unknown) {
+    if (a.is_unknown || isTransferApproval(a)) {
       setApproveTarget(a);
       return;
     }
@@ -1852,42 +1856,65 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
           </TableRow>
         </TableHeader>
         <TableBody>
-          {approvals.map((a) => (
-            <TableRow key={a.id} className={a.is_unknown ? 'bg-warning-soft' : undefined}>
-              <TableCell className="font-mono text-sm">{a.student_id_input}</TableCell>
-              <TableCell>
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="min-w-0 truncate">{a.real_name_input}</span>
-                  {a.is_unknown && (
-                    <Badge tone="danger" size="sm" className="shrink-0">
-                      未知考生
-                    </Badge>
-                  )}
-                </div>
-              </TableCell>
-              <TableCell className="font-mono text-xs">{a.machine_id.slice(0, 12)}…</TableCell>
-              <TableCell>
-                <Badge tone={a.status === 'pending' ? 'brand' : 'neutral'} variant={a.status === 'pending' ? 'soft' : 'outline'} size="sm">{a.status}</Badge>
-              </TableCell>
-              <TableCell className="text-xs text-fg-subtle">
-                <VigilDateTime value={a.created_at} mode="both" />
-              </TableCell>
-              <TableCell className="text-right">
-                {a.status === 'pending' && (
-                  <div className="inline-flex flex-wrap justify-end gap-2">
-                    <Button size="sm" variant="secondary" onClick={() => onApprove(a)} disabled={busy}>
-                      <CheckCircle />
-                      批准
-                    </Button>
-                    <Button size="sm" variant="danger-soft" onClick={() => onReject(a)} disabled={busy}>
-                      <XCircle />
-                      拒绝
-                    </Button>
+          {approvals.map((a) => {
+            const isTransfer = isTransferApproval(a);
+            return (
+              <TableRow key={a.id} className={a.is_unknown || isTransfer ? 'bg-warning-soft' : undefined}>
+                <TableCell className="font-mono text-sm">{a.student_id_input}</TableCell>
+                <TableCell>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="min-w-0 truncate">{a.real_name_input}</span>
+                    {a.is_unknown && (
+                      <Badge tone="danger" size="sm" className="shrink-0">
+                        未知考生
+                      </Badge>
+                    )}
+                    {isTransfer && (
+                      <Badge tone="warning" size="sm" className="shrink-0">
+                        换机申请
+                      </Badge>
+                    )}
+                    {isTransfer && a.previous_machine_online === true && (
+                      <Badge tone="danger" size="sm" className="shrink-0">
+                        原机在线
+                      </Badge>
+                    )}
+                    {isTransfer && a.previous_machine_online === false && (
+                      <Badge tone="neutral" size="sm" className="shrink-0">
+                        原机离线
+                      </Badge>
+                    )}
                   </div>
-                )}
-              </TableCell>
-            </TableRow>
-          ))}
+                </TableCell>
+                <TableCell className="font-mono text-xs">
+                  <div>{a.machine_id.slice(0, 12)}…</div>
+                  {a.previous_machine_id ? (
+                    <div className="text-fg-subtle">原机 {a.previous_machine_id.slice(0, 12)}…</div>
+                  ) : null}
+                </TableCell>
+                <TableCell>
+                  <Badge tone={a.status === 'pending' ? 'brand' : 'neutral'} variant={a.status === 'pending' ? 'soft' : 'outline'} size="sm">{a.status}</Badge>
+                </TableCell>
+                <TableCell className="text-xs text-fg-subtle">
+                  <VigilDateTime value={a.created_at} mode="both" />
+                </TableCell>
+                <TableCell className="text-right">
+                  {a.status === 'pending' && (
+                    <div className="inline-flex flex-wrap justify-end gap-2">
+                      <Button size="sm" variant="secondary" onClick={() => onApprove(a)} disabled={busy}>
+                        <CheckCircle />
+                        批准
+                      </Button>
+                      <Button size="sm" variant="danger-soft" onClick={() => onReject(a)} disabled={busy}>
+                        <XCircle />
+                        拒绝
+                      </Button>
+                    </div>
+                  )}
+                </TableCell>
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
 
@@ -1901,25 +1928,61 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ShieldAlert className="size-4 text-warning-fg" />
-              未知考生审批
+              {approveTarget?.is_unknown ? '未知考生审批' : '换机登录审批'}
             </DialogTitle>
           </DialogHeader>
           {approveTarget ? (
+            approveTarget.is_unknown ? (
               <DialogBody className="flex flex-col gap-4">
-              <div className="rounded-md border border-warning-line bg-warning-soft p-3">
-                <p className="text-sm font-medium text-fg">未在学号库中匹配到该考生</p>
-                <div className="mt-2 grid gap-1 text-xs text-fg-subtle">
-                  <span>
-                    学号：<code className="font-mono">{approveTarget.student_id_input}</code>
-                  </span>
-                  <span>姓名：{approveTarget.real_name_input || '—'}</span>
-                  <span>
-                    机器：<code className="font-mono">{approveTarget.machine_id}</code>
-                  </span>
+                <div className="rounded-md border border-warning-line bg-warning-soft p-3">
+                  <p className="text-sm font-medium text-fg">未在学号库中匹配到该考生</p>
+                  <div className="mt-2 grid gap-1 text-xs text-fg-subtle">
+                    <span>
+                      学号：<code className="font-mono">{approveTarget.student_id_input}</code>
+                    </span>
+                    <span>姓名：{approveTarget.real_name_input || '—'}</span>
+                    <span>
+                      机器：<code className="font-mono">{approveTarget.machine_id}</code>
+                    </span>
+                  </div>
                 </div>
-              </div>
-              <p className="text-sm text-fg-muted">请核对考生身份。批准后将创建临时账号，用于本场考试。</p>
+                <p className="text-sm text-fg-muted">请核对考生身份。批准后将创建临时账号，用于本场考试。</p>
               </DialogBody>
+            ) : (
+              <DialogBody className="flex flex-col gap-4">
+                {approveTarget.previous_machine_online === true ? (
+                  <Alert tone="danger">
+                    原机位当前仍在线，请当面核实确为本人换机，防止替考或他人误顶号。
+                  </Alert>
+                ) : null}
+                <div className="rounded-md border border-warning-line bg-warning-soft p-3">
+                  <p className="text-sm font-medium text-fg">该账号已在另一台设备参与本场考试</p>
+                  <div className="mt-2 grid gap-1 text-xs text-fg-subtle">
+                    <span>
+                      学号：<code className="font-mono">{approveTarget.student_id_input}</code>
+                    </span>
+                    <span>姓名：{approveTarget.real_name_input || '—'}</span>
+                    <span>
+                      原机位：<code className="font-mono">{approveTarget.previous_machine_id || '—'}</code>
+                      {approveTarget.previous_machine_online === true
+                        ? '（当前在线）'
+                        : approveTarget.previous_machine_online === false
+                          ? '（已离线）'
+                          : ''}
+                    </span>
+                    {approveTarget.previous_machine_last_seen_at ? (
+                      <span>
+                        原机最后活动：<VigilDateTime value={approveTarget.previous_machine_last_seen_at} mode="both" />
+                      </span>
+                    ) : null}
+                    <span>
+                      新机位：<code className="font-mono">{approveTarget.machine_id}</code>
+                    </span>
+                  </div>
+                </div>
+                <p className="text-sm text-fg-muted">批准后将立即关闭原机位的考试界面并失效其 OJ 会话，同时放行新机位进入考试。</p>
+              </DialogBody>
+            )
           ) : null}
           {approveTarget ? (
               <DialogFooter>
@@ -1927,7 +1990,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
                   取消
                 </Button>
                 <Button type="button" variant="primary" onClick={() => approve(approveTarget)} disabled={busy}>
-                  创建临时账号并批准
+                  {approveTarget.is_unknown ? '创建临时账号并批准' : '批准换机并踢下旧机'}
                 </Button>
               </DialogFooter>
           ) : null}

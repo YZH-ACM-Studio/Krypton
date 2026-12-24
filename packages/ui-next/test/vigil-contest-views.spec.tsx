@@ -503,4 +503,71 @@ describe('contest views in Vigil', () => {
     expect(medRow.querySelector('.bg-warning')).not.toBeNull();
     expect(highRow.querySelector('.bg-orange')).not.toBeNull();
   });
+
+  it('shows transfer badges and requires explicit confirmation before displacing an online machine', async () => {
+    api.fetchApprovals.mockResolvedValue([{
+      id: 'req-transfer',
+      oj_contest_id: 'current',
+      machine_id: 'machine-B-1234',
+      status: 'pending',
+      real_name_input: '换机考生',
+      student_id_input: '20260001',
+      created_at: '2026-05-01T00:00:00Z',
+      is_unknown: false,
+      matched_oj_user_id: 17,
+      takeover_session_id: 'ses-old-A',
+      is_machine_transfer: true,
+      previous_machine_id: 'machine-A-9876',
+      previous_machine_online: true,
+      previous_machine_last_seen_at: '2026-05-01T00:01:00Z',
+    }]);
+
+    const show = await openDetail();
+    await show('审批表');
+
+    expect(await screen.findByText('换机申请')).toBeInTheDocument();
+    expect(screen.getByText('原机在线')).toBeInTheDocument();
+    expect(screen.getByText('原机 machine-A-98…')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '批准' }));
+    await screen.findByText('换机登录审批');
+    expect(screen.getByText('原机位当前仍在线，请当面核实确为本人换机，防止替考或他人误顶号。')).toBeInTheDocument();
+    expect(api.approveRequest).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole('button', { name: '批准换机并踢下旧机' }));
+    expect(api.approveRequest).toHaveBeenCalledExactlyOnceWith('req-transfer', false, 2);
+  });
+
+  it('shows offline badge for transfer requests when the previous machine is already offline', async () => {
+    api.fetchApprovals.mockResolvedValue([{
+      id: 'req-transfer-off',
+      oj_contest_id: 'current',
+      machine_id: 'machine-C-1234',
+      status: 'pending',
+      real_name_input: '离线换机',
+      student_id_input: '20260002',
+      created_at: '2026-05-01T00:00:00Z',
+      is_unknown: false,
+      matched_oj_user_id: 18,
+      takeover_session_id: 'ses-old-B',
+      is_machine_transfer: true,
+      previous_machine_id: 'machine-B-0001',
+      previous_machine_online: false,
+      previous_machine_last_seen_at: '2026-05-01T00:00:30Z',
+    }]);
+
+    const show = await openDetail();
+    await show('审批表');
+
+    expect(await screen.findByText('换机申请')).toBeInTheDocument();
+    expect(screen.getByText('原机离线')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '批准' }));
+    await screen.findByText('换机登录审批');
+    expect(screen.queryByText(/原机位当前仍在线/)).toBeNull();
+    expect(screen.getByText(/（已离线）/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '批准换机并踢下旧机' }));
+    expect(api.approveRequest).toHaveBeenCalledExactlyOnceWith('req-transfer-off', false, 2);
+  });
 });

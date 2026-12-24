@@ -263,6 +263,11 @@ export interface VigilApproval {
   real_name_input: string;
   matched_oj_user_id: number | null;
   is_unknown: boolean;
+  takeover_session_id?: string | null;
+  is_machine_transfer?: boolean;
+  previous_machine_id?: string | null;
+  previous_machine_online?: boolean | null;
+  previous_machine_last_seen_at?: string | null;
   status: 'pending' | 'approved' | 'rejected' | 'timed_out';
   created_at: string;
 }

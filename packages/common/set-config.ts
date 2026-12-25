@@ -138,6 +138,8 @@ export interface SetPublishFacts {
     endAt: Date;
     problemCount: number;
     audienceConfirmed: boolean;
+    participantScopeMode?: 'none' | 'groups' | 'schools';
+    participantGroupIds?: readonly string[];
     problems?: readonly SetProblemFact[];
     paperMax?: number | null;
     paperRange?: { min: number; max: number } | null;
@@ -241,6 +243,10 @@ export const SET_CONFIG_TEXT: Readonly<Record<string, SetConfigText>> = Object.f
     set_config_audience_required: {
         zh: '发布前要确认作答对象。',
         en: 'Confirm who can take this set before publishing.',
+    },
+    set_config_homework_groups_required: {
+        zh: '作业发布前必须指定至少一个用户组。',
+        en: 'Select at least one user group before publishing a homework set.',
     },
     set_config_pass_above_max: {
         zh: '及格分不能高于卷面满分。',
@@ -644,6 +650,17 @@ export function assertSetPublishable(config: SetConfig, facts: SetPublishFacts):
     }
     // Audience confirmation is a first-publication action, not a requirement to edit legacy published sets.
     if (parsed.publication === 'draft' && facts.audienceConfirmed !== true) fail('set_config_audience_required');
+    if (parsed.purpose === 'homework') {
+        const hasValidGroups = facts.participantScopeMode === 'groups'
+            && Array.isArray(facts.participantGroupIds)
+            && facts.participantGroupIds.length > 0
+            && facts.participantGroupIds.every((id) => typeof id === 'string' && id.trim().length > 0);
+        if (parsed.publication === 'draft') {
+            if (!hasValidGroups) fail('set_config_homework_groups_required');
+        } else if (facts.participantScopeMode !== undefined && !hasValidGroups) {
+            fail('set_config_homework_groups_required');
+        }
+    }
     const problemsMatch = !!facts.problems && facts.problems.length === facts.problemCount;
     if (parsed.settings.codePolicy === 'acm' && !problemsMatch) fail('set_config_acm_kind');
     if ((parsed.settings.codePolicy === 'subtask_best' || parsed.settings.codePolicy === 'retry_decay') && !problemsMatch) {

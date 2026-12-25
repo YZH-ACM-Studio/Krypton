@@ -34,7 +34,6 @@ import { MarkdownEditor } from '@/components/markdown-renderer';
 import { useBootstrap } from '@/lib/bootstrap';
 import { CollaboratorsPanel, DangerPanel, SharePanel, useWorkbenchDirty } from '../settings-kit';
 import type { TeachWorkbenchPayload } from '../model';
-import { SetGroupPermissions } from './set-group-permissions';
 import {
   CONTEST_KEYS,
   CONTEST_LABELS,
@@ -56,7 +55,6 @@ const CATEGORIES = [
   { value: 'basic', label: '基本信息' },
   { value: 'answer', label: '作答与时间' },
   { value: 'feedback', label: '成绩与反馈' },
-  { value: 'access', label: '用户组权限' },
   { value: 'advanced', label: '高级规则' },
   { value: 'manage', label: '协作与管理' },
 ] as const;
@@ -645,7 +643,7 @@ export function SetAdvancedSettings({
       };
       const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, settingsRequest(candidate, initial), '保存失败'));
       if (!mounted.current) return;
-      const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups };
+      const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups, schools: initial.schools };
       loadedRef.current = result;
       setLoaded(result);
       // A response confirms only its own snapshot. Edits made in flight are saved next.
@@ -1090,14 +1088,6 @@ export function SetAdvancedSettings({
             </div>
           </Panel>
         </>
-      ) : null}
-      {category === 'access' ? (
-        <SetGroupPermissions
-          policy={current.authorization}
-          savedPolicy={!!loaded.settings.authorization}
-          catalog={loaded.groups}
-          onChange={(authorization) => patch({ ...current, authorization })}
-        />
       ) : null}
       {category === 'advanced' ? (
         <>

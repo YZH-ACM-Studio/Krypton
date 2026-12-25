@@ -31,6 +31,13 @@ import * as training from '../model/training';
 import user from '../model/user';
 import { Handler, param, post, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
+import {
+    assertGroupsAttachable,
+    describeGroupRefs,
+    listAttachableGroups,
+    parseGroupIdList,
+    type GroupRefView,
+} from '../lib/user-group-attach';
 import { getVisibleReferencedProblems, normalizeProblemDocIds } from './problem-reference';
 import { loadCompletedPidsByUid } from '../lib/practice-roster-load';
 import { assemblePracticeRosterMembers, PRACTICE_ROSTER_ENROLL_LIMIT, serializePracticeRosterProblems } from '../lib/practice-roster';
@@ -125,6 +132,29 @@ const OPTIONAL_BOOLEAN = [
 
 function assertProblemSet(tdoc: { kind?: string }): void {
     if (!isProblemSetKind(tdoc?.kind)) throw new NotFoundError(localizedErrorText`training`);
+}
+
+function trainingGroupsUnrestricted(actor: { hasPriv(...priv: number[]): boolean; hasPerm(...perm: bigint[]): boolean }): boolean {
+    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || actor.hasPerm(PERM.PERM_EDIT_TRAINING);
+}
+
+function mergeTrainingGroupViews(
+    attachable: readonly GroupRefView[],
+    described: readonly GroupRefView[],
+): GroupRefView[] {
+    const merged: GroupRefView[] = [];
+    const seen = new Set<string>();
+    for (const view of attachable) {
+        if (seen.has(view._id)) continue;
+        seen.add(view._id);
+        merged.push(view);
+    }
+    for (const view of described) {
+        if (seen.has(view._id)) continue;
+        seen.add(view._id);
+        merged.push(view);
+    }
+    return merged;
 }
 
 const CALENDAR_MAX_SPAN_MS = 42 * 24 * 60 * 60 * 1000;
@@ -323,16 +353,18 @@ class TrainingEditHandler extends Handler {
 
     async get() {
         const authoritativeDomainId = String(this.domain?._id);
-        const groups = await studentDirectory().listUserGroups(authoritativeDomainId);
         const audience = this.tdoc ? problemSetAudienceOf(this.tdoc) : { public: true, groupIds: [] as string[] };
+        const unrestricted = trainingGroupsUnrestricted(this.user);
+        const savedGroupIds = audience.groupIds.map((id) => new ObjectId(id));
+        const [attachable, described] = await Promise.all([
+            listAttachableGroups(authoritativeDomainId, this.user, { unrestricted }),
+            describeGroupRefs(authoritativeDomainId, this.user, savedGroupIds, { unrestricted }),
+        ]);
+        const groups = mergeTrainingGroupViews(attachable, described);
         this.response.template = 'problem_set_edit.html';
         this.response.body = {
             page_name: this.tdoc ? 'problem_set_edit' : 'problem_set_create',
-            groups: (groups as Array<{ _id: unknown; name: string; archivedAt?: unknown }>).map((group) => ({
-                _id: String(group._id),
-                name: group.name,
-                archivedAt: group.archivedAt || null,
-            })),
+            groups,
             audience,
         };
         if (this.tdoc) {
@@ -371,16 +403,26 @@ class TrainingEditHandler extends Handler {
         const created = !tid;
         let problemSetAudience: TrainingDoc['problemSetAudience'];
         if (audiencePublic !== undefined) {
+            const parsedGroupIds = audiencePublic ? [] : parseGroupIdList('audienceGroupIds', audienceGroupIds);
             try {
                 problemSetAudience = canonicalProblemSetAudience({
                     public: !!audiencePublic,
-                    groupIds: audienceGroupIds || [],
+                    groupIds: parsedGroupIds,
                 });
             } catch (error) {
                 if (error instanceof TypeError) {
                     throw new ValidationError('audienceGroupIds', null, localizedErrorText`可见班级配置无效。`);
                 }
                 throw error;
+            }
+            if (!problemSetAudience.public && problemSetAudience.groupIds.length > 0) {
+                const previousGroupIds = this.tdoc ? problemSetAudienceOf(this.tdoc).groupIds.map((id) => new ObjectId(id)) : [];
+                await assertGroupsAttachable(authoritativeDomainId, this.user, {
+                    field: 'audienceGroupIds',
+                    previous: previousGroupIds,
+                    next: problemSetAudience.groupIds,
+                    unrestricted: trainingGroupsUnrestricted(this.user),
+                });
             }
         }
         if (created) {

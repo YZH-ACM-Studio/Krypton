@@ -158,16 +158,15 @@ describe('course editor group attach', () => {
     const user = userEvent.setup();
     renderEditor('default', true);
     await openStudentsTab(user);
-    expect(chipNodes((text) => text === '算法班（我的）')).toHaveLength(1);
-    expect(chipNodes((text) => text === '同事班（仅可移除）')).toHaveLength(1);
-    expect(chipNodes((text) => text === '我的旧班（我的）（已归档）（仅可移除）')).toHaveLength(1);
-    expect(chipNodes((text) => text === '未知来源')).toHaveLength(1);
+    expect(chipNodes((text) => text === '学校甲 · 算法班我的')).toHaveLength(1);
+    expect(chipNodes((text) => text === '学校甲 · 同事班仅可移除')).toHaveLength(1);
+    expect(chipNodes((text) => text === '学校甲 · 我的旧班我的已归档仅可移除')).toHaveLength(1);
+    expect(chipNodes((text) => text === '学校甲 · 未知来源')).toHaveLength(1);
     await openGroupMenu(user);
-    expect(menuButtons('归档可见班（已归档）')).toHaveLength(1);
-    const schoolOption = menuButtons('学校班');
+    expect(menuButtons('学校甲 · 归档可见班学校已归档')).toHaveLength(1);
+    const schoolOption = menuButtons('学校甲 · 学校班学校');
     expect(schoolOption).toHaveLength(1);
-    expect(schoolOption[0]?.textContent ?? '').not.toContain('学校甲');
-    expect(screen.queryByText('学校甲')).not.toBeInTheDocument();
+    expect(schoolOption[0]?.textContent ?? '').toContain('学校甲');
   });
 
   it('shows an archived group that is not selected', async () => {
@@ -184,9 +183,9 @@ describe('course editor group attach', () => {
     renderEditor('teacher', false);
     await openStudentsTab(user);
     expect(postedGroupIds().filter((id) => id === DEDUP)).toEqual([DEDUP]);
-    expect(chipNodes((text) => text === '去重班')).toHaveLength(1);
+    expect(chipNodes((text) => text === '学校甲 · 去重班学校')).toHaveLength(1);
     await openGroupMenu(user);
-    expect(menuButtons('去重班')).toHaveLength(1);
+    expect(menuButtons('学校甲 · 去重班学校')).toHaveLength(1);
   });
 
   it('removes a deleted group labeled 已删除的组 and does not leave it selectable', async () => {
@@ -210,7 +209,7 @@ describe('course editor group attach', () => {
     await openStudentsTab(user);
     const before = postedGroupIds();
     expect(before).toContain(REMOVABLE);
-    await user.click(removeButtonForChip((text) => text.startsWith('同事班')));
+    await user.click(removeButtonForChip((text) => text.includes('同事班')));
     expect(postedGroupIds()).toEqual(before.filter((id) => id !== REMOVABLE));
     await openGroupMenu(user);
     expect(menuButtons(/同事班/)).toHaveLength(1);

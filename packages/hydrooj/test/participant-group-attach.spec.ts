@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import type { StudentDirectoryGroup, StudentDirectorySchool } from '../src/service/student-directory';
@@ -276,14 +277,14 @@ interface CourseDocument {
 }
 
 interface CatalogRow {
-    _id: ObjectId;
-    name: string;
-    schoolId?: ObjectId;
-    archivedAt?: Date | null;
-    state?: unknown;
-    kind?: unknown;
-    attachable?: unknown;
-    schoolName?: unknown;
+    _id: string;
+    name: string | null;
+    schoolName: string | null;
+    state: 'active' | 'archived' | 'deleted';
+    kind: 'own' | 'school' | 'other-teacher' | 'unknown';
+    attachable: boolean;
+    origin?: 'local' | 'classsignin';
+    schoolId?: string;
 }
 
 function directory(): InMemoryStudentDirectory {
@@ -445,45 +446,50 @@ function expectGroups(op: 'add' | 'edit', ids: ObjectId[]) {
 
 function catalogView(row: CatalogRow) {
     return {
-        keys: Object.keys(row).sort(),
-        _id: row._id.toHexString(),
+        _id: row._id,
         name: row.name,
-        schoolId: row.schoolId instanceof ObjectId ? row.schoolId.toHexString() : undefined,
-        archivedAt: row.archivedAt instanceof Date ? row.archivedAt.toISOString() : undefined,
+        schoolName: row.schoolName,
+        state: row.state,
+        kind: row.kind,
+        attachable: row.attachable,
+        ...(row.schoolId !== undefined ? { schoolId: row.schoolId } : {}),
     };
 }
 
-function liveRow(id: ObjectId, name: string, archived?: Date) {
+function liveRow(
+    id: ObjectId,
+    name: string,
+    opts: {
+        kind: 'own' | 'school' | 'other-teacher';
+        attachable: boolean;
+        archived?: boolean;
+        includeSchoolId?: boolean;
+    },
+) {
     return {
-        keys: archived ? ['_id', 'archivedAt', 'name', 'schoolId'] : ['_id', 'name', 'schoolId'],
         _id: id.toHexString(),
         name,
-        schoolId: schoolId.toHexString(),
-        archivedAt: archived ? archived.toISOString() : undefined,
+        schoolName: 'Parent',
+        state: opts.archived ? ('archived' as const) : ('active' as const),
+        kind: opts.kind,
+        attachable: opts.attachable,
+        ...(opts.includeSchoolId ? { schoolId: schoolId.toHexString() } : {}),
     };
 }
 
 function deletedRow(id: ObjectId) {
     return {
-        keys: ['_id', 'name'],
         _id: id.toHexString(),
-        name: '已删除的组',
-        schoolId: undefined,
-        archivedAt: undefined,
+        name: null,
+        schoolName: null,
+        state: 'deleted' as const,
+        kind: 'unknown' as const,
+        attachable: false,
     };
 }
 
-function expectCatalog(rows: CatalogRow[], expected: ReturnType<typeof liveRow>[]) {
+function expectCatalog(rows: CatalogRow[], expected: Array<ReturnType<typeof liveRow> | ReturnType<typeof deletedRow>>) {
     expect(rows.map(catalogView)).to.deep.equal(expected);
-    for (const row of rows) {
-        expect(row).to.not.have.property('state');
-        expect(row).to.not.have.property('kind');
-        expect(row).to.not.have.property('attachable');
-        expect(row).to.not.have.property('schoolName');
-        expect(row.name).to.not.include('（我的）');
-        expect(row.name).to.not.include('（仅可移除）');
-        expect(row.name).to.not.include('（已归档）');
-    }
 }
 
 beforeEach(() => {
@@ -529,20 +535,22 @@ describe('Participant group attach', { concurrency: false }, () => {
         expectGroups('edit', [otherId]);
     });
 
-    it('removing any group is allowed, including the last group and a deleted group', async () => {
+    it('removing a group is allowed for homework when at least one group remains, and contest may clear to empty or none', async () => {
         const partial = homeworkDocument([otherId, ownId]);
         await using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), partial.docId, 'groups', [ownId.toHexString()]));
         expectGroups('edit', [ownId]);
 
         groupWrites.length = 0;
         const last = homeworkDocument([otherId]);
-        await using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), last.docId, 'none', ['not-a-group']));
-        expectGroups('edit', []);
+        const rejectedNone = await rejection(() =>
+            using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), last.docId, 'none', [])),
+        );
+        expectValidation(rejectedNone, 'participantGroupIds', '作业必须指定至少一个用户组');
+        expect(groupWrites).to.deep.equal([]);
 
-        groupWrites.length = 0;
-        const removedDeleted = homeworkDocument([deletedId]);
-        await using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), removedDeleted.docId, 'none', []));
-        expectGroups('edit', []);
+        const removedDeleted = homeworkDocument([deletedId, ownId]);
+        await using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), removedDeleted.docId, 'groups', [ownId.toHexString()]));
+        expectGroups('edit', [ownId]);
 
         groupWrites.length = 0;
         const contest = contestDocument([otherId, ownId]);
@@ -562,12 +570,12 @@ describe('Participant group attach', { concurrency: false }, () => {
 
     it('homework groups mode rejects an empty list and blank tokens', async () => {
         const empty = await rejection(() => using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), null, 'groups', [])));
-        expectFieldOnly(empty, 'participantGroupIds');
+        expectValidation(empty, 'participantGroupIds', '作业必须指定至少一个用户组');
         expect(groupWrites).to.deep.equal([]);
         expect(addCount).to.equal(0);
 
         const blank = await rejection(() => using(() => saveHomework(makeEditor(HomeworkEditHandler, restrictedHomeworkUser()), null, 'groups', ['', '  '])));
-        expectFieldOnly(blank, 'participantGroupIds');
+        expectValidation(blank, 'participantGroupIds', '作业必须指定至少一个用户组');
         expect(addCount).to.equal(0);
     });
 
@@ -710,20 +718,25 @@ describe('Participant group attach', { concurrency: false }, () => {
         expectGroups('edit', []);
     });
 
-    it('homework edit get unions attachable groups with saved groups', async () => {
+    it('homework edit get unions attachable groups with saved groups as GroupRefView', async () => {
         const homework = homeworkDocument([otherId, deletedId]);
         const handler = makeEditor(HomeworkEditHandler, restrictedHomeworkUser());
         await using(() => handler.get('forged-domain', homework.docId));
-        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [liveRow(openId, 'open-group'), liveRow(ownId, 'own-group'), liveRow(otherId, 'other-group'), deletedRow(deletedId)]);
+        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [
+            liveRow(openId, 'open-group', { kind: 'school', attachable: true }),
+            liveRow(ownId, 'own-group', { kind: 'own', attachable: true }),
+            liveRow(otherId, 'other-group', { kind: 'other-teacher', attachable: false }),
+            deletedRow(deletedId),
+        ]);
 
         const editor = makeUser({ perms: [PERM.PERM_CREATE_HOMEWORK, PERM.PERM_EDIT_HOMEWORK] });
         const unrestricted = makeEditor(HomeworkEditHandler, editor);
         await using(() => unrestricted.get('forged-domain'));
         expectCatalog(unrestricted.response.body.scopeGroups as CatalogRow[], [
-            liveRow(archivedId, 'archived-group', archivedAt),
-            liveRow(openId, 'open-group'),
-            liveRow(otherId, 'other-group'),
-            liveRow(ownId, 'own-group'),
+            liveRow(archivedId, 'archived-group', { kind: 'school', attachable: true, archived: true }),
+            liveRow(openId, 'open-group', { kind: 'school', attachable: true }),
+            liveRow(otherId, 'other-group', { kind: 'other-teacher', attachable: true }),
+            liveRow(ownId, 'own-group', { kind: 'own', attachable: true }),
         ]);
     });
 
@@ -740,25 +753,34 @@ describe('Participant group attach', { concurrency: false }, () => {
         };
         const handler = makeEditor(HomeworkEditHandler, restrictedHomeworkUser());
         await using(() => handler.get('forged-domain', undefined, courseId, 1));
-        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [liveRow(openId, 'open-group'), liveRow(ownId, 'own-group'), liveRow(otherId, 'other-group')]);
+        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [
+            liveRow(openId, 'open-group', { kind: 'school', attachable: true }),
+            liveRow(ownId, 'own-group', { kind: 'own', attachable: true }),
+            liveRow(otherId, 'other-group', { kind: 'other-teacher', attachable: false }),
+        ]);
         expect(handler.response.body.participantGroupIds).to.deep.equal([otherId.toHexString()]);
     });
 
-    it('contest edit get unions attachable groups with saved groups', async () => {
+    it('contest edit get unions attachable groups with saved groups as GroupRefView with schoolId', async () => {
         const contest = contestDocument([otherId, deletedId]);
         const handler = makeEditor(ContestEditHandler, restrictedContestUser(), contest);
         await using(() => handler.get('forged-domain', contest.docId));
-        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [liveRow(openId, 'open-group'), liveRow(ownId, 'own-group'), liveRow(otherId, 'other-group'), deletedRow(deletedId)]);
-        expect((handler.response.body.scopeGroups as CatalogRow[]).map((row) => row._id.toHexString())).to.not.include(archivedId.toHexString());
+        expectCatalog(handler.response.body.scopeGroups as CatalogRow[], [
+            liveRow(openId, 'open-group', { kind: 'school', attachable: true, includeSchoolId: true }),
+            liveRow(ownId, 'own-group', { kind: 'own', attachable: true, includeSchoolId: true }),
+            liveRow(otherId, 'other-group', { kind: 'other-teacher', attachable: false, includeSchoolId: true }),
+            deletedRow(deletedId),
+        ]);
+        expect((handler.response.body.scopeGroups as CatalogRow[]).map((row) => row._id)).to.not.include(archivedId.toHexString());
 
         const editor = makeUser({ perms: [PERM.PERM_EDIT_CONTEST] });
         const unrestricted = makeEditor(ContestEditHandler, editor);
         await using(() => unrestricted.get('forged-domain'));
         expectCatalog(unrestricted.response.body.scopeGroups as CatalogRow[], [
-            liveRow(archivedId, 'archived-group', archivedAt),
-            liveRow(openId, 'open-group'),
-            liveRow(otherId, 'other-group'),
-            liveRow(ownId, 'own-group'),
+            liveRow(archivedId, 'archived-group', { kind: 'school', attachable: true, archived: true, includeSchoolId: true }),
+            liveRow(openId, 'open-group', { kind: 'school', attachable: true, includeSchoolId: true }),
+            liveRow(otherId, 'other-group', { kind: 'other-teacher', attachable: true, includeSchoolId: true }),
+            liveRow(ownId, 'own-group', { kind: 'own', attachable: true, includeSchoolId: true }),
         ]);
     });
 
@@ -788,13 +810,81 @@ describe('Participant group attach', { concurrency: false }, () => {
         expect((caught as Error).name).to.equal('StudentDirectoryUnavailableError');
     });
 
-    it('stats and seat catalog still load the full group list', () => {
+    it('rejects removing a group still referenced by setConfig.settings.authorization.groups on both legacy contest edit paths', async () => {
+        const draftConfig = createDraftConfig('exam');
+        draftConfig.settings.authorization = {
+            defaults: SET_DEFAULT_PERMISSIONS,
+            groups: [{ ...SET_DEFAULT_PERMISSIONS, groupId: otherId.toHexString(), records: 'list' }],
+        };
+        const contest = contestDocument([ownId, otherId], {
+            rule: 'exam',
+            setConfig: draftConfig,
+        } as unknown as Partial<ContestDocument>);
+        storedDocs.set(String(contest.docId), contest);
+
+        // 1. audienceOnly=true rejects stray authorization.groups
+        const errAudienceOnly = await rejection(() =>
+            using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+                domainId: 'forged-domain',
+                tid: contest.docId.toHexString(),
+                beginAtDate: '2099-01-01',
+                beginAtTime: '08:00',
+                duration: 2,
+                title: 'Contest',
+                content: 'Body',
+                rule: 'exam',
+                audienceOnly: true,
+                participantScopeMode: 'groups',
+                participantSchoolIds: [],
+                participantGroupIds: [ownId.toHexString()],
+            })),
+        );
+        expect(errAudienceOnly.params[0]).to.equal('authorization.groups');
+        expect(groupWrites).to.deep.equal([]);
+
+        // 2. Full postUpdate (audienceOnly=false) also rejects stray authorization.groups
+        const errFull = await rejection(() =>
+            using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+                domainId: 'forged-domain',
+                tid: contest.docId.toHexString(),
+                beginAtDate: '2099-01-01',
+                beginAtTime: '08:00',
+                duration: 2,
+                title: 'Contest',
+                content: 'Body',
+                rule: 'exam',
+                audienceOnly: false,
+                participantScopeMode: 'groups',
+                participantSchoolIds: [],
+                participantGroupIds: [ownId.toHexString()],
+            })),
+        );
+        expect(errFull.params[0]).to.equal('authorization.groups');
+        expect(groupWrites).to.deep.equal([]);
+
+        // 3. Keeping the authorized group succeeds
+        await using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+            domainId: 'forged-domain',
+            tid: contest.docId.toHexString(),
+            beginAtDate: '2099-01-01',
+            beginAtTime: '08:00',
+            duration: 2,
+            title: 'Contest',
+            content: 'Body',
+            rule: 'exam',
+            audienceOnly: true,
+            participantScopeMode: 'groups',
+            participantSchoolIds: [],
+            participantGroupIds: [ownId.toHexString(), otherId.toHexString()],
+        }));
+        expectGroups('edit', [ownId, otherId]);
+    });
+
+    it('stats and seat catalog still load the full group list and contest validates schools against staff scope', () => {
         const source = readFileSync(require.resolve('../src/handler/contest.ts'), 'utf8');
         expect(source).to.include('const statsGroupDocs = await listContestScopeGroups(');
         expect(source).to.include('? await listContestScopeGroups(authoritativeDomainId, true)');
-        expect(source).to.include(
-            "const sids = participantScopeMode === 'schools' ? participantSchoolIds.map((s) => new ObjectId(s.trim())).filter(Boolean) : [];",
-        );
+        expect(source).to.include('assertContestSchoolsAttachable');
         const fn = source.slice(source.indexOf('async function listContestScopeGroups'), source.indexOf('function contestGroupsUnrestricted'));
         expect(fn).to.include('studentDirectory().listUserGroups(domainId)');
         expect(fn).not.to.include('listAttachableGroups');

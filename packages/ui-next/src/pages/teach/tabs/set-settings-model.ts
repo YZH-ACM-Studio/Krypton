@@ -1,4 +1,6 @@
 import { currentDeadlineTerms, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
+import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/group-ref-picker';
+
 export const CONTEST_DEFAULTS = {
   allowVirtual: true,
   allowPostContestView: true,
@@ -17,6 +19,7 @@ export const CONTEST_LABELS: Record<keyof ContestOptions, string> = {
   allowPrint: '允许虚拟打印',
 };
 export const CONTEST_KEYS = Object.keys(CONTEST_DEFAULTS) as Array<keyof ContestOptions>;
+
 export interface SetBasicInfo {
   title: string;
   content: string;
@@ -25,6 +28,24 @@ export interface SetBasicInfo {
   maintainer: number[];
   hidden: boolean;
 }
+
+export interface SettingsSchoolOption {
+  id: string;
+  name: string;
+  attachable: boolean;
+}
+
+export interface SetAudienceState {
+  participantScopeMode: 'none' | 'groups' | 'schools';
+  participantGroupIds: string[];
+  participantSchoolIds: string[];
+  _code: string;
+  participationMode: 'individual' | 'team';
+  participationRevision: number;
+  activeTeamCount: number;
+  teamModeClearConfirmation: string;
+}
+
 export interface SettingsResponse {
   basic?: SetBasicInfo;
   settings: SetSettings;
@@ -33,17 +54,27 @@ export interface SettingsResponse {
   contestOptions: ContestOptions;
   langs: string[];
   languageOptions: { value: string; label: string }[];
-  groups: { id: string; name: string; attachable: boolean }[];
+  groups: GroupRefOption[];
+  schools: SettingsSchoolOption[];
+  audience?: SetAudienceState;
+  legacyAssign: string[];
 }
+
 export interface LateTier {
   hours: string;
   coefficient: string;
 }
 
 export function parseResponse(raw: unknown): SettingsResponse {
-  if (typeof raw !== 'object' || raw === null || !('settings' in raw) || !('revision' in raw)) throw new Error('设置响应缺少内容或版本。');
-  if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) throw new Error('设置版本无效。');
-  if (!('lockAt' in raw) || (raw.lockAt !== null && (typeof raw.lockAt !== 'string' || !Number.isFinite(Date.parse(raw.lockAt))))) { throw new Error('封榜时间无效。'); }
+  if (typeof raw !== 'object' || raw === null || !('settings' in raw) || !('revision' in raw)) {
+    throw new Error('设置响应缺少内容或版本。');
+  }
+  if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) {
+    throw new Error('设置版本无效。');
+  }
+  if (!('lockAt' in raw) || (raw.lockAt !== null && (typeof raw.lockAt !== 'string' || !Number.isFinite(Date.parse(raw.lockAt))))) {
+    throw new Error('封榜时间无效。');
+  }
   const contestOptions = { ...CONTEST_DEFAULTS };
   for (const key of CONTEST_KEYS) {
     if (!(key in raw)) continue;
@@ -55,6 +86,11 @@ export function parseResponse(raw: unknown): SettingsResponse {
     langs: parseStringList(Reflect.get(raw, 'langs') ?? []),
     languageOptions: parseLanguages(Reflect.get(raw, 'languageOptions') ?? []),
     groups: parseGroups(Reflect.get(raw, 'groups') ?? []),
+    schools: parseSchools(Reflect.get(raw, 'schools') ?? []),
+    ...(Object.hasOwn(raw, 'audience') && Reflect.get(raw, 'audience') !== undefined
+      ? { audience: parseAudience(Reflect.get(raw, 'audience')) }
+      : {}),
+    legacyAssign: parseStringList(Reflect.get(raw, 'legacyAssign') ?? []),
     ...(Object.hasOwn(raw, 'basic') ? { basic: parseBasicInfo(Reflect.get(raw, 'basic')) } : {}),
     settings: parseSetSettings(raw.settings),
     revision: raw.revision,
@@ -93,36 +129,86 @@ function parseBasicInfo(raw: unknown): SetBasicInfo {
   };
 }
 
+function parseAudience(raw: unknown): SetAudienceState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('参与范围数据无效。');
+  const row = raw as Record<string, unknown>;
+  const mode = row.participantScopeMode;
+  if (mode !== 'none' && mode !== 'groups' && mode !== 'schools') throw new Error('参与范围模式无效。');
+  const participationMode = row.participationMode === 'team' ? 'team' : row.participationMode === 'individual' || row.participationMode === undefined ? 'individual' : null;
+  if (!participationMode) throw new Error('参赛方式无效。');
+  const participationRevision = row.participationRevision === undefined ? 0 : row.participationRevision;
+  if (typeof participationRevision !== 'number' || !Number.isSafeInteger(participationRevision) || participationRevision < 0) {
+    throw new Error('参赛方式版本无效。');
+  }
+  const activeTeamCount = row.activeTeamCount === undefined ? 0 : row.activeTeamCount;
+  if (typeof activeTeamCount !== 'number' || !Number.isSafeInteger(activeTeamCount) || activeTeamCount < 0) {
+    throw new Error('队伍数量无效。');
+  }
+  const clearConfirmation = row.teamModeClearConfirmation === undefined ? '' : row.teamModeClearConfirmation;
+  if (typeof clearConfirmation !== 'string') throw new Error('清空队伍确认码无效。');
+  const code = row._code === undefined ? '' : row._code;
+  if (typeof code !== 'string') throw new Error('邀请码格式无效。');
+  return {
+    participantScopeMode: mode,
+    participantGroupIds: parseStringList(row.participantGroupIds ?? []),
+    participantSchoolIds: parseStringList(row.participantSchoolIds ?? []),
+    _code: code,
+    participationMode,
+    participationRevision,
+    activeTeamCount,
+    teamModeClearConfirmation: clearConfirmation,
+  };
+}
+
 function records(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value) || value.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('设置选项格式无效。');
+  if (!Array.isArray(value) || value.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+    throw new Error('设置选项格式无效。');
+  }
   return value;
 }
+
 function parseStringList(value: unknown): string[] {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new Error('编译器列表无效。');
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new Error('列表选项无效。');
   return value;
 }
+
 function parseLanguages(value: unknown): SettingsResponse['languageOptions'] {
   return records(value).map((row) => {
     if (typeof row.value !== 'string' || typeof row.label !== 'string') throw new Error('编译器选项无效。');
     return { value: row.value, label: row.label };
   });
 }
-function parseGroups(value: unknown): SettingsResponse['groups'] {
+
+function parseSchools(value: unknown): SettingsSchoolOption[] {
   return records(value).map((row) => {
-    if (typeof row._id !== 'string' || (row.name !== null && typeof row.name !== 'string') || typeof row.attachable !== 'boolean') { throw new Error('用户组选项无效。'); }
-    return { id: row._id, name: row.name ?? '已删除的组', attachable: row.attachable };
+    const id = Object.hasOwn(row, '_id') ? row._id : row.id;
+    if (typeof id !== 'string' || !id || typeof row.name !== 'string') throw new Error('学校选项无效。');
+    const attachable = Object.hasOwn(row, 'attachable') && row.attachable !== undefined ? row.attachable : true;
+    if (typeof attachable !== 'boolean') throw new Error('学校选项无效。');
+    return { id, name: row.name, attachable };
   });
 }
+
+function parseGroups(value: unknown): GroupRefOption[] {
+  try {
+    return parseGroupRefOptions(value, 'groups');
+  } catch {
+    throw new Error('用户组选项无效。');
+  }
+}
+
 export function localDate(date: Date): string {
   if (Number.isNaN(date.getTime())) return '';
   const pad = (part: number) => String(part).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
+
 export function tiersOf(settings: Pick<SetSettings, 'late'>): LateTier[] {
   return settings.late.enabled
     ? Object.entries(settings.late.rules).map(([hours, coefficient]) => ({ hours, coefficient: String(coefficient) }))
     : [{ hours: '0', coefficient: '0.8' }];
 }
+
 export interface SettingsDraft {
   basic?: SetBasicInfo;
   settings: SetSettings;
@@ -131,6 +217,7 @@ export interface SettingsDraft {
   contestOptions: ContestOptions;
   langs: string[];
 }
+
 export function draftOf(response: SettingsResponse): SettingsDraft {
   return {
     basic: response.basic,
@@ -141,6 +228,7 @@ export function draftOf(response: SettingsResponse): SettingsDraft {
     langs: response.langs,
   };
 }
+
 export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): SetDeadlineTerms {
   if (late.enabled) {
     const rules: Record<string, number> = {};
@@ -156,7 +244,9 @@ export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): Se
         !Number.isFinite(coefficient) ||
         coefficient <= 0 ||
         coefficient > 1
-      ) { throw new Error('迟交小时须不小于 0，得分系数须大于 0 且不超过 1。'); }
+      ) {
+        throw new Error('迟交小时须不小于 0，得分系数须大于 0 且不超过 1。');
+      }
       if (Object.hasOwn(rules, String(hours))) throw new Error('迟交小时数不能重复。');
       rules[String(hours)] = coefficient;
     }
@@ -164,6 +254,7 @@ export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): Se
   }
   return currentDeadlineTerms(late);
 }
+
 export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse) {
   const settings = { ...draft.settings, late: deadlineWithTiers(draft.settings.late, draft.tiers) };
   let basic = draft.basic;
@@ -176,7 +267,9 @@ export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse)
       (!Number.isFinite(Date.parse(basic.beginAt)) ||
         !Number.isFinite(Date.parse(basic.endAt)) ||
         Date.parse(basic.beginAt) >= Date.parse(basic.endAt))
-    ) { throw new Error('结束时间须晚于开放时间。'); }
+    ) {
+      throw new Error('结束时间须晚于开放时间。');
+    }
     basic = {
       ...basic,
       title: basic.title.trim(),

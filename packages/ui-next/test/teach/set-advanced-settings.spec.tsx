@@ -1,9 +1,11 @@
-import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } from '@hydrooj/common';
+import { useState } from 'react';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS, type SetAuthorization } from '@hydrooj/common';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { confirmDialog } from '@/components/ui/dialog';
 import { LegacyExamDeadline, SetAdvancedSettings } from '../../src/pages/teach/tabs/set-advanced-settings';
+import { SetGroupPermissions } from '../../src/pages/teach/tabs/set-group-permissions';
 import { settingsRequest, draftOf, parseResponse } from '../../src/pages/teach/tabs/set-settings-model';
 
 const transport = vi.hoisted(() => ({ getJson: vi.fn(), postJson: vi.fn() }));
@@ -189,54 +191,58 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson.mock.calls[0][1].settings.experience).toEqual({ ...SET_EXPERIENCE_DEFAULTS, autoSaveBeforeEnd: true });
   });
-  it('adds group permissions without replacing unrelated settings', async () => {
-    const user = await open('用户组权限');
-    await user.click(screen.getByRole('combobox', { name: '选择用户组' }));
-    await user.click(screen.getByRole('option', { name: '一班' }));
-    await user.click(screen.getByRole('button', { name: '添加授权' }));
-    expect(screen.getByRole('heading', { name: '一班' })).toBeVisible();
-    await saved();
-    expect(transport.postJson.mock.calls[0][1].settings.authorization.groups).toEqual([
-      { groupId: '64b000000000000000000001', problems: 'answer', records: 'self', scoreboard: true, afterEnd: true },
-    ]);
-    expect(transport.postJson.mock.calls[0][1].settings.codePolicy).toBe(response().settings.codePolicy);
+  it('omits the moved group permissions sub-tab from advanced settings', async () => {
+    await open();
+    expect(screen.queryByRole('tab', { name: '用户组权限' })).toBeNull();
   });
-  it('distinguishes inherited rules from saved defaults and can activate the displayed defaults without changing a field', async () => {
-    const user = await open('用户组权限');
+
+  it('adds, activates, edits, and removes group permissions via SetGroupPermissions', async () => {
+    const onChange = vi.fn<(next: SetAuthorization | undefined) => void>();
+    function Harness({ initial }: { initial?: SetAuthorization }) {
+      const [auth, setAuth] = useState<SetAuthorization | undefined>(initial);
+      return (
+        <SetGroupPermissions
+          policy={auth}
+          savedPolicy={Boolean(initial)}
+          catalog={[{ id: '64b000000000000000000001', name: '一班', schoolName: null, state: 'active', kind: 'own', attachable: true }]}
+          onChange={(next) => {
+            onChange(next);
+            setAuth(next);
+          }}
+        />
+      );
+    }
+
+    const user = userEvent.setup();
+    const first = render(<Harness />);
     expect(screen.getByText('沿用题目集规则')).toBeVisible();
-    expect(screen.getByRole('combobox', { name: '选择用户组' })).toHaveTextContent('选择用户组');
-    expect(transport.postJson).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '启用分组授权' }));
-    expect(screen.getByText('分组授权待保存')).toBeVisible();
-    await saved();
-    expect(transport.postJson.mock.calls[0][1].settings.authorization).toEqual({ defaults: SET_DEFAULT_PERMISSIONS, groups: [] });
-    expect(screen.getByText('已启用分组授权')).toBeVisible();
-  });
-  it('edits only the selected group and preserves the defaults when switching or removing it', async () => {
-    const group = { ...SET_DEFAULT_PERMISSIONS, groupId: response().groups[0]._id, records: 'list' };
-    transport.getJson.mockResolvedValue({
-      ...response(), settings: { ...response().settings, authorization: { defaults: SET_DEFAULT_PERMISSIONS, groups: [group] } },
+    expect(onChange).toHaveBeenLastCalledWith({ defaults: SET_DEFAULT_PERMISSIONS, groups: [] });
+    await user.click(screen.getByRole('combobox', { name: '选择用户组' }));
+    await user.click(screen.getByRole('option', { name: /一班/ }));
+    await user.click(screen.getByRole('button', { name: '添加授权' }));
+    expect(screen.getByRole('heading', { name: /一班/ })).toBeVisible();
+    expect(onChange).toHaveBeenLastCalledWith({
+      defaults: SET_DEFAULT_PERMISSIONS,
+      groups: [{ groupId: '64b000000000000000000001', problems: 'answer', records: 'self', scoreboard: true, afterEnd: true }],
     });
-    const user = await open('用户组权限');
-    expect(screen.getByRole('button', { name: '一班' })).toHaveAccessibleDescription('可看他人提交列表');
-    await user.click(screen.getByRole('button', { name: '一班' }));
+    first.unmount();
+
+    const group = { ...SET_DEFAULT_PERMISSIONS, groupId: '64b000000000000000000001', records: 'list' as const };
+    render(<Harness initial={{ defaults: SET_DEFAULT_PERMISSIONS, groups: [group] }} />);
+    expect(screen.getByRole('button', { name: /一班/ })).toHaveAccessibleDescription('可看他人提交列表');
+    await user.click(screen.getByRole('button', { name: /一班/ }));
     expect(screen.getByRole('radio', { name: /列出所有/ })).toBeChecked();
-    expect(transport.postJson).not.toHaveBeenCalled();
     await user.click(screen.getByRole('radio', { name: /查看所有明细与代码/ }));
     await user.click(screen.getByRole('button', { name: '默认权限' }));
-    expect(screen.getByRole('button', { name: '一班' })).toHaveAccessibleDescription('可看他人详情与代码');
+    expect(screen.getByRole('button', { name: /一班/ })).toHaveAccessibleDescription('可看他人详情与代码');
     expect(screen.getByRole('radio', { name: /仅看自己/ })).toBeChecked();
-    await saved();
-    expect(transport.postJson.mock.calls[0][1].settings.authorization).toEqual({
-      defaults: SET_DEFAULT_PERMISSIONS, groups: [{ ...group, records: 'details' }],
-    });
-    await user.click(screen.getByRole('button', { name: '一班' }));
+    await user.click(screen.getByRole('button', { name: /一班/ }));
     vi.mocked(confirmDialog).mockResolvedValueOnce(false);
     await user.click(screen.getByRole('button', { name: '移除授权' }));
-    expect(screen.getByRole('heading', { name: '一班' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: /一班/ })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '移除授权' }));
-    await saved();
-    expect(transport.postJson.mock.calls[1][1].settings.authorization).toEqual({ defaults: SET_DEFAULT_PERMISSIONS, groups: [] });
+    expect(onChange).toHaveBeenLastCalledWith({ defaults: SET_DEFAULT_PERMISSIONS, groups: [] });
   });
   it('rejects incomplete time ranges, duplicate late tiers and empty draw quotas before writing', () => {
     const initial = parseResponse(response());

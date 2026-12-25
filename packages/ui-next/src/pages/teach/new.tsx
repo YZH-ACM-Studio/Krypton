@@ -459,7 +459,7 @@ function applyHomework(args: {
   if (!args.courseLocked) {
     next = {
       ...next,
-      participantScopeMode: args.audience.mode === 'groups' ? 'groups' : 'none',
+      participantScopeMode: 'groups',
       participantGroupIds: args.audience.mode === 'groups' ? [...args.audience.groupIds] : [],
     };
   }
@@ -490,15 +490,16 @@ function applyPractice(args: {
   copy: TeachCopySource | null;
 }): PracticeFormState {
   const base = args.snapshot.state;
-  const groups = args.audience.mode === 'groups';
+  const audiencePublic = args.audience.mode === 'all';
+  const audienceGroupIds = args.audience.mode === 'groups' ? [...args.audience.groupIds] : [];
   return {
     ...base,
     title: args.title,
     content: args.copy ? args.statement : base.content,
     description: args.copy ? args.copy.description : base.description,
     stages: practiceStages(args.copy),
-    audiencePublic: !groups,
-    audienceGroupIds: groups ? [...args.audience.groupIds] : [],
+    audiencePublic,
+    audienceGroupIds,
   };
 }
 
@@ -699,9 +700,30 @@ export function TeachNewPage() {
   }, [copy, load]);
 
   useEffect(() => {
+    if (load.status !== 'ready') return;
+    if (load.snapshot.kind === 'homework') {
+      const snap = load.snapshot.value;
+      const locked = courseLocked && snap.courseContext?.groupsLocked !== false;
+      setAudience((current) => {
+        if (locked) {
+          return { mode: 'groups', groupIds: [...snap.state.participantGroupIds], schoolIds: [] };
+        }
+        if (current.mode === null || current.mode === 'all' || current.mode === 'schools' || current.mode === 'redeem_only') {
+          return { mode: 'groups', groupIds: current.groupIds, schoolIds: [] };
+        }
+        return current;
+      });
+    }
+  }, [courseLocked, load]);
+
+  useEffect(() => {
     if (schoolsAllowed || audience.mode !== 'schools') return;
     setAudience((current) => (current.mode === 'schools' ? { ...current, mode: null } : current));
   }, [schoolsAllowed, audience.mode]);
+
+  const homeworkCourseGroupsLocked = courseLocked
+    && type === 'homework'
+    && (load.status !== 'ready' || load.snapshot.kind !== 'homework' || load.snapshot.value.courseContext?.groupsLocked !== false);
 
   function markDirty() {
     setDirty(true);
@@ -719,10 +741,14 @@ export function TeachNewPage() {
       const timeErrors = timeWindowErrors(time);
       if (Object.keys(timeErrors).length > 0) errors.time = timeErrors;
     }
-    if (!courseLocked || type !== 'homework') {
+    if (!homeworkCourseGroupsLocked) {
       if (!schoolsAllowed && audience.mode === 'schools') errors.audience = AUDIENCE_REQUIRED;
       else {
-        const audienceError = audienceErrors(audience);
+        const audienceError = audienceErrors(audience, {
+          allowAll: type !== 'homework',
+          allowRedeemOnly: type === 'practice',
+          allowSchools: schoolsAllowed,
+        });
         if (audienceError) errors.audience = audienceError;
       }
     }
@@ -801,7 +827,7 @@ export function TeachNewPage() {
         copy,
         snapshot,
         fromCourse: homeworkLink,
-        courseLocked: courseLocked && type === 'homework',
+        courseLocked: homeworkCourseGroupsLocked,
       });
       const created = await postForm(legacyEditPath(type, null), body, CREATE_FAILED);
       const tid = created.tid;
@@ -908,7 +934,9 @@ export function TeachNewPage() {
           ) : null}
           {courseLocked && type === 'homework' && courseContext ? (
             <Alert tone="info">
-              {`这是课程《${courseContext.courseTitle}》${courseContext.chapterTitle} 的测验：学生范围跟随课程班级，创建后自动挂到这一章。`}
+              {homeworkCourseGroupsLocked
+                ? `这是课程《${courseContext.courseTitle}》${courseContext.chapterTitle} 的测验：学生范围跟随课程班级，创建后自动挂到这一章。`
+                : `这是课程《${courseContext.courseTitle}》${courseContext.chapterTitle} 的测验：课程面向全站未限定班级，请为本测验指定至少一个用户组，创建后自动挂到这一章。`}
             </Alert>
           ) : null}
           {practiceAttach ? (
@@ -1011,12 +1039,14 @@ export function TeachNewPage() {
                     <AudienceField
                       name="teach-new-audience"
                       value={audience}
+                      allowAll={type !== 'homework'}
+                      allowRedeemOnly={type === 'practice'}
                       allowSchools={schoolsAllowed}
                       groups={catalogs.groups}
                       schools={catalogs.schools}
-                      allDescription={type === 'practice' || type === 'homework' ? '登录即可看到' : '登录即可报名参加'}
+                      allDescription={type === 'practice' ? '登录即可看到' : '登录即可报名参加'}
                       error={fieldErrors.audience}
-                      lockedReason={courseLocked && type === 'homework' ? COURSE_LOCK : null}
+                      lockedReason={homeworkCourseGroupsLocked ? COURSE_LOCK : null}
                       onChange={(next) => {
                         setAudience(next);
                         markDirty();
@@ -1062,13 +1092,15 @@ function formBody(args: {
   }
   if (args.type === 'practice') {
     if (args.snapshot.kind !== 'practice') throw new TypeError('teach_new_snapshot_mismatch');
-    return practiceFormBody(applyPractice({
+    const body = practiceFormBody(applyPractice({
       snapshot: args.snapshot.value,
       title: args.title,
       statement: args.statement,
       audience: args.audience,
       copy: args.copy,
     }));
+    if (args.audience.mode === 'all' || args.audience.mode === 'redeem_only') body.delete('audienceGroupIds');
+    return body;
   }
   if (args.snapshot.kind !== 'contest') throw new TypeError('teach_new_snapshot_mismatch');
   return contestFormBody(applyContest({

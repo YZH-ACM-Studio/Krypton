@@ -326,12 +326,13 @@ describe('students tab', () => {
     const calls = installSnapshots(HOMEWORK_PATH, [homeworkRaw('mount'), homeworkRaw('fresh')]);
     renderTab(workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
 
-    const everyone = await screen.findByRole('radio', { name: /所有人/ });
+    const groupsRadio = await screen.findByRole('radio', { name: /指定用户组/ });
     await waitFor(() => {
-      expect(everyone).toBeChecked();
+      expect(groupsRadio).toBeChecked();
     });
+    expect(screen.queryByRole('radio', { name: /所有人/ })).toBeNull();
     expect(screen.queryByRole('radio', { name: /指定学校/ })).toBeNull();
-    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
 
     await chooseTwoGroups(user);
     await user.click(await screen.findByRole('button', { name: '保存' }));
@@ -505,11 +506,12 @@ describe('students tab', () => {
     installSnapshots(HOMEWORK_PATH, [homeworkRaw('mount')]);
     renderTab(workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
 
-    const everyone = await screen.findByRole('radio', { name: /所有人/ });
+    const groupsRadio = await screen.findByRole('radio', { name: /指定用户组/ });
     await waitFor(() => {
-      expect(everyone).toBeChecked();
+      expect(groupsRadio).toBeChecked();
     });
-    await user.click(screen.getByRole('radio', { name: /指定用户组/ }));
+    await user.click(screen.getByPlaceholderText(GROUP_PLACEHOLDER));
+    await user.click(screen.getByRole('button', { name: '甲班' }));
 
     const link = document.createElement('a');
     link.href = '/p';

@@ -147,6 +147,7 @@ export interface TeachWorkbenchPayload {
     paper: TeachPaper;
     stats: TeachStats;
     capabilities: TeachCapabilities;
+    legacyAssign: string[];
 }
 
 export interface TeachKnowledgeOption {
@@ -903,6 +904,20 @@ async function loadTeachBase(domainId: string, actor: User, type: TeachType, doc
     return { container, paper, links };
 }
 
+function readLegacyAssign(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+    }
+    return out;
+}
+
 export async function buildTeachWorkbenchPayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachWorkbenchPayload> {
     const parsed = parseTeachBase(type, doc);
     const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed);
@@ -928,6 +943,7 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
             isSystemAdmin: actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
             canPin: type === 'practice' && actor.hasPerm(PERM.PERM_PIN_TRAINING),
         },
+        legacyAssign: type === 'practice' ? [] : readLegacyAssign((doc as Tdoc).assign),
     };
     logger.info(
         'Teach workbench domain=%s uid=%d type=%s id=%s problems=%d participants=%d result=ok',

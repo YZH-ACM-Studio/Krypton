@@ -17,7 +17,6 @@ const CHOOSE_ERROR = '请选择给谁做';
 const GROUP_ERROR = '请至少选择一个用户组';
 const SCHOOL_ERROR = '请至少选择一所学校';
 const LOCKED_REASON = '跟随课程班级';
-const ARCHIVED_SUFFIX = '（已归档）';
 
 const GROUPS: AudienceFieldProps['groups'] = [
   { id: 'g-soft', name: '软工 2501', archived: false },
@@ -218,8 +217,8 @@ describe('audience field', () => {
 
     await user.click(groupSearch);
     expect(screen.getByRole('button', { name: '软工 2501' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: `已结课班${ARCHIVED_SUFFIX}` })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: `软工 2501${ARCHIVED_SUFFIX}` })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已结课班已归档' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '软工 2501已归档' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '软工 2501' }));
     expect(onChange).toHaveBeenLastCalledWith(audienceValue({
@@ -256,9 +255,10 @@ describe('audience field', () => {
     });
 
     expect(screen.getByRole('radio', { name: /指定用户组/ })).toBeChecked();
-    expect(screen.getByText(`已结课班${ARCHIVED_SUFFIX}`)).toBeInTheDocument();
+    expect(screen.getByText('已结课班')).toBeInTheDocument();
+    expect(screen.getByText('已归档')).toBeInTheDocument();
     expect(screen.queryByText('中国民航大学')).not.toBeInTheDocument();
-    const chip = screen.getByText(`已结课班${ARCHIVED_SUFFIX}`);
+    const chip = screen.getByText('已结课班');
     expect(isAfter(screen.getByRole('radiogroup'), chip)).toBe(true);
 
     await user.click(screen.getByRole('radio', { name: /所有人/ }));
@@ -268,13 +268,13 @@ describe('audience field', () => {
       schoolIds: ['s-cauc'],
     }));
     expect(screen.getByRole('radio', { name: /所有人/ })).toBeChecked();
-    expect(screen.queryByText(`已结课班${ARCHIVED_SUFFIX}`)).not.toBeInTheDocument();
+    expect(screen.queryByText('已结课班')).not.toBeInTheDocument();
     expect(screen.queryByText(GROUP_HINT)).not.toBeInTheDocument();
     expect(screen.queryByText('中国民航大学')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('radio', { name: /指定用户组/ }));
     expect(onChange).toHaveBeenLastCalledWith(initial);
-    expect(screen.getByText(`已结课班${ARCHIVED_SUFFIX}`)).toBeInTheDocument();
+    expect(screen.getByText('已结课班')).toBeInTheDocument();
     expect(screen.getByText(GROUP_HINT)).toBeInTheDocument();
 
     await user.click(screen.getByRole('radio', { name: /指定学校/ }));
@@ -285,12 +285,12 @@ describe('audience field', () => {
     }));
     expect(screen.getByText('中国民航大学')).toBeInTheDocument();
     expect(isAfter(screen.getByRole('radiogroup'), screen.getByText('中国民航大学'))).toBe(true);
-    expect(screen.queryByText(`已结课班${ARCHIVED_SUFFIX}`)).not.toBeInTheDocument();
+    expect(screen.queryByText('已结课班')).not.toBeInTheDocument();
     expect(screen.queryByText(GROUP_HINT)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('radio', { name: /指定用户组/ }));
     expect(onChange).toHaveBeenLastCalledWith(initial);
-    expect(screen.getByText(`已结课班${ARCHIVED_SUFFIX}`)).toBeInTheDocument();
+    expect(screen.getByText('已结课班')).toBeInTheDocument();
     expect(screen.queryByText('中国民航大学')).not.toBeInTheDocument();
   });
 
@@ -333,7 +333,7 @@ describe('audience field', () => {
     expect(screen.getByText('软工 2501')).toBeInTheDocument();
 
     await user.click(screen.getByRole('textbox'));
-    await user.click(screen.getByRole('button', { name: `已结课班${ARCHIVED_SUFFIX}` }));
+    await user.click(screen.getByRole('button', { name: '已结课班已归档' }));
 
     const next = lastAudience(onChange);
     expect(next.mode).toBe('groups');

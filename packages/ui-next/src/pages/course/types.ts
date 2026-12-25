@@ -1,4 +1,5 @@
 import { isRecord } from '@hydrooj/common';
+import { groupRefPlainLabel, type GroupRefOption } from '@/components/teach/group-ref-picker';
 
 export type CourseExamGate = 'percent' | 'chapter' | 'all';
 
@@ -71,16 +72,24 @@ export interface GroupRefView {
   state: 'active' | 'archived' | 'deleted';
   kind: 'own' | 'school' | 'other-teacher' | 'unknown';
   attachable: boolean;
+  origin?: 'local' | 'classsignin';
+}
+
+export function toGroupRefOption(group: GroupRefView): GroupRefOption {
+  return {
+    id: group._id,
+    name: group.name,
+    schoolName: group.schoolName,
+    state: group.state,
+    kind: group.kind,
+    attachable: group.attachable,
+    ...(group.origin !== undefined ? { origin: group.origin } : {}),
+  };
 }
 
 /** Server fields only. This does not decide whether the actor may attach the group. */
 export function courseGroupOptionLabel(group: GroupRefView, attached: boolean): string {
-  if (group.state === 'deleted') return '已删除的组';
-  let label = group.name ?? '';
-  if (group.kind === 'own') label += '（我的）';
-  if (group.state === 'archived') label += '（已归档）';
-  if (attached && group.attachable === false) label += '（仅可移除）';
-  return label;
+  return groupRefPlainLabel(toGroupRefOption(group), { attached });
 }
 
 /** `groupOptions` ∪ `attachedGroups`, one row per `_id`. The attached view wins on a collision. */

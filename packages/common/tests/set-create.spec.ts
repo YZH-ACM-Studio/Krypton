@@ -46,6 +46,8 @@ describe('problem set create permission', () => {
             endAt: new Date('2026-11-10T04:00:00.000Z'),
             problemCount: 1,
             audienceConfirmed: true,
+            participantScopeMode: 'groups' as const,
+            participantGroupIds: ['64b000000000000000000001'],
             problems: [{ kind: 'programming' as const, judged: true }],
             paperMax: 100,
         };

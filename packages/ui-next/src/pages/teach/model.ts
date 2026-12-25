@@ -112,6 +112,7 @@ export interface TeachWorkbenchPayload {
   paper: TeachPaper;
   stats: TeachStats;
   capabilities: TeachCapabilities;
+  legacyAssign?: string[];
 }
 
 export interface TeachContainerSummary {
@@ -1130,6 +1131,7 @@ export function parseTeachWorkbenchPayload(raw: unknown): TeachWorkbenchPayload 
     paper: readPaper(record, 'paper', ''),
     stats: readStats(record, 'stats', ''),
     capabilities: readCapabilities(record, 'capabilities', ''),
+    ...(Object.hasOwn(record, 'legacyAssign') ? { legacyAssign: readStrings(record, 'legacyAssign', '') } : {}),
   };
 }
 

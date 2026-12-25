@@ -1,11 +1,10 @@
-import { useState } from 'react';
-import { MultiSelect } from '@/components/ui/multi-select';
+import { useMemo, useState } from 'react';
+import { GroupRefPicker } from '@/components/teach/group-ref-picker';
 import { Panel } from '@/components/ui/panel';
 import { SwitchRow } from '../../teach/settings-kit';
 import {
-  courseGroupOptionLabel,
   mergeCourseGroupOptions,
-  type GroupRefView,
+  toGroupRefOption,
 } from '../types';
 import type { CourseEditorPageData } from './model';
 
@@ -34,15 +33,20 @@ export function CourseStudentsTab({ data, selectedIds, onSelectGroups, onDirty, 
   const [courseHidden, setCourseHidden] = useState(course.courseHidden === true);
   assertCourseGroupPayload(data);
 
-  const attachedIds = new Set(data.attachedGroups.map((group) => group._id));
+  const attachedIds = useMemo(
+    () => new Set(data.attachedGroups.map((group) => group._id)),
+    [data.attachedGroups],
+  );
   const mergedGroups = mergeCourseGroupOptions(data.groupOptions, data.attachedGroups);
   const mergedIds = new Set(mergedGroups.map((group) => group._id));
   for (const groupId of selectedIds) {
     if (!mergedIds.has(groupId)) throw new TypeError(`Course group selection has no server view: ${groupId}`);
   }
   // Posted ids follow merge order, the same as the previous editor, not the stored list.
-  const selectableGroups = mergedGroups.filter((group) => group.state !== 'deleted' || selectedIds.has(group._id));
-  const selectedGroupViews = selectableGroups.filter((group) => selectedIds.has(group._id));
+  const selectableGroups = mergedGroups
+    .filter((group) => group.state !== 'deleted' || selectedIds.has(group._id))
+    .map(toGroupRefOption);
+  const selectedGroupViews = selectableGroups.filter((group) => selectedIds.has(group.id));
 
   return (
     <div hidden={!active} className="flex max-w-3xl flex-col gap-6">
@@ -50,23 +54,16 @@ export function CourseStudentsTab({ data, selectedIds, onSelectGroups, onDirty, 
         title="班级"
         description="指定后只有这些用户组里已绑定的学生能看到和进入这门课；不指定则全站可见。"
       >
-        <MultiSelect<GroupRefView>
+        <GroupRefPicker
           options={selectableGroups}
           value={selectedGroupViews}
+          attachedIds={attachedIds}
           onChange={(next) => {
-            const nextIds = next.map((group) => group._id);
+            const nextIds = next.map((group) => group.id);
             if (sameGroupIds(selectedIds, nextIds)) return;
             onSelectGroups(new Set(nextIds));
             onDirty();
           }}
-          getKey={(group) => group._id}
-          getLabel={(group) => courseGroupOptionLabel(group, attachedIds.has(group._id))}
-          renderChip={(group) => (
-            <>
-              <span className="sr-only">已选</span>
-              <span>{courseGroupOptionLabel(group, attachedIds.has(group._id))}</span>
-            </>
-          )}
           name="courseGroupIds"
           placeholder="搜索班级"
           emptyText="没有匹配的班级"

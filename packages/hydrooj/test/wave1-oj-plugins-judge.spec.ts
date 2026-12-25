@@ -117,7 +117,7 @@ describe('PERF-05B / OVER-03: krypton-permits opt-in preload, covering projectio
             await repo.listProblemAclMutationLocksForUser('system', 9);
 
             const permitsProj = findCalls.find((c) => c.coll === 'problem.permits')?.options?.projection;
-            assert.deepEqual(permitsProj, { _id: 0, domainId: 1, uid: 1, active: 1, role: 1, pid: 1 });
+            assert.deepEqual(permitsProj, { _id: 0, domainId: 1, uid: 1, active: 1, role: 1, pid: 1, capabilities: 1, preset: 1 });
             const fencesProj = findCalls.find((c) => c.coll === 'problem.aclMutationFences')?.options?.projection;
             assert.deepEqual(fencesProj, { _id: 0, domainId: 1, uid: 1, pid: 1 });
             const locksProj = findCalls.find((c) => c.coll === 'document')?.options?.projection;

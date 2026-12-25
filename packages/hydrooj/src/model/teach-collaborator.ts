@@ -73,7 +73,11 @@ function getOptionalColl(): Collection<TeachCollaboratorDoc> | null {
     const dbService = getRuntimeDb();
     if (!dbService) return null;
     try {
-        return dbService.collection('teach.collaborators');
+        const coll = dbService.collection('teach.collaborators');
+        if (!coll || typeof coll.find !== 'function' || typeof coll.findOne !== 'function') {
+            return null;
+        }
+        return coll;
     } catch (error) {
         if (error instanceof ReferenceError) return null;
         throw error;

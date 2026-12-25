@@ -79,7 +79,11 @@ function getOptionalColl(): Collection<ProblemShareGrantDoc> | null {
     const dbService = getRuntimeDb();
     if (!dbService) return null;
     try {
-        return dbService.collection('problem.shareGrants');
+        const coll = dbService.collection('problem.shareGrants');
+        if (!coll || typeof coll.find !== 'function' || typeof coll.findOne !== 'function') {
+            return null;
+        }
+        return coll;
     } catch (error) {
         if (error instanceof ReferenceError) return null;
         throw error;

@@ -278,7 +278,12 @@ async function canSearchRecordStudents(actor: TeachActor, tdoc?: Tdoc): Promise<
  * NEVER relies on `handler.tdoc`, because `RecordDetailHandler.prepare` clears
  * `this.tdoc = undefined` for individual contests.
  */
-export async function canRejudgeOrCancelRecord(domainId: string, actor: TeachActor, rdoc: RecordDoc): Promise<boolean> {
+export async function canRejudgeOrCancelRecord(
+    domainId: string,
+    actor: TeachActor,
+    rdoc: RecordDoc,
+    prefetchedTdoc?: Tdoc | null,
+): Promise<boolean> {
     if (actor.hasPerm(PERM.PERM_REJUDGE)) return true;
     // Step 1: same domain
     if (!domainId || rdoc.domainId !== domainId) return false;
@@ -286,15 +291,24 @@ export async function canRejudgeOrCancelRecord(domainId: string, actor: TeachAct
     if (!(rdoc.contest instanceof ObjectId) || isNonContestSentinel(rdoc.contest)) return false;
     // Step 3: exclude virtual attempts and post-contest practice / practice-pretest
     if (rdoc.virtualAttemptId || rdoc.setPractice || rdoc.setPracticePretest) return false;
-    // Step 4: live-read contest document and verify domain + rejudge_records capability
+    // Step 4: live-read contest document (or reuse verified refreshed prefetchedTdoc) and verify domain + rejudge_records capability
     let tdoc: Tdoc | null = null;
-    try {
-        tdoc = await contest.get(domainId, rdoc.contest);
-    } catch (error) {
-        if (error instanceof ContestNotFoundError || (error instanceof Error && error.name === 'ContestNotFoundError')) {
-            return false;
+    if (
+        prefetchedTdoc &&
+        prefetchedTdoc.domainId === domainId &&
+        prefetchedTdoc.docId instanceof ObjectId &&
+        prefetchedTdoc.docId.equals(rdoc.contest)
+    ) {
+        tdoc = prefetchedTdoc;
+    } else {
+        try {
+            tdoc = await contest.get(domainId, rdoc.contest);
+        } catch (error) {
+            if (error instanceof ContestNotFoundError || (error instanceof Error && error.name === 'ContestNotFoundError')) {
+                return false;
+            }
+            throw error;
         }
-        throw error;
     }
     if (!tdoc || tdoc.domainId !== domainId) return false;
     const access = await resolveTeachCapabilitiesForContestDoc(domainId, actor, tdoc);
@@ -305,6 +319,7 @@ async function resolveRecordListScoreActionsForActor(
     domainId: string,
     actor: TeachActor,
     rdocs: RecordDoc[],
+    prefetchedTdoc?: Tdoc | null,
 ): Promise<Record<string, RecordScoreAction>> {
     if (!rdocs.length) return {};
     if (actor.hasPerm(PERM.PERM_REJUDGE)) {
@@ -319,7 +334,7 @@ async function resolveRecordListScoreActionsForActor(
         const key = rdoc.contest.toHexString();
         let allowed = contestPermCache.get(key);
         if (allowed === undefined) {
-            allowed = await canRejudgeOrCancelRecord(domainId, actor, rdoc);
+            allowed = await canRejudgeOrCancelRecord(domainId, actor, rdoc, prefetchedTdoc);
             contestPermCache.set(key, allowed);
         }
         if (allowed) eligible.push(rdoc);
@@ -1785,7 +1800,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             );
 
             const scoreActionsPromise = !this.pretest
-                ? resolveRecordListScoreActionsForActor(String(this.domain?._id || this.args.domainId || ''), this.user, eligible)
+                ? resolveRecordListScoreActionsForActor(String(this.domain?._id || this.args.domainId || ''), this.user, eligible, activeTdoc)
                 : Promise.resolve<Record<string, RecordScoreAction>>({});
 
             let udict: Record<number, any> = {};
@@ -2180,7 +2195,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         }
         const canRejudgeDetail =
             !this.liveClientRecordCodeOnly &&
-            (await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc));
+            (await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc, this.tdoc));
         const recordScoreAction = canRejudgeDetail ? await getRecordScoreAction(rdoc, true) : null;
         if (this.disposed) return;
         const canSeeConnHomework = Boolean(

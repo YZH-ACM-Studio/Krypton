@@ -4,6 +4,8 @@ import {
     assertSetCreateAllowed,
     isContestPurpose,
     teachTypeOfContestRule,
+    type SetPaperPoints,
+    type SetProblemPoints,
     type SetPurpose,
     type TeachType,
 } from '@hydrooj/common';
@@ -11,10 +13,11 @@ import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError, localizedErrorText, ValidationError } from '../error';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import type { TeachActor } from '../lib/teach-access';
-import { canReadTeachCopy, loadUsableDocIds } from '../lib/teach-copy';
+import { canReadTeachCopyInDomain, loadUsableDocIds } from '../lib/teach-copy';
 import { copiedDraftUpdate, selectCopiedDraftFields } from '../lib/set-publication';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
+import { assertProblemBankSelection, type ProblemAclUser } from '../model/problem-access';
 import { Handler } from '../service/server';
 
 const logger = new Logger('set-draft');
@@ -45,6 +48,34 @@ function missingSource(): never {
 
 function targetTeachType(kind: SetPurpose): TeachType {
     return kind === 'contest' ? 'exam' : kind;
+}
+
+function isExcludedPointEntry(sourceSetPoints: unknown, pid: number): boolean {
+    if (!isRecord(sourceSetPoints)) return false;
+    const entry = sourceSetPoints[String(pid)];
+    return isRecord(entry) && entry.excluded === true;
+}
+
+function sanitizeCopiedSetPoints(sourceSetPoints: unknown, pids: readonly number[]): SetPaperPoints | undefined {
+    if (!isRecord(sourceSetPoints) || pids.length === 0) return undefined;
+    const entries: Array<[number, SetProblemPoints]> = [];
+    for (const pid of pids) {
+        const raw = sourceSetPoints[String(pid)];
+        if (!isRecord(raw) || raw.excluded === true) continue;
+        if (typeof raw.points !== 'number' || !Number.isFinite(raw.points) || raw.points < 0) continue;
+        if (typeof raw.rawMax !== 'number' || !Number.isFinite(raw.rawMax) || raw.rawMax < 0) continue;
+        if (raw.rawMax === 0 && raw.points !== 0) continue;
+        entries.push([
+            pid,
+            {
+                points: raw.points,
+                rawMax: raw.rawMax,
+                ...(raw.fromLegacyWeight === true ? { fromLegacyWeight: true as const } : {}),
+            },
+        ]);
+    }
+    if (entries.length === 0 || entries.length !== pids.length) return undefined;
+    return Object.fromEntries(entries);
 }
 
 class SetDraftCreateHandler extends Handler {
@@ -86,7 +117,7 @@ class SetDraftCreateHandler extends Handler {
             if (!source) missingSource();
             const actor = actorOf(this);
             const sourceType = sourceTeachType(source.rule);
-            if (!canReadTeachCopy(actor, sourceType, source)) missingSource();
+            if (!(await canReadTeachCopyInDomain(domainId, actor, sourceType, source))) missingSource();
             let copied: ReturnType<typeof copiedDraftUpdate>;
             try {
                 copied = copiedDraftUpdate(source, kind);
@@ -100,7 +131,9 @@ class SetDraftCreateHandler extends Handler {
                 rejectSetConfigError('set', error);
             }
             const usable = await loadUsableDocIds(domainId, actor, copied.pids);
-            const unusable = new Set<number>(copied.pids.filter((pid) => !usable.has(pid)));
+            const unusable = new Set<number>(
+                copied.pids.filter((pid) => !usable.has(pid) || isExcludedPointEntry(source.setPoints, pid)),
+            );
             if (typeof source.title !== 'string' || typeof source.owner !== 'number') missingSource();
             const statement = typeof raw.statement === 'string'
                 ? raw.statement.trim()
@@ -123,6 +156,10 @@ class SetDraftCreateHandler extends Handler {
                 rejectSetConfigError('set', error);
             }
             if (targetTeachType(kind) !== sourceType && kind !== 'contest') missingSource();
+            if (fields.pids.length > 0) {
+                await assertProblemBankSelection(domainId, fields.pids, actor as ProblemAclUser, []);
+            }
+            const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids);
             let docId;
             try {
                 docId = await contest.addDraft(domainId, this.user._id, kind, raw.title);
@@ -132,8 +169,10 @@ class SetDraftCreateHandler extends Handler {
             await contest.edit(domainId, docId, {
                 pids: fields.pids,
                 setConfig: copied.setConfig,
-                ...(source.setPoints ? { setPoints: Object.fromEntries(fields.pids.map((pid) => [pid, source.setPoints[pid]])) } : {}),
-                ...(source.setTargetScore != null ? { setTargetScore: source.setTargetScore } : {}),
+                ...(cleanedSetPoints ? { setPoints: cleanedSetPoints } : {}),
+                ...(source.setTargetScore != null && (cleanedSetPoints !== undefined || !source.setPoints)
+                    ? { setTargetScore: source.setTargetScore }
+                    : {}),
                 content: fields.content,
                 copiedFrom: fields.copiedFrom,
                 ...(fields.score ? { score: fields.score } : {}),

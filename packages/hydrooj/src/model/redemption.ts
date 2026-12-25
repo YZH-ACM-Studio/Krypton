@@ -7,6 +7,7 @@ import { Context } from '../context';
 import db from '../service/db';
 import { studentDirectory } from '../service/student-directory';
 import { assertCourseAccessible } from '../lib/course-access';
+import { createKeyedGate, withCodeGate } from '../lib/code-gate';
 import { isCourseKind, isProblemSetKind } from '../lib/training-kind';
 import { computePrerequisiteClosure, ProblemSetStageGraphError } from '../lib/problem-set-stage';
 import { PERM, PRIV } from './builtin';
@@ -134,47 +135,7 @@ function hintOf(digest: string): string {
     return digest.slice(-8);
 }
 
-const codeGates = new Map<string, Promise<unknown>>();
-async function withCodeGate<T>(codeId: string, work: () => Promise<T>): Promise<T> {
-    const previous = codeGates.get(codeId) || Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-        release = resolve;
-    });
-    const chained = previous.then(
-        () => current,
-        () => current,
-    );
-    codeGates.set(codeId, chained);
-    await previous.catch(() => undefined);
-    try {
-        return await work();
-    } finally {
-        release();
-        if (codeGates.get(codeId) === chained) codeGates.delete(codeId);
-    }
-}
-
-const batchGates = new Map<string, Promise<unknown>>();
-async function withBatchGate<T>(batchId: string, work: () => Promise<T>): Promise<T> {
-    const previous = batchGates.get(batchId) || Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-        release = resolve;
-    });
-    const chained = previous.then(
-        () => current,
-        () => current,
-    );
-    batchGates.set(batchId, chained);
-    await previous.catch(() => undefined);
-    try {
-        return await work();
-    } finally {
-        release();
-        if (batchGates.get(batchId) === chained) batchGates.delete(batchId);
-    }
-}
+const withBatchGate = createKeyedGate();
 
 async function defaultHmacKeys(): Promise<{ current: number; keys: Record<string, string> }> {
     const stored = system.get(HMAC_SETTING);

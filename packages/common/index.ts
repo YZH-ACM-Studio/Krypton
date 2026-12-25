@@ -24,5 +24,7 @@ export * from './status';
 export * from './structured-code';
 export * from './subtask';
 export * from './teach';
+export * from './teach-collaboration';
+export * from './teach-share-code';
 export * from './teacher-capabilities';
 export * from './types';

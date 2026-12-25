@@ -29,17 +29,18 @@ const EDIT_PATH = `/problem-sets/${PRACTICE_ID}/edit`;
 const SHARE_PATH = `/teach/practice/${PRACTICE_ID}/share`;
 const SERVER_MESSAGE = '标题不能为空。';
 const SHARE_REJECTED = '这些题现在不能共享。';
-const SHARE_PANEL_DESCRIPTION = '共享后，其他老师可以在「学校共享」里复制一份去用（题目、分值、设置），时间和学生由他们自己填。学生永远看不到。';
+const SHARE_PANEL_DESCRIPTION = '共享后，本校老师可以在「学校共享」里复制一份去用（题目、分值、设置），时间和学生由他们自己填。学生永远看不到。';
 const SHARE_LABEL = '在学校内共享';
 const SHARE_ON = '正在共享。关掉后已经复制走的不受影响。';
 const SHARE_OFF = '没有共享。';
 const SHARE_DISABLED = '只有所有者能共享这个题目集。';
+const SHARE_NO_SCHOOL_DISABLED = '您尚未绑定所属学校，请改用「手动分享码」发给指定老师。';
 const SHARE_STOPPED = '已停止共享，已经复制走的不受影响';
 const SHARE_STALE = '题目集里的题刚刚有变化，请重新打开共享';
 const FRESH_DIALOG_TITLE = '先把 1 道题共享到学校题库';
 const OWN_DIALOG_TITLE = '先把 2 道题共享到学校题库';
 const OWN_DIALOG_LEAD = '别的老师复制时要能选用这里的每一道题。下面 2 道是你自己的隐藏题，还没共享。';
-const OWN_DIALOG_NOTE = '共享后所有老师都能预览、选用这些题，但不能修改；学生在题目集外仍然看不到。题目集里如果有别人的、没共享的隐藏题，这里会列出来，并且不能共享（D49）。';
+const OWN_DIALOG_NOTE = '共享后所有老师都能预览、选用这些题，但不能修改；学生在题目集外仍然看不到。题目集里如果有别人的、没共享的隐藏题，这里会列出来，并且不能共享。';
 const OTHERS_TITLE = '这个题目集还不能共享';
 const OTHERS_NOTE = '这些是别人的隐藏题，需要他们先共享到学校题库。';
 const COLLABORATOR_DESCRIPTION = '协作者能和你一样管理这个作业，但不能删除它。';
@@ -448,6 +449,7 @@ describe('share panel', () => {
     expect(dialog.className).toContain('sm:max-w-sm');
     expect(within(dialog).getByText(OWN_DIALOG_LEAD)).toBeTruthy();
     expect(within(dialog).getByText(OWN_DIALOG_NOTE)).toBeTruthy();
+    expect(dialog.textContent ?? '').not.toContain('D49');
     expect(within(dialog).getByText('P5240')).toBeTruthy();
     expect(within(dialog).getByText('顺序栈的入栈与出栈')).toBeTruthy();
     expect(within(dialog).getByText('P5242')).toBeTruthy();
@@ -666,6 +668,125 @@ describe('share panel', () => {
     expect(screen.getByText(SHARE_LABEL)).toBeTruthy();
     expect(screen.getByText(SHARE_DISABLED)).toBeTruthy();
     expect(screen.queryByText(SHARE_OFF)).toBeNull();
+  });
+
+  it('disables sharing and guides to share code when the teacher has no bound school', async () => {
+    const calls = installFetch(({ method, url }) => {
+      if (method === 'GET' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          actorHasSchool: false,
+          isSystemAdmin: false,
+          availableSchools: [],
+        }));
+      }
+      return hydroError('不该请求这个地址。', 404);
+    });
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    const toggle = await screen.findByRole('switch', { name: SHARE_LABEL });
+    expect(toggle).toBeDisabled();
+    expect(screen.getByText(SHARE_NO_SCHOOL_DISABLED)).toBeTruthy();
+    expect(calls.filter((call) => call.method === 'POST')).toHaveLength(0);
+  });
+
+  it('displays single school scope and posts schoolIds for a single-school teacher', async () => {
+    const user = userEvent.setup();
+    const schoolA = '64b0000000000000000000a1';
+    const calls = installFetch(({ method, url }) => {
+      if (method === 'GET' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          actorHasSchool: true,
+          isSystemAdmin: false,
+          availableSchools: [{ id: schoolA, name: '第一中学' }],
+        }));
+      }
+      if (method === 'POST' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          shared: {
+            ...sharedStamp(),
+            schoolIds: [schoolA],
+            schoolNames: ['第一中学'],
+            legacyUnscoped: false,
+          },
+          actorHasSchool: true,
+          isSystemAdmin: false,
+          availableSchools: [{ id: schoolA, name: '第一中学' }],
+        }));
+      }
+      return hydroError('不该请求这个地址。', 404);
+    });
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    expect(await screen.findByText('所属学校范围：第一中学')).toBeTruthy();
+    await user.click(labeledSwitch(SHARE_LABEL));
+    await waitFor(() => {
+      expect(calls.filter((call) => call.method === 'POST')).toHaveLength(1);
+    });
+    expect(jsonBody(calls.find((call) => call.method === 'POST')?.body ?? '')).toEqual({
+      shared: true,
+      schoolIds: [schoolA],
+    });
+    expect(await screen.findByText('当前共享范围：第一中学')).toBeTruthy();
+  });
+
+  it('lets a multi-school teacher select a subset of schools and lets an admin require non-empty selection', async () => {
+    const user = userEvent.setup();
+    const schoolA = '64b0000000000000000000a1';
+    const schoolB = '64b0000000000000000000b2';
+    const schools = [
+      { id: schoolA, name: '第一中学' },
+      { id: schoolB, name: '第二中学' },
+    ];
+    const calls = installFetch(({ method, url }) => {
+      if (method === 'GET' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          actorHasSchool: true,
+          isSystemAdmin: false,
+          availableSchools: schools,
+        }));
+      }
+      if (method === 'POST' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          shared: {
+            ...sharedStamp(),
+            schoolIds: [schoolA],
+            schoolNames: ['第一中学'],
+            legacyUnscoped: false,
+          },
+          actorHasSchool: true,
+          isSystemAdmin: false,
+          availableSchools: schools,
+        }));
+      }
+      return hydroError('不该请求这个地址。', 404);
+    });
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    const secondSchool = await screen.findByRole('checkbox', { name: '第二中学' });
+    expect(secondSchool).toBeChecked();
+    await user.click(secondSchool);
+    expect(secondSchool).not.toBeChecked();
+    await user.click(labeledSwitch(SHARE_LABEL));
+    await waitFor(() => {
+      expect(calls.filter((call) => call.method === 'POST')).toHaveLength(1);
+    });
+    expect(jsonBody(calls.find((call) => call.method === 'POST')?.body ?? '')).toEqual({
+      shared: true,
+      schoolIds: [schoolA],
+    });
+
+    cleanup();
+    const adminCalls = installFetch(({ method, url }) => {
+      if (method === 'GET' && url.pathname === SHARE_PATH) {
+        return jsonResponse(sharePayload({
+          actorHasSchool: false,
+          isSystemAdmin: true,
+          availableSchools: schools,
+        }));
+      }
+      return hydroError('不该请求这个地址。', 404);
+    });
+    render(withDialog(<SharePanel type="practice" id={PRACTICE_ID} canShare />));
+    await user.click(await screen.findByRole('switch', { name: SHARE_LABEL }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('请至少选择一个要共享到的学校。');
+    expect(adminCalls.filter((call) => call.method === 'POST')).toHaveLength(0);
   });
 });
 

@@ -1,6 +1,5 @@
 import {
     createDraftConfig,
-    currentDeadlineTerms,
     parseSetConfig,
     parseSetSettings,
     readStoredSetConfig,
@@ -67,12 +66,27 @@ export function buildDraftFields(purpose: SetPurpose, title: unknown): SetDraftF
 
 export function copyConfigAsDraft(source: SetConfig): SetConfig {
     const parsed = parseSetConfig(source);
+    const {
+        authorization: _strippedAuthorization,
+        experience,
+        feedback,
+        late,
+        ...rest
+    } = parsed.settings;
+    const sanitizedLate = late.enabled === false && late.practice === true
+        ? ({ enabled: false, practice: true } as const)
+        : ({ enabled: false } as const);
     return {
         schemaVersion: parsed.schemaVersion,
         purpose: parsed.purpose,
         publication: 'draft',
         revision: 1,
-        settings: parseSetSettings({ ...parsed.settings, late: currentDeadlineTerms(parsed.settings.late) }),
+        settings: parseSetSettings({
+            ...rest,
+            ...(experience !== undefined ? { experience: { ...experience, announcement: '' } } : {}),
+            feedback: { ...feedback, gradesReleased: false },
+            late: sanitizedLate,
+        }),
     };
 }
 

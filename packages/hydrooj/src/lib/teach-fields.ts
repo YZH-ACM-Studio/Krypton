@@ -4,6 +4,7 @@ import { ObjectId } from 'mongodb';
 export interface TeachSchoolShared {
     sharedBy: number;
     sharedAt: Date;
+    schoolIds?: ObjectId[];
 }
 
 export interface TeachCopiedFrom {
@@ -42,6 +43,7 @@ declare module '../model/problem' {
 }
 
 const SCHOOL_SHARE_KEYS = ['sharedBy', 'sharedAt'] as const;
+const SCHOOL_SHARE_SCOPED_KEYS = ['sharedBy', 'sharedAt', 'schoolIds'] as const;
 const COPIED_FROM_KEYS = ['copiedAt', 'copiedBy', 'id', 'ownerUid', 'title', 'type'] as const;
 
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
@@ -63,7 +65,30 @@ function invalid(message: string): never {
     throw new TypeError(message);
 }
 
-function readShare(raw: unknown, message: string): TeachSchoolShared | null {
+function compareObjectIdHex(left: ObjectId, right: ObjectId): number {
+    const leftHex = left.toHexString();
+    const rightHex = right.toHexString();
+    if (leftHex < rightHex) return -1;
+    if (leftHex > rightHex) return 1;
+    return 0;
+}
+
+export function normalizeSchoolShareIds(raw: unknown, message = 'teach_school_shared_invalid'): ObjectId[] {
+    if (!Array.isArray(raw) || raw.length === 0) invalid(message);
+    const seen = new Set<string>();
+    const normalized: ObjectId[] = [];
+    for (const item of raw) {
+        if (!(item instanceof ObjectId)) invalid(message);
+        const hex = item.toHexString();
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        normalized.push(item);
+    }
+    normalized.sort(compareObjectIdHex);
+    return normalized;
+}
+
+function readShare(raw: unknown, message: string): ProblemSchoolBank | null {
     if (raw === undefined) return null;
     if (!isPlainObject(raw) || !hasExactKeys(raw, SCHOOL_SHARE_KEYS)) invalid(message);
     const { sharedBy, sharedAt } = raw;
@@ -71,9 +96,30 @@ function readShare(raw: unknown, message: string): TeachSchoolShared | null {
     return { sharedBy, sharedAt };
 }
 
+/**
+ * Missing field → null. Accepts exact keys `['sharedBy','sharedAt']` (legacy unscoped,
+ * never backfilled) or `['sharedBy','sharedAt','schoolIds']`. Any other shape →
+ * TypeError('teach_school_shared_invalid').
+ */
+export function parseTeachSchoolShared(raw: unknown): TeachSchoolShared | null {
+    if (raw === undefined) return null;
+    if (!isPlainObject(raw)) invalid('teach_school_shared_invalid');
+    const isLegacyShape = hasExactKeys(raw, SCHOOL_SHARE_KEYS);
+    const isScopedShape = !isLegacyShape && hasExactKeys(raw, SCHOOL_SHARE_SCOPED_KEYS);
+    if (!isLegacyShape && !isScopedShape) invalid('teach_school_shared_invalid');
+    const { sharedBy, sharedAt } = raw;
+    if (!positiveSafeInteger(sharedBy) || !validDate(sharedAt)) invalid('teach_school_shared_invalid');
+    if (!isScopedShape) return { sharedBy, sharedAt };
+    return {
+        sharedBy,
+        sharedAt,
+        schoolIds: normalizeSchoolShareIds(raw.schoolIds, 'teach_school_shared_invalid'),
+    };
+}
+
 /** Missing field → null. Any other shape → TypeError('teach_school_shared_invalid'). */
 export function readSchoolShared(raw: unknown): TeachSchoolShared | null {
-    return readShare(raw, 'teach_school_shared_invalid');
+    return parseTeachSchoolShared(raw);
 }
 
 /** Missing field → null. Any other shape → TypeError('problem_school_bank_invalid'). */

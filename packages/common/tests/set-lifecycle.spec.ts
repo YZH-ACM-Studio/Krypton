@@ -51,4 +51,109 @@ describe('problem set lifecycle', () => {
         expect(copy.settings.codePolicy).to.equal('acm');
         expect(copy.settings).to.not.equal(source.settings);
     });
+
+    it('sanitizes authorization, gradesReleased, late deadline terms, and experience announcement when copying', () => {
+        const base = createDraftConfig('homework');
+        const source = parseSetConfig({
+            ...base,
+            publication: 'published',
+            revision: 7,
+            settings: {
+                ...base.settings,
+                authorization: {
+                    defaults: { problems: 'answer', records: 'self', scoreboard: true, afterEnd: true },
+                    groups: [
+                        {
+                            groupId: '64b0000000000000000000aa',
+                            problems: 'view',
+                            records: 'details',
+                            scoreboard: false,
+                            afterEnd: false,
+                        },
+                    ],
+                },
+                experience: {
+                    announcement: '旧班级的内部通知',
+                    discussion: false,
+                    allowSelfTest: false,
+                    autoSaveBeforeEnd: true,
+                    prohibitCodePaste: true,
+                    showDisplayName: true,
+                    showDifficulty: true,
+                    hideTestCases: true,
+                    hideTotalScore: true,
+                },
+                feedback: {
+                    ...base.settings.feedback,
+                    gradesReleased: true,
+                },
+                late: {
+                    enabled: true,
+                    onTimeAt: new Date('2026-10-15T12:00:00.000Z'),
+                    rules: { 24: 0.8, 48: 0.5 },
+                    history: [
+                        {
+                            until: new Date('2026-10-10T12:00:00.000Z'),
+                            endAt: new Date('2026-10-20T12:00:00.000Z'),
+                            revision: 2,
+                            terms: { enabled: false },
+                        },
+                    ],
+                },
+            },
+        });
+
+        const copy = copyConfigAsDraft(source);
+        expect(Object.hasOwn(copy.settings, 'authorization')).to.equal(false);
+        expect(copy.settings.authorization).to.equal(undefined);
+        expect(copy.settings.feedback.gradesReleased).to.equal(false);
+        expect(copy.settings.late).to.deep.equal({ enabled: false });
+        expect(Object.hasOwn(copy.settings.late, 'onTimeAt')).to.equal(false);
+        expect(Object.hasOwn(copy.settings.late, 'rules')).to.equal(false);
+        expect(Object.hasOwn(copy.settings.late, 'history')).to.equal(false);
+        expect(copy.settings.experience).to.deep.equal({
+            announcement: '',
+            discussion: false,
+            allowSelfTest: false,
+            autoSaveBeforeEnd: true,
+            prohibitCodePaste: true,
+            showDisplayName: true,
+            showDifficulty: true,
+            hideTestCases: true,
+            hideTotalScore: true,
+        });
+        // Source remains untouched.
+        expect(source.settings.authorization?.groups.length).to.equal(1);
+        expect(source.settings.feedback.gradesReleased).to.equal(true);
+        expect(source.settings.experience?.announcement).to.equal('旧班级的内部通知');
+    });
+
+    it('preserves practice mode flag on late while clearing history and keeps absent experience absent', () => {
+        const base = createDraftConfig('exam');
+        const source = parseSetConfig({
+            ...base,
+            publication: 'published',
+            revision: 3,
+            settings: {
+                ...base.settings,
+                late: {
+                    enabled: false,
+                    practice: true,
+                    history: [
+                        {
+                            until: new Date('2026-10-10T12:00:00.000Z'),
+                            endAt: new Date('2026-10-20T12:00:00.000Z'),
+                            revision: 2,
+                            terms: { enabled: false },
+                        },
+                    ],
+                },
+            },
+        });
+
+        const copy = copyConfigAsDraft(source);
+        expect(copy.settings.late).to.deep.equal({ enabled: false, practice: true });
+        expect(Object.hasOwn(copy.settings.late, 'history')).to.equal(false);
+        expect(Object.hasOwn(copy.settings, 'experience')).to.equal(false);
+    });
 });

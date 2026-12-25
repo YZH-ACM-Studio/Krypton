@@ -25,10 +25,17 @@ import {
 } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { PERM, PRIV } from '../model/builtin';
+import { assertProblemReadyForUse } from '../model/code-evaluation-lifecycle';
 import * as document from '../model/document';
 import problem, { type ProblemDoc } from '../model/problem';
 import * as training from '../model/training';
 import user from '../model/user';
+import {
+    assertProgrammingStatementComplete,
+    compileProgrammingStatement,
+    ProgrammingStatementValidationError,
+} from './programming-statement';
+import { resolveStaffSchoolScope, type StaffScopeActor } from './staff-school-scope';
 import {
     canCreateTeachType,
     canManageTeachContainer,
@@ -37,7 +44,7 @@ import {
     type TeachDoc,
 } from './teach-access';
 import { buildProblemContainerSelectionScope, type ProblemAccessScopeUser } from './problem-access-scope';
-import { readCopiedFrom, readSchoolShared } from './teach-fields';
+import { parseTeachSchoolShared, readCopiedFrom, type TeachSchoolShared } from './teach-fields';
 import { isCourseKind } from './training-kind';
 import { storedSetConfigOrNull } from './set-publication';
 
@@ -293,12 +300,20 @@ function containerIdOf(doc: TeachDoc): ObjectId {
     invalid('id', localizedErrorText`题目集不存在。`);
 }
 
-function sharedForCopy(doc: TeachDoc): boolean {
+function sharedRecordForCopy(doc: TeachDoc): TeachSchoolShared | null {
     try {
-        return readSchoolShared(doc.schoolShared) !== null;
+        return parseTeachSchoolShared(doc.schoolShared);
     } catch (error) {
         rethrowType(error, 'teach_school_shared_invalid', 'schoolShared', localizedErrorText`学校共享数据无效。`);
     }
+}
+
+function staffActorOf(actor: TeachActor): StaffScopeActor {
+    const scoped = actor as TeachActor & { parentSchoolId?: ObjectId[] };
+    return {
+        _id: actor._id,
+        ...(Array.isArray(scoped.parentSchoolId) ? { parentSchoolId: scoped.parentSchoolId } : {}),
+    };
 }
 
 function storedCopiedFrom(doc: TeachDoc): ReturnType<typeof readCopiedFrom> {
@@ -309,9 +324,61 @@ function storedCopiedFrom(doc: TeachDoc): ReturnType<typeof readCopiedFrom> {
     }
 }
 
-export function canReadTeachCopy(actor: TeachActor, type: TeachType, doc: TeachDoc): boolean {
+function schoolScopeMatches(
+    sharedSchoolIds: readonly ObjectId[],
+    actorSchoolScope: readonly ObjectId[] | undefined,
+): boolean {
+    if (!actorSchoolScope || actorSchoolScope.length === 0) return false;
+    return sharedSchoolIds.some((schoolId) => actorSchoolScope.some((candidate) => candidate.equals(schoolId)));
+}
+
+export function canReadTeachCopy(
+    actor: TeachActor,
+    type: TeachType,
+    doc: TeachDoc,
+    actorSchoolScope?: readonly ObjectId[],
+): boolean {
     if (canManageTeachContainer(actor, type, doc)) return true;
-    return sharedForCopy(doc) && canCreateTeachType(actor, type);
+    const shared = sharedRecordForCopy(doc);
+    if (!shared || !canCreateTeachType(actor, type)) return false;
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    if (!shared.schoolIds) return true;
+    return schoolScopeMatches(shared.schoolIds, actorSchoolScope);
+}
+
+export async function canReadTeachCopyInDomain(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    doc: TeachDoc,
+): Promise<boolean> {
+    if (canManageTeachContainer(actor, type, doc)) return true;
+    const shared = sharedRecordForCopy(doc);
+    if (!shared || !canCreateTeachType(actor, type)) return false;
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    if (!shared.schoolIds) return true;
+    const actorSchoolScope = await resolveStaffSchoolScope(domainId, staffActorOf(actor));
+    return schoolScopeMatches(shared.schoolIds, actorSchoolScope);
+}
+
+export function isProblemReadyForCopy(row: Record<string, unknown>, actorId?: number): boolean {
+    try {
+        assertProblemReadyForUse(row as unknown as ProblemDoc, { actor: actorId, stage: 'container-reference' });
+        if (row.statementFormat === 'structured-v1') {
+            const statement = assertProgrammingStatementComplete(row.programmingStatement, row.config);
+            if (compileProgrammingStatement(statement) !== row.content) return false;
+        }
+        return true;
+    } catch (error) {
+        if (
+            error instanceof ValidationError
+            || error instanceof ProgrammingStatementValidationError
+            || error instanceof TypeError
+        ) {
+            return false;
+        }
+        throw error;
+    }
 }
 
 type SelectionActor = TeachActor & ProblemAccessScopeUser;
@@ -355,6 +422,7 @@ export async function loadUsableDocIds(domainId: string, actor: TeachActor, pids
     const rows = await document.getMulti(domainId, document.TYPE_PROBLEM, query).toArray();
     for (const row of rows) {
         if (!isRecord(row) || !positiveInt(row.docId)) invalid('docId', localizedErrorText`题目数据无效。`);
+        if (!isProblemReadyForCopy(row, actor._id)) continue;
         usable.add(row.docId);
     }
     return usable;
@@ -482,9 +550,17 @@ export async function buildTeachCopySource(domainId: string, actor: TeachActor, 
     };
 }
 
-export async function loadTeachCopySource(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId): Promise<TeachCopySource> {
+export async function loadTeachCopySource(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    options?: { bypassShareCheck?: boolean },
+): Promise<TeachCopySource> {
     const doc = await loadTeachContainer(domainId, type, id);
-    if (!canReadTeachCopy(actor, type, doc)) missingContainer();
+    if (options?.bypassShareCheck !== true && !(await canReadTeachCopyInDomain(domainId, actor, type, doc))) {
+        missingContainer();
+    }
     return buildTeachCopySource(domainId, actor, type, doc);
 }
 
@@ -506,6 +582,7 @@ export async function recordTeachProvenance(
     targetId: ObjectId,
     sourceType: TeachType,
     sourceId: ObjectId,
+    options?: { bypassShareCheck?: boolean },
 ): Promise<void> {
     const target = await loadTeachContainer(domainId, type, targetId);
     if (!canManageTeachContainer(actor, type, target)) {
@@ -514,7 +591,9 @@ export async function recordTeachProvenance(
     if (storedCopiedFrom(target)) invalid('copiedFrom', localizedErrorText`这个题目集已经记录过来源`);
     if (sourceType !== type) invalid('sourceType', localizedErrorText`只能从同一种类型的题目集复制。`);
     const source = await loadTeachContainer(domainId, sourceType, sourceId);
-    if (!canReadTeachCopy(actor, sourceType, source)) missingContainer();
+    if (options?.bypassShareCheck !== true && !(await canReadTeachCopyInDomain(domainId, actor, sourceType, source))) {
+        missingContainer();
+    }
     const title = readTitle(source.title);
     const ownerUid = readOwnerUid(source.owner);
     const copiedAt = new Date();

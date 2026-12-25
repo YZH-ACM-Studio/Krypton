@@ -249,6 +249,26 @@ function installFetch(gate: FetchGate, mount: Record<string, unknown> = MOUNT_DO
       return jsonResponse(gate.fresh ? FRESH_DOCUMENT : mount);
     }
     if (method === 'GET' && url.pathname === SHARE_PATH) return jsonResponse(SHARE_DOCUMENT);
+    if (method === 'GET' && url.pathname === `/teach/practice/${PRACTICE_ID}/collaborators`) {
+      return jsonResponse({
+        owner: { uid: 4, name: 'wang' },
+        canManage: true,
+        grantableCapabilities: ['view_set'],
+        canGrantSyncProblemVerify: false,
+        collaborators: [],
+      });
+    }
+    if (method === 'GET' && url.pathname === `/teach/practice/${PRACTICE_ID}/share-codes`) {
+      return jsonResponse({
+        canGenerateCopy: true,
+        canGenerateCollaborate: true,
+        grantableCapabilities: ['view_set'],
+        canGrantSyncProblemVerify: false,
+        ownGrantableHiddenProblems: [],
+        unshareableHiddenProblems: [],
+        codes: [],
+      });
+    }
     if (method === 'POST' && url.pathname === EDIT_PATH) return jsonResponse({ ok: true });
     return hydroError(`不该请求 ${call.method} ${call.url.pathname}`);
   });
@@ -402,11 +422,12 @@ describe('practice settings tab', () => {
     expect(new URLSearchParams(editPosts(calls)[1]?.body ?? '').get('pin')).toBe('0');
   });
 
-  it('does not render a collaborator panel', async () => {
+  it('renders collaborator and share-code panels on a practice set', async () => {
     renderPractice(true);
     await readyDescription();
     expect(screen.getByText('删除这个练习')).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: '协作者' })).toBeNull();
-    expect(document.body.textContent ?? '').not.toContain('协作者');
+    expect(await screen.findByRole('heading', { name: '协作者与权限' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: '手动分享码（推荐）' })).toBeTruthy();
+    expect(screen.queryAllByRole('alert')).toHaveLength(0);
   });
 });

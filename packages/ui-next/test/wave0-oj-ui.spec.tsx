@@ -577,8 +577,44 @@ describe('p0-03: path-domain preservation across cross-tenant pages & cancelled 
     const batchId = '66b800000000000000000031';
     window.history.replaceState(null, '', `/d/schoolA/teach/exam/${tid}?tab=advanced`);
     const payload = makeTeachPayload();
-    const fetchMock = vi.fn(async () =>
-      jsonResponse({
+    let collaborators = [
+      {
+        uid: 42,
+        name: 'verifier42',
+        preset: 'verifier',
+        capabilities: ['view_set', 'verify_set'],
+        syncProblemVerify: true,
+        source: 'direct',
+        note: '',
+        revision: 1,
+        grantedBy: 7,
+        grantedByName: 'teacher',
+        grantedAt: '2026-10-01T08:00:00.000Z',
+        canEdit: true,
+        canRevoke: true,
+        canSelfRevoke: false,
+      },
+    ];
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+      const pathname = new URL(url, 'http://krypton.local').pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      requestedUrls.push(`${method} ${pathname}`);
+      if (method === 'GET' && pathname === `/d/schoolA/teach/exam/${tid}/collaborators`) {
+        return jsonResponse({
+          owner: { uid: 7, name: 'teacher' },
+          canManage: true,
+          grantableCapabilities: ['view_set', 'verify_set'],
+          canGrantSyncProblemVerify: true,
+          collaborators,
+        });
+      }
+      if (method === 'POST' && pathname === `/d/schoolA/teach/exam/${tid}/collaborators/revoke`) {
+        collaborators = [];
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({
         page_name: 'contest_edit',
         inviteCode: '',
         duration: 2,
@@ -604,8 +640,8 @@ describe('p0-03: path-domain preservation across cross-tenant pages & cancelled 
           participationMode: 'team',
           plannedTeamBatchId: batchId,
         },
-      }),
-    );
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     render(
@@ -620,13 +656,14 @@ describe('p0-03: path-domain preservation across cross-tenant pages & cancelled 
     );
 
     const removeBtn = await screen.findByRole('button', { name: '移除' });
-    expect(removeBtn.closest('form')?.getAttribute('action')).toBe(`/d/schoolA/contest/${tid}/verifiers/remove`);
+    expect(requestedUrls).toContain(`GET /d/schoolA/teach/exam/${tid}/collaborators`);
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: '邀请' }));
-    const sendBtn = await screen.findByRole('button', { name: '发送邀请' });
-    expect(sendBtn.closest('form')?.getAttribute('action')).toBe(`/d/schoolA/contest/${tid}/verifiers`);
-    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.click(removeBtn);
+    await user.click(await screen.findByRole('button', { name: '确认' }));
+    await waitFor(() => {
+      expect(requestedUrls).toContain(`POST /d/schoolA/teach/exam/${tid}/collaborators/revoke`);
+    });
 
     await user.click(await screen.findByRole('button', { name: /锁定阵容并生成快照/ }));
     const confirmFinalize = await screen.findByRole('button', { name: '确认定版' });

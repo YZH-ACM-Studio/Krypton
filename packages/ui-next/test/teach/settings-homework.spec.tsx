@@ -294,6 +294,26 @@ function installFetch(snapshot: Record<string, unknown>): RecordedCall[] {
     if (method === 'GET' && url.pathname === EDIT_PATH) return jsonResponse(snapshot);
     if (method === 'POST' && url.pathname === EDIT_PATH) return jsonResponse({ ok: true });
     if (method === 'GET' && url.pathname === SHARE_PATH) return jsonResponse(shareBody());
+    if (method === 'GET' && url.pathname === `/teach/homework/${HOMEWORK_ID}/collaborators`) {
+      return jsonResponse({
+        owner: { uid: 4, name: 'wang' },
+        canManage: true,
+        grantableCapabilities: ['view_set'],
+        canGrantSyncProblemVerify: false,
+        collaborators: [],
+      });
+    }
+    if (method === 'GET' && url.pathname === `/teach/homework/${HOMEWORK_ID}/share-codes`) {
+      return jsonResponse({
+        canGenerateCopy: true,
+        canGenerateCollaborate: true,
+        grantableCapabilities: ['view_set'],
+        canGrantSyncProblemVerify: false,
+        ownGrantableHiddenProblems: [],
+        unshareableHiddenProblems: [],
+        codes: [],
+      });
+    }
     return jsonResponse({ error: { message: `不该请求 ${method} ${url.pathname}` } }, 404);
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -501,7 +521,8 @@ describe('settings homework tab', () => {
 
     expect(screen.getByRole('heading', { name: '基本信息' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '时间' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '协作者' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '协作者与权限' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '手动分享码（推荐）' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '学校内共享' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '危险操作' })).toBeInTheDocument();
     expect(screen.getByText('删除这个作业')).toBeInTheDocument();

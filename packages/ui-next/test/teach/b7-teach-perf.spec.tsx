@@ -304,7 +304,14 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
     expect(missingLock.seat?.contest.beginAt).toBe('2026-10-20T01:00:00.000Z');
     expect(missingLock.seat?.contest.endAt).toBe('2026-10-20T03:00:00.000Z');
     expect(missingLock.seat?.scopeGroups).toEqual([{ _id: GROUP_ID, name: '计科一班', schoolId: SCHOOL_ID }]);
-    expect(missingLock.catalogs.groups).toEqual([{ id: GROUP_ID, name: '计科一班', archived: false }]);
+    expect(missingLock.catalogs.groups).toEqual([{
+      id: GROUP_ID,
+      name: '计科一班',
+      schoolName: null,
+      state: 'active',
+      kind: 'unknown',
+      attachable: true,
+    }]);
 
     const explicitLock = parseContestSnapshot(examEditRaw({ networkLockdownMode: false, setConfig: createDraftConfig('contest') }, { inviteCode: 'secret' }));
     expect(explicitLock.networkLockdownModePresent).toBe(true);
@@ -317,6 +324,7 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
 
   it('issues only one GET /edit and zero hidden-tab requests on initial render, preserves edits across switches, and lazily mounts seat tab', async () => {
     const editPath = legacyEditPath('exam', EXAM_ID);
+    const collaboratorsPath = `/teach/exam/${EXAM_ID}/collaborators`;
     const editRaw = examEditRaw();
     const calls: Array<{ method: string; pathname: string }> = [];
 
@@ -327,6 +335,30 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
         const method = (init?.method ?? 'GET').toUpperCase();
         calls.push({ method, pathname: url.pathname });
         if (method === 'GET' && url.pathname === editPath) return jsonResponse(editRaw);
+        if (method === 'GET' && url.pathname === collaboratorsPath) {
+          return jsonResponse({
+            owner: { uid: 1, name: 'teacher' },
+            canManage: true,
+            grantableCapabilities: ['view_set', 'verify_set'],
+            canGrantSyncProblemVerify: true,
+            collaborators: [101, 202].map((uid) => ({
+              uid,
+              name: `UID ${uid}`,
+              preset: 'verifier',
+              capabilities: ['view_set', 'verify_set'],
+              syncProblemVerify: true,
+              source: 'direct',
+              note: '',
+              revision: 1,
+              grantedBy: 1,
+              grantedByName: 'teacher',
+              grantedAt: '2026-10-20T01:00:00.000Z',
+              canEdit: true,
+              canRevoke: true,
+              canSelfRevoke: false,
+            })),
+          });
+        }
         if (method === 'GET' && url.pathname === '/api/admin/exam-events') {
           return jsonResponse({ events: [], schools: [{ schoolId: SCHOOL_ID, name: '实验中学' }] });
         }
@@ -353,9 +385,10 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
     expect(lockdownSwitch).not.toBeChecked();
     expect(networkLockSwitch).not.toBeChecked();
 
-    // Only 1 GET /contest/:tid/edit and ZERO hidden-tab /api/admin/exam-events calls.
+    // Only 1 GET /contest/:tid/edit and ZERO hidden-tab /api/admin/exam-events or /collaborators calls.
     expect(calls.filter((c) => c.method === 'GET' && c.pathname === editPath)).toHaveLength(1);
     expect(calls.filter((c) => c.pathname === '/api/admin/exam-events')).toHaveLength(0);
+    expect(calls.filter((c) => c.pathname === collaboratorsPath)).toHaveLength(0);
 
     // Toggling lockdownMode while networkLockdownMode was absent links networkLockdownMode without extra /edit fetch.
     await user.click(lockdownSwitch);
@@ -367,11 +400,12 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
     fireEvent.change(whitelist, { target: { value: 'Code.exe' } });
     expect(whitelist).toHaveValue('Code.exe');
 
-    // Switch to Verifier category: reads from snapshot with ZERO additional /edit or seat calls.
+    // Switch to Verifier category: lazily fetches collaborators ONCE with ZERO additional /edit or seat calls.
     await user.click(screen.getByRole('tab', { name: '验证人' }));
     expect(await screen.findByText('UID 101')).toBeVisible();
     expect(screen.getByText('UID 202')).toBeVisible();
     expect(calls.filter((c) => c.method === 'GET' && c.pathname === editPath)).toHaveLength(1);
+    expect(calls.filter((c) => c.pathname === collaboratorsPath)).toHaveLength(1);
     expect(calls.filter((c) => c.pathname === '/api/admin/exam-events')).toHaveLength(0);
 
     // Switch back to Vigil: previous unsaved edit is preserved.

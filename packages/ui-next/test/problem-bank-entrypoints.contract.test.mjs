@@ -130,8 +130,9 @@ it('manual grading derives the authoritative domain before every domain-sensitiv
     ]) {
         assert.ok(grading.includes(call), `manual grading must use authoritative domain at ${call}`);
     }
-    assert.match(grading, /this\.tdoc\.owner !== this\.user\._id/);
-    assert.match(grading, /this\.user\.hasPriv\(PRIV\.PRIV_EDIT_SYSTEM\)/);
+    assert.match(grading, /resolveTeachCapabilitiesForContestDoc\(domainId,\s*this\.user,\s*this\.tdoc\)/);
+    assert.match(grading, /if\s*\(access\.canGrade\)\s*return;/);
+    assert.match(grading, /throw new PermissionError\(PRIV\.PRIV_EDIT_SYSTEM\)/);
     assert.match(grading, /domainId:\s*String\(this\.domain\?\._id\)/);
     assert.doesNotMatch(grading, /(?:contest|problem|record|user)\.[A-Za-z]+\(_domainId/);
 });

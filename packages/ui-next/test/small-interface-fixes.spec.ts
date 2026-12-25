@@ -117,8 +117,9 @@ describe('small interface fixes', () => {
     const homework = source('packages/hydrooj/src/handler/homework.ts');
     const homeworkPage = source('packages/ui-next/src/pages/homework.tsx');
     expect(trainingHandler).to.include("import { studentDirectory } from '../service/student-directory'");
-    expect(trainingHandler).to.include('canManage: canManageProblemSet(this.user, tdoc)');
-    expect(trainingHandler).to.include('if (!canManageProblemSet(this.user, this.tdoc)) {');
+    expect(trainingHandler).to.include('canManage: practiceAccess.canEditContent');
+    expect(trainingHandler).to.include("resolveTeachCapabilities(authoritativeDomainId, this.user, 'practice', this.tdoc)");
+    expect(trainingHandler).to.include('if (!access.canEditContent) {');
     expect(trainingHandler).to.include('await problemSetAccessService.assertAccessible');
     expect(trainingHandler).to.include('throw new PermissionError(PERM.PERM_EDIT_TRAINING)');
     expect(trainingPage).to.include('const canManage = data.canManage === true');

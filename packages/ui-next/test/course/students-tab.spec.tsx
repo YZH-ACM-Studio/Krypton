@@ -162,21 +162,20 @@ describe('course students tab', () => {
     expect(screen.getByRole('heading', { name: VISIBILITY_TITLE })).toBeInTheDocument();
     expect(screen.getByRole('switch', { name: HIDE_LABEL })).not.toBeChecked();
     expect(screen.getByText(HIDE_DESCRIPTION)).toBeInTheDocument();
-    expect(screen.getByText('算法班（我的）')).toBeInTheDocument();
-    expect(screen.getByText('一班')).toBeInTheDocument();
-    expect(screen.getByText('已删除的组')).toBeInTheDocument();
-    expect(screen.getByText('我的旧班（我的）（已归档）（仅可移除）')).toBeInTheDocument();
+    expect(screen.getByText('学校甲 · 算法班')).toBeInTheDocument();
+    expect(screen.getByText('学校甲 · 一班')).toBeInTheDocument();
+    expect(screen.getByText(/已删除的组/)).toBeInTheDocument();
+    expect(screen.getByText('学校甲 · 我的旧班')).toBeInTheDocument();
     expect(screen.queryByText('学校甲')).not.toBeInTheDocument();
     expect(screen.queryByText('已删但仍选中')).not.toBeInTheDocument();
     expect(screen.queryByText('已删未选中')).not.toBeInTheDocument();
 
     await user.click(groupSearch(view.container));
-    expect(screen.getAllByRole('button', { name: '学校班' })).toHaveLength(1);
-    expect(screen.getAllByRole('button', { name: '归档可见班（已归档）' })).toHaveLength(1);
-    expect(screen.getAllByRole('button', { name: '同事班（仅可移除）' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /学校甲 · 学校班.*学校/ })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /学校甲 · 归档可见班.*学校.*已归档/ })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /学校甲 · 同事班.*仅可移除/ })).toHaveLength(1);
     expect(screen.getAllByRole('button', { name: '已删除的组' })).toHaveLength(1);
     expect(screen.queryAllByRole('button', { name: '已删未选中' })).toHaveLength(0);
-    expect(screen.getByRole('button', { name: '学校班' }).textContent ?? '').not.toContain('学校甲');
     expect(view.onDirty).not.toHaveBeenCalled();
   });
 
@@ -213,14 +212,14 @@ describe('course students tab', () => {
     });
 
     await user.click(groupSearch(view.container));
-    await user.click(screen.getByRole('button', { name: '学校班' }));
+    await user.click(screen.getByRole('button', { name: /学校甲 · 学校班/ }));
     expect(posted(view.container, 'courseGroupIds')).toEqual([WITH_SCHOOL]);
     expect(view.onDirty).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: '已删除的组' }));
     expect(posted(view.container, 'courseGroupIds')).toEqual([WITHOUT_DELETED]);
     expect(screen.queryByRole('button', { name: '已删除的组' })).not.toBeInTheDocument();
-    expect(screen.queryByText('已删除的组')).not.toBeInTheDocument();
+    expect(screen.queryByText(/已删除的组/)).not.toBeInTheDocument();
     expect(view.onDirty).toHaveBeenCalledTimes(2);
   });
 

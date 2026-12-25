@@ -199,7 +199,7 @@ describe('course editor shell', () => {
       tdoc: { docId: 'course-1', title: '消防课程', courseGroupIds: [] },
     }));
     await user.click(screen.getByPlaceholderText('搜索班级'));
-    await user.click(screen.getByRole('button', { name: '一班（我的）' }));
+    await user.click(screen.getByRole('button', { name: /一班.*我的/ }));
     await user.click(screen.getByRole('tab', { name: '结业考试' }));
     await user.click(screen.getByPlaceholderText('搜索题目集标题'));
     expect(await screen.findByText(/学生范围是否包含一班/)).toBeInTheDocument();

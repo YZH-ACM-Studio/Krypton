@@ -1051,13 +1051,13 @@ describe('basic information', () => {
     expect(screen.queryByText(/复制自/)).toBeNull();
   });
 
-  it('hides collaborators on a practice set', async () => {
+  it('shows collaborators on a practice set', async () => {
     renderOverview(build({
       type: 'practice',
       maintainers: [{ uid: 8, name: '王老师' }],
       copiedFrom: null,
     }));
-    expect(screen.queryByText('协作者', { exact: true })).toBeNull();
+    expect(detailFor('协作者')).toContain('王老师');
     expect(detailFor('所有者')).toBe(OWNER_NAME);
   });
 });

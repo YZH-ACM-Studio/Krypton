@@ -41,6 +41,18 @@ function partial(requestId: string, succeededPids: number[], failed: unknown[]) 
 function stubBatch(...responses: Array<(id: string) => Response>) {
   const calls: Record<string, FormDataEntryValue>[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === '/d/class-a/p/42/collaborators') {
+      return Response.json({
+        collaborators: [],
+        udict: {},
+        grantablePresets: [],
+        canManageCollaborators: false,
+        canManageContributions: true,
+        canManageMaintainers: false,
+        managed: false,
+        hasActiveAuthor: false,
+      });
+    }
     if (url === '/d/class-a/p/42/contributions') return Response.json({ contributions: [] });
     expect(url).toBe('/d/class-a/problem-contributions/bulk');
     const fields = Object.fromEntries((init.body as FormData).entries());

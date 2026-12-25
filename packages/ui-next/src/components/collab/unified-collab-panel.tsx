@@ -9,7 +9,7 @@ import {
   type ProblemCapability,
   type ProblemCollabPreset,
 } from '@hydrooj/common';
-import { ChevronDown, ChevronRight, ShieldCheck, UserPlus } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, ShieldCheck, UserPlus } from 'lucide-react';
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { DomainUserSearchOption, domainUserSearchLabel, loadDomainUsers, type DomainUserOption } from '@/components/domain-user-search';
 import { Alert } from '@/components/ui/alert';
@@ -21,6 +21,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { Panel } from '@/components/ui/panel';
+import { useContributionBatch } from '@/hooks/use-contribution-batch';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
@@ -603,6 +604,7 @@ function parseProblemCollaboratorsResponse(raw: unknown): ProblemCollaboratorsRe
 export function ProblemUnifiedCollabPanel({
   pid,
   pdocId,
+  structureRevision,
   canManageCollaborators: initialCanManageCollaborators = false,
   canManageContributions: initialCanManageContributions = false,
 }: {
@@ -614,12 +616,19 @@ export function ProblemUnifiedCollabPanel({
 }) {
   const bs = useBootstrap();
   const apiPid = String(pdocId || pid);
+  const contributions = useContributionBatch();
   const [payload, setPayload] = useState<ProblemCollaboratorsResponse | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [taskBusyKey, setTaskBusyKey] = useState('');
   const [taskDataScope, setTaskDataScope] = useState(false);
   const [taskTagScope, setTaskTagScope] = useState(false);
+  const [assignOpen, setAssignOpen] = useState(false);
+  const [assignUser, setAssignUser] = useState<DomainUserOption[]>([]);
+  const [assignDataScope, setAssignDataScope] = useState(true);
+  const [assignTagScope, setAssignTagScope] = useState(false);
+  const [assignBusy, setAssignBusy] = useState(false);
+  const [assignError, setAssignError] = useState('');
 
   const refresh = useCallback(async () => {
     setLoadError('');
@@ -854,62 +863,194 @@ export function ProblemUnifiedCollabPanel({
     [apiPid, payload?.collaborators, refresh],
   );
 
-  return (
-    <UnifiedCollabPanel<ProblemCapability, ProblemCollabPreset>
-      title="题目协作"
-      description="统一管理协作者角色、8 项原子能力与数据/标签待办署名；所有变更由服务端能力校验。"
-      headingId="problem-collaboration-heading"
-      headerActions={
-        <Button asChild type="button" size="sm" variant="ghost">
-          <a href={domainPath('/permits/inbox')}>我的协作</a>
-        </Button>
+  const closeAssignment = useCallback(() => {
+    if (assignBusy) return;
+    setAssignOpen(false);
+    setAssignError('');
+    if (contributions.retry) {
+      contributions.clear();
+      setAssignUser([]);
+      setAssignDataScope(true);
+      setAssignTagScope(false);
+      void refresh();
+    }
+  }, [assignBusy, contributions, refresh]);
+
+  const handleAssignContribution = useCallback(
+    async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (assignBusy) return;
+      const targetUser = assignUser[0];
+      if (typeof pdocId !== 'number' || !targetUser || (!assignDataScope && !assignTagScope)) {
+        setAssignError('请选择一个用户和至少一项贡献范围');
+        return;
       }
-      presets={presetOptions}
-      capabilities={PROBLEM_CAPABILITY_META}
-      defaultPreset="verifier"
-      customPresetValue="custom"
-      resolvePresetFromCapabilities={(caps, selectedPreset) =>
-        inferProblemCollabPreset(
-          caps,
-          selectedPreset === 'author' ? 'author' : selectedPreset === 'maintainer' ? 'maintainer' : undefined,
-        )
-      }
-      members={memberRows}
-      loaded={loaded}
-      loadError={loadError}
-      emptyText="还没有协作者；可添加验题人、题面/数据/标签协作者。"
-      canGrant={canManageCollaborators || canManageContributions}
-      grantButtonLabel="添加协作者"
-      dialogTitle="添加 / 更新题目协作者"
-      singleUserOnly={managed}
-      searchUsers={searchUsers}
-      onGrant={handleGrant}
-      onRevoke={handleRevoke}
-      onDialogOpenChange={(open) => {
-        if (!open) {
-          setTaskDataScope(false);
-          setTaskTagScope(false);
+      setAssignBusy(true);
+      setAssignError('');
+      try {
+        const partial = await contributions.assign({
+          problems: [{ docId: pdocId, structureRevision }],
+          uid: targetUser._id,
+          data: assignDataScope,
+          tag: assignTagScope,
+          note: String(new FormData(event.currentTarget).get('note') || ''),
+        });
+        if (partial) {
+          setAssignDataScope(partial.items[0].scopes.includes('data'));
+          setAssignTagScope(partial.items[0].scopes.includes('tag'));
+          setAssignError(partial.message);
+          return;
         }
-      }}
-      renderExtraFormFields={
-        canManageContributions
-          ? ({ busy }) => (
-              <fieldset className="space-y-2 rounded-md border border-line-subtle bg-surface-sunken/50 p-3" disabled={busy}>
-                <legend className="text-xs font-medium text-fg-subtle">同时分配为贡献待办并计入署名（可选）</legend>
-                <div className="flex flex-wrap gap-4 text-xs">
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <Checkbox checked={taskDataScope} onChange={(event) => setTaskDataScope(event.target.checked)} />
-                    <span>数据贡献待办（首次完成后保留署名）</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <Checkbox checked={taskTagScope} onChange={(event) => setTaskTagScope(event.target.checked)} />
-                    <span>标签贡献待办（首次完成后保留署名）</span>
-                  </label>
-                </div>
-              </fieldset>
-            )
-          : undefined
+        setAssignUser([]);
+        setAssignDataScope(true);
+        setAssignTagScope(false);
+        setAssignOpen(false);
+        await refresh();
+      } catch (cause) {
+        setAssignError(cause instanceof Error ? cause.message : '分配贡献任务失败');
+      } finally {
+        setAssignBusy(false);
       }
-    />
+    },
+    [assignBusy, assignDataScope, assignTagScope, assignUser, contributions, pdocId, refresh, structureRevision],
+  );
+
+  return (
+    <>
+      <UnifiedCollabPanel<ProblemCapability, ProblemCollabPreset>
+        title="题目协作"
+        description="统一管理协作者角色、8 项原子能力与数据/标签待办署名；所有变更由服务端能力校验。"
+        headingId="problem-collaboration-heading"
+        headerActions={(
+          <>
+            <Button asChild type="button" size="sm" variant="ghost">
+              <a href={domainPath('/permits/inbox')}>我的协作</a>
+            </Button>
+            {canManageContributions && typeof pdocId === 'number' ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={!loaded}
+                onClick={() => {
+                  setAssignError('');
+                  setAssignOpen(true);
+                }}
+              >
+                分配贡献任务
+              </Button>
+            ) : null}
+          </>
+        )}
+        presets={presetOptions}
+        capabilities={PROBLEM_CAPABILITY_META}
+        defaultPreset="verifier"
+        customPresetValue="custom"
+        resolvePresetFromCapabilities={(caps, selectedPreset) =>
+          inferProblemCollabPreset(
+            caps,
+            selectedPreset === 'author' ? 'author' : selectedPreset === 'maintainer' ? 'maintainer' : undefined,
+          )
+        }
+        members={memberRows}
+        loaded={loaded}
+        loadError={loadError}
+        emptyText="还没有协作者；可添加验题人、题面/数据/标签协作者。"
+        canGrant={canManageCollaborators || canManageContributions}
+        grantButtonLabel="添加协作者"
+        dialogTitle="添加 / 更新题目协作者"
+        singleUserOnly={managed}
+        searchUsers={searchUsers}
+        onGrant={handleGrant}
+        onRevoke={handleRevoke}
+        onDialogOpenChange={(open) => {
+          if (!open) {
+            setTaskDataScope(false);
+            setTaskTagScope(false);
+          }
+        }}
+        renderExtraFormFields={
+          canManageContributions
+            ? ({ busy }) => (
+                <fieldset className="space-y-2 rounded-md border border-line-subtle bg-surface-sunken/50 p-3" disabled={busy}>
+                  <legend className="text-xs font-medium text-fg-subtle">同时分配为贡献待办并计入署名（可选）</legend>
+                  <div className="flex flex-wrap gap-4 text-xs">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <Checkbox checked={taskDataScope} onChange={(event) => setTaskDataScope(event.target.checked)} />
+                      <span>数据贡献待办（首次完成后保留署名）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <Checkbox checked={taskTagScope} onChange={(event) => setTaskTagScope(event.target.checked)} />
+                      <span>标签贡献待办（首次完成后保留署名）</span>
+                    </label>
+                  </div>
+                </fieldset>
+              )
+            : undefined
+        }
+      />
+
+      <Dialog open={assignOpen} onOpenChange={(open) => !open && closeAssignment()}>
+        <DialogContent size="md" onClose={closeAssignment}>
+          <DialogHeader>
+            <DialogTitle>分配贡献任务</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={(event) => { void handleAssignContribution(event); }}>
+            <DialogBody className="space-y-4 p-5">
+              {assignError ? <Alert tone="danger">{assignError}</Alert> : null}
+              <div className="space-y-1.5">
+                <label className="text-xs text-fg-subtle">目标用户</label>
+                <MultiSelect<DomainUserOption>
+                  value={assignUser}
+                  disabled={assignBusy || !!contributions.retry}
+                  onChange={(users) => setAssignUser(users.slice(-1))}
+                  loadOptions={searchUsers}
+                  getKey={(user) => String(user._id)}
+                  getLabel={domainUserSearchLabel}
+                  renderOption={(user) => <DomainUserSearchOption user={user} />}
+                  placeholder="输入 UID / 用户名 / 邮箱搜索"
+                  emptyText="没有找到用户"
+                />
+              </div>
+              <fieldset className="space-y-2" disabled={assignBusy || !!contributions.retry}>
+                <legend className="text-xs text-fg-subtle">贡献范围</legend>
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox checked={assignDataScope} onCheckedChange={setAssignDataScope} />
+                  数据贡献者
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox checked={assignTagScope} onCheckedChange={setAssignTagScope} />
+                  标签贡献者
+                </label>
+              </fieldset>
+              <div className="space-y-1.5">
+                <label htmlFor="contribution-note" className="text-xs text-fg-subtle">
+                  备注（可选，会进入任务箱和站内信）
+                </label>
+                <Input
+                  id="contribution-note"
+                  name="note"
+                  readOnly={assignBusy || !!contributions.retry}
+                  placeholder="例：补齐边界数据并跑一遍验证程序"
+                />
+              </div>
+            </DialogBody>
+            <DialogFooter>
+              <Button type="button" variant="ghost" disabled={assignBusy} onClick={closeAssignment}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                type="submit"
+                disabled={assignBusy || !assignUser[0] || (!assignDataScope && !assignTagScope)}
+              >
+                {assignBusy ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
+                {contributions.retry ? '重试失败项' : '确认分配'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

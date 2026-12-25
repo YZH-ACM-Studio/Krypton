@@ -19,7 +19,6 @@ import { isProblemBankAdmin, type ProblemAclUser } from './problem-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { canonicalProblemSetAudience } from '../lib/problem-set-audience';
 import * as teachCollaborator from './teach-collaborator';
-import * as teachShareCode from './teach-share-code';
 
 const logger = new Logger('training');
 
@@ -571,6 +570,32 @@ export async function attachContestToCourseChapter(domainId: string, tid: Object
     return result.matchedCount === 1;
 }
 
+async function cleanupShareCodesForTraining(domainId: string, tid: ObjectId): Promise<void> {
+    const mounted = (global.Hydro?.model as {
+        teachShareCode?: {
+            deleteForContainer?: (
+                d: string,
+                docType: teachCollaborator.TeachCollaboratorDocType,
+                docId: ObjectId,
+            ) => Promise<unknown>;
+        };
+    } | undefined)?.teachShareCode;
+    if (typeof mounted?.deleteForContainer === 'function') {
+        await mounted.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid);
+        return;
+    }
+    const mod = require('./teach-share-code') as {
+        deleteForContainer?: (
+            d: string,
+            docType: teachCollaborator.TeachCollaboratorDocType,
+            docId: ObjectId,
+        ) => Promise<unknown>;
+    };
+    if (typeof mod?.deleteForContainer === 'function') {
+        await mod.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid);
+    }
+}
+
 export async function del(domainId: string, tid: ObjectId) {
     // training.del has no bus event; clean up teach.collaborators, teach.shareCodes, and derived problem.permitSources explicitly.
     await Promise.all([
@@ -578,7 +603,7 @@ export async function del(domainId: string, tid: ObjectId) {
             revokeProblemVerifiers: true,
             requestId: `training-delete:${domainId}:${tid.toHexString()}`,
         }),
-        teachShareCode.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid),
+        cleanupShareCodesForTraining(domainId, tid),
     ]);
     return Promise.all([
         document.deleteOne(domainId, document.TYPE_TRAINING, tid),

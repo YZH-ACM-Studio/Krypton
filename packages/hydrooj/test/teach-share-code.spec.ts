@@ -11,6 +11,7 @@ import {
     TEACH_COLLABORATOR_PRESETS,
     type TeachCollaboratorCapability,
 } from '@hydrooj/common';
+import { Router } from '@hydrooj/framework';
 import { get, param, post, route as routeParam } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
@@ -638,7 +639,8 @@ const problemShareGrant = requireFromTest('../src/model/problem-share-grant.ts')
 const teachCollaborator = requireFromTest('../src/model/teach-collaborator.ts') as typeof import('../src/model/teach-collaborator');
 const teachShareCode = requireFromTest('../src/model/teach-share-code.ts') as typeof import('../src/model/teach-share-code');
 const problemAccess = requireFromTest('../src/model/problem-access.ts') as typeof import('../src/model/problem-access');
-const { routeNamed } = teachRoutes<ShareCodeTestHandler>(requireFromTest('../src/handler/teach-share-code.ts'));
+const shareCodeHandler = requireFromTest('../src/handler/teach-share-code.ts');
+const { routeNamed } = teachRoutes<ShareCodeTestHandler>(shareCodeHandler);
 
 let codesColl: ReturnType<typeof createInMemoryColl<TeachShareCodeDoc>>;
 let claimsColl: ReturnType<typeof createInMemoryColl<TeachShareCodeClaimDoc>>;
@@ -1251,5 +1253,123 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
             await fn(DOMAIN);
         }
         expect(codesColl.rows).to.have.lengthOf(0);
+    });
+
+    it('matches preview and claim grant boundaries: never writes problem.shareGrants for excluded/unready hidden problems or recipients without PERM_CREATE_PROBLEM', async () => {
+        putProblem(DOMAIN, 501, { owner: OWNER_UID, hidden: false });
+        putProblem(DOMAIN, 502, { owner: OWNER_UID, hidden: true });
+        putProblem(DOMAIN, 503, { owner: OWNER_UID, hidden: true });
+        putProblem(DOMAIN, 504, {
+            owner: OWNER_UID,
+            hidden: true,
+            statementFormat: 'structured-v1',
+            programmingStatement: null,
+        });
+
+        const hwId = putContest(DOMAIN, {
+            rule: 'homework',
+            pids: [501, 502, 503, 504],
+            setPoints: {
+                501: { points: 100, rawMax: 100 },
+                502: { points: 100, rawMax: 100 },
+                503: { points: 0, rawMax: 100, excluded: true },
+                504: { points: 100, rawMax: 100 },
+            },
+        });
+        const owner = makeActor(OWNER_UID, [PERM.PERM_EDIT_HOMEWORK_SELF]);
+        const created = (await callHandler('teach_share_codes', 'post', owner, { type: 'homework', id: hwId.toHexString() }, {
+            mode: 'copy',
+            maxUses: 5,
+            grantOwnHidden: true,
+            expectedOwnDocIds: [502, 503, 504],
+        })).body as { code: string };
+
+        // Recipient A has PERM_CREATE_PROBLEM + PERM_VIEW_PROBLEM_BANK:
+        // ONLY 502 should be granted; 503 (excluded) and 504 (unready structured-v1 draft) MUST NOT be granted!
+        const eligibleRecipient = makeActor(RECIPIENT_UID, [
+            PERM.PERM_CREATE_HOMEWORK,
+            PERM.PERM_VIEW_PROBLEM_BANK,
+            PERM.PERM_CREATE_PROBLEM,
+            PERM.PERM_VIEW_PROBLEM,
+        ]);
+        const previewA = (await callHandler('teach_share_code_preview', 'post', eligibleRecipient, {}, { code: created.code })).body as {
+            willGrantHiddenPids: number[];
+            unusablePids: number[];
+        };
+        expect(previewA.willGrantHiddenPids).to.deep.equal([502]);
+        expect(previewA.unusablePids).to.deep.equal([503, 504]);
+
+        const claimA = (await callHandler('teach_share_code_claim', 'post', eligibleRecipient, {}, { code: created.code })).body as {
+            ok: true;
+            id: string;
+            grantedPids: number[];
+            skippedPids: number[];
+        };
+        expect(claimA.ok).to.equal(true);
+        expect(claimA.grantedPids).to.deep.equal([502]);
+        expect(claimA.skippedPids).to.deep.equal([503, 504]);
+        expect(grantsColl.rows.filter((r) => r.granteeUid === RECIPIENT_UID).map((r) => r.pid)).to.deep.equal([502]);
+        const copiedA = contests.get(claimA.id);
+        expect(copiedA?.pids).to.deep.equal([501, 502]);
+
+        // Recipient B has PERM_CREATE_HOMEWORK + PERM_VIEW_PROBLEM_BANK + PERM_VIEW_PROBLEM,
+        // but NO PERM_CREATE_PROBLEM: preview says willGrantHiddenPids=[], and claim MUST NOT write any problem.shareGrants row!
+        const noCreateProblemRecipient = makeActor(RECIPIENT_B_UID, [
+            PERM.PERM_CREATE_HOMEWORK,
+            PERM.PERM_VIEW_PROBLEM_BANK,
+            PERM.PERM_VIEW_PROBLEM,
+        ]);
+        const previewB = (await callHandler('teach_share_code_preview', 'post', noCreateProblemRecipient, {}, { code: created.code })).body as {
+            willGrantHiddenPids: number[];
+            unusablePids: number[];
+        };
+        expect(previewB.willGrantHiddenPids).to.deep.equal([]);
+        expect(previewB.unusablePids).to.deep.equal([502, 503, 504]);
+
+        const claimB = (await callHandler('teach_share_code_claim', 'post', noCreateProblemRecipient, {}, { code: created.code })).body as {
+            ok: true;
+            id: string;
+            grantedPids: number[];
+            skippedPids: number[];
+        };
+        expect(claimB.ok).to.equal(true);
+        expect(claimB.grantedPids).to.deep.equal([]);
+        expect(claimB.skippedPids).to.deep.equal([502, 503, 504]);
+        expect(grantsColl.rows.filter((r) => r.granteeUid === RECIPIENT_B_UID)).to.have.lengthOf(0);
+        const copiedB = contests.get(claimB.id);
+        expect(copiedB?.pids).to.deep.equal([501]);
+    });
+
+    it('matches three-segment share-code routes ahead of /teach/:type/:id in real Router under sorted handler registration order', async () => {
+        const router = new Router();
+        const registerAll = (name: string, path: string) => {
+            router.all(name, path, () => undefined);
+        };
+
+        // Sorted handler order in entry/worker.ts guarantees teach-share-code.ts finishes before teach-workbench.ts
+        expect('teach-share-code.ts' < 'teach-workbench.ts').to.equal(true);
+        await shareCodeHandler.apply({ Route: registerAll } as any);
+        // Simulate teach-workbench.ts routes registered afterwards (exact route patterns from handler/teach-workbench.ts)
+        registerAll('teach_publish', '/teach/:type/:id/publish');
+        registerAll('teach_compose', '/teach/:type/:id/compose');
+        registerAll('teach_workbench', '/teach/:type/:id');
+
+        const previewMatch = router.match('/teach/share-codes/preview', 'POST');
+        expect(previewMatch.pathAndMethod[0]?.name).to.equal('teach_share_code_preview');
+
+        const claimMatch = router.match('/teach/share-codes/claim', 'POST');
+        expect(claimMatch.pathAndMethod[0]?.name).to.equal('teach_share_code_claim');
+
+        const landingMatch = router.match('/teach/share/KT-AAAA-BBBB-CCCC-DDDD-EEEE', 'GET');
+        expect(landingMatch.pathAndMethod[0]?.name).to.equal('teach_share_landing');
+
+        const listMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f/share-codes', 'GET');
+        expect(listMatch.pathAndMethod[0]?.name).to.equal('teach_share_codes');
+
+        const revokeMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f/share-codes/64b7c3a2e4b0f96d1a2c3d50/revoke', 'POST');
+        expect(revokeMatch.pathAndMethod[0]?.name).to.equal('teach_share_code_revoke');
+
+        const workbenchMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f', 'GET');
+        expect(workbenchMatch.pathAndMethod[0]?.name).to.equal('teach_workbench');
     });
 });

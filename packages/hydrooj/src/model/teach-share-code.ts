@@ -1043,6 +1043,92 @@ export async function revokeShareCode(
     };
 }
 
+async function planCopyShareCodeProblems(
+    domainId: string,
+    actor: TeachActor & ProblemAclUser,
+    type: TeachType,
+    doc: TeachDoc,
+    codeDoc: TeachShareCodeDoc,
+): Promise<{
+    pids: number[];
+    problems: TeachShareCodeCopyPreviewProblem[];
+    willGrantHiddenPids: number[];
+    unusablePids: number[];
+}> {
+    const pids = containerPidsOfDoc(type, doc);
+    const rows = pids.length
+        ? await document.getMulti(domainId, document.TYPE_PROBLEM, { docId: { $in: pids } }).toArray()
+        : [];
+    const byId = new Map<number, ProblemDoc>();
+    for (const raw of rows) {
+        if (isRecord(raw) && positiveId(raw.docId)) {
+            byId.set(raw.docId, raw as unknown as ProblemDoc);
+        }
+    }
+    const currentlyUsable = await loadUsableDocIds(domainId, actor, pids);
+    const grantSnapshot = new Set<number>(Array.isArray(codeDoc.grantOwnHiddenPids) ? codeDoc.grantOwnHiddenPids : []);
+    const actorCanUseShareGrants = canActorSelectShareGranted(actor);
+    const setPoints = type === 'practice' ? undefined : (doc as Tdoc).setPoints;
+
+    const willGrantHiddenPids: number[] = [];
+    const unusablePids: number[] = [];
+    const problems: TeachShareCodeCopyPreviewProblem[] = [];
+
+    for (const docId of pids) {
+        const pdoc = byId.get(docId);
+        const excluded = isExcludedPointEntry(setPoints, docId);
+        const eligibleGrant =
+            grantSnapshot.has(docId)
+            && problemShareGrant.isEligibleForShareGrant(pdoc, domainId, codeDoc.createdBy, actor._id);
+        const ready = pdoc != null && isProblemReadyForCopy(pdoc as unknown as Record<string, unknown>, actor._id);
+        const notFenced = actor._aclFencedPids?.has(docId) !== true;
+        const willGrant =
+            actorCanUseShareGrants
+            && !excluded
+            && ready
+            && notFenced
+            && eligibleGrant
+            && !currentlyUsable.has(docId);
+        const usableAfterGrant =
+            !excluded
+            && ready
+            && notFenced
+            && (currentlyUsable.has(docId) || (eligibleGrant && actorCanUseShareGrants));
+
+        if (willGrant) {
+            willGrantHiddenPids.push(docId);
+        }
+        if (!usableAfterGrant) {
+            unusablePids.push(docId);
+        }
+
+        let kind: ProblemKind = 'programming';
+        if (pdoc) {
+            try {
+                kind = effectiveProblemKind(pdoc);
+            } catch {
+                kind = 'programming';
+            }
+        }
+        problems.push({
+            docId,
+            pid: pdoc ? (typeof pdoc.pid === 'string' && pdoc.pid ? pdoc.pid : `P${docId}`) : '',
+            title: pdoc && typeof pdoc.title === 'string' ? pdoc.title : DELETED_PROBLEM_TITLE,
+            kind,
+            hidden: pdoc ? pdoc.hidden === true : true,
+            willGrant,
+            unusable: !usableAfterGrant,
+        });
+    }
+
+    return {
+        pids,
+        problems,
+        willGrantHiddenPids,
+        unusablePids,
+    };
+}
+
 export async function previewShareCode(
     domainId: string,
     actor: TeachActor & ProblemAclUser,
@@ -1065,65 +1151,7 @@ export async function previewShareCode(
         : (storedSetConfigOrNull(doc as Tdoc)?.purpose ?? legacyRuleCreateKind(rule));
 
     if (codeDoc.mode === 'copy') {
-        const pids = containerPidsOfDoc(type, doc);
-        const rows = pids.length
-            ? await document.getMulti(domainId, document.TYPE_PROBLEM, { docId: { $in: pids } }).toArray()
-            : [];
-        const byId = new Map<number, ProblemDoc>();
-        for (const raw of rows) {
-            if (isRecord(raw) && positiveId(raw.docId)) {
-                byId.set(raw.docId, raw as unknown as ProblemDoc);
-            }
-        }
-        const currentlyUsable = await loadUsableDocIds(domainId, actor, pids);
-        const grantSnapshot = new Set<number>(Array.isArray(codeDoc.grantOwnHiddenPids) ? codeDoc.grantOwnHiddenPids : []);
-        const actorCanUseShareGrants = canActorSelectShareGranted(actor);
-        const setPoints = type === 'practice' ? undefined : (doc as Tdoc).setPoints;
-
-        const willGrantHiddenPids: number[] = [];
-        const unusablePids: number[] = [];
-        const problems: TeachShareCodeCopyPreviewProblem[] = [];
-
-        for (const docId of pids) {
-            const pdoc = byId.get(docId);
-            const excluded = isExcludedPointEntry(setPoints, docId);
-            const eligibleGrant =
-                grantSnapshot.has(docId)
-                && problemShareGrant.isEligibleForShareGrant(pdoc, domainId, codeDoc.createdBy, actor._id);
-            const ready = pdoc != null && isProblemReadyForCopy(pdoc as unknown as Record<string, unknown>, actor._id);
-            const notFenced = actor._aclFencedPids?.has(docId) !== true;
-            const willGrant = eligibleGrant && !currentlyUsable.has(docId);
-            const usableAfterGrant =
-                !excluded
-                && ready
-                && notFenced
-                && (currentlyUsable.has(docId) || (eligibleGrant && actorCanUseShareGrants));
-
-            if (willGrant && usableAfterGrant) {
-                willGrantHiddenPids.push(docId);
-            }
-            if (!usableAfterGrant) {
-                unusablePids.push(docId);
-            }
-
-            let kind: ProblemKind = 'programming';
-            if (pdoc) {
-                try {
-                    kind = effectiveProblemKind(pdoc);
-                } catch {
-                    kind = 'programming';
-                }
-            }
-            problems.push({
-                docId,
-                pid: pdoc ? (typeof pdoc.pid === 'string' && pdoc.pid ? pdoc.pid : `P${docId}`) : '',
-                title: pdoc && typeof pdoc.title === 'string' ? pdoc.title : DELETED_PROBLEM_TITLE,
-                kind,
-                hidden: pdoc ? pdoc.hidden === true : true,
-                willGrant: willGrant && usableAfterGrant,
-                unusable: !usableAfterGrant,
-            });
-        }
+        const plan = await planCopyShareCodeProblems(domainId, actor, type, doc, codeDoc);
 
         return {
             mode: 'copy',
@@ -1139,10 +1167,10 @@ export async function previewShareCode(
             remainingUses,
             alreadyClaimed,
             canCreate: canCreateTeachType(actor, type),
-            problemCount: pids.length,
-            problems,
-            willGrantHiddenPids,
-            unusablePids,
+            problemCount: plan.pids.length,
+            problems: plan.problems,
+            willGrantHiddenPids: plan.willGrantHiddenPids,
+            unusablePids: plan.unusablePids,
         };
     }
 
@@ -1236,13 +1264,13 @@ export async function claimShareCode(
 
         try {
             if (current.mode === 'copy') {
-                const grantSnapshot = Array.isArray(current.grantOwnHiddenPids) ? current.grantOwnHiddenPids : [];
+                const copyPlan = await planCopyShareCodeProblems(domainId, actor, targetType, doc, current);
                 let grantedPids: number[] = [];
                 let skippedGrantPids: number[] = [];
-                if (grantSnapshot.length > 0) {
+                if (copyPlan.willGrantHiddenPids.length > 0) {
                     const grantResult = await problemShareGrant.grantProblemsFromShareCode({
                         domainId,
-                        pids: grantSnapshot,
+                        pids: copyPlan.willGrantHiddenPids,
                         granteeUid: actor._id,
                         expectedOwnerUid: current.createdBy,
                         sourceShareCodeId: current._id,

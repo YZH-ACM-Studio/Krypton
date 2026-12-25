@@ -27,6 +27,7 @@ import {
 const PRACTICE_ID = '64b7c3a2e4b0f96d1a2c3d4f';
 const EDIT_PATH = `/problem-sets/${PRACTICE_ID}/edit`;
 const SHARE_PATH = `/teach/practice/${PRACTICE_ID}/share`;
+const SHARE_CODES_PATH = `/teach/practice/${PRACTICE_ID}/share-codes`;
 const SERVER_MESSAGE = '标题不能为空。';
 const SHARE_REJECTED = '这些题现在不能共享。';
 const SHARE_PANEL_DESCRIPTION = '共享后，本校老师可以在「学校共享」里复制一份去用（题目、分值、设置），时间和学生由他们自己填。学生永远看不到。';
@@ -120,12 +121,30 @@ function hydroError(message: string, status = 400): Response {
   }, status);
 }
 
+function emptyShareCodesPayload(): Record<string, unknown> {
+  return {
+    type: 'practice',
+    id: PRACTICE_ID,
+    title: '练习',
+    canGenerateCopy: true,
+    canGenerateCollaborate: true,
+    grantableCapabilities: ['view_set'],
+    canGrantSyncProblemVerify: false,
+    ownGrantableHiddenProblems: [],
+    unshareableHiddenProblems: [],
+    codes: [],
+  };
+}
+
 function installFetch(handler: (call: RoutedCall) => Response | Promise<Response>): RecordedCall[] {
   const calls: RecordedCall[] = [];
   const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
     const url = requestUrl(input);
     const method = (init?.method ?? 'GET').toUpperCase();
     const body = await readRequestBody(init?.body);
+    if (method === 'GET' && url.pathname === SHARE_CODES_PATH) {
+      return jsonResponse(emptyShareCodesPayload());
+    }
     calls.push({ method, pathname: url.pathname, body });
     return handler({ method, url, body });
   });

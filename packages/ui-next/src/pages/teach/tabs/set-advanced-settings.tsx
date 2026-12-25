@@ -1175,7 +1175,13 @@ export function SetAdvancedSettings({
           {workbench ? (
             <>
               <TeachCollaboratorsPanel type={workbench.container.type} id={id} noun="题目集" />
-              <SharePanel type={workbench.container.type} id={id} canShare={workbench.capabilities.canShare} />
+              <SharePanel
+                type={workbench.container.type}
+                id={id}
+                canShare={workbench.capabilities.canShare}
+                canGenerateCopyShareCode={workbench.capabilities.canGenerateCopyShareCode}
+                canGenerateCollabShareCode={workbench.capabilities.canGenerateCollabShareCode}
+              />
               <DangerPanel
                 type={workbench.container.type}
                 id={id}

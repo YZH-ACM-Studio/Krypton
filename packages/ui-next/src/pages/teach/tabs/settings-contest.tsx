@@ -727,7 +727,13 @@ function SettingsContestForm({
         id={payload.container.id}
         noun={TEACH_TYPE_NOUN[kind]}
       />
-      <SharePanel type={kind} id={payload.container.id} canShare={payload.capabilities.canShare} />
+      <SharePanel
+        type={kind}
+        id={payload.container.id}
+        canShare={payload.capabilities.canShare}
+        canGenerateCopyShareCode={payload.capabilities.canGenerateCopyShareCode}
+        canGenerateCollabShareCode={payload.capabilities.canGenerateCollabShareCode}
+      />
       <DangerPanel
         type={kind}
         id={payload.container.id}

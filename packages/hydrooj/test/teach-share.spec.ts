@@ -361,6 +361,40 @@ const userApi = {
     },
 };
 
+const teachCollaboratorApi = {
+    TEACH_COLLAB_DOC_TYPE_CONTEST: TYPE_CONTEST,
+    TEACH_COLLAB_DOC_TYPE_TRAINING: TYPE_TRAINING,
+    teachCollaboratorDocTypeFor(type: string) {
+        return type === 'practice' ? TYPE_TRAINING : TYPE_CONTEST;
+    },
+    async getForUser(nextDomainId: string, docType: number, docId: ObjectId, uid: number) {
+        if (nextDomainId !== domainId) return null;
+        const doc = storedDoc(docType, idText(docId));
+        if (!doc || !Array.isArray(doc.maintainer) || !doc.maintainer.includes(uid)) return null;
+        return {
+            _id: new ObjectId(),
+            domainId: nextDomainId,
+            docType,
+            docId,
+            uid,
+            active: true,
+            preset: 'manager',
+            capabilities: [
+                'view_set', 'view_grades', 'view_roster', 'view_code',
+                'export_answers', 'verify_set', 'grade_manual',
+                'rejudge_records', 'operate_runtime', 'edit_content',
+            ],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: ownerUid,
+            grantedAt: storedSharedAt,
+            updatedBy: ownerUid,
+            updatedAt: storedSharedAt,
+        };
+    },
+};
+
 function canToggleProblemSchoolBank(
     actor: { _id: number; hasPriv: (...priv: number[]) => boolean },
     pdoc: { owner?: unknown; authoringMode?: unknown },
@@ -516,6 +550,7 @@ installStub('../src/model/training.ts', published(trainingApi));
 installStub('../src/model/document.ts', published(documentApi));
 installStub('../src/model/problem.ts', published(problemApi));
 installStub('../src/model/problem-school-bank.ts', published(schoolBankApi));
+installStub('../src/model/teach-collaborator.ts', published(teachCollaboratorApi));
 installStub('../src/model/user.ts', published(userApi));
 installStub('../src/service/student-directory.ts', directoryExports);
 installStub('../src/logger.ts', { Logger: CapturingLogger, logger: new CapturingLogger(), __esModule: true, default: CapturingLogger });

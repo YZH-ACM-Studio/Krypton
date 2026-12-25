@@ -95,7 +95,16 @@ export async function apply(ctx: Context) {
                 }
                 return problem.loadManagedContainerPids(user, loadedDomainId);
             },
-            { includeManagedContainers: !shouldSkipManagedContainerPreload(h.request?.path) },
+            {
+                includeManagedContainers: !shouldSkipManagedContainerPreload(h.request?.path),
+                loadShareGrantPids: async (loadedDomainId, uid) => {
+                    const shareGrants = (global.Hydro?.model as any)?.problemShareGrant;
+                    if (typeof shareGrants?.loadActiveGrantedPidsForUser !== 'function') {
+                        throw new TypeError('problemShareGrant.loadActiveGrantedPidsForUser is unavailable');
+                    }
+                    return shareGrants.loadActiveGrantedPidsForUser(loadedDomainId, uid);
+                },
+            },
         );
     });
 }

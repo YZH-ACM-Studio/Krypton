@@ -9,6 +9,7 @@ export interface LoadedProblemAcl {
     fencedPids: Set<number>;
     ownsLegacyProblems: boolean;
     problemCapabilitiesByPid?: Map<number, ReadonlySet<ProblemCapability>>;
+    shareGrantPids?: Set<number>;
 }
 
 export interface LoadedPidNamespaceAcl {
@@ -103,6 +104,7 @@ export function resetProblemAcl(user: any): void {
     user._problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>();
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
+    user._shareGrantPids = new Set<number>();
     user._managedContainerPids = new Set<number>();
     user._managedContainerPidsLoaded = false;
     user._problemAclLoaded = false;
@@ -122,7 +124,10 @@ export async function preloadProblemAcl(
     loadPidNamespaceAcl: (domainId: string, uid: number) => Promise<LoadedPidNamespaceAcl>,
     onError: (error: unknown) => void,
     loadManagedContainerPids: (domainId: string, uid: number) => Promise<Set<number>>,
-    options: { includeManagedContainers?: boolean } = {},
+    options: {
+        includeManagedContainers?: boolean;
+        loadShareGrantPids?: (domainId: string, uid: number) => Promise<Set<number>>;
+    } = {},
 ): Promise<void> {
     const includeManagedContainers = options.includeManagedContainers !== false;
     resetProblemAcl(user);
@@ -140,10 +145,11 @@ export async function preloadProblemAcl(
         return;
     }
     try {
-        const [loaded, namespaceAcl, managedContainerPids] = await Promise.all([
+        const [loaded, namespaceAcl, managedContainerPids, explicitShareGrantPids] = await Promise.all([
             loadProblemAcl(domainId, uid),
             loadPidNamespaceAcl(domainId, uid),
             includeManagedContainers ? loadManagedContainerPids(domainId, uid) : Promise.resolve(new Set<number>()),
+            options.loadShareGrantPids ? options.loadShareGrantPids(domainId, uid) : Promise.resolve(undefined),
         ]);
         if (
             !(loaded?.permitPids instanceof Set) ||
@@ -153,7 +159,8 @@ export async function preloadProblemAcl(
             !(loaded?.tagContributionPids instanceof Set) ||
             !(loaded?.fencedPids instanceof Set) ||
             typeof loaded?.ownsLegacyProblems !== 'boolean' ||
-            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map))
+            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map)) ||
+            (loaded?.shareGrantPids !== undefined && !(loaded.shareGrantPids instanceof Set))
         ) {
             throw new TypeError('ACL preload returned an invalid snapshot');
         }
@@ -167,6 +174,10 @@ export async function preloadProblemAcl(
         if (!(managedContainerPids instanceof Set)) {
             throw new TypeError('managed container ACL preload returned an invalid snapshot');
         }
+        const shareGrantPids = options.loadShareGrantPids ? explicitShareGrantPids : (loaded.shareGrantPids ?? new Set<number>());
+        if (!(shareGrantPids instanceof Set)) {
+            throw new TypeError('share grant ACL preload returned an invalid snapshot');
+        }
         user._permitPids = loaded.permitPids;
         user._authoredPids = loaded.authoredPids;
         user._maintainedPids = loaded.maintainedPids;
@@ -175,6 +186,7 @@ export async function preloadProblemAcl(
         user._problemCapabilitiesByPid = loaded.problemCapabilitiesByPid ?? new Map<number, ReadonlySet<ProblemCapability>>();
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
+        user._shareGrantPids = shareGrantPids;
         user._managedContainerPids = managedContainerPids;
         user._managedContainerPidsLoaded = includeManagedContainers;
         user._problemAclDomainId = domainId;

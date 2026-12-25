@@ -152,6 +152,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
             'teach_new.html',
             'teach_workbench.html',
             'teach_compose.html',
+            'teach_share_claim.html',
             'contest_edit.html',
             'homework_edit.html',
             'problem_set_edit.html',

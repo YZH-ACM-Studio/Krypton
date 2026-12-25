@@ -19,6 +19,7 @@ export interface ProblemAccessScopeUser {
     _maintainedPids?: Set<number>;
     _dataContributionPids?: Set<number>;
     _tagContributionPids?: Set<number>;
+    _shareGrantPids?: Set<number>;
     _aclFencedPids?: Set<number>;
     _pidNamespaceManagerIds?: Set<string>;
     _pidNamespaceEditAllIds?: Set<string>;
@@ -116,6 +117,10 @@ export function buildProblemBankScopeFor(
     if (includeSchoolBank && user.hasPerm(PERM.PERM_VIEW_PROBLEM_BANK) && user.hasPerm(PERM.PERM_CREATE_PROBLEM)) {
         authorScopes.push({ hidden: { $ne: true } });
         authorScopes.push({ 'schoolBank.sharedAt': { $exists: true } } as Filter<ProblemDoc>);
+        const shareGranted = sorted(new Set(sorted(user._shareGrantPids).filter((pid) => !user._aclFencedPids?.has(pid))));
+        if (shareGranted.length) {
+            authorScopes.push({ docId: { $in: shareGranted }, authoringMode: { $ne: 'managed' } });
+        }
     }
     if (!authorScopes.length) {
         if (!user.hasPerm(PERM.PERM_VIEW_PROBLEM_BANK)) return { ...DENY_ALL_PROBLEMS };

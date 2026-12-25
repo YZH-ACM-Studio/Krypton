@@ -2,7 +2,7 @@ import { domainPath } from '@/lib/domain-path';
 import { teachPath } from '@hydrooj/common';
 import type { TeachStatus, TeachType } from '@hydrooj/common';
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { CalendarDays, Copy, FileSpreadsheet, List, MoreHorizontal, Plus } from 'lucide-react';
+import { CalendarDays, Copy, FileSpreadsheet, KeyRound, List, MoreHorizontal, Plus } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { downloadBlob } from '@/lib/download-zip';
 import { useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
@@ -36,6 +36,7 @@ import {
 } from './model';
 import type { TeachListPayload, TeachListRow, TeachSharedRow } from './model';
 import { SharedPreviewDialog, teachSetTypeLabel } from './shared-preview-dialog';
+import { ShareClaimDialog } from './share-claim';
 import { CalendarView } from '../problem-sets/calendar-view';
 import { PracticeCard } from '../problem-sets/practice-card';
 
@@ -625,6 +626,7 @@ export function TeachListPage() {
   const [view, setView] = useState<'list' | 'calendar'>(() => payload.filter.type === 'practice' ? 'list' : initialView());
   const calendar = view === 'calendar';
   const [copyOpen, setCopyOpen] = useState(false);
+  const [shareClaimOpen, setShareClaimOpen] = useState(false);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
   const [selected, setSelected] = useState<SummaryPick[]>(readSummaryPicks);
   const [exporting, setExporting] = useState(false);
@@ -718,6 +720,10 @@ export function TeachListPage() {
                 { value: 'calendar', label: '日历', icon: CalendarDays },
               ]}
             />
+            <Button variant="secondary" type="button" onClick={() => setShareClaimOpen(true)}>
+              <KeyRound />
+              通过分享码导入 / 加入
+            </Button>
             <Button variant="secondary" type="button" onClick={() => setCopyOpen(true)}>
               <Copy />
               从已有复制
@@ -848,6 +854,7 @@ export function TeachListPage() {
         </Panel>
       )}
       <CopyDialog open={copyOpen} onOpenChange={setCopyOpen} />
+      <ShareClaimDialog open={shareClaimOpen} onOpenChange={setShareClaimOpen} />
       <SharedPreviewDialog
         open={preview !== null}
         onOpenChange={(next) => {

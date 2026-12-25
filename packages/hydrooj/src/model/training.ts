@@ -19,6 +19,7 @@ import { isProblemBankAdmin, type ProblemAclUser } from './problem-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { canonicalProblemSetAudience } from '../lib/problem-set-audience';
 import * as teachCollaborator from './teach-collaborator';
+import * as teachShareCode from './teach-share-code';
 
 const logger = new Logger('training');
 
@@ -571,11 +572,14 @@ export async function attachContestToCourseChapter(domainId: string, tid: Object
 }
 
 export async function del(domainId: string, tid: ObjectId) {
-    // training.del has no bus event; clean up teach.collaborators and derived problem.permitSources explicitly.
-    await teachCollaborator.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid, {
-        revokeProblemVerifiers: true,
-        requestId: `training-delete:${domainId}:${tid.toHexString()}`,
-    });
+    // training.del has no bus event; clean up teach.collaborators, teach.shareCodes, and derived problem.permitSources explicitly.
+    await Promise.all([
+        teachCollaborator.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid, {
+            revokeProblemVerifiers: true,
+            requestId: `training-delete:${domainId}:${tid.toHexString()}`,
+        }),
+        teachShareCode.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid),
+    ]);
     return Promise.all([
         document.deleteOne(domainId, document.TYPE_TRAINING, tid),
         document.deleteMultiStatus(domainId, document.TYPE_TRAINING, { docId: tid }),

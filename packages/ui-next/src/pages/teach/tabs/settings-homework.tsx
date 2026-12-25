@@ -643,7 +643,13 @@ export function SettingsHomeworkTab({
             id={payload.container.id}
             noun={HOMEWORK_NOUN}
           />
-          <SharePanel type="homework" id={payload.container.id} canShare={payload.capabilities.canShare} />
+          <SharePanel
+            type="homework"
+            id={payload.container.id}
+            canShare={payload.capabilities.canShare}
+            canGenerateCopyShareCode={payload.capabilities.canGenerateCopyShareCode}
+            canGenerateCollabShareCode={payload.capabilities.canGenerateCollabShareCode}
+          />
           <DangerPanel
             type="homework"
             id={payload.container.id}

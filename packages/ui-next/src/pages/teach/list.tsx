@@ -31,6 +31,7 @@ import {
   formatTeachWindow,
   parseTeachListPayload,
   parseTeachWorkbenchPayload,
+  TEACH_ROLE_LABEL,
   TEACH_STATUS_LABEL,
 } from './model';
 import type { TeachListPayload, TeachListRow, TeachSharedRow } from './model';
@@ -73,11 +74,7 @@ function initialView(): 'list' | 'calendar' {
   }
 }
 
-const ROLE_LABEL: Record<TeachListRow['role'], string> = {
-  owner: '所有者',
-  maintainer: '协作者',
-  admin: '管理员',
-};
+const ROLE_LABEL = TEACH_ROLE_LABEL;
 
 type ListType = TeachListPayload['filter']['type'];
 type ListStatus = TeachListPayload['filter']['status'];

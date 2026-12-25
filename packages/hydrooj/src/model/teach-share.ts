@@ -10,7 +10,7 @@ import {
 } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { resolveStaffSchoolScope, type StaffScopeActor } from '../lib/staff-school-scope';
-import { assertTeachManage, type TeachActor, type TeachDoc } from '../lib/teach-access';
+import { assertTeachView, loadTeachContainer, type TeachActor, type TeachDoc } from '../lib/teach-access';
 import {
     normalizeSchoolShareIds,
     parseTeachSchoolShared,
@@ -448,7 +448,7 @@ async function stateFor(domainId: string, actor: TeachActor, type: TeachType, do
 }
 
 export async function loadTeachShareState(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId): Promise<TeachShareState> {
-    const doc = await assertTeachManage(domainId, actor, type, id);
+    const { doc } = await assertTeachView(domainId, actor, type, id);
     return stateFor(domainId, actor, type, doc);
 }
 
@@ -459,7 +459,7 @@ export async function updateTeachShare(
     id: ObjectId,
     body: unknown,
 ): Promise<TeachShareState> {
-    const doc = await assertTeachManage(domainId, actor, type, id);
+    const doc = await loadTeachContainer(domainId, type, id);
     if (!canShareContainer(actor, doc)) throw localizeError(new PermissionError(), '只有所有者能共享这个题目集。');
     const command = readCommand(body);
     const existing = readContainerShare(doc.schoolShared);

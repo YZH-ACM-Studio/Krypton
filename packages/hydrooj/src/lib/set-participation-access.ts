@@ -11,6 +11,7 @@ import { decideContainerVisibility } from './container-visibility';
 import { assertCourseExamWatchGate } from './course-exam-gate';
 import { allowsPostContestView } from './contest-correction';
 import { assertSetCapability, isSetManager } from './set-permissions';
+import { isActiveTeachCollaboratorForContestDoc } from './teach-permissions';
 
 const logger = new Logger('set-access');
 
@@ -49,11 +50,21 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     const uid = handler.user._id;
     if (tdoc.domainId !== domainId) throw new ContestNotFoundError(domainId, tdoc.docId);
     const manager = isSetManager(tdoc, handler.user);
-    contest.requirePublishedForStudent(tdoc, manager);
-    if (!writing) assertSetPreviewWindow(tdoc, manager);
-    if (config.publication !== 'published' && (writing || !manager)) throw new ValidationError('round', null, localizedErrorText`请先发布题目集。`);
-    if (writing && manager) throw new ValidationError('round', null, localizedErrorText`请使用验题预览，管理者不能在预览中创建正式作答。`);
-    if (!writing && !manager && !allowClientOnlyView && Date.now() >= tdoc.endAt.getTime() && !allowsPostContestView(tdoc)) {
+    const activeCollaborator = !manager && await isActiveTeachCollaboratorForContestDoc(domainId, uid, tdoc);
+    const staffOrCollaborator = manager || activeCollaborator;
+    contest.requirePublishedForStudent(tdoc, staffOrCollaborator);
+    if (!writing) assertSetPreviewWindow(tdoc, staffOrCollaborator);
+    if (config.publication !== 'published' && (writing || !staffOrCollaborator)) throw new ValidationError('round', null, localizedErrorText`请先发布题目集。`);
+    if (writing && staffOrCollaborator) {
+        throw new ValidationError(
+            'round',
+            null,
+            activeCollaborator
+                ? localizedErrorText`你是本场题目集的协作者，不能以正式学生身份报名或作答本场，请使用验题通道试跑。`
+                : localizedErrorText`请使用验题预览，管理者不能在预览中创建正式作答。`,
+        );
+    }
+    if (!writing && !staffOrCollaborator && !allowClientOnlyView && Date.now() >= tdoc.endAt.getTime() && !allowsPostContestView(tdoc)) {
         throw new ContestNotFoundError(domainId, tdoc.docId);
     }
     await decideContainerVisibility(domainId, tdoc, handler.user);
@@ -61,17 +72,17 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     const status = await contest.getStatus(domainId, tdoc.docId, uid);
     const guard = (global.Hydro.model as unknown as { vigilguard?: ClientGate }).vigilguard;
     const sessionKey = guard?.clientSessionKeyFromSession(handler.session) ?? '';
-    const needsClient = !manager && contest.isClientRequired(tdoc) && (writing || Date.now() < tdoc.endAt.getTime());
+    const needsClient = !staffOrCollaborator && contest.isClientRequired(tdoc) && (writing || Date.now() < tdoc.endAt.getTime());
     const hasClient = !!sessionKey && !!guard
         && await guard.isValidClientSessionForContest(sessionKey, domainId, tdoc.docId, uid);
     const perm = config.purpose === 'homework' ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST;
     const clientOnlyView = needsClient && !hasClient && !writing && allowClientOnlyView;
-    if ((!manager && !handler.user.hasPerm(perm) && !hasClient) || (needsClient && !hasClient && !clientOnlyView)) {
+    if ((!staffOrCollaborator && !handler.user.hasPerm(perm) && !hasClient) || (needsClient && !hasClient && !clientOnlyView)) {
         logger.info('round access denied domain=%s tid=%s uid=%d reason=%s', domainId, tdoc.docId, uid, needsClient ? 'client_required' : 'attend_permission');
         throw new PermissionError(perm);
     }
     if (needsClient && contest.isClientFinished(status)) throw new ContestClientFinishedError();
-    if (!manager) {
+    if (!staffOrCollaborator) {
         await assertSetAudience(domainId, tdoc, handler.user, config.purpose);
         if (writing && tdoc._code && !status?.attend) {
             throw new ValidationError('attend', null, localizedErrorText`请先在题目集入口使用邀请码参加。`);

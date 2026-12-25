@@ -143,6 +143,8 @@ export const teachApi: {
   copyable(type: TeachType, id: string): string;
   provenance(type: TeachType, id: string): string;
   share(type: TeachType, id: string): string;
+  collaborators(type: TeachType, id: string): string;
+  collaboratorsRevoke(type: TeachType, id: string): string;
   participants(type: TeachType, id: string): string;
   rapidPasses(type: TeachType, id: string): string;
   knowledgeTree(type: TeachType): string;
@@ -161,6 +163,12 @@ export const teachApi: {
   },
   share(type: TeachType, id: string): string {
     return teachResourcePath(type, id, 'share');
+  },
+  collaborators(type: TeachType, id: string): string {
+    return teachResourcePath(type, id, 'collaborators');
+  },
+  collaboratorsRevoke(type: TeachType, id: string): string {
+    return `${teachResourcePath(type, id, 'collaborators')}/revoke`;
   },
   participants(type: TeachType, id: string): string {
     return teachResourcePath(type, id, 'participants');

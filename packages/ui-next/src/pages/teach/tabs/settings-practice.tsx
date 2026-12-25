@@ -20,6 +20,7 @@ import {
   useLegacySnapshot,
   useWorkbenchDirty,
 } from '../settings-kit';
+import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 
 const LOADING = '正在读取设置。';
 const LOAD_FAILED = '题目集设置没有加载出来。';
@@ -196,6 +197,7 @@ export function SettingsPracticeTab({
           <p className="text-sm text-fg-muted">{LOADING}</p>
         )}
       </Panel>
+      <TeachCollaboratorsPanel type="practice" id={payload.container.id} noun={PRACTICE_NOUN} />
       <SharePanel type="practice" id={payload.container.id} canShare={payload.capabilities.canShare} />
       <DangerPanel
         type="practice"

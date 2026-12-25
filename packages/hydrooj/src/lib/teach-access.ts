@@ -1,4 +1,10 @@
-import { storedSetConfigOrNull, teachDocKind, teachTypeOfContestRule, type TeachType } from '@hydrooj/common';
+import {
+    storedSetConfigOrNull,
+    teachDocKind,
+    teachTypeOfContestRule,
+    type TeachCollaboratorCapability,
+    type TeachType,
+} from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
     ContestNotFoundError,
@@ -12,8 +18,33 @@ import * as training from '../model/training';
 import { teachMissing } from './teach-route';
 import { isProblemSetKind } from './training-kind';
 
-import { canManageTeachContainer, type TeachActor, type TeachDoc } from './teach-permissions';
-export { canCreateTeachType, canManageTeachContainer, type TeachActor, type TeachDoc, teachRoleOf } from './teach-permissions';
+import {
+    resolveTeachCapabilities,
+    type ResolvedTeachAccess,
+    type TeachActor,
+    type TeachDoc,
+} from './teach-permissions';
+export {
+    canCreateTeachType,
+    canDeleteTeachContainer,
+    canManageTeachContainer,
+    canShareTeachContainer,
+    canTransferTeachOwner,
+    hasSelfEditPermForTeachType,
+    isActiveTeachCollaboratorForContestDoc,
+    isActiveTeachCollaboratorForPracticeDoc,
+    isDomainAdminForTeachType,
+    isFullOwnerOrAdminForTeachContainer,
+    type ResolvedTeachAccess,
+    resolveTeachCapabilities,
+    resolveTeachCapabilitiesForContestDoc,
+    resolveTeachCapabilitiesSync,
+    type TeachAccessRole,
+    type TeachActor,
+    type TeachDoc,
+    teachRoleOf,
+    teachTypeForContestDoc,
+} from './teach-permissions';
 
 function isNamedError(error: unknown, name: string): boolean {
     return error instanceof Error && error.name === name;
@@ -68,18 +99,72 @@ export async function loadTeachContainer(domainId: string, type: TeachType, id: 
     return doc;
 }
 
-function requireManager(actor: TeachActor, type: TeachType, doc: TeachDoc) {
-    if (!canManageTeachContainer(actor, type, doc)) {
-        throw localizeError(new PermissionError(), '你不能管理这个题目集。');
+function denyTeachAccess(message = '你没有操作这个题目集的权限。'): never {
+    throw localizeError(new PermissionError(), message);
+}
+
+export async function assertTeachAccess(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    capability: TeachCollaboratorCapability,
+    options?: { allowLegacyRoute?: boolean; message?: string },
+): Promise<{ doc: TeachDoc; access: ResolvedTeachAccess }> {
+    const doc = options?.allowLegacyRoute
+        ? await loadByTeachRoute(domainId, type, id)
+        : await loadTeachContainer(domainId, type, id);
+    const access = await resolveTeachCapabilities(domainId, actor, type, doc);
+    if (!access.capabilities.has(capability)) {
+        denyTeachAccess(options?.message);
     }
+    return { doc, access };
+}
+
+export async function assertTeachView(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+): Promise<{ doc: TeachDoc; access: ResolvedTeachAccess }> {
+    return assertTeachAccess(domainId, actor, type, id, 'view_set', {
+        message: '你不能查看这个题目集。',
+    });
+}
+
+export async function assertTeachCapability(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    capability: TeachCollaboratorCapability,
+    message?: string,
+): Promise<TeachDoc> {
+    const { doc } = await assertTeachAccess(domainId, actor, type, id, capability, { message });
     return doc;
 }
 
 /** Verification and export follow the paper's route even for legacy containers without setConfig. */
+export async function assertTeachPaperCapability(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    capability: TeachCollaboratorCapability,
+    message?: string,
+): Promise<{ doc: TeachDoc; access: ResolvedTeachAccess }> {
+    return assertTeachAccess(domainId, actor, type, id, capability, {
+        allowLegacyRoute: true,
+        message,
+    });
+}
+
+/** Verification and export follow the paper's route even for legacy containers without setConfig. */
 export async function loadManagedTeachPaper(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
-    return requireManager(actor, type, await loadByTeachRoute(domainId, type, id));
+    const { doc } = await assertTeachPaperCapability(domainId, actor, type, id, 'view_set', '你不能管理这个题目集。');
+    return doc;
 }
 
 export async function assertTeachManage(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
-    return requireManager(actor, type, await loadTeachContainer(domainId, type, id));
+    return assertTeachCapability(domainId, actor, type, id, 'edit_content', '你不能管理这个题目集。');
 }

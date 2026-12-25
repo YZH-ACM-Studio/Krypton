@@ -2,10 +2,57 @@ import { equal, rejects } from 'node:assert/strict';
 import { it } from 'node:test';
 import { createDraftConfig, DEFAULT_RAPID_PASS_RULE, PERM, PRIV } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
+import * as teachCollaborator from '../src/model/teach-collaborator';
 
-it('restricts both rapid pass operations to the set manager with roster access in the current domain', async () => {
+it('restricts both rapid pass operations to scoped view_roster / edit_content access in the current domain', async () => {
     const tid = new ObjectId();
     const doc = { docId: tid, owner: 7, docType: 30, rule: 'exam', setConfig: createDraftConfig('exam') };
+    const collabRows: Array<Record<string, unknown>> = [
+        {
+            _id: new ObjectId(),
+            domainId: 'school',
+            docType: 30,
+            docId: tid,
+            uid: 11,
+            active: true,
+            preset: 'viewer',
+            capabilities: ['view_set', 'view_grades', 'view_roster'],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: 7,
+            grantedAt: new Date(),
+            updatedBy: 7,
+            updatedAt: new Date(),
+        },
+        {
+            _id: new ObjectId(),
+            domainId: 'school',
+            docType: 30,
+            docId: tid,
+            uid: 12,
+            active: true,
+            preset: 'verifier',
+            capabilities: ['view_set', 'verify_set'],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: 7,
+            grantedAt: new Date(),
+            updatedBy: 7,
+            updatedAt: new Date(),
+        },
+    ];
+    teachCollaborator.setTeachCollaboratorCollectionForTest({
+        async findOne(filter: Record<string, unknown>) {
+            return collabRows.find((r) =>
+                r.domainId === filter.domainId
+                && r.docType === filter.docType
+                && (filter.docId instanceof ObjectId && r.docId instanceof ObjectId ? r.docId.equals(filter.docId) : r.docId === filter.docId)
+                && r.uid === filter.uid
+                && (filter.active === undefined || r.active === filter.active)) || null;
+        },
+    } as never);
     const Module = require('node:module');
     const original = Module._load;
     const host = globalThis as unknown as { Hydro?: { model: Record<string, unknown> } };
@@ -50,26 +97,43 @@ it('restricts both rapid pass operations to the set manager with roster access i
     } finally {
         Module._load = original;
     }
-    const handler = (uid: number, perms: bigint[]) => Object.assign(new HandlerClass(), {
-        domain: { _id: 'school' }, request: { body: { revision: 1, rule: DEFAULT_RAPID_PASS_RULE } }, response: {},
-        user: { _id: uid, hasPriv: () => false, hasPerm: (perm: bigint) => perms.includes(perm), own: () => doc.owner === uid },
-    });
-    for (const forbidden of [handler(9, []), handler(9, [PERM.PERM_USERBIND_MANAGE_STUDENTS]), handler(7, [PERM.PERM_EDIT_CONTEST_SELF])]) {
-        await rejects(forbidden.get({ domainId: 'another' }, 'exam', tid), { name: 'PermissionError' });
-        await rejects(forbidden.post({ domainId: 'another' }, 'exam', tid), { name: 'PermissionError' });
+    try {
+        const handler = (uid: number, perms: bigint[]) => Object.assign(new HandlerClass(), {
+            domain: { _id: 'school' }, request: { body: { revision: 1, rule: DEFAULT_RAPID_PASS_RULE } }, response: {},
+            user: { _id: uid, hasPriv: () => false, hasPerm: (perm: bigint) => perms.includes(perm), own: () => doc.owner === uid },
+        });
+        for (const forbidden of [
+            handler(9, []),
+            handler(9, [PERM.PERM_USERBIND_MANAGE_STUDENTS]),
+            handler(12, []),
+        ]) {
+            await rejects(forbidden.get({ domainId: 'another' }, 'exam', tid), { name: 'PermissionError' });
+            await rejects(forbidden.post({ domainId: 'another' }, 'exam', tid), { name: 'PermissionError' });
+        }
+        equal(reads, 0);
+        equal(writes, 0);
+
+        // Student TA with view_roster only (no global perms) can GET rapid-pass evidence, but cannot POST rule edits
+        const viewerTa = handler(11, []);
+        await viewerTa.get({}, 'exam', tid);
+        equal(reads, 1);
+        await rejects(viewerTa.post({}, 'exam', tid), { name: 'PermissionError' });
+        equal(writes, 0);
+
+        // Owner with PERM_EDIT_CONTEST_SELF alone (no global PERM_USERBIND_MANAGE_STUDENTS) can GET and POST
+        const teacher = handler(7, [PERM.PERM_EDIT_CONTEST_SELF]);
+        await teacher.get({}, 'exam', tid);
+        await teacher.post({}, 'exam', tid);
+        equal(writes, 1);
+        equal(reads, 3);
+        equal(rules.every((domain) => domain === 'school'), true);
+        doc.rule = 'contest';
+        doc.setConfig = createDraftConfig('contest');
+        await rejects(teacher.get({}, 'exam', tid), { name: 'NotFoundError' });
+        await rejects(teacher.post({}, 'practice', tid), { name: 'NotFoundError' });
+        equal(writes, 1);
+        equal(reads, 3);
+    } finally {
+        teachCollaborator.setTeachCollaboratorCollectionForTest(null);
     }
-    equal(reads, 0);
-    equal(writes, 0);
-    const teacher = handler(7, [PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_USERBIND_MANAGE_STUDENTS]);
-    await teacher.get({}, 'exam', tid);
-    await teacher.post({}, 'exam', tid);
-    equal(writes, 1);
-    equal(reads, 2);
-    equal(rules.every((domain) => domain === 'school'), true);
-    doc.rule = 'contest';
-    doc.setConfig = createDraftConfig('contest');
-    await rejects(teacher.get({}, 'exam', tid), { name: 'NotFoundError' });
-    await rejects(teacher.post({}, 'practice', tid), { name: 'NotFoundError' });
-    equal(writes, 1);
-    equal(reads, 2);
 });

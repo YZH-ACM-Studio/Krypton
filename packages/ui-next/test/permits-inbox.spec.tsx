@@ -315,7 +315,8 @@ describe('permits inbox redesigned layout and interactions', () => {
     expect(screen.getByRole('button', { name: '清除筛选' })).toBeInTheDocument();
 
     // Switch back to all tab — direct verifier permit is visible again
-    await user.click(screen.getByRole('tab', { name: /全部/ }));
+    const categoryTabs = screen.getByRole('tablist', { name: '协作分类' });
+    await user.click(within(categoryTabs).getByRole('tab', { name: /全部/ }));
     expect(screen.getByText('共 2 项 · 1 项贡献待完成')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '直接邀请' })).toBeInTheDocument();
   });

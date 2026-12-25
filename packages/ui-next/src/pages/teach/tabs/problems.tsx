@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Menu } from '@/components/ui/menu';
 import type { MenuItem } from '@/components/ui/menu';
 import { Toolbar } from '@/components/ui/page';
-import type { TeachWorkbenchPayload } from '../model';
+import { effectiveTeachCapabilities, type TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperSummary } from '../paper';
 import {
   exportPaperWord,
@@ -32,6 +32,7 @@ export function ProblemsTab({ payload }: TeachTabProps) {
 
 function StandardProblemsTab({ payload }: { payload: TeachWorkbenchPayload }) {
   const paper = paperFromPayload(payload.paper, payload.container);
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   const [activeKind, setActiveKind] = useState<ProblemKind | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -62,9 +63,9 @@ function StandardProblemsTab({ payload }: { payload: TeachWorkbenchPayload }) {
 
   const menuItems: MenuItem[] = [
     { label: 'Word 空白卷', onSelect: () => { exportWord(false); } },
-    { label: 'Word 答案卷', onSelect: () => { exportWord(true); } },
+    ...(caps.canExportAnswers ? [{ label: 'Word 答案卷', onSelect: () => { exportWord(true); } }] : []),
     { label: '打印空白卷', onSelect: () => { openPrint(false); } },
-    { label: '打印答案卷', onSelect: () => { openPrint(true); } },
+    ...(caps.canExportAnswers ? [{ label: '打印答案卷', onSelect: () => { openPrint(true); } }] : []),
   ];
 
   return (
@@ -73,12 +74,14 @@ function StandardProblemsTab({ payload }: { payload: TeachWorkbenchPayload }) {
       <Toolbar
         end={<span className="text-sm text-fg-muted tabular">{paperSummary(paper)}</span>}
       >
-        <Button variant="primary" asChild>
-          <a href={domainPath(teachComposePath(type, id))}>
-            <PenLine />
-            编辑题目
-          </a>
-        </Button>
+        {caps.canEditContent ? (
+          <Button variant="primary" asChild>
+            <a href={domainPath(teachComposePath(type, id))}>
+              <PenLine />
+              编辑题目
+            </a>
+          </Button>
+        ) : null}
         <Menu
           label="导出试卷"
           trigger={(props) => (

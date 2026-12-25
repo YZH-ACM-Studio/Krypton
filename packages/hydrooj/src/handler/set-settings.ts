@@ -28,7 +28,7 @@ import { loadSetPublishFacts } from '../lib/set-publish-facts';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { getParticipationMode, teamModeClearConfirmation } from '../model/contest-participation';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
-import { assertTeachManage } from '../lib/teach-access';
+import { assertTeachCapability, assertTeachView } from '../lib/teach-access';
 import {
     assertGroupsAttachable,
     describeGroupRefs,
@@ -351,18 +351,20 @@ function storedConfig(doc: unknown): unknown {
 }
 
 class SetSettingsHandler extends Handler {
-    async load(typeRaw: string, idRaw: string) {
+    async load(typeRaw: string, idRaw: string, mode: 'view' | 'edit' = 'edit') {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const domainId = teachDomainId(this);
         const type = teachRouteType(typeRaw);
         if (type === 'practice') throw new ValidationError('type', null, localizedErrorText`练习不能在这里改设置。`);
         const id = teachRouteId(idRaw);
-        const tdoc = await assertTeachManage(domainId, this.user, type, id) as Tdoc;
+        const tdoc = mode === 'view'
+            ? (await assertTeachView(domainId, this.user, type, id)).doc as Tdoc
+            : await assertTeachCapability(domainId, this.user, type, id, 'edit_content', '你没有修改这个题目集设置的权限。') as Tdoc;
         return { domainId, type, id, tdoc };
     }
 
     async clearLegacyAssign(typeRaw: string, idRaw: string) {
-        const loaded = await this.load(typeRaw, idRaw);
+        const loaded = await this.load(typeRaw, idRaw, 'edit');
         const previousAssign = readLegacyAssign(loaded.tdoc.assign);
         await contest.edit(loaded.domainId, loaded.id, { assign: [] });
         await oplog.log(this, 'teach.clear_legacy_assign', {
@@ -386,7 +388,7 @@ class SetSettingsHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
     async get(_domainId: string, typeRaw: string, idRaw: string) {
-        const loaded = await this.load(typeRaw, idRaw);
+        const loaded = await this.load(typeRaw, idRaw, 'view');
         const legacyAssign = readLegacyAssign(loaded.tdoc.assign);
         if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
             const { revision, late } = legacyDeadlineSettings(loaded.tdoc);

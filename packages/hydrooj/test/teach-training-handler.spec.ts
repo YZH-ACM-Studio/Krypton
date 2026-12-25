@@ -101,7 +101,7 @@ if (!hydroHost.Hydro) hydroHost.Hydro = {};
 if (!hydroHost.Hydro.model) hydroHost.Hydro.model = {};
 
 const { PERM, PRIV } = requireFromTest('../src/model/builtin.ts') as {
-    PERM: { PERM_CREATE_TRAINING: bigint };
+    PERM: { PERM_CREATE_TRAINING: bigint; PERM_EDIT_TRAINING_SELF: bigint };
     PRIV: { PRIV_EDIT_SYSTEM: number };
 };
 
@@ -317,7 +317,7 @@ try {
 }
 
 function makeUser(admin = false): TestUser {
-    const perms = new Set<bigint>([PERM.PERM_CREATE_TRAINING]);
+    const perms = new Set<bigint>([PERM.PERM_CREATE_TRAINING, PERM.PERM_EDIT_TRAINING_SELF]);
     return {
         _id: ownerUid,
         hasPerm: (...wanted: bigint[]) => wanted.every((item) => perms.has(item)),

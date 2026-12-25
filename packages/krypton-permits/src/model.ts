@@ -775,4 +775,7 @@ export const publicPermitsModel = {
     prepareProblemWriteClaim,
     listCompletedDataContributorUids,
     listPendingContributionsForProblems,
+    syncContainerVerifiers: syncContestCurrentPids,
+    revokeContainerAllVerifiers: revokeContestAll,
+    revokeContainerUserVerifiers: revokeContestUser,
 };

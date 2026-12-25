@@ -7,7 +7,16 @@
  * pending-first data/tag contribution panels, direct invitation roles, and
  * contest-level verification groups.
  */
-import { isRecord, parseDate } from '@hydrooj/common';
+import {
+  isRecord,
+  isTeachCollaboratorCapability,
+  isTeachCollaboratorPreset,
+  isTeachType,
+  parseDate,
+  type TeachCollaboratorCapability,
+  type TeachCollaboratorPreset,
+  type TeachType,
+} from '@hydrooj/common';
 import {
   Check,
   ChevronRight,
@@ -15,6 +24,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FolderKanban,
   Inbox,
   Lock,
   LogOut,
@@ -40,15 +50,38 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Difficulty } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
+import { TEACH_TYPE_LABEL } from '@/pages/teach/model';
+import { TEACH_COLLAB_CAPABILITY_LABELS, TEACH_COLLAB_PRESET_LABELS } from '@/pages/teach/teach-collab-panel';
 
 type PermitRole = 'verifier' | 'author' | 'maintainer';
 type ContributionScope = 'data' | 'tag';
 type ContributionStatus = 'pending' | 'completed';
+type InboxScopeTab = 'all' | 'problems' | 'sets';
 type InboxTab = 'all' | 'contributions' | 'direct' | 'contests';
 type ScopeFilter = 'all' | ContributionScope;
 type RoleFilter = 'all' | PermitRole;
+
+interface TeachCollaborationRow {
+  _id: string;
+  docType: 30 | 40;
+  docId: string;
+  teachType: TeachType;
+  title: string;
+  status: string;
+  preset: TeachCollaboratorPreset;
+  capabilities: TeachCollaboratorCapability[];
+  syncProblemVerify: boolean;
+  source: string;
+  note: string;
+  revision: number;
+  grantedBy: number;
+  grantedAt: string;
+  workbenchUrl: string;
+  canSelfRevoke: boolean;
+}
 
 interface PermitRow {
   _id: string;
@@ -97,6 +130,7 @@ interface ContestMini {
 interface InboxPageData {
   permits: PermitRow[];
   contributions: ContributionRow[];
+  teachCollaborations: TeachCollaborationRow[];
   pdict: Record<string, ProblemMini | undefined>;
   udict: Record<string, UserMini | undefined>;
   tdict: Record<string, ContestMini | undefined>;
@@ -109,6 +143,7 @@ const RELATIVE_TIME_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const EMPTY_INBOX_DATA: InboxPageData = {
   permits: [],
   contributions: [],
+  teachCollaborations: [],
   pdict: Object.create(null) as Record<string, ProblemMini | undefined>,
   udict: Object.create(null) as Record<string, UserMini | undefined>,
   tdict: Object.create(null) as Record<string, ContestMini | undefined>,
@@ -276,6 +311,47 @@ function parseContestDict(raw: unknown): Record<string, ContestMini | undefined>
   return dict;
 }
 
+function parseTeachCollaborations(raw: unknown): TeachCollaborationRow[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error('题目集协作列表格式不正确');
+  return raw.map((entry) => {
+    if (!isRecord(entry)) throw new Error('题目集协作条目格式不正确');
+    const docType = entry.docType;
+    if (docType !== 30 && docType !== 40) throw new Error('题目集协作类型格式不正确');
+    const teachType = entry.teachType;
+    if (!isTeachType(teachType)) throw new Error('题目集路由类型格式不正确');
+    const preset = entry.preset;
+    if (!isTeachCollaboratorPreset(preset)) throw new Error('题目集协作预设格式不正确');
+    if (!Array.isArray(entry.capabilities)) throw new Error('题目集协作能力列表格式不正确');
+    const capabilities: TeachCollaboratorCapability[] = [];
+    for (const cap of entry.capabilities) {
+      if (!isTeachCollaboratorCapability(cap)) throw new Error('题目集协作能力字段格式不正确');
+      capabilities.push(cap);
+    }
+    const syncProblemVerify = entry.syncProblemVerify === true;
+    const canSelfRevoke = entry.canSelfRevoke !== false;
+    const revision = asOptionalNonNegativeInt(entry.revision, '题目集协作版本号');
+    return {
+      _id: asIdString(entry._id, '题目集协作编号'),
+      docType,
+      docId: asIdString(entry.docId, '题目集编号'),
+      teachType,
+      title: asOptionalString(entry.title, '题目集标题') || '未命名题目集',
+      status: asOptionalString(entry.status, '题目集状态'),
+      preset,
+      capabilities,
+      syncProblemVerify,
+      source: asOptionalString(entry.source, '题目集协作来源'),
+      note: asOptionalString(entry.note, '题目集协作附言'),
+      revision,
+      grantedBy: asOptionalNonNegativeInt(entry.grantedBy, '题目集协作邀请人'),
+      grantedAt: asOptionalDateText(entry.grantedAt, '题目集协作邀请时间'),
+      workbenchUrl: asOptionalString(entry.workbenchUrl, '题目集工作台链接') || `/teach/${teachType}/${asIdString(entry.docId, '题目集编号')}`,
+      canSelfRevoke,
+    };
+  });
+}
+
 function parseInboxData(raw: unknown): ParseResult<InboxPageData> {
   try {
     if (!isRecord(raw)) throw new Error('页面未返回有效的协作数据，请刷新重试。');
@@ -284,6 +360,7 @@ function parseInboxData(raw: unknown): ParseResult<InboxPageData> {
       value: {
         permits: parsePermits(raw.permits),
         contributions: parseContributions(raw.contributions),
+        teachCollaborations: parseTeachCollaborations(raw.teachCollaborations),
         pdict: parseProblemDict(raw.pdict),
         udict: parseUserDict(raw.udict),
         tdict: parseContestDict(raw.tdict),
@@ -415,6 +492,7 @@ function InlineMeta({
 export function MyVerifyInboxPage() {
   const bs = useBootstrap();
   const parsed = useMemo(() => parseInboxData(bs.page.data), [bs.page.data]);
+  const [scopeTab, setScopeTab] = useState<InboxScopeTab>('all');
   const [tab, setTab] = useState<InboxTab>('all');
   const [query, setQuery] = useState('');
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>('all');
@@ -434,6 +512,7 @@ export function MyVerifyInboxPage() {
   const data = parsed.ok ? parsed.value : EMPTY_INBOX_DATA;
   const direct = (data.permits || []).filter((p) => !p.viaContest);
   const contributions = (data.contributions || []).filter((row) => row.active);
+  const teachCollaborations = data.teachCollaborations || [];
 
   // Group contest permits by tid
   const byContest = new Map<string, PermitRow[]>();
@@ -459,14 +538,27 @@ export function MyVerifyInboxPage() {
     );
     if (matched.length > 0) filteredByContest.set(tid, matched);
   }
+  const filteredTeachCollaborations = teachCollaborations.filter((row) => {
+    if (!normalizedQuery) return true;
+    const granter = data.udict[row.grantedBy];
+    const presetLabel = TEACH_COLLAB_PRESET_LABELS[row.preset];
+    const typeLabel = TEACH_TYPE_LABEL[row.teachType];
+    return [row.title, row.docId, granter?.uname, row.note, presetLabel, typeLabel].some(
+      (part) => part !== undefined && part !== null && String(part).toLowerCase().includes(normalizedQuery),
+    );
+  });
 
   const contestPermitCount = Array.from(byContest.values()).reduce((sum, rows) => sum + rows.length, 0);
   const totalCount = contributions.length + direct.length + contestPermitCount;
-  const empty = direct.length === 0 && byContest.size === 0 && contributions.length === 0;
+  const setCollabCount = teachCollaborations.length;
+  const allScopeCount = totalCount + setCollabCount;
+  const empty = direct.length === 0 && byContest.size === 0 && contributions.length === 0 && setCollabCount === 0;
 
-  const showContributions = tab === 'all' || tab === 'contributions';
-  const showDirect = tab === 'all' || tab === 'direct';
-  const showContests = tab === 'all' || tab === 'contests';
+  const showProblemScope = scopeTab === 'all' || scopeTab === 'problems';
+  const showSetScope = scopeTab === 'all' || scopeTab === 'sets';
+  const showContributions = showProblemScope && (tab === 'all' || tab === 'contributions');
+  const showDirect = showProblemScope && (tab === 'all' || tab === 'direct');
+  const showContests = showProblemScope && (tab === 'all' || tab === 'contests');
 
   const visibleContributions = showContributions
     ? filteredContributions.filter((row) => tab !== 'contributions' || scopeFilter === 'all' || row.scope === scopeFilter)
@@ -477,18 +569,55 @@ export function MyVerifyInboxPage() {
   const visibleContestCount = showContests
     ? Array.from(filteredByContest.values()).reduce((sum, rows) => sum + rows.length, 0)
     : 0;
+  const visibleTeachCollaborations = showSetScope ? filteredTeachCollaborations : [];
   const visiblePendingContributions = visibleContributions.filter((row) => row.status === 'pending').length;
-  const visibleTotal = visibleContributions.length + visibleDirect.length + visibleContestCount;
+  const visibleTotal = visibleContributions.length + visibleDirect.length + visibleContestCount + visibleTeachCollaborations.length;
   const hasActiveFilter =
     normalizedQuery.length > 0
-    || (tab === 'contributions' && scopeFilter !== 'all')
-    || (tab === 'direct' && roleFilter !== 'all');
+    || (showProblemScope && tab === 'contributions' && scopeFilter !== 'all')
+    || (showProblemScope && tab === 'direct' && roleFilter !== 'all');
 
   function clearFilters() {
     setQuery('');
     setScopeFilter('all');
     setRoleFilter('all');
     setSearchCollapsedCompleted({ data: false, tag: false });
+  }
+
+  async function revokeTeachCollaboration(row: TeachCollaborationRow) {
+    if (leavingKey) return;
+    const confirmed = await confirmDialog(
+      `退出后将失去题目集「${row.title}」的协作访问权限${row.syncProblemVerify ? '，通过本场同步获得的单题验题权也将撤销' : ''}。`,
+      {
+        title: `退出「${row.title}」的${TEACH_COLLAB_PRESET_LABELS[row.preset]}角色？`,
+        confirmLabel: '退出协作',
+        destructive: true,
+      },
+    );
+    if (!confirmed) return;
+    setLeavingKey(`teach:${row._id}`);
+    setActionError('');
+    try {
+      const response = await fetchHydroResponse(domainPath(`/teach/${row.teachType}/${row.docId}/collaborators/revoke`), {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          uid: bs.user.id,
+          selfRevoke: true,
+          expectedRevision: row.revision,
+        }),
+      });
+      if (!response.ok) throw new Error(await readHydroResponseError(response, '退出题目集协作失败'));
+      window.location.reload();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '退出题目集协作失败');
+    } finally {
+      setLeavingKey('');
+    }
   }
 
   async function revoke(permit: PermitRow) {
@@ -587,7 +716,7 @@ export function MyVerifyInboxPage() {
         title="我的出题协作"
         description="出题角色与数据、标签贡献任务都集中在这里；完成仅记录工作进度。"
         tabs={
-          parsed.ok && !empty ? (
+          parsed.ok && !empty && showProblemScope ? (
             <PageTabs<InboxTab>
               aria-label="协作分类"
               value={tab}
@@ -607,6 +736,22 @@ export function MyVerifyInboxPage() {
         <Alert tone="danger" title="协作数据加载异常">
           {parsed.error}
         </Alert>
+      ) : null}
+
+      {parsed.ok && !empty ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <MiniTabs<InboxScopeTab>
+            aria-label="协作范围"
+            size="md"
+            value={scopeTab}
+            onValueChange={setScopeTab}
+            items={[
+              { value: 'all', label: '全部', count: allScopeCount },
+              { value: 'problems', label: '题目协作', count: totalCount },
+              { value: 'sets', label: '题目集协作', count: setCollabCount },
+            ]}
+          />
+        </div>
       ) : null}
 
       {parsed.ok && !empty ? (
@@ -631,7 +776,7 @@ export function MyVerifyInboxPage() {
             placeholder="搜索题号、标题、邀请人或附言…"
             aria-label="搜索协作任务"
           />
-          {tab === 'contributions' ? (
+          {showProblemScope && tab === 'contributions' ? (
             <MiniTabs<ScopeFilter>
               aria-label="贡献类型"
               size="md"
@@ -640,7 +785,7 @@ export function MyVerifyInboxPage() {
               items={SCOPE_OPTIONS}
             />
           ) : null}
-          {tab === 'direct' ? (
+          {showProblemScope && tab === 'direct' ? (
             <SimpleSelect
               className="w-32 shrink-0"
               ariaLabel="按角色筛选"
@@ -654,6 +799,100 @@ export function MyVerifyInboxPage() {
             />
           ) : null}
         </Toolbar>
+      ) : null}
+
+      {parsed.ok && showSetScope && visibleTeachCollaborations.length > 0 ? (
+        <Panel
+          flush
+          title={
+            <span className="inline-flex items-center gap-1.5">
+              <FolderKanban className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+              <span>题目集协作</span>
+            </span>
+          }
+          description={<span className="tabular">{`${formatCount(visibleTeachCollaborations.length)} 个题目集 · 细粒度协作权限`}</span>}
+        >
+          <ul className="divide-y divide-line-subtle">
+            {visibleTeachCollaborations.map((row) => {
+              const granter = data.udict[row.grantedBy];
+              const actorLabel = formatActorLabel(granter, row.grantedBy, '邀请');
+              const metaItems: ReactNode[] = [
+                actorLabel ? <span>{actorLabel}</span> : null,
+                row.grantedAt && parseDate(row.grantedAt) ? <InboxTime value={row.grantedAt} /> : null,
+              ];
+              const capLabels = row.capabilities.map((cap) => TEACH_COLLAB_CAPABILITY_LABELS[cap]);
+              const shownCaps = capLabels.slice(0, 4);
+              const extraCapCount = Math.max(0, capLabels.length - shownCaps.length);
+              const leavingThis = leavingKey === `teach:${row._id}`;
+              return (
+                <li
+                  key={row._id}
+                  className="flex flex-col gap-2.5 px-4 py-3 transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Badge variant="outline" size="sm">
+                        {TEACH_TYPE_LABEL[row.teachType]}
+                      </Badge>
+                      <a href={domainPath(row.workbenchUrl)} className="min-w-0 break-words text-sm font-medium text-fg hover:text-brand-fg hover:underline">
+                        {row.title}
+                      </a>
+                      <Badge variant="soft" tone="info" size="sm">
+                        {TEACH_COLLAB_PRESET_LABELS[row.preset]}
+                      </Badge>
+                      {row.syncProblemVerify ? (
+                        <Badge variant="outline" size="sm">
+                          同步赛内验题
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {shownCaps.map((label) => (
+                        <Badge key={label} variant="secondary" size="sm">
+                          {label}
+                        </Badge>
+                      ))}
+                      {extraCapCount > 0 ? (
+                        <Badge variant="outline" size="sm" title={capLabels.slice(4).join('、')}>
+                          {`+${extraCapCount}`}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <InlineMeta as="p" items={metaItems} className="mt-1 text-xs text-fg-subtle" />
+                    {row.note ? (
+                      <p className="mt-1 truncate text-xs text-fg-muted" title={row.note}>
+                        {row.note}
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <Button asChild size="sm" variant="secondary">
+                      <a href={domainPath(row.workbenchUrl)}>
+                        <ExternalLink />
+                        进入工作台
+                      </a>
+                    </Button>
+                    {row.canSelfRevoke ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger-soft"
+                        loading={leavingThis}
+                        disabled={leavingKey.length > 0}
+                        onClick={() => {
+                          void revokeTeachCollaboration(row);
+                        }}
+                      >
+                        <LogOut />
+                        退出协作
+                      </Button>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </Panel>
       ) : null}
 
       {parsed.ok && actionError ? <Alert tone="danger">{actionError}</Alert> : null}

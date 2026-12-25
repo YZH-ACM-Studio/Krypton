@@ -2,7 +2,7 @@ import { isRecord } from '@hydrooj/common';
 import { Handler } from '@hydrooj/framework';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, PermissionError, ValidationError } from '../error';
-import { loadManagedTeachPaper, type TeachActor } from '../lib/teach-access';
+import { assertTeachPaperCapability, type TeachActor } from '../lib/teach-access';
 import { buildTeachPaperExport } from '../lib/teach-paper-export';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 
@@ -22,7 +22,14 @@ class TeachPaperHandler extends Handler {
         const id = teachRouteId(raw.id);
         const answers = readAnswers(raw.answers);
         const actor = this.user as TeachActor;
-        const doc = await loadManagedTeachPaper(domainId, actor, type, id).catch((error) => {
+        const { doc } = await assertTeachPaperCapability(
+            domainId,
+            actor,
+            type,
+            id,
+            answers ? 'export_answers' : 'view_set',
+            answers ? '你没有导出带答案试卷的权限。' : '你不能查看这个题目集。',
+        ).catch((error) => {
             if (error instanceof PermissionError) {
                 logger.warn('teach paper export domain=%s uid=%d type=%s id=%s stage=authorize result=denied', domainId, actor._id, type, id.toHexString());
             }

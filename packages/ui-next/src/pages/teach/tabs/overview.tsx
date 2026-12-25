@@ -25,7 +25,7 @@ import { formatDateTime } from '@/lib/format';
 import { Button } from '@/components/ui/button';
 import { Progress, Stat } from '@/components/ui/display';
 import { DescriptionList, Panel } from '@/components/ui/panel';
-import type { TeachAudienceSummary, TeachContainerSummary, TeachWorkbenchPayload } from '../model';
+import { effectiveTeachCapabilities, type TeachAudienceSummary, type TeachContainerSummary, type TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperNumbering, paperSummary } from '../paper';
 
 const MISSING = '\u2014';
@@ -90,11 +90,6 @@ function requireInstant(value: string | null, field: string): number {
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) throw new TypeError(`teach overview ${field} is invalid`);
   return ms;
-}
-
-function requireLink(href: string | null, name: string): string {
-  if (typeof href !== 'string' || href.length === 0) throw new TypeError(`teach overview link ${name} is missing`);
-  return href;
 }
 
 function countText(value: number | null): string {
@@ -305,37 +300,48 @@ function passPercent(accepted: number, attempted: number): number {
 
 function quickTargets(payload: TeachWorkbenchPayload): QuickTarget[] {
   const { container, capabilities } = payload;
+  const caps = effectiveTeachCapabilities(capabilities);
   const { links, type } = container;
   if (type === 'practice') {
     const rows: QuickTarget[] = [
       { label: '学生视角', icon: Eye, href: domainPath(links.studentView) },
-      { label: '学习进度', icon: Users, tab: 'grades' },
     ];
+    if (caps.canViewGrades || caps.canViewRoster) rows.push({ label: '学习进度', icon: Users, tab: 'grades' });
     if (links.redemption) rows.push({ label: '兑换码', icon: KeyRound, href: domainPath(links.redemption) });
     return rows;
   }
   if (type === 'homework') {
-    return [
+    const rows: QuickTarget[] = [
       { label: '学生视角', icon: Eye, href: domainPath(links.studentView) },
-      { label: '全部提交', icon: Send, tab: 'records' },
-      { label: '附件文件', icon: FolderOpen, href: domainPath(links.files) },
     ];
+    if (caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
+      rows.push({ label: '全部提交', icon: Send, tab: 'records' });
+    }
+    if (caps.canEditContent || caps.canOperateRuntime) {
+      rows.push({ label: '附件文件', icon: FolderOpen, href: domainPath(links.files) });
+    }
+    return rows;
   }
   if (type === 'exam') {
     const rows: QuickTarget[] = [
       { label: '预览试卷', icon: Eye, href: domainPath(links.studentView) },
-      { label: '答疑与公告', icon: MessageSquare, href: domainPath(requireLink(links.clarification, 'clarification')) },
     ];
-    if (capabilities.canGrade) rows.push({ label: '主观题阅卷', icon: PenLine, href: domainPath(requireLink(links.grading, 'grading')) });
-    rows.push({ label: '座位与机房', icon: Armchair, tab: 'advanced' });
+    if (links.clarification) rows.push({ label: '答疑与公告', icon: MessageSquare, href: domainPath(links.clarification) });
+    if (capabilities.canGrade && links.grading) rows.push({ label: '主观题阅卷', icon: PenLine, href: domainPath(links.grading) });
+    if (caps.canEditContent) rows.push({ label: '座位与机房', icon: Armchair, tab: 'advanced' });
     return rows;
   }
-  return [
-    { label: '答疑与公告', icon: MessageSquare, href: domainPath(requireLink(links.clarification, 'clarification')) },
-    { label: '排行榜', icon: Trophy, href: domainPath(requireLink(links.scoreboard, 'scoreboard')) },
-    { label: '参赛选手', icon: Users, href: domainPath(requireLink(links.users, 'users')) },
-    { label: '全部提交', icon: Send, tab: 'records' },
-  ];
+  const rows: QuickTarget[] = [];
+  if (links.clarification) rows.push({ label: '答疑与公告', icon: MessageSquare, href: domainPath(links.clarification) });
+  if (links.scoreboard) rows.push({ label: '排行榜', icon: Trophy, href: domainPath(links.scoreboard) });
+  if (links.users) rows.push({ label: '参赛选手', icon: Users, href: domainPath(links.users) });
+  if (caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
+    rows.push({ label: '全部提交', icon: Send, tab: 'records' });
+  }
+  if (rows.length === 0) {
+    rows.push({ label: '学生视角', icon: Eye, href: domainPath(links.studentView) });
+  }
+  return rows;
 }
 
 function createdLabel(iso: string, locale: string): string {
@@ -345,10 +351,8 @@ function createdLabel(iso: string, locale: string): string {
 
 function infoItems(container: TeachContainerSummary, locale: string): Array<{ term: string; detail: string }> {
   const items = [{ term: '所有者', detail: container.owner.name }];
-  if (container.type !== 'practice') {
-    const names = container.maintainers.map((user) => user.name);
-    items.push({ term: '协作者', detail: names.length === 0 ? '无' : names.join('、') });
-  }
+  const names = container.maintainers.map((user) => user.name);
+  items.push({ term: '协作者', detail: names.length === 0 ? '无' : names.join('、') });
   items.push({ term: '创建于', detail: createdLabel(container.createdAt, locale) });
   if (container.copiedFrom) {
     items.push({ term: '来源', detail: `复制自 ${container.copiedFrom.ownerName}《${container.copiedFrom.title}》` });
@@ -436,10 +440,21 @@ function OverviewStatsPanel({
 
 export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
   const bootstrap = useBootstrap();
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   const rates = useMemo(() => passRows(payload), [payload]);
   const readiness = useMemo(() => readinessItems(payload), [payload]);
   const targets = useMemo(() => quickTargets(payload), [payload]);
   const info = useMemo(() => infoItems(payload.container, bootstrap.locale), [payload.container, bootstrap.locale]);
+  const canOpenTab = (tab: TeachTab) => {
+    if (tab === 'overview' || tab === 'problems') return true;
+    if (tab === 'students') return caps.canEditContent;
+    if (tab === 'settings') return caps.canEditContent || caps.canManageCollaborators || caps.canShare || caps.canDelete;
+    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
+    if (tab === 'records') return caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
+    if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
+    if (tab === 'advanced') return caps.canEditContent || caps.canManageCollaborators;
+    return true;
+  };
   return (
     // ds-allow DS004: 详情页主栏加 20rem 侧栏，间距档写不出这条轨道
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -456,7 +471,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
                     <div className="text-sm text-fg">{item.title}</div>
                     <div className="text-xs text-fg-subtle">{item.detail}</div>
                   </div>
-                  {tab ? (
+                  {tab && canOpenTab(tab) ? (
                     <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab(tab)}>
                       去处理
                     </Button>
@@ -471,11 +486,11 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
           <Panel
             title="各题通过率"
             description={PASS_RATE_DESCRIPTION}
-            actions={(
+            actions={caps.canViewGrades || caps.canGrade || caps.canViewRoster ? (
               <Button type="button" variant="ghost" size="sm" onClick={() => onNavigateTab('grades')}>
                 看成绩
               </Button>
-            )}
+            ) : undefined}
           >
             <div className="flex flex-col gap-3">
               {rates.map((row) => (
@@ -502,11 +517,11 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
         </Panel>
         <Panel
           title="基本信息"
-          footer={(
+          footer={caps.canEditContent || caps.canManageCollaborators ? (
             <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab('settings')}>
-              编辑设置
+              {caps.canEditContent ? '编辑设置' : '管理协作者'}
             </Button>
-          )}
+          ) : undefined}
         >
           <DescriptionList items={info} />
         </Panel>

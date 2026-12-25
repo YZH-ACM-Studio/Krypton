@@ -28,7 +28,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (parent?.filename !== path) return originalLoad.call(this, request, parent, isMain);
     if (request === '../service/server') return { Handler: FakeHandler, param: () => () => undefined, Types: {} };
     if (request === '../model/contest') return { get: async () => tdoc };
-    if (request === '../lib/teach-access') return { canManageTeachContainer: () => manage };
+    if (request === '../lib/teach-permissions') {
+        return {
+            resolveTeachCapabilitiesForContestDoc: async () => ({ canGrade: manage }),
+        };
+    }
     if (request === '../model/homework-access') return { assertHomeworkAccess: async () => { legacyAccess++; } };
     if (request === './contest') return { hideAssignRestrictedContest: async () => { legacyAccess++; } };
     if (request === '../model/builtin') return { PRIV: { PRIV_EDIT_SYSTEM: 1 } };

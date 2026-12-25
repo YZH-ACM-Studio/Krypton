@@ -595,7 +595,12 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
                 expect(handler.tdoc).to.have.property('hidden', true);
                 expect(handler.tdoc.pids).to.deep.equal([5]);
                 expect(edits.map((edit) => edit[2])).to.deep.equal([{
-                    _code: 'invite', participantScopeMode: 'none', participantSchoolIds: [], participantGroupIds: [], participationMode: 'individual',
+                    _code: 'invite',
+                    participantScopeMode: 'none',
+                    participantSchoolIds: [],
+                    participantGroupIds: [],
+                    participationMode: 'individual',
+                    setAudienceConfirmed: true,
                 }]);
                 expect(recalcCalls).to.deep.equal([]);
             });

@@ -14,6 +14,7 @@ import {
     type ProblemKind,
     type SetSettings,
     type SetCodePolicy,
+    type TeachCollaboratorPreset,
     type TeachStatus,
     type TeachType,
 } from '@hydrooj/common';
@@ -28,11 +29,12 @@ import * as document from '../model/document';
 import { listKnowledgeMindmapOptions } from '../model/managed-problem-authoring';
 import problem, { type ProblemDoc } from '../model/problem';
 import record from '../model/record';
+import * as teachCollaborator from '../model/teach-collaborator';
 import * as training from '../model/training';
 import user, { type User } from '../model/user';
 import { studentDirectory } from '../service/student-directory';
 import { problemSetAudienceOf } from './problem-set-audience';
-import { canManageTeachContainer, type TeachDoc } from './teach-access';
+import { resolveTeachCapabilities, type ResolvedTeachAccess, type TeachDoc } from './teach-access';
 import { readCopiedFrom, readSchoolShared } from './teach-fields';
 
 const logger = new Logger('teach-workbench');
@@ -140,6 +142,21 @@ export interface TeachCapabilities {
     canManageTeamBatches: boolean;
     isSystemAdmin: boolean;
     canPin: boolean;
+    role: 'owner' | 'admin' | 'collaborator';
+    preset: TeachCollaboratorPreset | null;
+    canViewGrades: boolean;
+    canViewRoster: boolean;
+    canViewCode: boolean;
+    canExportAnswers: boolean;
+    canVerify: boolean;
+    canRejudgeRecords: boolean;
+    canOperateRuntime: boolean;
+    canEditContent: boolean;
+    canManageCollaborators: boolean;
+    canTransferOwner: boolean;
+    canGenerateCopyShareCode: boolean;
+    canGenerateCollabShareCode: boolean;
+    canSelfRevoke: boolean;
 }
 
 export interface TeachWorkbenchPayload {
@@ -314,22 +331,12 @@ function canCreateRedemption(actor: User): boolean {
     return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || actor.hasPerm(PERM.PERM_CREATE_REDEMPTION_CODE);
 }
 
-function canDeleteContainer(actor: User, type: TeachType, doc: TeachDoc): boolean {
-    if (type === 'practice') {
-        return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
-            || actor.hasPerm(PERM.PERM_EDIT_TRAINING)
-            || (actor.own(doc) && actor.hasPerm(PERM.PERM_EDIT_TRAINING_SELF));
-    }
-    if (type === 'homework') return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || actor.own(doc) || actor.hasPerm(PERM.PERM_EDIT_HOMEWORK);
-    return doc.owner === actor._id || actor.hasPerm(PERM.PERM_EDIT_CONTEST) || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
-}
-
 function linksFor(
     type: TeachType,
     rule: string,
     id: string,
     actor: User,
-    ownerUid: number,
+    access: ResolvedTeachAccess,
     participationMode: 'individual' | 'team',
     configured: { settings: SetSettings; allowPrint: boolean } | null = null,
 ): TeachLinks {
@@ -348,22 +355,26 @@ function linksFor(
         scoreboard = `/homework/${id}/scoreboard`;
         files = `/homework/${id}/file`;
     }
-    const grading = (configured || GRADE_RULES.has(rule)) && (ownerUid === actor._id || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM))
+    const grading = (configured || GRADE_RULES.has(rule)) && access.canGrade
         ? `/manage/grading/${id}`
         : null;
     return {
         studentView,
-        scoreboard,
-        manage: contestPage ? `${base}/management` : null,
-        users: contestPage ? `${base}/user` : null,
-        clarification: contestPage ? `${base}/clarification` : null,
+        scoreboard: access.canViewGrades ? scoreboard : null,
+        manage: contestPage && access.canOperateRuntime ? `${base}/management` : null,
+        users: contestPage && access.canOperateRuntime ? `${base}/user` : null,
+        clarification: contestPage && access.canOperateRuntime ? `${base}/clarification` : null,
         grading,
-        teams: (configured ? configured.settings.codePolicy === 'acm' : type === 'acm') && participationMode === 'team' ? `${base}/teams` : null,
-        balloon: (configured ? configured.settings.codePolicy === 'acm' : programmingContest) ? `${base}/balloon` : null,
-        print: (configured ? configured.allowPrint : programmingContest) ? `${base}/print` : null,
-        code: configured || programmingContest ? `${base}/code` : null,
+        teams: (configured ? configured.settings.codePolicy === 'acm' : type === 'acm') && participationMode === 'team' && access.canOperateRuntime
+            ? `${base}/teams`
+            : null,
+        balloon: (configured ? configured.settings.codePolicy === 'acm' : programmingContest) && access.canOperateRuntime
+            ? `${base}/balloon`
+            : null,
+        print: (configured ? configured.allowPrint : programmingContest) && access.canOperateRuntime ? `${base}/print` : null,
+        code: (configured || programmingContest) && access.canViewCode ? `${base}/code` : null,
         files,
-        redemption: type === 'practice' && canCreateRedemption(actor) ? '/manage/redemption-codes' : null,
+        redemption: type === 'practice' && access.canEditContent && canCreateRedemption(actor) ? '/manage/redemption-codes' : null,
     };
 }
 
@@ -849,13 +860,28 @@ function parseTeachBase(type: TeachType, doc: TeachDoc) {
     };
 }
 
-async function loadTeachBase(domainId: string, actor: User, type: TeachType, doc: TeachDoc, parsed: ReturnType<typeof parseTeachBase>) {
+async function loadTeachBase(
+    domainId: string,
+    actor: User,
+    type: TeachType,
+    doc: TeachDoc,
+    parsed: ReturnType<typeof parseTeachBase>,
+    access: ResolvedTeachAccess,
+) {
     const {
         id, idText, contestDoc, rule, title, ownerUid, maintainerUids, stages, pids,
         config, durationMinutes, opened, limits, entry, participationMode, shared, copied,
         penaltySince, lockAt, examPaperQuotas,
     } = parsed;
-    const nameUids = [ownerUid, ...maintainerUids];
+    const docType = teachCollaborator.teachCollaboratorDocTypeFor(type);
+    const [activeCollaborators, hasCollabRows] = await Promise.all([
+        teachCollaborator.listActiveForContainer(domainId, docType, id),
+        teachCollaborator.hasAnyRowForContainer(domainId, docType, id),
+    ]);
+    const displayCollaboratorUids = hasCollabRows
+        ? activeCollaborators.map((row) => row.uid)
+        : maintainerUids;
+    const nameUids = [ownerUid, ...displayCollaboratorUids];
     if (shared) nameUids.push(shared.sharedBy);
     if (copied) nameUids.push(copied.ownerUid);
     const [names, audience, problems] = await Promise.all([
@@ -863,8 +889,7 @@ async function loadTeachBase(domainId: string, actor: User, type: TeachType, doc
         audienceFor(domainId, type, doc),
         paperProblems(domainId, type, config ? config.settings.codePolicy === 'acm' ? 'acm' : 'exam' : rule, idText, pids, contestDoc.score, actor._id, config && config.settings.codePolicy !== 'acm' ? contestDoc : undefined),
     ]);
-    const links = linksFor(type, rule, idText, actor, ownerUid, participationMode, config ? { settings: config.settings, allowPrint: contestDoc.allowPrint === true } : null);
-    if (config && canManageTeachContainer(actor, type, doc)) links.grading = `/manage/grading/${idText}`;
+    const links = linksFor(type, rule, idText, actor, access, participationMode, config ? { settings: config.settings, allowPrint: contestDoc.allowPrint === true } : null);
     const container: TeachContainerSummary = {
         type,
         id: idText,
@@ -878,7 +903,7 @@ async function loadTeachBase(domainId: string, actor: User, type: TeachType, doc
         lockAt,
         audience,
         owner: { uid: ownerUid, name: nameOf(names, ownerUid) },
-        maintainers: maintainerUids.map((uid) => ({ uid, name: nameOf(names, uid) })),
+        maintainers: displayCollaboratorUids.map((uid) => ({ uid, name: nameOf(names, uid) })),
         createdAt: id.getTimestamp().toISOString(),
         schoolShared: shared ? { sharedAt: shared.sharedAt.toISOString(), sharedByName: nameOf(names, shared.sharedBy) } : null,
         copiedFrom: copied
@@ -920,7 +945,8 @@ function readLegacyAssign(raw: unknown): string[] {
 
 export async function buildTeachWorkbenchPayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachWorkbenchPayload> {
     const parsed = parseTeachBase(type, doc);
-    const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed);
+    const access = await resolveTeachCapabilities(domainId, actor, type, doc);
+    const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed, access);
     const stats = await statsFor(
         domainId,
         type,
@@ -931,17 +957,35 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
         parsed.participationMode,
         !!parsed.config,
     );
+    const selfRow = parsed.ownerUid !== actor._id
+        ? await teachCollaborator.getForUser(domainId, teachCollaborator.teachCollaboratorDocTypeFor(type), parsed.id, actor._id)
+        : null;
     const payload: TeachWorkbenchPayload = {
         container,
         paper,
         stats,
         capabilities: {
-            canDelete: canDeleteContainer(actor, type, doc),
-            canShare: parsed.ownerUid === actor._id || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+            canDelete: access.canDelete,
+            canShare: access.canShareSchool,
             canGrade: links.grading !== null,
-            canManageTeamBatches: canManageTeamBatches(actor),
+            canManageTeamBatches: access.canOperateRuntime && canManageTeamBatches(actor),
             isSystemAdmin: actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
-            canPin: type === 'practice' && actor.hasPerm(PERM.PERM_PIN_TRAINING),
+            canPin: type === 'practice' && access.canEditContent && actor.hasPerm(PERM.PERM_PIN_TRAINING),
+            role: access.role === 'none' ? 'collaborator' : access.role,
+            preset: access.preset,
+            canViewGrades: access.canViewGrades,
+            canViewRoster: access.canViewRoster,
+            canViewCode: access.canViewCode,
+            canExportAnswers: access.canExportAnswers,
+            canVerify: access.canVerify,
+            canRejudgeRecords: access.canRejudgeRecords,
+            canOperateRuntime: access.canOperateRuntime,
+            canEditContent: access.canEditContent,
+            canManageCollaborators: access.canManageCollaborators,
+            canTransferOwner: access.canTransferOwner,
+            canGenerateCopyShareCode: access.canGenerateCopyShareCode,
+            canGenerateCollabShareCode: access.canGenerateCollabShareCode,
+            canSelfRevoke: selfRow !== null,
         },
         legacyAssign: type === 'practice' ? [] : readLegacyAssign((doc as Tdoc).assign),
     };
@@ -959,9 +1003,10 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
 
 export async function buildTeachComposePayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachComposePayload> {
     const parsed = parseTeachBase(type, doc);
+    const access = await resolveTeachCapabilities(domainId, actor, type, doc);
     const needExamStarted = parsed.config !== null || type === 'exam';
     const [{ container, paper }, options, examStartedCount] = await Promise.all([
-        loadTeachBase(domainId, actor, type, doc, parsed),
+        loadTeachBase(domainId, actor, type, doc, parsed, access),
         listKnowledgeMindmapOptions(),
         needExamStarted ? countStartedParticipants(domainId, parsed.id, parsed.config !== null) : Promise.resolve(0),
     ]);

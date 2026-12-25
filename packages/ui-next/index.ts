@@ -366,6 +366,7 @@ export function buildBootstrap(
     createContestPerm: PERM.PERM_CREATE_CONTEST,
     createHomeworkPerm: PERM.PERM_CREATE_HOMEWORK,
     createTrainingPerm: PERM.PERM_CREATE_TRAINING,
+    hasTeachCollaboration: Boolean(context.handler?.user?._hasTeachCollaboration),
     onError: onCapabilityError('[ui-next] teach capability resolution failed:'),
   });
   const canViewDiscussion = resolveDiscussionCapability({

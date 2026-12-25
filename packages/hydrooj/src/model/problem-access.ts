@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Filter } from 'mongodb';
+import type { Filter, ObjectId } from 'mongodb';
 import type { ProblemCapability } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
@@ -21,7 +21,8 @@ import {
     isProblemBankAdmin as isPureProblemBankAdmin,
 } from '../lib/problem-access-scope';
 import { assertProgrammingStatementComplete, compileProgrammingStatement, ProgrammingStatementValidationError } from '../lib/programming-statement';
-import { courseKindClause, isProblemSetKind } from '../lib/training-kind';
+import { courseKindClause, isProblemSetKind, problemSetKindClause } from '../lib/training-kind';
+import * as teachCollaborator from './teach-collaborator';
 import { PERM, PRIV } from './builtin';
 import { assertCodeEvaluationLifecyclePatch, assertProblemReadyForUse, CODE_EVALUATION_CANDIDATE_FILTER } from './code-evaluation-lifecycle';
 import * as document from './document';
@@ -354,6 +355,7 @@ function denyProblemAcl(user: ProblemAclUser): void {
 
 interface ManagedContainerDoc {
     docId?: unknown;
+    owner?: unknown;
     pids?: unknown;
     dag?: unknown;
     kind?: unknown;
@@ -373,7 +375,7 @@ function readContainerDocs(docs: unknown): ManagedContainerDoc[] {
             throw new TypeError('container ACL document is not an object');
         }
         const record = doc as Record<string, unknown>;
-        return { docId: record.docId, pids: record.pids, dag: record.dag, kind: record.kind };
+        return { docId: record.docId, owner: record.owner, pids: record.pids, dag: record.dag, kind: record.kind };
     });
 }
 
@@ -393,14 +395,31 @@ function addChapterPids(target: Set<number>, chapter: CourseChapterRef): void {
     }
 }
 
-function managedContestFilter(user: ProblemAclUser, domainId: string): Record<string, unknown> {
+function managedContestFilter(
+    user: ProblemAclUser,
+    domainId: string,
+    collabContestIds: readonly ObjectId[] = [],
+): Record<string, unknown> {
     if (user.hasPerm(PERM.PERM_EDIT_CONTEST) && user.hasPerm(PERM.PERM_EDIT_HOMEWORK)) {
         return { domainId, docType: document.TYPE_CONTEST };
     }
-    const clauses: Record<string, unknown>[] = [{ owner: user._id }, { maintainer: user._id }];
+    const clauses: Record<string, unknown>[] = [{ owner: user._id }];
+    if (collabContestIds.length) clauses.push({ docId: { $in: [...collabContestIds] } });
     if (user.hasPerm(PERM.PERM_EDIT_CONTEST)) clauses.push({ rule: { $ne: 'homework' } });
     if (user.hasPerm(PERM.PERM_EDIT_HOMEWORK)) clauses.push({ rule: 'homework' });
     return { domainId, docType: document.TYPE_CONTEST, $or: clauses };
+}
+
+function managedProblemSetFilter(
+    user: ProblemAclUser,
+    domainId: string,
+    collabPracticeIds: readonly ObjectId[] = [],
+): Record<string, unknown> {
+    const base = { domainId, docType: document.TYPE_TRAINING, ...problemSetKindClause() };
+    if (user.hasPerm(PERM.PERM_EDIT_TRAINING)) return base;
+    const clauses: Record<string, unknown>[] = [{ owner: user._id }];
+    if (collabPracticeIds.length) clauses.push({ docId: { $in: [...collabPracticeIds] } });
+    return { ...base, $or: clauses };
 }
 
 function managedCourseFilter(user: ProblemAclUser, domainId: string): Record<string, unknown> {
@@ -461,6 +480,7 @@ const MANAGED_COURSE_PROJECTION = {
 
 const MANAGED_PROBLEM_SET_PROJECTION = {
     docId: 1,
+    owner: 1,
     kind: 1,
     'dag._id': 1,
     'dag.pids': 1,
@@ -496,9 +516,15 @@ export async function hasManagedContainerPid(user: ProblemAclUser, domainId: str
     if (isProblemBankAdmin(user)) return false;
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 
+    const [collabContestIds, collabPracticeIds] = await Promise.all([
+        teachCollaborator.listActiveDocIdsForUser(domainId, user._id, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST),
+        teachCollaborator.listActiveDocIdsForUser(domainId, user._id, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING),
+    ]);
+    const collabPracticeHex = new Set(collabPracticeIds.map((id) => id.toHexString()));
+
     const [contestDocs, directCourseDocs] = await Promise.all([
         document.coll
-            .find({ ...managedContestFilter(user, domainId), pids: pid }, { projection: { pids: 1, docId: 1 } })
+            .find({ ...managedContestFilter(user, domainId, collabContestIds), pids: pid }, { projection: { pids: 1, docId: 1 } })
             .toArray()
             .then(readContainerDocs),
         document.coll
@@ -558,6 +584,13 @@ export async function hasManagedContainerPid(user: ProblemAclUser, domainId: str
     for (const setDoc of [...setDocsByChapter, ...setDocsBySection]) {
         if (!isProblemSetKind(setDoc.kind)) continue;
         const key = String(setDoc.docId);
+        if (
+            setDoc.owner === user._id ||
+            user.hasPerm(PERM.PERM_EDIT_TRAINING) ||
+            collabPracticeHex.has(key)
+        ) {
+            if (courseHasDirectChapterPid(setDoc, pid) || courseHasSectionPid(setDoc, pid)) return true;
+        }
         if (!key || setsById.has(key)) continue;
         setsById.set(key, setDoc);
         matchingSetIds.push(setDoc.docId);
@@ -598,16 +631,33 @@ export async function loadManagedContainerPids(user: ProblemAclUser, domainId: s
     const pids = new Set<number>();
     if (isProblemBankAdmin(user)) return pids;
 
-    const [contestDocs, courseDocs] = await Promise.all([
+    const [collabContestIds, collabPracticeIds] = await Promise.all([
+        teachCollaborator.listActiveDocIdsForUser(domainId, user._id, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST),
+        teachCollaborator.listActiveDocIdsForUser(domainId, user._id, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING),
+    ]);
+
+    const [contestDocs, courseDocs, practiceDocs] = await Promise.all([
         document.coll
-            .find(managedContestFilter(user, domainId), { projection: { pids: 1, docId: 1 } })
+            .find(managedContestFilter(user, domainId, collabContestIds), { projection: { pids: 1, docId: 1 } })
             .toArray()
             .then(readContainerDocs),
         document.coll
             .find(managedCourseFilter(user, domainId), { projection: MANAGED_COURSE_PROJECTION })
             .toArray()
             .then(readContainerDocs),
+        document.coll
+            .find(managedProblemSetFilter(user, domainId, collabPracticeIds), { projection: MANAGED_PROBLEM_SET_PROJECTION })
+            .toArray()
+            .then(readContainerDocs),
     ]);
+
+    for (const practice of practiceDocs) {
+        if (!isProblemSetKind(practice.kind) || !Array.isArray(practice.dag)) continue;
+        for (const node of practice.dag) {
+            if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+            addChapterPids(pids, node as CourseChapterRef);
+        }
+    }
 
     for (const contest of contestDocs) {
         if (contest.pids !== undefined && !Array.isArray(contest.pids)) {

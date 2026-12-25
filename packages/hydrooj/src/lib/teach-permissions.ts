@@ -1,8 +1,25 @@
-import { parseTeachType, PERM, PRIV, type TeachType } from '@hydrooj/common';
+import {
+    parseTeachType,
+    PERM,
+    PRIV,
+    TEACH_COLLABORATOR_CAPABILITIES,
+    teachTypeOfContestRule,
+    type TeachCollaboratorCapability,
+    type TeachCollaboratorPreset,
+    type TeachType,
+} from '@hydrooj/common';
+import { ObjectId } from 'mongodb';
 import type { Tdoc, TrainingDoc } from '../interface';
+import * as teachCollaborator from '../model/teach-collaborator';
+import type { TeachCollaboratorDoc } from '../model/teach-collaborator';
 
 export type TeachDoc = Tdoc | TrainingDoc;
-type TeachOwnership = Pick<TeachDoc, 'owner' | 'maintainer'>;
+type TeachOwnership = Pick<TeachDoc, 'owner' | 'maintainer'> & {
+    _id?: ObjectId;
+    docId?: ObjectId;
+    domainId?: string;
+    rule?: string;
+};
 
 export interface TeachActor {
     _id: number;
@@ -11,33 +28,229 @@ export interface TeachActor {
     hasPriv(...priv: number[]): boolean;
 }
 
-function canManagePractice(actor: TeachActor, doc: TeachOwnership): boolean {
-    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
-    if (actor.hasPerm(PERM.PERM_EDIT_TRAINING)) return true;
-    return actor.own(doc) && actor.hasPerm(PERM.PERM_EDIT_TRAINING_SELF);
+export type TeachAccessRole = 'owner' | 'admin' | 'collaborator' | 'none';
+
+export interface ResolvedTeachAccess {
+    role: TeachAccessRole;
+    preset: TeachCollaboratorPreset | null;
+    capabilities: ReadonlySet<TeachCollaboratorCapability>;
+    canView: boolean;
+    canViewGrades: boolean;
+    canViewRoster: boolean;
+    canViewCode: boolean;
+    canExportAnswers: boolean;
+    canVerify: boolean;
+    canGrade: boolean;
+    canRejudgeRecords: boolean;
+    canOperateRuntime: boolean;
+    canEditContent: boolean;
+    canManageCollaborators: boolean;
+    canDelete: boolean;
+    canShareSchool: boolean;
+    canTransferOwner: boolean;
+    canGenerateCopyShareCode: boolean;
+    canGenerateCollabShareCode: boolean;
+    isCollaborator: boolean;
+    collaborator: TeachCollaboratorDoc | null;
 }
 
-function canManageHomework(actor: TeachActor, doc: TeachOwnership): boolean {
-    return (
-        actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) ||
-        (actor.own(doc) ? actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF) : actor.hasPerm(PERM.PERM_EDIT_HOMEWORK))
-    );
+const ALL_TEACH_CAPABILITIES = new Set<TeachCollaboratorCapability>(TEACH_COLLABORATOR_CAPABILITIES);
+const EMPTY_TEACH_CAPABILITIES = new Set<TeachCollaboratorCapability>();
+
+function containerIdOf(doc: TeachOwnership): ObjectId | null {
+    if (doc._id instanceof ObjectId) return doc._id;
+    if (doc.docId instanceof ObjectId) return doc.docId;
+    return null;
 }
 
-function canManageContest(actor: TeachActor, doc: TeachOwnership): boolean {
-    return (
-        actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || (actor.own(doc) ? actor.hasPerm(PERM.PERM_EDIT_CONTEST_SELF) : actor.hasPerm(PERM.PERM_EDIT_CONTEST))
-    );
+function isExactOwner(actor: TeachActor, doc: TeachOwnership): boolean {
+    return typeof doc.owner === 'number' && doc.owner === actor._id;
 }
 
-/** Same predicates as the old homework, contest, and problem-set edit pages. */
-export function canManageTeachContainer(actor: TeachActor, type: TeachType, doc: TeachOwnership): boolean {
+export function isDomainAdminForTeachType(actor: TeachActor, type: TeachType): boolean {
     const parsed = parseTeachType(type);
-    if (parsed === 'practice') return canManagePractice(actor, doc);
-    if (parsed === 'homework') return canManageHomework(actor, doc);
-    if (parsed === 'exam' || parsed === 'acm' || parsed === 'oi') return canManageContest(actor, doc);
-    const unreachable: never = parsed;
-    throw new TypeError(`teach_type_invalid:${String(unreachable)}`);
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    if (parsed === 'practice') return actor.hasPerm(PERM.PERM_EDIT_TRAINING);
+    if (parsed === 'homework') return actor.hasPerm(PERM.PERM_EDIT_HOMEWORK);
+    return actor.hasPerm(PERM.PERM_EDIT_CONTEST);
+}
+
+export function hasSelfEditPermForTeachType(actor: TeachActor, type: TeachType): boolean {
+    const parsed = parseTeachType(type);
+    if (parsed === 'practice') return actor.hasPerm(PERM.PERM_EDIT_TRAINING_SELF);
+    if (parsed === 'homework') return actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF);
+    return actor.hasPerm(PERM.PERM_EDIT_CONTEST_SELF);
+}
+
+export function isFullOwnerOrAdminForTeachContainer(actor: TeachActor, type: TeachType, doc: TeachOwnership): boolean {
+    if (isDomainAdminForTeachType(actor, type)) return true;
+    return isExactOwner(actor, doc) && hasSelfEditPermForTeachType(actor, type);
+}
+
+export function canDeleteTeachContainer(actor: TeachActor, type: TeachType, doc: TeachOwnership): boolean {
+    const parsed = parseTeachType(type);
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    if (parsed === 'practice') {
+        return actor.hasPerm(PERM.PERM_EDIT_TRAINING) || (isExactOwner(actor, doc) && actor.hasPerm(PERM.PERM_EDIT_TRAINING_SELF));
+    }
+    if (parsed === 'homework') {
+        return actor.hasPerm(PERM.PERM_EDIT_HOMEWORK) || (isExactOwner(actor, doc) && actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF));
+    }
+    return actor.hasPerm(PERM.PERM_EDIT_CONTEST) || (isExactOwner(actor, doc) && actor.hasPerm(PERM.PERM_EDIT_CONTEST_SELF));
+}
+
+export function canShareTeachContainer(actor: TeachActor, doc: Pick<TeachDoc, 'owner'>): boolean {
+    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || doc.owner === actor._id;
+}
+
+export function canTransferTeachOwner(actor: TeachActor, doc: Pick<TeachDoc, 'owner'>): boolean {
+    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || doc.owner === actor._id;
+}
+
+function buildResolvedAccess(input: {
+    role: TeachAccessRole;
+    preset: TeachCollaboratorPreset | null;
+    capabilities: ReadonlySet<TeachCollaboratorCapability>;
+    canDelete: boolean;
+    canShareSchool: boolean;
+    canTransferOwner: boolean;
+    collaborator: TeachCollaboratorDoc | null;
+}): ResolvedTeachAccess {
+    const has = (cap: TeachCollaboratorCapability) => input.capabilities.has(cap);
+    const canEditContent = has('edit_content');
+    const canManageCollaborators = has('manage_collaborators');
+    return {
+        role: input.role,
+        preset: input.preset,
+        capabilities: input.capabilities,
+        canView: has('view_set'),
+        canViewGrades: has('view_grades'),
+        canViewRoster: has('view_roster'),
+        canViewCode: has('view_code'),
+        canExportAnswers: has('export_answers'),
+        canVerify: has('verify_set'),
+        canGrade: has('grade_manual'),
+        canRejudgeRecords: has('rejudge_records'),
+        canOperateRuntime: has('operate_runtime'),
+        canEditContent,
+        canManageCollaborators,
+        canDelete: input.canDelete,
+        canShareSchool: input.canShareSchool,
+        canTransferOwner: input.canTransferOwner,
+        canGenerateCopyShareCode: input.role === 'owner' || input.role === 'admin' || canEditContent,
+        canGenerateCollabShareCode: input.role === 'owner' || input.role === 'admin' || canManageCollaborators,
+        isCollaborator: input.role === 'collaborator',
+        collaborator: input.collaborator,
+    };
+}
+
+export function resolveTeachCapabilitiesSync(
+    actor: TeachActor,
+    type: TeachType,
+    doc: TeachOwnership,
+    collaborator: TeachCollaboratorDoc | null = null,
+): ResolvedTeachAccess {
+    const parsed = parseTeachType(type);
+    const exactOwner = isExactOwner(actor, doc);
+    const domainAdmin = isDomainAdminForTeachType(actor, parsed);
+
+    if (domainAdmin || (exactOwner && hasSelfEditPermForTeachType(actor, parsed))) {
+        return buildResolvedAccess({
+            role: exactOwner ? 'owner' : 'admin',
+            preset: null,
+            capabilities: ALL_TEACH_CAPABILITIES,
+            canDelete: canDeleteTeachContainer(actor, parsed, doc),
+            canShareSchool: canShareTeachContainer(actor, doc),
+            canTransferOwner: canTransferTeachOwner(actor, doc),
+            collaborator: null,
+        });
+    }
+
+    if (collaborator && collaborator.active === true && collaborator.uid === actor._id) {
+        const capSet = new Set<TeachCollaboratorCapability>(collaborator.capabilities);
+        return buildResolvedAccess({
+            role: 'collaborator',
+            preset: collaborator.preset,
+            capabilities: capSet,
+            canDelete: false,
+            canShareSchool: false,
+            canTransferOwner: false,
+            collaborator,
+        });
+    }
+
+    return buildResolvedAccess({
+        role: 'none',
+        preset: null,
+        capabilities: EMPTY_TEACH_CAPABILITIES,
+        canDelete: false,
+        canShareSchool: false,
+        canTransferOwner: false,
+        collaborator: null,
+    });
+}
+
+export async function resolveTeachCapabilities(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    doc: TeachOwnership,
+): Promise<ResolvedTeachAccess> {
+    const parsed = parseTeachType(type);
+    const full = resolveTeachCapabilitiesSync(actor, parsed, doc, null);
+    if (full.role === 'owner' || full.role === 'admin') return full;
+
+    const docId = containerIdOf(doc);
+    if (!docId || !domainId) return full;
+
+    const docType = teachCollaborator.teachCollaboratorDocTypeFor(parsed);
+    const collaborator = await teachCollaborator.getForUser(domainId, docType, docId, actor._id);
+    return resolveTeachCapabilitiesSync(actor, parsed, doc, collaborator);
+}
+
+export function teachTypeForContestDoc(doc: Pick<Tdoc, 'rule'>): TeachType {
+    if (doc.rule === 'homework') return 'homework';
+    try {
+        return teachTypeOfContestRule(doc.rule);
+    } catch {
+        return 'oi';
+    }
+}
+
+export async function resolveTeachCapabilitiesForContestDoc(
+    domainId: string,
+    actor: TeachActor,
+    doc: Pick<Tdoc, '_id' | 'docId' | 'domainId' | 'owner' | 'maintainer' | 'rule'>,
+): Promise<ResolvedTeachAccess> {
+    return resolveTeachCapabilities(domainId, actor, teachTypeForContestDoc(doc), doc);
+}
+
+export async function isActiveTeachCollaboratorForContestDoc(
+    domainId: string,
+    actorUid: number,
+    doc: Pick<Tdoc, '_id' | 'docId'>,
+): Promise<boolean> {
+    const docId = doc._id instanceof ObjectId ? doc._id : doc.docId instanceof ObjectId ? doc.docId : null;
+    if (!docId || !domainId || !actorUid) return false;
+    return teachCollaborator.isActiveCollaborator(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST, docId, actorUid);
+}
+
+export async function isActiveTeachCollaboratorForPracticeDoc(
+    domainId: string,
+    actorUid: number,
+    doc: Pick<TrainingDoc, '_id' | 'docId'>,
+): Promise<boolean> {
+    const docId = doc._id instanceof ObjectId ? doc._id : doc.docId instanceof ObjectId ? doc.docId : null;
+    if (!docId || !domainId || !actorUid) return false;
+    return teachCollaborator.isActiveCollaborator(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, docId, actorUid);
+}
+
+/**
+ * Synchronous owner/admin management predicate. For fine-grained collaborators in
+ * `teach.collaborators`, callers must use `resolveTeachCapabilities` / `assertTeachCapability`.
+ */
+export function canManageTeachContainer(actor: TeachActor, type: TeachType, doc: TeachOwnership): boolean {
+    return isFullOwnerOrAdminForTeachContainer(actor, type, doc);
 }
 
 export function canCreateTeachType(actor: TeachActor, type: TeachType): boolean {
@@ -50,8 +263,13 @@ export function canCreateTeachType(actor: TeachActor, type: TeachType): boolean 
     throw new TypeError(`teach_type_invalid:${String(unreachable)}`);
 }
 
-export function teachRoleOf(actor: TeachActor, doc: TeachOwnership): 'owner' | 'maintainer' | 'admin' {
+export function teachRoleOf(
+    actor: TeachActor,
+    doc: TeachOwnership,
+    collaborator?: Pick<TeachCollaboratorDoc, 'active' | 'preset'> | null,
+): 'owner' | 'admin' | 'viewer' | 'ta' | 'verifier' | 'manager' | 'custom' | 'maintainer' {
     if (doc.owner === actor._id) return 'owner';
+    if (collaborator && collaborator.active === true) return collaborator.preset;
     if ((doc.maintainer || []).includes(actor._id)) return 'maintainer';
     return 'admin';
 }

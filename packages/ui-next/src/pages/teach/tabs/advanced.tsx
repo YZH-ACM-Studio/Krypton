@@ -24,7 +24,7 @@ import {
   VerifierSection,
   VigilEntrySection,
 } from '../advanced/contest-sections';
-import { usesAcmScoring, type TeachLinks, type TeachWorkbenchPayload } from '../model';
+import { effectiveTeachCapabilities, usesAcmScoring, type TeachLinks, type TeachWorkbenchPayload } from '../model';
 import { useLegacySnapshot } from '../settings-kit';
 
 interface TeachTabProps {
@@ -84,8 +84,10 @@ function otherDescription(type: TeachType): string {
 
 function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
   const { type } = payload.container;
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   if (type === 'homework') return [];
   if (type === 'practice') {
+    if (!caps.canEditContent) return [];
     return [
       {
         title: '真实性训练策略',
@@ -95,15 +97,16 @@ function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
       },
     ];
   }
-  const sections: AdvancedSection[] = [
-    {
+  const sections: AdvancedSection[] = [];
+  if (caps.canEditContent) {
+    sections.push({
       title: '机房监考（Vigil）与入场方式',
       description: '普通网页可进入 / 必须通过客户端进入；审批方式；网络锁。',
       icon: Shield,
       body: <VigilEntrySection payload={payload} />,
-    },
-  ];
-  if (usesAcmScoring(payload.container) && payload.capabilities.canManageTeamBatches) {
+    });
+  }
+  if (caps.canEditContent && usesAcmScoring(payload.container) && payload.capabilities.canManageTeamBatches) {
     sections.push({
       title: '队伍批次预绑定',
       description: '赛前把一个组队批次预绑定到这场比赛。',
@@ -111,21 +114,23 @@ function sectionsFor(payload: TeachWorkbenchPayload): AdvancedSection[] {
       body: <TeamBatchSection payload={payload} />,
     });
   }
-  sections.push(
-    {
+  if (caps.canEditContent || caps.canManageCollaborators) {
+    sections.push({
       title: '验证人',
-      description: '开赛前帮你检查题目和数据的人。',
+      description: '统一管理协作者与验题人，按需同步赛内题目验题权。',
       icon: BadgeCheck,
       body: <VerifierSection payload={payload} />,
-    },
-    {
+    });
+  }
+  if (caps.canEditContent) {
+    sections.push({
       title: '其它设置',
       description: payload.container.setPublication ? '管理计分与比赛期间的题目可见性。' : otherDescription(type),
       icon: Settings2,
       body: <OtherContestSettingsSection payload={payload} />,
-    },
-  );
-  if (type === 'exam') {
+    });
+  }
+  if (caps.canEditContent && type === 'exam') {
     sections.push({
       title: '座位与机房',
       description: '排座位、预登录、考场网络。',

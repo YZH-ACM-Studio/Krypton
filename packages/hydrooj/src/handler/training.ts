@@ -27,6 +27,11 @@ import { assertProblemBankSelection } from '../model/problem-access';
 import storage from '../model/storage';
 import system from '../model/system';
 import { canManageProblemSet, problemSetAccessService } from '../model/problem-set-access';
+import {
+    canDeleteTeachContainer,
+    isActiveTeachCollaboratorForPracticeDoc,
+    resolveTeachCapabilities,
+} from '../lib/teach-permissions';
 import * as training from '../model/training';
 import user from '../model/user';
 import { Handler, param, post, Types } from '../service/server';
@@ -278,6 +283,7 @@ class TrainingDetailHandler extends Handler {
             done: intro.done,
         };
         const groups = this.user.hasPerm(PERM.PERM_EDIT_DOMAIN) ? await user.listGroup(domainId) : [];
+        const practiceAccess = await resolveTeachCapabilities(domainId, this.user, 'practice', tdoc);
         this.response.body = {
             tdoc,
             tsdoc,
@@ -295,8 +301,8 @@ class TrainingDetailHandler extends Handler {
             totalProblemCount: intro.totalProblemCount,
             integrityControlled: !!publishedIntegrity,
             access,
-            canManage: canManageProblemSet(this.user, tdoc),
-            canViewRoster: this.user.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS),
+            canManage: practiceAccess.canEditContent,
+            canViewRoster: practiceAccess.canViewRoster || this.user.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS),
         };
         this.response.body.tdoc.description = this.response.body.tdoc.description
             .replace(/\(file:\/\//g, `(./${tdoc.docId}/file/`)
@@ -311,6 +317,9 @@ class TrainingDetailHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const tdoc = await training.get(domainId, tid);
         assertProblemSet(tdoc);
+        if (await isActiveTeachCollaboratorForPracticeDoc(domainId, this.user._id, tdoc)) {
+            throw new ValidationError('enroll', null, localizedErrorText`你是这个练习的协作者，不能以正式学生身份加入该练习。`);
+        }
         await problemSetAccessService.assertAccessible(domainId, this.user, tdoc);
         await training.ensureEnrolled(domainId, tdoc.docId, this.user._id);
         this.back();
@@ -320,7 +329,7 @@ class TrainingDetailHandler extends Handler {
     async postDelete(domainId: string, tid: ObjectId) {
         const tdoc = await training.get(domainId, tid);
         assertProblemSet(tdoc);
-        if (!canManageProblemSet(this.user, tdoc)) {
+        if (!canDeleteTeachContainer(this.user, 'practice', tdoc)) {
             await problemSetAccessService.assertAccessible(domainId, this.user, tdoc);
             throw new PermissionError(PERM.PERM_EDIT_TRAINING);
         }
@@ -342,7 +351,8 @@ class TrainingEditHandler extends Handler {
         if (tid) {
             this.tdoc = await training.get(authoritativeDomainId, tid);
             assertProblemSet(this.tdoc);
-            if (!canManageProblemSet(this.user, this.tdoc)) {
+            const access = await resolveTeachCapabilities(authoritativeDomainId, this.user, 'practice', this.tdoc);
+            if (!access.canEditContent) {
                 await problemSetAccessService.assertAccessible(authoritativeDomainId, this.user, this.tdoc);
                 throw new PermissionError(PERM.PERM_EDIT_TRAINING);
             }
@@ -473,7 +483,8 @@ export class TrainingFilesHandler extends Handler {
     async prepare(domainId: string, tid: ObjectId) {
         this.tdoc = await training.get(domainId, tid);
         assertProblemSet(this.tdoc);
-        if (!canManageProblemSet(this.user, this.tdoc)) {
+        const access = await resolveTeachCapabilities(domainId, this.user, 'practice', this.tdoc);
+        if (!access.canEditContent && !access.canOperateRuntime) {
             await problemSetAccessService.assertAccessible(domainId, this.user, this.tdoc);
             throw new PermissionError(PERM.PERM_EDIT_TRAINING);
         }
@@ -563,6 +574,8 @@ export class TrainingRosterHandler extends Handler {
         problem.assertProblemAclDomain(this.user, domainId);
         this.tdoc = await training.get(domainId, tid);
         assertProblemSet(this.tdoc);
+        const access = await resolveTeachCapabilities(domainId, this.user, 'practice', this.tdoc);
+        if (access.canViewRoster) return;
         if (!canManageProblemSet(this.user, this.tdoc)) {
             await problemSetAccessService.assertAccessible(domainId, this.user, this.tdoc);
         }

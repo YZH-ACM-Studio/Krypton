@@ -6,7 +6,7 @@ import type { Tdoc } from '../interface';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { storedSetConfigOrNull } from '../lib/set-publication';
-import { canManageTeachContainer } from '../lib/teach-access';
+import { resolveTeachCapabilitiesForContestDoc } from '../lib/teach-permissions';
 import { PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { assertHomeworkAccess } from '../model/homework-access';
@@ -65,14 +65,10 @@ export class ManualGradingHandler extends Handler {
         this.tdoc = await contest.get(domainId, tid);
         if (!this.tdoc) throw new NotFoundError(localizedErrorText`Contest`);
         const config = storedSetConfigOrNull(this.tdoc);
-        if (config) {
-            if (!canManageTeachContainer(this.user, config.purpose === 'homework' ? 'homework' : 'exam', this.tdoc)) {
-                throw new PermissionError(PRIV.PRIV_EDIT_SYSTEM);
-            }
-            return;
-        }
-        if (!MANUAL_GRADE_RULES.includes(this.tdoc.rule as any)) throw new ValidationError('rule');
-        if (this.tdoc.owner !== this.user._id && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+        if (!config && !MANUAL_GRADE_RULES.includes(this.tdoc.rule as any)) throw new ValidationError('rule');
+        const access = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
+        if (access.canGrade) return;
+        if (!config) {
             if (this.tdoc.rule === 'homework') {
                 try {
                     await assertHomeworkAccess(domainId, this.tdoc, this.user);
@@ -85,8 +81,8 @@ export class ManualGradingHandler extends Handler {
             } else {
                 await hideAssignRestrictedContest(domainId, this.tdoc, this.user);
             }
-            throw new PermissionError(PRIV.PRIV_EDIT_SYSTEM);
         }
+        throw new PermissionError(PRIV.PRIV_EDIT_SYSTEM);
     }
 
     @param('pid', Types.UnsignedInt, true)

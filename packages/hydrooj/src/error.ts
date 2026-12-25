@@ -131,6 +131,12 @@ export const CoursePortraitConflictError = Err(
     '画像配置已被其他页面更新，请刷新后重试',
     409,
 );
+export const TeachCollaboratorConflictError = Err(
+    'TeachCollaboratorConflictError',
+    UserFacingError,
+    '协作者记录已变更，请刷新后重试。',
+    409,
+);
 export const ProblemNotAllowPretestError = Err('ProblemNotAllowPretestError', ForbiddenError, 'Pretesting is not supported for {0}.');
 export const ProblemNotAllowLanguageError = Err('ProblemNotAllowSubmitError', ForbiddenError, 'This language is not allowed to submit.');
 export const ProblemNotAllowCopyError = Err('ProblemNotAllowCopyError', ForbiddenError, 'You are not allowed to copy this problem from {0} to {1}.');

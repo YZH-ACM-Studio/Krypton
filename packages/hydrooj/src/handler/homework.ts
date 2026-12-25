@@ -72,6 +72,12 @@ import * as training from '../model/training';
 import user from '../model/user';
 import { Handler, param, post, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
+import {
+    canDeleteTeachContainer,
+    isActiveTeachCollaboratorForContestDoc,
+    resolveTeachCapabilities,
+    type TeachActor,
+} from '../lib/teach-permissions';
 import { ContestCodeHandler, ContestFileDownloadHandler, ContestScoreboardHandler } from './contest';
 
 const logger = new Logger('homework');
@@ -198,32 +204,39 @@ function canCreateHomework(actor: { hasPerm(...perm: bigint[]): boolean; hasPriv
 }
 
 function canEditHomework(
-    actor: { own(doc: Tdoc): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
+    actor: { _id?: number; own(doc: Tdoc, exact?: boolean): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
     tdoc: Tdoc,
 ) {
     return (
         actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) ||
-        (actor.own(tdoc) ? actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF) : actor.hasPerm(PERM.PERM_EDIT_HOMEWORK))
+        actor.hasPerm(PERM.PERM_EDIT_HOMEWORK) ||
+        (tdoc.owner === actor._id && actor.hasPerm(PERM.PERM_EDIT_HOMEWORK_SELF))
     );
 }
 
+async function canEditHomeworkWithCollaborator(domainId: string, actor: TeachActor, tdoc: Tdoc): Promise<boolean> {
+    if (canEditHomework(actor, tdoc)) return true;
+    const access = await resolveTeachCapabilities(domainId, actor, 'homework', tdoc);
+    return access.canEditContent;
+}
+
 function assertCanEditHomework(
-    actor: { own(doc: Tdoc): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
+    actor: { _id?: number; own(doc: Tdoc, exact?: boolean): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
     tdoc: Tdoc,
 ) {
     if (canEditHomework(actor, tdoc)) return;
-    throw new PermissionError(actor.own(tdoc) ? PERM.PERM_EDIT_HOMEWORK_SELF : PERM.PERM_EDIT_HOMEWORK);
+    throw new PermissionError(tdoc.owner === actor._id ? PERM.PERM_EDIT_HOMEWORK_SELF : PERM.PERM_EDIT_HOMEWORK);
 }
 
 function canDeleteHomework(
-    actor: { own(doc: Tdoc): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
+    actor: TeachActor,
     tdoc: Tdoc,
 ) {
-    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || actor.own(tdoc) || actor.hasPerm(PERM.PERM_EDIT_HOMEWORK);
+    return canDeleteTeachContainer(actor, 'homework', tdoc);
 }
 
 function assertCanDeleteHomework(
-    actor: { own(doc: Tdoc): boolean; hasPerm(...perm: bigint[]): boolean; hasPriv(...priv: number[]): boolean },
+    actor: TeachActor,
     tdoc: Tdoc,
 ) {
     if (canDeleteHomework(actor, tdoc)) return;
@@ -992,6 +1005,9 @@ class HomeworkDetailHandler extends Handler {
 
     async postAttend(_args: { domainId?: string }) {
         const authoritativeDomainId = String(this.domain?._id);
+        if (await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)) {
+            throw new ValidationError('attend', null, localizedErrorText`你是本场作业的协作者，不能以正式学生身份报名本场。`);
+        }
         this.checkPerm(PERM.PERM_ATTEND_HOMEWORK);
         if (contest.isDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
         await contest.attend(authoritativeDomainId, this.tdoc.docId, this.user._id);
@@ -1000,6 +1016,9 @@ class HomeworkDetailHandler extends Handler {
 
     async postStart() {
         const authoritativeDomainId = String(this.domain?._id);
+        if (await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)) {
+            throw new ValidationError('attend', null, localizedErrorText`你是本场作业的协作者，不能以正式学生身份开始作答本场。`);
+        }
         this.checkPerm(PERM.PERM_ATTEND_HOMEWORK);
         if (contest.isNotStarted(this.tdoc) || contest.isDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
         if (positiveDurationHours(this.tdoc.duration) == null) {
@@ -1044,9 +1063,15 @@ class HomeworkEditHandler extends Handler {
         if (tid && (fromCourse || chapter)) throw new ValidationError('fromCourse', 'chapter');
         const tdoc = tid ? await contest.get(authoritativeDomainId, tid) : null;
         if (tid) {
-            await assertHomeworkManageOrHide(authoritativeDomainId, tdoc, this.user, canEditHomework(this.user, tdoc), () => {
-                assertCanEditHomework(this.user, tdoc);
-            });
+            await assertHomeworkManageOrHide(
+                authoritativeDomainId,
+                tdoc,
+                this.user,
+                await canEditHomeworkWithCollaborator(authoritativeDomainId, this.user, tdoc),
+                () => {
+                    assertCanEditHomework(this.user, tdoc);
+                },
+            );
         } else if (!canCreateHomework(this.user)) this.checkPerm(PERM.PERM_CREATE_HOMEWORK);
         const setConfig = tdoc ? storedSetConfigOrNull(tdoc) : null;
         const dated = Boolean(
@@ -1134,9 +1159,15 @@ class HomeworkEditHandler extends Handler {
         const authoritativeDomainId = String(this.domain._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const tdoc = await contest.get(authoritativeDomainId, tid);
-        await assertHomeworkManageOrHide(authoritativeDomainId, tdoc, this.user, canEditHomework(this.user, tdoc), () => {
-            assertCanEditHomework(this.user, tdoc);
-        });
+        await assertHomeworkManageOrHide(
+            authoritativeDomainId,
+            tdoc,
+            this.user,
+            await canEditHomeworkWithCollaborator(authoritativeDomainId, this.user, tdoc),
+            () => {
+                assertCanEditHomework(this.user, tdoc);
+            },
+        );
         const pids = parseProblemDocIds(rawPids);
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, tdoc.pids);
         await assertHomeworkProblemKinds(authoritativeDomainId, pids, tdoc.pids);
@@ -1216,9 +1247,15 @@ class HomeworkEditHandler extends Handler {
         const setConfig = tdoc ? storedSetConfigOrNull(tdoc) : null;
         if (tid && (fromCourse || chapter)) throw new ValidationError('fromCourse', 'chapter');
         if (tid) {
-            await assertHomeworkManageOrHide(authoritativeDomainId, tdoc, this.user, canEditHomework(this.user, tdoc), () => {
-                assertCanEditHomework(this.user, tdoc);
-            });
+            await assertHomeworkManageOrHide(
+                authoritativeDomainId,
+                tdoc,
+                this.user,
+                await canEditHomeworkWithCollaborator(authoritativeDomainId, this.user, tdoc),
+                () => {
+                    assertCanEditHomework(this.user, tdoc);
+                },
+            );
         } else {
             if (!canCreateHomework(this.user)) this.checkPerm(PERM.PERM_CREATE_HOMEWORK);
             try {
@@ -1434,11 +1471,13 @@ export class HomeworkFilesHandler extends Handler {
     async prepare(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = String(this.domain?._id);
         this.tdoc = await contest.get(authoritativeDomainId, tid);
+        const access = await resolveTeachCapabilities(authoritativeDomainId, this.user, 'homework', this.tdoc);
+        const allowed = access.canEditContent || access.canOperateRuntime;
         await assertHomeworkManageOrHide(
             authoritativeDomainId,
             this.tdoc,
             this.user,
-            this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK),
+            allowed,
             () => {
                 throw new PermissionError(PERM.PERM_EDIT_HOMEWORK);
             },
@@ -1448,7 +1487,8 @@ export class HomeworkFilesHandler extends Handler {
     @param('tid', Types.ObjectId)
     async get(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = String(this.domain?._id);
-        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK)) {
+        const access = await resolveTeachCapabilities(authoritativeDomainId, this.user, 'homework', this.tdoc);
+        if (!access.canEditContent && !access.canOperateRuntime) {
             throw new PermissionError(PERM.PERM_EDIT_HOMEWORK);
         }
         this.response.body = {

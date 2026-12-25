@@ -1,0 +1,332 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { TeachWorkbenchPage } from '@/pages/teach/workbench';
+import { ProblemsTab } from '@/pages/teach/tabs/problems';
+import { ManagementTab } from '@/pages/teach/tabs/management';
+import { TeachCollaboratorsPanel } from '@/pages/teach/teach-collab-panel';
+import { MyVerifyInboxPage } from '@/pages/permits/inbox';
+import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
+
+const CONTEST_ID = '64b7c3a2e4b0f96d1a2c3d99';
+
+function makeBootstrap(pageData: unknown, templateName = 'teach_workbench.html'): KryptonBootstrap {
+  return {
+    appName: 'Krypton',
+    siteName: 'Krypton OJ',
+    locale: 'zh_CN',
+    theme: 'light',
+    generatedAt: '2026-12-25T10:00:00.000Z',
+    user: {
+      id: 88,
+      name: 'student_ta',
+      mail: 'ta@example.com',
+      signedIn: true,
+      theme: 'light',
+      viewLang: 'zh',
+      unreadMessages: 0,
+      rp: 0,
+      bio: '',
+      priv: 1,
+      role: 'default',
+      tfa: false,
+      authn: false,
+      pinnedDomains: [],
+      canBrowseProblemBank: false,
+    },
+    domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+    urls: {
+      home: '/',
+      problems: '/p',
+      contests: '/contest',
+      homework: '/homework',
+      training: '/training',
+      ranking: '/ranking',
+      discussions: '/discuss',
+      domains: '/domains',
+      messages: '/messages',
+      login: '/login',
+      register: '/register',
+      logout: '/logout',
+      settings: '/settings',
+      security: '/security',
+      files: '/files',
+      records: '/records',
+      domainDashboard: '/domain',
+      domainPermission: '/domain/perm',
+      manage: '/manage',
+      status: '/status',
+      problemDetail: '/p/:pid',
+      contestDetail: '/contest/:tid',
+      homeworkDetail: '/homework/:tid',
+      trainingDetail: '/training/:tid',
+      discussionDetail: '/discuss/:did',
+      discussionNode: '/discuss/node/:node',
+      userDetail: '/user/:uid',
+      recordDetail: '/record/:rid',
+    },
+    udict: {},
+    page: { templateName, data: pageData },
+  };
+}
+
+function readonlyViewerPayload(overrides: Partial<TeachWorkbenchPayload['capabilities']> = {}): TeachWorkbenchPayload {
+  return {
+    container: {
+      type: 'acm',
+      id: CONTEST_ID,
+      rule: 'acm',
+      title: '冬季校赛',
+      status: 'running',
+      beginAt: '2026-12-25T08:00:00.000Z',
+      endAt: '2026-12-25T14:00:00.000Z',
+      durationMinutes: null,
+      penaltySince: null,
+      lockAt: null,
+      audience: { mode: 'all', groupNames: [], schoolNames: [], boundStudentCount: null },
+      owner: { uid: 10, name: '张老师' },
+      maintainers: [{ uid: 88, name: 'student_ta' }],
+      createdAt: '2026-12-20T00:00:00.000Z',
+      schoolShared: null,
+      copiedFrom: null,
+      examPassScore: null,
+      examAttemptLimit: null,
+      participationMode: 'individual',
+      vigilEnabled: false,
+      entryMode: 'open',
+      links: {
+        studentView: `/contest/${CONTEST_ID}`,
+        scoreboard: `/contest/${CONTEST_ID}/scoreboard`,
+        manage: null,
+        users: null,
+        clarification: null,
+        grading: null,
+        teams: null,
+        balloon: null,
+        print: null,
+        code: overrides.canViewCode ? `/contest/${CONTEST_ID}/code` : null,
+        files: `/contest/${CONTEST_ID}/management`,
+        redemption: null,
+      },
+      setPublication: 'draft',
+      setPurpose: 'contest',
+      setCodePolicy: 'acm',
+      setSummary: 'ACM 计分',
+    },
+    paper: {
+      problems: [
+        {
+          docId: 1001,
+          pid: 'P1001',
+          title: '隐藏热身题',
+          kind: 'programming',
+          score: null,
+          hidden: true,
+          mine: false,
+          difficulty: 2,
+        },
+      ],
+      stages: null,
+      examPaperQuotas: null,
+    },
+    stats: {
+      participantCount: 12,
+      startedCount: null,
+      finalizedCount: null,
+      submittedCount: 8,
+      recordCount: 20,
+      audienceCount: null,
+      problemStats: [{ docId: 1001, accepted: 5, attempted: 8 }],
+    },
+    capabilities: {
+      canDelete: false,
+      canShare: false,
+      canGrade: false,
+      canManageTeamBatches: false,
+      isSystemAdmin: false,
+      canPin: false,
+      role: 'collaborator',
+      preset: 'viewer',
+      canViewGrades: true,
+      canViewRoster: true,
+      canViewCode: false,
+      canExportAnswers: false,
+      canVerify: false,
+      canRejudgeRecords: false,
+      canOperateRuntime: false,
+      canEditContent: false,
+      canManageCollaborators: false,
+      canTransferOwner: false,
+      canGenerateCopyShareCode: false,
+      canGenerateCollabShareCode: false,
+      canSelfRevoke: true,
+      ...overrides,
+    },
+  };
+}
+
+describe('read-only workbench, capability gating, unified collab panel & unified inbox', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders read-only viewer workbench without fetching legacy /edit and hides edit/admin tabs & publish button', async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/acm/${CONTEST_ID}?tab=settings`);
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(readonlyViewerPayload())}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByText('只读查看')).toBeVisible();
+    expect(screen.getByText(/只读模式，不可修改设置、题单或删除题目集/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '发布题目集' })).toBeNull();
+    expect(screen.getByText('该题目集当前处于草稿状态，尚未发布。')).toBeVisible();
+
+    // Visible tabs: overview, problems, grades, records; hidden: students, settings, management, advanced
+    expect(screen.getByRole('tab', { name: '概况' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: /题目/ })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '成绩' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '提交' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '学生与权限' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '管理' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
+
+    // Must never issue a legacy /edit fetch for read-only collaborators
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('hides edit button and answer-key export options on ProblemsTab when viewer lacks edit_content & export_answers', async () => {
+    const user = userEvent.setup();
+    const payload = readonlyViewerPayload();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(payload)}>
+        <ProblemsTab payload={payload} onNavigateTab={() => undefined} />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.queryByRole('link', { name: /编辑题目/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: /导出试卷/ }));
+    expect(await screen.findByText('Word 空白卷')).toBeInTheDocument();
+    expect(screen.getByText('打印空白卷')).toBeInTheDocument();
+    expect(screen.queryByText('Word 答案卷')).toBeNull();
+    expect(screen.queryByText('打印答案卷')).toBeNull();
+  });
+
+  it('shows only code export on ManagementTab for a view_code-only collaborator without operate_runtime', () => {
+    const payload = readonlyViewerPayload({ canViewCode: true, canOperateRuntime: false, canEditContent: false });
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(payload)}>
+        <WorkbenchDirtyProvider>
+          <ManagementTab payload={payload} />
+        </WorkbenchDirtyProvider>
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByText('导出提交代码')).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '附件文件' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '参赛选手' })).toBeNull();
+  });
+
+  it('renders TeachCollaboratorsPanel with grantable capability constraints and syncProblemVerify toggle', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+      owner: { uid: 10, name: '张老师' },
+      canManage: true,
+      grantableCapabilities: ['view_set', 'view_grades', 'verify_set', 'manage_collaborators'],
+      canGrantSyncProblemVerify: true,
+      collaborators: [
+        {
+          _id: '64b7c3a2e4b0f96d1a2c3daa',
+          uid: 40,
+          name: '李助教',
+          preset: 'verifier',
+          capabilities: ['view_set', 'verify_set'],
+          syncProblemVerify: true,
+          source: 'direct',
+          note: '负责验题',
+          revision: 1,
+          grantedBy: 10,
+          grantedByName: '张老师',
+          grantedAt: '2026-12-25T09:00:00.000Z',
+          updatedBy: 10,
+          updatedAt: '2026-12-25T09:00:00.000Z',
+          canEdit: true,
+          canRevoke: true,
+          canSelfRevoke: false,
+        },
+      ],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap({})}>
+        <TeachCollaboratorsPanel type="acm" id={CONTEST_ID} noun="比赛" defaultPreset="verifier" />
+      </BootstrapProvider>,
+    );
+
+    expect(await screen.findByText('李助教')).toBeVisible();
+    expect(screen.getByText('同步赛内验题')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '添加协作者' }));
+    expect(await screen.findByText('同步授予赛内题目验题权')).toBeVisible();
+    // Manager preset requires capabilities outside grantableCapabilities -> disabled
+    expect(screen.getByRole('button', { name: /管理者/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /验题人/ })).not.toBeDisabled();
+  });
+
+  it('renders unified /permits/inbox with top-level MiniTabs for 全部 / 题目协作 / 题目集协作', async () => {
+    const user = userEvent.setup();
+    const inboxData = {
+      permits: [],
+      contributions: [],
+      teachCollaborations: [
+        {
+          _id: '64b7c3a2e4b0f96d1a2c3dbb',
+          docType: 30,
+          docId: CONTEST_ID,
+          teachType: 'exam',
+          title: '数据结构期末机考',
+          status: 'upcoming',
+          preset: 'ta',
+          capabilities: ['view_set', 'view_grades', 'view_roster', 'view_code', 'grade_manual', 'operate_runtime'],
+          syncProblemVerify: false,
+          source: 'direct',
+          note: '帮忙批改主观题',
+          revision: 2,
+          grantedBy: 10,
+          grantedAt: '2026-12-25T09:00:00.000Z',
+          workbenchUrl: `/teach/exam/${CONTEST_ID}`,
+          canSelfRevoke: true,
+        },
+      ],
+      pdict: {},
+      udict: { 10: { _id: 10, uname: '张老师' } },
+      tdict: {},
+    };
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(inboxData, 'my_verify_inbox.html')}>
+        <MyVerifyInboxPage />
+      </BootstrapProvider>,
+    );
+
+    const scopeTabs = screen.getByRole('tablist', { name: '协作范围' });
+    expect(scopeTabs).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: /题目集协作/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText('数据结构期末机考')).toBeVisible();
+    });
+    expect(screen.getByRole('link', { name: /进入工作台/ })).toHaveAttribute('href', `/teach/exam/${CONTEST_ID}`);
+    expect(screen.getByRole('button', { name: /退出协作/ })).toBeVisible();
+  });
+});

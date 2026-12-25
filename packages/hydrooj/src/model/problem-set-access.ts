@@ -22,6 +22,7 @@ import { courseVisibleTo, isCourseHidden } from '../lib/course-visibility';
 import { PERM, PRIV } from './builtin';
 import * as document from './document';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
+import * as teachCollaborator from './teach-collaborator';
 
 const logger = new Logger('problem-set-access');
 
@@ -289,9 +290,17 @@ export class ProblemSetAccessService {
                 courseStageIdsBySet.set(key, stageGrant);
             }
         }
+        const [collabMap] = await Promise.all([
+            teachCollaborator.listActiveForUserAndContainers(
+                domainId,
+                teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING,
+                uniqueSetIds,
+                user._id,
+            ),
+        ]);
         for (const tdoc of tdocs) {
             const key = String(tdoc.docId);
-            const canManage = canManageProblemSet(user, tdoc);
+            const canManage = canManageProblemSet(user, tdoc) || collabMap.has(key);
             if (!isProblemSetKind(tdoc.kind) || (!hasViewTraining && !canManage)) {
                 result.set(key, { discoverable: false, accessible: false, enrolled: false, sources: [], stageAccess: [] });
                 continue;

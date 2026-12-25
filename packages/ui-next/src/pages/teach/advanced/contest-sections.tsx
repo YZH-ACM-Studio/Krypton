@@ -15,15 +15,7 @@ import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  confirmFormSubmit,
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
@@ -44,6 +36,7 @@ import {
   type ContestVigilFields,
 } from '../legacy-forms';
 import { usesAcmScoring, type TeachWorkbenchPayload } from '../model';
+import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 import {
   countChangedKeys,
   useLegacySnapshot,
@@ -76,8 +69,6 @@ const VIGIL_FIELDS = [
 ] as const;
 
 const TEAM_BATCH_FIELDS = ['plannedTeamBatchId'] as const;
-
-const VERIFIER_FIELDS = ['uid', 'role', 'note'] as const;
 
 const OTHER_FIELDS = ['rated', 'allowVirtual', 'allowPrint', 'autoHide', 'langs'] as const;
 
@@ -1167,75 +1158,15 @@ export function PlannedTeamBatchSection({ payload }: { payload: TeachWorkbenchPa
 }
 
 export function VerifierSection({ payload }: { payload: TeachWorkbenchPayload }): ReactElement {
-  const legacy = useLegacySnapshot();
-  const [open, setOpen] = useState(false);
-
-  if (legacy.status === 'loading') return <SectionPending />;
-  if (legacy.status === 'error' || !legacy.snapshot) {
-    return <SectionRejected message={legacy.error ?? '题目集设置没有加载出来。'} />;
-  }
-  const snapshot = contestOrNull(legacy.snapshot);
-  const tid = snapshot && sameContest(snapshot, payload) ? snapshot.tid : null;
-  if (!snapshot || tid === null) return <SectionRejected message="这里只能编辑当前这场比赛。" />;
-  const verifiers = snapshot.verifiers;
-
   return (
-    <div className="space-y-3 rounded-md bg-surface-sunken p-4">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium">验比赛人</h3>
-          <p className="mt-0.5 text-xs text-fg-subtle">邀请后将自动对所有比赛题目（含将来添加的）授权可见，比赛开始 / 删除时自动清理。</p>
-        </div>
-        <Button type="button" size="sm" variant="secondary" className="shrink-0" onClick={() => setOpen(true)}>
-          邀请
-        </Button>
-      </div>
-      {verifiers.length === 0 ? (
-        <p className="text-xs text-fg-subtle">还没有验比赛人</p>
-      ) : (
-        <ul className="space-y-1">
-          {verifiers.map((uid) => (
-            <li key={uid} className="flex items-center justify-between gap-3 text-sm">
-              <span className="min-w-0">UID {uid}</span>
-              <form
-                method="post"
-                action={domainPath(`/contest/${tid}/verifiers/remove`)}
-                onSubmit={(event) => {
-                  void confirmFormSubmit(event, `确定移除 UID ${uid}？该用户对所有比赛题目的查看权将被撤销。`, { destructive: true });
-                }}
-              >
-                <input type="hidden" name={VERIFIER_FIELDS[0]} value={uid} />
-                <Button type="submit" size="sm" variant="danger-soft">移除</Button>
-              </form>
-            </li>
-          ))}
-        </ul>
-      )}
-      <Dialog open={open} onOpenChange={(next) => !next && setOpen(false)}>
-        <DialogContent size="md" onClose={() => setOpen(false)}>
-          <DialogHeader>
-            <DialogTitle>邀请验比赛人</DialogTitle>
-          </DialogHeader>
-          <form method="post" action={domainPath(`/contest/${tid}/verifiers`)}>
-            <DialogBody className="space-y-3">
-              <div className="space-y-1.5">
-                <label className="text-xs text-fg-subtle" htmlFor="contest-verifier-uid">用户 UID</label>
-                <Input id="contest-verifier-uid" name={VERIFIER_FIELDS[0]} type="number" min={2} required />
-              </div>
-              <input type="hidden" name={VERIFIER_FIELDS[1]} value="verifier" />
-              <div className="space-y-1.5">
-                <label className="text-xs text-fg-subtle" htmlFor="contest-verifier-note">附言（可选）</label>
-                <Input id="contest-verifier-note" name={VERIFIER_FIELDS[2]} placeholder="例：帮忙验一下比赛 P1-P4" />
-              </div>
-            </DialogBody>
-            <DialogFooter>
-              <Button type="button" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
-              <Button type="submit" variant="primary">发送邀请</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </div>
+    <TeachCollaboratorsPanel
+      type={payload.container.type}
+      id={payload.container.id}
+      noun="比赛"
+      defaultPreset="verifier"
+      title="协作者与验题人"
+      description="统一管理此题目集的验题人与协作者。勾选「同步授予赛内题目验题权」后，将自动对赛内所有题目（含后续新增题）派生单题验题权，移除或删题集时自动清理。"
+    />
   );
 }
 

@@ -40,6 +40,7 @@ import {
     canCreateTeachType,
     canManageTeachContainer,
     loadTeachContainer,
+    resolveTeachCapabilities,
     type TeachActor,
     type TeachDoc,
 } from './teach-access';
@@ -353,6 +354,8 @@ export async function canReadTeachCopyInDomain(
     doc: TeachDoc,
 ): Promise<boolean> {
     if (canManageTeachContainer(actor, type, doc)) return true;
+    const access = await resolveTeachCapabilities(domainId, actor, type, doc);
+    if (access.canView && canCreateTeachType(actor, type)) return true;
     const shared = sharedRecordForCopy(doc);
     if (!shared || !canCreateTeachType(actor, type)) return false;
     if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
@@ -585,7 +588,8 @@ export async function recordTeachProvenance(
     options?: { bypassShareCheck?: boolean },
 ): Promise<void> {
     const target = await loadTeachContainer(domainId, type, targetId);
-    if (!canManageTeachContainer(actor, type, target)) {
+    const targetAccess = await resolveTeachCapabilities(domainId, actor, type, target);
+    if (!targetAccess.canEditContent) {
         throw localizeError(new PermissionError(), '你不能管理这个题目集。');
     }
     if (storedCopiedFrom(target)) invalid('copiedFrom', localizedErrorText`这个题目集已经记录过来源`);

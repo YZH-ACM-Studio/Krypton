@@ -314,7 +314,7 @@ function quickTargets(payload: TeachWorkbenchPayload): QuickTarget[] {
     const rows: QuickTarget[] = [
       { label: '学生视角', icon: Eye, href: domainPath(links.studentView) },
     ];
-    if (caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
+    if (caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
       rows.push({ label: '全部提交', icon: Send, tab: 'records' });
     }
     if (caps.canEditContent || caps.canOperateRuntime) {
@@ -450,7 +450,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
     if (tab === 'students') return caps.canEditContent;
     if (tab === 'settings') return caps.canEditContent || caps.canManageCollaborators || caps.canShare || caps.canDelete;
     if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
-    if (tab === 'records') return caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
+    if (tab === 'records') return caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
     if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
     if (tab === 'advanced') return caps.canEditContent || caps.canManageCollaborators;
     return true;

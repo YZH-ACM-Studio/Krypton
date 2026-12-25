@@ -3,6 +3,10 @@ import type { Context } from '../context';
 import { localizedErrorText, ContestTeamConflictError, NotAssignedError, PermissionError, UserNotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { isUnscheduledDraft } from '../lib/set-publication';
+import {
+    isActiveTeachCollaboratorForContestDoc,
+    resolveTeachCapabilitiesForContestDoc,
+} from '../lib/teach-permissions';
 import bus from '../service/bus';
 import db from '../service/db';
 import { notifyTeamRoleChangeOnVigil } from '../service/vigil-bridge';
@@ -168,6 +172,12 @@ export function canManageContestTeams(actor: User, tdoc: Tdoc): boolean {
     return actor.own(tdoc, PERM.PERM_EDIT_CONTEST_SELF) || actor.hasPerm(PERM.PERM_EDIT_CONTEST) || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
 }
 
+export async function canManageContestTeamsForUser(domainId: string, actor: User, tdoc: Tdoc): Promise<boolean> {
+    if (canManageContestTeams(actor, tdoc)) return true;
+    const access = await resolveTeachCapabilitiesForContestDoc(domainId, actor, tdoc);
+    return access.canOperateRuntime;
+}
+
 /**
  * Build the team-only Exam Mode bootstrap from the current durable roster.
  * The handler decides whether the request is an administrator preview; this
@@ -207,7 +217,7 @@ function started(tdoc: Tdoc, now: Date): boolean {
 
 async function assertTeamContest(domainId: string, contestId: ObjectId, user: User, previous?: Tdoc): Promise<Tdoc> {
     const tdoc = await contest.get(domainId, contestId);
-    contest.requirePublishedForStudent(tdoc, canManageContestTeams(user, tdoc));
+    contest.requirePublishedForStudent(tdoc, await canManageContestTeamsForUser(domainId, user, tdoc));
     const teamAcm = contest.getParticipationMode(tdoc) === 'team' && contest.usesAcmScoring(tdoc);
     if (previous && (!teamAcm || (tdoc.participationRevision ?? 0) !== (previous.participationRevision ?? 0))) {
         teamConflict('participation_mode_changed');
@@ -220,6 +230,9 @@ async function assertTeamContest(domainId: string, contestId: ObjectId, user: Us
 }
 
 async function assertContestTeamBaseEligibility(domainId: string, tdoc: Tdoc, uid: number): Promise<void> {
+    if (await isActiveTeachCollaboratorForContestDoc(domainId, uid, tdoc)) {
+        throw new PermissionError(localizedErrorText`本场协作者不能作为正式参赛选手加入队伍。`);
+    }
     const udoc = await UserModel.getById(domainId, uid);
     if (!udoc || !udoc._id) throw new UserNotFoundError(uid);
     if (!udoc.hasPerm(PERM.PERM_VIEW_CONTEST) || !udoc.hasPerm(PERM.PERM_ATTEND_CONTEST)) {
@@ -361,7 +374,7 @@ export async function createTeam(
             async () => {
                 const now = actor.now || new Date();
                 const tdoc = await assertTeamContest(domainId, contestId, actor.user);
-                const admin = canManageContestTeams(actor.user, tdoc);
+                const admin = await canManageContestTeamsForUser(domainId, actor.user, tdoc);
                 if (started(tdoc, now)) throw new ContestTeamConflictError('contest_started');
                 if (!['self', 'admin'].includes(input.managementMode)) throw new ValidationError('managementMode');
                 if (input.managementMode === 'admin' && !admin) throw new PermissionError(PERM.PERM_EDIT_CONTEST);
@@ -436,14 +449,15 @@ async function findActiveTeamByMember(domainId: string, contestId: ObjectId, uid
     return await coll.findOne({ domainId, contestId, memberUids: uid, active: true });
 }
 
-function authorizeMutation(
+async function authorizeMutation(
+    domainId: string,
     tdoc: Tdoc,
     team: ContestTeamDoc,
     actor: ContestTeamActor,
     changesRoster: boolean,
-): { admin: boolean; emergency: boolean } {
+): Promise<{ admin: boolean; emergency: boolean }> {
     const now = actor.now || new Date();
-    const admin = canManageContestTeams(actor.user, tdoc);
+    const admin = await canManageContestTeamsForUser(domainId, actor.user, tdoc);
     const emergency = started(tdoc, now);
     if (emergency) {
         if (!admin || actor.emergencyConfirmation !== emergencyTeamConfirmation(team.teamId, team.revision)) {
@@ -489,7 +503,7 @@ export async function updateTeam(
                 const changesRoster =
                     input.memberUids !== undefined || input.captainUid !== undefined || input.managementMode !== undefined || input.active === false;
                 if (started(tdoc, actor.now || new Date())) auditData.operation = 'emergency-update';
-                const { admin, emergency } = authorizeMutation(tdoc, current, actor, changesRoster);
+                const { admin, emergency } = await authorizeMutation(domainId, tdoc, current, actor, changesRoster);
                 if (input.managementMode !== undefined && !['self', 'admin'].includes(input.managementMode)) {
                     throw new ValidationError('managementMode');
                 }
@@ -607,7 +621,7 @@ export async function setTeamUnrank(
                 const current = await loadActiveTeam(domainId, contestId, teamId);
                 auditData.fromRevision = current.revision;
                 if (current.revision !== input.expectedRevision) teamConflict('revision_mismatch');
-                const admin = canManageContestTeams(actor.user, tdoc);
+                const admin = await canManageContestTeamsForUser(domainId, actor.user, tdoc);
                 const now = actor.now || new Date();
                 if (!admin) {
                     if (current.captainUid !== actor.user._id) throw new PermissionError(PERM.PERM_EDIT_CONTEST_SELF);
@@ -1174,6 +1188,7 @@ global.Hydro.model.contestTeam = {
     normalizeMemberUids,
     validateTeamShape,
     canManageContestTeams,
+    canManageContestTeamsForUser,
     buildExamModeTeamContext,
     createTeam,
     updateTeam,

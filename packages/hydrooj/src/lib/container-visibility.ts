@@ -3,6 +3,7 @@ import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError } from '../error';
 import type { Tdoc } from '../interface';
 import { PERM, PRIV } from '../model/builtin';
+import * as teachCollaborator from '../model/teach-collaborator';
 import { teachCourseManagedFilter } from './teach-courses';
 
 interface TrainingCourseQuery {
@@ -61,6 +62,8 @@ export interface TeacherContainerScope {
     uid: number;
     /** 自己是 owner 或 maintainer 的课程里，dag[].tids 与 courseExam.contestId 的 docId hex，去重。 */
     courseContestIds: ReadonlySet<string>;
+    /** 自己在 teach.collaborators 中作为活跃协作者的比赛/作业/考试 docId hex，去重。 */
+    collaboratorContestIds?: ReadonlySet<string>;
 }
 
 interface CourseContestSource {
@@ -69,10 +72,13 @@ interface CourseContestSource {
 }
 
 export async function loadTeacherContainerScope(domainId: string, uid: number): Promise<TeacherContainerScope> {
-    const rows = await trainingCourses()
-        .getMulti(domainId, teachCourseManagedFilter(uid))
-        .project<CourseContestSource>({ dag: 1, courseExam: 1 })
-        .toArray();
+    const [rows, collabDocIds] = await Promise.all([
+        trainingCourses()
+            .getMulti(domainId, teachCourseManagedFilter(uid))
+            .project<CourseContestSource>({ dag: 1, courseExam: 1 })
+            .toArray(),
+        teachCollaborator.listActiveDocIdsForUser(domainId, uid, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST),
+    ]);
     const courseContestIds = new Set<string>();
     for (const row of rows) {
         for (const chapter of row.dag ?? []) {
@@ -84,14 +90,17 @@ export async function loadTeacherContainerScope(domainId: string, uid: number): 
         const contestId = row.courseExam?.contestId;
         if (contestId instanceof ObjectId) courseContestIds.add(contestId.toHexString());
     }
-    return { uid, courseContestIds };
+    const collaboratorContestIds = new Set<string>(collabDocIds.map((id) => id.toHexString()));
+    return { uid, courseContestIds, collaboratorContestIds };
 }
 
-/** 纯函数：owner===uid 或 maintainer 含 uid；rule 为 exam/homework 且 docId 在 courseContestIds 里也可见。 */
+/** 纯函数：owner===uid、maintainer 含 uid、或 teach.collaborators 活跃协作者；rule 为 exam/homework 且 docId 在 courseContestIds 里也可见。 */
 export function teacherSeesContest(scope: TeacherContainerScope, tdoc: Pick<Tdoc, 'docId' | 'owner' | 'maintainer' | 'rule'>): boolean {
     if (tdoc.owner === scope.uid || (tdoc.maintainer ?? []).includes(scope.uid)) return true;
+    const hex = tdoc.docId.toHexString();
+    if (scope.collaboratorContestIds?.has(hex)) return true;
     if (tdoc.rule !== 'exam' && tdoc.rule !== 'homework') return false;
-    return scope.courseContestIds.has(tdoc.docId.toHexString());
+    return scope.courseContestIds.has(hex);
 }
 
 function objectIdsFromHex(ids: ReadonlySet<string>): ObjectId[] {
@@ -105,6 +114,12 @@ function objectIdsFromHex(ids: ReadonlySet<string>): ObjectId[] {
 
 export function teacherContestFilter(scope: TeacherContainerScope): Filter<Tdoc> {
     const or: Filter<Tdoc>[] = [{ owner: scope.uid }, { maintainer: scope.uid }];
+    if (scope.collaboratorContestIds && scope.collaboratorContestIds.size > 0) {
+        const collabIds = objectIdsFromHex(scope.collaboratorContestIds);
+        if (collabIds.length > 0) {
+            or.push({ docId: { $in: collabIds } });
+        }
+    }
     const ids = objectIdsFromHex(scope.courseContestIds);
     if (ids.length > 0) {
         or.push({
@@ -116,6 +131,12 @@ export function teacherContestFilter(scope: TeacherContainerScope): Filter<Tdoc>
 }
 
 export async function decideContainerVisibility(domainId: string, tdoc: Tdoc, actor: ContainerVisibilityActor): Promise<'bypass' | 'student'> {
+    if (
+        tdoc.docId instanceof ObjectId &&
+        (await teachCollaborator.isActiveCollaborator(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST, tdoc.docId, actor._id))
+    ) {
+        return 'bypass';
+    }
     const viewer = contestViewerClass(actor, tdoc.rule);
     if (viewer === 'student') return 'student';
     if (viewer === 'all' || actor.own(tdoc)) return 'bypass';

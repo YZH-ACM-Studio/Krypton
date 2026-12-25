@@ -115,14 +115,22 @@ function validateProblemAndSource(
     return { pdoc, language, code };
 }
 
-function validateTeamAuthority(
+async function canManageTeamCodeContest(domainId: string, actor: User, tdoc: Tdoc): Promise<boolean> {
+    if (typeof contestTeam.canManageContestTeamsForUser === 'function') {
+        return contestTeam.canManageContestTeamsForUser(domainId, actor, tdoc);
+    }
+    return contestTeam.canManageContestTeams(actor, tdoc);
+}
+
+async function validateTeamAuthority(
+    domainId: string,
     tdoc: Tdoc,
     team: contestTeam.ContestTeamDoc | null,
     sender: User,
     targets: number[],
     now: Date,
-): contestTeam.ContestTeamDoc {
-    contest.requirePublishedForStudent(tdoc, contestTeam.canManageContestTeams(sender, tdoc));
+): Promise<contestTeam.ContestTeamDoc> {
+    contest.requirePublishedForStudent(tdoc, await canManageTeamCodeContest(domainId, sender, tdoc));
     const senderUid = sender._id;
     if (contest.getParticipationMode(tdoc) !== 'team' || !contest.usesAcmScoring(tdoc)) reject('team_acm_required');
     if (!contestIsActive(tdoc, now)) reject('contest_not_active');
@@ -186,7 +194,7 @@ export async function createSnapshots(
         contestTeam.getTeamByMember(domainId, contestId, sender._id),
         ProblemModel.get(domainId, input?.problemId, ['domainId', 'docId', 'pid', 'title', 'config']),
     ]);
-    const authoritativeTeam = validateTeamAuthority(tdoc, team, sender, targets, now);
+    const authoritativeTeam = await validateTeamAuthority(domainId, tdoc, team, sender, targets, now);
     const source = validateProblemAndSource(tdoc, pdoc, input?.problemId, input?.language, input?.code);
     const session = await assertSession(authoritativeTeam);
     const clientVersion = String(session?.clientVersion || '').trim();
@@ -219,7 +227,7 @@ export async function createSnapshots(
             ProblemModel.get(domainId, input.problemId, ['domainId', 'docId', 'pid', 'title', 'config']),
         ]);
         if (!sameTeamRevision(authoritativeTeam, currentTeam)) reject('team_revision_changed');
-        validateTeamAuthority(currentContest, currentTeam, sender, targets, new Date());
+        await validateTeamAuthority(domainId, currentContest, currentTeam, sender, targets, new Date());
         validateProblemAndSource(currentContest, currentProblem, input.problemId, input.language, input.code);
     } catch (error) {
         await coll.deleteMany({ _id: { $in: docs.map((doc) => doc._id) } });
@@ -241,7 +249,7 @@ function assertSnapshotAccess(snapshot: TeamCodeSnapshotDoc, team: contestTeam.C
 export async function getAccessible(domainId: string, contestId: ObjectId, snapshotId: ObjectId, viewer: User): Promise<TeamCodeSnapshotDoc | null> {
     const [tdoc, snapshot] = await Promise.all([contest.get(domainId, contestId), coll.findOne({ _id: snapshotId, domainId, contestId })]);
     if (!snapshot) return null;
-    const admin = contestTeam.canManageContestTeams(viewer, tdoc);
+    const admin = await canManageTeamCodeContest(domainId, viewer, tdoc);
     contest.requirePublishedForStudent(tdoc, admin);
     const team = admin ? null : await contestTeam.getTeamByMember(domainId, contestId, viewer._id);
     assertSnapshotAccess(snapshot, team, viewer, admin);

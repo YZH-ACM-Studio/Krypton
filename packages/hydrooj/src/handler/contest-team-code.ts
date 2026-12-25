@@ -70,7 +70,9 @@ export class ContestTeamCodeHandler extends Handler {
         if (!this.tdoc || contest.getParticipationMode(this.tdoc) !== 'team' || !contest.usesAcmScoring(this.tdoc)) {
             throw new ContestNotFoundError(this.domainId, tid);
         }
-        this.canManage = contestTeam.canManageContestTeams(this.user, this.tdoc);
+        this.canManage = typeof contestTeam.canManageContestTeamsForUser === 'function'
+            ? await contestTeam.canManageContestTeamsForUser(this.domainId, this.user, this.tdoc)
+            : contestTeam.canManageContestTeams(this.user, this.tdoc);
         contest.requirePublishedForStudent(this.tdoc, this.canManage);
         this.team = await contestTeam.getTeamByMember(this.domainId, tid, this.user._id);
         if (this.canManage) return;

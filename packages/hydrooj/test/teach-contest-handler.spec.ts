@@ -827,6 +827,8 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         expect(currentEditorDoc?.lockAt).to.deep.equal(new Date('2099-01-01T01:00:00Z'));
         edits.length = 0;
         handler.user.own = () => false;
+        handler.tdoc.owner = 999;
+        if (currentEditorDoc) currentEditorDoc.owner = 999;
         let thrown: unknown;
         try {
             await handler.postUpdate(...postUpdateArgs('contest', '5'));
@@ -978,5 +980,17 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         await switchRule.postUpdate(...postUpdateArgs('oi', '5'));
         const unsetCall = edits.map((call) => call[3] as { unset?: Record<string, unknown> } | undefined).find((opts) => opts?.unset);
         expect(unsetCall?.unset?.legacyDeadline).to.equal(1);
+    });
+
+    it('never writes or wipes legacy maintainer[] during ContestEditHandler.postUpdate (even if forged)', async () => {
+        const handler = makeEditor('acm', [5]);
+        (handler.tdoc as Record<string, unknown>).maintainer = [77];
+        const forgedArgs = postUpdateArgs('acm', '5');
+        forgedArgs[16] = [999];
+        await handler.postUpdate(...forgedArgs);
+        expect(edits.length).to.be.greaterThan(0);
+        for (const call of edits) {
+            expect(call[2]).to.not.have.property('maintainer');
+        }
     });
 });

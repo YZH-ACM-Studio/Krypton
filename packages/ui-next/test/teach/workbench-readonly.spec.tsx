@@ -190,11 +190,11 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.queryByRole('button', { name: '发布题目集' })).toBeNull();
     expect(screen.getByText('该题目集当前处于草稿状态，尚未发布。')).toBeVisible();
 
-    // Visible tabs: overview, problems, grades, records; hidden: students, settings, management, advanced
+    // Visible tabs: overview, problems, grades; hidden: records (requires view_code/grade_manual/rejudge_records), students, settings, management, advanced
     expect(screen.getByRole('tab', { name: '概况' })).toBeVisible();
     expect(screen.getByRole('tab', { name: /题目/ })).toBeVisible();
     expect(screen.getByRole('tab', { name: '成绩' })).toBeVisible();
-    expect(screen.getByRole('tab', { name: '提交' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '提交' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '学生与权限' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '管理' })).toBeNull();
@@ -202,6 +202,19 @@ describe('read-only workbench, capability gating, unified collab panel & unified
 
     // Must never issue a legacy /edit fetch for read-only collaborators
     expect(fetchMock).not.toHaveBeenCalled();
+
+    cleanup();
+    // Collaborator WITH view_code sees both 提交 and 管理 tabs (while still hiding 设置/高级/学生与权限)
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap(readonlyViewerPayload({ canViewCode: true }))}
+      >
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('tab', { name: '提交' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '管理' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
   });
 
   it('hides edit button and answer-key export options on ProblemsTab when viewer lacks edit_content & export_answers', async () => {

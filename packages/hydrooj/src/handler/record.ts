@@ -533,8 +533,8 @@ async function canViewRecordCode(params: {
     const includeContestGrants = params.hasRealContestRecord !== undefined ? params.hasRealContestRecord : Boolean(tdoc);
     if (includeContestGrants && tdoc) {
         const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, actor, tdoc);
-        canView ||= access.canViewCode;
-        if (tdoc.setConfig && readStoredSetConfig(tdoc).settings.authorization) {
+        if (access.canViewCode) return true;
+        if (!access.isCollaborator && tdoc.setConfig && readStoredSetConfig(tdoc).settings.authorization) {
             const showRecord = params.canShowRecordForUser ?? (await contest.canShowRecordForUser.call(handler, tdoc));
             canView ||= showRecord;
         }
@@ -713,7 +713,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         }
         if (pid) {
             if (typeof pid === 'string' && tdoc && /^[A-Z]$/.test(pid)) {
-                const canManageContest = this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+                const canManageContest = Boolean(mainContestAccess?.canView) || this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
                 const visiblePids = virtualAttemptPids ?? await currentSetProblemPids(tdoc, this.user._id, canManageContest) ?? studentContestProblemPids(
                     tdoc,
                     this.tsdoc,
@@ -807,7 +807,18 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                             problem.PROJECTION_LIST,
                         ),
               ]);
-        if (this.tdoc && !postContestPracticeActive && !virtual && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+        const hasCollabFullRecordAccess = Boolean(
+            mainContestAccess &&
+                (mainContestAccess.canViewCode || mainContestAccess.canGrade || mainContestAccess.canRejudgeRecords),
+        );
+        if (
+            this.tdoc &&
+            !postContestPracticeActive &&
+            !virtual &&
+            !hasCollabFullRecordAccess &&
+            !this.user.own(this.tdoc) &&
+            !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)
+        ) {
             if (rdocs.length) {
                 rdocs = typeof contest.applyProjectionBatch === 'function'
                     ? await contest.applyProjectionBatch(this.tdoc, rdocs, this.user)
@@ -819,9 +830,10 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             }
         }
         // Canonical student identity is available to system admins and this container
-        // manager; ordinary viewers retain the public account projection.
+        // manager / view_roster collaborator; ordinary viewers retain the public account projection.
+        const canSearchStudents = await canSearchRecordStudents(this.user, tdoc);
         let studentDict: Record<string, { studentId: string; realName: string }> = {};
-        if (canSearchRecordStudents(this.user, tdoc)) {
+        if (canSearchStudents) {
             const uids = Array.from(new Set(rdocs.map((r) => r.uid))).filter((u) => u && u > 1);
             const students = await studentDirectory().findStudentsByUserIds(domainId, uids);
             studentDict = Object.fromEntries(
@@ -848,7 +860,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 ? await projectCurrentSetTdoc(
                       tdoc,
                       this.user._id,
-                      this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
+                      hasCollabFullRecordAccess || Boolean(mainContestAccess?.canView) || this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
                       this.tsdoc,
                   )
                 : tdoc,
@@ -866,7 +878,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             filterStatus: status,
             filterFrom: from,
             filterTo: to,
-            canSearchStudents: canSearchRecordStudents(this.user, tdoc),
+            canSearchStudents,
             notification,
             teamRecordAccess,
             postContestPracticeActive,
@@ -1028,8 +1040,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             const hasCollabRecordView =
                 prepareContestAccess.canViewCode ||
                 prepareContestAccess.canGrade ||
-                prepareContestAccess.canRejudgeRecords ||
-                prepareContestAccess.canViewGrades;
+                prepareContestAccess.canRejudgeRecords;
             if (contest.getParticipationMode(this.tdoc) === 'team') {
                 if (!(this.rdoc.contestTeamId instanceof ObjectId)) throw new PermissionError(rid);
                 this.teamRecordAccess = await canAccessCurrentTeamRecord(domainId, this.rdoc, this.user._id);
@@ -1041,8 +1052,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             prepareContestAccess &&
                 (prepareContestAccess.canViewCode ||
                     prepareContestAccess.canGrade ||
-                    prepareContestAccess.canRejudgeRecords ||
-                    prepareContestAccess.canViewGrades),
+                    prepareContestAccess.canRejudgeRecords),
         );
         if (this.rdoc.uid !== this.user._id && !hasPrepareCollabRecordView && (!this.tdoc?.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc))) this.checkPerm(PERM.PERM_VIEW_RECORD);
         this.tdoc = undefined;
@@ -1121,18 +1131,17 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                 currentRecordTeam = await getCurrentTeamForRecord(domainId, rdoc, this.user._id);
                 this.teamRecordAccess = !!currentRecordTeam;
             }
-            let canView =
+            const hasDetailCollabAccess =
                 detailContestAccess.canViewCode ||
                 detailContestAccess.canGrade ||
-                detailContestAccess.canRejudgeRecords ||
-                detailContestAccess.canViewGrades ||
-                this.user.own(this.tdoc, true);
+                detailContestAccess.canRejudgeRecords;
+            let canView = hasDetailCollabAccess || this.user.own(this.tdoc, true);
             canView ||= (await contest.canShowRecordForUser.call(this, this.tdoc));
             canView ||=
                 (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true)) && (teamContestRecord ? this.teamRecordAccess : rdoc.uid === this.user._id);
             if (!canView) throw new PermissionError(rid);
             this.args.tid = this.tdoc.docId;
-            if (!detailContestAccess.canViewGrades && !detailContestAccess.canViewCode && !detailContestAccess.canGrade && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+            if (!hasDetailCollabAccess && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
                 rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
                 this.rdoc = rdoc;
             }
@@ -1147,7 +1156,12 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             shouldUseLiveClientRecordCodeOnly({
                 clientRequired: contest.isClientRequired(this.tdoc),
                 ongoing: contest.isOngoing(this.tdoc),
-                contestOwner: Boolean(detailContestAccess?.canViewCode || detailContestAccess?.canViewGrades || this.user.own(this.tdoc, true)),
+                contestOwner: Boolean(
+                    detailContestAccess?.canViewCode ||
+                        detailContestAccess?.canGrade ||
+                        detailContestAccess?.canRejudgeRecords ||
+                        this.user.own(this.tdoc, true),
+                ),
                 canEditContest: this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
                 systemAdmin: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
                 contextualRecordAccess: this.postContestPracticeRecordAccess || this.contestPretestRecordAccess,
@@ -1457,7 +1471,10 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (this.practice) this.practiceTid = tid.toHexString();
             else if (pretest || (await contest.canShowScoreboardForUser.call(this, this.tdoc, true)) || this.tdoc.setConfig || this.tdoc.rule === 'exam') this.tid = tid.toHexString();
             else throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
-            if (!this.practice && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+            const mainConnAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
+            const hasCollabMainConnRecordAccess =
+                mainConnAccess.canViewCode || mainConnAccess.canGrade || mainConnAccess.canRejudgeRecords;
+            if (!this.practice && !hasCollabMainConnRecordAccess && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
                 this.applyProjection = true;
             }
         }
@@ -1989,7 +2006,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             this.tdoc = await contest.get(domainId, rdoc.contest);
             const connAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
             const hasCollabRecordView =
-                connAccess.canViewCode || connAccess.canGrade || connAccess.canRejudgeRecords || connAccess.canViewGrades;
+                connAccess.canViewCode || connAccess.canGrade || connAccess.canRejudgeRecords;
             if (this.tdoc.setConfig) {
                 await assertSetRecordAccess(this, this.tdoc);
                 this.authorizedSetRecord = true;
@@ -2118,6 +2135,13 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                 return;
             }
         }
+        const connContestAccess = this.tdoc
+            ? await resolveTeachCapabilitiesForContestDoc(this.tdoc.domainId, this.user, this.tdoc)
+            : null;
+        const hasCollabDetailConnAccess = Boolean(
+            connContestAccess &&
+                (connContestAccess.canViewCode || connContestAccess.canGrade || connContestAccess.canRejudgeRecords),
+        );
         if (this.tdoc?.setConfig && !this.postContestPracticeRecordAccess && !this.contestPretestRecordAccess) {
             this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
             if (this.disposed) return;
@@ -2145,13 +2169,15 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         } else if (this.applyProjection && this.tdoc) {
             rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
             if (this.disposed) return;
-            if (this.tdoc.rule === 'exam' && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+            if (
+                this.tdoc.rule === 'exam' &&
+                !hasCollabDetailConnAccess &&
+                !this.user.own(this.tdoc) &&
+                !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)
+            ) {
                 rdoc = projectLiveExamRecord(this.tdoc, rdoc, this.pdoc ? effectiveProblemKind(this.pdoc) : null);
             }
         }
-        const connContestAccess = this.tdoc
-            ? await resolveTeachCapabilitiesForContestDoc(this.tdoc.domainId, this.user, this.tdoc)
-            : null;
         const canRejudgeDetail =
             !this.liveClientRecordCodeOnly &&
             (await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc));
@@ -2161,6 +2187,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             connContestAccess?.canViewGrades ||
                 connContestAccess?.canViewCode ||
                 connContestAccess?.canGrade ||
+                connContestAccess?.canRejudgeRecords ||
                 (this.tdoc && canManageTeachContainer(this.user, 'homework', this.tdoc)),
         );
         if (this.tdoc && this.pdoc && concealHomeworkObjectiveFromStudent(this.tdoc, canSeeConnHomework)

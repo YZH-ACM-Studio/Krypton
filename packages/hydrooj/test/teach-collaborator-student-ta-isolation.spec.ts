@@ -49,6 +49,9 @@ function createTestCollabColl() {
         find(filter: Record<string, unknown>) {
             const matched = rows.filter((r) => matches(r as unknown as Record<string, unknown>, filter));
             return {
+                project() {
+                    return this;
+                },
                 sort() {
                     return this;
                 },
@@ -276,6 +279,9 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                             collHistory: {},
                         },
                     };
+                }
+                if (request === '../model/system') {
+                    return { __esModule: true, default: { get: () => 20 } };
                 }
                 if (request === '../model/builtin') {
                     return { PERM, PRIV, STATUS: {} };
@@ -545,5 +551,713 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         expect(access.canExportAnswers).to.equal(false);
         expect(access.canEditContent).to.equal(false);
         expect(access.canViewCode).to.equal(false);
+    });
+
+    it('awaits canSearchRecordStudents so ordinary students get empty studentDict and false flag (Finding 1)', async () => {
+        const recordPath = require.resolve('../src/handler/record.ts');
+        const originalLoad = Module._load;
+        let studentLookupCalls = 0;
+        const contestDoc = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            docType: 30,
+            rule: 'acm',
+            owner: ownerUid,
+            title: '实名隐私测试赛',
+            pids: [101],
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 3600_000),
+        };
+        const recordRows = [
+            {
+                _id: new ObjectId(),
+                domainId,
+                contest: contestA,
+                pid: 101,
+                uid: 188,
+                lang: 'cc',
+                status: 1,
+                score: 100,
+                judgeAt: new Date(),
+            },
+        ];
+        const fakeRecordCursor = {
+            sort() { return this; },
+            skip() { return this; },
+            limit() { return this; },
+            project() { return this; },
+            async toArray() { return [...recordRows]; },
+        };
+        const RECORD_PRETEST = new ObjectId('000000000000000000000000');
+        const RECORD_GENERATE = new ObjectId('000000000000000000000001');
+        const RECORD_VERIFY = new ObjectId('000000000000000000000002');
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === recordPath) {
+                if (request === '../model/contest') {
+                    return {
+                        get: async () => contestDoc,
+                        getStatus: async () => ({ attend: 1 }),
+                        getParticipationMode: () => 'individual',
+                        canShowRecordForUser: async () => true,
+                        canShowSelfRecordForUser: async () => true,
+                        canShowScoreboardForUser: async () => true,
+                        applyProjectionBatch: async (_t: unknown, rows: unknown[]) => rows,
+                        applyProjection: async (_t: unknown, row: unknown) => row,
+                    };
+                }
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            RECORD_PRETEST,
+                            RECORD_GENERATE,
+                            RECORD_VERIFY,
+                            PROJECTION_LIST: [],
+                            get: async () => recordRows[0],
+                            getMulti: () => fakeRecordCursor,
+                            coll: {},
+                            collHistory: {},
+                        },
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            PROJECTION_CONTEST_LIST: [],
+                            PROJECTION_LIST: [],
+                            getList: async () => ({ 101: { docId: 101, pid: 'P101', title: 'T1' } }),
+                            getListViewableAuthorized: async () => ({ 101: { docId: 101, pid: 'P101', title: 'T1' } }),
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            getList: async () => ({ 188: { _id: 188, uname: 'student188' } }),
+                            getListForRender: async () => ({ 188: { _id: 188, uname: 'student188' } }),
+                        },
+                    };
+                }
+                if (request === '../service/student-directory') {
+                    return {
+                        studentDirectory: () => ({
+                            async findStudentsByUserIds() {
+                                studentLookupCalls += 1;
+                                return { 188: { studentId: '20260188', realName: '张三真实姓名' } };
+                            },
+                        }),
+                    };
+                }
+                if (request === '../model/system') {
+                    return { __esModule: true, default: { get: () => 20 } };
+                }
+                if (request === '../model/builtin') {
+                    return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1 }, STATUS_TEXTS: {} };
+                }
+                if (request === '../logger') {
+                    return { Logger: class { info() {} warn() {} error() {} } };
+                }
+                if (request === '../context') return { Context: class {} };
+                if (request === '../utils') return { buildProjection: () => ({}), Time: {} };
+                if (request === '../service/server') {
+                    return {
+                        ConnectionHandler: class {},
+                        Handler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                        },
+                        param: () => () => undefined,
+                        query: () => () => undefined,
+                        subscribe: () => () => undefined,
+                        Types: new Proxy({}, { get: () => 'Any' }),
+                    };
+                }
+                if (request === './contest') {
+                    return {
+                        ContestDetailBaseHandler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                        },
+                        assertHomeworkAccessOrHide: async () => undefined,
+                        hideAssignRestrictedContest: async () => undefined,
+                    };
+                }
+                if (request === '../lib/teach-permissions') {
+                    return originalLoad.call(this, request, parent, isMain);
+                }
+                if (request === '../lib/set-permissions') {
+                    return {
+                        isSetManager: () => false,
+                        canUseSetCapability: async () => true,
+                    };
+                }
+                if (request === '../lib/set-problem-access') {
+                    return {
+                        currentSetProblemPids: async () => null,
+                        projectCurrentSetTdoc: async (t: unknown) => t,
+                    };
+                }
+                if (request === '../lib/contest-correction') {
+                    return {
+                        canAccessPostContestPracticeRecord: () => false,
+                        canUsePostContestPractice: () => false,
+                    };
+                }
+                if (request === '../lib/homework-objective-verdict') {
+                    return {
+                        concealHomeworkObjectiveFromStudent: () => false,
+                        concealObjectiveRecord: (r: unknown) => r,
+                        loadHomeworkProblemKinds: async () => new Map(),
+                    };
+                }
+                if (request === '../lib/set-permissions') {
+                    return {
+                        isSetManager: () => false,
+                        canUseSetCapability: async () => false,
+                    };
+                }
+                if (request === '../lib/record-list-filter') {
+                    return {
+                        recordDateRange: () => null,
+                        resolveRecordUserIds: async () => [],
+                    };
+                }
+                if (request === '../model/record-score-cancellation') {
+                    return { getRecordScoreAction: async () => null };
+                }
+                if (request === '../lib/rejudge-eligibility') {
+                    return {
+                        assertSingleRecordRejudgeAllowed: () => undefined,
+                        filterRejudgeRecords: () => [],
+                    };
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/')) {
+                    return { __esModule: true, default: {}, langs: {} };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        type RecordMainCtor = new () => {
+            user: unknown;
+            tdoc?: unknown;
+            response: { body?: Record<string, unknown> };
+            get: (...args: unknown[]) => Promise<void>;
+        };
+        type RecordDetailCtor = new () => {
+            user: unknown;
+            tdoc?: unknown;
+            rdoc?: RecordDoc;
+            args: Record<string, unknown>;
+            response: { body?: Record<string, unknown> };
+            prepare: (d: string, rid: ObjectId) => Promise<void>;
+            get: (d: string, rid: ObjectId, download?: boolean) => Promise<void>;
+        };
+        const recordRoutes: Record<string, unknown> = {};
+        try {
+            delete require.cache[recordPath];
+            const mod = require(recordPath) as {
+                apply: (ctx: { Route: (name: string, p: string, cls: unknown) => void; Connection: () => void }) => Promise<void>;
+                RecordDetailHandler: RecordDetailCtor;
+            };
+            await mod.apply({
+                Route(name: string, _p: string, cls: unknown) {
+                    recordRoutes[name] = cls;
+                },
+                Connection() {},
+            });
+            recordRoutes.record_detail = mod.RecordDetailHandler;
+        } finally {
+            Module._load = originalLoad;
+        }
+        const RecordMainHandler = recordRoutes.record_main as RecordMainCtor;
+        const RecordDetailHandler = recordRoutes.record_detail as RecordDetailCtor;
+
+        // Ordinary student (NO view_roster, NO PRIV_EDIT_SYSTEM) -> studentDict MUST be empty & canSearchStudents === false
+        const ordinaryStudent = {
+            _id: 99,
+            hasPriv: () => false,
+            hasPerm: (...perms: bigint[]) => perms.includes(PERM.PERM_VIEW_RECORD),
+            own: () => false,
+        };
+        const studentHandler = new RecordMainHandler();
+        studentHandler.user = ordinaryStudent;
+        studentHandler.tdoc = contestDoc;
+        await studentHandler.get(domainId, undefined, undefined, contestA);
+        expect(studentHandler.response.body?.canSearchStudents).to.equal(false);
+        expect(studentHandler.response.body?.studentDict).to.deep.equal({});
+        expect(studentLookupCalls).to.equal(0);
+
+        // Collaborator WITH view_roster -> gets canSearchStudents === true & populated studentDict
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: studentTaUid,
+                capabilities: ['view_set', 'view_grades', 'view_roster'],
+            }),
+        );
+        const taHandler = new RecordMainHandler();
+        taHandler.user = makeStudentTa(studentTaUid);
+        taHandler.tdoc = contestDoc;
+        await taHandler.get(domainId, undefined, undefined, contestA);
+        expect(taHandler.response.body?.canSearchStudents).to.equal(true);
+        expect(taHandler.response.body?.studentDict).to.deep.equal({
+            188: { studentId: '20260188', realName: '张三真实姓名' },
+        });
+        expect(studentLookupCalls).to.equal(1);
+
+        // Finding 4: viewer (only view_set + view_grades + view_roster, NO view_code/grade_manual/rejudge_records)
+        // MUST NOT be allowed to bypass PERM_VIEW_RECORD on RecordDetailHandler.prepare for another student's record!
+        const detailHandler = new RecordDetailHandler();
+        detailHandler.user = makeStudentTa(studentTaUid);
+        let permChecked = false;
+        (detailHandler as unknown as { checkPerm: (p: bigint) => void }).checkPerm = (p: bigint) => {
+            permChecked = true;
+            throw new Error(`perm_required:${String(p)}`);
+        };
+        let prepareError: unknown = null;
+        try {
+            await detailHandler.prepare(domainId, recordRows[0]._id);
+        } catch (err) {
+            prepareError = err;
+        }
+        expect(prepareError instanceof Error ? prepareError.message : String(prepareError)).to.match(/^perm_required:/);
+        expect(permChecked).to.equal(true);
+    });
+
+    it('lets non-owner teacher collaborator bypass decideContainerVisibility and denies non-collaborator teacher (Finding 2)', async () => {
+        const visPath = require.resolve('../src/lib/container-visibility.ts');
+        const originalLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === visPath) {
+                if (request === '../model/builtin') return { PERM, PRIV };
+                if (request === '../model/training') {
+                    return {
+                        getMulti: () => ({
+                            project: () => ({ toArray: async () => [] }),
+                        }),
+                    };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let decideContainerVisibility: typeof import('../src/lib/container-visibility').decideContainerVisibility;
+        let loadTeacherContainerScope: typeof import('../src/lib/container-visibility').loadTeacherContainerScope;
+        let teacherSeesContest: typeof import('../src/lib/container-visibility').teacherSeesContest;
+        try {
+            delete require.cache[visPath];
+            ({ decideContainerVisibility, loadTeacherContainerScope, teacherSeesContest } = require(visPath));
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        const teacherBUid = 202;
+        const teacherCUid = 203;
+        const makeOrdinaryTeacher = (uid: number) => ({
+            _id: uid,
+            own: (doc: { owner: number }) => doc.owner === uid,
+            hasPerm: (...perms: bigint[]) => perms.includes(PERM.PERM_CREATE_CONTEST) || perms.includes(PERM.PERM_CREATE_HOMEWORK),
+            hasPriv: () => false,
+        });
+        const draftContest = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            owner: ownerUid,
+            maintainer: [],
+            rule: 'acm',
+            assign: ['ClassA'],
+            setConfig: createDraftConfig('contest'),
+        } as unknown as Tdoc;
+
+        // Teacher B invited as viewer collaborator -> MUST bypass decideContainerVisibility (no 404!)
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: teacherBUid,
+                capabilities: ['view_set', 'view_grades'],
+            }),
+        );
+        expect(await decideContainerVisibility(domainId, draftContest, makeOrdinaryTeacher(teacherBUid))).to.equal('bypass');
+        const scopeB = await loadTeacherContainerScope(domainId, teacherBUid);
+        expect(teacherSeesContest(scopeB, draftContest)).to.equal(true);
+
+        // Student TA collaborator -> ALSO bypasses decideContainerVisibility (no 404 on assign/group-restricted sets!)
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: studentTaUid,
+                capabilities: ['view_set', 'view_roster'],
+            }),
+        );
+        expect(await decideContainerVisibility(domainId, draftContest, makeStudentTa(studentTaUid))).to.equal('bypass');
+
+        // Unrelated Teacher C (not owner, not collaborator) -> MUST still throw ContestNotFoundError (404)
+        let deniedName = '';
+        try {
+            await decideContainerVisibility(domainId, draftContest, makeOrdinaryTeacher(teacherCUid));
+        } catch (err) {
+            deniedName = err instanceof Error ? err.name : '';
+        }
+        expect(deniedName).to.equal('ContestNotFoundError');
+    });
+
+    it('blocks student TA collaborators from joining formal contest teams and allows operate_runtime collaborators to manage teams (Finding 3)', async () => {
+        const teamModelPath = require.resolve('../src/model/contest-team.ts');
+        const originalLoad = Module._load;
+        const teamContestDoc = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            owner: ownerUid,
+            rule: 'acm',
+            participationMode: 'team',
+            beginAt: new Date(Date.now() + 3600_000),
+            endAt: new Date(Date.now() + 7200_000),
+        } as unknown as Tdoc;
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === teamModelPath) {
+                if (request === './builtin') return { PERM, PRIV };
+                if (request === './contest') {
+                    return {
+                        get: async () => teamContestDoc,
+                        requirePublishedForStudent: () => undefined,
+                        getParticipationMode: () => 'team',
+                        usesAcmScoring: () => true,
+                        hasParticipantScope: () => false,
+                        getStatus: async () => ({ attend: 1 }),
+                    };
+                }
+                if (request === './user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            getById: async (_d: string, uid: number) => ({
+                                _id: uid,
+                                hasPerm: () => true,
+                            }),
+                            listGroup: async () => [],
+                        },
+                    };
+                }
+                if (request === '../service/db') {
+                    return { __esModule: true, default: { collection: () => ({}) } };
+                }
+                if (request === '../service/bus') {
+                    return { __esModule: true, default: { parallel: async () => undefined } };
+                }
+                if (request === '../context') return { Context: class {} };
+                if (request === './domain-lifecycle-boundary') {
+                    return { settleDomainCleanupOperations: async () => undefined };
+                }
+                if (request === './contest-team-gate') {
+                    return { withContestTeamBoundary: async (_d: string, _t: ObjectId, fn: () => Promise<unknown>) => fn() };
+                }
+                if (request === './oplog') {
+                    return { log: async () => undefined };
+                }
+                if (request === '../service/vigil-bridge') {
+                    return { notifyTeamRoleChangeOnVigil: async () => undefined };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        let assertContestTeamEligibility: typeof import('../src/model/contest-team').assertContestTeamEligibility;
+        let canManageContestTeamsForUser: typeof import('../src/model/contest-team').canManageContestTeamsForUser;
+        const host = globalThis as unknown as { Hydro?: { model?: Record<string, unknown> } };
+        const prevHydro = host.Hydro;
+        host.Hydro = { model: {} };
+        try {
+            delete require.cache[teamModelPath];
+            ({ assertContestTeamEligibility, canManageContestTeamsForUser } = require(teamModelPath));
+        } finally {
+            Module._load = originalLoad;
+            host.Hydro = prevHydro;
+        }
+
+        // Student TA (active collaborator) MUST be rejected from formal team eligibility
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: studentTaUid,
+                capabilities: ['view_set', 'operate_runtime'],
+            }),
+        );
+        let teamBlockName = '';
+        try {
+            await assertContestTeamEligibility(domainId, teamContestDoc, studentTaUid);
+        } catch (err) {
+            teamBlockName = err instanceof Error ? err.name : '';
+        }
+        expect(teamBlockName).to.equal('PermissionError');
+
+        // Regular student (not collaborator) passes eligibility
+        await assertContestTeamEligibility(domainId, teamContestDoc, 888);
+
+        // Collaborator WITH operate_runtime can manage contest teams even without PERM_EDIT_CONTEST
+        expect(await canManageContestTeamsForUser(domainId, makeStudentTa(studentTaUid) as never, teamContestDoc)).to.equal(true);
+
+        // Viewer collaborator WITHOUT operate_runtime cannot manage contest teams
+        const viewerUid = 78;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: viewerUid,
+                capabilities: ['view_set', 'view_grades'],
+            }),
+        );
+        expect(await canManageContestTeamsForUser(domainId, makeStudentTa(viewerUid) as never, teamContestDoc)).to.equal(false);
+    });
+
+    it('blocks rejudge_records-only collaborator from viewing code even when setConfig.settings.authorization is present (Finding 4)', async () => {
+        const recordPath = require.resolve('../src/handler/record.ts');
+        const originalLoad = Module._load;
+        const cfg = createDraftConfig('contest');
+        cfg.publication = 'published';
+        cfg.settings.authorization = {
+            defaults: { problems: 'answer', records: 'details', scoreboard: true, afterEnd: true },
+            groups: [],
+        };
+        const authContestDoc = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            docType: 30,
+            rule: 'contest',
+            owner: ownerUid,
+            title: '配置化比赛',
+            pids: [101],
+            setConfig: cfg,
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 3600_000),
+        } as unknown as Tdoc;
+        const rdoc = {
+            _id: new ObjectId(),
+            domainId,
+            contest: contestA,
+            pid: 101,
+            uid: 88,
+            code: 'SECRET_STUDENT_CODE',
+            lang: 'cc',
+            status: 1,
+            score: 100,
+            judgeAt: new Date(),
+        } as unknown as RecordDoc;
+        const RECORD_PRETEST = new ObjectId('000000000000000000000000');
+        const RECORD_GENERATE = new ObjectId('000000000000000000000001');
+        const RECORD_VERIFY = new ObjectId('000000000000000000000002');
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === recordPath) {
+                if (request === '../model/contest') {
+                    return {
+                        get: async () => authContestDoc,
+                        getStatus: async () => null,
+                        getParticipationMode: () => 'individual',
+                        canShowRecordForUser: async () => true, // returns true for rejudge_records!
+                        canShowSelfRecordForUser: async () => false,
+                        isClientRequired: () => false,
+                        isOngoing: () => true,
+                        isDone: () => false,
+                        applyProjection: async (_t: unknown, r: unknown) => r,
+                    };
+                }
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            RECORD_PRETEST,
+                            RECORD_GENERATE,
+                            RECORD_VERIFY,
+                            PROJECTION_LIST: [],
+                            get: async () => rdoc,
+                            coll: {},
+                            collHistory: {
+                                find: () => ({
+                                    project: () => ({
+                                        sort: () => ({ toArray: async () => [] }),
+                                    }),
+                                }),
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            PROJECTION_PUBLIC: [],
+                            PROJECTION_LIST: [],
+                            get: async () => ({ docId: 101, pid: 'P101', title: 'T1', problemKind: 'programming' }),
+                            getStatus: async () => null,
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            getById: async () => ({ _id: 88, uname: 'student88' }),
+                            getListForRender: async () => ({ 88: { _id: 88, uname: 'student88' } }),
+                        },
+                    };
+                }
+                if (request === '../model/system') {
+                    return { __esModule: true, default: { get: () => 20 } };
+                }
+                if (request === '../model/builtin') {
+                    return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1 }, STATUS_TEXTS: {} };
+                }
+                if (request === '../logger') return { Logger: class { info() {} warn() {} error() {} } };
+                if (request === '../context') return { Context: class {} };
+                if (request === '../utils') return { buildProjection: () => ({}), Time: {} };
+                if (request === '../service/server') {
+                    return {
+                        ConnectionHandler: class {},
+                        Handler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                            translate(s: string) { return s; }
+                            url() { return '/'; }
+                        },
+                        param: () => () => undefined,
+                        query: () => () => undefined,
+                        subscribe: () => () => undefined,
+                        Types: new Proxy({}, { get: () => 'Any' }),
+                    };
+                }
+                if (request === './contest') {
+                    return {
+                        ContestDetailBaseHandler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                            translate(s: string) { return s; }
+                            url() { return '/'; }
+                        },
+                        assertHomeworkAccessOrHide: async () => undefined,
+                        hideAssignRestrictedContest: async () => undefined,
+                    };
+                }
+                if (request === '../lib/teach-permissions') {
+                    return originalLoad.call(this, request, parent, isMain);
+                }
+                if (request === '../lib/exam-mode-record') {
+                    return {
+                        buildExamModeRecordCodePayload: () => ({}),
+                        shouldUseLiveClientRecordCodeOnly: () => false,
+                    };
+                }
+                if (request === '../lib/record-judge-presentation') {
+                    return { formatRecordJudgeMessages: (r: unknown) => r };
+                }
+                if (request === '../lib/homework-objective-verdict') {
+                    return {
+                        concealHomeworkObjectiveFromStudent: () => false,
+                        concealObjectiveRecord: (r: unknown) => r,
+                        loadHomeworkProblemKinds: async () => new Map(),
+                    };
+                }
+                if (request === '../model/problem-access') {
+                    return {
+                        PROBLEM_ACL_INTERNAL_FIELDS: [],
+                        readContextViewableProblem: async () => ({ docId: 101, pid: 'P101', title: 'T1', problemKind: 'programming' }),
+                    };
+                }
+                if (request === '../lib/exam-live-record') {
+                    return { projectLiveExamRecord: (_t: unknown, r: unknown) => r };
+                }
+                if (request === '../lib/set-permissions') {
+                    return {
+                        isSetManager: () => false,
+                        canUseSetCapability: async () => true,
+                    };
+                }
+                if (request === '../lib/set-problem-access') {
+                    return { currentSetProblemPids: async () => null, projectCurrentSetTdoc: async (t: unknown) => t };
+                }
+                if (request === '../model/record-score-cancellation') {
+                    return { getRecordScoreAction: async () => null };
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/')) {
+                    return { __esModule: true, default: {}, langs: {} };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        let RecordDetailHandler: new () => {
+            user: unknown;
+            tdoc?: unknown;
+            rdoc?: RecordDoc;
+            args: Record<string, unknown>;
+            response: { body?: Record<string, unknown> };
+            get: (d: string, rid: ObjectId, download?: boolean) => Promise<void>;
+        };
+        try {
+            delete require.cache[recordPath];
+            ({ RecordDetailHandler } = require(recordPath));
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        // Collaborator with rejudge_records ONLY (NO view_code) -> MUST NOT see student's code!
+        const rejudgeOnlyUid = 91;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: rejudgeOnlyUid,
+                capabilities: ['view_set', 'rejudge_records'],
+            }),
+        );
+        const rejudgeHandler = new RecordDetailHandler();
+        rejudgeHandler.user = makeStudentTa(rejudgeOnlyUid);
+        rejudgeHandler.rdoc = { ...rdoc };
+        await rejudgeHandler.get(domainId, rdoc._id, false);
+        expect((rejudgeHandler.response.body?.rdoc as Record<string, unknown> | undefined)?.code).to.equal('');
+
+        // Collaborator WITH view_code -> CAN see student's code
+        const codeViewerUid = 92;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: codeViewerUid,
+                capabilities: ['view_set', 'view_code'],
+            }),
+        );
+        const codeHandler = new RecordDetailHandler();
+        codeHandler.user = makeStudentTa(codeViewerUid);
+        codeHandler.rdoc = { ...rdoc };
+        await codeHandler.get(domainId, rdoc._id, false);
+        expect((codeHandler.response.body?.rdoc as Record<string, unknown> | undefined)?.code).to.equal('SECRET_STUDENT_CODE');
     });
 });

@@ -381,7 +381,8 @@ describe('unified group picker and W2 flows', () => {
       </WorkbenchDirtyProvider>,
     );
 
-    expect(await screen.findByText('学生可见与排名规则')).toBeVisible();
+    expect(await screen.findByText('排行榜与封榜')).toBeVisible();
+    expect(screen.getByText('题目与结果展示')).toBeVisible();
     expect(screen.getByText('全局已关闭')).toBeVisible();
 
     await user.click(screen.getByRole('combobox', { name: '排名开放时间' }));

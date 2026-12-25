@@ -8,7 +8,7 @@ import {
   type TeachType,
 } from '@hydrooj/common';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Eye, KeyRound, ShieldCheck, Users } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, ShieldCheck, Trophy, Users } from 'lucide-react';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { AudienceField, audienceErrors, type AudienceValue } from '@/components/teach/audience-field';
 import { groupRefDisplayTitle } from '@/components/teach/group-ref-picker';
@@ -43,7 +43,6 @@ import { SetGroupPermissions } from './set-group-permissions';
 import { localDate, parseResponse, type SetAudienceState, type SettingsResponse } from './set-settings-model';
 
 const PRACTICE_AUDIENCE = '看到并能开始这个练习的人。';
-const LIVE_AUDIENCE = '能看到并参加的人。名单按用户组实时计算：学生进组立刻能做，退组就看不到。';
 const HIDDEN_DESCRIPTION = '学生在列表和首页看不到；拿到链接、或通过课程结业入口仍然能进。';
 const INVITE_DESCRIPTION = '报名时要输入邀请码。';
 const TEAM_DESCRIPTION = '1–3 人一队，按队伍计分。队伍名单和赛前组队批次在「高级」里管理。';
@@ -366,43 +365,6 @@ function LegacyAssignWarning({
   );
 }
 
-function AccessNote({ type, onNavigateTab }: { type: TeachType; onNavigateTab: (tab: TeachTab) => void }) {
-  if (type === 'practice') {
-    return (
-      <Alert
-        tone="neutral"
-        className="[&_[data-icon]]:hidden"
-        action={(
-          <Button type="button" variant="link" size="sm" onClick={() => onNavigateTab('advanced')}>
-            管理兑换码
-          </Button>
-        )}
-      >
-        <span className="inline-flex min-w-0 items-start gap-2">
-          <KeyRound aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <span className="min-w-0">名单外的人也可以用兑换码开放。</span>
-        </span>
-      </Alert>
-    );
-  }
-  return (
-    <Alert
-      tone="neutral"
-      className="[&_[data-icon]]:hidden"
-      action={(
-        <Button asChild variant="link" size="sm">
-          <a href="/user-groups">打开我的用户组</a>
-        </Button>
-      )}
-    >
-      <span className="inline-flex min-w-0 items-start gap-2">
-        <Users aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-        <span className="min-w-0">要加人或删人，去改用户组本身。</span>
-      </span>
-    </Alert>
-  );
-}
-
 function VisibilityTile({
   label,
   description,
@@ -417,7 +379,7 @@ function VisibilityTile({
   onCheckedChange: (next: boolean) => void;
 }) {
   return (
-    <label className="flex h-full cursor-pointer items-start justify-between gap-3 rounded-md border border-line-subtle bg-surface-sunken/30 p-3.5">
+    <label className="flex cursor-pointer items-start justify-between gap-3 rounded-md border border-line-subtle bg-surface-sunken/30 p-3.5">
       <span className="min-w-0">
         <span className="block text-sm font-medium text-fg">{label}</span>
         <span className="mt-1 block text-xs text-fg-muted">{description}</span>
@@ -703,6 +665,20 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
       ? loaded.legacyAssign
       : (payload.legacyAssign ?? []);
   const schoolsForPicker = loaded.schools.map((school) => ({ id: school.id, name: school.name }));
+  const enabledDisplayCount = Number(draft.showDifficulty) + Number(draft.hideTestCases) + Number(draft.hideTotalScore);
+
+  let scopeBadgeLabel = '未选择';
+  let scopeBadgeTone: 'neutral' | 'info' | 'warning' = 'warning';
+  if (draft.audience.mode === 'all') {
+    scopeBadgeLabel = '所有人';
+    scopeBadgeTone = 'neutral';
+  } else if (draft.audience.mode === 'schools') {
+    scopeBadgeLabel = draft.audience.schoolIds.length > 0 ? `已选 ${draft.audience.schoolIds.length} 所学校` : '尚未选择学校';
+    scopeBadgeTone = draft.audience.schoolIds.length > 0 ? 'info' : 'warning';
+  } else if (draft.audience.mode === 'groups') {
+    scopeBadgeLabel = draft.audience.groupIds.length > 0 ? `已选 ${draft.audience.groupIds.length} 个用户组` : '尚未选择用户组';
+    scopeBadgeTone = draft.audience.groupIds.length > 0 ? 'info' : 'warning';
+  }
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -718,43 +694,53 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
           setLoadAttempt((count) => count + 1);
         }}
       />
-      <div className="grid min-w-0 items-start gap-6 xl:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-6 xl:col-span-5">
-          <Panel
-            title="给谁做"
-            description={LIVE_AUDIENCE}
-            actions={(
-              <Button asChild variant="link" size="sm">
-                <a href="/user-groups">管理用户组</a>
-              </Button>
-            )}
-            footer={<p className="text-xs text-fg-muted">要加人或删人，请直接维护对应的用户组。</p>}
-          >
-            <AudienceField
-              name="students-audience"
-              value={draft.audience}
-              onChange={(audience) => {
-                patchDraft({ audience });
-                setAudienceError(null);
-              }}
-              allowAll={type !== 'homework'}
-              allowSchools={contest}
-              allowRedeemOnly={false}
-              groups={loaded.groups}
-              attachedGroupIds={loaded.audience?.participantGroupIds}
-              schools={schoolsForPicker}
-              allDescription={allDescription(type)}
-              error={audienceError}
-              lockedReason={saving ? SAVING_LOCK : null}
-            />
-            {strayAuthGroupIds.length > 0 ? (
-              <Alert tone="warning" className="mt-4">
-                已从参与范围移除的用户组（{strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、')}）仍存在自定义权限规则，保存时将同步清理。
-              </Alert>
-            ) : null}
-          </Panel>
+      <div className="grid min-w-0 gap-5 lg:grid-cols-2 xl:grid-cols-3">
+        <Panel
+          className="flex h-full flex-col lg:col-span-2 xl:col-span-1 [&>footer]:mt-auto"
+          title={(
+            <span className="inline-flex items-center gap-2">
+              <Users aria-hidden="true" className="size-4 text-fg-muted" />
+              给谁做
+            </span>
+          )}
+          description="名单按用户组实时计算，变更立即生效。"
+          actions={(
+            <Button asChild variant="link" size="sm">
+              <a href="/user-groups">管理用户组</a>
+            </Button>
+          )}
+          footer={<p className="text-xs text-fg-muted">要加人或删人，请直接维护对应的用户组。</p>}
+        >
+          <AudienceField
+            name="students-audience"
+            value={draft.audience}
+            onChange={(audience) => {
+              patchDraft({ audience });
+              setAudienceError(null);
+            }}
+            allowAll={type !== 'homework'}
+            allowSchools={contest}
+            allowRedeemOnly={false}
+            groups={loaded.groups}
+            attachedGroupIds={loaded.audience?.participantGroupIds}
+            schools={schoolsForPicker}
+            allDescription={allDescription(type)}
+            error={audienceError}
+            lockedReason={saving ? SAVING_LOCK : null}
+          />
+          <div className="mt-4 flex items-center justify-between gap-2 rounded-md border border-line-subtle bg-surface-sunken/30 px-3 py-2 text-xs text-fg-muted">
+            <span>当前参与范围</span>
+            <Badge size="sm" variant="outline" tone={scopeBadgeTone}>
+              {scopeBadgeLabel}
+            </Badge>
+          </div>
+          {strayAuthGroupIds.length > 0 ? (
+            <Alert tone="warning" className="mt-3">
+              已从参与范围移除的用户组（{strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、')}）仍存在自定义权限规则，保存时将同步清理。
+            </Alert>
+          ) : null}
           {contest ? (
-            <Panel title="入口与参赛方式">
+            <div className="mt-4 border-t border-line-subtle pt-3">
               <div className="divide-y divide-line-subtle">
                 <div>
                   <SwitchRow
@@ -801,96 +787,107 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
                   />
                 ) : null}
               </div>
-            </Panel>
+            </div>
           ) : null}
-        </div>
-        <div className="flex min-w-0 flex-col gap-6 xl:col-span-7">
-          <Panel
-            title={(
-              <span className="inline-flex items-center gap-2">
-                <Eye aria-hidden="true" className="size-4 text-fg-muted" />
-                学生可见与排名规则
-              </span>
-            )}
-            description="对所有参与学生生效的全局展示与排行榜规则；下方可按用户组继续细化权限。"
-            actions={(
-              <Badge variant="soft" tone={draft.scoreboard === 'off' ? 'neutral' : 'info'}>
-                {`排名：${BOARD_LABELS[draft.scoreboard]}`}
-              </Badge>
-            )}
-          >
-            <div className="space-y-4">
-              <p className="text-xs font-medium text-fg-subtle">排行榜设置</p>
-              <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-                <FormField label="排名开放时间" htmlFor={scoreboardId}>
-                  <SimpleSelect
-                    id={scoreboardId}
-                    ariaLabel="排名开放时间"
-                    value={draft.scoreboard}
-                    disabled={saving}
-                    options={SET_SCOREBOARDS.map((choice) => ({ value: choice, label: BOARD_LABELS[choice] }))}
-                    onValueChange={(next) => {
-                      const choice = SET_SCOREBOARDS.find((candidate) => candidate === next);
-                      if (choice !== undefined) patchDraft({ scoreboard: choice });
-                    }}
-                  />
-                </FormField>
-                <FormField
-                  label="封榜开始（留空关闭）"
-                  htmlFor={lockTimeId}
-                  error={lockTimeError}
-                  hint={!lockTimeError && draft.scoreboard === 'off' ? '开启排名开放时间后生效。' : undefined}
-                >
-                  <Input
-                    id={lockTimeId}
-                    aria-label="封榜开始"
-                    type="datetime-local"
-                    value={draft.lockTime}
-                    invalid={lockTimeError !== null}
-                    disabled={saving}
-                    onChange={(event) => {
-                      patchDraft({ lockTime: event.currentTarget.value });
-                      setLockTimeError(null);
-                    }}
-                  />
-                </FormField>
-              </div>
-              <VisibilityTile
-                label="排名显示学生姓名"
-                description="非管理视角在排行榜中展示真实姓名；排名关闭时不展示榜单。"
-                checked={draft.showDisplayName}
+        </Panel>
+        <Panel
+          className="flex h-full flex-col [&>footer]:mt-auto"
+          title={(
+            <span className="inline-flex items-center gap-2">
+              <Trophy aria-hidden="true" className="size-4 text-fg-muted" />
+              排行榜与封榜
+            </span>
+          )}
+          description="控制榜单开放窗口、封榜时间与姓名展示。"
+          actions={(
+            <Badge variant="soft" tone={draft.scoreboard === 'off' ? 'neutral' : 'info'}>
+              {`排名：${BOARD_LABELS[draft.scoreboard]}`}
+            </Badge>
+          )}
+          footer={<p className="text-xs text-fg-muted">与下方分组「可查看排名」同时开启后生效。</p>}
+        >
+          <div className="space-y-4">
+            <FormField label="排名开放时间" htmlFor={scoreboardId}>
+              <SimpleSelect
+                id={scoreboardId}
+                ariaLabel="排名开放时间"
+                value={draft.scoreboard}
                 disabled={saving}
-                onCheckedChange={(showDisplayName) => patchDraft({ showDisplayName })}
+                options={SET_SCOREBOARDS.map((choice) => ({ value: choice, label: BOARD_LABELS[choice] }))}
+                onValueChange={(next) => {
+                  const choice = SET_SCOREBOARDS.find((candidate) => candidate === next);
+                  if (choice !== undefined) patchDraft({ scoreboard: choice });
+                }}
               />
-            </div>
-            <div className="mt-5 space-y-3 border-t border-line-subtle pt-5">
-              <p className="text-xs font-medium text-fg-subtle">题目与结果展示</p>
-              <div className="grid min-w-0 gap-3 md:grid-cols-3">
-                <VisibilityTile
-                  label="显示题目难度"
-                  description="在题面与列表中向学生展示题目难度标签。"
-                  checked={draft.showDifficulty}
-                  disabled={saving}
-                  onCheckedChange={(showDifficulty) => patchDraft({ showDifficulty })}
-                />
-                <VisibilityTile
-                  label="隐藏测试点详情"
-                  description="隐藏单个测试点结果与耗时，仅按反馈规则展示总判定。"
-                  checked={draft.hideTestCases}
-                  disabled={saving}
-                  onCheckedChange={(hideTestCases) => patchDraft({ hideTestCases })}
-                />
-                <VisibilityTile
-                  label="隐藏总分"
-                  description="同时隐藏学生端总分与按总分计算的名次。"
-                  checked={draft.hideTotalScore}
-                  disabled={saving}
-                  onCheckedChange={(hideTotalScore) => patchDraft({ hideTotalScore })}
-                />
-              </div>
-            </div>
-          </Panel>
-        </div>
+            </FormField>
+            <FormField
+              label="封榜开始（留空关闭）"
+              htmlFor={lockTimeId}
+              error={lockTimeError}
+              hint={!lockTimeError && draft.scoreboard === 'off' ? '开启排名开放时间后生效。' : undefined}
+            >
+              <Input
+                id={lockTimeId}
+                aria-label="封榜开始"
+                type="datetime-local"
+                value={draft.lockTime}
+                invalid={lockTimeError !== null}
+                disabled={saving}
+                onChange={(event) => {
+                  patchDraft({ lockTime: event.currentTarget.value });
+                  setLockTimeError(null);
+                }}
+              />
+            </FormField>
+            <VisibilityTile
+              label="排名显示学生姓名"
+              description="非管理视角在排行榜中展示真实姓名；排名关闭时不展示榜单。"
+              checked={draft.showDisplayName}
+              disabled={saving}
+              onCheckedChange={(showDisplayName) => patchDraft({ showDisplayName })}
+            />
+          </div>
+        </Panel>
+        <Panel
+          className="flex h-full flex-col [&>footer]:mt-auto"
+          title={(
+            <span className="inline-flex items-center gap-2">
+              <Eye aria-hidden="true" className="size-4 text-fg-muted" />
+              题目与结果展示
+            </span>
+          )}
+          description="对所有参与学生生效的全局可见性规则。"
+          actions={(
+            <Badge variant="outline" tone={enabledDisplayCount > 0 ? 'info' : 'neutral'}>
+              {`已开启 ${enabledDisplayCount} / 3`}
+            </Badge>
+          )}
+          footer={<p className="text-xs text-fg-muted">评测反馈时机与内容在「设置 → 成绩与反馈」配置。</p>}
+        >
+          <div className="space-y-3">
+            <VisibilityTile
+              label="显示题目难度"
+              description="在题面与列表中向学生展示题目难度标签。"
+              checked={draft.showDifficulty}
+              disabled={saving}
+              onCheckedChange={(showDifficulty) => patchDraft({ showDifficulty })}
+            />
+            <VisibilityTile
+              label="隐藏测试点详情"
+              description="隐藏单个测试点结果与耗时，仅按反馈规则展示总判定。"
+              checked={draft.hideTestCases}
+              disabled={saving}
+              onCheckedChange={(hideTestCases) => patchDraft({ hideTestCases })}
+            />
+            <VisibilityTile
+              label="隐藏总分"
+              description="同时隐藏学生端总分与按总分计算的名次。"
+              checked={draft.hideTotalScore}
+              disabled={saving}
+              onCheckedChange={(hideTotalScore) => patchDraft({ hideTotalScore })}
+            />
+          </div>
+        </Panel>
       </div>
       <Panel
         flush
@@ -1122,16 +1119,26 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
           void reload().catch(() => undefined);
         }}
       />
-      <div className="grid min-w-0 items-start gap-6 xl:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-6 xl:col-span-7">
-          <Panel title="给谁做" description={type === 'practice' ? PRACTICE_AUDIENCE : LIVE_AUDIENCE}>
+      {contest && basedOn.kind === 'contest' ? (
+        <div className="grid min-w-0 gap-5 xl:grid-cols-12">
+          <Panel
+            className="flex h-full flex-col xl:col-span-7 [&>footer]:mt-auto"
+            title="给谁做"
+            description="按用户组或学校实时计算参与名单。"
+            actions={(
+              <Button asChild variant="link" size="sm">
+                <a href="/user-groups">打开我的用户组</a>
+              </Button>
+            )}
+            footer={<p className="text-xs text-fg-muted">要加人或删人，去改用户组本身。</p>}
+          >
             <AudienceField
               name="students-audience"
               value={draft.audience}
               onChange={changeAudience}
-              allowAll={type !== 'homework'}
-              allowRedeemOnly={type === 'practice'}
-              allowSchools={contest}
+              allowAll
+              allowRedeemOnly={false}
+              allowSchools
               groups={basedOn.value.catalogs.groups}
               attachedGroupIds={attachedGroupIds}
               schools={basedOn.value.catalogs.schools}
@@ -1140,71 +1147,105 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
               lockedReason={saving ? SAVING_LOCK : null}
             />
           </Panel>
-        </div>
-        <div className="flex min-w-0 flex-col gap-6 xl:col-span-5">
-          {contest && basedOn.kind === 'contest' ? (
-            <Panel title="入口">
-              <div className="divide-y divide-line-subtle">
-                {basedOn.value.state.setCodePolicy === undefined ? (
-                  <SwitchRow
-                    id={hiddenId}
-                    label="不在比赛列表中显示"
-                    description={HIDDEN_DESCRIPTION}
-                    checked={draft.hidden}
-                    disabled={saving}
-                    onCheckedChange={(hidden) => patchDraft({ hidden })}
-                  />
-                ) : null}
-                <div>
-                  <SwitchRow
-                    id={inviteId}
-                    label="需要邀请码"
-                    description={INVITE_DESCRIPTION}
-                    checked={draft.inviteOn}
-                    disabled={saving}
-                    onCheckedChange={(inviteOn) => {
-                      if (savingRef.current) return;
-                      patchDraft({ inviteOn });
-                      setCodeError(null);
-                    }}
-                  />
-                  {draft.inviteOn ? (
-                    <div className="pb-3">
-                      <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
-                        <Input
-                          id={codeId}
-                          value={draft.code}
-                          invalid={codeError !== null}
-                          disabled={saving}
-                          autoComplete="off"
-                          onChange={(event) => {
-                            if (savingRef.current) return;
-                            patchDraft({ code: event.target.value });
-                            setCodeError(null);
-                          }}
-                        />
-                      </FormField>
-                    </div>
-                  ) : null}
-                </div>
-                {usesAcmScoring(basedOn.value.state) ? (
-                  <SwitchRow
-                    id={teamId}
-                    label="组队参赛"
-                    description={TEAM_DESCRIPTION}
-                    checked={draft.participationMode === 'team'}
-                    disabled={saving}
-                    onCheckedChange={(next) => {
-                      void changeTeam(next);
-                    }}
-                  />
+          <Panel
+            className="flex h-full flex-col xl:col-span-5 [&>footer]:mt-auto"
+            title="入口"
+            description="控制比赛展示、邀请码及参赛方式。"
+            footer={<p className="text-xs text-fg-muted">更改入口规则需点下方保存后生效。</p>}
+          >
+            <div className="divide-y divide-line-subtle">
+              {basedOn.value.state.setCodePolicy === undefined ? (
+                <SwitchRow
+                  id={hiddenId}
+                  label="不在比赛列表中显示"
+                  description={HIDDEN_DESCRIPTION}
+                  checked={draft.hidden}
+                  disabled={saving}
+                  onCheckedChange={(hidden) => patchDraft({ hidden })}
+                />
+              ) : null}
+              <div>
+                <SwitchRow
+                  id={inviteId}
+                  label="需要邀请码"
+                  description={INVITE_DESCRIPTION}
+                  checked={draft.inviteOn}
+                  disabled={saving}
+                  onCheckedChange={(inviteOn) => {
+                    if (savingRef.current) return;
+                    patchDraft({ inviteOn });
+                    setCodeError(null);
+                  }}
+                />
+                {draft.inviteOn ? (
+                  <div className="pb-3">
+                    <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
+                      <Input
+                        id={codeId}
+                        value={draft.code}
+                        invalid={codeError !== null}
+                        disabled={saving}
+                        autoComplete="off"
+                        onChange={(event) => {
+                          if (savingRef.current) return;
+                          patchDraft({ code: event.target.value });
+                          setCodeError(null);
+                        }}
+                      />
+                    </FormField>
+                  </div>
                 ) : null}
               </div>
-            </Panel>
-          ) : null}
-          <AccessNote type={type} onNavigateTab={onNavigateTab} />
+              {usesAcmScoring(basedOn.value.state) ? (
+                <SwitchRow
+                  id={teamId}
+                  label="组队参赛"
+                  description={TEAM_DESCRIPTION}
+                  checked={draft.participationMode === 'team'}
+                  disabled={saving}
+                  onCheckedChange={(next) => {
+                    void changeTeam(next);
+                  }}
+                />
+              ) : null}
+            </div>
+          </Panel>
         </div>
-      </div>
+      ) : (
+        <Panel
+          title="给谁做"
+          description={type === 'practice' ? PRACTICE_AUDIENCE : '按用户组实时计算参与名单。'}
+          actions={type === 'practice' ? (
+            <Button type="button" variant="link" size="sm" onClick={() => onNavigateTab('advanced')}>
+              管理兑换码
+            </Button>
+          ) : (
+            <Button asChild variant="link" size="sm">
+              <a href="/user-groups">打开我的用户组</a>
+            </Button>
+          )}
+          footer={(
+            <p className="text-xs text-fg-muted">
+              {type === 'practice' ? '名单外的人也可以用兑换码开放。' : '要加人或删人，去改用户组本身。'}
+            </p>
+          )}
+        >
+          <AudienceField
+            name="students-audience"
+            value={draft.audience}
+            onChange={changeAudience}
+            allowAll={type !== 'homework'}
+            allowRedeemOnly={type === 'practice'}
+            allowSchools={false}
+            groups={basedOn.value.catalogs.groups}
+            attachedGroupIds={attachedGroupIds}
+            schools={basedOn.value.catalogs.schools}
+            allDescription={allDescription(type)}
+            error={audienceError}
+            lockedReason={saving ? SAVING_LOCK : null}
+          />
+        </Panel>
+      )}
       {saveError ? <Alert tone="danger">{saveError}</Alert> : null}
       <SaveBar dirtyCount={dirtyCount} saving={saving} onSave={() => { void onSave(); }} onDiscard={discard} />
       {guardDialog}

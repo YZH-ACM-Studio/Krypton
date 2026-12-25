@@ -522,9 +522,10 @@ function EndSaveBanner({
         errors.push(cause instanceof Error && cause.message !== '' ? cause.message : '结束前保存代码失败。');
       }
       if (errors.length > 0) {
+        const joined = errors.join('；');
         throw causes.length === 1 && causes[0] instanceof Error && causes[0].message !== ''
           ? causes[0]
-          : new Error(errors.join('；'), { cause: causes });
+          : new Error(joined, { cause: causes });
       }
       setEndSaveState('saved');
     } catch (cause) {

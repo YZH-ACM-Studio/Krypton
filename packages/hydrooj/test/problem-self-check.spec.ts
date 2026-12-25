@@ -1019,6 +1019,25 @@ describe('problem-self-check backend', () => {
             const ok = await selfCheckMod.runProblemSelfCheck({ pdoc, ddoc: { langs: '' }, actor: manager, scope: 'all' });
             assert.equal(ok.ok, true);
             assert.equal(ok.summary.status, 'running');
+
+            // Verifier (view_data) collaborator is strictly forbidden from saving reference solution
+            const verifier = makeActor({
+                _id: 300,
+                _permitPids: new Set([1001]),
+                _problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement', 'view_data', 'submit_verify'])]]),
+            });
+            await expectLocalizedRejects(
+                () =>
+                    selfCheckMod.saveProblemReferenceSolution({
+                        pdoc,
+                        ddoc: { langs: '' },
+                        actor: verifier,
+                        lang: 'cc.cc17o2',
+                        code: 'int main(){return 2;}',
+                    }),
+                /当前角色无权修改标程/,
+                'ForbiddenError',
+            );
         });
 
         it('extracts region maps from config.template.source for function and compile program_fill problems', async () => {

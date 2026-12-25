@@ -5,7 +5,7 @@ import { expect } from 'chai';
 import { param, post as postParam } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { ObjectId } from 'mongodb';
-import { ValidationError } from '../src/error';
+import { PermissionError, ValidationError } from '../src/error';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import { withStudentDirectory, type StudentDirectoryGroup, type StudentDirectorySchool } from '../src/service/student-directory';
 
@@ -73,7 +73,7 @@ if (!hydroHost.Hydro) hydroHost.Hydro = {};
 if (!hydroHost.Hydro.model) hydroHost.Hydro.model = {};
 
 const { PERM, PRIV } = requireFromTest('../src/model/builtin.ts') as {
-    PERM: { PERM_CREATE_TRAINING: bigint; PERM_EDIT_TRAINING: bigint };
+    PERM: { PERM_CREATE_TRAINING: bigint; PERM_EDIT_TRAINING: bigint; PERM_EDIT_TRAINING_SELF: bigint };
     PRIV: { PRIV_EDIT_SYSTEM: number };
 };
 
@@ -174,11 +174,12 @@ function makeDirectory() {
     return new InMemoryStudentDirectory({ schools, groups });
 }
 
-function makeEditor(options: { sysAdmin?: boolean; editTraining?: boolean; createTraining?: boolean } = {}): TrainingEditor {
+function makeEditor(options: { sysAdmin?: boolean; editTraining?: boolean; editTrainingSelf?: boolean; createTraining?: boolean } = {}): TrainingEditor {
     const HandlerClass = routes.get('training_edit');
     if (!HandlerClass) throw new Error('missing training_edit');
     const perms = new Set<bigint>();
     if (options.createTraining !== false) perms.add(PERM.PERM_CREATE_TRAINING);
+    if (options.editTrainingSelf !== false) perms.add(PERM.PERM_EDIT_TRAINING_SELF);
     if (options.editTraining) perms.add(PERM.PERM_EDIT_TRAINING);
     const user: TestUser = {
         _id: teacherUid,
@@ -376,6 +377,25 @@ describe('TrainingEditHandler group attach and GroupRefView', () => {
             });
             expect(editCalls).to.have.length(2);
             expect(editCalls[1].set.problemSetAudience).to.deep.equal({ public: false, groupIds: [] });
+        });
+    });
+
+    it('rejects editing own problem set when actor explicitly lacks PERM_EDIT_TRAINING_SELF', async () => {
+        await withStudentDirectory(makeDirectory(), async () => {
+            currentTraining = {
+                docId: trainingId,
+                kind: 'problem_set',
+                owner: teacherUid,
+                pin: 0,
+                title: '无自编辑权限练习',
+                content: '',
+                description: '',
+                dag: [{ _id: 1, title: '阶段一', requireNids: [], pids: [] }],
+                problemSetAudience: { public: true, groupIds: [] },
+            };
+            const editor = makeEditor({ editTrainingSelf: false });
+            const err = await capture(editor.prepare({ domainId, tid: trainingId.toHexString() }));
+            expect(err).to.be.instanceOf(PermissionError);
         });
     });
 });

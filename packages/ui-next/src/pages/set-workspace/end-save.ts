@@ -308,6 +308,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) {
-    throw new Error(failures.map((error) => error.message || '结束前保存代码失败。').join('；'), { cause: failures });
+    const joined = failures.map((error) => error.message || '结束前保存代码失败。').join('；');
+    throw new Error(joined, { cause: failures });
   }
 }

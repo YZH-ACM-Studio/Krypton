@@ -349,6 +349,7 @@ interface FakeKoaContext {
     status?: number;
     type?: string;
     set: (name: string, value: string) => void;
+    vary: (field: string) => void;
     redirect: (url: string) => void;
 }
 
@@ -371,6 +372,7 @@ function fakeKoaContext(accept: string): FakeKoaContext {
         originalPath: '/transport-test',
         querystring: '',
         set() {},
+        vary() {},
         redirect() {},
     };
 }

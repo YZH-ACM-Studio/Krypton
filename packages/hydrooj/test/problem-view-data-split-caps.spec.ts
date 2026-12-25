@@ -689,12 +689,18 @@ describe('W3 Problem handlers: view_data read-only, additional_file vs testdata 
         await dl.get({}, 'testdata', '1.in', true, new ObjectId());
         expect(calls.storageSign).to.deep.equal(['problem/system/100/testdata/1.in']);
 
-        // Mutation attempt by view_data-only user is strictly denied
+        // Mutation attempts (upload & delete) by view_data-only user are strictly denied
         const postMut = makeHandler(handlerProblemMod.ProblemFilesHandler, { canViewData: true }, pdoc);
         postMut.args = { operation: 'upload_file' };
         postMut.request.body = { operation: 'upload_file', type: 'testdata' };
         const postErr = await captureError(() => postMut.post());
         expect(postErr).to.be.instanceOf(TestPermissionError);
+
+        const delMut = makeHandler(handlerProblemMod.ProblemFilesHandler, { canViewData: true }, pdoc);
+        delMut.args = { operation: 'delete_files' };
+        delMut.request.body = { operation: 'delete_files', type: 'testdata', files: ['1.in'] };
+        const delErr = await captureError(() => delMut.post());
+        expect(delErr).to.be.instanceOf(TestPermissionError);
     });
 
     it('lets edit_statement user manage additional_file while blocking testdata writes', async () => {
@@ -710,6 +716,12 @@ describe('W3 Problem handlers: view_data read-only, additional_file vs testdata 
         testdataPost.request.body = { operation: 'upload_file', type: 'testdata' };
         const err = await captureError(() => testdataPost.post());
         expect(err).to.be.instanceOf(TestPermissionError);
+
+        const configPost = makeHandler(handlerProblemMod.ProblemFilesHandler, { canEditContent: true }, pdoc);
+        configPost.args = { operation: 'upload_file' };
+        configPost.request.body = { operation: 'upload_file', type: 'testdata', filename: 'config.yaml' };
+        const cfgPostErr = await captureError(() => configPost.post());
+        expect(cfgPostErr).to.be.instanceOf(TestPermissionError);
     });
 
     it('Bug 1: opens dedicated structured code editor for edit_data-only user, saves config.cases with CAS, and still forbids config.yaml upload', async () => {

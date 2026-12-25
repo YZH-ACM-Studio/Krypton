@@ -545,6 +545,30 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         expect(getH.response.body?.grantableCapabilities).to.deep.equal(['view_set', 'view_grades', 'manage_collaborators']);
         expect(getH.response.body?.canGrantSyncProblemVerify).to.equal(false);
 
+        // 3f. Manager preset collaborator (WITHOUT manage_collaborators) CANNOT add or revoke collaborators
+        const managerActor = makeActor(managerUid);
+        let mgrAddErr: unknown = null;
+        try {
+            const h = new TeachCollaboratorsHandler();
+            h.user = managerActor;
+            h.request = { body: { uid: taUid, capabilities: ['view_set'] } };
+            await h.post(domainId, 'acm', contestId.toHexString());
+        } catch (err) {
+            mgrAddErr = err;
+        }
+        expect((mgrAddErr as { name?: string })?.name).to.equal('PermissionError');
+
+        let mgrRevokeErr: unknown = null;
+        try {
+            const h = new TeachCollaboratorsRevokeHandler();
+            h.user = managerActor;
+            h.request = { body: { uid: viewerUid } };
+            await h.post(domainId, 'acm', contestId.toHexString());
+        } catch (err) {
+            mgrRevokeErr = err;
+        }
+        expect((mgrRevokeErr as { name?: string })?.name).to.equal('PermissionError');
+
         // 4. Verifier selfRevoke succeeds and cleans derived problem permits
         const selfRevokeH = new TeachCollaboratorsRevokeHandler();
         selfRevokeH.user = makeActor(verifierUid);

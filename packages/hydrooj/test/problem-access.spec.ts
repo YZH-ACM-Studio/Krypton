@@ -2829,7 +2829,8 @@ describe('problem view context read adapters', () => {
         );
         expect(detailBody).to.include('canPeekProblems');
         expect(detailBody).to.include('const canManageContest = this.canManageLoadedContest();');
-        expect(contestSource).to.match(/canManageLoadedContest\(\)\s*\{\s*return !!\(this\.tdoc && \(this\.user\.own\(this\.tdoc\) \|\| this\.user\.hasPerm\(PERM\.PERM_EDIT_CONTEST\)\)\);/);
+        expect(contestSource).to.match(/canManageLoadedContest\(\)\s*\{\s*if \(!this\.tdoc\) return false;\s*if \(this\.teachAccess\) \{/);
+        expect(contestSource).to.include('this.user.own(this.tdoc, true) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)');
         expect(detailBody.slice(0, detailBody.indexOf('async postAttend'))).not.to.include('PRIV.PRIV_EDIT_SYSTEM');
         expect(detailBody).not.to.include('problemViewReadFace(');
         expect(detailBody).not.to.include('canViewAllContestProblems(');
@@ -3024,8 +3025,10 @@ describe('P2.15 managed container hidden view and bank browse', () => {
         ];
         const user = makeUser('student');
         await refreshProblemAcl(user, 'system');
-        expect([...user._managedContainerPids].sort((a, b) => a - b)).to.deep.equal([11, 12, 13, 21, 22, 32]);
+        // Legacy maintainer without teach.collaborators (pid 13) is intentionally excluded after W4.
+        expect([...user._managedContainerPids].sort((a, b) => a - b)).to.deep.equal([11, 12, 21, 22, 32]);
         expect(canViewProblem(user, pdoc(11))).to.equal(true);
+        expect(canViewProblem(user, pdoc(13))).to.equal(false);
         expect(canViewProblem(user, pdoc(99))).to.equal(false);
         expect(canViewProblem(user, managedPdoc(22))).to.equal(true);
     });
@@ -3186,7 +3189,7 @@ describe('P2.15 managed container hidden view and bank browse', () => {
         const user = makeUser('student');
         await refreshProblemAcl(user, 'system');
 
-        expect(containerFindCalls).to.have.length(3);
+        expect(containerFindCalls).to.have.length(4);
         expect(containerFindCalls[0].options?.projection).to.deep.equal({ pids: 1, docId: 1 });
         expect(containerFindCalls[1].options?.projection).to.deep.equal({
             docId: 1,
@@ -3197,6 +3200,15 @@ describe('P2.15 managed container hidden view and bank browse', () => {
         });
         expect(containerFindCalls[2].options?.projection).to.deep.equal({
             docId: 1,
+            owner: 1,
+            kind: 1,
+            'dag._id': 1,
+            'dag.pids': 1,
+            'dag.sections.pids': 1,
+        });
+        expect(containerFindCalls[3].options?.projection).to.deep.equal({
+            docId: 1,
+            owner: 1,
             kind: 1,
             'dag._id': 1,
             'dag.pids': 1,
@@ -3699,7 +3711,7 @@ describe('P2.11 stable direct-read entry contracts', () => {
         expect(referenceSource).to.include('readContextViewableProblems(');
         expect(referenceSource).to.include('problem.getList(');
         expect(referenceSource).not.to.include('problem.canViewBy(');
-        expect(homeSource).to.include('ProblemModel.getViewableAuthorized(');
+        expect(homeSource).to.include('ProblemModel.getListViewableAuthorized(');
         expect(userSource).to.include('problem.getListViewableAuthorized(');
         expect(discussionSource).to.include('problem.getViewableAuthorized(');
         expect(mediaSource).to.include('ProblemModel.getViewableAuthorized(');

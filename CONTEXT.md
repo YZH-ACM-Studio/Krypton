@@ -164,6 +164,40 @@ _Avoid_: 把逐题或整卷当成必选项、把抽题及格和重做限制成�
 教师一次保存分值后，按受影响轮次自动更新完整成绩和所选轮投影，并发上限为 8。改说明不触发重算。轮次通过 `setRoundId` 关联正式提交，`judgeAt` 仅确认评测完成；迟交、最后提交和罚时使用 `setAcceptedAt`，历史记录使用实际 Record `_id` 时间。中断保留待处理标记，同值重试继续收敛。
 _Avoid_: 保存后再要求老师点一次重算、无界并发、因改分重新运行学生代码、把评测完成时间当作提交时间
 
+## 题目集分享、协作与用户组统一
+
+**题目集双模式分享码（`TeachShareCode`）**:
+持久化在 `teach.shareCodes` 的题目集分发凭据，支持「复制为独立草稿 (`copy`)」与「邀请加入协作者 (`collaborate`)」两种模式；服务端只存独立 HMAC 密钥派生的摘要与末 8 位提示，明文仅创建时返回一次（`Cache-Control: no-store`），撤销不追溯已复制副本或已加入协作者。
+_Avoid_: 明文存码、把码值暴露在 GET 后端接口 URL、撤销码时静默删除他人副本或撤回协作者
+
+**题目定向分享授权（`ProblemShareGrant`）**:
+由复制模式分享码在分享者确认后写入 `problem.shareGrants` 的点对点只读选题授权，仅限分享者本人非托管、未归档隐藏题；受赠者只能查看题面并在自己创建的容器内选入该题，严禁写入全校 `schoolBank`、查看/下载测试数据、编辑题目或二次分享。
+_Avoid_: 复用 `ProblemDoc.schoolBank` 或 `problem.permits`、允许受赠者级联转授、越权授权托管隐藏题或他人隐藏题
+
+**学校隔离共享（`TeachSchoolShared`）**:
+写在题目集上的 `schoolShared = { sharedBy, sharedAt, schoolIds }`，仅所有者或系统管理员可开关，按 `resolveStaffSchoolScope` 绑定学校集合并严格按学校交集隔离可见与复制；未绑学校教师不可开启，须改用手动分享码。
+_Avoid_: 同域全员可见的伪学校共享、请求路径静默回填历史二键文档、允许协作者开关学校共享
+
+**题目集协作者（`TeachCollaborator`）**:
+保存在 `teach.collaborators` 的题目集细粒度协作事实，统一覆盖作业、考试、比赛与练习，由 11 项原子能力与预设档位表达；删除题目集、开关学校共享与移交所有者始终锁死在所有者或域级管理员。
+_Avoid_: 继续写入或散落依赖 `Tdoc.maintainer`/`verifiers`、把 `manager` 等同于可删题集或可管协作者
+
+**学生助教隔离（`StudentTaIsolation`）**:
+允许无建题权账号（含学生助教）按本场勾选能力协助管理题目集的四层边界：禁止以正式学生身份报名/提交或加入本场团队赛、Vigil 锁屏仅在单场循环豁免本场而继续封锁其参加的其他 `client_required` 考试、本场定向放行花名册与代码而不授予全站权限位。
+_Avoid_: 在全局锁屏中间件放行协作者、用全站权限位代替本场能力、允许助教同时在本场正式作答
+
+**题目原子协作能力（`ProblemCapability`）**:
+在 `krypton-permits` 既有集合上扩展的 8 项题目原子能力（含只读 `view_data` 与独立 `edit_statement`/`edit_data`/`edit_reference`/`edit_metadata_tags`/`manage_collaborators`），与 `problem.contributions` 待办署名合并为单面板并覆盖编程题及 7 类结构化题。
+_Avoid_: 保留 `content -> data/tag` 隐含提权边、把 `view_data` 放行至测试数据写操作或标程保存、在 `krypton-permits` 外另建平行 ACL 集合
+
+**统一参与与权限面板（`UnifiedAudienceAuthorization`）**:
+配置化题目集将「给谁做」与「分组权限」合并到顶层「学生与权限」Tab 与单一 `SetSettingsHandler` CAS 写通道，强制 `authorization.groups ⊆ participantGroupIds`、强制作业指定用户组、显式退场旧 `Tdoc.assign`，并严格仅向 `canSeeStudents` 投影榜单 `userbind` 组信息。
+_Avoid_: 在设置页保留重复的「用户组权限」子页签、允许空组作业发布、向普通学生榜单 JSON 泄露他人 `groupIds`
+
+**用户组引用视图（`GroupRefView`）**:
+全站用户组选择器共用的统一展示结构，同时携带学校名、归属类型、本地/签到同步来源（`origin: 'local' | 'classsignin'`）、归档/删除状态与当前用户是否可挂载标志。
+_Avoid_: 各页面分别拼接无学校名或无来源徽标的裸选项列表
+
 ## 文件收集
 
 **文件收集（`CollectRequest`）**:

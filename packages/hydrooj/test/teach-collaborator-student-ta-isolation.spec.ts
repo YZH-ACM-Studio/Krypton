@@ -154,6 +154,76 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         expect(canDeleteTeachContainer(ta, 'homework', doc)).to.equal(false);
         expect(canDeleteTeachContainer(ta, 'practice', doc)).to.equal(false);
         expect(canShareTeachContainer(ta, doc)).to.equal(false);
+
+        // Direct handler POST delete check on ContestEditHandler.postDelete
+        const contestPath = require.resolve('../src/handler/contest.ts');
+        const originalLoad = Module._load;
+        let delCalls = 0;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === contestPath) {
+                if (request === '../context') return { Context: class {}, Service: class {} };
+                if (request === '../service/server') {
+                    return {
+                        Handler: class {},
+                        param: () => () => undefined,
+                        post: () => () => undefined,
+                        Type: {},
+                        Types: new Proxy({}, { get: () => () => 'Any' }),
+                    };
+                }
+                if (request === '../model/builtin') return { PERM, PRIV, STATUS: {}, getScoreColor: () => '' };
+                if (request === '../model/contest') {
+                    return {
+                        RULES: { acm: { hidden: false } },
+                        del: async () => {
+                            delCalls += 1;
+                        },
+                    };
+                }
+                if (request === '../lib/teach-permissions') return originalLoad.call(this, request, parent, isMain);
+                if (request === '../lib/contest-edit-boundary') {
+                    return { withContestEditBoundary: (_d: string, _id: ObjectId, fn: (waited: boolean) => unknown) => fn(false) };
+                }
+                if (request === '../model/contest-team-gate') {
+                    return { withContestTeamBoundary: (_d: string, _id: ObjectId, fn: () => unknown) => fn() };
+                }
+                if (request === '../lib/set-publication') {
+                    return { storedSetConfigOrNull: () => null };
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/')) {
+                    return { __esModule: true, default: {} };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let ContestEditHandler: new () => {
+            domain: { _id: string };
+            user: unknown;
+            tdoc: unknown;
+            postDelete: (d: string, tid: ObjectId) => Promise<void>;
+        };
+        try {
+            delete require.cache[contestPath];
+            ({ ContestEditHandler } = require(contestPath));
+        } finally {
+            Module._load = originalLoad;
+        }
+        const delHandler = new ContestEditHandler();
+        delHandler.domain = { _id: domainId };
+        delHandler.user = ta;
+        delHandler.tdoc = doc;
+        const savedHydro = (globalThis as { Hydro?: unknown }).Hydro;
+        (globalThis as { Hydro?: unknown }).Hydro = { model: {} };
+        let delErr: unknown = null;
+        try {
+            await delHandler.postDelete(domainId, contestA);
+        } catch (err) {
+            delErr = err;
+        } finally {
+            (globalThis as { Hydro?: unknown }).Hydro = savedHydro;
+        }
+        expect((delErr as { name?: string })?.name, String(delErr)).to.equal('PermissionError');
+        expect(delCalls).to.equal(0);
     });
 
     it('blocks active collaborators from creating formal rounds in assertSetParticipation (Layer 1)', async () => {
@@ -479,6 +549,12 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                                 };
                             },
                         },
+                    };
+                }
+                if (request === './problem-share-grant') {
+                    return {
+                        isCollectionAvailable: () => false,
+                        loadActiveGrantedPidsForUser: async () => new Set<number>(),
                     };
                 }
                 if (

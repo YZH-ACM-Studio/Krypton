@@ -18,6 +18,7 @@ import * as OplogModel from './oplog';
 import { isProblemBankAdmin, type ProblemAclUser } from './problem-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { canonicalProblemSetAudience } from '../lib/problem-set-audience';
+import * as teachCollaborator from './teach-collaborator';
 
 const logger = new Logger('training');
 
@@ -140,11 +141,29 @@ export async function add(
     return tid;
 }
 
-export function edit(domainId: string, tid: ObjectId, $set: Partial<TrainingDoc>, $unset: Partial<Record<keyof TrainingDoc, 1>> = {}) {
+export async function edit(domainId: string, tid: ObjectId, $set: Partial<TrainingDoc>, $unset: Partial<Record<keyof TrainingDoc, 1>> = {}) {
     if (Object.hasOwn($set, 'kind') || Object.hasOwn($unset, 'kind')) {
         throw new TypeError('training document kind cannot be edited');
     }
-    return document.set(domainId, document.TYPE_TRAINING, tid, $set, $unset as any);
+    const updated = await document.set(domainId, document.TYPE_TRAINING, tid, $set, $unset as any);
+    if (updated && isProblemSetKind(updated.kind) && Object.hasOwn($set, 'dag')) {
+        const { activeUids } = await teachCollaborator.listActiveSyncVerifyUids(
+            domainId,
+            teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING,
+            tid,
+        );
+        if (activeUids.length) {
+            await teachCollaborator.syncContainerProblemVerifiers(
+                domainId,
+                tid,
+                getPids(updated.dag || []),
+                activeUids,
+                updated.owner || 0,
+                `training-edit:${domainId}:${tid.toHexString()}`,
+            );
+        }
+    }
+    return updated;
 }
 
 /** Change a course-node binding only while the course still exists and still has the observed id. Never upserts. */
@@ -551,7 +570,12 @@ export async function attachContestToCourseChapter(domainId: string, tid: Object
     return result.matchedCount === 1;
 }
 
-export function del(domainId: string, tid: ObjectId) {
+export async function del(domainId: string, tid: ObjectId) {
+    // training.del has no bus event; clean up teach.collaborators and derived problem.permitSources explicitly.
+    await teachCollaborator.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid, {
+        revokeProblemVerifiers: true,
+        requestId: `training-delete:${domainId}:${tid.toHexString()}`,
+    });
     return Promise.all([
         document.deleteOne(domainId, document.TYPE_TRAINING, tid),
         document.deleteMultiStatus(domainId, document.TYPE_TRAINING, { docId: tid }),

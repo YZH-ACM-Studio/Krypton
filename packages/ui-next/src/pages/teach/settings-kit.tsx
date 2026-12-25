@@ -283,19 +283,22 @@ function collaboratorIds(value: readonly number[]): number[] {
 export function LegacySnapshotProvider({
   type,
   id,
+  enabled = true,
   children,
 }: {
   type: TeachType;
   id: string;
+  enabled?: boolean;
   children: ReactNode;
 }): ReactElement {
-  const [view, setView] = useState<SnapshotView>({ status: 'loading', snapshot: null, error: null });
+  const [view, setView] = useState<SnapshotView>({ status: enabled ? 'loading' : 'ready', snapshot: null, error: null });
   const generation = useRef(0);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const identityRef = useRef({ type, id });
   identityRef.current = { type, id };
 
   const reload = useCallback(async () => {
+    if (!enabled) return;
     const token = generation.current + 1;
     generation.current = token;
     try {
@@ -312,9 +315,13 @@ export function LegacySnapshotProvider({
       ));
       rethrow(error, SNAPSHOT_LOAD_FAILED);
     }
-  }, [type, id]);
+  }, [type, id, enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      setView({ status: 'ready', snapshot: null, error: null });
+      return;
+    }
     const token = generation.current + 1;
     generation.current = token;
     let cancelled = false;
@@ -332,7 +339,7 @@ export function LegacySnapshotProvider({
     return () => {
       cancelled = true;
     };
-  }, [type, id]);
+  }, [type, id, enabled]);
 
   const save = useCallback(async (build: (latest: AnyLegacySnapshot) => URLSearchParams) => {
     const previous = saveQueue.current;

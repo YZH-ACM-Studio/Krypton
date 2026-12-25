@@ -12,7 +12,7 @@ import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route'
 import type { Tdoc } from '../interface';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
-import { assertTeachManage } from '../lib/teach-access';
+import { assertTeachCapability, assertTeachView } from '../lib/teach-access';
 import { buildTeachComposePayload, buildTeachWorkbenchPayload } from '../lib/teach-workbench';
 import * as contest from '../model/contest';
 import { Handler, param, Types } from '../service/server';
@@ -24,7 +24,7 @@ class TeachWorkbenchHandler extends Handler {
         const domainId = teachDomainId(this);
         const type = teachRouteType(typeRaw);
         const id = teachRouteId(idRaw);
-        const doc = await assertTeachManage(domainId, this.user, type, id);
+        const { doc } = await assertTeachView(domainId, this.user, type, id);
         this.response.body = await buildTeachWorkbenchPayload(domainId, this.user, type, doc);
         this.response.template = 'teach_workbench.html';
     }
@@ -44,7 +44,7 @@ class TeachPublishHandler extends Handler {
         if (type === 'practice') {
             throw new ValidationError('type', null, localizedErrorText`练习仍从练习入口发布。`);
         }
-        const doc = await assertTeachManage(domainId, this.user, type, id) as Tdoc;
+        const doc = await assertTeachCapability(domainId, this.user, type, id, 'edit_content', '你没有发布这个题目集的权限。') as Tdoc;
         const body = isRecord(this.request.body) ? this.request.body : this.args;
         if (
             type === 'homework'
@@ -90,7 +90,7 @@ class TeachComposeHandler extends Handler {
         const domainId = teachDomainId(this);
         const type = teachRouteType(typeRaw);
         const id = teachRouteId(idRaw);
-        const doc = await assertTeachManage(domainId, this.user, type, id);
+        const doc = await assertTeachCapability(domainId, this.user, type, id, 'edit_content', '你没有编辑这个题目集题单的权限。');
         this.response.body = await buildTeachComposePayload(domainId, this.user, type, doc);
         this.response.template = 'teach_compose.html';
     }

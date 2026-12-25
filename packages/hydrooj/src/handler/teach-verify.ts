@@ -11,7 +11,7 @@ import {
     ProblemNotFoundError,
     ValidationError,
 } from '../error';
-import { loadManagedTeachPaper, type TeachActor, type TeachDoc } from '../lib/teach-access';
+import { assertTeachPaperCapability, type TeachActor, type TeachDoc } from '../lib/teach-access';
 import { teachRouteId, teachRouteType } from '../lib/teach-route';
 import {
     getProblemConfigErrorText,
@@ -214,7 +214,7 @@ async function loadVerifyProblem(handler: Handler, attempt: Attempt, raw: Record
     attempt.type = type;
     attempt.id = id.toHexString();
     attempt.pid = pid;
-    const doc = await loadManagedTeachPaper(attempt.domainId, actor, type, id);
+    const { doc } = await assertTeachPaperCapability(attempt.domainId, actor, type, id, 'verify_set', '你没有这个题目集的验题权限。');
     if (!containerPids(type, doc).includes(pid)) {
         throw new ValidationError('pid', null, localizedErrorText`这道题不在这个题目集里。`);
     }

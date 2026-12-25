@@ -24,9 +24,12 @@ import {
     PROBLEM_COLLAB_PRESET_CAPABILITIES,
     resolveEffectiveProblemCapabilities,
     resolvePermitRoleForPreset,
+    teachStatusOf,
+    teachTypeOfContestRule,
     unionProblemCapabilities,
     type ProblemCapability,
     type ProblemCollabPreset,
+    type TeachType,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { Context } from 'hydrooj';
@@ -47,6 +50,8 @@ import {
     PRIV,
     PrivilegeError,
     ProblemModel,
+    TrainingModel,
+    TrainingNotFoundError,
     Types,
     UserFacingError,
     UserModel,
@@ -1548,14 +1553,45 @@ class MyVerifyInboxHandler extends Handler {
     async get(args: { domainId?: unknown }) {
         const domainId = authoritativeDomainId(this, args);
         if (!this.user.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new PrivilegeError(PRIV.PRIV_USER_PROFILE);
-        const [rows, allContributions] = await Promise.all([
+        const teachCollaboratorModel = (globalThis as {
+            Hydro?: {
+                model?: {
+                    teachCollaborator?: {
+                        listActiveForUser?: (domainId: string, uid: number) => Promise<Array<{
+                            _id: ObjectId;
+                            domainId: string;
+                            docType: 30 | 40;
+                            docId: ObjectId;
+                            uid: number;
+                            preset: string;
+                            capabilities: string[];
+                            syncProblemVerify: boolean;
+                            source: string;
+                            note?: string;
+                            revision: number;
+                            grantedBy: number;
+                            grantedAt: Date;
+                            updatedAt: Date;
+                        }>>;
+                    };
+                };
+            };
+        }).Hydro?.model?.teachCollaborator;
+        const [rows, allContributions, teachCollabRows] = await Promise.all([
             permitsModel.listForUser(domainId, this.user._id),
             permitsModel.listContributionsForUser(domainId, this.user._id),
+            typeof teachCollaboratorModel?.listActiveForUser === 'function'
+                ? teachCollaboratorModel.listActiveForUser(domainId, this.user._id)
+                : Promise.resolve([]),
         ]);
         const contributions = allContributions.filter((row) => row.active);
         const pids = Array.from(new Set([...rows.map((r) => r.pid), ...contributions.map((row) => row.pid)]));
         const granterUids = Array.from(
-            new Set([...rows.map((r) => r.grantedBy), ...contributions.flatMap((row) => [row.assignedBy, row.updatedBy])]),
+            new Set([
+                ...rows.map((r) => r.grantedBy),
+                ...contributions.flatMap((row) => [row.assignedBy, row.updatedBy]),
+                ...teachCollabRows.map((row) => row.grantedBy),
+            ]),
         );
         // Permit rows reference numeric docIds. Public PID aliases can collide with those keys.
         const [pdict, udict] = await Promise.all([
@@ -1574,8 +1610,97 @@ class MyVerifyInboxHandler extends Handler {
                 logger.error('Permit inbox contest lookup failed domain=%s tid=%s error=%o', domainId, tidHex, error);
             }
         }
+        const now = new Date();
+        const teachCollaborations: Array<{
+            _id: string;
+            docType: 30 | 40;
+            docId: string;
+            teachType: TeachType;
+            title: string;
+            status: string;
+            preset: string;
+            capabilities: string[];
+            syncProblemVerify: boolean;
+            source: string;
+            note: string;
+            revision: number;
+            grantedBy: number;
+            grantedAt: string;
+            workbenchUrl: string;
+            canSelfRevoke: boolean;
+        }> = [];
+        for (const row of teachCollabRows) {
+            const docIdHex = row.docId.toHexString();
+            if (row.docType === 40) {
+                try {
+                    const tr = await TrainingModel.get(domainId, row.docId);
+                    if (!tr) continue;
+                    teachCollaborations.push({
+                        _id: row._id.toHexString(),
+                        docType: 40,
+                        docId: docIdHex,
+                        teachType: 'practice',
+                        title: tr.title || '未命名练习',
+                        status: teachStatusOf({ type: 'practice' }, now),
+                        preset: row.preset,
+                        capabilities: [...row.capabilities],
+                        syncProblemVerify: row.syncProblemVerify === true,
+                        source: row.source,
+                        note: row.note || '',
+                        revision: row.revision,
+                        grantedBy: row.grantedBy,
+                        grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
+                        workbenchUrl: `/teach/practice/${docIdHex}`,
+                        canSelfRevoke: true,
+                    });
+                } catch (error) {
+                    if (!(error instanceof TrainingNotFoundError) && (!(error instanceof Error) || error.name !== 'TrainingNotFoundError')) {
+                        throw error;
+                    }
+                    logger.error('Permit inbox practice lookup failed domain=%s tid=%s error=%o', domainId, docIdHex, error);
+                }
+            } else {
+                try {
+                    const c = await ContestModel.get(domainId, row.docId);
+                    if (!c) continue;
+                    let teachType: TeachType = 'oi';
+                    try {
+                        teachType = teachTypeOfContestRule(c.rule);
+                    } catch {
+                        teachType = c.rule === 'homework' ? 'homework' : 'oi';
+                    }
+                    const status =
+                        c.beginAt instanceof Date && c.endAt instanceof Date
+                            ? teachStatusOf({ type: teachType, beginAt: c.beginAt, endAt: c.endAt }, now)
+                            : 'upcoming';
+                    teachCollaborations.push({
+                        _id: row._id.toHexString(),
+                        docType: 30,
+                        docId: docIdHex,
+                        teachType,
+                        title: c.title || '未命名题目集',
+                        status,
+                        preset: row.preset,
+                        capabilities: [...row.capabilities],
+                        syncProblemVerify: row.syncProblemVerify === true,
+                        source: row.source,
+                        note: row.note || '',
+                        revision: row.revision,
+                        grantedBy: row.grantedBy,
+                        grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
+                        workbenchUrl: `/teach/${teachType}/${docIdHex}`,
+                        canSelfRevoke: true,
+                    });
+                } catch (error) {
+                    if (!(error instanceof ContestNotFoundError) && (!(error instanceof Error) || error.name !== 'ContestNotFoundError')) {
+                        throw error;
+                    }
+                    logger.error('Permit inbox contest lookup failed domain=%s tid=%s error=%o', domainId, docIdHex, error);
+                }
+            }
+        }
         this.response.template = 'my_verify_inbox.html';
-        this.response.body = { permits: rows, contributions, pdict, udict, tdict };
+        this.response.body = { permits: rows, contributions, teachCollaborations, pdict, udict, tdict };
     }
 }
 

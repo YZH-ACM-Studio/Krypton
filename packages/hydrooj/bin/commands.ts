@@ -81,6 +81,7 @@ export async function main() {
     require('../src/commands/contest-recalc-status').register(cli);
     require('../src/commands/set-migrate').register(cli);
     require('../src/commands/set-repair-locked-scores').register(cli);
+    require('../src/commands/teach-collab-migrate').register(cli);
     cli.help();
     cli.parse(process.argv, { run: false });
     if (argv.options.help || argv.options.h) return;

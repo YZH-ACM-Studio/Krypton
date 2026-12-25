@@ -15,7 +15,6 @@ import { contestFormBody, type ContestFormState, type ContestSnapshot } from '..
 import { OI_RULE_LABEL, TEACH_TYPE_NOUN, type TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperFullScore } from '../paper';
 import {
-  CollaboratorsPanel,
   DangerPanel,
   SaveBar,
   SharePanel,
@@ -24,6 +23,7 @@ import {
   useLegacySnapshot,
   useWorkbenchDirty,
 } from '../settings-kit';
+import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 import { LegacyExamDeadline, SetAdvancedSettings } from './set-advanced-settings';
 
 const TIME_DESCRIPTION = '开放时间 + 可选的个人限时。';
@@ -722,10 +722,10 @@ function SettingsContestForm({
           ) : null}
         </div>
       </Panel> : null}
-      <CollaboratorsPanel
+      <TeachCollaboratorsPanel
+        type={kind}
+        id={payload.container.id}
         noun={TEACH_TYPE_NOUN[kind]}
-        value={draft.maintainer}
-        onChange={(next) => update('maintainer', next)}
       />
       <SharePanel type={kind} id={payload.container.id} canShare={payload.capabilities.canShare} />
       <DangerPanel

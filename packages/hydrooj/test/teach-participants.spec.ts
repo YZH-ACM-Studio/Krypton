@@ -1,9 +1,10 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { isRecord, PERM, PRIV, type TeachType } from '@hydrooj/common';
+import { isRecord, PERM, PRIV, TEACH_COLLABORATOR_PRESETS, type TeachCollaboratorCapability, type TeachType } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
+import * as teachCollaborator from '../src/model/teach-collaborator';
 import {
     ContestNotFoundError,
     getLocalizedErrorMetadata,
@@ -454,6 +455,7 @@ moduleNamespace._load = function load(this: unknown, request: string, parent: No
 };
 
 after(() => {
+    teachCollaborator.setTeachCollaboratorCollectionForTest(null);
     moduleNamespace._load = originalLoad;
     hydroLogger.logger.info = originalInfo;
     for (const item of replaced) {
@@ -462,6 +464,8 @@ after(() => {
     }
 });
 
+let customCollaboratorCapabilities: readonly TeachCollaboratorCapability[] | null = null;
+
 beforeEach(() => {
     calls.length = 0;
     logLines.length = 0;
@@ -469,7 +473,40 @@ beforeEach(() => {
     names.clear();
     contestDoc = null;
     trainingDoc = null;
+    customCollaboratorCapabilities = null;
     directory = new RecordingDirectory();
+    teachCollaborator.setTeachCollaboratorCollectionForTest({
+        async findOne(filter: Record<string, unknown>) {
+            const doc = filter.docType === TYPE_TRAINING ? trainingDoc : contestDoc;
+            if (!doc) return null;
+            const docId = doc.docId as ObjectId;
+            if (filter.domainId !== doc.domainId) return null;
+            if (filter.docId instanceof ObjectId && !filter.docId.equals(docId)) return null;
+            if (filter.uid !== maintainerUid) return null;
+            const maintainers = Array.isArray(doc.maintainer) ? doc.maintainer : [];
+            if (!maintainers.includes(maintainerUid)) return null;
+            const capabilities = customCollaboratorCapabilities
+                ? [...customCollaboratorCapabilities]
+                : [...TEACH_COLLABORATOR_PRESETS.manager];
+            return {
+                _id: new ObjectId(),
+                domainId: String(doc.domainId),
+                docType: filter.docType,
+                docId,
+                uid: maintainerUid,
+                active: true,
+                preset: customCollaboratorCapabilities ? 'custom' : 'manager',
+                capabilities,
+                syncProblemVerify: false,
+                source: 'direct',
+                revision: 1,
+                grantedBy: ownerUid,
+                grantedAt: new Date(),
+                updatedBy: ownerUid,
+                updatedAt: new Date(),
+            };
+        },
+    } as never);
 });
 
 function actor(uid: number, perms: readonly bigint[] = [], privs: readonly number[] = []): TeachActor {
@@ -737,7 +774,7 @@ describe('teach participants', () => {
         expect(calls).to.deep.equal([]);
     });
 
-    it('rejects a maintainer who cannot manage student records', async () => {
+    it('allows a collaborator with view_roster without global student-record permission and rejects one without view_roster', async () => {
         const id = new ObjectId();
         const cases: ManageCase[] = [
             { type: 'homework', rule: 'homework', perm: PERM.PERM_EDIT_HOMEWORK_SELF },
@@ -745,18 +782,24 @@ describe('teach participants', () => {
             { type: 'acm', rule: 'acm', perm: PERM.PERM_EDIT_CONTEST_SELF },
             { type: 'oi', rule: 'oi', perm: PERM.PERM_EDIT_CONTEST_SELF },
         ];
+        // Collaborator WITHOUT view_roster is rejected even with global PERM_USERBIND_MANAGE_STUDENTS
+        customCollaboratorCapabilities = ['view_set', 'verify_set'];
         for (const item of cases) {
             statuses.length = 0;
             useContest(contestDocument(id, item.rule));
-            const error = await rejectionOf(() => invoke(actor(maintainerUid, [item.perm]), item.type, id));
+            const error = await rejectionOf(() => invoke(actor(maintainerUid, [item.perm, PERM.PERM_USERBIND_MANAGE_STUDENTS]), item.type, id));
             expect(error instanceof Error ? error.name : '').to.equal('PermissionError');
-            expect(errorText(error).includes('你不能管理这个题目集')).to.equal(false);
         }
         statuses.length = 0;
         usePractice(practiceDocument(id));
-        const practiceError = await rejectionOf(() => invoke(actor(maintainerUid, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', id));
+        const practiceError = await rejectionOf(() => invoke(actor(maintainerUid, [PERM.PERM_EDIT_TRAINING_SELF, PERM.PERM_USERBIND_MANAGE_STUDENTS]), 'practice', id));
         expect(practiceError instanceof Error ? practiceError.name : '').to.equal('PermissionError');
-        expect(errorText(practiceError).includes('你不能管理这个题目集')).to.equal(false);
+
+        // Student TA collaborator WITH view_roster and ZERO global perms is allowed
+        customCollaboratorCapabilities = ['view_set', 'view_roster'];
+        useContest(contestDocument(id, 'homework'));
+        const payload = await readParticipants(actor(maintainerUid, []), 'homework', id);
+        expect(payload.participants).to.deep.equal([]);
     });
 
     it('rejects a caller who cannot manage the container', async () => {
@@ -764,7 +807,7 @@ describe('teach participants', () => {
         useContest(contestDocument(id, 'homework'));
         const error = await rejectionOf(() => invoke(actor(strangerUid, [PERM.PERM_USERBIND_MANAGE_STUDENTS]), 'homework', id));
         expect(error instanceof Error ? error.name : '').to.equal('PermissionError');
-        expect(errorText(error).includes('你不能管理这个题目集。')).to.equal(true);
+        expect(errorText(error)).to.include('你没有查看本场花名册的权限。');
     });
 
     it('lets a system administrator read participants without the student-record permission', async () => {

@@ -334,7 +334,31 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
 
     for await (const t of cursor) {
         const tdoc = t as any as Tdoc;
-        if (tdoc.owner === uid || (tdoc.maintainer || []).includes(uid)) continue;
+        if (tdoc.owner === uid) continue;
+        // Per-contest collaborator exemption ONLY inside this single-contest loop.
+        // Never bypass global lockout middleware (L508-514) for collaborators, so a student TA
+        // helping on contest A is still locked out when taking client_required contest B.
+        const teachCollab = (globalThis as {
+            Hydro?: {
+                model?: {
+                    teachCollaborator?: {
+                        getCollaboratorStateForUser?: (
+                            domainId: string,
+                            docType: 30 | 40,
+                            docId: Tdoc['docId'],
+                            uid: number,
+                        ) => Promise<'active' | 'revoked' | 'none'>;
+                    };
+                };
+            };
+        }).Hydro?.model?.teachCollaborator;
+        if (typeof teachCollab?.getCollaboratorStateForUser === 'function') {
+            const state = await teachCollab.getCollaboratorStateForUser(domainId, 30, tdoc.docId, uid);
+            if (state === 'active') continue;
+            if (state === 'none' && (tdoc.maintainer || []).includes(uid)) continue;
+        } else if ((tdoc.maintainer || []).includes(uid)) {
+            continue;
+        }
         if (storedSetConfigOrNull(tdoc)?.publication === 'draft') continue;
 
         const window = contest.effectiveLockoutWindow(tdoc);

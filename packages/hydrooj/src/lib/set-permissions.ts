@@ -2,7 +2,7 @@ import { readStoredSetConfig, resolveSetPermissions, type SetConfig, type SetPer
 import type { Tdoc } from '../interface';
 import { localizedErrorText, ValidationError } from '../error';
 import { studentDirectory } from '../service/student-directory';
-import { canManageTeachContainer, type TeachActor } from './teach-permissions';
+import { canManageTeachContainer, resolveTeachCapabilitiesForContestDoc, type TeachActor } from './teach-permissions';
 
 export function isSetManager(tdoc: Tdoc, actor: TeachActor): boolean {
     return managesSet(tdoc, actor, readStoredSetConfig(tdoc));
@@ -33,6 +33,14 @@ export async function canUseSetCapability(tdoc: Tdoc, actor: TeachActor, capabil
     if (!tdoc.setConfig) return true;
     const config = readStoredSetConfig(tdoc);
     if (!config.settings.authorization || managesSet(tdoc, actor, config)) return true;
+    const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, actor, tdoc);
+    if (access.isCollaborator) {
+        if (capability === 'answer') return false;
+        if (capability === 'view' || capability === 'selfRecords') return access.canView;
+        if (capability === 'scoreboard') return access.canViewGrades;
+        if (capability === 'recordsList') return access.canViewGrades || access.canViewCode || access.canGrade;
+        if (capability === 'recordDetails') return access.canViewCode || access.canGrade;
+    }
     return studentCanUse(tdoc, actor._id, config, capability, now);
 }
 
@@ -61,6 +69,8 @@ export async function assertSetDiscussion(tdoc: Tdoc, actor: TeachActor) {
     if (!tdoc.setConfig) return;
     const config = readStoredSetConfig(tdoc);
     if (managesSet(tdoc, actor, config)) return;
+    const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, actor, tdoc);
+    if (access.canOperateRuntime || access.canView) return;
     if (config.settings.experience?.discussion === false) throw new ValidationError('discussion', null, localizedErrorText`本题目集未开放讨论区。`);
     requireCapability(await studentCanUse(tdoc, actor._id, config, 'view', new Date()));
 }

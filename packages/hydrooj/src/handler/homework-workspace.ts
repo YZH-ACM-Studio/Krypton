@@ -17,6 +17,7 @@ import problem from '../model/problem';
 import record from '../model/record';
 import { Handler, param, post, Types } from '../service/server';
 import { assertHomeworkAccessOrHide } from './contest';
+import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 
 const logger = new Logger('homework-workspace');
 
@@ -51,9 +52,13 @@ class HomeworkWorkspaceHandler extends Handler {
         const domainId = String(this.domain?._id);
         this.tdoc = await contest.get(domainId, tid);
         if (!this.tdoc || this.tdoc.rule !== 'homework') throw new ContestNotFoundError(domainId, tid);
-        const homeworkManager = this.user.own(this.tdoc)
+        const homeworkManager = this.user.own(this.tdoc, true)
             || this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK)
             || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const activeCollaborator = !homeworkManager && await isActiveTeachCollaboratorForContestDoc(domainId, this.user._id, this.tdoc);
+        if (activeCollaborator) {
+            throw new ValidationError('round', null, localizedErrorText`你是本场作业的协作者，不能以正式学生身份作答本场，请使用验题通道试跑。`);
+        }
         contest.requirePublishedForStudent(this.tdoc, homeworkManager);
         await assertHomeworkAccessOrHide(domainId, this.tdoc, this.user);
         if (storedSetConfigOrNull(this.tdoc)) {

@@ -2,14 +2,12 @@ import { isRecord, STATUS, teachDocKind, type TeachType } from '@hydrooj/common'
 import { ObjectId } from 'mongodb';
 import {
     localizedErrorText,
-    PermissionError,
     ValidationError,
 } from '../error';
 import { practicePurpose } from './set-publication';
-import { assertTeachManage, type TeachActor, type TeachDoc } from './teach-access';
+import { assertTeachCapability, type TeachActor, type TeachDoc } from './teach-access';
 import { teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
-import { PERM, PRIV } from '../model/builtin';
 import * as document from '../model/document';
 import user, { collV } from '../model/user';
 import {
@@ -305,10 +303,7 @@ function rememberFact(facts: Map<number, ParticipantFact>, uid: number, fact: Pa
 export async function loadTeachParticipants(domainId: string, actor: TeachActor, type: unknown, id: ObjectId): Promise<TeachParticipantsPayload> {
     if (!(id instanceof ObjectId)) teachMissing();
     const parsed = teachRouteType(type);
-    const doc = await assertTeachManage(domainId, actor, parsed, id);
-    if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !actor.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS)) {
-        throw new PermissionError(PERM.PERM_USERBIND_MANAGE_STUDENTS);
-    }
+    const doc = await assertTeachCapability(domainId, actor, parsed, id, 'view_roster', '你没有查看本场花名册的权限。');
     const practice = teachDocKind(parsed) === 'training';
     const rule = typeof doc.rule === 'string' ? doc.rule : '';
     const countLate = rule === 'homework';

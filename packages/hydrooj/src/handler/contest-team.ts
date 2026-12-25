@@ -50,7 +50,7 @@ function publicTeam(team: contestTeam.ContestTeamDoc, includeEmergencyConfirmati
 }
 
 function eligibilityRejection(error: unknown): boolean {
-    return error instanceof NotAssignedError || error instanceof UserNotFoundError;
+    return error instanceof NotAssignedError || error instanceof UserNotFoundError || error instanceof PermissionError;
 }
 
 function teamNameSearch(value: string): RegExp {
@@ -85,7 +85,9 @@ export class ContestTeamsHandler extends Handler {
         if (!this.tdoc || contest.getParticipationMode(this.tdoc) !== 'team' || !contest.usesAcmScoring(this.tdoc)) {
             throw new ContestNotFoundError(this.domainId(), tid);
         }
-        this.canManage = contestTeam.canManageContestTeams(this.user, this.tdoc);
+        this.canManage = typeof contestTeam.canManageContestTeamsForUser === 'function'
+            ? await contestTeam.canManageContestTeamsForUser(this.domainId(), this.user, this.tdoc)
+            : contestTeam.canManageContestTeams(this.user, this.tdoc);
         contest.requirePublishedForStudent(this.tdoc, this.canManage);
         if (!this.canManage) {
             await hideAssignRestrictedContest(this.domainId(), this.tdoc, this.user);

@@ -1,5 +1,14 @@
-import { parseProblemKind, parseTeachType, SET_CODE_POLICIES } from '@hydrooj/common';
-import type { ProblemKind, SetCodePolicy, TeachStatus, TeachType } from '@hydrooj/common';
+import {
+  isTeachCollaboratorPreset,
+  parseProblemKind,
+  parseTeachType,
+  SET_CODE_POLICIES,
+  type ProblemKind,
+  type SetCodePolicy,
+  type TeachCollaboratorPreset,
+  type TeachStatus,
+  type TeachType,
+} from '@hydrooj/common';
 import { parsePractice, type PracticeRow } from '../problem-sets/model';
 
 export interface TeachListPayload {
@@ -16,6 +25,8 @@ export interface TeachListPayload {
   canCreate: Record<TeachType, boolean>;
 }
 
+export type TeachListRole = 'owner' | 'admin' | 'viewer' | 'ta' | 'verifier' | 'manager' | 'custom' | 'maintainer';
+
 export interface TeachListRow {
   type: TeachType;
   id: string;
@@ -30,7 +41,7 @@ export interface TeachListRow {
   drawCount: number | null;
   stageCount: number | null;
   participantCount: number;
-  role: 'owner' | 'maintainer' | 'admin';
+  role: TeachListRole;
   shared: boolean;
   createdAt: string;
   /** Missing means a legacy row whose publication was not sent. */
@@ -210,6 +221,71 @@ export interface TeachCapabilities {
   canManageTeamBatches: boolean;
   isSystemAdmin: boolean;
   canPin: boolean;
+  role?: 'owner' | 'admin' | 'collaborator';
+  preset?: TeachCollaboratorPreset | null;
+  canViewGrades?: boolean;
+  canViewRoster?: boolean;
+  canViewCode?: boolean;
+  canExportAnswers?: boolean;
+  canVerify?: boolean;
+  canRejudgeRecords?: boolean;
+  canOperateRuntime?: boolean;
+  canEditContent?: boolean;
+  canManageCollaborators?: boolean;
+  canTransferOwner?: boolean;
+  canGenerateCopyShareCode?: boolean;
+  canGenerateCollabShareCode?: boolean;
+  canSelfRevoke?: boolean;
+}
+
+export interface EffectiveTeachCapabilities {
+  canDelete: boolean;
+  canShare: boolean;
+  canGrade: boolean;
+  canManageTeamBatches: boolean;
+  isSystemAdmin: boolean;
+  canPin: boolean;
+  role: 'owner' | 'admin' | 'collaborator';
+  preset: TeachCollaboratorPreset | null;
+  canViewGrades: boolean;
+  canViewRoster: boolean;
+  canViewCode: boolean;
+  canExportAnswers: boolean;
+  canVerify: boolean;
+  canRejudgeRecords: boolean;
+  canOperateRuntime: boolean;
+  canEditContent: boolean;
+  canManageCollaborators: boolean;
+  canTransferOwner: boolean;
+  canGenerateCopyShareCode: boolean;
+  canGenerateCollabShareCode: boolean;
+  canSelfRevoke: boolean;
+}
+
+export function effectiveTeachCapabilities(capabilities: TeachCapabilities | undefined): EffectiveTeachCapabilities {
+  return {
+    canDelete: capabilities?.canDelete ?? false,
+    canShare: capabilities?.canShare ?? false,
+    canGrade: capabilities?.canGrade ?? false,
+    canManageTeamBatches: capabilities?.canManageTeamBatches ?? false,
+    isSystemAdmin: capabilities?.isSystemAdmin ?? false,
+    canPin: capabilities?.canPin ?? false,
+    role: capabilities?.role ?? 'owner',
+    preset: capabilities?.preset ?? null,
+    canViewGrades: capabilities?.canViewGrades ?? true,
+    canViewRoster: capabilities?.canViewRoster ?? true,
+    canViewCode: capabilities?.canViewCode ?? true,
+    canExportAnswers: capabilities?.canExportAnswers ?? true,
+    canVerify: capabilities?.canVerify ?? true,
+    canRejudgeRecords: capabilities?.canRejudgeRecords ?? true,
+    canOperateRuntime: capabilities?.canOperateRuntime ?? true,
+    canEditContent: capabilities?.canEditContent ?? true,
+    canManageCollaborators: capabilities?.canManageCollaborators ?? true,
+    canTransferOwner: capabilities?.canTransferOwner ?? false,
+    canGenerateCopyShareCode: capabilities?.canGenerateCopyShareCode ?? true,
+    canGenerateCollabShareCode: capabilities?.canGenerateCollabShareCode ?? false,
+    canSelfRevoke: capabilities?.canSelfRevoke ?? false,
+  };
 }
 
 export interface TeachComposePayload {
@@ -338,7 +414,19 @@ const TEACH_STATUSES = ['upcoming', 'running', 'ended', 'open'] as const;
 const LIST_TYPES = ['all', 'practice', 'homework', 'exam', 'contest', 'quiz'] as const;
 const LIST_STATUSES = ['all', 'upcoming', 'running', 'ended', 'open'] as const;
 const AUDIENCE_MODES = ['all', 'groups', 'schools', 'redeem_only'] as const;
-const LIST_ROLES = ['owner', 'maintainer', 'admin'] as const;
+const LIST_ROLES = ['owner', 'admin', 'viewer', 'ta', 'verifier', 'manager', 'custom', 'maintainer'] as const;
+const ACCESS_ROLES = ['owner', 'admin', 'collaborator'] as const;
+
+export const TEACH_ROLE_LABEL: Record<TeachListRole, string> = {
+  owner: '所有者',
+  admin: '管理员',
+  viewer: '只读查看',
+  ta: '助教',
+  verifier: '验题人',
+  manager: '管理者',
+  custom: '协作者',
+  maintainer: '协作者',
+};
 const PARTICIPATION_MODES = ['individual', 'team'] as const;
 const ENTRY_MODES = ['open', 'client_required'] as const;
 const COPY_KINDS = ['contest', 'homework', 'practice', 'configured'] as const;
@@ -942,9 +1030,49 @@ function readStats(record: JsonRecord, key: string, parent: string): TeachStats 
   };
 }
 
+function readOptionalBoolean(record: JsonRecord, key: string, parent: string): boolean | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  return readBoolean(record, key, parent);
+}
+
+function readOptionalPreset(record: JsonRecord, key: string, parent: string): TeachCollaboratorPreset | null | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (value === null) return null;
+  if (!isTeachCollaboratorPreset(value)) invalid(join(parent, key));
+  return value;
+}
+
 function readCapabilities(record: JsonRecord, key: string, parent: string): TeachCapabilities {
   const path = join(parent, key);
   const source = readRecord(record, key, parent);
+  const role = Object.hasOwn(source, 'role') && source.role !== undefined
+    ? readUnion(source, 'role', path, ACCESS_ROLES)
+    : undefined;
+  const preset = readOptionalPreset(source, 'preset', path);
+  const optionalFlags: Partial<TeachCapabilities> = {
+    ...(role !== undefined ? { role } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+  };
+  const optionalBoolKeys = [
+    'canViewGrades',
+    'canViewRoster',
+    'canViewCode',
+    'canExportAnswers',
+    'canVerify',
+    'canRejudgeRecords',
+    'canOperateRuntime',
+    'canEditContent',
+    'canManageCollaborators',
+    'canTransferOwner',
+    'canGenerateCopyShareCode',
+    'canGenerateCollabShareCode',
+    'canSelfRevoke',
+  ] as const;
+  for (const flag of optionalBoolKeys) {
+    const parsed = readOptionalBoolean(source, flag, path);
+    if (parsed !== undefined) optionalFlags[flag] = parsed;
+  }
   return {
     canDelete: readBoolean(source, 'canDelete', path),
     canShare: readBoolean(source, 'canShare', path),
@@ -952,6 +1080,7 @@ function readCapabilities(record: JsonRecord, key: string, parent: string): Teac
     canManageTeamBatches: readBoolean(source, 'canManageTeamBatches', path),
     isSystemAdmin: readBoolean(source, 'isSystemAdmin', path),
     canPin: readBoolean(source, 'canPin', path),
+    ...optionalFlags,
   };
 }
 

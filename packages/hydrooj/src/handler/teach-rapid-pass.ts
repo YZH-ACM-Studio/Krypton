@@ -1,26 +1,30 @@
 import { parseRapidPassRule, type RapidPassRule } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { Context } from '../context';
-import { localizedErrorText, NotFoundError, PermissionError, ValidationError } from '../error';
+import { localizedErrorText, NotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { TYPE_CONTEST } from '../model/document';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
-import { assertTeachManage } from '../lib/teach-access';
+import { assertTeachCapability } from '../lib/teach-access';
 import { loadLegacyRapidPassEvidence, loadRapidPassEvidence, loadRapidPassPolicy, writeRapidPassPolicy } from '../lib/teach-rapid-pass';
 import { logger } from '../logger';
-import { PERM, PRIV } from '../model/builtin';
+import { PRIV } from '../model/builtin';
 import db from '../service/db';
 import { Handler, param, Types } from '../service/server';
 
 class TeachRapidPassHandler extends Handler {
-    async authorize(domainId: string, type: string, tid: ObjectId) {
+    async authorize(domainId: string, type: string, tid: ObjectId, capability: 'view_roster' | 'edit_content') {
         if (type !== 'homework' && type !== 'exam') throw new NotFoundError();
-        const doc = await assertTeachManage(domainId, this.user, type, tid);
+        const doc = await assertTeachCapability(
+            domainId,
+            this.user,
+            type,
+            tid,
+            capability,
+            capability === 'edit_content' ? '你没有修改速通分析设置的权限。' : '你没有查看本场速通分析的权限。',
+        );
         const purpose = doc.setConfig?.purpose ?? doc.rule;
         if (doc.docType !== TYPE_CONTEST || doc.participationMode === 'team' || (purpose !== 'homework' && purpose !== 'exam')) throw new NotFoundError();
-        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !this.user.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS)) {
-            throw new PermissionError(PERM.PERM_USERBIND_MANAGE_STUDENTS);
-        }
         return doc;
     }
 
@@ -37,7 +41,7 @@ class TeachRapidPassHandler extends Handler {
     @param('id', Types.ObjectId)
     async get(_args: unknown, type: string, tid: ObjectId) {
         const domainId = this.domain._id;
-        const doc = await this.authorize(domainId, type, tid);
+        const doc = await this.authorize(domainId, type, tid, 'view_roster');
         await this.respond(domainId, doc);
     }
 
@@ -46,7 +50,7 @@ class TeachRapidPassHandler extends Handler {
     async post(_args: unknown, type: string, tid: ObjectId) {
         const domainId = this.domain._id;
         const doc = await withContestEditBoundary(domainId, tid, async () => {
-            const current = await this.authorize(domainId, type, tid);
+            const current = await this.authorize(domainId, type, tid, 'edit_content');
             const body = this.request.body;
             const revision = body?.revision;
             if (!Number.isSafeInteger(revision) || revision < 0) throw new ValidationError('revision');

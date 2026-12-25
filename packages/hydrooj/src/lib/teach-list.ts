@@ -13,6 +13,7 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { TYPE_CONTEST, TYPE_TRAINING } from '../model/document';
+import type { TeachCollaboratorDoc } from '../model/teach-collaborator';
 import { problemSetAudienceOf } from './problem-set-audience';
 import { type TeachActor, teachRoleOf } from './teach-access';
 import { readSchoolShared } from './teach-fields';
@@ -28,6 +29,8 @@ export type TeachListScope = 'mine' | 'shared' | 'all';
 export type TeachListTypeFilter = 'all' | 'practice' | 'homework' | 'exam' | 'contest' | 'quiz';
 export type TeachListStatusFilter = 'all' | TeachStatus;
 
+export type TeachListRole = 'owner' | 'admin' | 'viewer' | 'ta' | 'verifier' | 'manager' | 'custom' | 'maintainer';
+
 export interface TeachListRow {
     type: TeachType;
     id: string;
@@ -42,7 +45,7 @@ export interface TeachListRow {
     drawCount: number | null;
     stageCount: number | null;
     participantCount: number;
-    role: 'owner' | 'maintainer' | 'admin';
+    role: TeachListRole;
     shared: boolean;
     createdAt: string;
     setPublication: 'draft' | 'published' | null;
@@ -85,6 +88,7 @@ export interface TeachListRowContext {
     participantCount: number;
     groupNames: ReadonlyMap<string, string>;
     schoolNames: ReadonlyMap<string, string>;
+    collaborator?: Pick<TeachCollaboratorDoc, 'active' | 'preset'> | null;
 }
 
 export interface TeachSharedRowContext {
@@ -377,7 +381,7 @@ export function teachListRow(doc: TeachContainerDoc, ctx: TeachListRowContext): 
         drawCount: facts.drawCount,
         stageCount: facts.stageCount,
         participantCount: readParticipantCount(ctx.participantCount),
-        role: teachRoleOf(ctx.actor, doc),
+        role: teachRoleOf(ctx.actor, doc, ctx.collaborator ?? null),
         shared: facts.sharedAt !== null,
         createdAt: facts.createdAt,
         setPublication: facts.setPublication,

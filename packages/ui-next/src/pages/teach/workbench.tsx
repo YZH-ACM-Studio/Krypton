@@ -33,12 +33,15 @@ import { postJson } from './api';
 import { teachSetTypeLabel } from './shared-preview-dialog';
 import { LegacySnapshotProvider, WorkbenchDirtyProvider, useWorkbenchDirty, useLegacySnapshot } from './settings-kit';
 import {
+  effectiveTeachCapabilities,
   formatTeachWindow,
   parseTeachWorkbenchPayload,
+  TEACH_ROLE_LABEL,
   TEACH_STATUS_LABEL,
   usesAcmScoring,
 } from './model';
-import type { TeachAudienceSummary, TeachWorkbenchPayload } from './model';
+import type { EffectiveTeachCapabilities, TeachAudienceSummary, TeachWorkbenchPayload } from './model';
+import { TeachCollaboratorsPanel } from './teach-collab-panel';
 
 const TAB_LABEL: Record<TeachTab, string> = {
   overview: '概况',
@@ -159,7 +162,28 @@ function StatusMark({ status }: { status: TeachStatus }) {
   );
 }
 
+function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): TeachTab[] {
+  return teachTabsFor(type).filter((tab) => {
+    if (tab === 'overview' || tab === 'problems') return true;
+    if (tab === 'students') return caps.canEditContent;
+    if (tab === 'settings') return caps.canEditContent || caps.canManageCollaborators || caps.canShare || caps.canDelete;
+    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
+    if (tab === 'records') return caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
+    if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
+    if (tab === 'advanced') return caps.canEditContent || caps.canManageCollaborators;
+    return true;
+  });
+}
+
 function SettingsTab(props: TeachTabProps) {
+  const caps = effectiveTeachCapabilities(props.payload.capabilities);
+  if (!caps.canEditContent) {
+    return (
+      <div className="flex max-w-3xl flex-col gap-6">
+        <TeachCollaboratorsPanel type={props.payload.container.type} id={props.payload.container.id} />
+      </div>
+    );
+  }
   if (props.payload.container.setPublication != null) return <SetSettingsTab payload={props.payload} onSaved={props.onSettingsSaved} />;
   const type = props.payload.container.type;
   if (type === 'homework') return <SettingsHomeworkTab {...props} />;
@@ -284,14 +308,21 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   };
   const { dirtyTabs } = useWorkbenchDirty();
   const container = payload.container;
-  const [tab, setTab] = useState<TeachTab>(() => tabFromLocation(container.type));
-  const tabRef = useRef(tab);
+  const caps = effectiveTeachCapabilities(payload.capabilities);
+  const allowedTabs = visibleTabsFor(container.type, caps);
+  const [tab, setTab] = useState<TeachTab>(() => {
+    const requested = tabFromLocation(container.type);
+    return allowedTabs.includes(requested) ? requested : 'overview';
+  });
+  const activeTab: TeachTab = allowedTabs.includes(tab) ? tab : 'overview';
+  const tabRef = useRef(activeTab);
   const dirtyRef = useRef(dirtyTabs);
   const switching = useRef(false);
-  tabRef.current = tab;
+  tabRef.current = activeTab;
   dirtyRef.current = dirtyTabs;
 
   async function chooseTab(next: TeachTab) {
+    if (!allowedTabs.includes(next)) return;
     const current = tabRef.current;
     if (next === current || switching.current) return;
     if (dirtyRef.current.has(current)) {
@@ -308,7 +339,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       }
       if (!discard || tabRef.current !== current) return;
     }
-    if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current) {
+    if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current && caps.canEditContent) {
       switching.current = true;
       setNavigationError('');
       try {
@@ -325,15 +356,39 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     setTab(next);
   }
 
-  const menuItems: MenuItem[] = [
-    { label: '复制为新题目集', href: domainPath(`/teach/new?copy=${container.type}:${container.id}`) },
-  ];
+  const handleSelfRevoke = async () => {
+    const confirmed = await confirmDialog('退出后将失去该题目集的协作权限，如需恢复须重新被邀请。', {
+      title: `退出「${container.title}」的协作？`,
+      confirmLabel: '退出协作',
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setNavigationError('');
+    try {
+      await postJson(`/teach/${container.type}/${container.id}/collaborators/revoke`, { selfRevoke: true }, '退出协作失败');
+      window.location.href = domainPath('/teach');
+    } catch (cause) {
+      setNavigationError(cause instanceof Error && cause.message ? cause.message : '退出协作失败');
+    }
+  };
+
+  const menuItems: MenuItem[] = [];
+  if (caps.canGenerateCopyShareCode) {
+    menuItems.push({ label: '复制为新题目集', href: domainPath(`/teach/new?copy=${container.type}:${container.id}`) });
+  }
   if (container.links.scoreboard !== null) {
     menuItems.push({ label: '查看排行榜', href: domainPath(container.links.scoreboard) });
+  }
+  if (caps.canSelfRevoke) {
+    menuItems.push({ label: '退出协作', danger: true, onSelect: () => { void handleSelfRevoke(); } });
   }
   const onNavigateTab = (next: TeachTab) => {
     void chooseTab(next);
   };
+  const roleBadgeLabel =
+    caps.role === 'collaborator'
+      ? (caps.preset ? TEACH_ROLE_LABEL[caps.preset] : '协作者')
+      : null;
 
   return (
     <Page width="wide">
@@ -349,6 +404,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         meta={(
           <>
             <Badge variant="outline">{teachSetTypeLabel(container.type, container.rule, container.setPurpose)}</Badge>
+            {roleBadgeLabel ? <Badge variant="soft" tone="info">{roleBadgeLabel}</Badge> : null}
             <StatusMark status={container.status} />
             <WorkbenchWindowLabel
               type={container.type}
@@ -368,30 +424,32 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
                 学生视角
               </a>
             </Button>
-            <Menu
-              label="更多"
-              trigger={(props) => (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  aria-label="更多"
-                  type="button"
-                  {...props}
-                >
-                  <MoreHorizontal />
-                </Button>
-              )}
-              items={menuItems}
-            />
+            {menuItems.length > 0 ? (
+              <Menu
+                label="更多"
+                trigger={(props) => (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    iconOnly
+                    aria-label="更多"
+                    type="button"
+                    {...props}
+                  >
+                    <MoreHorizontal />
+                  </Button>
+                )}
+                items={menuItems}
+              />
+            ) : null}
           </>
         )}
         tabs={(
           <PageTabs
             aria-label="题目集页签"
-            value={tab}
+            value={activeTab}
             onValueChange={onNavigateTab}
-            items={teachTabsFor(container.type).map((value) => ({
+            items={allowedTabs.map((value) => ({
               value,
               label: TAB_LABEL[value],
               count: value === 'problems' ? payload.paper.problems.length : undefined,
@@ -399,9 +457,20 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
           />
         )}
       />
-      {container.setPublication === 'draft' ? <DraftPublishAlert payload={payload} clock={clock} /> : null}
+      {caps.role === 'collaborator' && !caps.canEditContent ? (
+        <Alert tone="info">
+          {`当前以「${roleBadgeLabel ?? '协作者'}」身份查看此题目集（只读模式，不可修改设置、题单或删除题目集）。`}
+        </Alert>
+      ) : null}
+      {container.setPublication === 'draft' ? (
+        caps.canEditContent ? (
+          <DraftPublishAlert payload={payload} clock={clock} />
+        ) : (
+          <Alert tone="warning">该题目集当前处于草稿状态，尚未发布。</Alert>
+        )
+      ) : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
-      <WorkbenchTab tab={tab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} />
+      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} />
     </Page>
   );
 }
@@ -409,9 +478,10 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
 export function TeachWorkbenchPage() {
   const bootstrap = useBootstrap();
   const payload = parseTeachWorkbenchPayload(bootstrap.page.data);
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   return (
     <WorkbenchDirtyProvider>
-      <LegacySnapshotProvider type={payload.container.type} id={payload.container.id}>
+      <LegacySnapshotProvider type={payload.container.type} id={payload.container.id} enabled={caps.canEditContent}>
         <WorkbenchView payload={payload} generatedAt={bootstrap.generatedAt} />
       </LegacySnapshotProvider>
     </WorkbenchDirtyProvider>

@@ -1,4 +1,5 @@
 import { readStoredSetConfig } from '@hydrooj/common';
+import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
 import * as fsPromises from 'node:fs/promises';
@@ -3159,6 +3160,11 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             throw new ValidationError('pretest', null, localizedErrorText`本题目集未开放自测。`);
         }
         if (tid && this.staffSchoolContestView && !this.tsdoc?.attend) throw new ContestNotAttendedError(tid);
+        if (!this.virtualAttempt && tid && !pretest && this.tdoc) {
+            if (await isActiveTeachCollaboratorForContestDoc(this.pdoc.domainId, this.user._id, this.tdoc)) {
+                throw new ValidationError('tid', null, localizedErrorText`你是本场题目集的协作者，不能以正式学生身份提交本场，请使用验题通道试跑。`);
+            }
+        }
         await this.assertContestSubmissionContext(tid);
         if (this.tdoc?.setConfig) await assertSetCapability(this.tdoc, this.user, 'answer');
         const domainId = this.pdoc.domainId;

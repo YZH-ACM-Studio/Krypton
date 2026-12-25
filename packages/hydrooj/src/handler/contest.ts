@@ -51,7 +51,14 @@ import {
     loadHomeworkProblemKinds,
     maskHomeworkObjectiveScoreboard,
 } from '../lib/homework-objective-verdict';
-import { canManageTeachContainer } from '../lib/teach-access';
+import {
+    canDeleteTeachContainer,
+    canManageTeachContainer,
+    isActiveTeachCollaboratorForContestDoc,
+    resolveTeachCapabilitiesForContestDoc,
+    teachTypeForContestDoc,
+    type ResolvedTeachAccess,
+} from '../lib/teach-permissions';
 import { storedSetConfigOrNull } from '../lib/set-publication';
 import { canUseSetCapability } from '../lib/set-permissions';
 import { assertSetPreviewWindow } from '../lib/set-participation-access';
@@ -716,10 +723,17 @@ async function contestEditScopeGroups(
     return merged;
 }
 
-export function requireContestViewUnlessEditor(handler: { user: any; checkPerm(perm: bigint): void }, tdoc?: Tdoc) {
+export function requireContestViewUnlessEditor(
+    handler: { user: any; teachAccess?: ResolvedTeachAccess; checkPerm(perm: bigint): void },
+    tdoc?: Tdoc,
+) {
     const homework = tdoc && storedSetConfigOrNull(tdoc)?.purpose === 'homework';
-    if (handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || handler.user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST)
-        || (tdoc && handler.user.own(tdoc))) {
+    if (
+        handler.teachAccess?.canView ||
+        handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) ||
+        handler.user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST) ||
+        (tdoc && handler.user.own(tdoc))
+    ) {
         return;
     }
     handler.checkPerm(homework ? PERM.PERM_VIEW_HOMEWORK : PERM.PERM_VIEW_CONTEST);
@@ -735,6 +749,7 @@ export function canBrowseAssignRestrictedContests(actor: { hasPerm(...perm: bigi
 
 export async function hideAssignRestrictedContest(domainId: string, tdoc: Tdoc, actor: any) {
     if (await decideContainerVisibility(domainId, tdoc, actor) === 'bypass') return;
+    if (await isActiveTeachCollaboratorForContestDoc(domainId, actor._id, tdoc)) return;
     if (actor.own(tdoc) || actor.hasPerm(PERM.PERM_EDIT_CONTEST) || actor.hasPerm(PERM.PERM_VIEW_HIDDEN_CONTEST)) return;
     if (!tdoc.assign?.length) return;
     const groups = await user.listGroup(domainId, actor._id);
@@ -745,6 +760,7 @@ export async function hideAssignRestrictedContest(domainId: string, tdoc: Tdoc, 
 
 export async function assertHomeworkAccessOrHide(domainId: string, tdoc: Tdoc, actor: any) {
     if (await decideContainerVisibility(domainId, tdoc, actor) === 'bypass') return;
+    if (await isActiveTeachCollaboratorForContestDoc(domainId, actor._id, tdoc)) return;
     try {
         await assertHomeworkAccess(domainId, tdoc, actor);
     } catch (error) {
@@ -764,8 +780,11 @@ function serializedContestEdit(_target: unknown, _key: string, descriptor: Prope
         return await withContestEditBoundary(domainId, tid, (waited) => withContestTeamBoundary(domainId, tid, async () => {
             if (waited || storedSetConfigOrNull(this.tdoc)) this.tdoc = await contest.get(domainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
-            if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
-            else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
+            const editAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
+            if (!editAccess.canEditContent) {
+                if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+                else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
+            }
             return await original.apply(this, args);
         }));
     };
@@ -1057,6 +1076,7 @@ function resolveRouteTidIfPresent(handler: Pick<Handler, 'request' | 'args'>, ti
 export class ContestDetailBaseHandler extends Handler {
     tdoc?: Tdoc;
     tsdoc?: any;
+    teachAccess?: ResolvedTeachAccess;
     /** School-scope viewer who is not a student of this contest. View only. */
     staffSchoolContestView = false;
     /** Browser GET of a running client-required contest: locked workspace, no problems. */
@@ -1082,7 +1102,13 @@ export class ContestDetailBaseHandler extends Handler {
             contest.getStatus(authoritativeDomainId, tid, this.user._id),
         ]);
         if (!this.tdoc) throw new ContestNotFoundError(authoritativeDomainId, tid);
-        const contestManager = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const teachAccess = await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, this.tdoc);
+        this.teachAccess = teachAccess;
+        const contestManager =
+            teachAccess.canView ||
+            this.user.own(this.tdoc) ||
+            this.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+            this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         contest.requirePublishedForStudent(this.tdoc, contestManager);
         if (this instanceof ContestDetailHandler && this.request.method === 'get') assertSetPreviewWindow(this.tdoc, contestManager);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
@@ -1106,7 +1132,11 @@ export class ContestDetailBaseHandler extends Handler {
             // preview mode (DESIGN §11.3). Preview mode is signaled to the UI
             // via `this.response.body.previewMode` so the frontend can show a
             // banner; that gets set by the concrete handler that needs it.
-            const isAdminBypass = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+            const isAdminBypass =
+                teachAccess.canView ||
+                this.user.own(this.tdoc, true) ||
+                this.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+                this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
             if (!isAdminBypass) {
                 // The client-required gate (must enter through the locked-down Vigil
                 // client) protects exam integrity only WHILE the contest is running.
@@ -1175,7 +1205,11 @@ export class ContestDetailBaseHandler extends Handler {
     }
 
     protected canManageLoadedContest() {
-        return !!(this.tdoc && (this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST)));
+        if (!this.tdoc) return false;
+        if (this.teachAccess) {
+            return this.teachAccess.role === 'owner' || this.teachAccess.role === 'admin' || this.teachAccess.canEditContent || this.teachAccess.canOperateRuntime;
+        }
+        return !!(this.user.own(this.tdoc, true) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM));
     }
 
     protected async studentVisibleProblemPids() {
@@ -1407,13 +1441,16 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
     async postAttend(_domainId: string, tid: ObjectId, code = '', unrank = false) {
         const authoritativeDomainId = this.authoritativeDomainId();
         const homework = storedSetConfigOrNull(this.tdoc)?.purpose === 'homework';
+        if (await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)) {
+            throw new ValidationError('attend', null, localizedErrorText`你是本场题目集的协作者，不能以正式学生身份报名本场。`);
+        }
         this.checkPerm(homework ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST);
         if (contest.isDone(this.tdoc)) throw new ContestNotLiveError(tid);
         if (this.tdoc._code && code !== this.tdoc._code) throw new InvalidTokenError(localizedErrorText`Contest Invitation`, code);
         const roster = readUnrankRoster(this.tdoc);
         if (roster.kind !== 'locked' && unrank) assertIndividualContestUnrankAllowed(unrankRosterRule(this.tdoc), contest.getParticipationMode(this.tdoc));
         const decidedUnrank = resolveAttendUnrank(roster, this.user._id, unrank);
-        const attendBypass = this.user.own(this.tdoc)
+        const attendBypass = this.user.own(this.tdoc, true)
             || this.user.hasPerm(homework ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         if (homework) await assertHomeworkAccessOrHide(authoritativeDomainId, this.tdoc, this.user);
         else if (!attendBypass && !(await contest.studentRecordHitsContestScope(authoritativeDomainId, this.user._id, this.tdoc))) {
@@ -1448,7 +1485,7 @@ export class ContestPrintHandler extends ContestDetailBaseHandler {
     async prepare(_args: { domainId?: string }, tid: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
         if (!this.tdoc?.allowPrint) throw new NotFoundError();
-        if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !this.tsdoc?.attend) {
+        if (!this.teachAccess?.canOperateRuntime && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !this.tsdoc?.attend) {
             throw new ContestNotAttendedError(authoritativeDomainId, tid);
         }
     }
@@ -1502,7 +1539,7 @@ export class ContestPrintHandler extends ContestDetailBaseHandler {
     @param('tid', Types.ObjectId)
     async postGetPrintTask(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
-        const isContestAdmin = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+        const isContestAdmin = Boolean(this.teachAccess?.canOperateRuntime) || this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
         const tasks = await contest
             .getMultiPrintTask(authoritativeDomainId, tid, isContestAdmin ? {} : { owner: this.user._id })
             .project({ _id: 1, title: 1, owner: 1, status: 1 })
@@ -1516,7 +1553,7 @@ export class ContestPrintHandler extends ContestDetailBaseHandler {
     @param('tid', Types.ObjectId)
     async postAllocatePrintTask(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
-        if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+        if (!this.teachAccess?.canOperateRuntime && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             throw new PermissionError(PERM.PERM_EDIT_CONTEST);
         }
         const task = await contest.allocatePrintTask(authoritativeDomainId, tid);
@@ -1529,7 +1566,7 @@ export class ContestPrintHandler extends ContestDetailBaseHandler {
     @param('status', Types.Range(['printed', 'pending']))
     async postUpdatePrintTask(_domainId: string, tid: ObjectId, taskId: ObjectId, status: 'printed' | 'pending') {
         const authoritativeDomainId = this.authoritativeDomainId();
-        if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+        if (!this.teachAccess?.canOperateRuntime && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             throw new PermissionError(PERM.PERM_EDIT_CONTEST);
         }
         await contest.updatePrintTask(authoritativeDomainId, tid, taskId, {
@@ -1804,8 +1841,11 @@ export class ContestEditHandler extends Handler {
                 throw new ContestNotFoundError(authoritativeDomainId, tid);
             }
             await hideAssignRestrictedContest(authoritativeDomainId, this.tdoc, this.user);
-            if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
-            else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
+            const access = await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, this.tdoc);
+            if (!access.canEditContent) {
+                if (this.user.own(this.tdoc, true)) this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
+                else this.checkPerm(PERM.PERM_EDIT_CONTEST);
+            }
         } else this.checkPerm(PERM.PERM_CREATE_CONTEST);
     }
 
@@ -2002,7 +2042,7 @@ export class ContestEditHandler extends Handler {
         hidden = false,
         lock: number = null,
         contestDuration: number = null,
-        maintainer: number[] = [],
+        _maintainer: number[] = [],
         allowViewCode = false,
         allowPrint = false,
         keepScoreboardHidden = false,
@@ -2521,7 +2561,7 @@ export class ContestEditHandler extends Handler {
             autoHide,
             autoHidePendingPids: [],
             autoHideProblemPids: autoHide && autoHideActive ? pids : [],
-            ...(!setConfig ? { hidden, maintainer, langs, lockAt, allowViewCode, allowPrint, keepScoreboardHidden } : {}),
+            ...(!setConfig ? { hidden, langs, lockAt, allowViewCode, allowPrint, keepScoreboardHidden } : {}),
             ...(lockBoundaryChanged ? { unlocked: false } : {}),
             ...(statusRecalcToken ? { statusRecalcToken } : {}),
             ...(!setConfig && rule === 'exam' ? { examShowVerdict: examShowVerdict !== false } : {}),
@@ -2651,7 +2691,9 @@ export class ContestEditHandler extends Handler {
     @serializedContestEdit
     async postDelete(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = String(this.domain?._id);
-        if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+        if (!canDeleteTeachContainer(this.user, teachTypeForContestDoc(this.tdoc), this.tdoc)) {
+            throw new PermissionError(PERM.PERM_EDIT_CONTEST);
+        }
 
         // ── Krypton: block delete while Vigil client sessions are active ─
         //
@@ -2736,7 +2778,8 @@ export class ContestManagementBaseHandler extends ContestDetailBaseHandler {
     }
 
     async prepare() {
-        if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+        const access = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(this.authoritativeDomainId(), this.user, this.tdoc));
+        if (!access.canOperateRuntime) this.checkPerm(PERM.PERM_EDIT_CONTEST);
     }
 }
 
@@ -2747,13 +2790,20 @@ export class ContestCodeHandler extends Handler {
         const authoritativeDomainId = String(this.domain?._id);
         await this.limitRate('contest_code', 60, 10);
         const tdoc = await contest.get(authoritativeDomainId, tid);
-        contest.requirePublishedForStudent(tdoc, this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM));
+        const access = await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, tdoc);
+        const hasScopedCodeAccess = access.canViewCode;
+        contest.requirePublishedForStudent(
+            tdoc,
+            hasScopedCodeAccess || this.user.own(tdoc, true) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+        );
         if (!storedRuleAllows(tdoc, 'download')) {
             throw new ContestNotFoundError(authoritativeDomainId, tid);
         }
-        if (tdoc.rule === 'homework') await assertHomeworkAccessOrHide(authoritativeDomainId, tdoc, this.user);
-        else await hideAssignRestrictedContest(authoritativeDomainId, tdoc, this.user);
-        if (!this.user.own(tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+        if (!hasScopedCodeAccess) {
+            if (tdoc.rule === 'homework') await assertHomeworkAccessOrHide(authoritativeDomainId, tdoc, this.user);
+            else await hideAssignRestrictedContest(authoritativeDomainId, tdoc, this.user);
+        }
+        if (!hasScopedCodeAccess && !this.user.own(tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
             const vg = (global as any).Hydro?.model?.vigilguard;
             if (vg?.effectiveContestAccess) {
                 const sid = vg.clientSessionKeyFromSession
@@ -2770,13 +2820,13 @@ export class ContestCodeHandler extends Handler {
                   status,
               }))
             : (await contest.getAndListStatus(authoritativeDomainId, tid))[1].map((status) => ({ identity: `U${status.uid}`, status }));
-        if (!this.user.own(tdoc)) {
+        if (!hasScopedCodeAccess && !this.user.own(tdoc, true)) {
             if (!this.user.hasPriv(PRIV.PRIV_READ_RECORD_CODE)) {
                 this.checkPerm(PERM.PERM_READ_RECORD_CODE);
             }
             if (!contest.isDone(tdoc)) throw new ContestNotEndedError(authoritativeDomainId, tid);
         }
-        if (!(await contest.canShowRecordForUser.call(this, tdoc as any, true))) {
+        if (!hasScopedCodeAccess && !(await contest.canShowRecordForUser.call(this, tdoc as any, true))) {
             throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
         }
         const rnames: Record<string, string> = {};
@@ -3219,7 +3269,11 @@ export class ContestManagementHandler extends ContestManagementBaseHandler {
             const tid = this.tdoc.docId;
             this.tdoc = await contest.get(domainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
-            if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+            const scoreAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
+            if (!scoreAccess.canEditContent) {
+                if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+                else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
+            }
             return this.persistContestProblemScores(pids, score);
         });
     }
@@ -3345,7 +3399,7 @@ export class ContestFileDownloadHandler extends ContestDetailBaseHandler {
         }
         const published = type === 'private' ? this.tdoc.privateFiles : this.tdoc.files;
         if (!(published || []).some((file) => file.name === filename)) throw localizeError(new NotFoundError(filename), 'Resource {0} not found.', filename);
-        if (type === 'private' && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+        if (type === 'private' && !this.teachAccess?.canView && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             if (!this.tsdoc?.attend) throw new ContestNotAttendedError(authoritativeDomainId, tid);
             if (!contest.isOngoing(this.tdoc) && !contest.isDone(this.tdoc)) throw new ContestNotLiveError(authoritativeDomainId, tid);
             if (!storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt) {
@@ -3726,7 +3780,12 @@ export class ContestScoreboardHandler extends ContestDetailBaseHandler {
         if (!storedRuleAllows(this.tdoc, 'scoreboard')) {
             throw new ContestNotFoundError(authoritativeDomainId, tid);
         }
-        if (!this.user.own(this.tdoc)) {
+        if (
+            !this.teachAccess?.canViewGrades &&
+            !this.user.own(this.tdoc) &&
+            !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) &&
+            !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+        ) {
             if (!(await contest.canShowScoreboardForUser.call(this, this.tdoc, true))) throw new ContestScoreboardHiddenError(tid);
             if (contest.isNotStarted(this.tdoc)) throw new ContestNotLiveError(authoritativeDomainId, tid);
         }
@@ -3755,7 +3814,8 @@ export class ContestScoreboardHandler extends ContestDetailBaseHandler {
         const display = view.display as unknown as (this: ContestScoreboardHandler, args: Record<string, unknown>) => Promise<void>;
         await display.call(this, args);
         if (this.response.body && typeof this.response.body === 'object' && !Buffer.isBuffer(this.response.body)) {
-            const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+            const access = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(this.authoritativeDomainId(), this.user, this.tdoc));
+            const canManageContest = access.canOperateRuntime || access.canEditContent;
             this.response.body.canManageContest = canManageContest;
             this.response.body.canUnlockScoreboard = Boolean(
                 canManageContest && contest.isDone(this.tdoc) && this.tdoc.lockAt && !this.tdoc.unlocked,
@@ -3766,7 +3826,8 @@ export class ContestScoreboardHandler extends ContestDetailBaseHandler {
     @param('tid', Types.ObjectId)
     async postUnlock(_domainId: string, tid: ObjectId) {
         const authoritativeDomainId = this.authoritativeDomainId();
-        if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
+        const access = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, this.tdoc));
+        if (!access.canOperateRuntime && !access.canEditContent) this.checkPerm(PERM.PERM_EDIT_CONTEST);
         if (!contest.isDone(this.tdoc)) throw new ContestNotEndedError(authoritativeDomainId, tid);
         await contest.unlockScoreboard(authoritativeDomainId, tid);
         this.back();
@@ -3861,7 +3922,11 @@ export async function apply(ctx: Context) {
             { tdoc: 'tdoc', groups: 'groups', realtime: Types.Boolean },
             {
                 async display({ realtime, tdoc }) {
-                    const canViewHiddenScoreboard = this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
+                    const boardAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+                    const canViewHiddenScoreboard =
+                        boardAccess.canViewGrades ||
+                        this.user.own(tdoc, true) ||
+                        this.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
                     if (realtime && !canViewHiddenScoreboard) this.checkPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
                     const scoreboardLocked = contest.isLocked(this.tdoc);
                     const lockView = scoreboardLockView({
@@ -3873,13 +3938,16 @@ export async function apply(ctx: Context) {
                     });
                     const config: ScoreboardConfig = {
                         isExport: false,
-                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
+                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO) || boardAccess.canViewRoster,
                         showSelfResults: true,
                         ...(lockView.revealLocked ? { revealLocked: true } : {}),
                         ...(lockView.lockAtActive && this.tdoc.lockAt ? { lockAt: this.tdoc.lockAt } : {}),
                     };
                     const [boardDoc, loadedRows, udict, pdict] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, config);
-                    const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
+                    const rows = concealHomeworkObjectiveFromStudent(
+                        tdoc,
+                        boardAccess.canViewGrades || canManageTeachContainer(this.user, 'homework', tdoc),
+                    )
                         ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
                         : loadedRows;
                     const studentTdoc = { ...boardDoc };
@@ -3887,13 +3955,15 @@ export async function apply(ctx: Context) {
 
                     const page_name = tdoc.rule === 'homework' ? 'homework_scoreboard' : 'contest_scoreboard';
                     const availableViews = scoreboard.getAvailableViews(tdoc.rule, this);
-                    // 学号 / 姓名 / userbind 用户组只给这场的管理者。普通参赛者拿不到任何他人班级或身份字典。
-                    let canSeeStudents = false;
-                    try {
-                        canSeeStudents = canManageWorkspaceContainer(this.user, tdoc);
-                    } catch (error) {
-                        if (!(error instanceof TypeError) || error.message !== 'teach_rule_unsupported') throw error;
-                        canSeeStudents = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+                    // 学号 / 姓名 / userbind 用户组只给具备本场 view_roster 能力的管理者与协作者。普通参赛者拿不到任何他人班级或身份字典。
+                    let canSeeStudents = boardAccess.canViewRoster;
+                    if (!canSeeStudents) {
+                        try {
+                            canSeeStudents = canManageWorkspaceContainer(this.user, tdoc);
+                        } catch (error) {
+                            if (!(error instanceof TypeError) || error.message !== 'teach_rule_unsupported') throw error;
+                            canSeeStudents = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+                        }
                     }
                     let studentDict: Record<string, { studentId: string; realName: string; groupIds: string[] }> = {};
                     let scoreboardGroups: GroupRefView[] = [];
@@ -3950,7 +4020,7 @@ export async function apply(ctx: Context) {
                         }
                     }
                     const scoreboardExportCapabilities = getScoreboardExportCapabilities({
-                        ownsContest: this.user.own(tdoc),
+                        ownsContest: boardAccess.canViewGrades || this.user.own(tdoc, true),
                         canEditContest: this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
                         isSystemAdmin: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
                         hasPrivateIdentityData: Object.keys(studentDict).length > 0,
@@ -3985,10 +4055,11 @@ export async function apply(ctx: Context) {
             { tdoc: 'tdoc' },
             {
                 async display({ tdoc }) {
-                    if (storedSetConfigOrNull(tdoc) && !canManageWorkspaceContainer(this.user, tdoc)) {
+                    const ghostAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+                    if (storedSetConfigOrNull(tdoc) && !ghostAccess.canViewGrades && !canManageWorkspaceContainer(this.user, tdoc)) {
                         throw localizeError(new NotFoundError('View ghost not found'), 'View {0} not found', 'ghost');
                     }
-                    if (contest.isLocked(tdoc) && !this.user.own(tdoc)) {
+                    if (contest.isLocked(tdoc) && !ghostAccess.canViewGrades && !this.user.own(tdoc, true)) {
                         this.checkPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
                     }
                     if (tdoc.rule === 'exam' && readExamPaperQuotas(tdoc.examPaperQuotas) !== null) {
@@ -3996,7 +4067,7 @@ export async function apply(ctx: Context) {
                     }
                     const concealHomeworkObjective = concealHomeworkObjectiveFromStudent(
                         tdoc,
-                        canManageTeachContainer(this.user, 'homework', tdoc),
+                        ghostAccess.canViewGrades || canManageTeachContainer(this.user, 'homework', tdoc),
                     );
                     const homeworkKinds = concealHomeworkObjective ? await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids) : null;
                     if (contest.getParticipationMode(tdoc) === 'team') {

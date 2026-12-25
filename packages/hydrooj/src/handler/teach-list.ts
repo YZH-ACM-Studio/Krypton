@@ -4,7 +4,13 @@ import { TEACH_TYPES, teachPath, teachTypeOfContestRule, type TeachType } from '
 import { Logger } from '@hydrooj/utils';
 import { localizeError, localizedErrorText, type LocalizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
-import { canCreateTeachType, type TeachActor } from '../lib/teach-access';
+import {
+    canCreateTeachType,
+    resolveTeachCapabilitiesSync,
+    teachRoleOf,
+    type TeachActor,
+} from '../lib/teach-access';
+import * as teachCollaborator from '../model/teach-collaborator';
 import { resolveStaffSchoolScope, type StaffScopeActor } from '../lib/staff-school-scope';
 import {
     TEACH_LIST_PAGE_SIZE,
@@ -110,8 +116,8 @@ function canSeeAllTeach(actor: TeachActor): boolean {
         || actor.hasPerm(PERM.PERM_EDIT_TRAINING);
 }
 
-function canOpenTeachList(actor: TeachActor): boolean {
-    return canSeeAllTeach(actor) || TEACH_TYPES.some((type) => canCreateTeachType(actor, type));
+function canOpenTeachList(actor: TeachActor, hasTeachCollaboration = false): boolean {
+    return canSeeAllTeach(actor) || hasTeachCollaboration || TEACH_TYPES.some((type) => canCreateTeachType(actor, type));
 }
 
 function canCreateMap(actor: TeachActor): Record<TeachType, boolean> {
@@ -194,9 +200,11 @@ function staffActorOf(actor: TeachActor): StaffScopeActor {
     };
 }
 
-function scopeClause(scope: TeachListScope, uid: number): Record<string, unknown> {
-    // Contest mine includes maintainers. Practice mine is owner-only and does not use this clause.
-    if (scope === 'mine') return { $or: [{ owner: uid }, { maintainer: uid }] };
+function scopeClause(scope: TeachListScope, uid: number, collabContestIds: readonly ObjectId[] = []): Record<string, unknown> {
+    if (scope === 'mine') {
+        if (!collabContestIds.length) return { owner: uid };
+        return { $or: [{ owner: uid }, { docId: { $in: [...collabContestIds] } }] };
+    }
     if (scope === 'shared') return { owner: { $ne: uid }, 'schoolShared.sharedAt': { $exists: true } };
     return {};
 }
@@ -211,12 +219,13 @@ function contestFilter(
     allowContestPurpose: boolean,
     type: TeachListTypeFilter,
     sharedSchoolScope: readonly ObjectId[] | null,
+    collabContestIds: readonly ObjectId[] = [],
 ): Filter<Tdoc> | null {
     if (!rules.length || status === 'open' || type === 'practice') return null;
     const choices: Record<string, unknown>[] = [{ rule: { $in: rules.filter((rule) => rule !== 'contest') } }];
     if (rules.includes('contest')) choices.push({ rule: 'contest', 'setConfig.purpose': 'contest' });
     return {
-        ...scopeClause(scope, uid),
+        ...scopeClause(scope, uid, collabContestIds),
         ...titleClause(q),
         $and: [
             windowClause(status, now),
@@ -235,10 +244,17 @@ function practiceFilter(
     q: string,
     include: boolean,
     sharedSchoolScope: readonly ObjectId[] | null,
+    collabPracticeIds: readonly ObjectId[] = [],
 ): Filter<TrainingDoc> | null {
     if (!include || (status !== 'all' && status !== 'open')) return null;
     const filter: Record<string, unknown> = { ...titleClause(q) };
-    if (scope === 'mine') filter.owner = uid;
+    if (scope === 'mine') {
+        if (collabPracticeIds.length) {
+            filter.$or = [{ owner: uid }, { docId: { $in: [...collabPracticeIds] } }];
+        } else {
+            filter.owner = uid;
+        }
+    }
     if (scope === 'shared') {
         filter.owner = { $ne: uid };
         filter['schoolShared.sharedAt'] = { $exists: true };
@@ -345,13 +361,18 @@ class TeachListHandler extends Handler {
         const q = readQueryText(args.q);
         const page = readPage(args.page);
         const actor = this.user;
-        if (!canOpenTeachList(actor)) throw localizeError(new PermissionError(), '你不能查看题目集。');
-        if (scope === 'all' && !canSeeAllTeach(actor)) throw localizeError(new PermissionError(), '你不能查看全部题目集。');
-
         const domainId = String(this.domain?._id ?? '');
         if (!domainId) invalid('domainId', localizedErrorText`域无效。`);
         const uid = actor._id;
         if (typeof uid !== 'number' || !Number.isSafeInteger(uid)) invalid('uid', localizedErrorText`用户无效。`);
+        const [collabContestIds, collabPracticeIds] = await Promise.all([
+            teachCollaborator.listActiveDocIdsForUser(domainId, uid, teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST),
+            teachCollaborator.listActiveDocIdsForUser(domainId, uid, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING),
+        ]);
+        const hasTeachCollaboration = collabContestIds.length > 0 || collabPracticeIds.length > 0;
+        if (!canOpenTeachList(actor, hasTeachCollaboration)) throw localizeError(new PermissionError(), '你不能查看题目集。');
+        if (scope === 'all' && !canSeeAllTeach(actor)) throw localizeError(new PermissionError(), '你不能查看全部题目集。');
+
         const now = new Date();
         const visibleRules = rulesForContestTypes(contestTypesFor(scope, actor));
         const allowContestPurpose = scope !== 'shared' || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
@@ -366,7 +387,7 @@ class TeachListHandler extends Handler {
                     invalid('status', localizedErrorText`首页题目集视图仅支持进行中或即将开始状态。`);
                 }
                 const homeLimit = readHomeLimit(args.limit);
-                const baseFilter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
+                const baseFilter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope, collabContestIds);
                 const filter: Filter<Tdoc> | null =
                     baseFilter && status === 'upcoming'
                         ? ({
@@ -399,10 +420,18 @@ class TeachListHandler extends Handler {
             }
             if (args.view !== 'calendar') invalid('view', localizedErrorText`题目集视图无效。`);
             const { from, to } = calendarRange(args, domainId, uid);
-            const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
+            const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope, collabContestIds);
             const docs = filter ? await contest.getMulti(domainId, {
                 $and: [filter, { beginAt: { $lt: to }, endAt: { $gt: from } }],
             }).sort({ beginAt: 1, docId: 1 }).toArray() : [];
+            const calendarCollabMap = docs.length
+                ? await teachCollaborator.listActiveForUserAndContainers(
+                    domainId,
+                    teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST,
+                    docs.map((doc) => doc.docId),
+                    uid,
+                )
+                : new Map<string, teachCollaborator.TeachCollaboratorDoc>();
             this.response.body = {
                 view: 'calendar',
                 from: from.toISOString(),
@@ -411,21 +440,30 @@ class TeachListHandler extends Handler {
                     const containerType = teachTypeOfContestRule(doc.rule);
                     const id = doc.docId.toHexString();
                     const href = scope === 'shared' ? `/teach/new?copy=${containerType}:${id}` : teachPath(containerType, id);
+                    const collab = calendarCollabMap.get(id) ?? null;
+                    const access = resolveTeachCapabilitiesSync(actor, containerType, doc, collab);
+                    const teacherAction =
+                        scope === 'shared'
+                            ? 'copy'
+                            : access.canEditContent || access.canOperateRuntime || access.canGrade
+                                ? 'manage'
+                                : 'view';
                     return {
                         ...serializeContestRow({ tdoc: doc, tsdoc: null, href, draftCount: null, now }),
-                        teacherAction: scope === 'shared' ? 'copy' : 'manage',
+                        teacherAction,
+                        role: teachRoleOf(actor, doc, collab),
                     };
                 }),
             };
             return;
         }
         const showPractice = practiceVisible(scope, actor);
-        const countPractice = practiceFilter(scope, uid, status, q, showPractice, sharedSchoolScope);
+        const countPractice = practiceFilter(scope, uid, status, q, showPractice, sharedSchoolScope, collabPracticeIds);
         const [practiceTotal, homeworkTotal, examTotal, contestTotal] = await Promise.all([
             countPractices(domainId, countPractice),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'homework', sharedSchoolScope)),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'exam', sharedSchoolScope)),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'contest', sharedSchoolScope)),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'homework', sharedSchoolScope, collabContestIds)),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'exam', sharedSchoolScope, collabContestIds)),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'contest', sharedSchoolScope, collabContestIds)),
         ]);
         const typeCounts = {
             all: practiceTotal + homeworkTotal + examTotal + contestTotal,
@@ -438,8 +476,8 @@ class TeachListHandler extends Handler {
         const pageCount = Math.max(1, Math.ceil(total / TEACH_LIST_PAGE_SIZE));
         // The newest K rows overall sit inside the newest K of each collection.
         const limit = Math.min(page * TEACH_LIST_PAGE_SIZE, total);
-        const listContest = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
-        const listPractice = practiceFilter(scope, uid, status, q, showPractice && (type === 'all' || type === 'practice'), sharedSchoolScope);
+        const listContest = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope, collabContestIds);
+        const listPractice = practiceFilter(scope, uid, status, q, showPractice && (type === 'all' || type === 'practice'), sharedSchoolScope, collabPracticeIds);
         const [contestDocs, practiceDocs] = limit === 0
             ? [[], []] as [Tdoc[], TrainingDoc[]]
             : await Promise.all([
@@ -504,15 +542,42 @@ class TeachListHandler extends Handler {
         docs: ReadonlyArray<Tdoc | TrainingDoc>,
     ): Promise<TeachListRow[]> {
         if (!docs.length) return [];
-        const directories = await loadDirectories(domainId);
-        const counts = await Promise.all(docs.map((doc) => participantCount(domainId, doc)));
-        return docs.map((doc, index) => teachListRow(doc, {
-            actor,
-            now,
-            participantCount: counts[index],
-            groupNames: directories.groupNames,
-            schoolNames: directories.schoolNames,
-        }));
+        const contestIds = docs
+            .filter((doc): doc is Tdoc => doc.docType === document.TYPE_CONTEST && doc.docId instanceof ObjectId)
+            .map((doc) => doc.docId);
+        const practiceIds = docs
+            .filter((doc): doc is TrainingDoc => doc.docType === document.TYPE_TRAINING && doc.docId instanceof ObjectId)
+            .map((doc) => doc.docId);
+        const [directories, counts, contestCollabs, practiceCollabs] = await Promise.all([
+            loadDirectories(domainId),
+            Promise.all(docs.map((doc) => participantCount(domainId, doc))),
+            teachCollaborator.listActiveForUserAndContainers(
+                domainId,
+                teachCollaborator.TEACH_COLLAB_DOC_TYPE_CONTEST,
+                contestIds,
+                actor._id,
+            ),
+            teachCollaborator.listActiveForUserAndContainers(
+                domainId,
+                teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING,
+                practiceIds,
+                actor._id,
+            ),
+        ]);
+        return docs.map((doc, index) => {
+            const key = doc.docId instanceof ObjectId ? doc.docId.toHexString() : '';
+            const collaborator = doc.docType === document.TYPE_TRAINING
+                ? (practiceCollabs.get(key) ?? null)
+                : (contestCollabs.get(key) ?? null);
+            return teachListRow(doc, {
+                actor,
+                now,
+                participantCount: counts[index],
+                groupNames: directories.groupNames,
+                schoolNames: directories.schoolNames,
+                collaborator,
+            });
+        });
     }
 }
 

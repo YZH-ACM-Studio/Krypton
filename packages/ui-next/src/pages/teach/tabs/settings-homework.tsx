@@ -22,7 +22,6 @@ import {
 } from '../legacy-forms';
 import { TEACH_TYPE_NOUN, type TeachWorkbenchPayload } from '../model';
 import {
-  CollaboratorsPanel,
   countChangedKeys,
   DangerPanel,
   SaveBar,
@@ -31,6 +30,7 @@ import {
   useLegacySnapshot,
   useWorkbenchDirty,
 } from '../settings-kit';
+import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 import { DeadlineModeField, SetAdvancedSettings } from './set-advanced-settings';
 
 const LOADING = '正在读取设置。';
@@ -638,13 +638,11 @@ export function SettingsHomeworkTab({
               </div>
             </Panel>
           ) : null}
-          {draft ? (
-            <CollaboratorsPanel
-              noun={HOMEWORK_NOUN}
-              value={draft.maintainer}
-              onChange={(maintainer) => commit((current) => ({ ...current, maintainer: [...maintainer] }))}
-            />
-          ) : null}
+          <TeachCollaboratorsPanel
+            type="homework"
+            id={payload.container.id}
+            noun={HOMEWORK_NOUN}
+          />
           <SharePanel type="homework" id={payload.container.id} canShare={payload.capabilities.canShare} />
           <DangerPanel
             type="homework"

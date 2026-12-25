@@ -15,23 +15,24 @@ import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presente
 import { ContestBalloonPage, ContestClarificationPage, ContestManagePage, ContestPrintPage, ContestUserPage } from '@/pages/contest-manage';
 import { ContestTeamsPage } from '@/pages/contest-teams';
 import { ContestManagementContext, type ContestTool } from '@/pages/contest-management-context';
-import type { TeachWorkbenchPayload } from '../model';
+import { effectiveTeachCapabilities, type TeachWorkbenchPayload } from '../model';
 import { useWorkbenchDirty } from '../settings-kit';
 
 interface ToolItem { value: ContestTool; label: string; icon: typeof Users; endpoint: string }
 
 function toolsFor(payload: TeachWorkbenchPayload): ToolItem[] {
   const links = payload.container.links;
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   const items: Array<ToolItem | null> = [
-    links.users ? { value: 'users', label: '参赛选手', icon: Users, endpoint: domainPath(links.users) } : null,
-    links.clarification ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: domainPath(links.clarification) } : null,
-    links.users && payload.container.participationMode !== 'team' && ['acm', 'ioi'].includes(payload.container.rule)
+    links.users && caps.canOperateRuntime ? { value: 'users', label: '参赛选手', icon: Users, endpoint: domainPath(links.users) } : null,
+    links.clarification && caps.canOperateRuntime ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: domainPath(links.clarification) } : null,
+    links.users && caps.canOperateRuntime && payload.container.participationMode !== 'team' && ['acm', 'ioi'].includes(payload.container.rule)
       ? { value: 'unrank', label: '指定打星名单', icon: Star, endpoint: domainPath(links.users) } : null,
-    { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) },
-    links.code ? { value: 'code', label: '导出代码', icon: Code, endpoint: domainPath(links.code) } : null,
-    links.teams ? { value: 'teams', label: '队伍', icon: Users, endpoint: domainPath(links.teams) } : null,
-    links.balloon ? { value: 'balloon', label: '气球分发', icon: Trophy, endpoint: domainPath(links.balloon) } : null,
-    links.print ? { value: 'print', label: '打印服务', icon: Printer, endpoint: domainPath(links.print) } : null,
+    caps.canOperateRuntime || caps.canEditContent ? { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) } : null,
+    links.code && caps.canViewCode ? { value: 'code', label: '导出代码', icon: Code, endpoint: domainPath(links.code) } : null,
+    links.teams && caps.canOperateRuntime ? { value: 'teams', label: '队伍', icon: Users, endpoint: domainPath(links.teams) } : null,
+    links.balloon && caps.canOperateRuntime ? { value: 'balloon', label: '气球分发', icon: Trophy, endpoint: domainPath(links.balloon) } : null,
+    links.print && caps.canOperateRuntime ? { value: 'print', label: '打印服务', icon: Printer, endpoint: domainPath(links.print) } : null,
   ];
   return items.filter((item): item is ToolItem => item !== null);
 }

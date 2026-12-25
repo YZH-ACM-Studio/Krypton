@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { PERM as COMMON_PERM } from '@hydrooj/common';
 import { HydroError, InvalidOperationError, LocalizedErrorText, localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
@@ -2137,7 +2138,7 @@ describe('P3.9 course chapter problem-set refs', () => {
             {
                 domainId: 'system',
                 docId: setId,
-                owner: 7,
+                owner: 42,
                 kind: 'problem_set',
                 title: 'Set',
                 dag: [{ _id: 1, title: 'S', requireNids: [], pids: [11] }],
@@ -2151,7 +2152,18 @@ describe('P3.9 course chapter problem-set refs', () => {
             title: 'Course',
             dag: [],
         };
-        const handler = makeHandler(courseRoutes.course_edit);
+        const handler = makeHandler(
+            courseRoutes.course_edit,
+            makeUser({
+                hasPerm: (...wanted: bigint[]) =>
+                    wanted.some((perm) =>
+                        perm === PERM.PERM_VIEW_PROBLEM
+                        || perm === PERM.PERM_CREATE_TRAINING
+                        || perm === PERM.PERM_CREATE_COURSE
+                        || perm === PERM.PERM_EDIT_TRAINING_SELF
+                        || perm === COMMON_PERM.PERM_EDIT_TRAINING_SELF),
+            }),
+        );
         handler.tdoc = currentContainer;
         await handler.post(
             'forged-domain',

@@ -55,16 +55,45 @@ export function attachHooks(ctx: Context) {
         const nextPids = tdoc.pids || [];
         const prevVerifiers = previous?.verifiers || [];
         const nextVerifiers = tdoc.verifiers || [];
+        const teachCollab = (globalThis as {
+            Hydro?: {
+                model?: {
+                    teachCollaborator?: {
+                        listActiveSyncVerifyUids?: (
+                            domainId: string,
+                            docType: 30 | 40,
+                            docId: typeof tdoc._id,
+                        ) => Promise<{ activeUids: number[]; managedUids: number[] }>;
+                    };
+                };
+            };
+        }).Hydro?.model?.teachCollaborator;
+        const collabSync =
+            typeof teachCollab?.listActiveSyncVerifyUids === 'function'
+                ? await teachCollab.listActiveSyncVerifyUids(tdoc.domainId, 30, tdoc._id)
+                : { activeUids: [], managedUids: [] };
+        const managedSet = new Set(collabSync.managedUids);
+        const effectiveVerifiers = Array.from(
+            new Set([
+                ...nextVerifiers.filter((uid) => !managedSet.has(uid)),
+                ...collabSync.activeUids,
+            ]),
+        );
         const samePids = prevPids.length === nextPids.length && prevPids.every((pid, i) => nextPids[i] === pid);
+        const hasManagedOrActiveCollab = collabSync.managedUids.length > 0 || collabSync.activeUids.length > 0;
         if (
             previous &&
             samePids &&
+            !hasManagedOrActiveCollab &&
             ((nextVerifiers.length === prevVerifiers.length + 1 && prevVerifiers.every((uid, i) => nextVerifiers[i] === uid)) ||
                 (prevVerifiers.length === 0 && nextVerifiers.length === 0))
         ) {
             return;
         }
-        await permitsModel.syncContestCurrentPids(tdoc.domainId, tdoc._id, nextPids, nextVerifiers, tdoc.owner || 0, {
+        if (previous && samePids && hasManagedOrActiveCollab && nextVerifiers.length === prevVerifiers.length && prevVerifiers.every((uid, i) => nextVerifiers[i] === uid)) {
+            return;
+        }
+        await permitsModel.syncContestCurrentPids(tdoc.domainId, tdoc._id, nextPids, effectiveVerifiers, tdoc.owner || 0, {
             requestId: `contest-edit:${tdoc.domainId}:${tdoc._id.toHexString()}`,
         });
     });

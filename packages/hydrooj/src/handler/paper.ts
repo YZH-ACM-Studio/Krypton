@@ -44,6 +44,7 @@ import {
 import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundError, ContestNotLiveError, ContestTeamConflictError } from '../error';
 import type { Tdoc } from '../interface';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
+import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
@@ -609,7 +610,11 @@ class PaperBaseHandler extends Handler {
         if (this.tdoc.rule !== 'exam') {
             throw new ContestNotFoundError(authoritativeDomainId, tid);
         }
-        const isAdminBypass = isExamPaperAdminPreview(this.user, this.tdoc);
+        const activeCollaborator = await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
+        if (activeCollaborator && this.request.method !== 'get') {
+            throw new ValidationError('round', null, localizedErrorText`你是本场考试的协作者，不能以正式学生身份作答本场，请使用验题通道试跑。`);
+        }
+        const isAdminBypass = activeCollaborator || isExamPaperAdminPreview(this.user, this.tdoc);
         contest.requirePublishedForStudent(this.tdoc, isAdminBypass);
         this.tsdoc = await contest.getStatus(authoritativeDomainId, tid, this.user._id);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
@@ -784,8 +789,14 @@ async function decorateExamMode(
     handler.response.template = 'exam_contest.html';
     handler.response.body ||= {};
     if (tdoc?.rule === 'exam') {
-        const tsdoc = await contest.getStatus(String(handler.domain?._id), tdoc.docId, handler.user._id);
-        const isAdminBypass = handler.user.own(tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const currentDomainId = String(handler.domain?._id);
+        const tsdoc = await contest.getStatus(currentDomainId, tdoc.docId, handler.user._id);
+        const activeCollaborator = await isActiveTeachCollaboratorForContestDoc(currentDomainId, handler.user._id, tdoc);
+        const isAdminBypass =
+            activeCollaborator ||
+            handler.user.own(tdoc, true) ||
+            handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+            handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         tdoc = projectStudentExamPaperTdoc(tdoc, tsdoc, isAdminBypass);
         handler.response.body.tdoc = tdoc;
     } else {
@@ -826,7 +837,16 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
     const sessionKey = vg?.clientSessionKeyFromSession
         ? vg.clientSessionKeyFromSession((handler as any).session)
         : (handler as any).session?.sessionId || (handler as any).session?._id || '';
-    const isAdminBypass = handler.user.own(tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+    const activeCollaborator = await isActiveTeachCollaboratorForContestDoc(domainId, handler.user._id, tdoc);
+    const requestMethod = (handler as { request?: { method?: string } }).request?.method;
+    if (activeCollaborator && requestMethod && requestMethod !== 'get') {
+        throw new ValidationError('round', null, localizedErrorText`你是本场考试的协作者，不能以正式学生身份作答本场，请使用验题通道试跑。`);
+    }
+    const isAdminBypass =
+        activeCollaborator ||
+        handler.user.own(tdoc, true) ||
+        handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+        handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
     let previewMode = false;
     if (isAdminBypass && vg?.currentClientSession) {
         const sess = await vg.currentClientSession(sessionKey);
@@ -879,7 +899,16 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
 }
 
 async function redirectEndedProgrammingWorkspaceBeforeClientAccess(handler: Handler, domainId: string, tdoc: any, tid: ObjectId): Promise<boolean> {
-    const isAdminBypass = handler.user.own(tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+    const activeCollaborator = await isActiveTeachCollaboratorForContestDoc(domainId, handler.user._id, tdoc);
+    const requestMethod = (handler as { request?: { method?: string } }).request?.method;
+    if (activeCollaborator && requestMethod && requestMethod !== 'get') {
+        throw new ValidationError('round', null, localizedErrorText`你是本场考试的协作者，不能以正式学生身份作答本场，请使用验题通道试跑。`);
+    }
+    const isAdminBypass =
+        activeCollaborator ||
+        handler.user.own(tdoc, true) ||
+        handler.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+        handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
     if (isAdminBypass || !isPostContestPracticeRule(tdoc?.rule) || !(tdoc?.endAt instanceof Date) || new Date() < tdoc.endAt) {
         return false;
     }

@@ -25,7 +25,7 @@ import { toast } from '@/components/ui/toast';
 import { Difficulty } from '@/components/ui/verdict';
 import { cn } from '@/lib/cn';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { TEACH_KIND_LABEL, type TeachWorkbenchPayload } from './model';
+import { effectiveTeachCapabilities, TEACH_KIND_LABEL, type TeachWorkbenchPayload } from './model';
 import { paperFromPayload, type PaperItem, type PaperStage } from './paper';
 import {
   exportPaperWord,
@@ -226,11 +226,12 @@ export function PracticeProblemsView({ payload }: { payload: TeachWorkbenchPaylo
       });
   };
 
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   const exportMenuItems: MenuItem[] = [
     { label: 'Word 空白卷', onSelect: () => { triggerWordExport(false); } },
-    { label: 'Word 答案卷', onSelect: () => { triggerWordExport(true); } },
+    ...(caps.canExportAnswers ? [{ label: 'Word 答案卷', onSelect: () => { triggerWordExport(true); } }] : []),
     { label: '打印空白卷', onSelect: () => { openPaperPrint(type, id, false); } },
-    { label: '打印答案卷', onSelect: () => { openPaperPrint(type, id, true); } },
+    ...(caps.canExportAnswers ? [{ label: '打印答案卷', onSelect: () => { openPaperPrint(type, id, true); } }] : []),
   ];
 
   const filterTabs: MiniTabItem<DisplayFilter>[] = [
@@ -327,12 +328,14 @@ export function PracticeProblemsView({ payload }: { payload: TeachWorkbenchPaylo
               )}
               items={exportMenuItems}
             />
-            <Button variant="primary" size="sm" asChild>
-              <a href={composeHref}>
-                <PenLine />
-                编辑题目与阶段
-              </a>
-            </Button>
+            {caps.canEditContent ? (
+              <Button variant="primary" size="sm" asChild>
+                <a href={composeHref}>
+                  <PenLine />
+                  编辑题目与阶段
+                </a>
+              </Button>
+            ) : null}
           </div>
         )}
       >

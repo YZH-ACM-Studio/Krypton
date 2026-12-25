@@ -11,7 +11,9 @@ export type ExamInfrastructureCapabilityUser = CapabilityUser;
 export type RankboardCapabilityUser = CapabilityUser;
 export type RedemptionCapabilityUser = CapabilityUser;
 export type TaskCapabilityUser = CapabilityUser;
-export type TeachCapabilityUser = CapabilityUser;
+export interface TeachCapabilityUser extends CapabilityUser {
+  _hasTeachCollaboration?: boolean;
+}
 
 export interface CapabilityDescriptor {
   readonly label: string;
@@ -243,6 +245,7 @@ export interface TeachCapabilityInput {
   createContestPerm: unknown;
   createHomeworkPerm: unknown;
   createTrainingPerm: unknown;
+  hasTeachCollaboration?: boolean;
   onError: (error: unknown) => void;
 }
 
@@ -252,15 +255,23 @@ export function resolveTeachCapability({
   createContestPerm,
   createHomeworkPerm,
   createTrainingPerm,
+  hasTeachCollaboration,
   onError,
 }: TeachCapabilityInput): boolean {
-  return resolveCapability({
+  let failed = false;
+  const allowed = resolveCapability({
     key: 'teach',
     user,
     priv: editSystemPriv,
     perms: [createContestPerm, createHomeworkPerm, createTrainingPerm],
-    onError,
+    onError(error) {
+      failed = true;
+      onError(error);
+    },
   });
+  if (allowed) return true;
+  if (failed || !user) return false;
+  return hasTeachCollaboration === true || user._hasTeachCollaboration === true;
 }
 
 export interface RankboardCapabilityInput {

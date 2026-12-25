@@ -2140,6 +2140,16 @@ export function canShowSelfRecord(this: ScoreboardViewer, tdoc: Tdoc, allowPermO
 
 /** Request handlers use these checks; legacy synchronous helpers remain available to templates. */
 export async function canShowRecordForUser(this: { user: TeachActor }, tdoc: Tdoc, allowPermOverride = true, scope: 'list' | 'details' = 'details') {
+    const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
+    const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc);
+    if (access.role === 'owner' || access.role === 'admin') return true;
+    if (access.isCollaborator) {
+        if (scope === 'list') {
+            if (access.canViewGrades || access.canViewCode || access.canGrade || access.canRejudgeRecords) return true;
+        } else if (access.canViewCode || access.canGrade || access.canRejudgeRecords) {
+            return true;
+        }
+    }
     const config = storedSetConfigOrNull(tdoc);
     if (config?.settings.authorization && !isSetManager(tdoc, this.user)) {
         return config.publication === 'published' && canUseSetCapability(tdoc, this.user, scope === 'list' ? 'recordsList' : 'recordDetails');
@@ -2148,10 +2158,16 @@ export async function canShowRecordForUser(this: { user: TeachActor }, tdoc: Tdo
 }
 
 export async function canShowSelfRecordForUser(this: { user: TeachActor }, tdoc: Tdoc, allowPermOverride = true) {
+    const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
+    const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc);
+    if (access.canView) return true;
     return canShowSelfRecord.call(this, tdoc, allowPermOverride) && canUseSetCapability(tdoc, this.user, 'selfRecords');
 }
 
 export async function canShowScoreboardForUser(this: { user: TeachActor }, tdoc: Tdoc, allowPermOverride = true) {
+    const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
+    const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc);
+    if (access.canViewGrades) return true;
     return canShowScoreboard.call(this, tdoc, allowPermOverride) && canUseSetCapability(tdoc, this.user, 'scoreboard');
 }
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   deadlineMode,
+  isTeachType,
   readDeadlineTerms,
   type SetDeadlineTerms,
   ptaKindName,
@@ -32,7 +33,8 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import { useBootstrap } from '@/lib/bootstrap';
-import { CollaboratorsPanel, DangerPanel, SharePanel, useWorkbenchDirty } from '../settings-kit';
+import { DangerPanel, SharePanel, useWorkbenchDirty } from '../settings-kit';
+import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 import type { TeachWorkbenchPayload } from '../model';
 import {
   CONTEST_KEYS,
@@ -1170,15 +1172,9 @@ export function SetAdvancedSettings({
       ) : null}
       {category === 'manage' ? (
         <>
-          {basic ? (
-            <CollaboratorsPanel
-              noun="题目集"
-              value={basic.maintainer}
-              onChange={(maintainer) => update({ ...draft, basic: { ...basic, maintainer } })}
-            />
-          ) : null}
           {workbench ? (
             <>
+              <TeachCollaboratorsPanel type={workbench.container.type} id={id} noun="题目集" />
               <SharePanel type={workbench.container.type} id={id} canShare={workbench.capabilities.canShare} />
               <DangerPanel
                 type={workbench.container.type}
@@ -1188,6 +1184,8 @@ export function SetAdvancedSettings({
                 canDelete={workbench.capabilities.canDelete}
               />
             </>
+          ) : isTeachType(type) ? (
+            <TeachCollaboratorsPanel type={type} id={id} noun="题目集" />
           ) : null}
         </>
       ) : null}

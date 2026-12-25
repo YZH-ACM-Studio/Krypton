@@ -1,13 +1,14 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createDraftConfig, STATUS } from '@hydrooj/common';
+import { createDraftConfig, STATUS, TEACH_COLLABORATOR_PRESETS } from '@hydrooj/common';
 import { param } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { expect } from 'chai';
 import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { ContestNotFoundError, getLocalizedErrorMetadata, TrainingNotFoundError, type HydroError } from '../src/error';
+import * as teachCollaborator from '../src/model/teach-collaborator';
 import { registerStudentDirectory, type StudentDirectory, type StudentDirectoryStudent } from '../src/service/student-directory';
 import { teachRoutes } from './helpers/teach-routes';
 
@@ -726,11 +727,12 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
 
     it('rejects a teacher who cannot manage the container on both pages', async () => {
         const tid = putContest({ rule: 'exam', title: '期中考试' });
-        for (const name of ['teach_workbench', 'teach_compose'] as const) {
-            const error = await rejectionOf(() => readResponse(name, teachActor(strangerUid), 'exam', tid.toHexString()));
-            expect(errorName(error)).to.equal('PermissionError');
-            expect(errorText(error)).to.include('你不能管理这个题目集。');
-        }
+        const wbError = await rejectionOf(() => readResponse('teach_workbench', teachActor(strangerUid), 'exam', tid.toHexString()));
+        expect(errorName(wbError)).to.equal('PermissionError');
+        expect(errorText(wbError)).to.include('你不能查看这个题目集。');
+        const composeError = await rejectionOf(() => readResponse('teach_compose', teachActor(strangerUid), 'exam', tid.toHexString()));
+        expect(errorName(composeError)).to.equal('PermissionError');
+        expect(errorText(composeError)).to.include('你没有编辑这个题目集题单的权限。');
     });
 
     it('rejects a mismatched type, a missing container, a course, and an id that is not an object id', async () => {
@@ -813,13 +815,18 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
             files: `/contest/${examId.toHexString()}/management`,
             redemption: null,
         });
-        expect(bodyOf(response).capabilities).to.deep.equal({
+        expect(bodyOf(response).capabilities).to.include({
             canDelete: true,
             canShare: true,
             canGrade: true,
             canManageTeamBatches: false,
             isSystemAdmin: false,
             canPin: false,
+            role: 'owner',
+            canEditContent: true,
+            canManageCollaborators: true,
+            canTransferOwner: true,
+            canSelfRevoke: false,
         });
         expectNoStudentIdentity(response);
 
@@ -858,13 +865,18 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
             files: `/contest/${acmId.toHexString()}/management`,
             redemption: null,
         });
-        expect(bodyOf(acm).capabilities).to.deep.equal({
+        expect(bodyOf(acm).capabilities).to.include({
             canDelete: true,
             canShare: true,
             canGrade: false,
             canManageTeamBatches: true,
             isSystemAdmin: false,
             canPin: false,
+            role: 'owner',
+            canEditContent: true,
+            canManageCollaborators: true,
+            canTransferOwner: true,
+            canSelfRevoke: false,
         });
         const acmStats = statsOf(acm);
         expect(acmStats.startedCount).to.equal(null);
@@ -1029,13 +1041,17 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         expect(stats.recordCount).to.equal(null);
         expect(stats.problemStats).to.equal(null);
         expect(stats.audienceCount).to.equal(null);
-        expect(bodyOf(response).capabilities).to.deep.equal({
+        expect(bodyOf(response).capabilities).to.include({
             canDelete: true,
             canShare: true,
             canGrade: false,
             canManageTeamBatches: false,
             isSystemAdmin: false,
             canPin: true,
+            role: 'owner',
+            canEditContent: true,
+            canManageCollaborators: true,
+            canSelfRevoke: false,
         });
         const plain = await readResponse('teach_workbench', teachActor(ownerUid, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', practiceId.toHexString());
         expect(expectRecord(containerOf(plain).links, 'plain links').redemption).to.equal(null);
@@ -1109,13 +1125,18 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
             files: `/homework/${homeworkId.toHexString()}/file`,
             redemption: null,
         });
-        expect(bodyOf(ownerResponse).capabilities).to.deep.equal({
+        expect(bodyOf(ownerResponse).capabilities).to.include({
             canDelete: true,
             canShare: true,
             canGrade: true,
             canManageTeamBatches: false,
             isSystemAdmin: false,
             canPin: false,
+            role: 'owner',
+            canEditContent: true,
+            canManageCollaborators: true,
+            canTransferOwner: true,
+            canSelfRevoke: false,
         });
         const stats = statsOf(ownerResponse);
         expect(stats.startedCount).to.equal(null);
@@ -1123,16 +1144,59 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         const compose = await readResponse('teach_compose', homeworkOwner(), 'homework', homeworkId.toHexString());
         expect(bodyOf(compose).examStartedCount).to.equal(0);
 
-        const maintainerResponse = await readResponse('teach_workbench', homeworkMaintainer(), 'homework', homeworkId.toHexString());
-        expect(expectRecord(containerOf(maintainerResponse).links, 'maintainer links').grading).to.equal(null);
-        expect(bodyOf(maintainerResponse).capabilities).to.deep.equal({
-            canDelete: true,
-            canShare: false,
-            canGrade: false,
-            canManageTeamBatches: false,
-            isSystemAdmin: false,
-            canPin: false,
-        });
+        // Viewer collaborator cannot grade, edit, delete, or share, and can self-revoke
+        teachCollaborator.setTeachCollaboratorCollectionForTest({
+            async findOne(filter: Record<string, unknown>) {
+                if (filter.uid !== maintainerUid) return null;
+                if (filter.docId instanceof ObjectId && !filter.docId.equals(homeworkId)) return null;
+                return {
+                    _id: new ObjectId(),
+                    domainId,
+                    docType: TYPE_CONTEST,
+                    docId: homeworkId,
+                    uid: maintainerUid,
+                    active: true,
+                    preset: 'viewer',
+                    capabilities: [...TEACH_COLLABORATOR_PRESETS.viewer],
+                    syncProblemVerify: false,
+                    source: 'direct',
+                    revision: 1,
+                    grantedBy: ownerUid,
+                    grantedAt: new Date(),
+                    updatedBy: ownerUid,
+                    updatedAt: new Date(),
+                };
+            },
+            find() {
+                return {
+                    sort() { return this; },
+                    async toArray() { return []; },
+                };
+            },
+        } as never);
+        try {
+            const maintainerResponse = await readResponse('teach_workbench', homeworkMaintainer(), 'homework', homeworkId.toHexString());
+            expect(expectRecord(containerOf(maintainerResponse).links, 'maintainer links').grading).to.equal(null);
+            expect(bodyOf(maintainerResponse).capabilities).to.include({
+                canDelete: false,
+                canShare: false,
+                canGrade: false,
+                canManageTeamBatches: false,
+                isSystemAdmin: false,
+                canPin: false,
+                role: 'collaborator',
+                preset: 'viewer',
+                canViewGrades: true,
+                canViewRoster: true,
+                canViewCode: false,
+                canEditContent: false,
+                canManageCollaborators: false,
+                canTransferOwner: false,
+                canSelfRevoke: true,
+            });
+        } finally {
+            teachCollaborator.setTeachCollaboratorCollectionForTest(null);
+        }
     });
 
     it('gives an oi rule a grading link and keeps ioi off that page', async () => {
@@ -1245,13 +1309,18 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         const examId = putContest({ rule: 'exam', title: '管理员考试' });
         const admin = teachActor(strangerUid, [], [PRIV.PRIV_EDIT_SYSTEM]);
         const response = await readResponse('teach_workbench', admin, 'exam', examId.toHexString());
-        expect(bodyOf(response).capabilities).to.deep.equal({
+        expect(bodyOf(response).capabilities).to.include({
             canDelete: true,
             canShare: true,
             canGrade: true,
             canManageTeamBatches: true,
             isSystemAdmin: true,
             canPin: false,
+            role: 'admin',
+            canEditContent: true,
+            canManageCollaborators: true,
+            canTransferOwner: true,
+            canSelfRevoke: false,
         });
         expect(expectRecord(containerOf(response).links, 'admin links').grading).to.equal(`/manage/grading/${examId.toHexString()}`);
     });

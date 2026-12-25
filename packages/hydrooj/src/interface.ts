@@ -1211,6 +1211,7 @@ declare module './service/db' {
         'exam.preloginBatches': import('./model/exam-prelogin').ExamPreloginBatchDoc;
         'exam.preloginTickets': import('./model/exam-prelogin').ExamPreloginTicketDoc;
         'vigil.client_sessions': VigilClientSessionDoc;
+        'teach.collaborators': import('./model/teach-collaborator').TeachCollaboratorDoc;
         lock: LockDoc;
     }
 }
@@ -1263,6 +1264,7 @@ export interface Model {
     oplog: typeof import('./model/oplog');
     token: typeof import('./model/token').default;
     training: typeof import('./model/training');
+    teachCollaborator: typeof import('./model/teach-collaborator').default;
     practiceIntegrity: Pick<
         typeof import('./model/practice-integrity'),
         | 'assertTrustedPracticeContextBinding'

@@ -7,7 +7,7 @@ export type RowTone = 'neutral' | 'warning';
 export type RowTarget = 'overview' | 'problems';
 
 export interface ContestRow {
-  teacherAction?: 'manage' | 'copy';
+  teacherAction?: 'manage' | 'view' | 'copy';
   problemAccess?: 'hidden' | 'view' | 'answer';
   kind: 'exam' | 'homework';
   purpose?: SetPurpose;
@@ -469,7 +469,7 @@ export function calendarRowView(row: ContestRow, now: number): RowView {
     progress: null,
     done: false,
     action: {
-      label: row.teacherAction === 'copy' ? '使用这个题目集' : '打开工作台',
+      label: row.teacherAction === 'copy' ? '使用这个题目集' : row.teacherAction === 'view' ? '查看工作台' : '打开工作台',
       variant: 'soft',
       href: row.href,
       target: 'overview',
@@ -726,7 +726,7 @@ function parseCalendarRow(value: unknown): ContestRow {
   if (value.kind !== 'exam' && value.kind !== 'homework') invalid('calendar row must be an exam or homework');
   const row = parseContest(value);
   if (value.teacherAction === undefined) return row;
-  if (value.teacherAction !== 'manage' && value.teacherAction !== 'copy') invalid('calendar teacher action is unknown');
+  if (value.teacherAction !== 'manage' && value.teacherAction !== 'view' && value.teacherAction !== 'copy') invalid('calendar teacher action is unknown');
   return { ...row, teacherAction: value.teacherAction };
 }
 

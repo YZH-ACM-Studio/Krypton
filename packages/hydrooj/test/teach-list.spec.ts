@@ -3,9 +3,10 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, examPaperQuotaTotal, PERM, PRIV, teachStatusOf } from '@hydrooj/common';
+import { createDraftConfig, examPaperQuotaTotal, PERM, PRIV, TEACH_COLLABORATOR_PRESETS, teachStatusOf } from '@hydrooj/common';
 import { PermissionError, PrivilegeError, ValidationError } from '../src/error';
 import { isProblemSetKind, problemSetKindClause, withProblemSetKind } from '../src/lib/training-kind';
+import * as teachCollaborator from '../src/model/teach-collaborator';
 
 // The handler module is created by the implementation lane. Load it at runtime
 // so this file still typechecks before that module exists.
@@ -849,7 +850,70 @@ hydroHost.Hydro.model.training = trainingExports;
 hydroHost.Hydro.model.contest = contestExports;
 hydroHost.Hydro.model.user = userApi;
 
+function dynamicCollaboratorRows() {
+    const out: Array<Record<string, unknown>> = [];
+    for (const doc of containers) {
+        const maintainers = Array.isArray(doc.maintainer) ? doc.maintainer : [];
+        for (const uid of maintainers) {
+            out.push({
+                _id: new ObjectId(),
+                domainId: doc.domainId,
+                docType: doc.docType,
+                docId: doc.docId,
+                uid,
+                active: true,
+                preset: 'manager',
+                capabilities: [...TEACH_COLLABORATOR_PRESETS.manager],
+                syncProblemVerify: false,
+                source: 'direct',
+                revision: 1,
+                grantedBy: doc.owner,
+                grantedAt: new Date(),
+                updatedBy: doc.owner,
+                updatedAt: new Date(),
+            });
+        }
+    }
+    return out;
+}
+
+function matchCollabFilter(row: Record<string, unknown>, filter: Record<string, unknown>): boolean {
+    for (const [k, v] of Object.entries(filter)) {
+        const actual = row[k];
+        if (v && typeof v === 'object' && !(v instanceof ObjectId) && !Array.isArray(v)) {
+            const ops = v as Record<string, unknown>;
+            if ('$in' in ops && Array.isArray(ops.$in)) {
+                if (!ops.$in.some((item) => (item instanceof ObjectId && actual instanceof ObjectId ? item.equals(actual) : item === actual))) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        if (v instanceof ObjectId && actual instanceof ObjectId) {
+            if (!v.equals(actual)) return false;
+        } else if (actual !== v) {
+            return false;
+        }
+    }
+    return true;
+}
+
+teachCollaborator.setTeachCollaboratorCollectionForTest({
+    async findOne(filter: Record<string, unknown>) {
+        return dynamicCollaboratorRows().find((r) => matchCollabFilter(r, filter)) || null;
+    },
+    find(filter: Record<string, unknown>) {
+        const rows = dynamicCollaboratorRows().filter((r) => matchCollabFilter(r, filter));
+        return {
+            project() { return this; },
+            sort() { return this; },
+            async toArray() { return rows; },
+        };
+    },
+} as never);
+
 after(() => {
+    teachCollaborator.setTeachCollaboratorCollectionForTest(null);
     for (const item of replaced) {
         if (item.previous) requireFromTest.cache[item.resolved] = item.previous;
         else delete requireFromTest.cache[item.resolved];
@@ -1108,7 +1172,7 @@ describe('teach list', () => {
         expect(practice.createdAt).to.equal(practiceA._id.getTimestamp().toISOString());
         expect(acm.type).to.equal('acm');
         expect(acm.rule).to.equal('acm');
-        expect(acm.role).to.equal('maintainer');
+        expect(acm.role).to.equal('manager');
         expect(acm.status).to.equal(teachStatusOf({ type: 'acm', beginAt: runningBegin, endAt: runningEnd }, new Date()));
         expect(acm.shared).to.equal(false);
         expect(acm.problemCount).to.equal(2);
